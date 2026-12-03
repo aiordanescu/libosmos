@@ -6,6 +6,7 @@
                      [--stream-ngram] [--kv-q8] [--no-int8] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text>]
                      [--profile] [--rope-stages <from:factor,...>] [--npu <dir> [--npu-share S]] [--stats]
                      [--no-fit-hint] [--draft-max N]
+                     [--loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]]
                      [--no-slots | --slot-cap N --slot-dir <dir> --slot-gb GB --slot-min N --slot-ram-gb GB
                       --slot-days D] [--serve]
      osmos-serve --version
@@ -37,6 +38,11 @@
    malformed, or another family's, refused).
    --draft-max: a lane's most drafts a round (0, the default: its drafter's block) - the verify's rows a lane; the
    drafter's block drafted whole either way, the answer's bits the same.
+   --loop, --loop-passes: DeepSeek-V4.1-Flash-1017's R5-A recurrent-depth adapter (a Looped-DeepSeek-V4.1-Flash
+   directory, or one of its checkpoints/) and the core's passes T (1 .. 8; 1: the stock model's bits, the adapter
+   checked) - together; --loop-cd: LoopCD-Hidden's omega (0, the default: off), --loop-cd-ref its reference, prev
+   (s_{T-2}, the default) or first (s_0). OsmosOptions' loop: DeepSeek's alone, the others refuse it (DESIGN.md,
+   "the R5-A loop").
    --budget: GiB of experts and dense weights in GPU memory, or auto (the default): sized to this GPU (build.c).
    --fill: GiB of the system's RAM kept free - 8 by default (FIT_RAM_FREE: room for an editor, a browser, language
    servers and the agent harness beside the model), 0 or more: auto's sizing fills past it, and saved conversations'
@@ -52,6 +58,7 @@
    --serve: maya's, taken and ignored. maya's penalty and thinking keys are refused, named */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -194,7 +201,8 @@ int main(int argc, char **argv)
                "[--max-context N] [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] "
                "[--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8] "
                "[--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--profile] "
-               "[--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F] [--serve]");
+               "[--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F] "
+               "[--loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]] [--serve]");
   SlotFlags sf = {opt(argc, argv, "--slot-dir", NULL), 0, 0, 0, 0, 0}; /* (read first: a bad one refused before a build) */
   if (!flag_num(argc, argv, "--slot-cap", 4, 1, 1e6, &sf.cap) || !flag_num(argc, argv, "--slot-gb", 16, 0.001, 1e6, &sf.gb) ||
       !flag_num(argc, argv, "--slot-ram-gb", -1, 0, 1e6, &sf.ram_gb) ||
@@ -211,6 +219,19 @@ int main(int argc, char **argv)
     return die("--draft-max takes a whole count of drafts, 0 (the drafter's block) .. OSMOS_MAX_BLOCK");
   if (!flag_num(argc, argv, "--draft-cum", 0, 0, 1.0, &draft_cum))
     return die("--draft-cum takes a cumulative confidence floor in [0, 1] (0: engine default)");
+  /* the R5-A loop: its directory and passes together, LoopCD's knobs only with them (their ranges the engine's) */
+  const char *loop = opt(argc, argv, "--loop", NULL), *cd_ref = opt(argc, argv, "--loop-cd-ref", NULL);
+  double loop_passes = 0, loop_cd = 0;
+  if (!flag_num(argc, argv, "--loop-passes", 0, 1, UINT32_MAX, &loop_passes) || loop_passes != (double)(uint32_t)loop_passes)
+    return die("--loop-passes takes a whole count of the core's passes, 1 or more");
+  if (!flag_num(argc, argv, "--loop-cd", 0, -FLT_MAX, FLT_MAX, &loop_cd))
+    return die("--loop-cd takes LoopCD-Hidden's omega, a number (0: off)");
+  if (!loop != !loop_passes)
+    return die("--loop and --loop-passes go together: the adapter's directory and the core's passes");
+  if (!loop && (opt(argc, argv, "--loop-cd", NULL) || cd_ref))
+    return die("--loop-cd and --loop-cd-ref are nothing without --loop");
+  if (cd_ref && strcmp(cd_ref, "prev") && strcmp(cd_ref, "first"))
+    return die("--loop-cd-ref takes prev or first");
   sv.draft_max = (uint32_t)draft_max;
   sv.draft_cum = (float)draft_cum;
   const char *budget_arg = opt(argc, argv, "--budget", "auto");
@@ -287,7 +308,11 @@ int main(int argc, char **argv)
                           .rope_stages = opt(argc, argv, "--rope-stages", NULL),
                           .no_int8 = has(argc, argv, "--no-int8"),
                           .kv_tokens = kv_gb > 0 ? 0u : (kv_tok ? kv_tok : auto_kv),
-                          .kv_bytes = kv_gb > 0 ? (uint64_t)(kv_gb * (double)(1ull << 30)) : 0u};
+                          .kv_bytes = kv_gb > 0 ? (uint64_t)(kv_gb * (double)(1ull << 30)) : 0u,
+                          .loop = loop,
+                          .loop_passes = (uint32_t)loop_passes,
+                          .loop_cd = (float)loop_cd,
+                          .loop_cd_first = cd_ref && !strcmp(cd_ref, "first")};
   if (!has(argc, argv, "--no-fit-hint"))
     fit_hint_path(&sv, model, argc, argv);
   conv = calloc((size_t)lanes, sizeof *conv);
