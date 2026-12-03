@@ -109,6 +109,8 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
       {o->rope_stages != NULL, OSMOS_TAKES_ROPE_STAGES, "rope_stages (osmos1.7b's)"},
       {o->keep != 0, OSMOS_TAKES_KEEP, "keep (DeepSeek's)"},
       {o->no_draft_depth, OSMOS_TAKES_DRAFT_DEPTH, "no_draft_depth (Qwen's MTP head's)"},
+      {o->loop != NULL || o->loop_passes || o->loop_cd != 0.0f || o->loop_cd_first, OSMOS_TAKES_LOOP,
+       "loop (DeepSeek-V4.1's R5-A adapter)"},
   };
   for (size_t i = 0; i < sizeof opt / sizeof *opt; i++)
     if (opt[i].set && !(f->takes & opt[i].bit))

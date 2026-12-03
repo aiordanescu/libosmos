@@ -48,6 +48,7 @@ uint64_t forward_identity(const Forward *f)
     const char *p = i < f->w->n_files ? f->w->paths[i] : f->w->engram->paths[i - f->w->n_files];
     h = fnv_file(p, h);
   }
+  h = fwd_loop_identity(f, h); /* a looped forward's: its adapter's files and knobs (nothing without one) */
   if (f->npu) /* the NPU's sums its own, its static expert set by share (forward_npu): another's states */
   {
     uint32_t share;
@@ -101,7 +102,7 @@ static void add_part(StatePart *p, int *n, uint8_t *dev, uint64_t row, uint64_t 
 }
 
 /* the state's parts for s at its position (at most 2 parts per ring + 1 per contiguous buffer) */
-#define MAX_PARTS (WEIGHTS_MAX_LAYERS * 8 + 1)
+#define MAX_PARTS (WEIGHTS_MAX_LAYERS * 8 + FWD_MAX_RINGS * 2 + 1)
 static int parts(const Seq *s, StatePart *p)
 {
   const Forward *f = s->f;
@@ -134,6 +135,8 @@ static int parts(const Seq *s, StatePart *p)
       add_part(p, &n, (uint8_t *)s->pend_sc[l], hd * F, pend, pf, (uint64_t)s->pos - pf);
     }
   }
+  for (int r = f->n_layers; r < f->n_rings; r++) /* the loop's passes' rings (none without one) */
+    add_part(p, &n, s->ring[r], kv_row_bytes(KV_FP8, (uint32_t)hd), f->slots, (uint64_t)rf, (uint64_t)(s->pos - rf));
   if (seq_draft_ready(s)) /* (rings not covering [max(0, pos-W), pos): not saved) */
     add_part(p, &n, s->dring, kv_row_bytes(KV_FP8, (uint32_t)hd), 0, 0, (uint64_t)DRAFTER_BLOCKS * g->window);
   return n;
@@ -248,6 +251,8 @@ static int mark_parts(const Seq *s, StatePart *p)
       p[n++] = state_part(s->pend_sc[l], pend * hd * F);
     }
   }
+  for (int r = f->n_layers; r < f->n_rings; r++)
+    p[n++] = state_part(s->ring[r], (uint64_t)f->slots * fp8);
   if (s->dring)
     p[n++] = state_part(s->dring, (uint64_t)DRAFTER_BLOCKS * g->window * fp8);
   return n;
