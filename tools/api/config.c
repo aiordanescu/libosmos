@@ -89,6 +89,42 @@ static bool slots(Config *c, const Json *v, char *err)
   return true;
 }
 
+/* osmos.json's loop object (DeepSeek-V4.1's R5-A adapter: osmos-serve's --loop flags): dir (a path) and passes (a
+   whole count, 1 or more) needed, cd (LoopCD-Hidden's omega, any number; 0 off) and cd_ref ("prev" or "first") not;
+   another key refused */
+static bool loop(Config *c, const Json *v, char *err)
+{
+  if (v->type != JSON_OBJECT)
+    return fail(err, "an object (dir, passes, cd, cd_ref)", "loop");
+  for (size_t i = 0; i < v->n; i++)
+  {
+    const char *k = v->key[i];
+    const Json *x = v->item[i];
+    if (!strcmp(k, "dir") && !str(x, c->loop, sizeof c->loop, "loop.dir", err))
+      return false;
+    else if (!strcmp(k, "passes"))
+    {
+      if (x->type != JSON_INT || x->s[0] == '-' || strlen(x->s) > 9 || !(c->loop_passes = (unsigned)atol(x->s)))
+        return fail(err, "a whole count of the core's passes, 1 or more", "loop.passes");
+    }
+    else if (!strcmp(k, "cd"))
+    {
+      if (x->type != JSON_INT && x->type != JSON_FLOAT)
+        return fail(err, "a number (LoopCD-Hidden's omega; 0 off)", "loop.cd");
+      c->loop_cd = x->type == JSON_INT ? atof(x->s) : x->f;
+    }
+    else if (!strcmp(k, "cd_ref"))
+    {
+      if (x->type != JSON_STRING || (strcmp(x->s, "prev") && strcmp(x->s, "first")))
+        return fail(err, "\"prev\" or \"first\"", "loop.cd_ref");
+      c->loop_cd_first = !strcmp(x->s, "first");
+    }
+    else if (strcmp(k, "dir"))
+      return fail(err, "a key loop does not take (dir, passes, cd, cd_ref)", "loop");
+  }
+  return c->loop[0] && c->loop_passes ? true : fail(err, "dir and passes are needed", "loop");
+}
+
 static bool field(Config *c, const char *k, const Json *v, char *err)
 {
   double x;
@@ -161,6 +197,8 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
                                                          : fail(err, "true or false", k);
   if (!strcmp(k, "slots"))
     return slots(c, v, err);
+  if (!strcmp(k, "loop"))
+    return loop(c, v, err);
   if (!strcmp(k, "stats"))
     return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->stats = v->type == JSON_TRUE, true
                                                          : fail(err, "true or false", k);
@@ -324,6 +362,18 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
   {
     snprintf(c->num[12], sizeof c->num[12], "%g", c->kv_gb);
     ok = push2(argv, &n, "--kv-gb", c->num[12]);
+  }
+  if (ok && c->loop[0])
+  {
+    snprintf(c->num[13], sizeof c->num[13], "%u", c->loop_passes);
+    ok = push2(argv, &n, "--loop", c->loop) && push2(argv, &n, "--loop-passes", c->num[13]);
+    if (ok && c->loop_cd != 0)
+    {
+      snprintf(c->num[14], sizeof c->num[14], "%.9g", c->loop_cd);
+      ok = push2(argv, &n, "--loop-cd", c->num[14]);
+    }
+    if (ok && c->loop_cd_first)
+      ok = push2(argv, &n, "--loop-cd-ref", "first");
   }
   if (!ok)
     return osmos_fail(err, "osmos-serve argv exceeded %d entries", CONFIG_ARGS_MAX), false;

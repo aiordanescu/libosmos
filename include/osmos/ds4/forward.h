@@ -12,6 +12,7 @@
 #include "osmos/gpu/kept.h"
 #include "osmos/model/state_io.h"
 #include "osmos/model/weights.h"
+#include "osmos/ds4/loop.h"
 #include "osmos/run/probe.h"
 
 /* a batch's sub-batches of MM_MAX_TOKENS: each layer runs them all before the next, so the experts it streams are
@@ -50,6 +51,7 @@ typedef struct ForwardOptions
   bool no_int8;          /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
   uint32_t kv_tokens;    /* shared compressed-KV + indexer pool capacity in tokens (0: max_ctx) */
+  Ds4LoopOptions loop;   /* the R5-A loop (osmos/ds4/loop.h): its adapter's directory and passes - {0}: none */
 } ForwardOptions;
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);

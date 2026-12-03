@@ -135,12 +135,16 @@ static bool shared(Forward *f, int l)
   const uint32_t D = g->n_embd, FF = g->expert_ff, n = f->n;
   const bool fits = n <= MM_MAX_TOKENS; /* the swiglu writes the down's x16 (ops_swiglu_x16) */
   /* the input's x16 the FFN's mix wrote (f->xf_x16; the router's and the guess's matrices, between, read F32 - or
-     write this same x16 of xf) */
+     write this same x16 of xf). a looped visit's adapter (fwd_lora: nothing on a stock one) onto w1's and w3's before
+     the SwiGLU, w2's onto the output */
   return fwd_mat2(f, L->sh_gate, fwd_dev(f, L->sh_gate), FF, b->sga, FF, L->sh_up, fwd_dev(f, L->sh_up), FF, b->sup,
                   FF, D, b->xf, D, n, f->xf_x16) &&
+         fwd_lora(f, DS4_LORA_SH_GATE, b->xf, D, NULL, n, b->sga, FF) &&
+         fwd_lora(f, DS4_LORA_SH_UP, b->xf, D, NULL, n, b->sup, FF) &&
          (fits ? ops_swiglu_x16(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, b->x16, b->overflow, NULL)
                : ops_swiglu(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, NULL)) &&
-         fwd_mat_ready(f, L->sh_down, fwd_dev(f, L->sh_down), D, FF, b->shh, FF, n, b->sye, D, fits);
+         fwd_mat_ready(f, L->sh_down, fwd_dev(f, L->sh_down), D, FF, b->shh, FF, n, b->sye, D, fits) &&
+         fwd_lora(f, DS4_LORA_SH_DOWN, b->shh, FF, NULL, n, b->sye, D);
 }
 
 /* the next layer's experts a prompt's step will pick read into the stream while this one runs (a decode's few would
@@ -152,7 +156,7 @@ static void prefetch(Forward *f, int l, uint32_t picks)
   const uint32_t E = (uint32_t)f->g->n_experts;
   if (picks < E)
     return;
-  const uint32_t next = (uint32_t)((l + 1) % f->n_layers) * E;
+  const uint32_t next = (uint32_t)(f->next % f->n_layers) * E; /* the next visit's (the loop's: maybe its core's first) */
   bool named[OPS_MAX_EXPERTS];
   if (fwd_prompt_ahead(f, l)) /* the experts the next router picks for these tokens (fwd_guess_queue's), not all */
     ahead_union(f->r_guess, f->n, FWD_GUESS_K, FWD_GUESS_K, E, named);

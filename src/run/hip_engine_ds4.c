@@ -122,7 +122,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_DS,
                              o->drafter,
                              o->no_int8,
-                             kv_tokens};
+                             kv_tokens,
+                             {o->loop, o->loop_passes, o->loop_cd,
+                              o->loop_cd_first ? DS4_LOOP_REF_FIRST : DS4_LOOP_REF_PREV}};
   if (!(e->f = forward_create_with(m->w, &fo, err)))
     return e_destroy(e), NULL;
   e->d = forward_drafter(e->f); /* (borrowed: the forward's) */
@@ -202,7 +204,8 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 
 const OsmosFamily osmos_ds4 = {
     "deepseek41",
-    OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU, /* its options (engine_impl.h) */
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU |
+        OSMOS_TAKES_LOOP, /* its options (engine_impl.h) */
     m_open,   m_close,   e_create, e_destroy,  e_identity,    e_stats,
     e_step,       e_kept,  e_block,  s_create,   s_destroy, s_reset,     s_prompt, s_rollback,
     s_reach,      s_position, s_state_bytes, s_save_to, s_load_from, s_seed,        s_draft_all, /* its drafts one sequence at a time */

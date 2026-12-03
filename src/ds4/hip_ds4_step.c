@@ -22,11 +22,11 @@ Seq *seq_create(Forward *f, char err[OSMOS_ERR])
   /* the drafter's rings made with it, whole (a drafter's seed fills them, a state's load reads them) */
   bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, kv_pages_for(f->max_ctx, KV_PAGE_TOKENS)) &&
             fwd_alloc(&s->bufs, &s->dring, (uint64_t)DRAFTER_BLOCKS * g->window * kv_row_bytes(KV_FP8, (uint32_t)hd));
-  for (int l = 0; ok && l < f->n_layers; l++)
+  for (int l = 0; ok && l < f->n_rings; l++) /* (the loop's passes' rings past the layers': no compressor of theirs) */
   {
     /* the window's keys and compressor pending rows (compressed KV & indexer keys live in f->ckv_pool / f->ik_pool) */
     ok = fwd_alloc(&s->bufs, &s->ring[l], f->slots * kv_row_bytes(KV_FP8, (uint32_t)hd));
-    if (ok && g->kv_source[l] && g->compress[l] >= 2)
+    if (ok && l < f->n_layers && g->kv_source[l] && g->compress[l] >= 2)
     {
       const uint64_t pend = FWD_PEND_ROWS(f->step, g->compress[l]);
       ok = fwd_alloc(&s->bufs, &s->pend_kvc[l], pend * hd * F) && fwd_alloc(&s->bufs, &s->pend_sc[l], pend * hd * F);
@@ -124,9 +124,9 @@ static bool layer_in(Forward *f, int l, const float *pre, int *nth, char *err)
 }
 
 /* the layer's end, the experts' output (its rows of the step's moe) back into the streams - and with them the next
-   layer's attention mixes' sums (ops_hc_post_dot: its layer_in's ops_hc_dot, one launch fewer) when nothing comes
+   visit's attention mixes' sums (ops_hc_post_dot: its layer_in's ops_hc_dot, one launch fewer) when nothing comes
    between: one sub-batch (b.hcp is the Forward's), no probe (it may stand h in), no Engram next (it changes h), not
-   the decoder's compaction (it changes the tokens) */
+   the decoder's compaction (it changes the tokens), not the loop's core's end (its entry or LoopCD changes h) */
 static bool layer_out_(Forward *f, int l, char *err);
 static bool layer_out(Forward *f, int l, char *err)
 {
@@ -139,9 +139,10 @@ static bool layer_out_(Forward *f, int l, char *err)
 {
   Scratch *b = &f->b;
   const uint32_t hc = f->g->hc, D = f->g->n_embd, n = f->n;
-  f->hcp_next = f->n_sub == 1 && !f->probe && l + 1 < f->n_layers && !f->g->engram[l + 1] && l != f->dec;
+  f->hcp_next = f->n_sub == 1 && !f->probe && f->next < f->n_layers && !f->g->engram[f->next] && l != f->dec &&
+                !fwd_loop_edge(f, l);
   const bool ok = f->hcp_next ? ops_hc_post_dot(b->moe, b->mid, b->f_post, b->f_comb, hc, D, n, b->h,
-                                                fv(f, f->w->layer[l + 1].hc_attn_fn), b->hcp, NULL)
+                                                fv(f, f->w->layer[f->next].hc_attn_fn), b->hcp, NULL)
                               : ops_hc_post(b->moe, b->mid, b->f_post, b->f_comb, hc, D, n, b->h, NULL);
   if (!ok)
     return osmos_fail(err, "a GPU call failed (the FFN's hc_post)");
@@ -341,11 +342,14 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
     leave(f, k);
   }
   (void)fwd_part(f, 0, &pt);
-  /* layer by layer, every sub-batch through it before the next: each up to the experts' input, its rows one after
-     another; the experts once for them all; then each sub-batch's end of the layer. (a sub-batch's attention reads
-     the earlier ones' keys of the layer, which its experts do not touch) */
-  for (int l = 0, nth = 0; ok && l < f->n_layers; nth += g->engram[l], l++)
+  /* visit by visit (a layer's one, or the loop's core's T: fwd_visit), every sub-batch through it before the next:
+     each up to the experts' input, its rows one after another; the experts once for them all; then each sub-batch's
+     end of the layer. (a sub-batch's attention reads the earlier ones' keys of the layer, which its experts do not
+     touch) */
+  for (int v = 0, nth = 0; ok && v < f->n_visits; v++)
   {
+    int pass;
+    const int l = fwd_visit(f, v, &pass);
     uint32_t rows = 0;
     f->tap_rows = 0; /* the layer's rows, every sub-batch's (their counts final: past dec, compacted at its end) */
     for (uint32_t k = 0; k < f->n_sub; k++)
@@ -356,7 +360,7 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
       enter(f, k);
       int at_nth = nth;
       if (f->n) /* past dec, the kept tokens: maybe none */
-        ok = layer_in(f, l, l ? f->b.f_pre : f->b.pre0, &at_nth, err);
+        ok = fwd_loop_in(f, l, pass, err) && layer_in(f, l, l ? f->b.f_pre : f->b.pre0, &at_nth, err);
       rows += f->n;
       leave(f, k);
     }
@@ -365,9 +369,10 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
     {
       enter(f, k);
       if (f->n)
-        ok = layer_out(f, l, err) && (l != f->dec || fwd_compact(f, err));
+        ok = layer_out(f, l, err) && (l != f->dec || fwd_compact(f, err)) && fwd_loop_out(f, l, pass, err);
       leave(f, k);
     }
+    nth += pass ? 0 : g->engram[l]; /* (a pass of the core's again: no Engram layer in it, loop.h's check) */
   }
   /* the head: the last block's pre mixes the streams, normed, then the vocabulary (the wanted tokens'); only the last
      sub-batch's logits survive unless probing */

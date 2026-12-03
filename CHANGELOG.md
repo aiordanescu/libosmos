@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased: the R5-A loop - DeepSeek-V4.1-Flash-1017 with a recurrent-depth adapter
+
+The DeepSeek family runs sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
+(R5-A) on the stock model: the prelude once, the core (layers 24-35) T times, the coda - the reference's schedule and
+math, jasontitus's [dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval) (MIT). Without the option, and at
+`--loop-passes 1`, every launch is the stock forward's (DESIGN.md, "the R5-A loop").
+
+- **Options:** `osmos-serve --loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]`; osmos.json's
+  `"loop": {"dir", "passes", "cd", "cd_ref"}`. `OsmosOptions` `loop`, `loop_passes`, `loop_cd`, `loop_cd_first`
+  (`OSMOS_TAKES_LOOP`: DeepSeek's alone); `ForwardOptions.loop` (`Ds4LoopOptions`).
+- **The adapter (`include/osmos/ds4/loop.h`, `src/ds4/loop.c`):** `sushi-dsv41-loop-v1` read and checked whole - every
+  tensor one role (488 of 488 on each published checkpoint), shapes from the model's geometry, the core refused where
+  a pass could not repeat it.
+- **The ops (`include/osmos/gpu/ds4_loop_ops.h`, `kernels/ds4_loop.hip`):** WorkspaceEntry, LoopCD-Hidden and the
+  low-rank delta (F32 rows or wo_a's tiled x16, grouped), each a row's sums in a fixed order.
+- **The forward (`src/ds4/hip_ds4_loop.c`, `hip_ds4_step.c`, `hip_ds4_attn.c`, `hip_ds4_ffn.c`, `hip_ds4_guess.c`,
+  `hip_ds4_seq.c`):** a step's loop over visits; the next layer `f->next` and the window ring `f->ring` (the old values
+  without a loop); a pass's own window rings saved and loaded with a sequence's state; the loop in its identity.
+- **Tests:** `tests/test_ds4_loop.c` (a small synthetic adapter mapped whole, 22 ways broken refused by name, the
+  visit order, the real checkpoints when present); `tests/gpu/test_ds4_loop_gpu.hip` (each op against `math_ops.py`
+  on the CPU at the adapter's weights, kExactRel; mutations fail; batch, in-place and zero-gate bits).
+
 ## [0.25.2]: Full-stack `minicpm5` optimization (+16–26% prefill, 254.6 tok/s S=8 drafted, 101.7 s 4×8 agents)
 
 End-to-end kernel, fusion, attention, MoE, and drafter optimization push for `minicpm5` (`MiniCPM5-15B-A2.5B-Q8_0` + DSpark) across prefill (`4K → 256K`), single- and multi-stream decode (`S=1..8`), real coding sessions, 4×8 concurrent agents, and SSD-slot throughput — while keeping all 7 other shipped packs **0-ULP bit-exact** against `v0.25.1` (`osmos1.7b`, `inkling-2-mini`, `qwen4-35b-a3b-q4`, `qwen4-35b-a3b-fp8`, `qwen38-ud-iq3_xxs`, `hy4-flash`, `osmos-evo-1017`).

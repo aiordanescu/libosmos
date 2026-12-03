@@ -201,11 +201,11 @@ static bool select_rows(Forward *f, int l, int src, char *err)
 /* a run's keys into its sequence's window, as they are (a probe's: after it may have stood the oracle's in) */
 static bool put_run(Forward *f, uint32_t i, uint32_t run, void *arg)
 {
-  const int l = *(const int *)arg;
+  (void)arg;
   const uint32_t HD = f->g->head_dim, rb = (uint32_t)kv_row_bytes(KV_FP8, HD);
   uint8_t *p = f->b.kv_p + (uint64_t)i * rb; /* rounded already (or the oracle's): each packs to itself */
   return ops_kv_pack(KV_FP8, f->b.kv + (uint64_t)i * HD, run, HD, p, NULL) &&
-         ops_put_rows(f->bs[i]->ring[l], f->slots, p, f->b.pos + i, 1, KV_FP8, HD, run, NULL);
+         ops_put_rows(f->bs[i]->ring[f->ring], f->slots, p, f->b.pos + i, 1, KV_FP8, HD, run, NULL);
 }
 
 /* every run's keys finished - normed, roped, FP8 - and into its sequence's window, its queries roped, one launch
@@ -221,7 +221,7 @@ static bool ring_runs(Forward *f, int l)
   {
     for (run = 1; i + run < n && f->bs[i + run] == f->bs[i]; run++)
       ;
-    kruns[nr++] = (OpsKvFinishRun){f->b.kv + (uint64_t)i * HD, f->b.pos + i, f->bs[i]->ring[l],
+    kruns[nr++] = (OpsKvFinishRun){f->b.kv + (uint64_t)i * HD, f->b.pos + i, f->bs[i]->ring[f->ring],
                                    f->b.q + (uint64_t)i * g->n_heads * HD, run};
   }
   return ops_kv_finish_runs(kruns, nr, HD, F(f, f->w->layer[l].kv_norm), g->rms_eps, g->rope_dim, freqs, f->slots,
@@ -237,11 +237,16 @@ bool fwd_attention(Forward *f, int l, char *err)
   const uint32_t OG = g->o_groups, OL = g->o_lora, oin = H * HD / OG, ratio = (uint32_t)g->compress[l];
   const float *freqs = ratio ? f->freqs_comp : f->freqs_win;
   /* q_a and kv on the same input, one launch on the x16 layer_in's mix left (ops_hc_pre_rms_x16; not with a probe,
-     which may have stood the oracle's x in); q_a's norm writes q_b's x16 (ops_rms_x16) */
+     which may have stood the oracle's x in); q_a's norm writes q_b's x16 (ops_rms_x16). a looped visit's adapter
+     (fwd_lora: nothing on a stock one) onto q_a's and kv's before their norms, q_b's before RoPE - the indexer reads
+     the adapted latent, as the reference's */
   bool ok = fwd_mat2(f, L->q_a, fwd_dev(f, L->q_a), QL, b->qa, QL, L->kv, fwd_dev(f, L->kv), HD, b->kv, HD, D, b->x, D,
                      n, !f->probe) &&
+            fwd_lora(f, DS4_LORA_Q_A, b->x, D, NULL, n, b->qa, QL) &&
+            fwd_lora(f, DS4_LORA_KV, b->x, D, NULL, n, b->kv, HD) &&
             ops_rms_x16(b->qa, QL, QL, F(f, L->q_a_norm), g->rms_eps, n, b->qa, QL, b->x16, b->overflow, NULL) &&
             fwd_mat_ready(f, L->q_b, fwd_dev(f, L->q_b), H * HD, QL, b->qa, QL, n, b->q, H * HD, true) &&
+            fwd_lora(f, DS4_LORA_Q_B, b->qa, QL, NULL, n, b->q, H * HD) &&
             (!f->probe || ops_rope(b->q, H, HD, RD, H * HD, freqs, b->pos, false, n, NULL));
   /* every token's keys finished and into its sequence's window before any attends (a later one of a sequence reads
      an earlier's), its queries roped: one launch a run; with a probe the steps apart, the keys probed (or stood in)
@@ -288,7 +293,7 @@ bool fwd_attention(Forward *f, int l, char *err)
     const int32_t floor = f->dec >= 0 && l > f->dec ? f->bs[i]->dec_from : 0;
     asteps[n_asteps++] = (AttnStep){.q = b->q + (uint64_t)i * H * HD, .n_tok = run, .pos = b->pos + i,
                                     .sink = F(f, L->sinks), .out = b->o + (uint64_t)i * H * HD,
-                                    .keys = {.k = f->bs[i]->ring[l], .v = f->bs[i]->ring[l], .rows = ckv,
+                                    .keys = {.k = f->bs[i]->ring[f->ring], .v = f->bs[i]->ring[f->ring], .rows = ckv,
                                              .k_wide = false, .rows_wide = false, .floor = floor,
                                              .sel = ckv ? b->sel + (uint64_t)i * OPS_MAX_SELECT : NULL,
                                              .npick = ckv ? b->n_sel + i : NULL, .stride = ckv ? OPS_MAX_SELECT : 0,
@@ -313,7 +318,7 @@ bool fwd_attention(Forward *f, int l, char *err)
                                  NULL);
         ckv = (const uint8_t *)b->ckv_f, fmt = KV_F32;
       }
-      const void *ring = f->bs[i]->ring[l];
+      const void *ring = f->bs[i]->ring[f->ring];
       uint32_t rfmt = KV_FP8;
       if ((uint64_t)run * g->window > f->slots)
       {
@@ -342,7 +347,10 @@ bool fwd_attention(Forward *f, int l, char *err)
   ok = mm_x16_attn(b->o, H * HD, n, H * HD, HD, RD, freqs, b->pos, b->x16, b->overflow, NULL) &&
        mm_group(fwd_type(f, L->out_a), f->oa_tab + (size_t)l * OG, b->oa_cnt, OG, n, OL, oin, b->x16, f->oa_xoff,
                 H * HD, b->oa, f->oa_yoff, OG * OL, NULL);
-  ok = ok && fwd_mat(f, L->out_b, fwd_dev(f, L->out_b), D, OG * OL, b->oa, OG * OL, n, b->y, D);
+  /* a looped visit's wo_a adapter on the groups' x16 (wo_a's own input), its wo_b one on their outputs */
+  ok = ok && fwd_lora(f, DS4_LORA_O_A, NULL, 0, b->x16, n, b->oa, OG * OL) &&
+       fwd_mat(f, L->out_b, fwd_dev(f, L->out_b), D, OG * OL, b->oa, OG * OL, n, b->y, D) &&
+       fwd_lora(f, DS4_LORA_O_B, b->oa, OG * OL, NULL, n, b->y, D);
   if (!ok)
     return osmos_fail(err, "a GPU call failed (the attention's output)");
   fwd_probe(f, "attn_out", l, f->at, b->y, n * D, false);
