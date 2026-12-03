@@ -173,9 +173,11 @@ def _npu(tar, out):
     os.rename(tmp, out)
 
 
-def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None):
+def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None, loop=None):
     """the pack's folder made; the path of its osmos.json. npu: its NPU kernels unpacked and named (0.7.0). ctx: the
-    context length (--ctx, 0.7.3) in place of the pack's max_context - osmos.json's, so osmos-api and rig's row agree"""
+    context length (--ctx, 0.7.3) in place of the pack's max_context - osmos.json's, so osmos-api and rig's row agree.
+    loop: {checkpoint, passes, cd} (--loop; each or None for the pack's own): the R5-A adapter's checkpoint laid out under
+    <pack>/loop/ and osmos.json's loop object naming it"""
     pack = m["packs"][pid]
     out = os.path.join(models, pid)
     os.makedirs(out, exist_ok=True)
@@ -223,6 +225,18 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         src, _ = _resolve(m, pack["npu"], have, trust_size, fetch, found)
         cfg["npu"] = os.path.join(out, "npu")
         _npu(src, cfg["npu"])
+    if loop is not None:
+        try:
+            _, c, passes, cd = manifest.loop_choice(m, pack, loop)
+        except manifest.ManifestError as x:
+            raise LayoutError(f"pack {pid}: {x}")
+        d = os.path.join(out, "loop")
+        for fid in c["files"]:  # (the checkpoint's own tree: loop.json, entry.safetensors, core/, coda/)
+            src, _ = _resolve(m, fid, have, trust_size, fetch, found)
+            dst = os.path.join(d, m["files"][fid]["path"][len(c["root"]):])
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            _link(src, dst)
+        cfg["loop"] = {"dir": d, "passes": passes, "cd": cd}
     cfg.update(pack["settings"])
     if ctx:
         cfg["max_context"] = ctx

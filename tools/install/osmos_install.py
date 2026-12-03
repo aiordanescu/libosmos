@@ -3,14 +3,15 @@
 
     tools/install/osmos_install.py --list
     tools/install/osmos_install.py ud-iq1_s [ud-iq1_m] [--models DIR] [--have DIR ...] [--trust-size]
-                                   [--abliterated] [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
+                                   [--abliterated] [--loop [CHECKPOINT] [--loop-passes T] [--loop-cd OMEGA]]
+                                   [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
     tools/install/osmos_install.py --doctor [--models DIR]
 
 the packs and their files: packs.json beside this (every file pinned to a commit and its SHA-256). each file taken
 from the user's own (--have: any file of its bytes and hash under those directories, renamed or not) or downloaded
 at its commit and checked; the engine built from this checkout; each pack laid out under --models (its shards, the
 Engram table as its slot, the picks, the drafter - DSpark's directory, or Qwen's MTP head - the overlay if
---abliterated, osmos.json). then --rig registers it
+--abliterated, the R5-A loop adapter if --loop, osmos.json). then --rig registers it
 in rig (~/.rig: a row rig launches, the default model only when asked; rig itself installed first when it is
 not here - its install.sh at the manifest's pinned release, checked by SHA-256), --serve starts osmos-api. design: DESIGN.md,
 "the installer"."""
@@ -90,7 +91,7 @@ def inputs(m, fid, made=lambda fid: False):
     return [d["patch"], d["key"]] + d["model"]
 
 
-def needed(m, pids, abliterated, made=lambda fid: False):
+def needed(m, pids, abliterated, made=lambda fid: False, loop=None):
     ids = []
     for pid in pids:
         p = m["packs"][pid]
@@ -102,6 +103,8 @@ def needed(m, pids, abliterated, made=lambda fid: False):
         ids += [p["lsa"]] if p.get("lsa") else []
         if abliterated and p.get("overlay"):
             ids += inputs(m, p["overlay"])
+        if loop is not None:
+            ids += manifest.loop_choice(m, p, loop)[1]["files"]
     return list(dict.fromkeys(ids))
 
 
@@ -165,6 +168,49 @@ def ctx_length(v):
     return n
 
 
+def loop_passes(v):
+    """--loop-passes: the core's passes, a whole count within manifest.LOOP_PASSES (1: the stock model's bits)"""
+    lo, hi = manifest.LOOP_PASSES
+    try:
+        n = int(v)
+    except ValueError:
+        n = 0
+    if not lo <= n <= hi:
+        raise argparse.ArgumentTypeError(f"{v}: a whole count of passes from {lo} to {hi} (1: the stock model)")
+    return n
+
+
+def loop_cd(v):
+    """--loop-cd: LoopCD-Hidden's omega, a finite number (0: off)"""
+    try:
+        x = float(v)
+    except ValueError:
+        x = float("nan")
+    if not abs(x) < 1e6:
+        raise argparse.ArgumentTypeError(f"{v}: a number (LoopCD-Hidden's omega; 0 off)")
+    return x
+
+
+def loop_ask(m, a):
+    """--loop's request ({checkpoint, passes, cd}, each or None for the pack's own), or None without --loop - refused
+    before anything is fetched: a pack with no loop, a checkpoint it has not, a loop the release --rig builds lacks"""
+    if a.loop is None:
+        if a.loop_passes is not None or a.loop_cd is not None:
+            raise SystemExit("--loop-passes and --loop-cd are nothing without --loop")
+        return None
+    want = {"checkpoint": a.loop or None, "passes": a.loop_passes, "cd": a.loop_cd}
+    for pid in a.packs:
+        try:
+            manifest.loop_choice(m, m["packs"][pid], want)
+        except manifest.ManifestError as x:
+            raise SystemExit(f"--loop {pid}: {x}")
+        since = m["loops"][m["packs"][pid]["loop"]]["since"]
+        if a.rig and not a.rig_dev and tuple(map(int, own_version().split("."))) < tuple(map(int, since.split("."))):
+            raise SystemExit(f"--loop --rig {pid}: osmos {since} is the first release that runs the loop (this is "
+                             f"{own_version()}); --rig-dev registers this checkout's own")
+    return want
+
+
 def parser():
     ap = argparse.ArgumentParser(description="osmos-install: a pack from a stock Strix Halo, or from files you have")
     ap.add_argument("packs", nargs="*")
@@ -176,6 +222,14 @@ def parser():
     ap.add_argument("--trust-size", action="store_true",
                     help="take your large files by bytes alone (small ones are hashed still)")
     ap.add_argument("--abliterated", action="store_true", help="the abliteration overlay (huihui-ai), opt-in")
+    ap.add_argument("--loop", nargs="?", const="", default=None, metavar="CHECKPOINT",
+                    help="DeepSeek-V4.1's R5-A loop adapter (opt-in: ~140 MB): its checkpoint fetched and osmos.json's "
+                         "loop set - r5a-000250, T 2, LoopCD omega 0.3 by default (low-bit bases), or r5a-000300 "
+                         "(full precision: omega 0)")
+    ap.add_argument("--loop-passes", type=loop_passes, default=None, metavar="T",
+                    help="--loop's passes of the core, 1 to 8 (the checkpoint's own by default: 2)")
+    ap.add_argument("--loop-cd", type=loop_cd, default=None, metavar="OMEGA",
+                    help="--loop's LoopCD-Hidden omega (the checkpoint's own by default; 0 off)")
     ap.add_argument("--npu", action="store_true",
                     help="the NPU beside the GPU for prompts (0.7.0, opt-in): its kernels fetched, osmos built with it")
     ap.add_argument("--ctx", type=ctx_length, default=None,
@@ -294,12 +348,16 @@ def run():
                 qd = p["quality"]
                 print(f"{'':12s} quality: KL {qd.get('wiki_kld', '-')} on Wiki text, {qd.get('agent_kld', '-')} on agent "
                       f"traces (0 the model's own weights; lower is closer)")
+            if p.get("loop"):  # (the R5-A adapter, opt-in)
+                ck = m["loops"][p["loop"]]["checkpoints"]
+                print(f"{'':12s} --loop: the R5-A adapter, T 2 ({' | '.join(ck)})")
         return 0
     for pid in a.packs:
         if pid not in m["packs"]:
             raise SystemExit(f"no pack {pid!r}: --list names them")
     if a.rig:
         rig_rooms(m, a.packs, a.ctx)
+    loop = loop_ask(m, a)
     print("the machine:")
     if not (check(host.gpu()) & check(host.gpu_memory(gpu_need(m, a.packs)))):
         raise SystemExit("not a machine osmos runs on as it is: the lines above say why")
@@ -311,9 +369,12 @@ def run():
                 raise SystemExit(f"--npu: pack {pid} has no NPU kernels (the GPU alone runs it)")
     print("the files:")
     made = lambda fid: layout.made(m, fid, a.models, a.have, a.trust_size)  # noqa: E731
-    ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made) +
+    ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made, loop) +
                              ([m["packs"][p]["npu"] for p in a.packs] if a.npu else [])))
     found, fetch_ids = plan(m, ids, a.have, a.trust_size)
+    for pid in a.packs if loop is not None else []:
+        ck, _, passes, cd = manifest.loop_choice(m, m["packs"][pid], loop)
+        print(f"  loop   {pid}: {ck}, {passes} passes, LoopCD omega {cd:g}")
     if not check(host.disk(a.models, fetch_bytes(m, fetch_ids, a.models))):
         raise SystemExit("not enough disk")
     if not check(host.tools(bool(fetch_ids), not a.no_build)):
@@ -328,7 +389,7 @@ def run():
     cfgs = []
     for pid in a.packs:
         print(f"the pack {pid}:")
-        cfgs.append(layout.lay(m, pid, a.models, a.have, a.trust_size, a.abliterated, get, found, npu=a.npu, ctx=a.ctx))
+        cfgs.append(layout.lay(m, pid, a.models, a.have, a.trust_size, a.abliterated, get, found, npu=a.npu, ctx=a.ctx, loop=loop))
         print(f"  {cfgs[-1]}")
     if a.rig:
         print("rig:")
