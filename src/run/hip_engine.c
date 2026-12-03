@@ -112,6 +112,8 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
       {o->kv_q8, OSMOS_TAKES_KV_Q8, "kv_q8 (Inkling's)"},
       {o->profile, OSMOS_TAKES_PROFILE, "profile (Inkling's)"},
       {o->rope_stages != NULL, OSMOS_TAKES_ROPE_STAGES, "rope_stages (osmos1.7b's)"},
+      {o->loop != NULL || o->loop_passes || o->loop_cd != 0.0f || o->loop_cd_first, OSMOS_TAKES_LOOP,
+       "loop (DeepSeek-V4.1's R5-A adapter)"},
   };
   for (size_t i = 0; i < sizeof opt / sizeof *opt; i++)
     if (opt[i].set && !(f->takes & opt[i].bit))

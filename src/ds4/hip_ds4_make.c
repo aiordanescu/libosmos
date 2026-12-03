@@ -151,7 +151,7 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
                                const uint64_t *picks, char err[OSMOS_ERR])
 {
   const ForwardOptions o = {n_layers, max_ctx, budget, picks, FORWARD_MAX_TOKENS, false, false, 0, 0, 0, NULL,
-                            false, 0, NULL, NULL, 0, NULL, false, 0};
+                            false, 0, NULL, NULL, 0, NULL, false, 0, {NULL, 0, 0.0f, DS4_LOOP_REF_PREV}};
   return forward_create_with(w, &o, err);
 }
 
@@ -175,7 +175,7 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
   f->ledger = o->ledger, f->bufs.ledger = o->ledger;
-  f->w = w, f->g = &w->geo, f->n_layers = n_layers, f->max_ctx = max_ctx, f->no_guess = o->no_guess, f->budget = budget;
+  f->w = w, f->g = &w->geo, f->n_layers = n_layers, f->n_visits = f->n_rings = n_layers, f->max_ctx = max_ctx, f->no_guess = o->no_guess, f->budget = budget;
   f->ahead_limit = o->ahead_limit, f->logit_rows = o->logit_rows;
   f->ram_kept = o->fill_set ? o->fill : FIT_RAM_FREE;
   if (max_tokens < FWD_MAX_BATCH) /* a small step's server: every buffer of a step at its size (DESIGN.md) */
@@ -282,6 +282,7 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   }
   /* made whole (ForwardOptions'): the lane and the drafter, then the experts in what the whole build's budget leaves
      past them, then the NPU (it maps the experts' host slots) */
+  ok = ok && fwd_loop_make(f, &o->loop, err); /* (the R5-A loop's adapter: before the experts take what is left) */
   ok = ok && fwd_lane_make(f, o->cpu_threads, o->cpu_cores, err);
   if (ok)
     f->lane = o->lane;
@@ -328,6 +329,7 @@ void forward_destroy(Forward *f)
   }
   (void)hipDeviceSynchronize(); /* a failed step's kernels done: what is freed or unlocked, the GPU is past */
   fwd_drafter_destroy(f->drafter); /* first: it borrows the forward (its taps, its head) */
+  fwd_loop_destroy(f);
   for (int r = 0; r <= OPS_MAX_RATIO; r++)
     attn_core_destroy(f->latent[r]);
   kv_pool_destroy(f->kv_pool);
