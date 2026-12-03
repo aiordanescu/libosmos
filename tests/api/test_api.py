@@ -1469,6 +1469,28 @@ class Npu(Served, unittest.TestCase):
         self.refused({"npu_share": 0.15}, "npu_share")
 
 
+class Loop(Served, unittest.TestCase):
+    """osmos.json's loop (DeepSeek-V4.1's R5-A adapter): osmos-serve's --loop, --loop-passes, --loop-cd and
+    --loop-cd-ref; dir and passes needed, cd a number (0: not passed), cd_ref prev or first, another key refused"""
+    settings = {"loop": {"dir": "/models/looped-dsv41/checkpoints/r5a-000250", "passes": 2, "cd": 0.3,
+                         "cd_ref": "first"}}
+
+    def test_0_passed_on(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertEqual(argv[argv.index("--loop") + 1], "/models/looped-dsv41/checkpoints/r5a-000250")
+        self.assertEqual(argv[argv.index("--loop-passes") + 1], "2")
+        self.assertEqual(float(argv[argv.index("--loop-cd") + 1]), 0.3)
+        self.assertEqual(argv[argv.index("--loop-cd-ref") + 1], "first")
+
+    def test_1_refused(self):
+        for bad in ({"passes": 2}, {"dir": "/x"}, {"dir": "/x", "passes": 0}, {"dir": "/x", "passes": "2"},
+                    {"dir": "/x", "passes": 2, "cd": "0.3"}, {"dir": "/x", "passes": 2, "cd_ref": "last"},
+                    {"dir": "/x", "passes": 2, "depth": 3}):
+            Npu.refused(self, {"loop": bad}, "loop")
+        Npu.refused(self, {"loop": "/x"}, "loop")
+
+
 class FillZero(Fill):
     settings = {"fill_gib": 0}
 
