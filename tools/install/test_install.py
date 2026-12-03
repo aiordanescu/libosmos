@@ -349,6 +349,15 @@ class Fetch(unittest.TestCase):
             os.remove(os.path.join(os.path.dirname(part), "big.gguf"))
             self.assertEqual(open(self.run_fetch(d, self.Server(self.BODY, honour=False)), "rb").read(), self.BODY)
 
+    def test_nested_path(self):
+        """a file under a folder (engram/...gguf_file): its parent made, as the hub's CLI does for a smaller one"""
+        import fetch
+        with tempfile.TemporaryDirectory() as d:
+            e = dict(self.entry(), path="engram/big.gguf_file")
+            p = self.run_fetch(d, self.Server(self.BODY), e)
+            self.assertEqual(p, os.path.join(fetch.cache(d, e), "engram", "big.gguf_file"))
+            self.assertEqual(open(p, "rb").read(), self.BODY)
+
     def test_short_and_wrong_refused(self):
         import fetch
         with tempfile.TemporaryDirectory() as d:
