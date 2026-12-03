@@ -7939,16 +7939,8 @@ precision (omega 0). The checkpoint is laid out as its own tree under `<pack>/lo
 `"loop": {"dir", "passes", "cd"}`; a run without `--loop` writes osmos.json without it. `--loop --rig` is refused until
 the release rig builds is one that runs the loop (`loops.<id>.since`); `--rig-dev` registers this checkout's own.
 
-**stage 2: on the model (planned, not run)** - the full model on strix, one at a time (nothing else loaded):
-
-1. **T = 1 is stock, bit for bit**: `osmos-serve` on the osmos-evo-1017 pack, greedy, 3 prompts (one past 2,048
-   tokens: several sub-batches, and the decoder skip) x 256 tokens - once without `--loop`, once with `--loop
-   <r5a-000250> --loop-passes 1`: every token id and every logit row's bits the same (`forward_logits` dumped), and
-   `forward_identity` the same. `test_forward_gpu`, `test_batch_gpu`, `test_engine_state_gpu` unchanged with no loop.
-2. **T = 2 sane**: `--loop-passes 2` with omega 0 and 0.3 (prev), on the same prompts: output coherent (no
-   repetition collapse, answers on topic), the logits' KL against T = 1 small and finite, no overflow flag; a
-   zero-gated adapter (entries and LoRA b zeroed: the reference's Gate 0) gives T = 1's tokens exactly; a state saved
-   mid-decode and loaded gives the same continuation; batched (`--parallel 4`) the same bits as alone.
-3. **speed**: `tools/serve/decode_bench.py` and `throughput_bench.py` at T = 1, 2 (omega 0.3) and 3: decode and prompt
-   tok/s - T = 2 adds 12 of 40 layers' reads, so ~0.75x of stock decode is the expectation to check; then
-   `DS4_PROFILE=1` for where it goes.
+**status on the model**: the loop runs on the real model on a Strix Halo (Ryzen AI Max+ 395, 128 GB) with the
+`osmos-evo-1017` pack, T = 2, checkpoint `r5a-000250`, LoopCD omega 0.3, and gives coherent output. coming soon:
+drafter + loop (currently refused, above); benchmarks and evals; the on-model checks - T = 1 bit-exact against no
+`--loop` (token ids, logit bits, `forward_identity`), a zero-gated adapter giving T = 1's tokens, a saved-and-loaded
+state's continuation, batched against alone, and decode / prompt speed at T = 1, 2 and 3.

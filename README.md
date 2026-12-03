@@ -1,5 +1,25 @@
 # libosmos
 
+> **This fork ([aiordanescu/libosmos](https://github.com/aiordanescu/libosmos), branch `r5a-loop`) adds the R5-A loop**
+> to the DeepSeek family: sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
+> recurrent-depth adapter run on the stock DeepSeek-V4.1-Flash-1017 (core layers 24-35 run T times, rank-16 LoRA,
+> optional LoopCD-Hidden), following jasontitus's [dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval)
+> reference math. Upstream: [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos).
+>
+> **Use it:**
+> ```sh
+> python3 tools/install/osmos_install.py osmos-evo-1017 --loop --serve   # r5a-000250, T 2, omega 0.3 by default
+> # or by hand:
+> bin/osmos-serve ... --loop <pack>/loop --loop-passes 2 --loop-cd 0.3 [--loop-cd-ref prev|first]
+> ```
+> osmos.json takes the same as `"loop": {"dir", "passes", "cd", "cd_ref"}`; without `--loop` the engine is upstream's.
+>
+> **Status:** the R5-A loop runs on the real model on a Strix Halo (Ryzen AI Max+ 395, 128 GB) with the
+> `osmos-evo-1017` pack, T = 2, checkpoint `r5a-000250`, LoopCD omega 0.3, and gives coherent output. Drafter + loop:
+> coming soon (currently refused). Benchmarks, evals and the on-model T = 1 bit-exact check: coming soon.
+>
+> Also on this fork: `fix/engram-dir` (the installer makes a fetched file's parent folder before a direct download).
+
 **A unified-memory local AI inference engine, currently shipping for AMD Strix Halo.**
 
 Run frontier-class models locally on a single 128 GB machine — from a **768B DeepSeek-V4.1-Flash** and **220B Hy4-flash** to **177B Qwen3.8**, **Inkling-2**, and **osmos1.7b** — at **256K–1M context**, even with multiple coding agents running at once.
@@ -295,7 +315,7 @@ Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine er
 - **Shared expert cache (the membrane):** dense weights stay in GPU memory while routed experts share one LRU cache auto-sized to available RAM (leaving 8 GiB free via `--fill`). Calibration preloads hot experts; misses stream via `O_DIRECT` into registered host memory scheduled by [libevt](https://github.com/mrsirg97-rgb/libevt), with separate prompt read pools so prefills never evict decode's hot experts.
 - **Bit-exact unified int8 decode (`kernels/q8.h`, `kernels/lane.h`):** every MoE family decodes routed experts at any batch size through one int8 `v_dot4` kernel with fixed-order scaling (identical bits on GPU and AVX-512 CPU lane). Dense matmuls run on matrix cores with f16 activations and F32 sums.
 - **Batched multi-lane serving & drafting:** `osmos-serve --parallel N` batches active lanes through paged `attn_core_run_many` and per-family multi-run kernels. Ink2, Hy4, and DS4 draft all active lanes in one batched pass (`oseq_draft_all`) with deterministic confidence-ranked draft allocation (`draft_rank_alloc`).
-- **The R5-A loop (DeepSeek-V4.1-Flash-1017, `--loop <dir> --loop-passes T`):** a recurrent-depth adapter run on the stock model - the core layers 24-35 T times through a WorkspaceEntry, rank-16 F32 LoRA on the looped core and the coda, each pass its own window cache, optional LoopCD-Hidden (`--loop-cd 0.3`); `T = 1` is the stock forward bit for bit (DESIGN.md, "the R5-A loop").
+- **The R5-A loop (DeepSeek-V4.1-Flash-1017, `--loop <dir> --loop-passes T`):** a recurrent-depth adapter run on the stock model - the core layers 24-35 T times through a WorkspaceEntry, rank-16 F32 LoRA on the looped core and the coda, each pass its own window cache, optional LoopCD-Hidden (`--loop-cd 0.3`); `T = 1` is designed to be the stock forward bit for bit, on-model check coming soon (DESIGN.md, "the R5-A loop").
 - **Compact caches & exact rollback:** FP8/FP4 MLA caches (DeepSeek: ~0.9 KB/token), Q8_0 MLA (Hy4: ~11 KB/token), Q8_0 KV (Qwen: ~7.7 GiB/512K; Mini: ~17 GiB/1M), Q4_0 KV + LSA maps (`osmos1.7b`), with exact state rollback for rejected drafts (including DeltaNet recurrence and conv tails).
 
 See [DESIGN.md](DESIGN.md) for every measurement, kernel derivation, and reverted experiment, and [CHANGELOG.md](CHANGELOG.md) for release notes.

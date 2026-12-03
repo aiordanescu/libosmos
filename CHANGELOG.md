@@ -7,6 +7,10 @@ The DeepSeek family runs sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://
 math, jasontitus's [dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval) (MIT). Without the option, and at
 `--loop-passes 1`, every launch is the stock forward's (DESIGN.md, "the R5-A loop").
 
+**Status:** the R5-A loop runs on the real model on a Strix Halo (Ryzen AI Max+ 395, 128 GB) with the
+`osmos-evo-1017` pack, T = 2, checkpoint `r5a-000250`, LoopCD omega 0.3, and gives coherent output. Drafter + loop:
+coming soon (currently refused). Benchmarks, evals and the on-model T = 1 bit-exact check: coming soon.
+
 - **Options:** `osmos-serve --loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]`; osmos.json's
   `"loop": {"dir", "passes", "cd", "cd_ref"}`. `OsmosOptions` `loop`, `loop_passes`, `loop_cd`, `loop_cd_first`
   (`OSMOS_TAKES_LOOP`: DeepSeek's alone); `ForwardOptions.loop` (`Ds4LoopOptions`).
@@ -21,6 +25,9 @@ math, jasontitus's [dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-ev
 - **Tests:** `tests/test_ds4_loop.c` (a small synthetic adapter mapped whole, 22 ways broken refused by name, the
   visit order, the real checkpoints when present); `tests/gpu/test_ds4_loop_gpu.hip` (each op against `math_ops.py`
   on the CPU at the adapter's weights, kExactRel; mutations fail; batch, in-place and zero-gate bits).
+- **Installer:** `osmos_install.py osmos-evo-1017 --loop [r5a-000250|r5a-000300] [--loop-passes T] [--loop-cd omega]`
+  fetches the adapter (~141 MB, pinned by SHA-256) and writes osmos.json's `loop`; a fetched file's parent folder is
+  made before a direct download writes it.
 
 ## [0.22.1]: `GET /v1/models` reports what a pack serves: quantization, bits a weight, pack, file type, Engram table
 
