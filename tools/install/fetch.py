@@ -40,7 +40,7 @@ def on_disk(models, entry):
 
 
 def _asset(entry, d, p):
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(os.path.dirname(p), exist_ok=True)   # (a path under a folder: engram/...)
     url = f"{RELEASES}/{entry['release']}/{entry['path']}"
     print(f"  fetching {url} ({entry['bytes'] / 1e6:.1f} MB)", flush=True)
     try:
@@ -53,7 +53,7 @@ def _asset(entry, d, p):
 
 def _direct(entry, d, p, opener=None):
     """the file over HTTPS at its revision into p, a run's .part resumed (a Range from its size)"""
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(os.path.dirname(p), exist_ok=True)   # (a path under a folder: engram/...)
     url = f"{HUB}/{entry['repo']}/resolve/{entry['revision']}/{entry['path']}"
     part = p + ".part"
     have = os.path.getsize(part) if os.path.exists(part) else 0
