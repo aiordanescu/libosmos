@@ -8620,27 +8620,53 @@ same again for LoopCD's reference when omega is not 0, and 12 window rings a seq
 step). taken before the experts' budget, as the drafter's is.
 
 **options**: `osmos-serve --loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]`; osmos.json
-`"loop": {"dir": ..., "passes": T, "cd": omega, "cd_ref": "prev"|"first"}`. the reference's recommendation for a
-low-bit base: `checkpoints/r5a-000250`, T 2, omega 0.3.
+`"loop": {"dir": ..., "passes": T, "cd": omega, "cd_ref": "prev"|"first"}`. the adapter card recommends
+`checkpoints/r5a-000250`, T 2, omega 0.3 for a low-bit base - tuned on sushi's STQ-1.75bpw packs; on osmos-evo-1017
+it degrades into word salad (below), so the default here is `r5a-000300`, T 2, omega 0 (the card's full-precision
+recipe).
 
 **the installer**: `osmos_install.py osmos-evo-1017 --loop [r5a-000250|r5a-000300] [--loop-passes T] [--loop-cd omega]`
 (opt-in, ~141 MB). `packs.json` pins the adapter's two checkpoints file by file (`sliderforthewin/Looped-DeepSeek-V4.1-Flash`
 at commit fd4a694, SHA-256s the Hub's and `SHA256SUMS`'s); a pack names its `loop`, the manifest's `loops` give each
-checkpoint's files, passes and omega - r5a-000250, T 2, omega 0.3 by default (the low-bit bases), r5a-000300 for full
-precision (omega 0). The checkpoint is laid out as its own tree under `<pack>/loop/` and osmos.json gets
+checkpoint's files, passes and omega - r5a-000300, T 2, omega 0 by default; r5a-000250, T 2, omega 0.3 on request
+(the card's STQ recipe). The checkpoint is laid out as its own tree under `<pack>/loop/` and osmos.json gets
 `"loop": {"dir", "passes", "cd"}`; a run without `--loop` writes osmos.json without it. `--loop --rig` is refused until
 the release rig builds is one that runs the loop (`loops.<id>.since`); `--rig-dev` registers this checkout's own.
 
-**stage 2: on the model (planned, not run)** - the full model on strix, one at a time (nothing else loaded):
+**stage 2: on the model** (Strix Halo gfx1151, 128 GB; the osmos-evo-1017 pack; drafter off; one model loaded;
+`osmos-api` with `reasoning_effort: "high"`; the code before its rebase onto 0.22.2, which changed only the installer):
 
-1. **T = 1 is stock, bit for bit**: `osmos-serve` on the osmos-evo-1017 pack, greedy, 3 prompts (one past 2,048
-   tokens: several sub-batches, and the decoder skip) x 256 tokens - once without `--loop`, once with `--loop
-   <r5a-000250> --loop-passes 1`: every token id and every logit row's bits the same (`forward_logits` dumped), and
-   `forward_identity` the same. `test_forward_gpu`, `test_batch_gpu`, `test_engine_state_gpu` unchanged with no loop.
-2. **T = 2 sane**: `--loop-passes 2` with omega 0 and 0.3 (prev), on the same prompts: output coherent (no
-   repetition collapse, answers on topic), the logits' KL against T = 1 small and finite, no overflow flag; a
-   zero-gated adapter (entries and LoRA b zeroed: the reference's Gate 0) gives T = 1's tokens exactly; a state saved
-   mid-decode and loaded gives the same continuation; batched (`--parallel 4`) the same bits as alone.
-3. **speed**: `tools/serve/decode_bench.py` and `throughput_bench.py` at T = 1, 2 (omega 0.3) and 3: decode and prompt
-   tok/s - T = 2 adds 12 of 40 layers' reads, so ~0.75x of stock decode is the expectation to check; then
-   `DS4_PROFILE=1` for where it goes.
+- `test_ds4_loop_gpu` on the GPU: every op the same bits in place, alone and batched, and against `math_ops.py` as
+  above.
+- **gate 0, the reference's**: an adapter copy with the entry's `gs`/`gm` and every `lora_b` zeroed (so the entry is
+  the anchor and every delta 0), T = 2, temperature 0, 1,500 tokens: the token ids T = 1's (`--loop-passes 1`) one for
+  one (8,031 characters, past 512 rows). the per-pass rings, positions, the ring's wrap past 128, the indexer's re-run,
+  the entry's short circuit and the visit schedule do not move a token when the adapter adds nothing.
+- prompts of 1.2K, 6K and 20K tokens, and a 3-turn chat on held sequences, at T = 2: coherent, so not a cache,
+  position or prefix-reuse edge.
+- **checkpoints at T = 2, omega 0** (an essay at temperature 1.0, seeds 3, 4, 5, 800 tokens; "How many ways are there
+  to tile a 3x8 rectangle with 2x1 dominoes? Work it out carefully and give the final number." at temperature 0, 3,000
+  tokens; one run each):
+
+  | | essays | the domino prompt (answer 153) |
+  |---|---|---|
+  | T = 1 | clean | 153, 2,981 completion tokens (7,249 reasoning characters) |
+  | r5a-000300 | clean | 153, 2,271 completion tokens (5,745): -24% |
+  | r5a-000225 | one odd seam in seed 3's reasoning | 153, but the answer ran into the 3,000-token cap |
+  | r5a-000250 | seed 3's reasoning drifts into made-up facts | not finished (the run was stopped) |
+
+- **r5a-000250 with omega 0.3** (the card's STQ recipe; this branch's first default): an essay at temperature 1.0,
+  seed 3, turns to word salad within ~150 tokens, the same bits on a rerun; seed 4 is clean. with omega 0, or with the
+  core and coda `lora_b` zeroed, both are clean: the salad needs the LoRA and LoopCD together. every LoRA site, the
+  entry, LoopCD and the indexer's selection were checked against the vLLM plugin, the trainer
+  (`jasontitus/mlx-stq-trainer`) and [beamivalice/sushi#280](https://github.com/beamivalice/sushi/pull/280): the same
+  semantics. the card tuned that pair on another quantization (STQ 1.75 bpw); osmos-evo-1017 is IQ2_XXS / Q2_K experts with
+  Q5_K attention. why it breaks here was not found.
+
+**not measured**: T = 1 against no `--loop`, bit for bit, on the model (the argument: the adapter is dropped, `f->loop`
+NULL, the same launches); the fingerprint tests (`test_lane_gpu`, `test_drafter_gpu`, `test_model_gpu`, `test_batch_gpu`,
+`test_longctx_gpu`) and `make gpu-tests` on this code; a saved-and-loaded state's continuation and `--parallel 4` bits
+at T = 2; KL against T = 1; speed (decode and prompt tok/s at T = 1, 2, 3 - T = 2 adds 12 of 40 layers' reads, so ~0.75x
+of stock decode is the expectation, unchecked); any eval past the prompts above. one prompt at temperature 0 (the essay)
+reasons without closing at T = 2 ("Final. Ok. Let's write." to the token limit); whether T = 1 does the same on it is
+not checked. LoopCD applies to every row here; sushi applies it only to thinking requests.
