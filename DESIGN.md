@@ -8722,6 +8722,14 @@ step). taken before the experts' budget, as the drafter's is.
 `"loop": {"dir": ..., "passes": T, "cd": omega, "cd_ref": "prev"|"first"}`. the reference's recommendation for a
 low-bit base: `checkpoints/r5a-000250`, T 2, omega 0.3.
 
+**the installer**: `osmos_install.py osmos-evo-1017 --loop [r5a-000250|r5a-000300] [--loop-passes T] [--loop-cd omega]`
+(opt-in, ~141 MB). `packs.json` pins the adapter's two checkpoints file by file (`sliderforthewin/Looped-DeepSeek-V4.1-Flash`
+at commit fd4a694, SHA-256s the Hub's and `SHA256SUMS`'s); a pack names its `loop`, the manifest's `loops` give each
+checkpoint's files, passes and omega - r5a-000250, T 2, omega 0.3 by default (the low-bit bases), r5a-000300 for full
+precision (omega 0). The checkpoint is laid out as its own tree under `<pack>/loop/` and osmos.json gets
+`"loop": {"dir", "passes", "cd"}`; a run without `--loop` writes osmos.json without it. `--loop --rig` is refused until
+the release rig builds is one that runs the loop (`loops.<id>.since`); `--rig-dev` registers this checkout's own.
+
 **stage 2: on the model (planned, not run)** - the full model on strix, one at a time (nothing else loaded):
 
 1. **T = 1 is stock, bit for bit**: `osmos-serve` on the osmos-evo-1017 pack, greedy, 3 prompts (one past 2,048

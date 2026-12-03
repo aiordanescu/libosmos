@@ -16,7 +16,12 @@ a derived file: made, not downloaded - derive {with: the converter, its inputs (
 path, bytes and sha256 (its result's, pinned as a download's is), no repo nor revision. overlay_q4x's: patch, key
 (huihui-ai's abliteration and its key), model (the shards it stands in for), mode (overlay_q4x.MODES). gguf_assemble's
 (tools/convert/gguf_assemble.py): base (a set's shards, in order), delta (gguf_delta.py's file, or a list of its parts), shard (which of the
-base's this file is, from 1) - every file of one base and delta made at once, each checked against its own sha256."""
+base's this file is, from 1) - every file of one base and delta made at once, each checked against its own sha256.
+
+loops (optional): {a loop's id: {title, since (the osmos release that runs it), default (a checkpoint's id), checkpoints:
+{id: {root (the repo folder it is under, ending /), files (file ids: its loop.json, entry, core/ and coda/ - laid out
+under root), passes, cd (LoopCD's omega; 0 off), note}}}} - DeepSeek-V4.1's R5-A adapter (osmos-serve --loop); a pack's
+loop: a loop's id, opt-in (the installer's --loop)."""
 import json
 import re
 
@@ -117,6 +122,57 @@ def _derived(m, fid, f):
         raise ManifestError(f"file {fid}: sha256 is not 64 hex")
 
 
+LOOP_PASSES = (1, 8)  # osmos-serve's --loop-passes (1: the stock model's bits)
+
+
+def _loops(m):
+    loops = m.get("loops", {})
+    if not isinstance(loops, dict):
+        raise ManifestError("loops: not {a loop's id: its checkpoints}")
+    for lid, l in loops.items():
+        if not (isinstance(l, dict) and isinstance(l.get("checkpoints"), dict) and l["checkpoints"]):
+            raise ManifestError(f"loop {lid}: no checkpoints")
+        if not (isinstance(l.get("since"), str) and re.fullmatch(r"\d+\.\d+\.\d+", l["since"])):
+            raise ManifestError(f"loop {lid}: since is not a version (X.Y.Z)")
+        if l.get("default") not in l["checkpoints"]:
+            raise ManifestError(f"loop {lid}: default {l.get('default')!r} is not one of its checkpoints")
+        for cid, c in l["checkpoints"].items():
+            root, files = c.get("root"), c.get("files")
+            if not (isinstance(root, str) and root.endswith("/")):
+                raise ManifestError(f"loop {lid} {cid}: root is not a folder (ending /)")
+            if not (isinstance(files, list) and files):
+                raise ManifestError(f"loop {lid} {cid}: no files")
+            for fid in files:
+                f = m["files"].get(fid)
+                if not f or "derive" in f or "release" in f:
+                    raise ManifestError(f"loop {lid} {cid}: {fid!r} is not a published file of the manifest")
+                if not f["path"].startswith(root) or len(f["path"]) == len(root):
+                    raise ManifestError(f"loop {lid} {cid}: {fid} ({f['path']}) is not under {root}")
+            if root + "loop.json" not in [m["files"][fid]["path"] for fid in files]:
+                raise ManifestError(f"loop {lid} {cid}: no loop.json among its files")
+            if not (type(c.get("passes")) is int and LOOP_PASSES[0] <= c["passes"] <= LOOP_PASSES[1]):
+                raise ManifestError(f"loop {lid} {cid}: passes {c.get('passes')!r}: {LOOP_PASSES[0]} .. {LOOP_PASSES[1]}")
+            if not (isinstance(c.get("cd"), (int, float)) and not isinstance(c["cd"], bool) and abs(c["cd"]) < 1e6):
+                raise ManifestError(f"loop {lid} {cid}: cd is not a number (LoopCD's omega; 0 off)")
+
+
+def loop_choice(m, pack, want):
+    """what --loop asks of a pack: (the checkpoint's id, its entry, passes, omega) - the pack's loop's default
+    checkpoint, its passes and omega unless `want` ({checkpoint, passes, cd}, each or None) names others; ManifestError
+    for a pack with no loop, a checkpoint it has not, passes outside LOOP_PASSES"""
+    if not pack.get("loop"):
+        raise ManifestError("no loop adapter for this pack")
+    l = m["loops"][pack["loop"]]
+    ck = want.get("checkpoint") or l["default"]
+    if ck not in l["checkpoints"]:
+        raise ManifestError(f"loop checkpoint {ck!r}: one of {', '.join(l['checkpoints'])}")
+    c = l["checkpoints"][ck]
+    passes = c["passes"] if want.get("passes") is None else want["passes"]
+    if not LOOP_PASSES[0] <= passes <= LOOP_PASSES[1]:
+        raise ManifestError(f"loop passes {passes}: {LOOP_PASSES[0]} .. {LOOP_PASSES[1]}")
+    return ck, c, passes, c["cd"] if want.get("cd") is None else want["cd"]
+
+
 def _slot(s):
     return (isinstance(s, list) and len(s) == 2 and all(isinstance(x, int) for x in s) and 1 <= s[0] <= s[1])
 
@@ -155,6 +211,7 @@ def check(m):
         raise ManifestError("rig: not {repo, version (a release tag vX.Y.Z), install_sha256 (its install.sh's)}")
     for fid, f in m["files"].items():
         _derived(m, fid, f) if "derive" in f else _release(fid, f) if "release" in f else _file(fid, f)
+    _loops(m)
     al = m.get("aliases", {})
     if not isinstance(al, dict):
         raise ManifestError("aliases: not {an old pack id: a pack's}")
@@ -185,6 +242,8 @@ def check(m):
                 _ref(m, pid, k, p[k])
         if p.get("table") is not None and p.get("engram") is not None:
             raise ManifestError(f"pack {pid}: table and engram cannot both be set")
+        if p.get("loop") is not None and p["loop"] not in m.get("loops", {}):
+            raise ManifestError(f"pack {pid}: loop {p['loop']!r} is not a loop of the manifest")
         if "gpu_gib" in p and not (type(p["gpu_gib"]) is int and 0 < p["gpu_gib"] <= GPU_GIB_MEASURED):
             raise ManifestError(f"pack {pid}: gpu_gib {p['gpu_gib']!r}: a measured start, 1 .. {GPU_GIB_MEASURED} GiB")
         if p.get("npu") is not None:
