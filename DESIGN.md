@@ -7940,7 +7940,7 @@ precision (omega 0). The checkpoint is laid out as its own tree under `<pack>/lo
 the release rig builds is one that runs the loop (`loops.<id>.since`); `--rig-dev` registers this checkout's own.
 
 **status on the model**: the loop runs on the real model on a Strix Halo (Ryzen AI Max+ 395, 128 GB) with the
-`osmos-evo-1017` pack, T = 2, checkpoint `r5a-000250`, LoopCD omega 0.3, and gives coherent output. coming soon:
+`osmos-evo-1017` pack, T = 2, checkpoint `r5a-000250`, LoopCD omega 0.3, but its output degrades into word salad on longer generations (the same pack without `--loop` is clean); being fixed in https://github.com/aiordanescu/libosmos/issues/1. coming soon:
 drafter + loop (currently refused, above); benchmarks and evals; the on-model checks - T = 1 bit-exact against no
 `--loop` (token ids, logit bits, `forward_identity`), a zero-gated adapter giving T = 1's tokens, a saved-and-loaded
 state's continuation, batched against alone, and decode / prompt speed at T = 1, 2 and 3.

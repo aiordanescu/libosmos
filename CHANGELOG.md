@@ -8,7 +8,7 @@ math, jasontitus's [dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-ev
 `--loop-passes 1`, every launch is the stock forward's (DESIGN.md, "the R5-A loop").
 
 **Status:** the R5-A loop runs on the real model on a Strix Halo (Ryzen AI Max+ 395, 128 GB) with the
-`osmos-evo-1017` pack, T = 2, checkpoint `r5a-000250`, LoopCD omega 0.3, and gives coherent output. Drafter + loop:
+`osmos-evo-1017` pack, T = 2, checkpoint `r5a-000250`, LoopCD omega 0.3, but its output is broken for now: short replies are fine, longer generations degrade into word salad, while the same pack without `--loop` is clean. Being fixed in [#1](https://github.com/aiordanescu/libosmos/issues/1). Drafter + loop:
 coming soon (currently refused). Benchmarks, evals and the on-model T = 1 bit-exact check: coming soon.
 
 - **Options:** `osmos-serve --loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]`; osmos.json's
