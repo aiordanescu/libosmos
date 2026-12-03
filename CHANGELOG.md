@@ -10,9 +10,9 @@ math, jasontitus's [dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-ev
 - **Options:** `osmos-serve --loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]`; osmos.json's
   `"loop": {"dir", "passes", "cd", "cd_ref"}`. `OsmosOptions` `loop`, `loop_passes`, `loop_cd`, `loop_cd_first`
   (`OSMOS_TAKES_LOOP`: DeepSeek's alone); `ForwardOptions.loop` (`Ds4LoopOptions`).
-- **The adapter (`include/osmos/ds4/loop.h`, `src/ds4/loop.c`):** `sushi-dsv41-loop-v1` read and checked whole - every
-  tensor one role (488 of 488 on each published checkpoint), shapes from the model's geometry, the core refused where
-  a pass could not repeat it.
+- **The adapter (`include/osmos/ds4/loop.h`; `src/ds4/loop.c` the config files, `loop_map.c` the tensors):**
+  `sushi-dsv41-loop-v1` read and checked whole - every tensor one role (488 of 488 on each published checkpoint), shapes
+  from the model's geometry, the core refused where a pass could not repeat it.
 - **The ops (`include/osmos/gpu/ds4_loop_ops.h`, `kernels/ds4_loop.hip`):** WorkspaceEntry, LoopCD-Hidden and the
   low-rank delta (F32 rows or wo_a's tiled x16, grouped), each a row's sums in a fixed order.
 - **The forward (`src/ds4/hip_ds4_loop.c`, `hip_ds4_step.c`, `hip_ds4_attn.c`, `hip_ds4_ffn.c`, `hip_ds4_guess.c`,
