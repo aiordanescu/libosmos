@@ -8,14 +8,14 @@
 >
 > **Use it:**
 > ```sh
-> python3 tools/install/osmos_install.py osmos-evo-1017 --loop --serve   # r5a-000250, T 2, omega 0.3 by default
+> python3 tools/install/osmos_install.py osmos-evo-1017 --loop --serve   # r5a-000300, T 2, LoopCD off by default
 > # or by hand:
-> bin/osmos-serve ... --loop <pack>/loop --loop-passes 2 --loop-cd 0.3 [--loop-cd-ref prev|first]
+> bin/osmos-serve ... --loop <pack>/loop --loop-passes 2 --loop-cd 0 [--loop-cd-ref prev|first]
 > ```
 > osmos.json takes the same as `"loop": {"dir", "passes", "cd", "cd_ref"}`; without `--loop` the engine is upstream's.
 >
 > **Status:** the R5-A loop runs on the real model on a Strix Halo (Ryzen AI Max+ 395, 128 GB) with the
-> `osmos-evo-1017` pack, T = 2, checkpoint `r5a-000250`, LoopCD omega 0.3, but its output is broken for now: short replies are fine, longer generations degrade into word salad, while the same pack without `--loop` is clean. Being fixed in [#1](https://github.com/aiordanescu/libosmos/issues/1). Drafter + loop:
+> `osmos-evo-1017` pack, T = 2, checkpoint `r5a-000300`, LoopCD off: coherent, and on a reasoning prompt it reached the same right answer as stock with ~24% fewer thinking tokens. `r5a-000250` with LoopCD omega 0.3 (the adapter card's recipe for sushi's STQ-1.75bpw packs, and this fork's first default) degrades into word salad on these packs; see [#1](https://github.com/aiordanescu/libosmos/issues/1). Drafter + loop:
 > coming soon (currently refused). Benchmarks, evals and the on-model T = 1 bit-exact check: coming soon.
 >
 > Also on this fork: `fix/engram-dir` (the installer makes a fetched file's parent folder before a direct download).
