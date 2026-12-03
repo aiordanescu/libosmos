@@ -271,13 +271,13 @@
   "loops": {
     "r5a": {
       "title": "R5-A recurrent-depth adapter (sliderforthewin/Looped-DeepSeek-V4.1-Flash, ~140 MB a checkpoint): layers 24-35 run T times; --loop",
-      "since": "0.23.0", "default": "r5a-000250",
+      "since": "0.23.0", "default": "r5a-000300",
       "checkpoints": {
         "r5a-000250": {"root": "checkpoints/r5a-000250/", "passes": 2, "cd": 0.3,
-                       "note": "low-bit bases (the packs here): T 2 with LoopCD omega 0.3 (the adapter card)",
+                       "note": "the adapter card's recipe for sushi's STQ-1.75bpw packs (T 2, LoopCD omega 0.3); on the packs here it degrades into word salad (#1)",
                        "files": ["loop-r5a-000250-loop-json", "loop-r5a-000250-entry", "loop-r5a-000250-core-cfg", "loop-r5a-000250-core", "loop-r5a-000250-coda-cfg", "loop-r5a-000250-coda"]},
         "r5a-000300": {"root": "checkpoints/r5a-000300/", "passes": 2, "cd": 0,
-                       "note": "full precision: T 2, omega 0 (the repo root's own)",
+                       "note": "the default: T 2, omega 0 (the repo root's own; best on osmos-evo-1017, ~24% fewer thinking tokens than stock on a reasoning prompt)",
                        "files": ["loop-r5a-000300-loop-json", "loop-r5a-000300-entry", "loop-r5a-000300-core-cfg", "loop-r5a-000300-core", "loop-r5a-000300-coda-cfg", "loop-r5a-000300-coda"]}
       }
     }

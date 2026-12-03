@@ -224,8 +224,8 @@ def parser():
     ap.add_argument("--abliterated", action="store_true", help="the abliteration overlay (huihui-ai), opt-in")
     ap.add_argument("--loop", nargs="?", const="", default=None, metavar="CHECKPOINT",
                     help="DeepSeek-V4.1's R5-A loop adapter (opt-in: ~140 MB): its checkpoint fetched and osmos.json's "
-                         "loop set - r5a-000250, T 2, LoopCD omega 0.3 by default (low-bit bases), or r5a-000300 "
-                         "(full precision: omega 0)")
+                         "loop set - r5a-000300, T 2, LoopCD off by default, or r5a-000250 "
+                         "(T 2, omega 0.3: tuned for sushi's STQ packs, word salad on these packs, #1)")
     ap.add_argument("--loop-passes", type=loop_passes, default=None, metavar="T",
                     help="--loop's passes of the core, 1 to 8 (the checkpoint's own by default: 2)")
     ap.add_argument("--loop-cd", type=loop_cd, default=None, metavar="OMEGA",

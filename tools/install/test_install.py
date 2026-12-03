@@ -571,7 +571,7 @@ class Loop(unittest.TestCase):
     def test_real(self):
         m = manifest.load(REAL)
         r5a = m["loops"]["r5a"]
-        self.assertEqual((r5a["default"], sorted(r5a["checkpoints"])), ("r5a-000250", ["r5a-000250", "r5a-000300"]))
+        self.assertEqual((r5a["default"], sorted(r5a["checkpoints"])), ("r5a-000300", ["r5a-000250", "r5a-000300"]))
         for ck, (cd, passes) in {"r5a-000250": (0.3, 2), "r5a-000300": (0, 2)}.items():  # the adapter card's targets
             c = r5a["checkpoints"][ck]
             self.assertEqual((c["cd"], c["passes"]), (cd, passes), ck)
@@ -581,7 +581,7 @@ class Loop(unittest.TestCase):
         self.assertEqual(m["packs"]["osmos-evo-1017"]["loop"], "r5a")
         self.assertEqual(osmos_install.needed(m, ["ud-iq1_s"], False, loop=None), osmos_install.needed(m, ["ud-iq1_s"], False))
         ids = osmos_install.needed(m, ["osmos-evo-1017"], False, loop={})
-        self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000250"]["files"])  # (the default: the low-bit one)
+        self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000300"]["files"])  # (the default: r5a-000300, omega 0)
         self.assertEqual(sum(m["files"][f]["bytes"] for f in ids[-6:]) // 10 ** 6, 141)
 
     def fixture(self, d):
