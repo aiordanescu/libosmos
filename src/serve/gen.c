@@ -71,7 +71,7 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
     if (!strcmp(tok, "spec"))
       ok = whole(x, 1, &v), g->spec = (int)v;
     else if (!strcmp(tok, "rid"))
-      ok = gen_rid(x, &g->rid), g->has_rid = true;
+      ok = gen_rid(x, &g->rid), g->has_rid = ok;
     else if (!strcmp(tok, "mark"))
       ok = whole(x, UINT32_MAX, &v), g->mark = (uint32_t)v;
     else if (!strcmp(tok, "temp"))
