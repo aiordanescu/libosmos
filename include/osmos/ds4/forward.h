@@ -4,7 +4,8 @@
 #include "osmos/err.h"
 #include <stdbool.h>
 
-#define SEQ_STATE_VERSION 3 /* seq_save's format or meaning: raised when it changes (forward_identity has it) */
+#define SEQ_STATE_VERSION 4 /* seq_save's format or meaning: raised when it changes (forward_identity has it) - 4,
+                               0.25.0: has_dring only for rings holding the whole window before pos */
 #include <stdint.h>
 
 #include "osmos/gpu/mm.h"

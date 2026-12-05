@@ -48,7 +48,13 @@ containers all passed.
   - Fixes `ds4` (`DeepSeek-V4.1`) `spec=0 → spec=1` uninitialized `s->dring` reads without breaking `spec=0` slot
     saving: tracks `dlo`/`dhi` on `ds4`'s `Seq` and exposes `oseq_draft_ready(const OsmosSeq *)` checked in
     `tools/serve/round.c`, so `spec=0` turns save and reuse Slots normally while `ds4` waits for a full contiguous
-    `W = 128` ring before drafting.
+    `W = 128` ring before drafting. A prompt's seed now reaches one row further back (`tools/serve/conv.c`
+    `read_piece`), so the point kept at `n - 1` holds its own full window: a `ds4` turn reused from it drafts at once
+    (without it, a follow-up turn adding fewer than 128 tokens drafted nothing for up to 128 tokens: a 78-token turn
+    accepted 68 of 103 drafts vs 92 of 158, decode `+7.7%`; now 92 of 158 as in 0.24.1) (`tests/test_serve_conv.c`).
+  - Raises the slot `.meta` magic to `SUBSLOT2` (`include/osmos/serve/slots.h`), so 0.24's kept conversations (a
+    decode's state among them, saved when `prompt.n == 0`) are removed at start rather than read as a prompt's, and
+    `ds4`'s `SEQ_STATE_VERSION` to 4 for `has_dring`'s new meaning (`tests/test_slots.c`).
   - Makes `q4x_mtp_seed_all` idempotent under per-lane fallback retries (validates all lanes before mutating, treats
     already-seeded `(pend_pos == to - 1 && mtp_own >= to)` as a no-op, resets `pend_pos = -1` on copy failure).
   - Fixes `sample_wait()` 100% CPU busy-spin during sampled prefills on `q4x`, `ink2`, `hy4`, `lfm3`, and `mc5` by

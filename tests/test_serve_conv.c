@@ -2,7 +2,8 @@
    - osmos_reads_apart bit-exactness when prompt.n == 0 (user-point at n == user.n + 1, mark == n - 1 swap, n == 1,
      failed prompt mark save)
    - conv_set_aside never saves decoded-math states and checks slots_keeps before go_back
-   - conv_continue checks slots_find(..., beyond) past a shorter local prefix and handles failed go_back cleanly */
+   - conv_continue checks slots_find(..., beyond) past a shorter local prefix and handles failed go_back cleanly
+   - every point a prompt keeps holds the drafter's full window (ds4's rule: [max(0, pos - W), pos) seeded) */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -29,7 +30,11 @@ struct OsmosSeq
   int32_t prompt_end;
   bool decoded_math;
   bool seeded;
+  int32_t dlo, dhi; /* the drafter's seeded rows, contiguous (ds4's drafter_seed) */
 };
+
+static int32_t g_window = 0;            /* the drafter's window the mock checks a point against (sv.window) */
+static int g_marks = 0, g_marks_full = 0; /* points saved; of them, with the full window seeded */
 
 static bool g_fail_mark_save = false;
 static bool g_fail_mark_load = false;
@@ -70,7 +75,7 @@ void oseq_destroy(OsmosSeq *s) { free(s); }
 bool oseq_reset(OsmosSeq *s, char err[OSMOS_ERR])
 {
   (void)err;
-  s->pos = 0, s->prompt_end = 0, s->decoded_math = false, s->seeded = false;
+  s->pos = 0, s->prompt_end = 0, s->decoded_math = false, s->seeded = false, s->dlo = 0, s->dhi = 0;
   return true;
 }
 
@@ -108,6 +113,8 @@ bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS
   assert(bytes == sizeof(int32_t) * 2);
   int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
   memcpy(out, v, sizeof v);
+  const int32_t need_lo = s->pos > g_window ? s->pos - g_window : 0;
+  g_marks++, g_marks_full += s->dlo <= need_lo && s->dhi >= s->pos;
   return true;
 }
 
@@ -160,8 +167,14 @@ bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t
 
 bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
-  (void)from, (void)to, (void)err;
+  (void)err;
   s->seeded = true;
+  if (s->dhi >= from && s->dlo <= from)
+    s->dhi = to > s->dhi ? to : s->dhi;
+  else
+    s->dlo = from, s->dhi = to;
+  if (g_window && s->dhi - s->dlo > g_window)
+    s->dlo = s->dhi - g_window;
   return true;
 }
 
@@ -331,6 +344,23 @@ int main(void)
     sp3[i] = 800 + i;
   assert(conv_continue(&c, &sv, sp3, 65));
   assert(c.held.n == 59 && !c.s->decoded_math);
+
+  /* 9) a seeded prompt longer than the drafter's window: its prompt point (n - 1) and its user point (mark) each hold
+        the window before them - a later turn reused from either drafts at once, not after up to W more tokens */
+  const uint32_t W = 128, N9 = 3 * W, M9 = 2 * W;
+  int32_t lp[3 * 128];
+  for (uint32_t i = 0; i < N9; i++)
+    lp[i] = 2000 + (int32_t)i;
+  g_window = (int32_t)W;
+  for (int with_mark = 0; with_mark < 2; with_mark++)
+  {
+    assert(conv_restart(&c, &sv));
+    assert(conv_continue(&c, &sv, lp, N9));
+    g_marks = 0, g_marks_full = 0;
+    assert(conv_read(&c, &sv, lp, N9, N9, with_mark ? M9 : 0, true, &row));
+    assert(g_marks == 1 + with_mark && g_marks_full == g_marks);
+  }
+  g_window = 0;
 
   conv_destroy(&c);
   slots_destroy(sl);

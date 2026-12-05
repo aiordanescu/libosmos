@@ -348,7 +348,9 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
 
 /* k tokens of p (from held.n) through one osmos_read; the drafter's rings seeded with the piece's part of the last
    window before n - the prompt's end it is read with (conv_prompt_end: a mark's ahead of it, so the mark's point holds
-   its own window, not the whole prompt's) (serve.h) */
+   its own window, not the whole prompt's) - and one row more: the prompt's point at n - 1 holds its own window too
+   (DeepSeek's drafter ready from a point only with the whole window before it: a turn reused from there drafts at
+   once) (serve.h) */
 static bool read_piece(Conv *c, const Server *sv, const int32_t *p, uint32_t k, uint32_t n, bool seed)
 {
   if (!k)
@@ -367,7 +369,8 @@ static bool read_piece(Conv *c, const Server *sv, const int32_t *p, uint32_t k, 
   if (!ok)
     return false;
   c->prompt_len = c->held.n;
-  const uint32_t lo = n > sv->window && n - sv->window > at ? n - sv->window : at;
+  const uint32_t back = sv->window ? sv->window + 1 : 0; /* (no window: nothing seeded, as before) */
+  const uint32_t lo = n > back && n - back > at ? n - back : at;
   return !seed || lo >= at + k || oseq_seed(c->s, (int32_t)lo, (int32_t)(at + k), c->err);
 }
 

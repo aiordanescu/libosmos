@@ -221,7 +221,7 @@ int main(void)
     slots_destroy(s);
   }
   char path[700];
-  for (int damage = 0; damage < 3; damage++)
+  for (int damage = 0; damage < 4; damage++)
   {
     clear();
     assert((s = slots_create(&o, err)));
@@ -233,6 +233,14 @@ int main(void)
       FILE *f = fopen(path, "r+b");
       assert(f && fseek(f, 40, SEEK_SET) == 0);
       fputc(0x5A, f);
+      fclose(f);
+    }
+    else if (damage == 3) /* a .meta of 0.24's format ("SUBSLOT1"): its state may be a decode's (0.25.0) */
+    {
+      first(".meta", path, sizeof path);
+      FILE *f = fopen(path, "r+b");
+      const uint64_t v1 = 0x31544f4c53425553ull;
+      assert(f && fwrite(&v1, sizeof v1, 1, f) == 1);
       fclose(f);
     }
     else if (damage == 1) /* a .bin cut short */
@@ -264,7 +272,8 @@ int main(void)
     assert((s = slots_create(&o, err)) && slots_in_dir(s) == 1 && files(".bin") == 1 && files(".meta") == 1);
     slots_destroy(s);
   }
-  printf("  at start, removed: another identity's conversations, a damaged .meta, a .bin cut short, a .bin alone\n");
+  printf("  at start, removed: another identity's conversations, a damaged .meta, a .bin cut short, a .bin alone, an "
+         "earlier format's .meta\n");
 
   /* the folder's cap: two states' bytes; a third written removes the least recently used */
   clear();
