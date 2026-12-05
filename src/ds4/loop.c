@@ -171,6 +171,7 @@ Ds4Loop *ds4_loop_create(const char *dir, const Geometry *g, char err[OSMOS_ERR]
   Ds4Loop *lp = calloc(1, sizeof *lp);
   const char *fmt = json_str(j, "format"), *round = json_str(j, "lora_round");
   const Json *core = json_get(j, "core"), *control = json_get(j, "control"), *adapters = json_get(j, "adapters");
+  const Json *rms = json_get(j, "delta_rms_match"), *coda_n = json_get(j, "coda_lora_layers");
   int64_t passes = 0, hidden = 0, hc = 0, er = 0, r = 0;
   double scale = 0;
   bool ok = lp != NULL || osmos_fail(err, "out of memory");
@@ -189,6 +190,9 @@ Ds4Loop *ds4_loop_create(const char *dir, const Geometry *g, char err[OSMOS_ERR]
   if (ok && (!control || control->type != JSON_FALSE))
     ok = osmos_fail(err, "%s/loop.json: control: false (adapters on the first pass: not what this build implements)",
                     dir);
+  if (ok && rms && rms->type != JSON_FALSE)
+    ok = osmos_fail(err, "%s/loop.json: delta_rms_match: false, or left out (the entry's delta matched to the "
+                    "anchor's RMS: not what this build implements)", dir);
   if (ok && (!round || strcmp(round, "trainer")))
     ok = osmos_fail(err, "%s/loop.json: lora_round: \"trainer\" (the one rounding this build implements)", dir);
   if (ok && (!core || core->type != JSON_ARRAY || core->n != 2 || core->item[0]->type != JSON_INT ||
@@ -220,6 +224,8 @@ Ds4Loop *ds4_loop_create(const char *dir, const Geometry *g, char err[OSMOS_ERR]
   for (int l = lp->core_end; ok && l < g->n_layers; l++)
     if (coda[l] != (lp->layer[l].file != NULL))
       ok = osmos_fail(err, "%s/loop.json: coda: not adapters.coda.layers (layer %d)", dir, l);
+  if (ok && coda_n && (coda_n->type != JSON_INT || strlen(coda_n->s) > 4 || atoi(coda_n->s) != n_coda))
+    ok = osmos_fail(err, "%s/loop.json: coda_lora_layers: not the coda's %d layers", dir, n_coda);
   json_free(j);
   if (!ok)
     return ds4_loop_destroy(lp), NULL;
