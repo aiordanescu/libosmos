@@ -33,17 +33,19 @@ __global__ void rows_kernel(const uint8_t* table, uint64_t row_bytes, uint32_t r
 }
 
 // a block a (stream, token): the dot, its gate, the gated value
-__global__ void ple_gate_kernel(const float* key, const float* query, const float* value, uint32_t hc, uint32_t dim,
-                                float* gate, float* gated) {
+__global__ void ple_gate_kernel(const float* key, const float* query, const float* value, uint32_t n_tok, uint32_t hc,
+                                uint32_t dim, float* gate, float* gated) {
   __shared__ float lds[kThreads];
-  const uint32_t s = blockIdx.x, t = blockIdx.y;
-  const uint64_t at = ((uint64_t) t * hc + s) * dim;
-  float dot = 0;
-  for (uint32_t d = threadIdx.x; d < dim; d += kThreads) dot += key[at + d] * query[at + d];
-  const float x = block_sum<kThreads>(dot, lds) / sqrtf((float) dim);
-  const float sg = (x > 0) - (x < 0), gv = sigmoid(sg * sqrtf(fmaxf(fabsf(x), kDotFloor)));
-  if (!threadIdx.x) gate[(uint64_t) t * hc + s] = gv;
-  for (uint32_t d = threadIdx.x; d < dim; d += kThreads) gated[at + d] = value[(uint64_t) t * dim + d] * gv;
+  const uint32_t s = blockIdx.x;
+  for (uint32_t t = blockIdx.y; t < n_tok; t += gridDim.y) {
+    const uint64_t at = ((uint64_t) t * hc + s) * dim;
+    float dot = 0;
+    for (uint32_t d = threadIdx.x; d < dim; d += kThreads) dot += key[at + d] * query[at + d];
+    const float x = block_sum<kThreads>(dot, lds) / sqrtf((float) dim);
+    const float sg = (x > 0) - (x < 0), gv = sigmoid(sg * sqrtf(fmaxf(fabsf(x), kDotFloor)));
+    if (!threadIdx.x) gate[(uint64_t) t * hc + s] = gv;
+    for (uint32_t d = threadIdx.x; d < dim; d += kThreads) gated[at + d] = value[(uint64_t) t * dim + d] * gv;
+  }
 }
 
 __global__ void add2_kernel(float* h, const float* a, const float* b, uint64_t n) {
@@ -93,7 +95,8 @@ extern "C" bool q4x_rows(uint32_t type, const void* table, uint64_t row_bytes, u
 extern "C" bool q4x_ple_gate(const float* key, const float* query, const float* value, uint32_t n_tok, uint32_t hc,
                              uint32_t dim, float* gate, float* gated, void* stream) {
   if (!key || !query || !value || !gate || !gated || !n_tok || !hc || hc > kMaxHc || !dim) return false;
-  ple_gate_kernel<<<dim3(hc, n_tok), kThreads, 0, st(stream)>>>(key, query, value, hc, dim, gate, gated);
+  ple_gate_kernel<<<dim3(hc, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(key, query, value, n_tok, hc, dim,
+                                                                                  gate, gated);
   return ok();
 }
 

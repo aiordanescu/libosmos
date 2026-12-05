@@ -314,7 +314,7 @@ bool fwd_moe(Forward *f, int l, char *err)
        (!dn_on || fwd_npu_run(f, NPU_DOWN, l, parts, err)) &&
        ops_gather_sum_add(b->moe, b->ye, dorder, K, n, D, b->sye, NULL);
   if (!ok)
-    return err[0] ? false : osmos_fail(err, "a GPU call failed (the experts)");
+    return (err && err[0]) ? false : osmos_fail(err, "a GPU call failed (the experts)");
   fwd_probe(f, "moe_out", l, f->at, b->moe, (uint64_t)n * D, false);
   return true;
 }

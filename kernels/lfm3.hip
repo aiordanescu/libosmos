@@ -203,8 +203,10 @@ extern "C" bool lfm3_kv_turn_paged(void* kc, uint32_t rows, uint32_t kv_heads, u
     return false;
   }
   if (!rows) return true;
-  kv_turn_kernel<<<(uint64_t) rows * kv_heads, kTurnDim, 0, st(stream)>>>((uint8_t*) kc, kv_heads, *from, *to,
-                                                                          block_table, page_size);
+  const uint64_t blocks = (uint64_t) rows * kv_heads;
+  if (blocks > 0xffffffffu) return false;
+  kv_turn_kernel<<<(uint32_t) blocks, kTurnDim, 0, st(stream)>>>((uint8_t*) kc, kv_heads, *from, *to,
+                                                                 block_table, page_size);
   return ok();
 }
 

@@ -143,26 +143,21 @@ static DfRings rings(const Mc5Forward *f, Mc5Seq *s) { return (DfRings){s->dk, s
 bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, bool q8, char *err)
 {
   const Mc5Geometry *g = &f->w->geo;
-  for (int l = 0; l < MC5_MAX_LAYERS; l++)
-    f->tap_of[l] = -1;
+  if (!df_validate_taps(df ? &df->geo : NULL, g->n_layers, false, f->tap_of, MC5_MAX_LAYERS, err))
+    return false;
   if (!df)
     return true;
   const Q4xDflashGeometry *dg = &df->geo;
-  if (dg->n_embd != g->n_embd || dg->n_vocab != g->n_vocab || dg->n_taps < 1 || !dg->confidence || dg->conv_group)
-    return osmos_fail(err, "a drafter not of these weights (its width, its vocabulary, no taps) or not DSpark");
-  for (int i = 0; i < dg->n_taps; i++)
-  {
-    if (dg->taps[i] < 0 || dg->taps[i] >= g->n_layers)
-      return osmos_fail(err, "a drafter's tap past the model's layers");
-    f->tap_of[dg->taps[i]] = i;
-  }
+  if (dg->n_embd != g->n_embd || dg->n_vocab != g->n_vocab || !dg->confidence || dg->conv_group)
+    return osmos_fail(err, "a drafter not of these weights (its width, its vocabulary) or not DSpark");
   if (window && (window < (uint32_t)dg->block || window > Q4X_DFLASH_WINDOW_MAX))
     return osmos_fail(err, "the drafter's window below its block or past Q4X_DFLASH_WINDOW_MAX");
   Q4xDflashGeometry gw = *dg; /* (the window the forward's: the core's attention made for it) */
   gw.window = window ? (int)window : dg->window;
   gw.block = dg->block * MC5_DRAFT_LANES; /* (the buffers' block rows: MC5_DRAFT_LANES lanes' blocks, df_draft_lanes) */
   f->df = df;
-  f->df_ring = (uint32_t)gw.window + MC5_MAX_BACK + 1 < f->max_ctx ? (uint32_t)gw.window + MC5_MAX_BACK + 1 : f->max_ctx;
+  f->df_window = (uint32_t)gw.window < f->max_ctx ? (uint32_t)gw.window : f->max_ctx;
+  f->df_ring = df_ring_size((uint32_t)gw.window, MC5_MAX_BACK + 1, f->max_ctx);
   const uint64_t T = (uint64_t)dg->n_taps * (uint64_t)dg->n_embd;
   if (!(f->df_type = malloc((size_t)df->model->n_tensors * sizeof *f->df_type)))
     return osmos_fail(err, "out of memory");
@@ -195,10 +190,8 @@ bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char er
     return osmos_fail(err, "a sequence after a failed step: load it, or make another");
   if (!overflow_settle(&f->df_ovf, err))
     return false;
-  if (s->step_n && s->step_id != f->steps)
-    return osmos_fail(err, "the drafter's taps another step's: seed right after the sequence's step");
-  if (from >= to || !s->step_n || from < s->step_pos0 || to > s->step_pos0 + (int32_t)s->step_n || to > s->pos)
-    return osmos_fail(err, "positions not of the sequence's last step, or past its position");
+  if (!df_seed_bounds_ok(s->step_id, f->steps, s->step_n, s->step_pos0, s->pos, from, to, err))
+    return false;
   const uint32_t T = (uint32_t)f->df->geo.n_taps * (uint32_t)f->df->geo.n_embd, n = (uint32_t)(to - from);
   const float *taps = f->taps + (uint64_t)(s->step_t0 + (uint32_t)(from - s->step_pos0)) * T;
   /* a prompt's rows (past MV_MAX_TOKENS) on the matrix cores, their f16 checked here (past its range: the rows again on
@@ -207,11 +200,21 @@ bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char er
   const DfHost h = host(&ctx);
   const DfRings r = rings(f, s);
   if (!df_seed(&h, f->df, &f->d, &r, taps, from, n))
+  {
+    (void)gpu_stream_drain((void *)f->st);
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(&f->df_ovf, rerr);
     return osmos_fail(err, "a GPU call failed (the drafter's context)");
+  }
   if (ctx.mm)
   {
     if (!overflow_read(&f->df_ovf, f->st) || !gpu_stream_wait(f->d.wait_ev, f->st, false))
+    {
+      (void)gpu_stream_drain((void *)f->st);
+      char rerr[OSMOS_ERR] = "";
+      overflow_reset(&f->df_ovf, rerr);
       return osmos_fail(err, "a GPU call failed (the drafter's context)");
+    }
     if (*f->df_pin_overflow)
     {
       ctx.mm = false;
@@ -241,11 +244,8 @@ bool mc5_dspark_seed_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *from, c
     for (uint32_t j = 0; j < i; j++)
       if (s[j] == s[i])
         return osmos_fail(err, "a sequence twice");
-    if (s[i]->step_n && s[i]->step_id != f->steps)
-      return osmos_fail(err, "the drafter's taps another step's: seed right after the sequence's step");
-    if (from[i] >= to[i] || !s[i]->step_n || from[i] < s[i]->step_pos0 ||
-        to[i] > s[i]->step_pos0 + (int32_t)s[i]->step_n || to[i] > s[i]->pos)
-      return osmos_fail(err, "positions not of the sequence's last step, or past its position");
+    if (!df_seed_bounds_ok(s[i]->step_id, f->steps, s[i]->step_n, s[i]->step_pos0, s[i]->pos, from[i], to[i], err))
+      return false;
     const uint32_t ni = (uint32_t)(to[i] - from[i]);
     if (ni > MV_MAX_TOKENS)
       any_large = true;
@@ -312,7 +312,7 @@ static int draft_plan(Mc5Forward *f, Mc5Seq *s, int32_t y, uint32_t max, int32_t
   /* the block's every place a draft (from the anchor's): block of them, each a verify's row past y - its tokens
      within the sequence's reach */
   const uint32_t most = (uint32_t)g->block < MC5_MAX_BACK ? (uint32_t)g->block : MC5_MAX_BACK - 1;
-  *ctx_from = df_ctx_from(s->pos, f->df_ring - MC5_MAX_BACK - 1, s->df_lo);
+  *ctx_from = df_ctx_from(s->pos, f->df_window, s->df_lo);
   return (int)df_draft_count(most + 1, f->max_ctx, s->pos, max, UINT32_MAX);
 }
 
@@ -333,6 +333,12 @@ int mc5_dspark_draft(Mc5Forward *f, Mc5Seq *s, int32_t y, uint32_t max, float co
   const int k = df_draft(&h, f->df, &f->d, &r, y, s->pos, ctx_from, (uint32_t)n, conf_min, cum_min, drafts, conf, err);
   if (ctx.ovf_hit)
     return overflow_reset(&f->df_ovf, err) ? 0 : -1;
+  if (k < 0)
+  {
+    (void)gpu_stream_drain((void *)f->st);
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(&f->df_ovf, rerr);
+  }
   return k;
 }
 
@@ -367,7 +373,14 @@ bool mc5_dspark_draft_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *y, uin
   const DfHost h = host(&ctx);
   if (!df_draft_lanes(&h, f->df, &f->d, r, k, ly, pos0, from, ln, conf_min, cum_min, &dr[0][0], &cf[0][0],
                       Q4X_DFLASH_BLOCK_MAX, cn, err))
-    return ctx.ovf_hit ? overflow_reset(&f->df_ovf, err) : false;
+  {
+    if (ctx.ovf_hit)
+      return overflow_reset(&f->df_ovf, err);
+    (void)gpu_stream_drain((void *)f->st);
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(&f->df_ovf, rerr);
+    return false;
+  }
   for (uint32_t j = 0; j < k; j++)
   {
     counts[at[j]] = cn[j];

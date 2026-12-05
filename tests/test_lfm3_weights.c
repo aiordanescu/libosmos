@@ -164,6 +164,15 @@ static void test_refusals(void)
 int main(void)
 {
   printf("[test_lfm3_weights] start\n");
+  {
+    char nerr[OSMOS_ERR] = "";
+    Lfm3Geometry g;
+    assert(!lfm3_geometry(NULL, &g, nerr) && nerr[0]);
+    assert(!lfm3_geometry(NULL, NULL, NULL));
+    osmos_clear(nerr);
+    assert(!lfm3_weights_create(NULL, nerr) && nerr[0]);
+    assert(!lfm3_weights_create(NULL, NULL));
+  }
   model = open_file("OSMOS_TEST_LFM3", Q4_0_FILE);
   if (!model)
     return printf("[test_lfm3_weights] ok\n"), 0; /* a host test's skip: its runner takes 0 alone (test_ink2_weights') */

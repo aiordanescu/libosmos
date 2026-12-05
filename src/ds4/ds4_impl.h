@@ -102,6 +102,7 @@ typedef struct Scratch
   uint32_t *clist; /* a scored chunk's tokens' candidate blocks, listed (ops_cand_list: score_rows x cand_blocks) */
   uint32_t *clist_n;
   float *bmax;    /* the candidate source's blocks' highest scores (ops_cand_blocks_max: score_rows x blocks) */
+  void *sel_chunk; /* optional chunked-selection scratch (ops_select_scratch; NULL unless context needs it) */
   int32_t *keep, *back; /* the decoder's tokens (hip_ds4_skip.c): kept, compacted; then each back at its row */
   float *gw;            /* the next layer's guessed experts' weights (hip_ds4_guess.c: the router's, unread) */
 } Scratch;
@@ -132,6 +133,7 @@ struct Forward
   uint32_t score_stride; /* a token's indexer scores: the most rows visible at max_ctx (the smallest ratio) */
   uint32_t score_rows;   /* the tokens scored at once: the step's, at most FWD_SCORE_BYTES of scores */
   uint32_t cand_words;   /* a token's candidate bits' words, when max_ctx can pass the candidate blocks; else 0 */
+  uint64_t sel_chunk_bytes; /* chunked-selection scratch bytes when context reaches the chunked threshold; else 0 */
   uint32_t ckv_f_rows;   /* b.ckv_f's rows: score_stride, at most FWD_CKV_F32_ROWS */
   uint32_t slots;
   int fds[FWD_MAX_FILES];
@@ -209,9 +211,7 @@ struct Forward
   float *npu_tail_c0, *npu_tail_c1; /* device: tail staging buffers registered with npu_device */
   NpuTailCopy *npu_tails;           /* mapped: partial-part copy descriptors for npu_copy_tail */
   hipEvent_t npu_packed;         /* the layer's parts packed: the NPU may read them */
-  hipEvent_t npu_gpu_done, npu_resumed; /* timed: the stream past the GPU's own rows, and the work after the NPU's
-                                           queued - between them the GPU idle on the NPU (read at the next call) */
-  bool npu_timed;                        /* a pair recorded, not yet read */
+  hipEvent_t npu_gpu_done;               /* stream past the GPU's own rows (tracks gpu_outlasted) */
   double npu_idle_ms, npu_gpu_ahead_ms;  /* the GPU's idle on the NPU, summed; and its work left when the NPU began */
   uint64_t ahead_limit; /* ForwardOptions': the membrane's bound on reads ahead in flight */
   uint32_t logit_rows;  /* ForwardOptions': a step's last rows whose logits are kept (0: every row) */
@@ -306,8 +306,8 @@ struct Seq
   uint8_t *ring[WEIGHTS_MAX_LAYERS];                             /* KV_FP8 rows (kvfmt.h) */
   float *pend_kvc[WEIGHTS_MAX_LAYERS], *pend_sc[WEIGHTS_MAX_LAYERS];
   uint8_t *dring; /* a drafter's rings, [block][window] KV_FP8 rows - made with the sequence */
-  bool dseeded;   /* dring holds this sequence's context (drafter_seed's, or a state's): a reset or a load without
-                     rings leaves the buffer, not its rows - a draft never reads another conversation's */
+  int32_t dlo, dhi; /* contiguous seeded range [dlo, dhi) in dring (dseeded true iff covers [max(0, pos-W), pos)) */
+  bool dseeded;   /* dring holds this sequence's full window context */
 };
 
 /* a small step's routed experts the lane's (int8, the matvec's order): a step of `picks` under n_experts, the lane

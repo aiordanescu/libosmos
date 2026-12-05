@@ -135,7 +135,7 @@ bool hy4_seq_save_to(const Hy4Seq *s, StateSink sink, void *ctx, char err[OSMOS_
   for (int j = 0; j < HISTORY; j++)
     h.last[j] = s->pos > j ? s->tokens[s->pos - 1 - j] : -1;
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx, (void *)s->f->st);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -176,11 +176,9 @@ bool hy4_seq_load_from(Hy4Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
     return (void)hy4_seq_reset(s, NULL), false;
-  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx);
+  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx, (void *)s->f->st);
   if (why)
     return refuse(s, err, why);
-  if (!gpu_stream_drain((void *)s->f->st))
-    return refuse(s, err, "a GPU call failed (the page table upload)");
   for (int j = 0; j < HISTORY && h.pos > j; j++)
     s->tokens[h.pos - 1 - j] = h.last[j];
   s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->broken = false;
@@ -218,7 +216,7 @@ bool hy4_seq_mark_save(const Hy4Seq *s, void *out, uint64_t bytes, char err[OSMO
     return osmos_fail(err, "no sequence, or a mark's room not its size");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its state part written): no mark of it");
-  if (hipDeviceSynchronize() != hipSuccess)
+  if (!gpu_stream_drain((void *)s->f->st))
     return osmos_fail(err, "a GPU call failed (before the mark's save)");
   Header h;
   memset(&h, 0, sizeof h);
@@ -244,7 +242,7 @@ bool hy4_seq_mark_load(Hy4Seq *s, const void *in, uint64_t bytes, char err[OSMOS
     return osmos_fail(err, "%s", bad);
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
-  if (hipDeviceSynchronize() != hipSuccess)
+  if (!gpu_stream_drain((void *)s->f->st))
     return osmos_fail(err, "a GPU call failed (before the mark's load)");
   StatePart p[MAX_PARTS];
   if (state_parts_from_host(p, mark_parts(s, p), (const uint8_t *)in + sizeof h))

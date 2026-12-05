@@ -392,6 +392,14 @@ static void test_ds1017(void)
 int main(void)
 {
   printf("[test_gguf] start\n");
+  {
+    char nerr[OSMOS_ERR] = "";
+    assert(gguf_create(NULL, nerr) == NULL && nerr[0] != 0);
+    assert(gguf_create(NULL, NULL) == NULL);
+    osmos_clear(nerr);
+    assert(gguf_header(NULL, nerr) == NULL && nerr[0] != 0);
+    assert(gguf_header(NULL, NULL) == NULL);
+  }
   assert(mkdtemp(dir));
   test_round_trip();
   test_split();

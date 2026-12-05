@@ -436,19 +436,15 @@ __device__ inline void in_rows(const int32_t* xin, uint32_t r0, uint32_t cnt, ui
 
 // matrix blockIdx.y: G = 32 / L rows a wave, L = LANE_Q8_LANES(cols) lanes a row; lane l of a row its blocks l,
 // l + L, ... in order for each of its NT tokens (input rows by in_rows), then the lanes' tree. rows past cnt[m] summed,
-// not stored. LO which matrices are this launch's (the rest: nothing read or stored): kSelAll (-1) every one, else a
-// count in LO + 1 .. NT (0 never) - a count summed at the launch's width NT, the rows past it not stored
-constexpr int kSelAll = -1;
-template <int LO, int NT>
-__device__ inline bool selected(int32_t c) {
-  return LO < 0 || (c > LO && c <= NT);
-}
+// not stored. (lo, hi] which matrices are this launch's (the rest: nothing read or stored) - runtime scalar bounds so
+// every range shares one instantiation per (T, NT, L)
+constexpr int32_t kSelAllHi = 0x7fffffff;
 template <int NT> constexpr int kGroupWaves = NT <= 4 ? kFullWaves : (NT <= 8 ? 12 : 8);
 template <quant::Type T, int NT>
 constexpr int kGateUpWaves =
     NT <= 2 ? kFullWaves : (NT <= 8 ? (kQuarters<T> && NT >= 4 ? 8 : 12) : (kQuarters<T> ? 6 : 8));
 
-template <quant::Type T, int NT, int L, int LO = kSelAll>
+template <quant::Type T, int NT, int L>
 __global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(kGroupWaves<NT>)
 void group_tok_kernel(const uint8_t* const* __restrict__ w,
                                                                            const int32_t* __restrict__ cnt,
@@ -457,20 +453,18 @@ void group_tok_kernel(const uint8_t* const* __restrict__ w,
                                                                            uint32_t rows, uint32_t cols,
                                                                            const int8_t* __restrict__ q,
                                                                            const float* __restrict__ d,
-                                                                           float* __restrict__ y, uint32_t ys) {
+                                                                           float* __restrict__ y, uint32_t ys,
+                                                                           int32_t lo, int32_t hi) {
   constexpr int G = kWave / L;
   constexpr int P = NT < 4 ? NT : 4;
   const int lane = threadIdx.x % kWave, ll = lane % L;
   const uint32_t m = blockIdx.y, row = (blockIdx.x * kWavesPerBlock + threadIdx.x / kWave) * G + lane / L;
-  if constexpr (LO != kSelAll) {
-    if (!selected<LO, NT>(cnt[m])) return;  // the whole block
-  } else if (cnt[m] <= 0) {
-    return;
-  }
+  const int32_t cm = cnt[m];
+  if (cm <= lo || cm > hi) return;  // the whole block
   const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
   const uint8_t* rb = w[m] + (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
   uint32_t xr[NT];
-  in_rows<NT>(xin, r0, (uint32_t) cnt[m], xr);
+  in_rows<NT>(xin, r0, (uint32_t) cm, xr);
   float acc[NT];
 #pragma unroll
   for (int t = 0; t < NT; t++) acc[t] = 0.0f;
@@ -502,7 +496,7 @@ void group_tok_kernel(const uint8_t* const* __restrict__ w,
   for (int t = 0; t < NT; t++) {
     float v = acc[t];
     for (int o = L / 2; o > 0; o >>= 1) v += __shfl_xor(v, o, kWave);
-    if (ll == 0 && row < rows && t < cnt[m]) y[(uint64_t) (r0 + t) * ys + row] = v;
+    if (ll == 0 && row < rows && t < cm) y[(uint64_t) (r0 + t) * ys + row] = v;
   }
 }
 
@@ -510,8 +504,8 @@ void group_tok_kernel(const uint8_t* const* __restrict__ w,
 // each lane's blocks decoded from both and summed against x read once, each sum in group_tok_kernel's order and tree;
 // then lane 0 of a row r h = lane_swiglu(gate, up, lim, scale[win ? win[r] : r]) (scale NULL: 1 - a family whose
 // weights are applied at the sum) - swiglu_lane_kernel's operation on the sums
-// q8_group_tok gives, its two outputs never written. LO as group_tok_kernel's
-template <quant::Type T, int NT, int L, int LO = kSelAll, int ACT = kActLane>
+// q8_group_tok gives, its two outputs never written. (lo, hi] as group_tok_kernel's
+template <quant::Type T, int NT, int L, int ACT = kActLane>
 __global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(kGateUpWaves<T, NT>)
 void gate_up_kernel(const uint8_t* const* __restrict__ wg,
                                                                          const uint8_t* const* __restrict__ wu,
@@ -521,21 +515,19 @@ void gate_up_kernel(const uint8_t* const* __restrict__ wg,
                                                                          uint32_t rows, uint32_t cols,
                                                                          const int8_t* __restrict__ q,
                                                                          const float* __restrict__ d, ActArgs act,
-                                                                         float* __restrict__ h, uint32_t hs) {
+                                                                         float* __restrict__ h, uint32_t hs,
+                                                                         int32_t lo, int32_t hi) {
   constexpr int G = kWave / L;
   constexpr int P = NT < 2 ? NT : 2;
   const int lane = threadIdx.x % kWave, ll = lane % L;
   const uint32_t m = blockIdx.y, row = (blockIdx.x * kWavesPerBlock + threadIdx.x / kWave) * G + lane / L;
-  if constexpr (LO != kSelAll) {
-    if (!selected<LO, NT>(cnt[m])) return;  // the whole block
-  } else if (cnt[m] <= 0) {
-    return;
-  }
+  const int32_t cm = cnt[m];
+  if (cm <= lo || cm > hi) return;  // the whole block
   const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
   const uint64_t off = (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
   const uint8_t *rg = wg[m] + off, *ru = wu[m] + off;
   uint32_t xr[NT];
-  in_rows<NT>(xin, r0, (uint32_t) cnt[m], xr);
+  in_rows<NT>(xin, r0, (uint32_t) cm, xr);
   float ag[NT], au[NT];
 #pragma unroll
   for (int t = 0; t < NT; t++) ag[t] = au[t] = 0.0f;
@@ -574,7 +566,7 @@ void gate_up_kernel(const uint8_t* const* __restrict__ wg,
   for (int t = 0; t < NT; t++) {
     float vg = ag[t], vu = au[t];
     for (int o = L / 2; o > 0; o >>= 1) vg += __shfl_xor(vg, o, kWave), vu += __shfl_xor(vu, o, kWave);
-    if (ll == 0 && row < rows && t < cnt[m])
+    if (ll == 0 && row < rows && t < cm)
       h[(uint64_t) (r0 + t) * hs + row] = activate<ACT>(vg, vu, act, r0 + t);
   }
 }

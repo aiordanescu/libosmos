@@ -173,17 +173,11 @@ static bool applies(const Hy4Geometry *g, When w, int l)
 /* the tensor of that name checked against its role; taken[] marks it */
 static const GgufTensor *claim(const Ctx *c, const Role *r, const char *name, char *err)
 {
-  const GgufTensor *t = gguf_tensor(c->model, name);
-  if (!t)
-    return osmos_fail(err, "%s: %s", name, "missing"), NULL;
   uint64_t want[GGUF_MAX_DIMS];
   int n = 0;
   for (; n < GGUF_MAX_DIMS && r->dims[n] != D_NONE; n++)
     want[n] = dim(c, r->dims[n]);
-  if (!gguf_check_tensor(t, name, want, n, -1, NULL, r->path, r->types, err))
-    return NULL;
-  c->taken[t - c->model->tensors] = true;
-  return t;
+  return gguf_claim_tensor(c->model, c->taken, name, want, n, r->path, r->types, err);
 }
 
 /* a list of the Engram layers' columns: n_engram x cols integers */
@@ -225,8 +219,9 @@ static bool engram_spans(const Gguf *model, const Hy4Geometry *g, uint64_t *rows
 }
 
 /* blk.N. with N a nextn layer's (the drafter's) */
-static bool drafter_tensor(const char *name, const Hy4Geometry *g)
+static bool drafter_tensor(const char *name, const void *arg)
 {
+  const Hy4Geometry *g = arg;
   int l;
   return sscanf(name, "blk.%d.", &l) == 1 && l >= g->n_layers && l < g->n_layers + g->n_nextn;
 }
@@ -258,9 +253,7 @@ Hy4Weights *hy4_weights_create(const Gguf *model, char err[OSMOS_ERR])
         ok = (*(const GgufTensor **)((char *)&w->layer[l] + roles[i].field) = claim(&c, &roles[i], name, err));
       }
   }
-  for (size_t i = 0; ok && i < model->n_tensors; i++)
-    if (!taken[i] && !drafter_tensor(model->tensors[i].name, g))
-      ok = osmos_fail(err, "%s: %s", model->tensors[i].name, "a tensor no role of this layer's kind takes");
+  ok = ok && gguf_check_unclaimed(model, taken, drafter_tensor, g, "a tensor no role of this layer's kind takes", err);
   free(taken);
   if (!ok)
     return free(w), NULL;

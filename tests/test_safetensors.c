@@ -61,6 +61,9 @@ int main(void)
   printf("  refused:\n");
   assert(!st_create("/nonexistent/x.safetensors", err) && strstr(err, "cannot open"));
   assert(!st_create("/nonexistent/x.safetensors", NULL)); /* NULL err allowed (osmos/err.h) */
+  err[0] = 0;
+  assert(!st_create(NULL, err) && err[0]);
+  assert(!st_create(NULL, NULL));
   { /* file shorter than the 8-byte header length: refused without uint64 underflow */
     char shortp[512];
     snprintf(shortp, sizeof shortp, "%s/short.safetensors", dir);
