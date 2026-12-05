@@ -38,16 +38,19 @@ uint64_t slots_stamp(void)
   return last;
 }
 
-void slots_path(const Slots *s, const char *name, const char *ext, char *out, size_t cap)
+bool slots_path(const Slots *s, const char *name, const char *ext, char *out, size_t cap)
 {
-  snprintf(out, cap, "%s/%s%s", s->dir, name, ext);
+  const int w = snprintf(out, cap, "%s/%s%s", s->dir, name, ext);
+  return w > 0 && (size_t)w < cap;
 }
 
 void slots_unlink_entry(const Slots *s, const char *name)
 {
   char p[4096];
-  slots_path(s, name, ".bin", p, sizeof p), unlink(p);
-  slots_path(s, name, ".meta", p, sizeof p), unlink(p);
+  if (slots_path(s, name, ".bin", p, sizeof p))
+    unlink(p);
+  if (slots_path(s, name, ".meta", p, sizeof p))
+    unlink(p);
 }
 
 void slots_drop(Slots *s, uint32_t i)
@@ -68,11 +71,13 @@ bool slots_grow(Slots *s)
   return true;
 }
 
-/* bytes to a file under a temporary name, then renamed: the name holds the whole file or none */
+/* bytes to a file under a PID-unique temporary name, then renamed: the name holds the whole file or none */
 static bool write_file(const char *p, const void *a, uint64_t na, const void *b, uint64_t nb)
 {
   char tmp[4200];
-  snprintf(tmp, sizeof tmp, "%s.tmp", p);
+  const int tw = snprintf(tmp, sizeof tmp, "%s.%ld.tmp", p, (long)getpid());
+  if (tw <= 0 || (size_t)tw >= sizeof tmp)
+    return false;
   FILE *f = fopen(tmp, "wb");
   if (!f)
     return false;
@@ -97,8 +102,8 @@ bool slots_write_meta(const Slots *s, const Entry *e)
   const uint64_t sum = slots_fnv(buf, sizeof m + tb, FNV_SEED);
   memcpy(buf + sizeof m + tb, &sum, sizeof sum);
   char p[4096];
-  slots_path(s, e->name, ".meta", p, sizeof p);
-  const bool ok = write_file(p, buf, sizeof m + tb + sizeof sum, NULL, 0);
+  const bool ok = slots_path(s, e->name, ".meta", p, sizeof p) &&
+                  write_file(p, buf, sizeof m + tb + sizeof sum, NULL, 0);
   free(buf);
   return ok;
 }
@@ -108,8 +113,8 @@ bool slots_to_dir(Slots *s, uint32_t i)
 {
   Entry *e = &s->e[i];
   char p[4096];
-  slots_path(s, e->name, ".bin", p, sizeof p);
-  if (!write_file(p, e->state, e->bytes, NULL, 0) || !slots_write_meta(s, e))
+  if (!slots_path(s, e->name, ".bin", p, sizeof p) || !write_file(p, e->state, e->bytes, NULL, 0) ||
+      !slots_write_meta(s, e))
   {
     slots_unlink_entry(s, e->name);
     return false;
@@ -260,7 +265,9 @@ static bool index_dir(Slots *s, char *err)
     if (strncmp(nm, "slot-", 5) != 0)
       continue;
     char p[4096];
-    snprintf(p, sizeof p, "%s/%s", s->dir, nm);
+    const int pw = snprintf(p, sizeof p, "%s/%s", s->dir, nm);
+    if (pw <= 0 || (size_t)pw >= sizeof p)
+      continue;
     if (has_ext(nm, ".tmp")) /* a write that never ended - or another server's, still going */
     {
       if (stale(p, now))
@@ -277,7 +284,8 @@ static bool index_dir(Slots *s, char *err)
     Meta m;
     int32_t *t = NULL;
     char bp[4096];
-    slots_path(s, stem, ".bin", bp, sizeof bp);
+    if (!slots_path(s, stem, ".bin", bp, sizeof bp))
+      continue;
     struct stat st;
     const bool young = s->o.days <= 0;
     bool foreign = false;
@@ -285,11 +293,17 @@ static bool index_dir(Slots *s, char *err)
     if (foreign)
       continue; /* another identity's slot: its server's to keep or drop */
     ok = ok && (young || (double)(now > m.used ? now - m.used : 0) <= s->o.days * 86400e9);
-    if (!ok || !slots_grow(s))
+    if (!ok)
     {
       free(t);
       slots_unlink_entry(s, stem);
       continue;
+    }
+    if (!slots_grow(s)) /* OOM indexing: do not unlink valid on-disk slots */
+    {
+      free(t);
+      closedir(d);
+      return slots_fail(err, "out of memory");
     }
     Entry *e = &s->e[s->n++];
     *e = (Entry){t, m.n, NULL, m.bytes, m.used, {0}};
@@ -308,8 +322,12 @@ static bool index_dir(Slots *s, char *err)
     for (uint32_t i = 0; i < s->n && !known; i++)
       known = strlen(s->e[i].name) == strlen(nm) - 4 && !strncmp(s->e[i].name, nm, strlen(nm) - 4);
     char p[4096], mp[4096];
-    snprintf(p, sizeof p, "%s/%s", s->dir, nm);
-    snprintf(mp, sizeof mp, "%.*s.meta", (int)(strlen(p) - 4), p);
+    const int pw = snprintf(p, sizeof p, "%s/%s", s->dir, nm);
+    if (pw <= 4 || (size_t)pw >= sizeof p)
+      continue;
+    const int mw = snprintf(mp, sizeof mp, "%.*s.meta", pw - 4, p);
+    if (mw <= 0 || (size_t)mw >= sizeof mp)
+      continue;
     if (!known && access(mp, F_OK) != 0 && stale(p, now)) /* no .meta, and not a write still going */
       unlink(p);
   }

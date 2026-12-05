@@ -17,11 +17,31 @@ static bool same(const Entry *e, const int32_t *t, uint32_t n)
   return e->n == n && !memcmp(e->tokens, t, (uint64_t)n * sizeof *t);
 }
 
-static void slot_name(const Slots *s, const int32_t *tokens, uint32_t n, char out[32])
+/* 128-bit slot filename hash (two independent FNV-1a passes + length mix) */
+static void slot_name(const Slots *s, const int32_t *tokens, uint32_t n, char out[NAME])
 {
-  uint64_t h = slots_fnv(&s->o.identity, sizeof s->o.identity, FNV_SEED);
-  h = slots_fnv(tokens, (uint64_t)n * sizeof *tokens, h);
-  snprintf(out, 32, "slot-%016llx", (unsigned long long)h);
+  const uint64_t bytes = (uint64_t)n * sizeof *tokens;
+  uint64_t h1 = slots_fnv(&s->o.identity, sizeof s->o.identity, FNV_SEED);
+  h1 = slots_fnv(tokens, bytes, h1);
+  uint64_t h2 = slots_fnv(&n, sizeof n, FNV_SEED2);
+  h2 = slots_fnv(&s->o.identity, sizeof s->o.identity, h2);
+  for (uint32_t i = n; i-- > 0;)
+    h2 = slots_fnv(&tokens[i], sizeof *tokens, h2);
+  snprintf(out, NAME, "slot-%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
+}
+
+/* drop any existing entry with identical tokens OR identical filename (prevents file aliasing) */
+static void drop_existing(Slots *s, const int32_t *tokens, uint32_t n, const char *name)
+{
+  for (uint32_t i = 0; i < s->n;)
+    if (same(&s->e[i], tokens, n) || !strcmp(s->e[i].name, name))
+    {
+      if (!s->e[i].state)
+        slots_unlink_entry(s, s->e[i].name);
+      slots_drop(s, i);
+    }
+    else
+      i++;
 }
 
 bool slots_keeps(const Slots *s, uint32_t n) { return s && n >= s->o.min_tokens; }
@@ -36,14 +56,9 @@ bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_
   const bool past_ram = bytes > s->o.ram_bytes; /* RAM could not hold it alone: the folder's, or not kept */
   if (n < s->o.min_tokens || (past_ram && !s->dir))
     return free(state), true;
-  for (uint32_t i = 0; i < s->n; i++) /* the same conversation kept already: this one in its place */
-    if (same(&s->e[i], tokens, n))
-    {
-      if (!s->e[i].state)
-        slots_unlink_entry(s, s->e[i].name);
-      slots_drop(s, i);
-      break;
-    }
+  char name[NAME];
+  slot_name(s, tokens, n, name);
+  drop_existing(s, tokens, n, name);
   Entry e = {malloc((uint64_t)n * sizeof *tokens), n, state, bytes, slots_stamp(), {0}};
   if (!e.tokens || !slots_grow(s))
   {
@@ -51,7 +66,7 @@ bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_
     return slots_fail(err, "out of memory");
   }
   memcpy(e.tokens, tokens, (uint64_t)n * sizeof *tokens);
-  slot_name(s, tokens, n, e.name);
+  memcpy(e.name, name, sizeof e.name);
   s->e[s->n++] = e;
   if (past_ram) /* straight to the folder: the ones in RAM stay */
   {
@@ -142,22 +157,20 @@ bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t byte
     return slots_fail(err, "no store, tokens or save");
   if (n < s->o.min_tokens || !s->dir)
     return true;
-  for (uint32_t i = 0; i < s->n; i++) /* the same conversation kept already: this one in its place */
-    if (same(&s->e[i], tokens, n))
-    {
-      if (!s->e[i].state)
-        slots_unlink_entry(s, s->e[i].name);
-      slots_drop(s, i);
-      break;
-    }
+  char name[NAME];
+  slot_name(s, tokens, n, name);
+  drop_existing(s, tokens, n, name);
   Entry e = {malloc((uint64_t)n * sizeof *tokens), n, NULL, bytes, slots_stamp(), {0}};
   if (!e.tokens || !slots_grow(s))
     return free(e.tokens), slots_fail(err, "out of memory");
   memcpy(e.tokens, tokens, (uint64_t)n * sizeof *tokens);
-  slot_name(s, tokens, n, e.name);
+  memcpy(e.name, name, sizeof e.name);
   char bin[4096], tmp[4200];
-  slots_path(s, e.name, ".bin", bin, sizeof bin);
-  snprintf(tmp, sizeof tmp, "%s.tmp", bin);
+  if (!slots_path(s, e.name, ".bin", bin, sizeof bin))
+    return free(e.tokens), slots_fail(err, "a slot path is too long");
+  const int tw = snprintf(tmp, sizeof tmp, "%s.%ld.tmp", bin, (long)getpid());
+  if (tw <= 0 || (size_t)tw >= sizeof tmp)
+    return free(e.tokens), slots_fail(err, "a slot path is too long");
   FilePieces fp = {fopen(tmp, "wb"), 0};
   bool ok = fp.f && save(ctx, file_sink, &fp) && fp.done == bytes && fflush(fp.f) == 0 && fsync(fileno(fp.f)) == 0;
   if (fp.f && fclose(fp.f) != 0)
@@ -193,8 +206,7 @@ bool slots_take_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err
   else /* the folder's: read in pieces, its files removed */
   {
     char p[4096];
-    slots_path(s, e->name, ".bin", p, sizeof p);
-    FilePieces fp = {fopen(p, "rb"), 0};
+    FilePieces fp = {slots_path(s, e->name, ".bin", p, sizeof p) ? fopen(p, "rb") : NULL, 0};
     ok = fp.f && load(ctx, e->bytes, file_source, &fp) && fp.done == e->bytes;
     if (fp.f)
       fclose(fp.f);
@@ -231,7 +243,7 @@ bool slots_room(Slots *s, uint64_t bytes, char err[OSMOS_ERR])
 {
   if (!s || bytes > s->o.ram_bytes)
     return slots_fail(err, "a state larger than RAM's room for kept conversations");
-  while (slots_ram_bytes(s) + bytes > s->o.ram_bytes)
+  while (slots_ram_bytes(s) > s->o.ram_bytes - bytes)
   {
     const int64_t i = slots_lru(s, false, -1);
     if (!s->dir)
