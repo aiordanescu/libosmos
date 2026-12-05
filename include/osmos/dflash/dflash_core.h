@@ -90,11 +90,33 @@ bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRing
                     const int32_t *pos0, const int32_t *ctx_from, const uint32_t *n, float conf_min, float cum_min,
                     int32_t *drafts, float *conf, uint32_t stride, int *counts, char *err);
 
+/* shared drafter setup, ring allocation, and cursor/bounds helpers */
+bool df_validate_taps(const Q4xDflashGeometry *dg, int n_layers, bool final_tap, int *tap_of, int tap_of_cap,
+                      char *err);
+bool df_rings_alloc(GpuBufs *bufs, OsmosLedger *l, const Q4xDflashGeometry *dg, uint32_t ring_rows, float **dk,
+                    float **dv);
+void df_rings_free(OsmosLedger *l, float **dk, float **dv);
+bool df_seed_bounds_ok(uint64_t step_id, uint64_t f_steps, uint32_t step_n, int32_t step_pos0, int32_t pos,
+                       int32_t from, int32_t to, char *err);
+
+static inline uint32_t df_ring_size(uint32_t window, uint32_t margin, uint32_t max_ctx)
+{
+  const uint64_t want = (uint64_t)window + margin;
+  return want < max_ctx ? (uint32_t)want : max_ctx;
+}
+
 /* advance a sequence's drafter cursor after seeding [from, to): a gap resets df_lo to from */
 static inline void df_cursor_advance(int32_t *df_lo, int32_t *df_pos, int32_t from, int32_t to)
 {
   *df_lo = from > *df_pos ? from : from < *df_lo ? from : *df_lo;
   *df_pos = to;
+}
+
+/* drop drafter context past a rolled-back position */
+static inline void df_cursor_rollback(int32_t *df_lo, int32_t *df_pos, int32_t pos)
+{
+  if (*df_pos > pos)
+    *df_pos = pos, *df_lo = *df_lo < pos ? *df_lo : pos;
 }
 
 /* drafts a round can propose at pos0 within block, max_ctx, caller max, and an optional extra reach cap */

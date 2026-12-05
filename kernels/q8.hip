@@ -19,10 +19,11 @@ namespace q8 {
 __global__ __launch_bounds__(kWave* kWavesPerBlock) void round_kernel(const float* __restrict__ x, uint32_t rows,
                                                                        uint32_t cols, uint32_t xs,
                                                                        int8_t* __restrict__ q, float* __restrict__ d) {
-  const uint32_t nblk = cols / LANE_Q8_VALUES, blk = blockIdx.x * kWavesPerBlock + threadIdx.x / kWave;
+  const uint32_t nblk = cols / LANE_Q8_VALUES;
+  const uint64_t blk = (uint64_t) blockIdx.x * kWavesPerBlock + threadIdx.x / kWave;
   const int lane = threadIdx.x % kWave;
-  if (blk >= rows * nblk) return;  // the whole wave
-  const uint32_t r = blk / nblk, s = blk % nblk;
+  if (blk >= (uint64_t) rows * nblk) return;  // the whole wave
+  const uint32_t r = (uint32_t) (blk / nblk), s = (uint32_t) (blk % nblk);
   const float v = x[(uint64_t) r * xs + (uint64_t) s * LANE_Q8_VALUES + lane];
   float a = fabsf(v);
   for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));
@@ -41,10 +42,11 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void round_entries_kernel(co
   const uint32_t m = blockIdx.y;
   const int32_t c = cnt[m];
   if (c <= 0) return;
-  const uint32_t nblk = cols / LANE_Q8_VALUES, blk = blockIdx.x * kWavesPerBlock + threadIdx.x / kWave;
+  const uint32_t nblk = cols / LANE_Q8_VALUES;
+  const uint64_t blk = (uint64_t) blockIdx.x * kWavesPerBlock + threadIdx.x / kWave;
   const int lane = threadIdx.x % kWave;
-  if (blk >= (uint32_t) c * nblk) return;
-  const uint32_t r = (uint32_t) xrow[m] + blk / nblk, s = blk % nblk;
+  if (blk >= (uint64_t) (uint32_t) c * nblk) return;
+  const uint32_t r = (uint32_t) xrow[m] + (uint32_t) (blk / nblk), s = (uint32_t) (blk % nblk);
   const float v = x[(uint64_t) r * xs + (uint64_t) s * LANE_Q8_VALUES + lane];
   float a = fabsf(v);
   for (int o = kWave / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, kWave));
@@ -56,20 +58,20 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void round_entries_kernel(co
 
 namespace {
 
-template <quant::Type T, int NT, int L, int E>
+template <quant::Type T, int NT, int L>
 bool launch(const void* const* w, const int32_t* cnt, const int32_t* xrow, const int32_t* xin, uint32_t n, uint32_t rows, uint32_t cols,
-            const int8_t* q, const float* d, float* y, uint32_t ys, hipStream_t s) {
+            const int8_t* q, const float* d, float* y, uint32_t ys, int32_t lo, int32_t hi, hipStream_t s) {
   const uint32_t per_block = q8::kWavesPerBlock * (q8::kWave / L);
-  q8::group_tok_kernel<T, NT, L, E><<<dim3((rows + per_block - 1) / per_block, n), q8::kWave * q8::kWavesPerBlock, 0,
-                                      s>>>((const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys);
+  q8::group_tok_kernel<T, NT, L><<<dim3((rows + per_block - 1) / per_block, n), q8::kWave * q8::kWavesPerBlock, 0,
+                                   s>>>((const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys, lo, hi);
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T, int NT, int E>
+template <quant::Type T, int NT>
 bool by_lanes(const void* const* w, const int32_t* cnt, const int32_t* xrow, const int32_t* xin, uint32_t n, uint32_t rows, uint32_t cols,
-              const int8_t* q, const float* d, float* y, uint32_t ys, hipStream_t s) {
-  if (LANE_Q8_LANES(cols) == 32) return launch<T, NT, 32, E>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
-  return launch<T, NT, 16, E>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
+              const int8_t* q, const float* d, float* y, uint32_t ys, int32_t lo, int32_t hi, hipStream_t s) {
+  if (LANE_Q8_LANES(cols) == 32) return launch<T, NT, 32>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, lo, hi, s);
+  return launch<T, NT, 16>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, lo, hi, s);
 }
 
 // at most max_cnt rows a matrix: one launch at max_cnt (every matrix's rows 1 .. max_cnt), or exact - a table in any
@@ -92,78 +94,78 @@ bool by_tokens(const void* const* w, const int32_t* cnt, const int32_t* xrow, co
       const uint32_t m = n / lo;
       return m < cap ? m : cap;
     };
-    ok = by_lanes<T, 1, 0>(w, cnt, xrow, xin, cap, rows, cols, q, d, y, ys, s);
-    if (max_cnt >= 2 && n >= 2) ok = ok && by_lanes<T, 2, 1>(w, cnt, xrow, xin, lim(2), rows, cols, q, d, y, ys, s);
+    ok = by_lanes<T, 1>(w, cnt, xrow, xin, cap, rows, cols, q, d, y, ys, 0, 1, s);
+    if (max_cnt >= 2 && n >= 2) ok = ok && by_lanes<T, 2>(w, cnt, xrow, xin, lim(2), rows, cols, q, d, y, ys, 1, 2, s);
     if (max_cnt >= 3 && n >= 3) {
       const uint32_t m = lim(3);
-      ok = ok && (max_cnt == 3 ? by_lanes<T, 3, 2>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s)
-                               : by_lanes<T, 4, 2>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s));
+      ok = ok && (max_cnt == 3 ? by_lanes<T, 3>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, 2, 3, s)
+                               : by_lanes<T, 4>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, 2, 4, s));
     }
     if (max_cnt >= 5 && n >= 5) {
       const uint32_t m = lim(5);
       const uint32_t top5 = max_cnt < 8 ? max_cnt : 8;
       switch (top5) {
 #define TOK(nt) \
-  case nt: ok = ok && by_lanes<T, nt, 4>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, s); break;
+  case nt: ok = ok && by_lanes<T, nt>(w, cnt, xrow, xin, m, rows, cols, q, d, y, ys, 4, nt, s); break;
         TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
         default: return false;
       }
     }
-    if (max_cnt >= 9 && n >= 9) ok = ok && by_lanes<T, 12, 8>(w, cnt, xrow, xin, lim(9), rows, cols, q, d, y, ys, s);
-    if (max_cnt >= 13 && n >= 13) ok = ok && by_lanes<T, 16, 12>(w, cnt, xrow, xin, lim(13), rows, cols, q, d, y, ys, s);
+    if (max_cnt >= 9 && n >= 9) ok = ok && by_lanes<T, 12>(w, cnt, xrow, xin, lim(9), rows, cols, q, d, y, ys, 8, 12, s);
+    if (max_cnt >= 13 && n >= 13) ok = ok && by_lanes<T, 16>(w, cnt, xrow, xin, lim(13), rows, cols, q, d, y, ys, 12, 16, s);
     return ok;
   }
   if (exact) {
-    ok = by_lanes<T, 1, 0>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
+    ok = by_lanes<T, 1>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, 0, 1, s);
     if (max_cnt >= 2) {
       const uint32_t top2 = max_cnt < 8 ? max_cnt : 8;
       switch (top2) {
 #define TOK(nt) \
-  case nt: ok = ok && by_lanes<T, nt, 1>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s); break;
+  case nt: ok = ok && by_lanes<T, nt>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, 1, nt, s); break;
         TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
         default: return false;
       }
     }
-    if (max_cnt >= 9) ok = ok && by_lanes<T, 12, 8>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
-    if (max_cnt >= 13) ok = ok && by_lanes<T, 16, 12>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
+    if (max_cnt >= 9) ok = ok && by_lanes<T, 12>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, 8, 12, s);
+    if (max_cnt >= 13) ok = ok && by_lanes<T, 16>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, 12, 16, s);
     return ok;
   }
   switch (max_cnt) {
 #define TOK(nt) \
-  case nt: return by_lanes<T, nt, q8::kSelAll>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
+  case nt: return by_lanes<T, nt>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, 0, q8::kSelAllHi, s);
     TOK(1) TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
     case 9:
     case 10:
     case 11:
-    case 12: return by_lanes<T, 12, q8::kSelAll>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
+    case 12: return by_lanes<T, 12>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, 0, q8::kSelAllHi, s);
     case 13:
     case 14:
     case 15:
-    case 16: return by_lanes<T, 16, q8::kSelAll>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, s);
+    case 16: return by_lanes<T, 16>(w, cnt, xrow, xin, n, rows, cols, q, d, y, ys, 0, q8::kSelAllHi, s);
     default: return false;
   }
 }
 
-template <quant::Type T, int NT, int L, int E, int ACT>
-bool launch_gate_up(const q8::GateUp& g, hipStream_t s) {
+template <quant::Type T, int NT, int L, int ACT>
+bool launch_gate_up(const q8::GateUp& g, int32_t lo, int32_t hi, hipStream_t s) {
   const uint32_t per_block = q8::kWavesPerBlock * (q8::kWave / L);
-  q8::gate_up_kernel<T, NT, L, E, ACT><<<dim3((g.rows + per_block - 1) / per_block, g.n),
-                                         q8::kWave * q8::kWavesPerBlock, 0, s>>>(
+  q8::gate_up_kernel<T, NT, L, ACT><<<dim3((g.rows + per_block - 1) / per_block, g.n),
+                                      q8::kWave * q8::kWavesPerBlock, 0, s>>>(
       (const uint8_t* const*) g.wg, (const uint8_t* const*) g.wu, g.cnt, g.xrow, g.xin, g.rows, g.cols, g.q, g.d,
-      g.args, g.h, g.hs);
+      g.args, g.h, g.hs, lo, hi);
   return hipGetLastError() == hipSuccess;
 }
 
-template <quant::Type T, int NT, int E>
-bool gate_up_lanes(const q8::GateUp& g, hipStream_t s) {
+template <quant::Type T, int NT>
+bool gate_up_lanes(const q8::GateUp& g, int32_t lo, int32_t hi, hipStream_t s) {
   if (g.act == q8::kActInk2)
-    return LANE_Q8_LANES(g.cols) == 32 ? launch_gate_up<T, NT, 32, E, q8::kActInk2>(g, s)
-                                       : launch_gate_up<T, NT, 16, E, q8::kActInk2>(g, s);
-  return LANE_Q8_LANES(g.cols) == 32 ? launch_gate_up<T, NT, 32, E, q8::kActLane>(g, s)
-                                     : launch_gate_up<T, NT, 16, E, q8::kActLane>(g, s);
+    return LANE_Q8_LANES(g.cols) == 32 ? launch_gate_up<T, NT, 32, q8::kActInk2>(g, lo, hi, s)
+                                       : launch_gate_up<T, NT, 16, q8::kActInk2>(g, lo, hi, s);
+  return LANE_Q8_LANES(g.cols) == 32 ? launch_gate_up<T, NT, 32, q8::kActLane>(g, lo, hi, s)
+                                     : launch_gate_up<T, NT, 16, q8::kActLane>(g, lo, hi, s);
 }
 
 template <quant::Type T>
@@ -179,21 +181,21 @@ bool gate_up_tokens(const q8::GateUp& g, uint32_t max_cnt, bool exact, bool by_c
     };
     q8::GateUp r = g;
     r.n = cap;
-    ok = gate_up_lanes<T, 1, 0>(r, s);
+    ok = gate_up_lanes<T, 1>(r, 0, 1, s);
     if (max_cnt >= 2 && g.n >= 2) {
       r.n = lim(2);
-      ok = ok && gate_up_lanes<T, 2, 1>(r, s);
+      ok = ok && gate_up_lanes<T, 2>(r, 1, 2, s);
     }
     if (max_cnt >= 3 && g.n >= 3) {
       r.n = lim(3);
-      ok = ok && (max_cnt == 3 ? gate_up_lanes<T, 3, 2>(r, s) : gate_up_lanes<T, 4, 2>(r, s));
+      ok = ok && (max_cnt == 3 ? gate_up_lanes<T, 3>(r, 2, 3, s) : gate_up_lanes<T, 4>(r, 2, 4, s));
     }
     if (max_cnt >= 5 && g.n >= 5) {
       r.n = lim(5);
       const uint32_t top5 = max_cnt < 8 ? max_cnt : 8;
       switch (top5) {
 #define TOK(nt) \
-  case nt: ok = ok && gate_up_lanes<T, nt, 4>(r, s); break;
+  case nt: ok = ok && gate_up_lanes<T, nt>(r, 4, nt, s); break;
         TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
         default: return false;
@@ -201,43 +203,43 @@ bool gate_up_tokens(const q8::GateUp& g, uint32_t max_cnt, bool exact, bool by_c
     }
     if (max_cnt >= 9 && g.n >= 9) {
       r.n = lim(9);
-      ok = ok && gate_up_lanes<T, 12, 8>(r, s);
+      ok = ok && gate_up_lanes<T, 12>(r, 8, 12, s);
     }
     if (max_cnt >= 13 && g.n >= 13) {
       r.n = lim(13);
-      ok = ok && gate_up_lanes<T, 16, 12>(r, s);
+      ok = ok && gate_up_lanes<T, 16>(r, 12, 16, s);
     }
     return ok;
   }
   if (exact) {
-    ok = gate_up_lanes<T, 1, 0>(g, s);
+    ok = gate_up_lanes<T, 1>(g, 0, 1, s);
     if (max_cnt >= 2) {
       const uint32_t top2 = max_cnt < 8 ? max_cnt : 8;
       switch (top2) {
 #define TOK(nt) \
-  case nt: ok = ok && gate_up_lanes<T, nt, 1>(g, s); break;
+  case nt: ok = ok && gate_up_lanes<T, nt>(g, 1, nt, s); break;
         TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
         default: return false;
       }
     }
-    if (max_cnt >= 9) ok = ok && gate_up_lanes<T, 12, 8>(g, s);
-    if (max_cnt >= 13) ok = ok && gate_up_lanes<T, 16, 12>(g, s);
+    if (max_cnt >= 9) ok = ok && gate_up_lanes<T, 12>(g, 8, 12, s);
+    if (max_cnt >= 13) ok = ok && gate_up_lanes<T, 16>(g, 12, 16, s);
     return ok;
   }
   switch (max_cnt) {
 #define TOK(nt) \
-  case nt: return gate_up_lanes<T, nt, q8::kSelAll>(g, s);
+  case nt: return gate_up_lanes<T, nt>(g, 0, q8::kSelAllHi, s);
     TOK(1) TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7) TOK(8)
 #undef TOK
     case 9:
     case 10:
     case 11:
-    case 12: return gate_up_lanes<T, 12, q8::kSelAll>(g, s);
+    case 12: return gate_up_lanes<T, 12>(g, 0, q8::kSelAllHi, s);
     case 13:
     case 14:
     case 15:
-    case 16: return gate_up_lanes<T, 16, q8::kSelAll>(g, s);
+    case 16: return gate_up_lanes<T, 16>(g, 0, q8::kSelAllHi, s);
     default: return false;
   }
 }
@@ -277,8 +279,10 @@ bool q8::gate_up(uint32_t type, const GateUp& g, uint32_t max_cnt, bool exact, b
 bool q8::round_entries(const float* x, const int32_t* xrow, const int32_t* cnt, uint32_t n_ent, uint32_t max_cnt,
                        uint32_t cols, uint32_t xs, int8_t* q, float* d, hipStream_t s) {
   if (!n_ent || !max_cnt || !cols || cols % LANE_Q8_VALUES || xs < cols) return false;
-  const uint32_t blocks = max_cnt * (cols / LANE_Q8_VALUES);
-  q8::round_entries_kernel<<<dim3((blocks + q8::kWavesPerBlock - 1) / q8::kWavesPerBlock, n_ent),
+  const uint64_t blocks = (uint64_t) max_cnt * (cols / LANE_Q8_VALUES);
+  const uint64_t gx = (blocks + q8::kWavesPerBlock - 1) / q8::kWavesPerBlock;
+  if (gx > 0xffffffffu) return false;
+  q8::round_entries_kernel<<<dim3((uint32_t) gx, n_ent),
                              q8::kWave * q8::kWavesPerBlock, 0, s>>>(x, xrow, cnt, cols, xs, q, d);
   return hipGetLastError() == hipSuccess;
 }
@@ -287,7 +291,9 @@ extern "C" bool q8_round(const float* x, uint32_t rows, uint32_t cols, uint32_t 
                          void* stream) {
   if (!rows || !cols || cols % LANE_Q8_VALUES || xs < cols) return false;
   const uint64_t blocks = (uint64_t) rows * (cols / LANE_Q8_VALUES);
-  q8::round_kernel<<<(unsigned) ((blocks + q8::kWavesPerBlock - 1) / q8::kWavesPerBlock),
+  const uint64_t gx = (blocks + q8::kWavesPerBlock - 1) / q8::kWavesPerBlock;
+  if (gx > 0xffffffffu) return false;
+  q8::round_kernel<<<(unsigned) gx,
                      q8::kWave * q8::kWavesPerBlock, 0, (hipStream_t) stream>>>(x, rows, cols, xs, q, d);
   return hipGetLastError() == hipSuccess;
 }

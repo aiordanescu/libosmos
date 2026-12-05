@@ -10,8 +10,9 @@
    one's tokens in memory for the prefix match. a few dozen at most: linear scans */
 
 #define FNV_SEED 1469598103934665603ull
+#define FNV_SEED2 0x9e3779b97f4a7c15ull
 #define FNV_PRIME 1099511628211ull
-#define NAME 32 /* "slot-" + 16 hex digits + an extension */
+#define NAME 48 /* "slot-" + 32 hex digits (128-bit hash) + NUL */
 
 typedef struct Entry
 {
@@ -44,7 +45,7 @@ bool slots_fail(char *err, const char *why);
 uint64_t slots_fnv(const void *p, uint64_t n, uint64_t h);
 bool slots_grow(Slots *s);
 int64_t slots_lru(const Slots *s, bool dir, int64_t keep);
-void slots_path(const Slots *s, const char *name, const char *ext, char *out, size_t cap);
+bool slots_path(const Slots *s, const char *name, const char *ext, char *out, size_t cap);
 uint64_t slots_stamp(void);
 bool slots_to_dir(Slots *s, uint32_t i);
 void slots_trim_dir(Slots *s, int64_t keep);

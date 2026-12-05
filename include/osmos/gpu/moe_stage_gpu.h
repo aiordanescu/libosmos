@@ -1,0 +1,68 @@
+#ifndef OSMOS_GPU_MOE_STAGE_GPU_H
+#define OSMOS_GPU_MOE_STAGE_GPU_H
+
+/* GPU-side MoE routing table staging and membrane acquisition shared across families (Hy4, Mc5, Q4x):
+   carves Q4xExpertTiles, stages prefill/decode expert tables into one compact async H2D copy, and acquires
+   each run's 3 expert pointers from either a whole-resident host table or the streaming membrane */
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "osmos/err.h"
+#include "osmos/gpu/q4x_ops.h"
+#include "osmos/mem/membrane.h"
+#include "osmos/mem/moe_stage.h"
+#include "osmos/model/moe_route.h"
+
+/* carved device pointers for a prefill MoE layer (one compact async H2D copy) */
+typedef struct MoeReadTab
+{
+  const void **wg, **wu, **wd;
+  int32_t *rcnt, *rgidx, *rhidx, *sidx;
+  uint32_t *rx, *ry, *rxd, *ryd;
+  float *wsel;
+} MoeReadTab;
+
+/* carved device pointers for a streamed decode MoE layer (one compact async H2D copy) */
+typedef struct MoeDecTab
+{
+  const void **wg, **wu, **wd;
+  int32_t *gidx, *sidx, *cnt, *xrow;
+  float *wsel;
+  uint32_t ne;
+} MoeDecTab;
+
+/* caller-owned host/pinned/device scratch buffers used during host-side MoE routing and staging */
+typedef struct MoeHostScratch
+{
+  int32_t *pin_idx, *h_sidx, *h_rgidx, *h_rhidx, *h_rcnt;
+  float *pin_w;
+  uint32_t *h_by, *h_run, *h_estart;
+  uint64_t *rkey;
+  MoeEntry *h_ent;
+  uint8_t *moe_build, *moe_pin, *moe_dev;
+  uint64_t moe_cap;
+  const void *(*h_ex)[3];
+} MoeHostScratch;
+
+/* acquire each run's 3 expert pointers into h_ex[0..rt->runs-1]: from h_tab when whole, else membrane visit/score/hold/wait */
+bool moe_experts_in_memory(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
+                           const MoeRoute *rt, uint32_t picks, const void *(*h_ex)[3], char err[OSMOS_ERR]);
+
+/* carve the 11 device arrays of Q4xExpertTiles out of st */
+bool moe_stage_carve_tiles(MoeStage *st, const Q4xExpertBounds *bd, uint32_t E, Q4xExpertTiles *et);
+
+/* copy router picks and weights D2H on stream, check for per-token duplicates, and group by expert via moe_route */
+bool moe_stage_picks(const int32_t *d_idx, const float *d_w, uint32_t nk, uint32_t K, uint32_t E, MoeHostScratch *sc,
+                     void *stream, void *wait_ev, bool drain, MoeRoute *rt);
+
+/* acquire experts and pack prefill mm_group tables into one compact async H2D copy */
+bool moe_stage_read(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                    uint32_t d_in, uint32_t d_ff, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
+                    uint32_t *entries, MoeReadTab *out);
+
+/* acquire experts and pack decode q8/mv_group_tok tables into one compact async H2D copy */
+bool moe_stage_decode(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                      uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream, MoeDecTab *out);
+
+#endif

@@ -36,3 +36,9 @@ bool meta_flags(GgufMeta *m, const char *key, size_t n, bool *out); /* an array 
 /* verify tensor dims (exact, or >= at min_dim_idx), qtype/path, and byte size; false with err on mismatch */
 bool gguf_check_tensor(const GgufTensor *t, const char *name, const uint64_t *want_dims, int n_dims, int min_dim_idx,
                        const char *min_dim_err, uint32_t path, uint64_t types_mask, char *err);
+/* look up name in model, verify via gguf_check_tensor (exact dims), mark taken[], and return the tensor (or NULL) */
+const GgufTensor *gguf_claim_tensor(const Gguf *model, bool *taken, const char *name, const uint64_t *want_dims,
+                                    int n_dims, uint32_t path, uint64_t types_mask, char *err);
+/* fail if any tensor in model was not claimed (and not ignored by ignore(name, arg)) */
+bool gguf_check_unclaimed(const Gguf *model, const bool *taken, bool (*ignore)(const char *name, const void *arg),
+                          const void *arg, const char *why, char *err);

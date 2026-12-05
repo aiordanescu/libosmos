@@ -69,6 +69,7 @@ static bool scratch(Forward *f)
       {&b->clist, f->cand_words ? (uint64_t)f->score_rows * (uint64_t)g->cand_blocks * 4 : 0},
       {&b->clist_n, f->cand_words ? (uint64_t)f->score_rows * 4 : 0},
       {&b->bmax, f->cand_words ? (uint64_t)f->score_rows * ((f->score_stride + g->cand_block - 1) / g->cand_block) * F : 0},
+      {&b->sel_chunk, f->sel_chunk_bytes},
       {&b->rwp, P * F},                 {&b->x16, B * (widest > egv ? widest : egv) * 2},
       /* past the last slot, a part's tiles read whole: group_gemm_kernel loads a block's every column tile's x (the
          WMMAs past an expert's tokens skipped), up to 8 tiles past its own - as Qwen's (src/q4x/hip_q4x_make.c) */
@@ -196,6 +197,20 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
       (max_ctx / (uint32_t)w->geo.compress[w->geo.cand_source] + w->geo.cand_block - 1) / w->geo.cand_block >
           (uint32_t)w->geo.cand_blocks) /* a context this long passes the candidate blocks: their bits a token */
     f->cand_words = ((f->score_stride + w->geo.cand_block - 1) / w->geo.cand_block + 31) / 32;
+  {
+    const uint32_t topk = (uint32_t)w->geo.ix_topk, cb = (uint32_t)w->geo.cand_blocks;
+    const uint32_t nb = w->geo.cand_block ? (f->score_stride + (uint32_t)w->geo.cand_block - 1) / (uint32_t)w->geo.cand_block : 0;
+    uint64_t need = 0;
+    if (topk && (uint64_t)f->score_stride >= 4ull * 32ull * topk)
+      need = ops_select_scratch(f->score_rows, topk);
+    if (f->cand_words && cb && (uint64_t)nb >= 4ull * 32ull * cb)
+    {
+      const uint64_t cneed = ops_select_scratch(f->score_rows, cb);
+      if (cneed > need)
+        need = cneed;
+    }
+    f->sel_chunk_bytes = need;
+  }
   f->eg_fd = -1;
   f->pf.on = getenv("DS4_PROFILE") != NULL;
   f->no_int8 = o && o->no_int8;

@@ -40,6 +40,8 @@ typedef struct Dialect
   void (*loose)(const char *text, const char *shape, size_t n, JsonBuf *out);
   bool preserves; /* its template's preserve_thinking default: osmos.json's preserve_thinking unset, this (a reader
                      that takes the pack's: Request.preserve_default) */
+  bool has_format; /* true when the template supports response_format (DeepSeek only; others refuse non-text once in
+                      request_read) */
 } Dialect;
 
 /* the dialect of a model family, or NULL (one naming more than DIALECT_REFUSED_MAX refused texts too) - pre the model's

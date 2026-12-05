@@ -24,37 +24,31 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "api.h"
 #include "config.h"
 #include "dialect.h"
+#include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/model/gguf.h"
 #include "osmos/version.h"
 
 #define API_PORT 8091  /* the installer's first (tools/install/rig.py PORT_BASE) */
-#define API_CONNS 16   /* connections at once: past it a 503 (a local client's handful; the engine runs few) */
+#define API_CONNS 16   /* base concurrent connections (scales with parallel + 16 when parallel > 1) */
 #define API_POLL_MS 1000
 #define API_IDLE_S 10  /* a request's bytes awaited this long at most: an idle connection closed, not held */
 #define API_STALL_S 60 /* a reply's send blocked this long: its client taken as gone (a stream's run STOPped) */
 #define API_QUIT_S 120 /* the engine's end awaited this long on a stop: its conversations written to their folder */
 
-static const char *opt(int argc, char **argv, const char *name, const char *dflt)
-{
-  for (int i = 1; i + 1 < argc; i++)
-    if (!strcmp(argv[i], name))
-      return argv[i + 1];
-  return dflt;
-}
-
-static bool has(int argc, char **argv, const char *name)
-{
-  for (int i = 1; i < argc; i++)
-    if (!strcmp(argv[i], name))
-      return true;
-  return false;
-}
+static const char kUsage[] =
+    "usage:\n"
+    "  osmos-api --config <pack>/osmos.json [--port N] [--host A] [--engine <osmos-serve>]\n"
+    "            [--ctx N|Nk|Nm] [--kv-tokens N|auto | --kv-gb GiB]\n"
+    "            [--allow-origin <origin>]... [--keepalive-ms N]\n"
+    "  osmos-api --tokenize --model <first shard>\n"
+    "  osmos-api --version | --help\n";
 
 static int die(const char *why)
 {
@@ -66,6 +60,7 @@ static Api api;
 static bool loopback; /* bound to a loopback address: a Host not its names refused (DNS rebinding) */
 static int port_bound;
 static pthread_mutex_t conns_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t conns_cv;
 static int conns;
 
 /* a Host one of this loopback server's names - localhost, 127.0.0.1, [::1] (case aside) - with its port or none */
@@ -89,40 +84,77 @@ static bool host_ours(const char *host)
 static void answer(Http *h)
 {
   char err[OSMOS_ERR] = "";
-  const int status = http_read(h, err);
+  HttpHead rd;
+  int status = http_read_head(h, &rd, err);
   if (status)
   {
     http_error(h, status, err);
-    http_linger(h->fd, true); /* its bytes unread: drained, so the client reads the status, not a reset */
+    if (rd.any_bytes)
+      http_linger(h->fd, true); /* unread body bytes drained; skip 2s linger on 0-byte idle timeouts */
+    http_head_free(&rd);
     return;
   }
-  /* a web page's request refused before anything is read into the engine: any page can POST text/plain to
-     localhost with no preflight - a browser says its Origin, and DNS rebinding a Host not this server's */
+  /* validate Host and Origin BEFORE 100-Continue or body allocation (and Host before OPTIONS preflight) */
+  if (!h->host[0])
+  {
+    http_error(h, 400, "no Host header (HTTP/1.1 requires one)");
+    http_linger(h->fd, true), http_head_free(&rd);
+    return;
+  }
+  if (loopback && !host_ours(h->host))
+  {
+    http_error(h, 403, "a Host not this server's (localhost, 127.0.0.1 or [::1], its port): refused");
+    http_linger(h->fd, true), http_head_free(&rd);
+    return;
+  }
   if (h->origin[0]) /* a browser's: its origin named by --allow-origin taken (CORS), any other refused */
   {
     bool allowed = false;
     for (int i = 0; !allowed && i < api.n_allow; i++)
       allowed = !strcmp(h->origin, api.allow[i]);
     if (!allowed)
-      return (void)http_error(h, 403, "a browser's request (an Origin header): osmos-api serves local clients and the "
-                                      "origins --allow-origin names, not this page");
-    snprintf(h->cors, sizeof h->cors, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", h->origin);
+    {
+      http_error(h, 403,
+                 "a browser's request (an Origin header): osmos-api serves local clients and the origins "
+                 "--allow-origin names, not this page");
+      http_linger(h->fd, true), http_head_free(&rd);
+      return;
+    }
+    snprintf(h->cors, sizeof h->cors,
+             "Access-Control-Allow-Origin: %s\r\n"
+             "Access-Control-Expose-Headers: x-osmos-loop, x-osmos-seed, x-osmos-prompt, x-should-retry\r\n"
+             "Vary: Origin\r\n",
+             h->origin);
     if (!strcmp(h->method, "OPTIONS")) /* the preflight: what a page may send */
-      return (void)http_preflight(h);
+    {
+      http_preflight(h), http_head_free(&rd);
+      return;
+    }
   }
-  if (!h->host[0])
-    return (void)http_error(h, 400, "no Host header (HTTP/1.1 requires one)");
-  if (loopback && !host_ours(h->host))
-    return (void)http_error(h, 403, "a Host not this server's (localhost, 127.0.0.1 or [::1], its port): refused");
+  status = http_read_body(h, &rd, err);
+  if (status)
+  {
+    http_error(h, status, err);
+    http_linger(h->fd, true);
+    return;
+  }
   char *q = strchr(h->path, '?');
   if (q)
     *q = 0;
-  const bool get = !strcmp(h->method, "GET"), post = !strcmp(h->method, "POST");
+  const bool get = !strcmp(h->method, "GET"), head = !strcmp(h->method, "HEAD"), post = !strcmp(h->method, "POST");
   if (!strcmp(h->path, "/health"))
   {
-    const bool ready = engine_ready(&api.engine, NULL);
-    const char *b = ready ? "{\"status\": \"ok\"}" : "{\"status\": \"loading\"}";
-    http_send(h, ready ? 200 : 503, "application/json", b, strlen(b));
+    if (!get && !head)
+      http_error(h, 405, "method not allowed");
+    else
+    {
+      const bool ready = engine_ready(&api.engine, NULL);
+      const char *b = ready ? "{\"status\": \"ok\"}" : "{\"status\": \"loading\"}";
+      if (head)
+        http_send_head(h, ready ? 200 : 503, "application/json", strlen(b), NULL);
+      else
+        http_send(h, ready ? 200 : 503, "application/json", b, strlen(b));
+    }
   }
   else if (!strcmp(h->path, "/v1/models") && get)
     api_models(&api, h);
@@ -140,6 +172,18 @@ static volatile sig_atomic_t stopping; /* SIGTERM / SIGINT: the engine QUIT, the
 
 static void on_stop(int sig) { (void)sig, stopping = 1; }
 
+static void drain_conns(int wait_s)
+{
+  struct timespec dl;
+  clock_gettime(CLOCK_MONOTONIC, &dl);
+  dl.tv_sec += wait_s;
+  pthread_mutex_lock(&conns_mu);
+  while (conns > 0)
+    if (pthread_cond_timedwait(&conns_cv, &conns_mu, &dl) == ETIMEDOUT)
+      break;
+  pthread_mutex_unlock(&conns_mu);
+}
+
 static void *connection(void *arg)
 {
   Http h = {.fd = (int)(intptr_t)arg};
@@ -151,18 +195,20 @@ static void *connection(void *arg)
   close(h.fd);
   pthread_mutex_lock(&conns_mu);
   conns--;
+  if (conns == 0)
+    pthread_cond_broadcast(&conns_cv);
   pthread_mutex_unlock(&conns_mu);
   return NULL;
 }
 
-static int listen_on(const char *host, int port)
+static int listen_on(const char *host, int port, int backlog)
 {
   struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)};
   if (inet_pton(AF_INET, host, &a.sin_addr) != 1)
     return -1;
   const int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1;
   if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) ||
-      bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, API_CONNS))
+      bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, backlog))
     return fd >= 0 ? close(fd), -1 : -1;
   return fd;
 }
@@ -207,18 +253,86 @@ static unsigned ctx_of(const char *s)
   return n >= API_CTX_MIN ? (unsigned)n : 0;
 }
 
+static int parse_port(const char *s)
+{
+  if (!s || *s < '0' || *s > '9')
+    return -1;
+  errno = 0;
+  char *end = NULL;
+  const long v = strtol(s, &end, 10);
+  return errno || *end || v < 1 || v > 65535 ? -1 : (int)v;
+}
+
 int main(int argc, char **argv)
 {
-  if (argc == 2 && !strcmp(argv[1], "--version"))
+  bool want_tokenize = false, want_version = false, want_help = false;
+  const char *cfg_path = NULL, *model_path = NULL, *engine_arg = NULL;
+  const char *host = "127.0.0.1", *port_arg = NULL;
+  const char *ctx_arg = NULL, *kv_tok_arg = NULL, *kv_gb_arg = NULL, *ka_arg = NULL;
+  for (int i = 1; i < argc; i++)
+  {
+    const char *a = argv[i];
+    if (!strcmp(a, "--help") || !strcmp(a, "-h"))
+      want_help = true;
+    else if (!strcmp(a, "--version"))
+      want_version = true;
+    else if (!strcmp(a, "--tokenize"))
+      want_tokenize = true;
+    else if (!strcmp(a, "--config") || !strcmp(a, "--model") || !strcmp(a, "--engine") || !strcmp(a, "--host") ||
+             !strcmp(a, "--port") || !strcmp(a, "--ctx") || !strcmp(a, "--kv-tokens") || !strcmp(a, "--kv-gb") ||
+             !strcmp(a, "--keepalive-ms") || !strcmp(a, "--allow-origin"))
+    {
+      if (i + 1 >= argc)
+      {
+        char why[128];
+        snprintf(why, sizeof why, "%s requires a value", a);
+        return die(why);
+      }
+      const char *v = argv[++i];
+      if (!strcmp(a, "--config"))
+        cfg_path = v;
+      else if (!strcmp(a, "--model"))
+        model_path = v;
+      else if (!strcmp(a, "--engine"))
+        engine_arg = v;
+      else if (!strcmp(a, "--host"))
+        host = v;
+      else if (!strcmp(a, "--port"))
+        port_arg = v;
+      else if (!strcmp(a, "--ctx"))
+        ctx_arg = v;
+      else if (!strcmp(a, "--kv-tokens"))
+        kv_tok_arg = v;
+      else if (!strcmp(a, "--kv-gb"))
+        kv_gb_arg = v;
+      else if (!strcmp(a, "--keepalive-ms"))
+        ka_arg = v;
+      else if (!strcmp(a, "--allow-origin"))
+      {
+        if (api.n_allow == API_ORIGINS_MAX || !v[0] || strpbrk(v, "\r\n *"))
+          return die("--allow-origin: an origin a page says (scheme://host[:port]), 16 at most, never *");
+        api.allow[api.n_allow++] = v;
+      }
+    }
+    else
+    {
+      char why[160];
+      snprintf(why, sizeof why, "unknown flag %.64s (try --help)", a);
+      return die(why);
+    }
+  }
+  if (want_help)
+    return fputs(kUsage, stdout), 0;
+  if (want_version)
     return printf("osmos %s\n", OSMOS_VERSION), 0;
-  if (has(argc, argv, "--tokenize"))
-    return opt(argc, argv, "--model", NULL) ? tokenize(opt(argc, argv, "--model", NULL))
-                                            : die("usage: osmos-api --tokenize --model <first shard>");
-  const char *cfg_path = opt(argc, argv, "--config", NULL);
+  if (want_tokenize)
+    return model_path ? tokenize(model_path) : die("usage: osmos-api --tokenize --model <first shard>");
   if (!cfg_path)
-    return die("usage: osmos-api --config <pack>/osmos.json [--port N] [--host A] [--engine <osmos-serve>] "
-               "[--ctx N|Nk|Nm] [--kv-tokens N|auto | --kv-gb GiB]");
-  char err[OSMOS_ERR], self[PATH_MAX], engine[PATH_MAX];
+    return fputs(kUsage, stderr), 1;
+  const int port = port_arg ? parse_port(port_arg) : API_PORT;
+  if (port < 0)
+    return die("--port takes an integer from 1 to 65535");
+  char err[OSMOS_ERR] = "", self[PATH_MAX], engine[PATH_MAX];
   const ssize_t sn = readlink("/proc/self/exe", self, sizeof self - 1);
   self[sn > 0 ? sn : 0] = 0;
   char *slash = strrchr(self, '/');
@@ -228,35 +342,51 @@ int main(int argc, char **argv)
     return die(err);
   api.fill_orphans = c.fill_orphans;
   api.temperature = c.temperature, api.top_p = c.top_p, api.top_k = c.top_k;
+  api.started = (long long)time(NULL);
   pthread_mutex_init(&api.seen_mu, NULL);
-  if (opt(argc, argv, "--ctx", NULL)) /* the pack's max_context, overridden: a shorter context (less memory) or 1M */
+  pthread_condattr_t cattr;
+  pthread_condattr_init(&cattr);
+  pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+  pthread_cond_init(&conns_cv, &cattr);
+  pthread_condattr_destroy(&cattr);
+  if (ctx_arg) /* the pack's max_context, overridden: a shorter context (less memory) or 1M */
   {
-    const unsigned ctx = ctx_of(opt(argc, argv, "--ctx", NULL));
+    const unsigned ctx = ctx_of(ctx_arg);
     if (!ctx)
       return die("--ctx takes a length from 4096 to 1048576: N, Nk or Nm (524288, 512k, 1m)");
     fprintf(stderr, "osmos-api: context %u (--ctx; the pack's %u)\n", ctx, c.max_context);
     c.max_context = ctx;
   }
-  if (opt(argc, argv, "--kv-tokens", NULL) && opt(argc, argv, "--kv-gb", NULL))
+  if (kv_tok_arg && kv_gb_arg)
     return die("--kv-tokens and --kv-gb cannot both be given");
-  if (opt(argc, argv, "--kv-tokens", NULL)) /* the pack's KV pool, overridden (auto: osmos-serve's own size) */
+  if (kv_tok_arg) /* the pack's KV pool, overridden (auto: osmos-serve's own size) */
   {
     uint32_t kv = 0;
-    if (!kv_tokens_parse(opt(argc, argv, "--kv-tokens", NULL), &kv))
+    if (!kv_tokens_parse(kv_tok_arg, &kv))
       return die("--kv-tokens takes auto or a token count from 512 to 4294967295: N, Nk or Nm");
     c.kv_tokens = kv, c.kv_gb = 0;
   }
-  if (opt(argc, argv, "--kv-gb", NULL))
+  if (kv_gb_arg)
   {
     char *end = NULL;
-    const double gb = strtod(opt(argc, argv, "--kv-gb", NULL), &end);
-    if (end == opt(argc, argv, "--kv-gb", NULL) || *end || !(gb > 0) || gb > 1e6)
+    const double gb = strtod(kv_gb_arg, &end);
+    if (end == kv_gb_arg || *end || !(gb > 0) || gb > 1e6)
       return die("--kv-gb takes a positive number of GiB");
     c.kv_gb = gb, c.kv_tokens = 0;
+  }
+  if (ka_arg) /* (a test's shorter one) */
+  {
+    char *e = NULL;
+    errno = 0;
+    const long v = strtol(ka_arg, &e, 10);
+    if (errno || e == ka_arg || *e || v < 100 || v > 600000)
+      return die("--keepalive-ms: a whole number of milliseconds, 100 to 600000");
+    api.keepalive_ms = (uint32_t)v;
   }
   snprintf(api.model, sizeof api.model, "osmos-%s", c.pack);
   snprintf(api.pack, sizeof api.pack, "%s", c.pack);
   api_models_read(&api, c.model, c.engram, c.overlay);
+  osmos_clear(err);
   Gguf *g = gguf_header(c.model, err); /* the tokenizer and the family alone: osmos-serve opens the model */
   const char *arch = gguf_arch(g);
   const GgufKv *tmpl = g ? gguf_kv(g, "tokenizer.chat_template") : NULL, *pre = g ? gguf_kv(g, "tokenizer.ggml.pre") : NULL;
@@ -273,45 +403,30 @@ int main(int argc, char **argv)
   api.eos = tokenizer_find(api.tok, api.d->eos);
   if (api.eos < 0)
     return snprintf(err, sizeof err, "the tokenizer has no %s", api.d->eos), die(err);
+  osmos_clear(err);
   char *args[CONFIG_ARGS_MAX]; /* osmos-serve's rule: no end before an answer past the dialect's think_end */
-  if (!config_argv(&c, opt(argc, argv, "--engine", engine), api.eos, api.d->answer_after, args, err))
+  if (!config_argv(&c, engine_arg ? engine_arg : engine, api.eos, api.d->answer_after, args, err))
     return die(err);
-  char dport[16];
-  snprintf(dport, sizeof dport, "%d", API_PORT);
-  if (opt(argc, argv, "--keepalive-ms", NULL)) /* (a test's shorter one) */
-  {
-    char *e;
-    const long v = strtol(opt(argc, argv, "--keepalive-ms", NULL), &e, 10);
-    if (*e || v < 100 || v > 600000)
-      return die("--keepalive-ms: a whole number of milliseconds, 100 to 600000");
-    api.keepalive_ms = (uint32_t)v;
-  }
-  for (int i = 1; i + 1 < argc; i++) /* --allow-origin, each its own */
-    if (!strcmp(argv[i], "--allow-origin"))
-    {
-      if (api.n_allow == API_ORIGINS_MAX || !argv[i + 1][0] || strpbrk(argv[i + 1], "\r\n *"))
-        return die("--allow-origin: an origin a page says (scheme://host[:port]), 16 at most, never *");
-      api.allow[api.n_allow++] = argv[++i];
-    }
-  const int port = atoi(opt(argc, argv, "--port", dport));
-  const int lfd = listen_on(opt(argc, argv, "--host", "127.0.0.1"), port);
-  loopback = !strncmp(opt(argc, argv, "--host", "127.0.0.1"), "127.", 4), port_bound = port;
+  const int max_conns = c.parallel > 1 ? (int)c.parallel + 16 : API_CONNS;
+  const int lfd = listen_on(host, port, max_conns);
+  loopback = !strncmp(host, "127.", 4), port_bound = port;
   if (lfd < 0)
   {
     char why[256];
     snprintf(why, sizeof why, errno == EADDRINUSE ? "port %d on %s is in use (another osmos-api, or rig's: --port another)"
                               : errno == EACCES   ? "port %d on %s: not permitted (a port under 1024 needs root)"
                                                   : "could not listen on port %d on %s (--host an IPv4 address, --port)",
-             port, opt(argc, argv, "--host", "127.0.0.1"));
+             port, host);
     return die(why);
   }
+  osmos_clear(err);
   if (!engine_start(&api.engine, args, c.drafter[0] != 0, err))
     return die(err);
-  fprintf(stderr, "osmos-api: %s on %s:%d (the engine loading)\n", api.model, opt(argc, argv, "--host", "127.0.0.1"),
-          port);
+  fprintf(stderr, "osmos-api: %s on %s:%d (the engine loading)\n", api.model, host, port);
   struct sigaction sa = {.sa_handler = on_stop}; /* no SA_RESTART: poll wakes */
   sigemptyset(&sa.sa_mask);
   sigaction(SIGTERM, &sa, NULL), sigaction(SIGINT, &sa, NULL);
+  const struct timeval quick_send = {1, 0};
   for (;;)
   {
     if (stopping)
@@ -319,6 +434,7 @@ int main(int argc, char **argv)
       close(lfd); /* no new connections; the engine's conversations set aside and written before the end */
       fprintf(stderr, "osmos-api: stopping: the engine's conversations set aside\n");
       const bool clean = engine_quit(&api.engine, API_QUIT_S);
+      drain_conns(2);
       fprintf(stderr, "osmos-api: %s\n", clean ? "the engine ended" : "the engine killed (it did not end in time)");
       return clean ? 0 : 1;
     }
@@ -329,15 +445,27 @@ int main(int argc, char **argv)
       if (fd < 0)
         continue;
       pthread_mutex_lock(&conns_mu);
-      const bool room = conns < API_CONNS;
+      const bool room = conns < max_conns;
       conns += room;
       pthread_mutex_unlock(&conns_mu);
       pthread_t t;
       if (!room)
-        http_error(&(Http){.fd = fd}, 503, "too many connections"), http_linger(fd, false), close(fd);
+      {
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &quick_send, sizeof quick_send);
+        http_error_head(&(Http){.fd = fd}, 503, "too many connections", NULL, NULL, "Retry-After: 1\r\n");
+        http_linger(fd, false), close(fd);
+      }
       else if (pthread_create(&t, NULL, connection, (void *)(intptr_t)fd))
-        http_error(&(Http){.fd = fd}, 503, "no thread for it"), close(fd), pthread_mutex_lock(&conns_mu), conns--,
-            pthread_mutex_unlock(&conns_mu);
+      {
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &quick_send, sizeof quick_send);
+        http_error_head(&(Http){.fd = fd}, 503, "no thread for it", NULL, NULL, "Retry-After: 1\r\n");
+        http_linger(fd, false), close(fd);
+        pthread_mutex_lock(&conns_mu);
+        conns--;
+        if (conns == 0)
+          pthread_cond_broadcast(&conns_cv);
+        pthread_mutex_unlock(&conns_mu);
+      }
       else
         pthread_detach(t);
     }
@@ -345,6 +473,10 @@ int main(int argc, char **argv)
     const bool dead = api.engine.dead;
     pthread_mutex_unlock(&api.engine.mu);
     if (dead)
+    {
+      close(lfd);
+      drain_conns(2);
       return die("the engine exited: this server with it");
+    }
   }
 }

@@ -7,6 +7,7 @@
 #include "osmos/mem/moe_stage.h"
 #include "osmos/model/moe_route.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
@@ -45,18 +46,8 @@ static bool host_route(Q4xForward *f, int l, uint32_t e, MoeRoute *rt)
     return false;
   *rt = (MoeRoute){f->h_by, f->h_row, f->h_run, f->h_run + E, f->h_run + 2 * E, f->h_run + 3 * E, f->h_gidx, f->h_hidx,
                    f->h_est, 0, 0};
-  char merr[OSMOS_ERR] = "";
-  if (!moe_route(f->h_pin_ids, e, k, E, MM_TILE, rt) || !membrane_visit(f->mem, (uint32_t)l, e >= E, merr))
-    return false;
-  for (uint32_t m = 0; e < E && m < e; m++)
-    membrane_score(f->mem, (uint32_t)l * E + (uint32_t)f->h_pin_ids[m]);
-  for (uint32_t j = 0; j < rt->runs; j++) /* the cold ones' reads under way together */
-    if (!membrane_hold(f->mem, (uint32_t)l * E + rt->expert[j], merr))
-      return false;
-  for (uint32_t j = 0; j < rt->runs; j++)
-    if (!membrane_wait(f->mem, (uint32_t)l * E + rt->expert[j], f->h_ex[j], merr))
-      return false;
-  return true;
+  return moe_route(f->h_pin_ids, e, k, E, MM_TILE, rt) &&
+         moe_experts_in_memory(f->mem, false, NULL, (uint32_t)l, E, rt, e, f->h_ex, NULL);
 }
 
 static bool host_tiles(Q4xForward *f, int l, uint32_t e, Q4xExpertBounds *bd, Q4xExpertTiles *et, uint32_t D, uint32_t ff)

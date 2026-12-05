@@ -262,6 +262,35 @@ int main() {
       std::printf("  %s lightweight mark (%.1f MB): crossed 512 boundary, trimmed pages (%u -> %u), continuation bit-exact\n",
                   draft ? "drafted" : "greedy", (double) mbytes / (1024.0 * 1024.0), p_at + 1, p_at);
     }
+    if (draft) {
+      // spec=1 -> spec=0 -> save/mark_save -> load: advancing without drafter_seed invalidates the drafter window, so
+      // neither seq_mark_save nor seq_save_to may set has_dring = 1 for stale rings (SEQ_STATE_VERSION 4)
+      osmos_clear(g_err);
+      CHECK(load_buf(seq_load_from, b, st.data(), st.size(), g_err) && seq_draft_ready(b));
+      const std::vector<int32_t> unseeded = ids(16, 424242);
+      std::vector<Seq*> ss(unseeded.size(), b);
+      CHECK(seq_prompt(b, kPromptA + (uint32_t) unseeded.size()));
+      osmos_clear(g_err);
+      CHECK(forward_batch(g_f, ss.data(), unseeded.data(), (uint32_t) unseeded.size(), g_err));
+      CHECK(!seq_draft_ready(b));
+      const uint64_t mbytes = seq_mark_bytes(b);
+      std::vector<uint8_t> mk(mbytes), st2(seq_state_bytes(b));
+      osmos_clear(g_err);
+      CHECK(seq_mark_save(b, mk.data(), mbytes, g_err));
+      osmos_clear(g_err);
+      CHECK(!st2.empty() && save_buf(seq_save_to, b, st2.data(), st2.size(), g_err));
+      int32_t dr[DRAFTER_BLOCK];
+      float cf[DRAFTER_BLOCK];
+      osmos_clear(g_err);
+      CHECK(seq_mark_load(b, mk.data(), mbytes, g_err) && !seq_draft_ready(b));
+      osmos_clear(g_err);
+      CHECK(drafter_draft(d, b, unseeded.back(), 0.0f, 0.0f, dr, cf, g_err) < 0);
+      osmos_clear(g_err);
+      CHECK(load_buf(seq_load_from, b, st2.data(), st2.size(), g_err) && !seq_draft_ready(b));
+      osmos_clear(g_err);
+      CHECK(drafter_draft(d, b, unseeded.back(), 0.0f, 0.0f, dr, cf, g_err) < 0);
+      std::printf("  drafted stale-ring guard: step without seed clears has_dring across mark and full state save/load\n");
+    }
     seq_destroy(b);
   }
   CHECK(forward_kv_used(g_f) == 0);

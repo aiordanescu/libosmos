@@ -50,6 +50,7 @@ typedef struct Conv
 {
   OsmosSeq *s;
   Ids held; /* the tokens the sequence holds: oseq_position(s) of them */
+  uint32_t prompt_len; /* held tokens computed with prompt math (held.n > prompt_len means decoded tokens appended) */
   const char *via; /* how the last conv_continue kept what it reused (PP's last field): held, rollback, prompt-point,
                       user-point, slot, none */
   /* its last prompt's point, one token short of its end: a family that reads apart (DeepSeek) goes back to it every
@@ -67,8 +68,6 @@ double now_ms(void);
 void out(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 bool ids_push(Ids *a, int32_t x);
 bool server_eos(const Server *sv, int32_t t);
-bool server_picks(Server *sv, const OsmosSampling *samp, uint32_t row0, uint32_t rows, uint64_t pos0, int32_t *picks,
-                  char err[OSMOS_ERR]);
 bool server_answer(Server *sv, const OsmosSampling *samp, const Ids *held, const int32_t *extra, uint32_t n, uint32_t row, int32_t *pick,
                    char err[OSMOS_ERR]);
 bool server_spec(const Server *sv, const Gen *g);

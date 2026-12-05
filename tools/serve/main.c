@@ -52,6 +52,8 @@
    --serve: maya's, taken and ignored. maya's penalty and thinking keys are refused, named */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,36 +68,66 @@
 #include "osmos/version.h"
 #include "osmos/err.h"
 
-static const char *opt(int argc, char **argv, const char *name, const char *dflt)
-{
-  for (int i = 1; i + 1 < argc; i++)
-    if (!strcmp(argv[i], name))
-      return argv[i + 1];
-  return dflt;
-}
+static const char kUsage[] =
+    "usage: osmos-serve --model <first shard> [--engram <gguf>] [--picks <file>] [--dspark <dir>]\n"
+    "       [--max-context N] [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N]\n"
+    "       [--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8]\n"
+    "       [--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text|#id>]\n"
+    "       [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F]\n"
+    "       [--no-slots | --slot-dir <dir> --slot-cap N --slot-gb GB --slot-ram-gb GB --slot-min N --slot-days D]\n"
+    "       [--stats] [--serve] [--version] [--help]\n";
 
-static bool has(int argc, char **argv, const char *name)
+/* a flag's number whole (a decimal and nothing after it, finite) in [lo, hi], or dflt when NULL */
+static bool parse_num(const char *s, double dflt, double lo, double hi, double *v)
 {
-  for (int i = 1; i < argc; i++)
-    if (!strcmp(argv[i], name))
-      return true;
-  return false;
-}
-
-/* a flag's number whole (a decimal and nothing after it, finite) in [lo, hi], or dflt when not given: false for
-   one given otherwise */
-static bool flag_num(int argc, char **argv, const char *name, double dflt, double lo, double hi, double *v)
-{
-  const char *s = opt(argc, argv, name, NULL);
   if (!s)
     return *v = dflt, true;
   char *end = NULL;
   errno = 0;
   const double x = strtod(s, &end);
-  if (end == s || *end || errno || !(x >= lo && x <= hi))
+  if (end == s || *end || errno || !isfinite(x) || !(x >= lo && x <= hi))
     return false;
   *v = x;
   return true;
+}
+
+/* a flag's unsigned whole integer in [lo, hi], or dflt when NULL (digits alone, no wrap) */
+static bool parse_u32(const char *s, uint32_t dflt, uint32_t lo, uint32_t hi, uint32_t *v)
+{
+  if (!s)
+    return *v = dflt, true;
+  if (*s < '0' || *s > '9')
+    return false;
+  char *end = NULL;
+  errno = 0;
+  const unsigned long long x = strtoull(s, &end, 10);
+  if (errno || end == s || *end || x < lo || x > hi)
+    return false;
+  *v = (uint32_t)x;
+  return true;
+}
+
+/* parse comma-separated non-negative int32 token IDs into sv->eos (1 .. SERVE_MAX_EOS) */
+static bool parse_eos(const char *s, int32_t eos[SERVE_MAX_EOS], int *n_eos)
+{
+  *n_eos = 0;
+  if (!s || !*s)
+    return false;
+  const char *p = s;
+  for (;;)
+  {
+    if (*n_eos >= SERVE_MAX_EOS || *p < '0' || *p > '9')
+      return false;
+    char *end = NULL;
+    errno = 0;
+    const unsigned long long x = strtoull(p, &end, 10);
+    if (errno || end == p || x > INT32_MAX || (*end && *end != ','))
+      return false;
+    eos[(*n_eos)++] = (int32_t)x;
+    if (!*end)
+      return true;
+    p = end + 1;
+  }
 }
 
 /* the slots' options (--slot-*): their defaults the slots' own measures */
@@ -148,9 +180,14 @@ static bool answer_of(Server *sv, const char *model, const char *after, char err
   char gerr[OSMOS_ERR] = "", terr[OSMOS_ERR] = "", aerr[OSMOS_ERR] = "";
   Gguf *g = gguf_header(model, gerr);
   Tokenizer *t = g ? tokenizer_create(g, terr) : NULL;
-  char *rest = NULL;
-  const long n = after[0] == '#' ? strtol(after + 1, &rest, 10) : -1;
-  const int32_t id = after[0] == '#' ? (rest > after + 1 && !*rest ? (int32_t)n : -1) : t ? tokenizer_find(t, after) : -1;
+  int32_t id = -1;
+  if (after[0] == '#')
+  {
+    uint32_t v = 0;
+    id = parse_u32(after + 1, 0, 0, INT32_MAX, &v) ? (int32_t)v : -1;
+  }
+  else if (t)
+    id = tokenizer_find(t, after);
   const bool ok = t && answer_rule_create(&sv->answer, t, id, aerr);
   if (!ok)
     osmos_fail(err, "--answer-after: %s", !g ? gerr : !t ? terr : aerr);
@@ -160,91 +197,194 @@ static bool answer_of(Server *sv, const char *model, const char *after, char err
   return ok;
 }
 
-/* the sized build's hint's file (build.c): beside the model, named by what decides the build - this version, the
-   model file's size and time, every flag - so another build of it, or another version, never takes this one's */
-static void fit_hint_path(Server *sv, const char *model, int argc, char **argv)
+static uint64_t hint_mix(uint64_t h, const void *p, size_t n)
+{
+  const uint8_t *b = p;
+  for (size_t i = 0; i < n; i++)
+    h = (h ^ b[i]) * 1099511628211ull;
+  return h;
+}
+
+static uint64_t hint_str(uint64_t h, const char *s)
+{
+  return hint_mix(h, s ? s : "", s ? strlen(s) + 1 : 1);
+}
+
+/* the sized build's hint's file (build.c): beside the model, named by build-affecting options alone (version, model
+   size/mtime, model/aux paths, lanes, and build OsmosOptions - never argv[0] or runtime-only flags like --eos or
+   --slot-*) */
+static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOptions *o, int lanes)
 {
   struct stat st;
-  if (stat(model, &st))
+  if (stat(files->model, &st))
     return;
   uint64_t h = 1469598103934665603ull;
   char head[96];
   snprintf(head, sizeof head, "%s %lld %lld", OSMOS_VERSION, (long long)st.st_size, (long long)st.st_mtime);
-  for (int i = -1; i < argc; i++)
-    for (const char *c = i < 0 ? head : argv[i];; c++)
-    {
-      h = (h ^ (unsigned char)*c) * 1099511628211ull;
-      if (!*c)
-        break;
-    }
-  const char *slash = strrchr(model, '/');
-  snprintf(sv->fit_hint, sizeof sv->fit_hint, "%.*s/.osmos-fit-%016llx", slash ? (int)(slash - model) : 1,
-           slash ? model : ".", (unsigned long long)h);
+  h = hint_str(h, head);
+  h = hint_str(h, files->model);
+  h = hint_str(h, files->table);
+  h = hint_str(h, files->overlay);
+  h = hint_str(h, files->lsa);
+  h = hint_str(h, o->picks);
+  h = hint_str(h, o->drafter);
+  h = hint_str(h, o->npu);
+  h = hint_str(h, o->rope_stages);
+  uint32_t share_bits = 0;
+  memcpy(&share_bits, &o->npu_share, sizeof share_bits);
+  const uint64_t nums[] = {(uint64_t)lanes,     o->max_ctx,     o->max_tokens, o->fill,
+                           o->kv_tokens,        o->kv_bytes,    share_bits,    (uint64_t)o->no_guess,
+                           (uint64_t)o->stream_ngram, (uint64_t)o->kv_q8, (uint64_t)o->profile, (uint64_t)o->no_int8};
+  h = hint_mix(h, nums, sizeof nums);
+  const char *slash = strrchr(files->model, '/');
+  snprintf(sv->fit_hint, sizeof sv->fit_hint, "%.*s/.osmos-fit-%016llx", slash ? (int)(slash - files->model) : 1,
+           slash ? files->model : ".", (unsigned long long)h);
 }
 
 int main(int argc, char **argv)
 {
-  if (argc == 2 && !strcmp(argv[1], "--version"))
+  bool want_version = false, want_help = false;
+  bool no_guess = false, stream_ngram = false, kv_q8 = false, no_int8 = false, profile = false, stats = false,
+       no_slots = false, no_fit_hint = false;
+  const char *model = NULL, *engram = NULL, *picks = NULL, *dspark = NULL, *overlay = NULL, *lsa = NULL;
+  const char *max_ctx_arg = NULL, *max_tok_arg = NULL, *budget_arg = NULL, *fill_arg = NULL, *par_arg = NULL;
+  const char *kv_tok_arg = NULL, *kv_gb_arg = NULL, *eos_arg = NULL, *answer_after = NULL;
+  const char *npu_arg = NULL, *share_arg = NULL, *rope_stages = NULL;
+  const char *draft_max_arg = NULL, *draft_cum_arg = NULL;
+  const char *slot_dir = NULL, *slot_cap_arg = NULL, *slot_gb_arg = NULL, *slot_ram_arg = NULL, *slot_min_arg = NULL,
+             *slot_days_arg = NULL;
+  for (int i = 1; i < argc; i++)
+  {
+    const char *a = argv[i];
+    if (!strcmp(a, "--help") || !strcmp(a, "-h"))
+      want_help = true;
+    else if (!strcmp(a, "--version"))
+      want_version = true;
+    else if (!strcmp(a, "--no-guess"))
+      no_guess = true;
+    else if (!strcmp(a, "--stream-ngram"))
+      stream_ngram = true;
+    else if (!strcmp(a, "--kv-q8"))
+      kv_q8 = true;
+    else if (!strcmp(a, "--no-int8"))
+      no_int8 = true;
+    else if (!strcmp(a, "--profile"))
+      profile = true;
+    else if (!strcmp(a, "--stats"))
+      stats = true;
+    else if (!strcmp(a, "--no-slots"))
+      no_slots = true;
+    else if (!strcmp(a, "--no-fit-hint"))
+      no_fit_hint = true;
+    else if (!strcmp(a, "--serve"))
+      ; /* maya compatibility: accepted and ignored */
+    else if (!strcmp(a, "--model") || !strcmp(a, "--engram") || !strcmp(a, "--picks") || !strcmp(a, "--dspark") ||
+             !strcmp(a, "--overlay") || !strcmp(a, "--lsa") || !strcmp(a, "--max-context") ||
+             !strcmp(a, "--max-tokens") || !strcmp(a, "--budget") || !strcmp(a, "--fill") || !strcmp(a, "--parallel") ||
+             !strcmp(a, "--kv-tokens") || !strcmp(a, "--kv-gb") || !strcmp(a, "--eos") ||
+             !strcmp(a, "--answer-after") || !strcmp(a, "--npu") || !strcmp(a, "--npu-share") ||
+             !strcmp(a, "--rope-stages") || !strcmp(a, "--draft-max") || !strcmp(a, "--draft-cum") ||
+             !strcmp(a, "--slot-dir") || !strcmp(a, "--slot-cap") || !strcmp(a, "--slot-gb") ||
+             !strcmp(a, "--slot-ram-gb") || !strcmp(a, "--slot-min") || !strcmp(a, "--slot-days"))
+    {
+      if (i + 1 >= argc)
+      {
+        char why[128];
+        snprintf(why, sizeof why, "%s requires a value", a);
+        return die(why);
+      }
+      const char *v = argv[++i];
+      if (!strcmp(a, "--model")) model = v;
+      else if (!strcmp(a, "--engram")) engram = v;
+      else if (!strcmp(a, "--picks")) picks = v;
+      else if (!strcmp(a, "--dspark")) dspark = v;
+      else if (!strcmp(a, "--overlay")) overlay = v;
+      else if (!strcmp(a, "--lsa")) lsa = v;
+      else if (!strcmp(a, "--max-context")) max_ctx_arg = v;
+      else if (!strcmp(a, "--max-tokens")) max_tok_arg = v;
+      else if (!strcmp(a, "--budget")) budget_arg = v;
+      else if (!strcmp(a, "--fill")) fill_arg = v;
+      else if (!strcmp(a, "--parallel")) par_arg = v;
+      else if (!strcmp(a, "--kv-tokens")) kv_tok_arg = v;
+      else if (!strcmp(a, "--kv-gb")) kv_gb_arg = v;
+      else if (!strcmp(a, "--eos")) eos_arg = v;
+      else if (!strcmp(a, "--answer-after")) answer_after = v;
+      else if (!strcmp(a, "--npu")) npu_arg = v;
+      else if (!strcmp(a, "--npu-share")) share_arg = v;
+      else if (!strcmp(a, "--rope-stages")) rope_stages = v;
+      else if (!strcmp(a, "--draft-max")) draft_max_arg = v;
+      else if (!strcmp(a, "--draft-cum")) draft_cum_arg = v;
+      else if (!strcmp(a, "--slot-dir")) slot_dir = v;
+      else if (!strcmp(a, "--slot-cap")) slot_cap_arg = v;
+      else if (!strcmp(a, "--slot-gb")) slot_gb_arg = v;
+      else if (!strcmp(a, "--slot-ram-gb")) slot_ram_arg = v;
+      else if (!strcmp(a, "--slot-min")) slot_min_arg = v;
+      else if (!strcmp(a, "--slot-days")) slot_days_arg = v;
+    }
+    else
+    {
+      char why[160];
+      snprintf(why, sizeof why, "unknown flag %.64s (try --help)", a);
+      return die(why);
+    }
+  }
+  if (want_help)
+    return fputs(kUsage, stdout), 0;
+  if (want_version)
     return printf("osmos %s\n", OSMOS_VERSION), 0;
-  if (!gpu_sleep_on_waits()) /* before the first kernel: after one it does not take (osmos/run/gpu.h) */
-    return die("the GPU could not be set to sleep on waits (hipSetDeviceFlags)");
-  const char *model = opt(argc, argv, "--model", NULL);
   if (!model)
-    return die("usage: osmos-serve --model <first shard> [--engram <gguf>] [--picks <file>] [--dspark <dir>] "
-               "[--max-context N] [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] "
-               "[--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8] "
-               "[--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--profile] "
-               "[--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F] [--serve]");
-  SlotFlags sf = {opt(argc, argv, "--slot-dir", NULL), 0, 0, 0, 0, 0}; /* (read first: a bad one refused before a build) */
-  if (!flag_num(argc, argv, "--slot-cap", 4, 1, 1e6, &sf.cap) || !flag_num(argc, argv, "--slot-gb", 16, 0.001, 1e6, &sf.gb) ||
-      !flag_num(argc, argv, "--slot-ram-gb", -1, 0, 1e6, &sf.ram_gb) ||
-      !flag_num(argc, argv, "--slot-min", 1024, 1, 1e9, &sf.min) || !flag_num(argc, argv, "--slot-days", 7, 0, 1e5, &sf.days) ||
+    return fputs(kUsage, stderr), 2;
+  SlotFlags sf = {slot_dir, 0, 0, 0, 0, 0}; /* (read first: a bad one refused before a build) */
+  if (!parse_num(slot_cap_arg, 4, 1, 1e6, &sf.cap) || !parse_num(slot_gb_arg, 16, 0.001, 1e6, &sf.gb) ||
+      !parse_num(slot_ram_arg, -1, 0, 1e6, &sf.ram_gb) ||
+      !parse_num(slot_min_arg, 1024, 1, 1e9, &sf.min) || !parse_num(slot_days_arg, 7, 0, 1e5, &sf.days) ||
       sf.cap != (double)(uint32_t)sf.cap || sf.min != (double)(uint32_t)sf.min)
     return die("--slot-cap / --slot-min whole counts, --slot-gb / --slot-ram-gb / --slot-days numbers, each in its range");
   Server sv = {0};
-  sv.max_ctx = (uint32_t)atol(opt(argc, argv, "--max-context", "1048576"));
-  sv.max_tokens = (uint32_t)atol(opt(argc, argv, "--max-tokens", "2048"));
-  if (atol(opt(argc, argv, "--max-tokens", "2048")) < 1) /* 0: a prompt read 0 tokens a step, forever */
-    return die("--max-tokens takes a step of 1 token or more");
+  if (!parse_u32(max_ctx_arg, 1048576, 1, 16777216, &sv.max_ctx))
+    return die("--max-context takes a whole integer from 1 to 16777216");
+  if (!parse_u32(max_tok_arg, 2048, 1, 16777216, &sv.max_tokens))
+    return die("--max-tokens takes a step of 1 to 16777216 tokens");
   double draft_max = 0, draft_cum = 0;
-  if (!flag_num(argc, argv, "--draft-max", 0, 0, OSMOS_MAX_BLOCK, &draft_max) || draft_max != (double)(uint32_t)draft_max)
+  if (!parse_num(draft_max_arg, 0, 0, OSMOS_MAX_BLOCK, &draft_max) || draft_max != (double)(uint32_t)draft_max)
     return die("--draft-max takes a whole count of drafts, 0 (the drafter's block) .. OSMOS_MAX_BLOCK");
-  if (!flag_num(argc, argv, "--draft-cum", 0, 0, 1.0, &draft_cum))
+  if (!parse_num(draft_cum_arg, 0, 0, 1.0, &draft_cum))
     return die("--draft-cum takes a cumulative confidence floor in [0, 1] (0: engine default)");
   sv.draft_max = (uint32_t)draft_max;
   sv.draft_cum = (float)draft_cum;
-  const char *budget_arg = opt(argc, argv, "--budget", "auto");
-  const double budget = strcmp(budget_arg, "auto") ? atof(budget_arg) : 0; /* 0: sized to this GPU (build.c) */
-  if (strcmp(budget_arg, "auto") && budget <= 0)
-    return die("--budget takes GiB or auto");
-  const char *fill_arg = opt(argc, argv, "--fill", NULL);
+  double budget = 0; /* 0: sized to this GPU (build.c) */
+  if (budget_arg && strcmp(budget_arg, "auto") && (!parse_num(budget_arg, 0, 0, 1e6, &budget) || !(budget > 0)))
+    return die("--budget takes a positive finite GiB or auto");
   if (fill_arg && !fill_of(fill_arg, &sv.ram_kept))
     return die("--fill takes GiB of RAM to keep free, 0 or more");
   if (!fill_arg)
     sv.ram_kept = FIT_RAM_FREE;
-  const char *par = opt(argc, argv, "--parallel", NULL);
-  const int lanes = par ? atoi(par) : 1;
-  if (lanes < 1 || lanes > OSMOS_MAX_LANES) /* (a round's lane arrays hold 64) */
+  uint32_t lanes_u = 1;
+  if (!parse_u32(par_arg, 1, 1, OSMOS_MAX_LANES, &lanes_u))
     return die("--parallel takes 1 to 64 (OSMOS_MAX_LANES)");
-  const char *kv_tok_arg = opt(argc, argv, "--kv-tokens", NULL);
-  const char *kv_gb_arg = opt(argc, argv, "--kv-gb", NULL);
+  const int lanes = (int)lanes_u;
   uint32_t kv_tok = 0;
   if (kv_tok_arg && !kv_tokens_parse(kv_tok_arg, &kv_tok))
     return die("--kv-tokens takes auto or a token count from 512 to 4294967295: N, Nk or Nm");
   double kv_gb = 0;
-  if (kv_gb_arg && (!flag_num(argc, argv, "--kv-gb", 0, 0, 1e6, &kv_gb) || !(kv_gb > 0)))
+  if (kv_gb_arg && (!parse_num(kv_gb_arg, 0, 0, 1e6, &kv_gb) || !(kv_gb > 0)))
     return die("--kv-gb takes a positive number of GiB");
-  if (kv_tok && kv_gb > 0)
+  if (kv_tok_arg && kv_gb_arg)
     return die("--kv-tokens and --kv-gb cannot both be given");
-  char *list = strdup(opt(argc, argv, "--eos", "1")), *sv_ = NULL;
-  for (char *x = strtok_r(list, ",", &sv_); x && sv.n_eos < SERVE_MAX_EOS; x = strtok_r(NULL, ",", &sv_))
-    sv.eos[sv.n_eos++] = (int32_t)atol(x);
-  free(list);
+  if (!parse_eos(eos_arg ? eos_arg : "1", sv.eos, &sv.n_eos))
+    return die("--eos takes 1 to 16 comma-separated non-negative token IDs");
+  double share_d = 0;
+  if (share_arg && (!parse_num(share_arg, 0, 0, 1, &share_d) || !(share_d > 0 && share_d < 1)))
+    return die("--npu-share takes a share between 0 and 1");
+  if (share_arg && !npu_arg)
+    return die("--npu-share is nothing without --npu (the NPU's kernels' directory)");
+  const float npu_share = (float)share_d;
+  if (!gpu_sleep_on_waits()) /* before the first kernel: after one it does not take (osmos/run/gpu.h) */
+    return die("the GPU could not be set to sleep on waits (hipSetDeviceFlags)");
   char err[OSMOS_ERR] = "";
-  if (opt(argc, argv, "--answer-after", NULL) && !answer_of(&sv, model, opt(argc, argv, "--answer-after", ""), err))
+  if (answer_after && !answer_of(&sv, model, answer_after, err))
     return die(err);
-  const OsmosFiles files = {model, opt(argc, argv, "--engram", NULL), opt(argc, argv, "--overlay", NULL),
-                            opt(argc, argv, "--lsa", NULL)};
+  const OsmosFiles files = {model, engram, overlay, lsa};
   int rc = 2;
   Conv *conv = NULL;
   OsmosModel *m = osmos_open(&files, err);
@@ -256,40 +396,28 @@ int main(int argc, char **argv)
   const OsmosFacts fx = osmos_facts(m);
   sv.round_tokens = fx.round_tokens;
   sv.window = fx.seed_window;
-  const char *share_arg = opt(argc, argv, "--npu-share", NULL);
-  const float npu_share = share_arg ? (float)atof(share_arg) : 0;
-  if (share_arg && !(npu_share > 0 && npu_share < 1))
-  {
-    rc = die("--npu-share takes a share between 0 and 1");
-    goto cleanup;
-  }
-  if (share_arg && !opt(argc, argv, "--npu", NULL))
-  {
-    rc = die("--npu-share is nothing without --npu (the NPU's kernels' directory)");
-    goto cleanup;
-  }
   /* Option A default: shared pool holds max_ctx tokens (at least one page per lane for small --max-context) */
   const uint64_t min_auto = (uint64_t)lanes * KV_PAGE_TOKENS;
   const uint32_t auto_kv = (uint64_t)sv.max_ctx >= min_auto ? sv.max_ctx : (uint32_t)min_auto;
   const OsmosOptions o = {.max_ctx = sv.max_ctx,
                           .max_tokens = sv.max_tokens,
                           .budget = (uint64_t)(budget * (double)(1ull << 30)),
-                          .picks = opt(argc, argv, "--picks", NULL),
-                          .no_guess = has(argc, argv, "--no-guess"),
-                          .drafter = opt(argc, argv, "--dspark", NULL),
+                          .picks = picks,
+                          .no_guess = no_guess,
+                          .drafter = dspark,
                           .fill_set = true,
                           .fill = sv.ram_kept,
-                          .stream_ngram = has(argc, argv, "--stream-ngram"),
-                          .npu = opt(argc, argv, "--npu", NULL),
+                          .stream_ngram = stream_ngram,
+                          .npu = npu_arg,
                           .npu_share = npu_share,
-                          .kv_q8 = has(argc, argv, "--kv-q8"),
-                          .profile = has(argc, argv, "--profile"),
-                          .rope_stages = opt(argc, argv, "--rope-stages", NULL),
-                          .no_int8 = has(argc, argv, "--no-int8"),
+                          .kv_q8 = kv_q8,
+                          .profile = profile,
+                          .rope_stages = rope_stages,
+                          .no_int8 = no_int8,
                           .kv_tokens = kv_gb > 0 ? 0u : (kv_tok ? kv_tok : auto_kv),
                           .kv_bytes = kv_gb > 0 ? (uint64_t)(kv_gb * (double)(1ull << 30)) : 0u};
-  if (!has(argc, argv, "--no-fit-hint"))
-    fit_hint_path(&sv, model, argc, argv);
+  if (!no_fit_hint)
+    fit_hint_path(&sv, &files, &o, lanes);
   conv = calloc((size_t)lanes, sizeof *conv);
   if (!conv)
   {
@@ -313,12 +441,12 @@ int main(int argc, char **argv)
   }
   if (osmos_reads_apart(sv.e)) /* (a client's - a test's - what a next turn reuses: its prompt's point, not its answer) */
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
-  if (!has(argc, argv, "--no-slots") && !open_slots(&sv, model, &sf, err))
+  if (!no_slots && !open_slots(&sv, model, &sf, err))
   {
     rc = die(err);
     goto cleanup;
   }
-  rc = serve_multi(&sv, conv, lanes, par != NULL);
+  rc = serve_multi(&sv, conv, lanes, par_arg != NULL);
   if (sv.slots) /* the end: every conversation set aside, RAM's written to the folder */
   {
     char serr[OSMOS_ERR] = "";
@@ -328,7 +456,7 @@ int main(int argc, char **argv)
       out("NOTE slots: %s\n", serr);
     slots_destroy(sv.slots);
   }
-  if (has(argc, argv, "--stats") && sv.e) /* the engine's counters at the end (a bench's: where its time waits) */
+  if (stats && sv.e) /* the engine's counters at the end (a bench's: where its time waits) */
   {
     OsmosStats st;
     osmos_stats(sv.e, &st);

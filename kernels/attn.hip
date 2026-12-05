@@ -24,8 +24,7 @@ using launches::ok;
 
 constexpr int kThreads = 256;
 constexpr int kWave = 32;
-using sel::chunk_slot, sel::chunked, sel::g_ccount, sel::g_citem, sel::g_ckey, sel::kChunkK, sel::kChunks, sel::kSelectThreads,
-    sel::select_core;
+using sel::chunk_slot, sel::chunk_words, sel::chunked, sel::kChunks, sel::kSelectThreads, sel::select_core;
 
 inline bool is_pow2(uint32_t x) { return x && (x & (x - 1u)) == 0; }
 inline uint32_t ctz_u32(uint32_t x) { return x ? (uint32_t) __builtin_ctz(x) : 0u; }
@@ -60,8 +59,8 @@ __device__ inline void compress_tok(const float* kvc, const float* sc, uint32_t 
 }
 
 __global__ void compress_kernel(const float* kvc, const float* sc, uint32_t slots, const int32_t* pos, uint32_t ratio,
-                                uint32_t dim, float* out) {
-  compress_tok(kvc, sc, slots, pos, ratio, dim, blockIdx.y, out);
+                                uint32_t dim, uint32_t n_tok, float* out) {
+  for (uint32_t t = blockIdx.y; t < n_tok; t += gridDim.y) compress_tok(kvc, sc, slots, pos, ratio, dim, t, out);
 }
 
 template <uint32_t N>
@@ -72,8 +71,8 @@ struct CompressBatch {
 template <uint32_t N>
 __global__ void compress_runs_kernel(CompressBatch<N> b, uint32_t slots, uint32_t ratio, uint32_t dim) {
   const OpsCompressRun& run = b.r[blockIdx.z];
-  if (blockIdx.y >= run.n_tok) return;
-  compress_tok(run.kvc, run.sc, slots, run.pos, ratio, dim, blockIdx.y, run.out);
+  for (uint32_t t = blockIdx.y; t < run.n_tok; t += gridDim.y)
+    compress_tok(run.kvc, run.sc, slots, run.pos, ratio, dim, t, run.out);
 }
 
 // token t's row into dst: every 1, at row pos % slots; every r, only a token completing a row of r, at row
@@ -90,8 +89,9 @@ __device__ inline void put_rows_tok(uint32_t* dst, uint32_t slots, const int32_t
 }
 
 __global__ void put_rows_kernel(uint32_t* dst, uint32_t slots, const int32_t* block_table, uint32_t page_shift,
-                                const uint32_t* src, const int32_t* pos, uint32_t every, uint32_t dim) {
-  put_rows_tok(dst, slots, block_table, page_shift, src, pos, every, dim, blockIdx.y);
+                                const uint32_t* src, const int32_t* pos, uint32_t every, uint32_t dim, uint32_t n_tok) {
+  for (uint32_t t = blockIdx.y; t < n_tok; t += gridDim.y)
+    put_rows_tok(dst, slots, block_table, page_shift, src, pos, every, dim, t);
 }
 
 struct PutItem {
@@ -108,9 +108,9 @@ template <uint32_t N>
 __global__ void put_rows_runs_kernel(PutBatch<N> b, uint32_t slots, uint32_t every, uint32_t dim) {
   const PutItem& item = b.r[blockIdx.z];
   const OpsPutRun& run = item.r;
-  if (blockIdx.y >= run.n_tok) return;
-  put_rows_tok((uint32_t*) run.dst, slots, run.block_table, item.page_shift, (const uint32_t*) run.src, run.pos, every,
-               dim, blockIdx.y);
+  for (uint32_t t = blockIdx.y; t < run.n_tok; t += gridDim.y)
+    put_rows_tok((uint32_t*) run.dst, slots, run.block_table, item.page_shift, (const uint32_t*) run.src, run.pos,
+                 every, dim, t);
 }
 
 // a token's visible compressed rows: those whose ratio positions are all at or before its own
@@ -649,27 +649,27 @@ __global__ void select_kernel(const float* score, uint32_t stride, const int32_t
 template <bool BLOCKS>
 __global__ void chunk_kernel(const float* score, uint32_t stride, const int32_t* pos, uint32_t ratio, uint32_t k,
                              const uint32_t* keep, uint32_t block, uint32_t keep_words, const float* bmax,
-                             uint32_t bstride) {
+                             uint32_t bstride, uint32_t* ckey, uint32_t* citem, uint32_t* ccount) {
   const uint32_t m = blockIdx.x, t = blockIdx.y;
   const Pick p = {score + (uint64_t) t * stride, visible(pos, t, ratio), keep ? keep + (uint64_t) t * keep_words : nullptr,
                   block, nullptr, 0, bmax ? bmax + (uint64_t) t * bstride : nullptr};
   const uint32_t n = p.count<BLOCKS>(), per = (n + kChunks - 1) / kChunks, lo = min(n, m * per), hi = min(n, lo + per);
-  uint32_t* ck = g_ckey + ((uint64_t) t * kChunks + m) * kChunkK;
-  uint32_t* ci = g_citem + ((uint64_t) t * kChunks + m) * kChunkK;
+  uint32_t* ck = ckey + ((uint64_t) t * kChunks + m) * k;
+  uint32_t* ci = citem + ((uint64_t) t * kChunks + m) * k;
   const uint32_t got = select_core(hi - lo, k, [&](uint32_t c) { return p.key<BLOCKS>(lo + c); },
                                    [&](uint32_t c, uint32_t slot) { ck[slot] = p.key<BLOCKS>(lo + c), ci[slot] = lo + c; });
-  if (threadIdx.x == 0) g_ccount[t * kChunks + m] = got;
+  if (threadIdx.x == 0) ccount[t * kChunks + m] = got;
 }
 
 template <bool BLOCKS>
 __global__ void merge_kernel(const float* score, uint32_t stride, const int32_t* pos, uint32_t ratio, uint32_t k,
                              uint32_t block, uint32_t keep_words, int32_t* sel, uint32_t sel_stride, int32_t* n_sel,
-                             uint32_t* bits) {
+                             uint32_t* bits, const uint32_t* ckey, const uint32_t* citem, const uint32_t* ccount) {
   __shared__ uint32_t off[kChunks + 1];
   const uint32_t tid = threadIdx.x, t = blockIdx.x;
   if (tid == 0) {
     off[0] = 0;
-    for (uint32_t m = 0; m < kChunks; m++) off[m + 1] = off[m] + g_ccount[t * kChunks + m];
+    for (uint32_t m = 0; m < kChunks; m++) off[m + 1] = off[m] + ccount[t * kChunks + m];
   }
   if constexpr (BLOCKS) {
     bits += (uint64_t) t * keep_words;
@@ -678,9 +678,9 @@ __global__ void merge_kernel(const float* score, uint32_t stride, const int32_t*
     sel += (uint64_t) t * sel_stride, n_sel += t;
   }
   __syncthreads();
-  const uint32_t* ck = g_ckey + (uint64_t) t * kChunks * kChunkK;
-  const uint32_t* ci = g_citem + (uint64_t) t * kChunks * kChunkK;
-  const auto at = [&](uint32_t i) { return chunk_slot(off, i); };
+  const uint32_t* ck = ckey + (uint64_t) t * kChunks * k;
+  const uint32_t* ci = citem + (uint64_t) t * kChunks * k;
+  const auto at = [&](uint32_t i) { return chunk_slot(off, k, i); };
   const Pick p = {score + (uint64_t) t * stride, visible(pos, t, ratio), nullptr, block, nullptr, 0, nullptr};
   const uint32_t got = select_core(off[kChunks], k, [&](uint32_t i) { return ck[at(i)]; },
                                    [&](uint32_t i, uint32_t slot) {
@@ -696,8 +696,8 @@ __global__ void merge_kernel(const float* score, uint32_t stride, const int32_t*
 extern "C" bool ops_compress(const float* kvc, const float* sc, uint32_t slots, const int32_t* pos, uint32_t ratio,
                              uint32_t dim, uint32_t n_tok, float* out, void* stream) {
   if (!ratio || ratio > OPS_MAX_RATIO || slots < ratio || !dim || !n_tok) return false;
-  compress_kernel<<<dim3((dim + kThreads - 1) / kThreads, n_tok), kThreads, 0, st(stream)>>>(kvc, sc, slots, pos,
-                                                                                              ratio, dim, out);
+  compress_kernel<<<dim3((dim + kThreads - 1) / kThreads, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
+      kvc, sc, slots, pos, ratio, dim, n_tok, out);
   return ok();
 }
 
@@ -718,11 +718,12 @@ extern "C" bool ops_compress_runs(const OpsCompressRun* runs, uint32_t n_runs, u
     if (c <= 8) {
       CompressBatch<8> b{};
       for (uint32_t i = 0; i < c; i++) b.r[i] = runs[a + i];
-      compress_runs_kernel<8><<<dim3(gx, max_tok, c), kThreads, 0, ss>>>(b, slots, ratio, dim);
+      compress_runs_kernel<8><<<dim3(gx, launches::grid_y(max_tok), c), kThreads, 0, ss>>>(b, slots, ratio, dim);
     } else {
       CompressBatch<OPS_RUNS_MAX> b{};
       for (uint32_t i = 0; i < c; i++) b.r[i] = runs[a + i];
-      compress_runs_kernel<OPS_RUNS_MAX><<<dim3(gx, max_tok, c), kThreads, 0, ss>>>(b, slots, ratio, dim);
+      compress_runs_kernel<OPS_RUNS_MAX>
+          <<<dim3(gx, launches::grid_y(max_tok), c), kThreads, 0, ss>>>(b, slots, ratio, dim);
     }
     if (!ok()) return false;
   }
@@ -737,8 +738,8 @@ extern "C" bool ops_put_rows(void* dst, uint32_t slots, const void* src, const i
   const uint64_t row_bytes = kv_row_bytes((KvFmt) fmt, vals);
   if (row_bytes % 4) return false;
   const uint32_t dim = (uint32_t) (row_bytes / 4);
-  put_rows_kernel<<<dim3((dim + kThreads - 1) / kThreads, n_tok), kThreads, 0, st(stream)>>>(
-      (uint32_t*) dst, slots, nullptr, 0, (const uint32_t*) src, pos, every, dim);
+  put_rows_kernel<<<dim3((dim + kThreads - 1) / kThreads, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
+      (uint32_t*) dst, slots, nullptr, 0, (const uint32_t*) src, pos, every, dim, n_tok);
   return ok();
 }
 
@@ -751,8 +752,8 @@ extern "C" bool ops_put_rows_paged(void* dst, const int32_t* block_table, uint32
   const uint64_t row_bytes = kv_row_bytes((KvFmt) fmt, vals);
   if (row_bytes % 4) return false;
   const uint32_t dim = (uint32_t) (row_bytes / 4);
-  put_rows_kernel<<<dim3((dim + kThreads - 1) / kThreads, n_tok), kThreads, 0, st(stream)>>>(
-      (uint32_t*) dst, 0, block_table, ctz_u32(page_rows), (const uint32_t*) src, pos, every, dim);
+  put_rows_kernel<<<dim3((dim + kThreads - 1) / kThreads, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
+      (uint32_t*) dst, 0, block_table, ctz_u32(page_rows), (const uint32_t*) src, pos, every, dim, n_tok);
   return ok();
 }
 
@@ -781,12 +782,13 @@ extern "C" bool ops_put_rows_runs(const OpsPutRun* runs, uint32_t n_runs, uint32
       PutBatch<8> b{};
       for (uint32_t i = 0; i < c; i++)
         b.r[i] = {runs[a + i], runs[a + i].block_table ? ctz_u32(runs[a + i].page_rows) : 0u};
-      put_rows_runs_kernel<8><<<dim3(gx, max_tok, c), kThreads, 0, ss>>>(b, slots, every, dim);
+      put_rows_runs_kernel<8><<<dim3(gx, launches::grid_y(max_tok), c), kThreads, 0, ss>>>(b, slots, every, dim);
     } else {
       PutBatch<OPS_RUNS_MAX> b{};
       for (uint32_t i = 0; i < c; i++)
         b.r[i] = {runs[a + i], runs[a + i].block_table ? ctz_u32(runs[a + i].page_rows) : 0u};
-      put_rows_runs_kernel<OPS_RUNS_MAX><<<dim3(gx, max_tok, c), kThreads, 0, ss>>>(b, slots, every, dim);
+      put_rows_runs_kernel<OPS_RUNS_MAX>
+          <<<dim3(gx, launches::grid_y(max_tok), c), kThreads, 0, ss>>>(b, slots, every, dim);
     }
     if (!ok()) return false;
   }
@@ -1036,18 +1038,29 @@ extern "C" bool ops_cand_list(const uint32_t* bits, uint32_t words, uint32_t n_t
   return ok();
 }
 
+extern "C" uint64_t ops_select_scratch(uint32_t n_tok, uint32_t k) {
+  if (!n_tok || !k) return 0;
+  const uint32_t nt = n_tok < sel::kChunkTok ? n_tok : sel::kChunkTok;
+  return chunk_words(nt, k) * sizeof(uint32_t);
+}
+
 extern "C" bool ops_topk(const float* score, uint32_t stride, const int32_t* pos, uint32_t ratio, uint32_t k,
                          const uint32_t* keep, uint32_t block, uint32_t keep_words, uint32_t n_tok, int32_t* sel,
-                         uint32_t sel_stride, int32_t* n_sel, void* stream) {
+                         uint32_t sel_stride, int32_t* n_sel, void* scratch, uint64_t scratch_bytes, void* stream) {
   if (!ratio || !k || k > OPS_MAX_SELECT || k > sel_stride || !n_tok ||
       (keep && (!block || keep_words < ((stride + block - 1) / block + 31) / 32)))  // (its blocks rounded up: the
                                                                                   // last part one)
     return false;
-  if (chunked(n_tok, stride, k)) {
-    chunk_kernel<false><<<dim3(kChunks, n_tok), kSelectThreads, 0, st(stream)>>>(score, stride, pos, ratio, k, keep,
-                                                                                block ? block : 1, keep_words, nullptr, 0);
+  if (scratch && scratch_bytes >= chunk_words(n_tok, k) * sizeof(uint32_t) && chunked(n_tok, stride, k)) {
+    uint32_t* ck = (uint32_t*) scratch;
+    uint32_t* ci = ck + (uint64_t) n_tok * kChunks * k;
+    uint32_t* cc = ci + (uint64_t) n_tok * kChunks * k;
+    chunk_kernel<false><<<dim3(kChunks, n_tok), kSelectThreads, 0, st(stream)>>>(
+        score, stride, pos, ratio, k, keep, block ? block : 1, keep_words, nullptr, 0, ck, ci, cc);
+    if (!ok()) return false;
     merge_kernel<false><<<n_tok, kSelectThreads, 0, st(stream)>>>(score, stride, pos, ratio, k, block ? block : 1,
-                                                                   keep_words, sel, sel_stride, n_sel, nullptr);
+                                                                   keep_words, sel, sel_stride, n_sel, nullptr, ck, ci,
+                                                                   cc);
     return ok();
   }
   select_kernel<false><<<n_tok, kSelectThreads, 0, st(stream)>>>(score, stride, pos, ratio, k, keep, block ? block : 1,
@@ -1067,37 +1080,50 @@ extern "C" bool ops_topk_rows(const float* score, uint32_t stride, const int32_t
 }
 
 extern "C" bool ops_cand_blocks(const float* score, uint32_t stride, const int32_t* pos, uint32_t ratio, uint32_t block,
-                                uint32_t topk_blocks, uint32_t n_tok, uint32_t* keep, uint32_t keep_words, void* stream) {
+                                uint32_t topk_blocks, uint32_t n_tok, uint32_t* keep, uint32_t keep_words,
+                                void* scratch, uint64_t scratch_bytes, void* stream) {
   return ops_cand_blocks_max(score, stride, pos, ratio, block, topk_blocks, n_tok, keep, keep_words, nullptr, 0,
-                             stream);
+                             scratch, scratch_bytes, stream);
 }
 
 // a token's blocks' highest scores: each block's visible rows folded as Pick's key folds them (from -inf,
 // fmaxf in row order: a +0 and a -0 met in the same order), a thread a block
 __global__ void block_max_kernel(const float* score, uint32_t stride, const int32_t* pos, uint32_t ratio,
-                                 uint32_t block, float* bmax, uint32_t bstride) {
-  const uint32_t t = blockIdx.y, n = visible(pos, t, ratio), nb = (n + block - 1) / block;
-  const float* sc = score + (uint64_t) t * stride;
-  for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < nb; i += gridDim.x * blockDim.x) {
-    float m = -INFINITY;
-    for (uint32_t c = i * block, e = c + block < n ? c + block : n; c < e; c++) m = fmaxf(m, sc[c]);
-    bmax[(uint64_t) t * bstride + i] = m;
+                                 uint32_t block, uint32_t n_tok, float* bmax, uint32_t bstride) {
+  for (uint32_t t = blockIdx.y; t < n_tok; t += gridDim.y) {
+    const uint32_t n = visible(pos, t, ratio), nb = (n + block - 1) / block;
+    const float* sc = score + (uint64_t) t * stride;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < nb; i += gridDim.x * blockDim.x) {
+      float m = -INFINITY;
+      for (uint32_t c = i * block, e = c + block < n ? c + block : n; c < e; c++) m = fmaxf(m, sc[c]);
+      bmax[(uint64_t) t * bstride + i] = m;
+    }
   }
 }
 
 extern "C" bool ops_cand_blocks_max(const float* score, uint32_t stride, const int32_t* pos, uint32_t ratio,
                                     uint32_t block, uint32_t topk_blocks, uint32_t n_tok, uint32_t* keep,
-                                    uint32_t keep_words, float* bmax, uint32_t bstride, void* stream) {
+                                    uint32_t keep_words, float* bmax, uint32_t bstride, void* scratch,
+                                    uint64_t scratch_bytes, void* stream) {
   if (!ratio || !block || !topk_blocks || !n_tok || !keep || keep_words < ((stride + block - 1) / block + 31) / 32)
     return false;
   if (bmax && bstride < (stride + block - 1) / block) return false;
-  if (bmax)
-    block_max_kernel<<<dim3(64, n_tok), kThreads, 0, st(stream)>>>(score, stride, pos, ratio, block, bmax, bstride);
-  if (chunked(n_tok, (stride + block - 1) / block, topk_blocks)) {
-    chunk_kernel<true><<<dim3(kChunks, n_tok), kSelectThreads, 0, st(stream)>>>(score, stride, pos, ratio, topk_blocks,
-                                                                               nullptr, block, keep_words, bmax, bstride);
+  if (bmax) {
+    block_max_kernel<<<dim3(64, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(score, stride, pos, ratio, block,
+                                                                                     n_tok, bmax, bstride);
+    if (!ok()) return false;
+  }
+  const uint32_t nb = (stride + block - 1) / block;
+  if (scratch && scratch_bytes >= chunk_words(n_tok, topk_blocks) * sizeof(uint32_t) &&
+      chunked(n_tok, nb, topk_blocks)) {
+    uint32_t* ck = (uint32_t*) scratch;
+    uint32_t* ci = ck + (uint64_t) n_tok * kChunks * topk_blocks;
+    uint32_t* cc = ci + (uint64_t) n_tok * kChunks * topk_blocks;
+    chunk_kernel<true><<<dim3(kChunks, n_tok), kSelectThreads, 0, st(stream)>>>(
+        score, stride, pos, ratio, topk_blocks, nullptr, block, keep_words, bmax, bstride, ck, ci, cc);
+    if (!ok()) return false;
     merge_kernel<true><<<n_tok, kSelectThreads, 0, st(stream)>>>(score, stride, pos, ratio, topk_blocks, block,
-                                                                  keep_words, nullptr, 0, nullptr, keep);
+                                                                  keep_words, nullptr, 0, nullptr, keep, ck, ci, cc);
     return ok();
   }
   select_kernel<true><<<n_tok, kSelectThreads, 0, st(stream)>>>(score, stride, pos, ratio, topk_blocks, nullptr, block,

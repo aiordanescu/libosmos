@@ -238,7 +238,7 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
   ok = ok && (read ? heads_mm(f, f->kb_tab + (uint64_t)l * HY4_MAX_HEADS, H, lat, nope, f->q, H * qk, qk, n, f->qa,
                               H * row, f->kb_yo) &&
                          hy4_mla_qrope(f->q, H, qk, row, rd, freqs, f->pos, n, f->qa, f->st)
-                   : hy4_mla_q(f->q, hy4_dev(f, L->k_b), H, nope, lat, rd, freqs, f->pos, n, f->qa, f->table, f->st));
+                   : hy4_mla_q(f->q, hy4_dev(f, L->k_b), H, nope, lat, rd, freqs, f->pos, n, f->qa, f->st));
   Hy4KvRun kv_runs[HY4_MAX_RUNS];
   AttnStep asteps[HY4_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
@@ -266,7 +266,7 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
   ok = ok && (read ? heads_mm(f, f->vb_tab + (uint64_t)l * HY4_MAX_HEADS, H, vd, lat, f->olat, H * lat, lat, n, f->ao,
                               H * vd, f->vb_yo) &&
                          hy4_gate_mul(f->ao, gt, (uint64_t)n * H * vd, f->st)
-                    : hy4_mla_out(f->olat, hy4_dev(f, L->v_b), gt, H, lat, vd, n, f->ao, f->table, f->st));
+                    : hy4_mla_out(f->olat, hy4_dev(f, L->v_b), gt, H, lat, vd, n, f->ao, f->st));
   ok = ok && hy4_part_done(f, 13, &t);
   return ok && hy4_seen(f, "attn_out_x", l, f->ao, (uint64_t)n * H * vd, false) &&
          hy4_mat(f, L->out, D, H * vd, f->ao, n, f->out, read) &&

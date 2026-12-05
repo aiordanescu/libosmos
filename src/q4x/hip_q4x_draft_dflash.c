@@ -53,12 +53,8 @@ bool q4x_dflash_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char er
     return osmos_fail(err, "no forward with a drafter, or a sequence of another forward");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its states part written): load it, or make another");
-  if (s->step_n && s->step_id != f->steps) /* b.taps a step's alone, from its row 0 - a batch of more than
-                                              Q4X_MAX_RUNS runs is several steps, the later ones' taps over its */
-    return osmos_fail(err, "the drafter's taps another step's: seed right after the sequence's step (a batch of at most "
-                         "64 sequences)");
-  if (from >= to || !s->step_n || from < s->step_pos0 || to > s->step_pos0 + (int32_t)s->step_n || to > s->pos)
-    return osmos_fail(err, "positions not of the sequence's last step, or past its position");
+  if (!df_seed_bounds_ok(s->step_id, f->steps, s->step_n, s->step_pos0, s->pos, from, to, err))
+    return false;
   const uint32_t T = (uint32_t)f->df->geo.n_taps * (uint32_t)f->df->geo.n_embd;
   const float *taps = f->b.taps + (uint64_t)(s->step_t0 + (uint32_t)(from - s->step_pos0)) * T;
   const DfHost h = host(f);

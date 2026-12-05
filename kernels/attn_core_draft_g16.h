@@ -3,6 +3,7 @@
 // sharing one coalesced F32 KV read per fixed kChunk keys, split-K merged with coalesced [tok][kvh][chunk][dim][hrow]
 // partials. Single-lane run() and multi-lane run_many() execute the exact same chunks and merge order (0-ULP exact).
 #pragma once
+#include "attn_g16_common.h"
 #include "block.h"
 #include "launch.h"
 #include "port.h"
@@ -17,12 +18,20 @@ namespace attn_df16 {
 using launches::ok;
 using launches::st;
 
-constexpr int kHead = Q4X_DF_HEAD;     // 128
-constexpr int kTile = 16;              // G == 16
-constexpr int kCols = kHead / kTile;   // 8
-constexpr int kRowLds = kHead + 8;     // 136 f16s/key
-constexpr int kKeyLds = kTile + 8;     // 24 f16s/dim
-constexpr uint32_t kStep = kTile;      // 16 keys/WMMA step
+using attn_g16::f8;
+using attn_g16::kCols;
+using attn_g16::kHead;
+using attn_g16::kKeyLds;
+using attn_g16::kRowLds;
+using attn_g16::kStep;
+using attn_g16::kTile;
+using attn_g16::load_q16;
+using attn_g16::merge_partial16;
+using attn_g16::pv_accum16;
+using attn_g16::softmax_pack16;
+using attn_g16::store_partial16;
+
+static_assert(kHead == Q4X_DF_HEAD, "DF16 HD=128 geometry");
 #ifndef DF16_CHUNK
 #define DF16_CHUNK 256
 #endif
@@ -31,69 +40,6 @@ static_assert(kChunk >= 128 && (kChunk % kStep) == 0, "kChunk multiple of 16, at
 constexpr uint32_t kGrpMax = 8;        // waves/block: covers DSpark B = 7 in one workgroup
 constexpr uint32_t kGrpBatch = 16;     // lane groups per launch
 constexpr uint32_t kMergeBatch = 64;   // merged query tokens per launch
-
-typedef osmos_f8 f8;
-typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
-
-__device__ inline float other_half(float v) {
-  return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, v), 0x76543210u,
-                                                                  0xfedcba98u, false, false));
-}
-__device__ inline uint32_t other_half_u(uint32_t v) {
-  return (uint32_t) __builtin_amdgcn_permlanex16(0, (int) v, 0x76543210u, 0xfedcba98u, false, false);
-}
-
-__device__ inline void load_q16(const float* q_tok, uint32_t kvh, uint32_t hrow, osmos_fa qa[kCols]) {
-  const float4* qr = (const float4*) (q_tok + (uint64_t) (kvh * kTile + hrow) * kHead);
-#pragma unroll
-  for (int g = 0; g < kCols; g++) {
-    const float4 x0 = qr[g * 4 + 0], x1 = qr[g * 4 + 1], x2 = qr[g * 4 + 2], x3 = qr[g * 4 + 3];
-    qa[g][0] = (_Float16) x0.x, qa[g][1] = (_Float16) x0.y, qa[g][2] = (_Float16) x0.z, qa[g][3] = (_Float16) x0.w;
-    qa[g][4] = (_Float16) x1.x, qa[g][5] = (_Float16) x1.y, qa[g][6] = (_Float16) x1.z, qa[g][7] = (_Float16) x1.w;
-    qa[g][8] = (_Float16) x2.x, qa[g][9] = (_Float16) x2.y, qa[g][10] = (_Float16) x2.z, qa[g][11] = (_Float16) x2.w;
-    qa[g][12] = (_Float16) x3.x, qa[g][13] = (_Float16) x3.y, qa[g][14] = (_Float16) x3.z, qa[g][15] = (_Float16) x3.w;
-  }
-}
-
-__device__ inline osmos_fb softmax_pack_df(f8 s0, uint32_t lo_m, uint32_t hi_m, uint32_t hf, float scale, float& m,
-                                           float& l, float& alpha) {
-  float mx = -INFINITY;
-  if (!lo_m && hi_m >= kStep) {
-#pragma unroll
-    for (int j = 0; j < 8; j++) mx = fmaxf(mx, s0[j]);
-  } else {
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      const uint32_t k = 2u * (uint32_t) j + hf;
-      s0[j] = (k >= lo_m && k < hi_m) ? s0[j] : -INFINITY;
-      mx = fmaxf(mx, s0[j]);
-    }
-  }
-  mx = fmaxf(mx, other_half(mx)) * scale;
-  const float mn = fmaxf(m, mx);
-  const bool none = mn == -INFINITY;
-  alpha = none ? 1.0f : __builtin_amdgcn_exp2f(m - mn);
-  const uint32_t sel0 = hf ? 0x01000504u : 0x05040100u, sel1 = hf ? 0x03020706u : 0x07060302u;
-  float sum = 0.0f;
-  uint32_t own[4];
-#pragma unroll
-  for (int j = 0; j < 8; j += 2) {
-    const float a = none ? 0.0f : __builtin_amdgcn_exp2f(fmaf(s0[j], scale, -mn));
-    const float b = none ? 0.0f : __builtin_amdgcn_exp2f(fmaf(s0[j + 1], scale, -mn));
-    sum += a, sum += b;
-    own[j / 2] = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(a, b));
-  }
-  u32x8 pw;
-#pragma unroll
-  for (int w = 0; w < 4; w++) {
-    const uint32_t oth = other_half_u(own[w]);
-    pw[2 * w] = osmos_perm(oth, own[w], sel0);
-    pw[2 * w + 1] = osmos_perm(oth, own[w], sel1);
-  }
-  sum += other_half(sum);
-  l = l * alpha + sum, m = mn;
-  return __builtin_bit_cast(osmos_fb, pw);
-}
 
 struct DfGrp {
   const float *q, *kb, *vb, *kr, *vr;
@@ -112,7 +58,7 @@ __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint
   const DfGrp& gr = b.g[blockIdx.z];
   const uint32_t kvh = blockIdx.x, chunk = blockIdx.y;
   if (chunk >= gr.nc) return;
-  const uint32_t wave = (uint32_t) __builtin_amdgcn_readfirstlane((int) (threadIdx.x >> 5));
+  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
   const uint32_t lane = threadIdx.x & 31u, hf = lane >> 4, hrow = lane & 15u;
   const uint32_t j0 = chunk * kChunk, j1 = j0 + kChunk < gr.nk ? j0 + kChunk : gr.nk;
   const uint64_t row = (uint64_t) kv_heads * kHead, kvh_off = (uint64_t) kvh * kHead;
@@ -186,29 +132,12 @@ __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint
       const uint32_t lo_m = kb == 0u ? first_vis : 0u;
       const uint32_t hi_m = j1 - kb < kStep ? j1 - kb : kStep;
       float alpha;
-      const osmos_fb pb = softmax_pack_df(s0, lo_m, hi_m, hf, scale, m, l, alpha);
-      const bool rescale = __any(alpha != 1.0f);
-#pragma unroll
-      for (int c = 0; c < kCols; c++) {
-        f8 x = o[c];
-        if (rescale) x = x * alpha;
-        o[c] = osmos_mma(osmos_load_a(vt + c * kTile * kKeyLds, kKeyLds), pb, x);
-      }
+      const osmos_fb pb = softmax_pack16(s0, lo_m, hi_m, hf, scale, m, l, alpha);
+      pv_accum16(vt, pb, alpha, o);
     }
   }
   if (wave >= gr.nq) return;
-  const uint32_t cb = (uint32_t) __builtin_amdgcn_readfirstlane((int) (gr.chunk_base + wave * gr.nc));
-  const uint32_t nch = (uint32_t) __builtin_amdgcn_readfirstlane((int) gr.nc);
-  const uint64_t cslot = (uint64_t) cb * kv_heads + (uint64_t) kvh * nch + chunk;
-  if (!hf) ((float2*) ml)[cslot * kTile + hrow] = make_float2(m, l);
-  float* base = po + cslot * (kHead * kTile);
-  const uint32_t voff = hf * kTile + hrow;
-#pragma unroll
-  for (int c = 0; c < kCols; c++) {
-    float* bc = base + c * kTile * kTile;
-#pragma unroll
-    for (int j = 0; j < 8; j++) bc[voff + j * (2 * kTile)] = o[c][j];
-  }
+  store_partial16(ml, po, kv_heads, kvh, hrow, hf, gr.chunk_base + wave * gr.nc, gr.nc, chunk, m, l, o);
 }
 
 struct DfMergeItem {
@@ -226,50 +155,9 @@ __global__ __launch_bounds__(256) void fa_df16_merge_kernel(DfMergeBatch<N> b, c
   const uint32_t kvh = blockIdx.x >> 3, d0 = (blockIdx.x & 7u) * kTile, ti = blockIdx.y;
   const uint32_t tid = threadIdx.x, di = tid >> 4, hrow = tid & 15u;
   const DfMergeItem& it = b.t[ti];
-  const uint32_t nc = it.nc;
-  const uint64_t cslot0 = (uint64_t) it.chunk_base * kv_heads + (uint64_t) kvh * nc;
-  const float2* ml_g = (const float2*) ml + cslot0 * kTile;
-  const float* po_g = po + cslot0 * (kHead * kTile) + (uint64_t) (d0 + di) * kTile + hrow;
-  __shared__ float sw[kTile][kTile + 1], sl[kTile][kTile + 1];
-  float val;
-  if (nc == 1) {
-    val = po_g[0] / ml_g[hrow].y;
-  } else {
-    float mx = -INFINITY;
-    for (uint32_t c = di; c < nc; c += kTile) mx = fmaxf(mx, ml_g[(uint64_t) c * kTile + hrow].x);
-    sw[di][hrow] = mx;
-    __syncthreads();
-    if (di < 8) sw[di][hrow] = fmaxf(sw[di][hrow], sw[di + 8][hrow]);
-    __syncthreads();
-    if (di < 4) sw[di][hrow] = fmaxf(sw[di][hrow], sw[di + 4][hrow]);
-    __syncthreads();
-    if (di < 2) sw[di][hrow] = fmaxf(sw[di][hrow], sw[di + 2][hrow]);
-    __syncthreads();
-    if (di == 0) sw[0][hrow] = fmaxf(sw[0][hrow], sw[1][hrow]);
-    __syncthreads();
-    mx = sw[0][hrow];
-    __syncthreads();
-    float sum = 0.0f, acc = 0.0f;
-    for (uint32_t c0 = 0; c0 < nc; c0 += kTile) {
-      const uint32_t m = nc - c0 < kTile ? nc - c0 : kTile;
-      if (di < m) {
-        const float2 p = ml_g[(uint64_t) (c0 + di) * kTile + hrow];
-        const float w = __builtin_amdgcn_exp2f(p.x - mx);
-        sw[di][hrow] = w, sl[di][hrow] = p.y * w;
-      }
-      __syncthreads();
-      for (uint32_t i = 0; i < m; i++) {
-        sum += sl[i][hrow];
-        acc += po_g[(uint64_t) (c0 + i) * (kHead * kTile)] * sw[i][hrow];
-      }
-      __syncthreads();
-    }
-    val = acc / sum;
-  }
-  sw[hrow][di] = val;
-  __syncthreads();
+  const float merged = merge_partial16(ml, po, kv_heads, kvh, d0, di, hrow, it.chunk_base, it.nc);
   const uint32_t oh = kvh * kTile + di, od = d0 + hrow;
-  it.out[(uint64_t) oh * kHead + od] = sw[di][hrow];
+  it.out[(uint64_t) oh * kHead + od] = merged;
 }
 
 inline uint64_t scratch_bytes(uint32_t max_tokens, uint32_t heads, uint32_t max_keys) {

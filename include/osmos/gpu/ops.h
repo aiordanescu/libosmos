@@ -179,17 +179,19 @@ bool ops_index_score_rows_runs(const OpsIndexRun *runs, uint32_t n_runs, uint32_
                                uint32_t stride, void *stream);
 bool ops_cand_list(const uint32_t *bits, uint32_t words, uint32_t n_tok, uint32_t *list, uint32_t list_stride,
                    uint32_t *n_list, void *stream);
+uint64_t ops_select_scratch(uint32_t n_tok, uint32_t k);
 bool ops_topk(const float *score, uint32_t stride, const int32_t *pos, uint32_t ratio, uint32_t k, const uint32_t *keep,
               uint32_t block, uint32_t keep_words, uint32_t n_tok, int32_t *sel, uint32_t sel_stride, int32_t *n_sel,
-              void *stream);
+              void *scratch, uint64_t scratch_bytes, void *stream);
 bool ops_topk_rows(const float *score, uint32_t stride, const int32_t *pos, uint32_t ratio, uint32_t k,
                    const uint32_t *list, const uint32_t *n_list, uint32_t list_stride, uint32_t block, uint32_t n_tok,
                    int32_t *sel, uint32_t sel_stride, int32_t *n_sel, void *stream);
 bool ops_cand_blocks(const float *score, uint32_t stride, const int32_t *pos, uint32_t ratio, uint32_t block,
-                     uint32_t topk_blocks, uint32_t n_tok, uint32_t *keep, uint32_t keep_words, void *stream);
+                     uint32_t topk_blocks, uint32_t n_tok, uint32_t *keep, uint32_t keep_words, void *scratch,
+                     uint64_t scratch_bytes, void *stream);
 bool ops_cand_blocks_max(const float *score, uint32_t stride, const int32_t *pos, uint32_t ratio, uint32_t block,
                          uint32_t topk_blocks, uint32_t n_tok, uint32_t *keep, uint32_t keep_words, float *bmax,
-                         uint32_t bstride, void *stream);
+                         uint32_t bstride, void *scratch, uint64_t scratch_bytes, void *stream);
 bool ops_router(const float *logits, const float *bias, uint32_t n_exp, uint32_t k, float scale, uint32_t n_tok,
                 int32_t *idx, float *w, void *stream);
 typedef enum OpsScore

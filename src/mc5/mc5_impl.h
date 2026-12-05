@@ -102,7 +102,7 @@ struct Mc5Forward
   uint32_t *df_type; /* each drafter tensor's type as held (Mc5Options' dspark_q8: its matrices' Q8_0) */
   float *taps;
   int tap_of[MC5_MAX_LAYERS];
-  uint32_t df_ring;
+  uint32_t df_ring, df_window;
   uint64_t df_bytes; /* actual device bytes of the drafter's tensors (BF16 or Q8_0) */
   int32_t *df_overflow, *df_pin_overflow;
   OverflowFlag df_ovf;
@@ -155,6 +155,8 @@ bool mc5_mat_ready(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t c
                    float *y, bool read, bool ready);
 bool mc5_mat_pair(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
                   float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready);
+bool mc5_attn_x16(const Mc5Forward *f, int l);
+bool mc5_ffn_x16(const Mc5Forward *f, int l);
 /* a named step to the probe, the stream waited for: true without one */
 bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 /* layer l's blocks on the step's residual h, its input normed into xn before (the layer's attention norm) and the

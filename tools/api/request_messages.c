@@ -18,11 +18,13 @@ static bool blank(const Json *s)
   return true;
 }
 
-/* a call's arguments: an object, or a JSON string of one parsed (a blank one as it is: the template takes it) */
+/* a call's arguments: an object, or a JSON string of one parsed (a blank string as an empty object {}) */
 static bool arguments(JsonBuf *b, const Json *a, char *err)
 {
-  if (a->type != JSON_STRING || blank(a))
+  if (a->type != JSON_STRING)
     return json_dump(b, a), true;
+  if (blank(a))
+    return json_puts(b, "{}"), true;
   char jerr[OSMOS_ERR] = "";
   Json *o = json_parse_within(a->s, a->len, API_TREE_MAX, NULL, jerr);
   const bool ok = o && o->type == JSON_OBJECT;
@@ -72,7 +74,8 @@ static bool calls(JsonBuf *b, const Json *list, char *err)
   return json_puts(b, "]"), true;
 }
 
-/* a message written back: `reasoning` as reasoning_content (unless that is given too), its calls' arguments objects */
+/* a message written back: role "developer" as "system", `reasoning` as reasoning_content (unless that is given too),
+   its calls' arguments objects */
 static bool message(JsonBuf *b, const Json *m, char *err)
 {
   const bool has_rc = json_get(m, "reasoning_content") != NULL;
@@ -88,7 +91,9 @@ static bool message(JsonBuf *b, const Json *m, char *err)
     else
       json_dump_string(b, m->key[i], m->klen[i]);
     json_puts(b, ": ");
-    if (!strcmp(m->key[i], "tool_calls") ? !calls(b, m->item[i], err) : (json_dump(b, m->item[i]), false))
+    if (!strcmp(m->key[i], "role") && m->item[i]->type == JSON_STRING && !strcmp(m->item[i]->s, "developer"))
+      json_puts(b, "\"system\"");
+    else if (!strcmp(m->key[i], "tool_calls") ? !calls(b, m->item[i], err) : (json_dump(b, m->item[i]), false))
       return false;
   }
   return json_puts(b, "}"), true;
@@ -105,5 +110,5 @@ bool request_messages(const Json *msgs, Json **out, char err[OSMOS_ERR])
   char jerr[OSMOS_ERR] = "";
   *out = b.oom ? NULL : json_parse_within(b.p, b.n, API_TREE_MAX, NULL, jerr);
   free(b.p);
-  return *out || osmos_fail(err, "out of memory");
+  return *out || osmos_fail(err, "%s", jerr[0] ? jerr : "out of memory");
 }

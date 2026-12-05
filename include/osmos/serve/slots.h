@@ -7,7 +7,9 @@
 
 #include "osmos/model/state_io.h"
 
-#define SLOTS_META_MAGIC 0x31544f4c53425553ull /* "SUBSLOT1" (little-endian): a .meta's first bytes */
+#define SLOTS_META_MAGIC 0x32544f4c53425553ull /* "SUBSLOT2" (little-endian): a .meta's first bytes - raised when a
+                                                   kept state's meaning changes (2, 0.25.0: never a decode's; an
+                                                   earlier one's removed at start) */
 
 typedef struct Slots Slots;
 

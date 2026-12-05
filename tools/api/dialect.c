@@ -66,7 +66,7 @@ static bool qwen_drops(const Request *r) { return r->mode == CHAT_THINKING && !r
 
 static bool lfm3_render(const Request *r, JsonBuf *out, char err[OSMOS_ERR])
 {
-  return lchat_render(r->messages, r->tools, r->mode, r->preserve, out, err);
+  return lchat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, r->mode, r->preserve, out, err);
 }
 
 static bool lfm3_parse(const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
@@ -89,7 +89,7 @@ static bool ink2_parse(const Request *r, const char *text, const char *shape, si
 
 static bool mc5_render(const Request *r, JsonBuf *out, char err[OSMOS_ERR])
 {
-  return mchat_render(r->messages, r->tools, r->mode, out, err);
+  return mchat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, r->mode, out, err);
 }
 
 static bool mc5_parse(const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
@@ -98,16 +98,12 @@ static bool mc5_parse(const Request *r, const char *text, const char *shape, siz
   return mchat_parse_shaped(text, shape, n, r->mode, r->tools, out, err);
 }
 
-/* MiniCPM5's and Inkling's templates keep every turn's reasoning */
-static bool mc5_drops(const Request *r) { return (void)r, false; }
-
-/* Inkling's template keeps every turn's reasoning */
-static bool ink2_drops(const Request *r) { return (void)r, false; }
-
 static long ink2_header(const char *p, size_t n, DialectField *field)
 {
   IchatBlock kind;
   const long h = ichat_header(p, n, &kind);
+  if (h < 0)
+    return h;
   *field = kind == ICHAT_BLOCK_THINKING ? DIALECT_REASONING : kind == ICHAT_BLOCK_TEXT ? DIALECT_CONTENT : DIALECT_DONE;
   return h;
 }
@@ -137,7 +133,7 @@ static bool hy4_drops(const Request *r)
 }
 
 static Dialect hy4_dialect = {"hy_v4_flash", NULL, NULL, NULL, false, hy4_refused, request_hy4, hy4_render, hy4_parse,
-                              hy4_drops, NULL, NULL, NULL, NULL, false};
+                              hy4_drops, NULL, NULL, NULL, NULL, false, false};
 
 /* the hy4 dialect's markers from the model's template, or NULL: not Hy4-flash's template */
 static const Dialect *hy4_of(const char *tmpl)
@@ -153,27 +149,27 @@ static const Dialect *hy4_of(const char *tmpl)
 
 static const Dialect kDialects[] = {
     {"deepseek41", CHAT_EOS, CHAT_THINK_END, CHAT_CALLS_START, false, chat_refused, request_ds, ds_render, ds_parse,
-     ds_drops, CHAT_THINK_END, NULL, NULL, NULL, false},
+     ds_drops, CHAT_THINK_END, NULL, NULL, NULL, false, true},
     {"qwen4exp", QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused, request_qwen, qwen_render, qwen_parse,
-     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, true},
+     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, true, false},
     /* LFM3's (osmos1.7b): ChatML with <think>, Qwen3.5's calls - its template drops reasoning before the last user
        message unless preserve_thinking (the request's, off unless true: the template's default) */
     {"lfm3", LCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, lchat_refused, request_lfm3, lfm3_render, lfm3_parse,
-     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, false},
+     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, false, false},
     /* MiniCPM5's: ChatML with <think>, its calls <function name=".."> after the content (the parse cuts there) */
     {"minicpm5_moe", MCHAT_EOS, QCHAT_THINK_END, "<function", true, mchat_refused, request_mc5, mc5_render, mc5_parse,
-     mc5_drops, QCHAT_THINK_END, NULL, NULL, NULL, false},
+     NULL, QCHAT_THINK_END, NULL, NULL, NULL, false, false},
     /* Inkling's turn: blocks, the thinking optional (none at effort 0) - no answer-after (a block's end is every
        block's: the rule would refuse a text block's end of turn) */
     {"inkling2", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
-     ink2_drops, NULL, ink2_header, ICHAT_END, ichat_loose, false},
+     NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false},
     {"inkling2_loop", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
-     ink2_drops, NULL, ink2_header, ICHAT_END, ichat_loose, false},
+     NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false},
 };
 
 static const Dialect kQwen4Dialect = {"qwen4exp",  QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused,
                                       request_qwen4, qwen4_render, qwen_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL,
-                                      NULL, true};
+                                      NULL, true, false};
 
 const Dialect *dialect_of(const char *arch, const char *pre, const char *tmpl)
 {

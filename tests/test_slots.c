@@ -221,7 +221,7 @@ int main(void)
     slots_destroy(s);
   }
   char path[700];
-  for (int damage = 0; damage < 3; damage++)
+  for (int damage = 0; damage < 4; damage++)
   {
     clear();
     assert((s = slots_create(&o, err)));
@@ -233,6 +233,14 @@ int main(void)
       FILE *f = fopen(path, "r+b");
       assert(f && fseek(f, 40, SEEK_SET) == 0);
       fputc(0x5A, f);
+      fclose(f);
+    }
+    else if (damage == 3) /* a .meta of 0.24's format ("SUBSLOT1"): its state may be a decode's (0.25.0) */
+    {
+      first(".meta", path, sizeof path);
+      FILE *f = fopen(path, "r+b");
+      const uint64_t v1 = 0x31544f4c53425553ull;
+      assert(f && fwrite(&v1, sizeof v1, 1, f) == 1);
       fclose(f);
     }
     else if (damage == 1) /* a .bin cut short */
@@ -264,7 +272,8 @@ int main(void)
     assert((s = slots_create(&o, err)) && slots_in_dir(s) == 1 && files(".bin") == 1 && files(".meta") == 1);
     slots_destroy(s);
   }
-  printf("  at start, removed: another identity's conversations, a damaged .meta, a .bin cut short, a .bin alone\n");
+  printf("  at start, removed: another identity's conversations, a damaged .meta, a .bin cut short, a .bin alone, an "
+         "earlier format's .meta\n");
 
   /* the folder's cap: two states' bytes; a third written removes the least recently used */
   clear();
@@ -440,6 +449,19 @@ int main(void)
   take_back(sa, 1, N, STATE);
   slots_destroy(sa), slots_destroy(sb);
   printf("  shared folder: two identities with identical token prefixes keep distinct slot files\n");
+
+  /* 0.25.0: slots_room must not wrap uint64_t addition when bytes is close to ram_bytes == UINT64_MAX */
+  clear();
+  SlotsOptions huge = opts(NULL, 4, 0, 0, 7);
+  huge.ram_bytes = UINT64_MAX;
+  assert((s = slots_create(&huge, err)));
+  put(s, 1, N, STATE, true);
+  assert(slots_in_ram(s) == 1);
+  /* bytes = UINT64_MAX - STATE/2: slots_ram_bytes(s) + bytes would wrap below ram_bytes without overflow-safe subtraction */
+  assert(slots_room(s, UINT64_MAX - STATE / 2, err));
+  assert(slots_in_ram(s) == 0 && slots_evictions(s) == 1);
+  slots_destroy(s);
+  printf("  slots_room: overflow-safe check near UINT64_MAX\n");
 
   char cmd[600];
   snprintf(cmd, sizeof cmd, "rm -rf %s", dir);

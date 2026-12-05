@@ -114,7 +114,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   /* the window and the positions a rollback leaves seeded past the sequence (Q4X_SLOTS - 1 at most): theirs never a
      window's slot (a ring of the window alone: a rollback, then a shorter seed, reads dropped positions' keys as the
      window's oldest) */
-  f->df_ring = df && (uint32_t)df->geo.window + Q4X_SLOTS < max_ctx ? (uint32_t)df->geo.window + Q4X_SLOTS : max_ctx;
+  f->df_ring = df ? df_ring_size((uint32_t)df->geo.window, Q4X_SLOTS, max_ctx) : max_ctx;
   f->ple_fd = -1;
   if (hipStreamCreateWithFlags(&f->s2, hipStreamNonBlocking) != hipSuccess ||
       hipEventCreateWithFlags(&f->e_in, hipEventDisableTiming) != hipSuccess ||
@@ -198,7 +198,7 @@ void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed)
     kv_pool_shuffle(f->kv_pool, seed);
 }
 
-bool q4x_forward_whole(const Q4xForward *f) { return f && f->mem && membrane_whole(f->mem); }
+bool q4x_forward_whole(const Q4xForward *f) { return f && (!f->mem || membrane_whole(f->mem)); }
 
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us)
 {
@@ -249,9 +249,7 @@ Q4xSeq *q4x_seq_create(Q4xForward *f, char err[OSMOS_ERR])
   if (ok && f->mtp) /* the head's O(1) raw keys ring, its pending h, its last step's tokens (KV/ixk live in f->kv_pool) */
     ok = q4x_seq_alloc(s, &s->mixr, sb.ix_ring) &&
          q4x_seq_alloc(s, &s->pend, (uint64_t)g->hc * g->n_embd * F) && (s->step_tok = calloc(f->max_tokens, 4));
-  const uint64_t ring = f->df ? (uint64_t)f->df_ring * f->df->geo.n_kv_heads * f->df->geo.head_dim * F : 0;
-  for (int l = 0; ok && f->df && l < f->df->geo.n_layers; l++) /* the drafter's rings */
-    ok = q4x_seq_alloc(s, &s->dk[l], ring) && q4x_seq_alloc(s, &s->dv[l], ring);
+  ok = ok && df_rings_alloc(&s->bufs, f->ledger, f->df ? &f->df->geo : NULL, f->df_ring, s->dk, s->dv);
   if (!ok || !q4x_seq_reset(s))
     return q4x_seq_destroy(s), osmos_fail(err, "GPU memory refused (a sequence's state)"), NULL;
   if (!q4x_room_left(s->f, "the sequence", err))
