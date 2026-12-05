@@ -87,14 +87,21 @@ static Run *find(Engine *e, long long rid) /* (under e->mu) */
 
 static void token(Engine *e, Run *r, int tok)
 {
+  (void)e;
   pthread_mutex_lock(&r->mu);
+  if (r->done || r->local_oom)
+  {
+    pthread_mutex_unlock(&r->mu);
+    return;
+  }
   if (r->n == r->cap)
   {
     int32_t *t = realloc(r->tok, (r->cap ? 2 * r->cap : 256) * sizeof *t);
     if (!t)
     {
+      r->local_oom = true;
+      pthread_cond_broadcast(&r->cv);
       pthread_mutex_unlock(&r->mu);
-      end_locked(e, r, "error", "out of memory");
       return;
     }
     r->tok = t, r->cap = r->cap ? 2 * r->cap : 256;
@@ -107,6 +114,8 @@ static void token(Engine *e, Run *r, int tok)
 /* a run's line (under e->mu: its run held) */
 static void run_line(Engine *e, Run *r, const char *what, const char *l)
 {
+  if (r->done)
+    return;
   long long rid, produced;
   int tok;
   unsigned held, total, reused, prompt;
@@ -165,6 +174,13 @@ static void line(Engine *e, char *l)
   }
   if (!strncmp(l, "NOTE ", 5))
   {
+    unsigned kvt = 0;
+    if (sscanf(l + 5, "kv-pool: %*u pages (%u tokens,", &kvt) == 1 && kvt > 0)
+    {
+      pthread_mutex_lock(&e->mu);
+      e->kv_tokens = kvt;
+      pthread_mutex_unlock(&e->mu);
+    }
     fprintf(stderr, "osmos-api: engine: %s\n", l + 5);
     return;
   }
@@ -264,6 +280,14 @@ bool engine_ready(Engine *e, unsigned *max_ctx)
   return ok;
 }
 
+unsigned engine_kv_tokens(Engine *e)
+{
+  pthread_mutex_lock(&e->mu);
+  const unsigned kvt = e->kv_tokens;
+  pthread_mutex_unlock(&e->mu);
+  return kvt;
+}
+
 void engine_metrics(Engine *e, EngineMetrics *out)
 {
   pthread_mutex_lock(&e->mu);
@@ -301,7 +325,11 @@ Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsig
   if (!r || !msg)
     return free(r), free(msg), osmos_fail(err, "out of memory"), NULL;
   pthread_mutex_init(&r->mu, NULL);
-  pthread_cond_init(&r->cv, NULL);
+  pthread_condattr_t cattr;
+  pthread_condattr_init(&cattr);
+  pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+  pthread_cond_init(&r->cv, &cattr);
+  pthread_condattr_destroy(&cattr);
   pthread_mutex_lock(&e->mu);
   if (!e->ready || e->dead)
   {
@@ -390,19 +418,40 @@ void engine_release(Engine *e, Run *r)
   free(r);
 }
 
-/* the end: QUIT sent (osmos-serve sets every conversation aside and writes its RAM's to their folder) and the engine's
-   exit awaited, wait_s at most - then killed. true when it exited by itself */
+/* the end: QUIT sent when ready (osmos-serve sets every conversation aside and writes its RAM's to their folder) or
+   SIGTERM immediately while loading, then awaited before SIGKILL. true when it exited without SIGKILL */
 bool engine_quit(Engine *e, int wait_s)
 {
   pthread_mutex_lock(&e->mu);
-  const bool dead = e->dead;
+  const bool ready = e->ready, dead = e->dead;
   pthread_mutex_unlock(&e->mu);
+  if (dead)
+  {
+    (void)waitpid(e->pid, NULL, WNOHANG);
+    return true;
+  }
   pthread_mutex_lock(&e->wmu);
-  const bool sent = !dead && e->in_fd >= 0 && write(e->in_fd, "QUIT\n", 5) == 5;
+  if (ready && e->in_fd >= 0)
+  {
+    const char q[] = "QUIT\n";
+    for (size_t at = 0; at < 5;)
+    {
+      ssize_t k;
+      do
+        k = write(e->in_fd, q + at, 5 - at);
+      while (k < 0 && errno == EINTR);
+      if (k <= 0)
+        break;
+      at += (size_t)k;
+    }
+  }
   if (e->in_fd >= 0)
     close(e->in_fd), e->in_fd = -1; /* its stdin's end: a QUIT too, should the line not have gone */
   pthread_mutex_unlock(&e->wmu);
-  for (int i = 0; sent && i < wait_s * 10; i++)
+  if (!ready)
+    kill(e->pid, SIGTERM);
+  const int limit = ready ? wait_s * 10 : 30;
+  for (int i = 0; i < limit; i++)
   {
     int st;
     if (waitpid(e->pid, &st, WNOHANG) == e->pid)
@@ -410,6 +459,7 @@ bool engine_quit(Engine *e, int wait_s)
     usleep(100 * 1000);
   }
   kill(e->pid, SIGKILL);
-  waitpid(e->pid, NULL, 0);
+  while (waitpid(e->pid, NULL, 0) < 0 && errno == EINTR)
+    ;
   return false;
 }
