@@ -100,7 +100,8 @@ Ds4Loop
   (layers before core_start) once; the core T passes, the first the stock one, each pass after it entered by
   WorkspaceEntry from the prelude's output (the anchor) and the pass before's, its own window a layer, its rank-16
   adapters on; LoopCD-Hidden (omega, its reference) on the last pass's output; the coda (core_end on) with its
-  adapters when T > 1. T = 1 is the stock model: nothing of the loop runs.
+  adapters when T > 1 - on the layers the adapter lists (r5a: every one, 36-39; v41-000060: 36-37, the rest the stock
+  layers). T = 1 is the stock model: nothing of the loop runs.
 
 ds4_lora_dims
   wq_a: n_embd to q_lora; wkv: n_embd to head_dim; wq_b: q_lora to n_heads head_dim; wo_a: n_heads head_dim / o_groups
@@ -113,7 +114,10 @@ ds4_loop_create
   KV a source's before the core, the candidate blocks' source before it: a pass then reads the prelude's state and
   writes only its own windows); 2 .. DS4_LOOP_PASSES_MAX trained passes; hidden and hc_mult the model's; both ranks
   powers of two to DS4_LOOP_RANK_MAX; the adapters' scale a positive number; `control` false (adapters on the first
-  pass: not implemented); lora_round "trainer"; the core's adapter layers the core's, the coda's past it - each part's
+  pass: not implemented); `delta_rms_match` false or left out (true: the entry's delta scaled to the anchor's RMS and
+  gated by tanh(gm) - not implemented; the entry here is `gm delta`); lora_round "trainer"; the core's adapter layers
+  the core's, the coda's one or more of those past it (`coda` and adapters.coda.layers the same list, and
+  `coda_lora_layers`, when given, its count; a layer past the core not listed runs stock) - each part's
   adapter_config.json agreeing (its rank, alpha / rank the scale, its layers, wo_a's groups the model's, its targets,
   no routed experts adapted). every tensor of the three files given its role and checked - its name, its dims (the
   model's: ds4_lora_dims; an entry's [hc][n_embd] gates, [2 n_embd][entry_rank] a, [entry_rank][n_embd] b), F32 or

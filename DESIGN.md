@@ -8666,7 +8666,8 @@ against its own bar; the README's `osmos-evo-1017` prefill row is a cold first r
 the operator's: sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
 (R5-A, a recurrent-depth adapter of the stock model) served by the DeepSeek family, its math jasontitus's
 [dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval) (MIT: `vllm_loop/DESIGN.md`, `dsv41_loop/math_ops.py`,
-`plugin.py` - the vLLM plugin this follows, op for op). nothing of the model changes; the adapter is ~141 MB of F32.
+`plugin.py` - the vLLM plugin this follows, op for op). nothing of the model changes; the adapter is ~126 MB of F32
+(v41-000060, the default; an r5a checkpoint ~141 MB).
 
 **the schedule** (`ds4_loop_visit`, `fwd_visit`): the prelude (layers 0-23) once, the core (24-35) T times, the coda
 (36-39) - n_layers + (T - 1) x 12 visits, every sub-batch through a visit before the next, as through a layer.
@@ -8685,7 +8686,9 @@ the operator's: sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://huggingfa
 - **LoRA** (rank 16, scale alpha / rank 2.0, F32: `ds4_lora_add`) at 8 sites: wq_a and wkv onto their outputs before
   the norms (input attn_x), wq_b onto the heads' queries before RoPE (input the normed latent), wo_a a group at a time
   onto its o_lora (input wo_a's own x16), wo_b onto the attention's output, the shared expert's w1 / w3 before the
-  SwiGLU and w2 onto its output (input the SwiGLU's). on core layers for p >= 1, on the coda when T > 1.
+  SwiGLU and w2 onto its output (input the SwiGLU's). on core layers for p >= 1, on the coda when T > 1 - the coda
+  layers the adapter's `coda` lists: 36-39 in the r5a checkpoints, 36-37 in v41-000060, whose layers 38-39 are the
+  stock ones (the author's change for a reasoning that closes; measured below).
 - **LoopCD-Hidden** (`--loop-cd omega`, 0 off): `pushed = f + omega (f - r)`, `out = pushed rms(f) / rms(pushed)` on
   the streams before layer 36, r the streams after pass T - 2 (`prev`) or pass 0 (`first`). T >= 2 alone.
 - **T = 1 is the stock forward**: the adapter read and checked, then dropped - `f->loop` NULL, `n_visits = n_rings =
@@ -8710,25 +8713,35 @@ or batched). against `math_ops.py` in F32 on the CPU, at the adapter's own weigh
 7.9e-8, the 8 sites 3.7e-7 .. 1.1e-6 (`tests/gpu/test_ds4_loop_gpu.hip`, cases `tools/convert/ds4_loop_cases.py`).
 
 **refused, named**: a drafter with a loop (its taps are a layer's one visit), a forward of fewer than every layer,
-passes outside 1 .. 8, a non-finite omega, `control: true` (adapters on pass 0: not implemented), any adapter
-`ds4_loop_create` does not map whole (every tensor one role, 488 of 488 on r5a-000300, r5a-000250, r5a-000225,
-r4bp-000200), and the option on any other family (`OSMOS_TAKES_LOOP`).
+passes outside 1 .. 8, a non-finite omega, `control: true` (adapters on pass 0: not implemented),
+`delta_rms_match: true` (the reference's other entry - `tanh(gm)` times the delta scaled to the anchor's rms: not
+implemented; false or left out is the entry above, `gm` times the delta, and v41-000060 says false), a
+`coda_lora_layers` that is not the count of `coda`'s layers (v41-000060's 2), any adapter `ds4_loop_create` does not
+map whole (every tensor one role, 488 of 488 on r5a-000300, r5a-000250, r5a-000225, r4bp-000200, 428 of 428 on
+v41-000060 - its coda 60 tensors, 2 layers of 30, not 120), and the option on any other family (`OSMOS_TAKES_LOOP`).
 
-**memory**: T = 2 adds ~141 MB of adapter, an anchor a sub-batch (step x 4 x 5120 F32: 168 MB at 2,048 tokens), the
-same again for LoopCD's reference when omega is not 0, and 12 window rings a sequence (~1.1 MB each at a 2,048-token
-step). taken before the experts' budget, as the drafter's is.
+**memory**: T = 2 adds the adapter (~126 MB, v41-000060; ~141 MB an r5a checkpoint), an anchor a sub-batch (step x 4
+x 5120 F32: 168 MB at 2,048 tokens), the same again for LoopCD's reference when omega is not 0, and 12 window rings a
+sequence (~1.1 MB each at a 2,048-token step). taken before the experts' budget, as the drafter's is.
 
 **options**: `osmos-serve --loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]`; osmos.json
-`"loop": {"dir": ..., "passes": T, "cd": omega, "cd_ref": "prev"|"first"}`. the adapter card recommends
-`checkpoints/r5a-000250`, T 2, omega 0.3 for a low-bit base - tuned on sushi's STQ-1.75bpw packs; on osmos-evo-1017
-it degrades into word salad (below), so the default here is `r5a-000300`, T 2, omega 0 (the card's full-precision
-recipe).
+`"loop": {"dir": ..., "passes": T, "cd": omega, "cd_ref": "prev"|"first"}`. the default here is
+`checkpoints/v41-000060`, T 2, omega 0. how it got there: the adapter card's recipe for a low-bit base,
+`checkpoints/r5a-000250`, T 2, omega 0.3, was tuned on sushi's STQ-1.75bpw packs and degrades into word salad on
+osmos-evo-1017 (below), so the first default was `r5a-000300`, T 2, omega 0 (the card's full-precision recipe); on
+this ~2-bit pack r5a-000300's reasoning sometimes never closes on a casual first turn under an agent's system prompt;
+v41-000060 - the author's newer checkpoint, the coda's LoRAs on layers 36-37 alone - closed every run measured
+(below). the card's main setting for v41-000060 is T 3, omega 0.3, reference prev, with T 2, omega 0 its
+lower-latency one: T 2, omega 0 is the default here (12.4 tok/s against ~9 at T 3 in the runs below; omega 0.3 was
+r5a-000250's word salad on this pack, and 15 short runs at T 3 do not clear it for long generations).
 
-**the installer**: `osmos_install.py osmos-evo-1017 --loop [r5a-000250|r5a-000300] [--loop-passes T] [--loop-cd omega]`
-(opt-in, ~141 MB). `packs.json` pins the adapter's two checkpoints file by file (`sliderforthewin/Looped-DeepSeek-V4.1-Flash`
-at commit fd4a694, SHA-256s the Hub's and `SHA256SUMS`'s); a pack names its `loop`, the manifest's `loops` give each
-checkpoint's files, passes and omega - r5a-000300, T 2, omega 0 by default; r5a-000250, T 2, omega 0.3 on request
-(the card's STQ recipe). The checkpoint is laid out as its own tree under `<pack>/loop/` and osmos.json gets
+**the installer**: `osmos_install.py osmos-evo-1017 --loop [v41-000060|r5a-000300|r5a-000250] [--loop-passes T] [--loop-cd omega]`
+(opt-in, ~126 MB; an r5a checkpoint ~141 MB). `packs.json` pins the adapter's three checkpoints file by file
+(`sliderforthewin/Looped-DeepSeek-V4.1-Flash`: v41-000060 at commit 832ac22, SHA-256s the Hub's, its three safetensors'
+also its loop.json's own; the r5a two at commit fd4a694, SHA-256s the Hub's and `SHA256SUMS`'s); a pack names its
+`loop`, the manifest's `loops` give each checkpoint's files, passes and omega - v41-000060, T 2, omega 0 by default;
+r5a-000300 (T 2, omega 0: the default before it) and r5a-000250 (T 2, omega 0.3: the card's STQ recipe) on request.
+The checkpoint is laid out as its own tree under `<pack>/loop/` and osmos.json gets
 `"loop": {"dir", "passes", "cd"}`; a run without `--loop` writes osmos.json without it. `--loop --rig` is refused until
 the release rig builds is one that runs the loop (`loops.<id>.since`); `--rig-dev` registers this checkout's own.
 
@@ -8762,10 +8775,48 @@ the release rig builds is one that runs the loop (`loops.<id>.since`); `--rig-de
   semantics. the card tuned that pair on another quantization (STQ 1.75 bpw); osmos-evo-1017 is IQ2_XXS / Q2_K experts with
   Q5_K attention. why it breaks here was not found.
 
+**v41-000060 and the reasoning that never closes** (2026-12-05; Strix Halo gfx1151, 128 GB; the osmos-evo-1017 pack;
+drafter off; a 128k context; `osmos-api`, one request at a time, not streamed; the build before this change's two
+loader checks, which move nothing in the forward of an adapter they accept):
+
+- **the fault**: with r5a-000300 at T = 2, omega 0, a casual first turn (a greeting) under a coding agent's system
+  prompt and tools sometimes reasons to the token limit and never closes (`</think>` does not come, no answer); without
+  the loop the same request always closes. the request is published, unedited, with its seeds
+  ([the repro](https://gist.github.com/aiordanescu/a63ee09d2d90018534726819a15851ab); upstream:
+  [jasontitus/dsv41-loop-eval#3](https://github.com/jasontitus/dsv41-loop-eval/issues/3)): 2,972 prompt tokens,
+  `reasoning_effort: "medium"`, temperature 1.0, top_p 1.0, max_tokens 4,000.
+- **the same request, the adapter alone changed** (turn 1 on seeds 1-15, turn 2 - the reply and one more casual
+  message - on seeds 1-6; one run each, seed 6 twice):
+
+  | | r5a-000300, T 2 | v41-000060, T 2 | v41-000060, T 3, omega 0.3 | no loop (turn 1: seeds 1-9) |
+  |---|---|---|---|---|
+  | turn 1: never closed (`length` at 4,000 tokens) | 1 of 15 (seed 6) | 0 of 15 | 0 of 15 | 0 of 9 |
+  | turn 1: closed past 1,000 tokens | 1 of 15 (seed 14: 2,717) | 0 of 15 | 0 of 15 | 0 of 9 |
+  | turn 1: completion tokens, least / median / most | 17 / 120 / 4,000 | 10 / 30 / 82 | 9 / 22 / 172 | 9 / 47 / 103 |
+  | turn 1, seed 6 | `length`, 4,000 tokens, no answer | `stop`, 34 tokens; the same bytes on a rerun | `stop`, 9 tokens | `stop`, 9 tokens |
+  | turn 2: completion tokens | 47-342, all closed | 39-113, all closed | not run | 51-140, all closed |
+  | decode in these runs | 12.1 tok/s | 12.4 tok/s | ~9 tok/s | 19.6 tok/s |
+
+  v41-000060's 37 runs (22 at T 2, 15 at T 3) have none past 172 tokens; the longest reasoning among them is 333
+  characters and reads as ordinary. the T 3, omega 0.3 column is the card's main setting, run once on turn 1: no word
+  salad in these 15 short runs (r5a-000250 with omega 0.3 gave it on this pack within ~150 tokens of an essay).
+- **what the adapter changes**: its loop.json is r5a-000300's but for `coda` and `adapters.coda.layers` ([36, 37], not
+  [36, 37, 38, 39]), `coda_lora_layers: 2`, `delta_rms_match: false` and the source and hash fields; its coda file is
+  half the size (15,702,312 bytes, 60 tensors). the loader took it before this change (`coda` against
+  `adapters.coda.layers`, an adapter on the layers that have tensors); the change is the two keys checked and the
+  test's coda the checkpoint's own.
+- **not run again**: the live agent session (streamed, a fresh random seed a run, max_tokens 32,768), which failed 2 of
+  2 with r5a-000300, and a longer 5.4K-token agent prompt that failed 3 of 3 with it - so "cleared" is this request
+  on these seeds, not every agent turn. the speeds are these short runs' decode as served, not a benchmark by the
+  measuring protocol. no eval was run on v41-000060 here (the card's are its author's, at full precision); the
+  essays and the domino prompt of stage 2 were not repeated with it. the GPU tests were not rerun for this change
+  (it touches the config reader, the installer and the host test; no kernel, no forward).
+
 **not measured**: T = 1 against no `--loop`, bit for bit, on the model (the argument: the adapter is dropped, `f->loop`
 NULL, the same launches); the fingerprint tests (`test_lane_gpu`, `test_drafter_gpu`, `test_model_gpu`, `test_batch_gpu`,
 `test_longctx_gpu`) and `make gpu-tests` on this code; a saved-and-loaded state's continuation and `--parallel 4` bits
-at T = 2; KL against T = 1; speed (decode and prompt tok/s at T = 1, 2, 3 - T = 2 adds 12 of 40 layers' reads, so ~0.75x
-of stock decode is the expectation, unchecked); any eval past the prompts above. one prompt at temperature 0 (the essay)
-reasons without closing at T = 2 ("Final. Ok. Let's write." to the token limit); whether T = 1 does the same on it is
-not checked. LoopCD applies to every row here; sushi applies it only to thinking requests.
+at T = 2; KL against T = 1; speed by the measuring protocol (decode and prompt tok/s at T = 1, 2, 3 - T = 2 adds 12 of
+40 layers' reads, so ~0.75x of stock decode was the expectation; the short runs above gave 12.4 against 19.6 tok/s,
+0.63x); any eval past the prompts above. one prompt at temperature 0 (the essay) reasons without closing at T = 2 with
+r5a-000300 ("Final. Ok. Let's write." to the token limit); whether T = 1 does the same on it, and whether v41-000060
+does, is not checked. LoopCD applies to every row here; sushi applies it only to thinking requests.
