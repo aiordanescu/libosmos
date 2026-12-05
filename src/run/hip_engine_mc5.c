@@ -19,7 +19,7 @@ _Static_assert(Q4X_DFLASH_BLOCK_MAX <= OSMOS_MAX_BLOCK, "a DSpark block's drafts
 /* a step's most tokens when the server names none (a prompt's chunk: MM_MAX_TOKENS, the matrix cores' launch), and a
    round's most kept rows */
 #define MC5_STEP_TOKENS 2048
-#define MC5_LOGIT_ROWS (OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1))
+#define MC5_LOGIT_ROWS OSMOS_LOGIT_ROWS
 
 typedef struct Model
 {
@@ -132,35 +132,7 @@ static uint32_t e_block(const void *p)
 static bool e_whole(const void *p) { return mc5_forward_whole(fwd(p)); }
 static bool e_kv_full(const void *p) { return mc5_forward_kv_full(fwd(p)); }
 
-static void *s_create(void *p, char err[OSMOS_ERR]) { return mc5_seq_create(fwd(p), err); }
-static void s_destroy(void *s) { mc5_seq_destroy(s); }
-static bool s_reset(void *s, char err[OSMOS_ERR]) { return mc5_seq_reset(s, err); }
-static bool s_prompt(void *s, uint32_t end) { return mc5_seq_prompt(s, end); }
-static bool s_rollback(void *s, uint32_t n) { return mc5_seq_rollback(s, n); }
-static uint32_t s_reach(const void *s) { return mc5_seq_reach(s); }
-static int32_t s_position(const void *s) { return mc5_seq_position(s); }
-static uint64_t s_state_bytes(const void *s) { return mc5_seq_state_bytes(s); }
-static uint32_t s_pages(const void *s) { return mc5_seq_pages(s); }
-
-static bool s_save_to(const void *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
-{
-  return mc5_seq_save_to(s, sink, ctx, err);
-}
-
-static bool s_load_from(void *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
-{
-  return mc5_seq_load_from(s, bytes, src, ctx, err);
-}
-
-static uint64_t s_mark_bytes(const void *s) { return mc5_seq_mark_bytes(s); }
-static bool s_mark_save(const void *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
-{
-  return mc5_seq_mark_save(s, out, bytes, err);
-}
-static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
-{
-  return mc5_seq_mark_load(s, in, bytes, err);
-}
+OSMOS_SEQ_WRAPPERS(mc5_seq_, mc5_seq_reset)
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
@@ -173,15 +145,7 @@ static bool s_seed_all(void *p, OsmosSeq *const *seqs, const int32_t *from, cons
   Eng *e = p;
   if (!e->df)
     return true;
-  Mc5Seq *s[MC5_MAX_RUNS];
-  for (uint32_t at = 0; at < n; at += MC5_MAX_RUNS)
-  {
-    const uint32_t k = n - at < MC5_MAX_RUNS ? n - at : MC5_MAX_RUNS;
-    for (uint32_t i = 0; i < k; i++)
-      s[i] = oseq_impl(seqs[at + i]);
-    if (!mc5_dspark_seed_all(e->f, s, from + at, to + at, k, err))
-      return false;
-  }
+  OSMOS_SEED_BATCH(Mc5Seq, MC5_MAX_RUNS, mc5_dspark_seed_all, e->f, seqs, from, to, n, err);
   return true;
 }
 
@@ -198,17 +162,8 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
       counts[i] = 0;
     return true;
   }
-  for (uint32_t at = 0; at < n; at += MC5_DRAFT_LANES)
-  {
-    const uint32_t k = n - at < MC5_DRAFT_LANES ? n - at : MC5_DRAFT_LANES;
-    Mc5Seq *s[MC5_DRAFT_LANES];
-    for (uint32_t i = 0; i < k; i++)
-      s[i] = oseq_impl(seqs[at + i]);
-    if (!mc5_dspark_draft_all(e->f, s, y + at, k, e_block(p), conf_min, cum_min, drafts[at], conf[at],
-                              OSMOS_MAX_BLOCK, counts + at, err))
-      return false;
-    e->draft_passes++;
-  }
+  OSMOS_DRAFT_BATCH(Mc5Seq, MC5_DRAFT_LANES, mc5_dspark_draft_all, e->f, e_block(p), seqs, y, n, conf_min, cum_min,
+                    drafts, conf, counts, &e->draft_passes, err);
   return true;
 }
 
@@ -222,5 +177,5 @@ const OsmosFamily osmos_mc5 = {
     true,         /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (mc5_step_read) */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark: the position alone */
     NULL,         e_whole,     NULL,        e_kv_full, s_pages,
-    s_seed_all,
+    s_seed_all,   NULL,
 };

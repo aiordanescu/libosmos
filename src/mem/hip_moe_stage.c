@@ -1,0 +1,138 @@
+/* osmos/gpu/moe_stage_gpu.h: shared GPU MoE routing-table staging and membrane expert acquisition */
+#include <string.h>
+
+#include <hip/hip_runtime_api.h>
+
+#include "osmos/gpu/mm.h"
+#include "osmos/gpu/moe_stage_gpu.h"
+#include "osmos/run/gpu.h"
+
+bool moe_experts_in_memory(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
+                           const MoeRoute *rt, uint32_t picks, const void *(*h_ex)[3], char err[OSMOS_ERR])
+{
+  if (whole)
+  {
+    for (uint32_t j = 0; j < rt->runs; j++)
+      for (int k = 0; k < 3; k++)
+        h_ex[j][k] = h_tab[((uint64_t)ml * 3 + (uint64_t)k) * E + rt->expert[j]];
+    return true;
+  }
+  char local[OSMOS_ERR] = "";
+  char *merr = err ? err : local;
+  if (!membrane_visit(mem, ml, picks >= E, merr))
+    return false;
+  for (uint32_t j = 0; picks < E && j < rt->runs; j++)
+    for (uint32_t q = 0; q < rt->count[j]; q++)
+      membrane_score(mem, ml * E + rt->expert[j]);
+  for (uint32_t j = 0; j < rt->runs; j++) /* hold every distinct pick first so cold reads overlap */
+    if (!membrane_hold(mem, ml * E + rt->expert[j], merr))
+      return false;
+  for (uint32_t j = 0; j < rt->runs; j++)
+    if (!membrane_wait(mem, ml * E + rt->expert[j], h_ex[j], merr))
+      return false;
+  return true;
+}
+
+bool moe_stage_carve_tiles(MoeStage *st, const Q4xExpertBounds *bd, uint32_t E, Q4xExpertTiles *et)
+{
+  return moe_stage_carve(st, (uint64_t)bd->entries * 4, (void **)&et->cnt) &&
+         moe_stage_carve(st, (uint64_t)bd->entries * 4, (void **)&et->xg) &&
+         moe_stage_carve(st, (uint64_t)bd->entries * 4, (void **)&et->yg) &&
+         moe_stage_carve(st, (uint64_t)bd->entries * 4, (void **)&et->xd) &&
+         moe_stage_carve(st, (uint64_t)bd->entries * 4, (void **)&et->yd) &&
+         moe_stage_carve(st, (uint64_t)bd->entries * sizeof(void *), (void **)&et->ptr[0]) &&
+         moe_stage_carve(st, (uint64_t)bd->entries * sizeof(void *), (void **)&et->ptr[1]) &&
+         moe_stage_carve(st, (uint64_t)bd->entries * sizeof(void *), (void **)&et->ptr[2]) &&
+         moe_stage_carve(st, (uint64_t)bd->slots * 4, (void **)&et->gidx) &&
+         moe_stage_carve(st, (uint64_t)bd->slots * 4, (void **)&et->hidx) &&
+         moe_stage_carve(st, (uint64_t)3 * E * 4, (void **)&et->off);
+}
+
+bool moe_stage_picks(const int32_t *d_idx, const float *d_w, uint32_t nk, uint32_t K, uint32_t E, MoeHostScratch *sc,
+                     void *stream, void *wait_ev, bool drain, MoeRoute *rt)
+{
+  hipStream_t s = (hipStream_t)stream;
+  if (hipMemcpyAsync(sc->pin_idx, d_idx, (size_t)nk * 4, hipMemcpyDeviceToHost, s) != hipSuccess ||
+      hipMemcpyAsync(sc->pin_w, d_w, (size_t)nk * sizeof(float), hipMemcpyDeviceToHost, s) != hipSuccess ||
+      !(drain ? gpu_stream_drain(stream) : gpu_stream_wait(wait_ev, stream, true)))
+    return false;
+  for (uint32_t m = 0; m < nk; m++) /* duplicate expert pick within a token: router fault */
+    for (uint32_t p = m - m % K; p < m; p++)
+      if (sc->pin_idx[p] == sc->pin_idx[m])
+        return false;
+  *rt = (MoeRoute){sc->h_by, (uint32_t *)sc->h_sidx, sc->h_run, sc->h_run + E, sc->h_run + 2 * E, sc->h_run + 3 * E,
+                   sc->h_rgidx, sc->h_rhidx, sc->h_estart, 0, 0};
+  return moe_route(sc->pin_idx, nk, K, E, MM_TILE, rt);
+}
+
+bool moe_stage_read(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                    uint32_t d_in, uint32_t d_ff, const MoeRoute *rt, MoeHostScratch *sc, void *stream,
+                    uint32_t *entries, MoeReadTab *out)
+{
+  uint32_t e_n = 0;
+  if (!moe_entries(rt, MM_MAX_TOKENS, sc->h_ent, sc->rkey, &e_n) ||
+      !moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, NULL))
+    return false;
+  MoeStage st = {sc->moe_build, sc->moe_dev, 0, sc->moe_cap};
+  int32_t *sidx = moe_stage_carve(&st, (uint64_t)nk * 4, (void **)&out->sidx);
+  float *wsel = moe_stage_carve(&st, (uint64_t)nk * sizeof(float), (void **)&out->wsel);
+  const void **wg = moe_stage_carve(&st, (uint64_t)e_n * sizeof(void *), (void **)&out->wg);
+  const void **wu = moe_stage_carve(&st, (uint64_t)e_n * sizeof(void *), (void **)&out->wu);
+  const void **wd = moe_stage_carve(&st, (uint64_t)e_n * sizeof(void *), (void **)&out->wd);
+  int32_t *rcnt = moe_stage_carve(&st, (uint64_t)e_n * 4, (void **)&out->rcnt);
+  uint32_t *rx = moe_stage_carve(&st, (uint64_t)e_n * 4, (void **)&out->rx);
+  uint32_t *ry = moe_stage_carve(&st, (uint64_t)e_n * 4, (void **)&out->ry);
+  uint32_t *rxd = moe_stage_carve(&st, (uint64_t)e_n * 4, (void **)&out->rxd);
+  uint32_t *ryd = moe_stage_carve(&st, (uint64_t)e_n * 4, (void **)&out->ryd);
+  int32_t *rgidx = moe_stage_carve(&st, (uint64_t)rt->slots * 4, (void **)&out->rgidx);
+  int32_t *rhidx = moe_stage_carve(&st, (uint64_t)rt->slots * 4, (void **)&out->rhidx);
+  if (!sidx || !wsel || !wg || !wu || !wd || !rcnt || !rx || !ry || !rxd || !ryd || !rgidx || !rhidx)
+    return false;
+  memcpy(sidx, sc->h_sidx, (size_t)nk * 4);
+  for (uint32_t q = 0; q < nk; q++)
+    wsel[q] = sc->pin_w[rt->by[q]];
+  for (uint32_t k = 0; k < e_n; k++)
+  {
+    const MoeEntry *en = &sc->h_ent[k];
+    const uint32_t slot = rt->slot0[en->run] + en->off, row = rt->start[en->run] + en->off;
+    wg[k] = sc->h_ex[en->run][0], wu[k] = sc->h_ex[en->run][1], wd[k] = sc->h_ex[en->run][2];
+    sc->h_rcnt[k] = rcnt[k] = (int32_t)en->cnt;
+    rx[k] = slot * d_in, ry[k] = row * d_ff, rxd[k] = slot * d_ff, ryd[k] = row * d_in;
+  }
+  memcpy(rgidx, sc->h_rgidx, (size_t)rt->slots * 4);
+  memcpy(rhidx, sc->h_rhidx, (size_t)rt->slots * 4);
+  *entries = e_n;
+  memcpy(sc->moe_pin, sc->moe_build, st.used);
+  return hipMemcpyAsync(sc->moe_dev, sc->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)stream) == hipSuccess;
+}
+
+bool moe_stage_decode(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E, uint32_t nk,
+                      uint32_t K, uint32_t chunk, const MoeRoute *rt, MoeHostScratch *sc, void *stream, MoeDecTab *out)
+{
+  if (!moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, NULL))
+    return false;
+  const uint32_t ne = moe_q8_entries(rt, chunk, NULL, false, sc->h_ent);
+  MoeStage st = {sc->moe_build, sc->moe_dev, 0, sc->moe_cap};
+  int32_t *gidx = moe_stage_carve(&st, (uint64_t)nk * 4, (void **)&out->gidx);
+  int32_t *sidx = moe_stage_carve(&st, (uint64_t)nk * 4, (void **)&out->sidx);
+  float *wsel = moe_stage_carve(&st, (uint64_t)nk * sizeof(float), (void **)&out->wsel);
+  int32_t *cnt = moe_stage_carve(&st, (uint64_t)ne * 4, (void **)&out->cnt);
+  int32_t *xrow = moe_stage_carve(&st, (uint64_t)ne * 4, (void **)&out->xrow);
+  const void **wg = moe_stage_carve(&st, (uint64_t)ne * sizeof(void *), (void **)&out->wg);
+  const void **wu = moe_stage_carve(&st, (uint64_t)ne * sizeof(void *), (void **)&out->wu);
+  const void **wd = moe_stage_carve(&st, (uint64_t)ne * sizeof(void *), (void **)&out->wd);
+  if (!gidx || !sidx || !wsel || !cnt || !xrow || !wg || !wu || !wd)
+    return false;
+  memcpy(sidx, sc->h_sidx, (size_t)nk * 4);
+  for (uint32_t q = 0; q < nk; q++)
+    gidx[q] = (int32_t)(rt->by[q] / K), wsel[q] = sc->pin_w[rt->by[q]];
+  for (uint32_t m = 0; m < ne; m++)
+  {
+    const MoeEntry *en = &sc->h_ent[m];
+    sc->h_rcnt[m] = cnt[m] = (int32_t)en->cnt, xrow[m] = (int32_t)(rt->start[en->run] + en->off);
+    wg[m] = sc->h_ex[en->run][0], wu[m] = sc->h_ex[en->run][1], wd[m] = sc->h_ex[en->run][2];
+  }
+  out->ne = ne;
+  memcpy(sc->moe_pin, sc->moe_build, st.used);
+  return hipMemcpyAsync(sc->moe_dev, sc->moe_pin, st.used, hipMemcpyHostToDevice, (hipStream_t)stream) == hipSuccess;
+}

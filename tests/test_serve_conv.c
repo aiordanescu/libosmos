@@ -1,0 +1,339 @@
+/* pure-host tests for tools/serve/conv.c state machine (0.25.0):
+   - osmos_reads_apart bit-exactness when prompt.n == 0 (user-point at n == user.n + 1, mark == n - 1 swap, n == 1,
+     failed prompt mark save)
+   - conv_set_aside never saves decoded-math states and checks slots_keeps before go_back
+   - conv_continue checks slots_find(..., beyond) past a shorter local prefix and handles failed go_back cleanly */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "osmos/err.h"
+#include "osmos/run/engine.h"
+#include "osmos/run/gpu.h"
+#include "osmos/serve/slots.h"
+
+/* mock engine/sequence state */
+struct Osmos
+{
+  bool apart;
+  uint32_t block;
+};
+
+struct OsmosSeq
+{
+  Osmos *e;
+  int32_t pos;
+  int32_t prompt_end;
+  bool decoded_math;
+  bool seeded;
+};
+
+static bool g_fail_mark_save = false;
+static bool g_fail_mark_load = false;
+static int g_mark_load_calls = 0;
+
+bool gpu_alive(void) { return true; }
+bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
+uint32_t osmos_block(const Osmos *e) { return e ? e->block : 0; }
+
+bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
+                        char err[OSMOS_ERR])
+{
+  (void)e, (void)row0, (void)s, (void)pos0, (void)err;
+  for (uint32_t i = 0; i < rows; i++)
+    ids[i] = 1;
+  return true;
+}
+
+bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
+                         uint32_t n, int32_t *id, char err[OSMOS_ERR])
+{
+  (void)e, (void)row, (void)s, (void)position, (void)except, (void)n, (void)err;
+  *id = 2;
+  return true;
+}
+
+OsmosSeq *oseq_create(Osmos *e, char err[OSMOS_ERR])
+{
+  (void)err;
+  OsmosSeq *s = calloc(1, sizeof *s);
+  if (s)
+    s->e = e;
+  return s;
+}
+
+void oseq_destroy(OsmosSeq *s) { free(s); }
+
+bool oseq_reset(OsmosSeq *s, char err[OSMOS_ERR])
+{
+  (void)err;
+  s->pos = 0, s->prompt_end = 0, s->decoded_math = false, s->seeded = false;
+  return true;
+}
+
+bool oseq_prompt(OsmosSeq *s, uint32_t end)
+{
+  if ((int32_t)end <= s->pos)
+    return false;
+  s->prompt_end = (int32_t)end;
+  return true;
+}
+
+bool oseq_rollback(OsmosSeq *s, uint32_t n)
+{
+  if (n > (uint32_t)s->pos)
+    return false;
+  s->pos -= (int32_t)n;
+  return true;
+}
+
+uint32_t oseq_reach(const OsmosSeq *s)
+{
+  (void)s;
+  return 0;
+}
+
+int32_t oseq_position(const OsmosSeq *s) { return s ? s->pos : -1; }
+uint64_t oseq_state_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t) * 2; }
+uint64_t oseq_mark_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t) * 2; }
+bool oseq_mark_is_state(const OsmosSeq *s) { return (void)s, false; }
+
+bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  if (g_fail_mark_save)
+    return osmos_fail(err, "injected mark save fail");
+  assert(bytes == sizeof(int32_t) * 2);
+  int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
+  memcpy(out, v, sizeof v);
+  return true;
+}
+
+bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
+{
+  g_mark_load_calls++;
+  if (g_fail_mark_load)
+    return osmos_fail(err, "injected mark load fail");
+  assert(bytes == sizeof(int32_t) * 2);
+  int32_t v[2];
+  memcpy(v, in, sizeof v);
+  s->pos = v[0], s->decoded_math = v[1] != 0;
+  return true;
+}
+
+bool oseq_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  (void)err;
+  assert(bytes == sizeof(int32_t) * 2);
+  int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
+  memcpy(out, v, sizeof v);
+  return true;
+}
+
+bool oseq_save_to(const OsmosSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
+{
+  (void)err;
+  int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
+  return sink(ctx, v, sizeof v);
+}
+
+bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
+{
+  (void)err;
+  assert(bytes == sizeof(int32_t) * 2);
+  int32_t v[2];
+  if (!src(ctx, v, sizeof v))
+    return false;
+  s->pos = v[0], s->decoded_math = v[1] != 0;
+  return true;
+}
+
+bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])
+{
+  (void)e, (void)tokens, (void)err;
+  /* reading on top of decoded_math when osmos_reads_apart is a determinism violation! */
+  seqs[0]->pos += (int32_t)n;
+  return true;
+}
+
+bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
+{
+  (void)from, (void)to, (void)err;
+  s->seeded = true;
+  return true;
+}
+
+#include "../tools/serve/conv.c"
+
+static void append_decoded(Conv *c, int32_t tok)
+{
+  c->s->pos++;
+  c->s->decoded_math = true;
+  assert(ids_push(&c->held, tok));
+}
+
+int main(void)
+{
+  printf("[test_serve_conv] start\n");
+  char err[OSMOS_ERR] = "";
+  Osmos eng = {.apart = true, .block = 0};
+  SlotsOptions so = {NULL, 4, 1 << 20, 0, 16, 0, 42};
+  Slots *sl = slots_create(&so, err);
+  assert(sl);
+  Server sv = {.e = &eng, .slots = sl, .max_tokens = 64, .max_ctx = 4096};
+  Conv c;
+  assert(conv_create(&c, &sv));
+
+  /* 1) mark == n - 1 == c.prompt.n swap must NOT wipe prompt point */
+  int32_t p1[10];
+  for (int i = 0; i < 10; i++)
+    p1[i] = 100 + i;
+  uint32_t row = 0;
+  assert(conv_continue(&c, &sv, p1, 10));
+  assert(conv_read(&c, &sv, p1, 10, 10, 0, false, &row));
+  assert(c.prompt.n == 9);
+  /* Turn 2 with mark == 9 == n - 1 == c.prompt.n (n = 10) */
+  int32_t p2[10];
+  memcpy(p2, p1, sizeof p1);
+  p2[9] = 999;
+  assert(conv_continue(&c, &sv, p2, 10));
+  assert(c.held.n == 9);
+  assert(conv_read(&c, &sv, p2, 1, 10, 9, false, &row));
+  assert(c.prompt.n == 9);
+
+  /* 2) user-point reuse at n == user.n + 1 must still keep prompt point and never continue on decoded math */
+  assert(conv_restart(&c, &sv));
+  int32_t u1[20];
+  for (int i = 0; i < 20; i++)
+    u1[i] = 200 + i;
+  assert(conv_continue(&c, &sv, u1, 20));
+  assert(conv_read(&c, &sv, u1, 20, 20, 10, false, &row));
+  assert(c.user.n == 10 && c.prompt.n == 19);
+  /* Next prompt diverges at token 10 with length 11 (n == user.n + 1) */
+  int32_t u2[11];
+  memcpy(u2, u1, 10 * sizeof(int32_t));
+  u2[10] = 777;
+  assert(conv_continue(&c, &sv, u2, 11));
+  assert(c.held.n == 10 && c.prompt.n == 0);
+  assert(conv_read(&c, &sv, u2, 1, 11, 0, false, &row));
+  append_decoded(&c, 888);
+  assert(c.s->decoded_math);
+  int32_t u3[14];
+  memcpy(u3, u2, 11 * sizeof(int32_t));
+  u3[11] = 888, u3[12] = 889, u3[13] = 890;
+  assert(conv_continue(&c, &sv, u3, 14));
+  assert(!c.s->decoded_math);
+
+  /* 3) n == 1 prompt + decoded tokens: osmos_reads_apart must restart instead of continuing on decoded_math */
+  assert(conv_restart(&c, &sv));
+  int32_t s1[1] = {42};
+  assert(conv_continue(&c, &sv, s1, 1));
+  assert(conv_read(&c, &sv, s1, 1, 1, 0, false, &row));
+  append_decoded(&c, 43);
+  int32_t s2[3] = {42, 43, 44};
+  assert(conv_continue(&c, &sv, s2, 3));
+  assert(!c.s->decoded_math && c.held.n == 0);
+
+  /* 4) failed prompt mark save + decoded tokens: must fail closed (restart) on next turn AND never save to slots */
+  assert(conv_restart(&c, &sv));
+  int32_t f1[32];
+  for (int i = 0; i < 32; i++)
+    f1[i] = 300 + i;
+  g_fail_mark_save = true;
+  assert(conv_continue(&c, &sv, f1, 32));
+  assert(conv_read(&c, &sv, f1, 32, 32, 0, false, &row));
+  g_fail_mark_save = false;
+  assert(c.prompt.n == 0);
+  append_decoded(&c, 900);
+  conv_set_aside(&c, &sv);
+  assert(slots_in_ram(sl) == 0);
+  int32_t f2[34];
+  memcpy(f2, f1, 32 * sizeof(int32_t));
+  f2[32] = 900, f2[33] = 901;
+  assert(conv_continue(&c, &sv, f2, 34));
+  assert(!c.s->decoded_math && c.held.n == 0);
+
+  /* 5) conv_set_aside below slot-min must NOT call oseq_mark_load (go_back) */
+  assert(conv_restart(&c, &sv));
+  int32_t tiny[8];
+  for (int i = 0; i < 8; i++)
+    tiny[i] = 400 + i;
+  assert(conv_continue(&c, &sv, tiny, 8));
+  assert(conv_read(&c, &sv, tiny, 8, 8, 0, false, &row));
+  append_decoded(&c, 499);
+  g_mark_load_calls = 0;
+  conv_set_aside(&c, &sv);
+  assert(g_mark_load_calls == 0);
+
+  /* 6) conv_continue with shorter local prefix must take strictly longer prefix from slots */
+  assert(conv_restart(&c, &sv));
+  int32_t longp[40];
+  for (int i = 0; i < 40; i++)
+    longp[i] = 500 + i;
+  assert(conv_continue(&c, &sv, longp, 40));
+  assert(conv_read(&c, &sv, longp, 40, 40, 0, false, &row));
+  conv_set_aside(&c, &sv);
+  assert(slots_in_ram(sl) == 1);
+  /* Now lane holds only a 10-token shared prefix of longp */
+  assert(conv_restart(&c, &sv));
+  assert(conv_continue(&c, &sv, longp, 11));
+  assert(conv_read(&c, &sv, longp, 11, 11, 0, false, &row));
+  assert(c.prompt.n == 10);
+  /* Next request wants longp[0..40]: should take the 39-token slot instead of stopping at local 10! */
+  int32_t longp2[42];
+  memcpy(longp2, longp, 40 * sizeof(int32_t));
+  longp2[40] = 600, longp2[41] = 601;
+  assert(conv_continue(&c, &sv, longp2, 42));
+  assert(c.held.n == 39 && !strcmp(c.via, "slot"));
+
+  /* 7) failed go_back must NOT misreport via as "prompt-point" and should fall back to slots/none */
+  assert(conv_restart(&c, &sv));
+  int32_t gb[24];
+  for (int i = 0; i < 24; i++)
+    gb[i] = 700 + i;
+  assert(conv_continue(&c, &sv, gb, 24));
+  assert(conv_read(&c, &sv, gb, 24, 24, 0, false, &row));
+  int32_t gb2[24];
+  memcpy(gb2, gb, 23 * sizeof(int32_t));
+  gb2[23] = 799;
+  g_fail_mark_load = true;
+  assert(conv_continue(&c, &sv, gb2, 24));
+  g_fail_mark_load = false;
+  assert(c.held.n == 0 && !strcmp(c.via, "none"));
+
+  /* 8) spec=0 on a drafter-enabled server MUST still save to slots and reuse on spec=1 (round.c gates drafting on
+        oseq_draft_ready rather than discarding cached KV prefixes) */
+  sv.window = 128;
+  eng.block = 8;
+  assert(conv_restart(&c, &sv));
+  int32_t sp1[50];
+  for (int i = 0; i < 50; i++)
+    sp1[i] = 800 + i;
+  assert(conv_continue(&c, &sv, sp1, 50));
+  assert(conv_read(&c, &sv, sp1, 50, 50, 0, false, &row));
+  conv_set_aside(&c, &sv);
+  assert(slots_in_ram(sl) >= 1);
+  assert(conv_restart(&c, &sv));
+  int32_t sp2[60];
+  memcpy(sp2, sp1, 50 * sizeof(int32_t));
+  for (int i = 50; i < 60; i++)
+    sp2[i] = 800 + i;
+  assert(conv_continue(&c, &sv, sp2, 60));
+  assert(c.held.n == 49 && !strcmp(c.via, "slot"));
+  assert(conv_read(&c, &sv, sp2, 11, 60, 0, true, &row));
+  assert(c.s->seeded);
+  append_decoded(&c, 999);
+  int32_t sp3[65];
+  memcpy(sp3, sp2, 60 * sizeof(int32_t));
+  for (int i = 60; i < 65; i++)
+    sp3[i] = 800 + i;
+  assert(conv_continue(&c, &sv, sp3, 65));
+  assert(c.held.n == 59 && !c.s->decoded_math);
+
+  conv_destroy(&c);
+  slots_destroy(sl);
+  printf("[test_serve_conv] ok\n");
+  return 0;
+}

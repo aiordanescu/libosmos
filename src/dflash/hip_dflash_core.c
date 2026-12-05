@@ -45,7 +45,7 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
   const uint64_t amax_b = ops_argmax_scratch((uint32_t)B), mk_b = q4x_df_markov_scratch((uint32_t)B);
   const uint64_t amax_bytes = amax_b > mk_b ? amax_b : mk_b;
   const GpuWant want[] = {
-      {&d->th, n * D * F},     {&d->k, rows * kv * F},  {&d->v, rows * kv * F},    {&d->h, B * D * F},
+      {&d->th, rows * D * F},  {&d->k, rows * kv * F},  {&d->v, rows * kv * F},    {&d->h, B * D * F},
       {&d->x, B * D * F},      {&d->xc, B * D * F},     {&d->dyn, B * dyn * F},    {&d->q, B * q * F},
       {&d->att, B * q * F},    {&d->a, B * D * F},      {&d->gate, B * ff * F},    {&d->up, B * ff * F},
       {&d->hn, B * D * F},     {&d->logits, B * V * F}, {&d->hp, B * (uint64_t)g->sel_rank * F},
@@ -125,11 +125,12 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
   const uint32_t D = (uint32_t)g->n_embd, kv = kv_of(g), T = (uint32_t)g->n_taps * D;
   if (!lanes)
     return true;
-  uint32_t total = 0;
+  uint64_t total64 = 0;
   for (uint32_t i = 0; i < lanes; i++)
-    total += n[i];
-  if (!total || total > d->seed_cap)
+    total64 += n[i];
+  if (!total64 || total64 > d->seed_cap)
     return false;
+  const uint32_t total = (uint32_t)total64;
   hipStream_t s = (hipStream_t)h->stream;
   if (!gpu_event_wait(d->seed_ev, false))
     return false;
@@ -278,6 +279,8 @@ static int spark_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_t 
 int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int32_t y, int32_t pos0,
              int32_t ctx_from, uint32_t n, float conf_min, float cum_min, int32_t *drafts, float *conf, char *err)
 {
+  if (!n)
+    return 0;
   const Q4xDflashGeometry *g = &df->geo;
   const uint32_t B = (uint32_t)g->block, D = (uint32_t)g->n_embd,
                  V = (uint32_t)(g->valid_vocab ? g->valid_vocab : g->n_vocab), R = (uint32_t)g->sel_rank;
@@ -288,8 +291,6 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
             h->embed(h->ctx, d->tok, B, d->h);
   for (int l = 0; ok && l < g->n_layers; l++)
     ok = g->conv_group ? block_layer(h, df, d, r, l, B, pos0, ctx_from) : plain_layer(h, df, d, r, l, B, pos0, ctx_from);
-  if (!n)
-    return 0;
   if (g->confidence)
     return ok ? spark_heads(h, df, d, n, conf_min, cum_min, drafts, conf, err)
               : (osmos_fail(err, "a GPU call failed (a draft)"), -1);
@@ -455,5 +456,63 @@ bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRing
     }
     counts[j] = (int)kept;
   }
+  return true;
+}
+
+bool df_validate_taps(const Q4xDflashGeometry *dg, int n_layers, bool final_tap, int *tap_of, int tap_of_cap,
+                      char *err)
+{
+  for (int l = 0; tap_of && l < tap_of_cap; l++)
+    tap_of[l] = -1;
+  if (!dg)
+    return true;
+  if (dg->n_taps < 1)
+    return osmos_fail(err, "a drafter with no taps");
+  for (int i = 0; i < dg->n_taps; i++)
+  {
+    const bool last_final = final_tap && i + 1 == dg->n_taps;
+    if (last_final ? dg->taps[i] != n_layers : (dg->taps[i] < 0 || dg->taps[i] >= n_layers))
+      return osmos_fail(err, "a drafter's tap past the model's layers");
+    if (tap_of && !last_final && dg->taps[i] < tap_of_cap)
+      tap_of[dg->taps[i]] = i;
+  }
+  return true;
+}
+
+bool df_rings_alloc(GpuBufs *bufs, OsmosLedger *l, const Q4xDflashGeometry *dg, uint32_t ring_rows, float **dk,
+                    float **dv)
+{
+  if (!dg)
+    return true;
+  const uint64_t bytes = (uint64_t)ring_rows * (uint64_t)dg->n_kv_heads * (uint64_t)dg->head_dim * F;
+  for (int i = 0; i < dg->n_layers; i++)
+  {
+    const bool ok = bufs ? gpu_bufs_one(bufs, l, &dk[i], bytes) && gpu_bufs_one(bufs, l, &dv[i], bytes)
+                         : ledger_malloc(l, (void **)&dk[i], bytes) == hipSuccess &&
+                               ledger_malloc(l, (void **)&dv[i], bytes) == hipSuccess;
+    if (!ok)
+      return false;
+  }
+  return true;
+}
+
+void df_rings_free(OsmosLedger *l, float **dk, float **dv)
+{
+  for (int i = 0; i < Q4X_DFLASH_MAX_LAYERS; i++)
+  {
+    if (dk[i])
+      ledger_free(l, dk[i]), dk[i] = NULL;
+    if (dv[i])
+      ledger_free(l, dv[i]), dv[i] = NULL;
+  }
+}
+
+bool df_seed_bounds_ok(uint64_t step_id, uint64_t f_steps, uint32_t step_n, int32_t step_pos0, int32_t pos,
+                       int32_t from, int32_t to, char *err)
+{
+  if (step_n && step_id != f_steps)
+    return osmos_fail(err, "the drafter's taps another step's: seed right after the sequence's step");
+  if (from >= to || !step_n || from < step_pos0 || to > step_pos0 + (int32_t)step_n || to > pos)
+    return osmos_fail(err, "positions not of the sequence's last step, or past its position");
   return true;
 }

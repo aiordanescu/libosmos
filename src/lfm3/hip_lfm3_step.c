@@ -19,7 +19,6 @@
 #include "osmos/gpu/kept.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/model/qtype.h"
-#include "osmos/gpu/q35_ops.h"
 #include "osmos/run/gpu.h"
 #include "lfm3_impl.h"
 #include "osmos/err.h"
@@ -597,6 +596,8 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   if (!ok || over)
   {
     (void)lsa_closer_join(f->closer);
+    if (f->npu_st)
+      (void)gpu_stream_drain(f->npu_st);
     (void)gpu_stream_drain((void *)f->st);
     for (uint32_t r = 0; r < runs; r++)
     {
@@ -640,6 +641,8 @@ bool lfm3_step(Lfm3Forward *f, Lfm3Seq *s, const int32_t *tokens, uint32_t n, ui
   if (!step(f, &s, &n, 1, tokens, n > LFM3_MV_TOKENS, n - rows, false, err))
     return false;
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
+  if (!f->pin_logits && !gpu_bufs_host(&f->bufs, f->ledger, &f->pin_logits, (uint64_t)f->logit_rows * V * F))
+    return osmos_fail(err, "out of pinned host memory (the logits)");
   return hipMemcpy(f->pin_logits, f->logits, (uint64_t)rows * V * F, hipMemcpyDeviceToHost) == hipSuccess ||
          osmos_fail(err, "a GPU call failed (the logits' copy)");
 }

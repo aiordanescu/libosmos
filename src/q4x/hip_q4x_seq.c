@@ -4,6 +4,7 @@
 
 #include "osmos/gpu/state_parts.h"
 #include "osmos/model/fnv.h"
+#include "osmos/run/gpu.h"
 #include "q4x_impl.h"
 #include "osmos/err.h"
 
@@ -130,8 +131,10 @@ bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_
   h.n_last = s->n_last < Q4X_MAX_NGRAM ? s->n_last : Q4X_MAX_NGRAM;
   h.pend_pos = s->f->mtp ? s->pend_pos : -1;
   memcpy(h.last, s->last, sizeof h.last); /* the latest Q4X_MAX_NGRAM: what the n-gram layer reads */
+  if (s->f->s2 && !gpu_stream_drain(s->f->s2))
+    return osmos_fail(err, "a GPU call failed (before the state's save)");
   Part p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx, NULL);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -168,9 +171,11 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, NULL, &s->f->kv_full, err))
     return (void)q4x_seq_reset(s), false;
+  if (s->f->s2 && !gpu_stream_drain(s->f->s2))
+    return refuse(s, err, "a GPU call failed (before the state's load)");
   Part p[MAX_PARTS];
   s->cur = 0, s->back = 0; /* loaded into slot 0, nothing behind it */
-  const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, p), src, ctx);
+  const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, p), src, ctx, NULL);
   if (why) /* (the parts part written: the reset makes the sequence empty) */
     return refuse(s, err, why);
   s->pos = h.pos, s->n_last = h.n_last;
@@ -200,8 +205,7 @@ bool q4x_seq_rollback(Q4xSeq *s, uint32_t n)
   s->n_last = s->n_last > (int)n ? s->n_last - (int)n : 0;
   s->pos -= (int32_t)n, s->back -= n;
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
-  if (s->df_pos > s->pos) /* the drafter's context past the position dropped (its rows written again when fed) */
-    s->df_pos = s->pos, s->df_lo = s->df_lo < s->df_pos ? s->df_lo : s->df_pos;
+  df_cursor_rollback(&s->df_lo, &s->df_pos, s->pos);
   if (s->pend_pos >= s->pos)
     s->pend_pos = -1;
   if (s->mtp_own > s->pos)
@@ -255,7 +259,7 @@ bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMO
     return osmos_fail(err, "no sequence, or a mark's room not its size");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its states part written): no mark of it");
-  if (hipDeviceSynchronize() != hipSuccess)
+  if (!gpu_stream_drain(NULL) || (s->f->s2 && !gpu_stream_drain(s->f->s2)))
     return osmos_fail(err, "a GPU call failed (before the mark's save)");
   MarkHeader h;
   memset(&h, 0, sizeof h);
@@ -283,7 +287,7 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
     return osmos_fail(err, "%s", bad ? bad : "a mark whose fields are out of range");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
-  if (hipDeviceSynchronize() != hipSuccess) /* its states not still being read */
+  if (!gpu_stream_drain(NULL) || (s->f->s2 && !gpu_stream_drain(s->f->s2))) /* its states not still being read */
     return osmos_fail(err, "a GPU call failed (before the mark's load)");
   s->cur = 0, s->back = 0; /* into slot 0, nothing behind it (as a load) */
   Part p[MAX_PARTS];

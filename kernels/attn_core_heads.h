@@ -143,11 +143,7 @@ __device__ inline void fa_body(const float* q_tok, const uint8_t* kc, const uint
   __shared__ float alpha_s[kTile];
   __shared__ uint64_t row_s[2][kTile];
   const uint32_t G = heads / kv_heads;
-#if defined(__HIP__)
-  const uint32_t wave = (uint32_t) __builtin_amdgcn_readfirstlane((int) (threadIdx.x >> 5));
-#else
-  const uint32_t wave = threadIdx.x / 32;
-#endif
+  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
   const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
   const uint64_t kvh_off = (uint64_t) kvh * (kHead / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
   const uint32_t k0 = chunk * kChunk;
@@ -310,11 +306,7 @@ __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float*
   __shared__ __attribute__((aligned(32))) _Float16 ps[kWholeTiles][kTile * kKeyLds];
   __shared__ float alpha_s[kWholeTiles][kTile];
   const uint32_t G = heads / kv_heads, t0 = blockIdx.x * tt, kvh = blockIdx.y, c0 = blockIdx.z * kWholeChunks;
-#if defined(__HIP__)
-  const uint32_t wave = (uint32_t) __builtin_amdgcn_readfirstlane((int) (threadIdx.x >> 5));
-#else
-  const uint32_t wave = threadIdx.x / 32;
-#endif
+  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
   const uint32_t rt = wave >> 1, half = wave & 1u;
   const uint32_t nt = n_tok - t0 < tt ? n_tok - t0 : tt, whole = whole_chunks(pos0, t0, tt);
   if (c0 >= whole) return;  // not whole for the group: its tokens' own (fa_kernel)
@@ -335,12 +327,8 @@ __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float*
     if (one_page) {
       uint64_t phys = kb;
       if (pages) {
-#if defined(__HIP__)
-        const uint32_t pg = (uint32_t) __builtin_amdgcn_readfirstlane((int) (kb >> page_shift));
-        const uint32_t pp = (uint32_t) __builtin_amdgcn_readfirstlane(pages[pg]);
-#else
-        const uint32_t pp = (uint32_t) pages[kb >> page_shift];
-#endif
+        const uint32_t pg = (uint32_t) osmos_readfirstlane((int) (kb >> page_shift));
+        const uint32_t pp = (uint32_t) osmos_readfirstlane(pages[pg]);
         phys = ((uint64_t) pp << page_shift) + (kb & ((1u << page_shift) - 1u));
       }
       base = phys * row + kvh_off;
@@ -524,8 +512,8 @@ __device__ inline void span_fetch(SpanRaw<HD, W>& w, const uint8_t* kc, const ui
   Keys ks = keys;
   if (keys.pages && keys.page_shift >= 5) {
     const uint32_t mask = (1u << keys.page_shift) - 1u;
-    const uint32_t pg = (uint32_t) __builtin_amdgcn_readfirstlane((int) (kb >> keys.page_shift));
-    const uint32_t phys = (uint32_t) __builtin_amdgcn_readfirstlane(keys.pages[pg]);
+    const uint32_t pg = (uint32_t) osmos_readfirstlane((int) (kb >> keys.page_shift));
+    const uint32_t phys = (uint32_t) osmos_readfirstlane(keys.pages[pg]);
     ks.pages = nullptr, ks.lo = (phys << keys.page_shift) + (kb & mask) - kb;  // row_of(e) = lo + e
   }
   for (int it = 0; it < kSpanItems<HD, W>; it++) {
@@ -688,13 +676,8 @@ __global__ __launch_bounds__(W * 32) void fa_span_kernel(const float* q, const u
 // row's max and sum its registers' and one exchange with its other half (permlanex16), P^T the next WMMA's B operand
 // from registers (no LDS, no wave barrier), the running max, sum and O's rescale a scalar a lane. scores in log2
 // units (exp2; m written back in e's). V's keys past a position zeroed per pass as fa_span_kernel's
-__device__ inline float span_other_half(float v) {
-  return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, v), 0x76543210u,
-                                                                  0xfedcba98u, false, false));
-}
-__device__ inline uint32_t span_other_half_u(uint32_t v) {
-  return (uint32_t) __builtin_amdgcn_permlanex16(0, (int) v, 0x76543210u, 0xfedcba98u, false, false);
-}
+__device__ inline float span_other_half(float v) { return osmos_other_half(v); }
+__device__ inline uint32_t span_other_half_u(uint32_t v) { return osmos_other_half_u(v); }
 template <int HD, int W>
 __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
     const float* q, const uint8_t* kc, const uint8_t* vc, uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
@@ -708,7 +691,7 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
   __shared__ __attribute__((aligned(32))) _Float16 ks[kSpanKeys * kRowLds], vt[kHead * kSpanKeyLds];
   const uint32_t t0 = blockIdx.x * tt, kvh = blockIdx.y, sp = blockIdx.z;
   // readfirstlane tells LLVM DivergenceAnalysis that wave (and lim) are 100% wave-uniform SGPRs
-  const uint32_t wave = (uint32_t) __builtin_amdgcn_readfirstlane((int) (threadIdx.x >> 5));
+  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
   const uint32_t lane = threadIdx.x & 31u, hf = lane >> 4, hrow = lane & 15u;
   const uint32_t nt = n_tok - t0 < tt ? n_tok - t0 : tt, first = pos0 + t0, top = first + nt - 1;
   const uint32_t k0 = sp * kSpanWide;
@@ -738,8 +721,8 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
     const uint32_t v_boff = vr_rel * (uint32_t) row + (vd >> 5) * Q4X_KV_BLOCK_BYTES;
     uint64_t phys = kb;
     if (pages) {
-      const uint32_t pg = (uint32_t) __builtin_amdgcn_readfirstlane((int) (kb >> page_shift));
-      const uint32_t pp = (uint32_t) __builtin_amdgcn_readfirstlane(pages[pg]);
+      const uint32_t pg = (uint32_t) osmos_readfirstlane((int) (kb >> page_shift));
+      const uint32_t pp = (uint32_t) osmos_readfirstlane(pages[pg]);
       phys = ((uint64_t) pp << page_shift) + (kb & ((1u << page_shift) - 1u));
     }
     const uint64_t off = phys * row;
@@ -803,7 +786,7 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
       mx = fmaxf(mx, span_other_half(mx));
       const float mn = fmaxf(m, mx * scale);
       const bool none = mn == -INFINITY;
-      alpha = none ? 1.0f : __builtin_amdgcn_exp2f(m - mn);
+      alpha = none ? 1.0f : osmos_exp2f(m - mn);
       const float neg_mn = -mn;
       float sum = 0.0f;
       typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
@@ -814,25 +797,25 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
         if (__all(!none)) {
 #pragma unroll
           for (int j = 0; j < 8; j += 2) {
-            const float a = __builtin_amdgcn_exp2f(fmaf(sv[j], scale, neg_mn));
-            const float b = __builtin_amdgcn_exp2f(fmaf(sv[j + 1], scale, neg_mn));
+            const float a = osmos_exp2f(fmaf(sv[j], scale, neg_mn));
+            const float b = osmos_exp2f(fmaf(sv[j + 1], scale, neg_mn));
             sum += a, sum += b;
-            own[j / 2] = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(a, b));
+            own[j / 2] = osmos_cvt_pkrtz_u32(a, b);
           }
         } else {
 #pragma unroll
           for (int j = 0; j < 8; j += 2) {
-            const float a = none ? 0.0f : __builtin_amdgcn_exp2f(fmaf(sv[j], scale, neg_mn));
-            const float b = none ? 0.0f : __builtin_amdgcn_exp2f(fmaf(sv[j + 1], scale, neg_mn));
+            const float a = none ? 0.0f : osmos_exp2f(fmaf(sv[j], scale, neg_mn));
+            const float b = none ? 0.0f : osmos_exp2f(fmaf(sv[j + 1], scale, neg_mn));
             sum += a, sum += b;
-            own[j / 2] = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(a, b));
+            own[j / 2] = osmos_cvt_pkrtz_u32(a, b);
           }
         }
 #pragma unroll
         for (int w = 0; w < 4; w++) {
           const uint32_t oth = span_other_half_u(own[w]);
-          pw[2 * w] = __builtin_amdgcn_perm(oth, own[w], sel0);
-          pw[2 * w + 1] = __builtin_amdgcn_perm(oth, own[w], sel1);
+          pw[2 * w] = osmos_perm(oth, own[w], sel0);
+          pw[2 * w + 1] = osmos_perm(oth, own[w], sel1);
         }
         return __builtin_bit_cast(osmos_fb, pw);
       };

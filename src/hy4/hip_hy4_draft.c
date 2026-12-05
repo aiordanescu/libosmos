@@ -217,7 +217,8 @@ static bool matrix(struct Hy4Dfly *d, const GgufTensor *t, void *pin, const void
       if (!ok)
         return false;
     }
-    else if (gpu_read_tensor(d->bufs.ledger, d->st, t, pin, READ_PIECE, slot) || !gpu_bufs_adopt(&d->bufs, slot))
+    else if (gpu_read_tensor(d->bufs.ledger, d->st, t, pin, READ_PIECE, slot) ||
+             !gpu_bufs_adopt(&d->bufs, slot, t->bytes))
     {
       if (*slot) /* (read or not, never recorded) */
         ledger_free(d->bufs.ledger, *slot);
@@ -398,7 +399,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   }
   if (!ok)
   {
-    if (!err[0])
+    if (err && !err[0])
       osmos_fail(err, "GPU memory refused (DFly2's buffers)");
     return hy4_dfly_free(f), false;
   }
@@ -537,11 +538,11 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
          dmat(f, d->wtype, L->gate, H * vd, d->gt, NULL, 0, NULL, D, d->xn, n, &held_in) &&
          ops_rms(d->qr, ql, ql, L->q_a_norm, eps, n, d->qres, ql, f->st) &&
          dmat(f, d->wtype, L->q_b, H * qk, d->q, NULL, 0, NULL, ql, d->qres, n, &held_qb) &&
-         hy4_mla_q(d->q, L->k_b, H, nope, lat, rd, f->freqs_sparse, d->pos, n, d->qa, f->table, f->st) &&
+         hy4_mla_q(d->q, L->k_b, H, nope, lat, rd, f->freqs_sparse, d->pos, n, d->qa, f->st) &&
          hy4_mla_kv_runs(kv_runs, lanes, L->kv_a_norm, lat, rd, eps, f->freqs_sparse, 0, f->kv8, f->st) &&
          hy4_dfly_sel_runs(sel_runs, lanes, pool, top, R, d->cap, f->st) &&
          attn_core_run_many(f->mla[tl], ast, lanes, f->st) &&
-         hy4_mla_out(d->olat, L->v_b, d->gt, H, lat, vd, n, d->ao, f->table, f->st) &&
+         hy4_mla_out(d->olat, L->v_b, d->gt, H, lat, vd, n, d->ao, f->st) &&
          dmat(f, d->wtype, L->o, D, d->out, NULL, 0, NULL, H * vd, d->ao, n, &held_o) &&
          ops_rms_add_rms(d->h, d->out, L->post_proj_norm, L->ffn_norm, eps, D, n, d->xn, f->st) &&
          dmat(f, d->wtype, L->ffn_gate, d->ff, d->ga, L->ffn_up, d->ff, d->up, D, d->xn, n, &held_ff) &&
@@ -585,6 +586,8 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
         kv_pool_trim(f->kv_pool, &s[k]->kv, (uint64_t)s[k]->pos);
       else
         s[k]->broken = true;
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(&d->ovf, rerr);
     return osmos_fail(err, "DFly2: a GPU call failed (a draft)");
   }
   for (uint32_t k = 0; k < lanes; k++)

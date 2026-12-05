@@ -65,7 +65,9 @@ static void delta(Answer *s, const char *p, size_t n)
   JsonBuf b = {0};
   json_puts(&b, s->phase == PHASE_REASONING ? "{\"reasoning_content\": " : "{\"content\": ");
   json_dump_string(&b, p, n), json_puts(&b, "}");
-  if (!b.oom)
+  if (b.oom)
+    s->gone = s->oom = true;
+  else
     answer_chunk(s, b.p, NULL, "");
   free(b.p);
 }

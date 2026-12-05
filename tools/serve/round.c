@@ -4,6 +4,7 @@
 
 #include "multi.h"
 #include "osmos/err.h"
+#include "osmos/mem/kv_pool.h"
 #include "osmos/run/draft.h"
 
 #define MAX_LANES OSMOS_MAX_LANES
@@ -101,11 +102,6 @@ static void settle_finish(Multi *m, const Entry *e, const Settle *st, const int3
   }
 }
 
-static uint32_t pages_for(uint32_t tokens, uint32_t pt)
-{
-  return tokens ? (tokens + pt - 1) / pt : 0;
-}
-
 /* true iff an ANSWERING lane will feed a token in this round (not ending on its pending token ln->t) */
 static bool lane_will_step(const Multi *m, const Lane *ln)
 {
@@ -132,7 +128,7 @@ static void ensure_decode_pages(Multi *m)
       if (!lane_will_step(m, ln))
         continue;
       const uint32_t cur = oseq_pages(ln->c.s);
-      const uint32_t want = pages_for((uint32_t)oseq_position(ln->c.s) + 1, pt);
+      const uint32_t want = kv_pages_for((uint64_t)oseq_position(ln->c.s) + 1, pt);
       if (want > cur)
         need += want - cur;
     }
@@ -163,8 +159,10 @@ static void ensure_decode_pages(Multi *m)
 }
 
 /* the round's lanes in order (a greedy one's token printed first: one at its end left out); the drafting ones' drafts
-   and per-token confidences all at once (oseq_draft_all) - a drafter's failure every drafted lane's */
-static int lanes_of(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (*cf)[OSMOS_MAX_BLOCK], int *k)
+   and per-token confidences all at once (oseq_draft_all), falling back per-lane on batch refusal so one bad lane
+   never poisons sibling lanes */
+static int lanes_of(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (*cf)[OSMOS_MAX_BLOCK], int *k,
+                    uint32_t *need1_out)
 {
   OsmosSeq *ds[MAX_LANES];
   int32_t ys[MAX_LANES];
@@ -192,32 +190,29 @@ static int lanes_of(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (
   for (int j = 0; j < n; j++)
   {
     const uint32_t cur = oseq_pages(go[j]->c.s);
-    const uint32_t p1 = pages_for((uint32_t)oseq_position(go[j]->c.s) + 1, pt);
+    const uint32_t p1 = kv_pages_for((uint64_t)oseq_position(go[j]->c.s) + 1, pt);
     if (p1 > cur)
       need1 += p1 - cur;
   }
   uint32_t free_p = multi_kv_free(m, NULL);
   if (free_p < need1)
     free_p = multi_reclaim_idle(m, need1, -1);
-  uint32_t spare = free_p > need1 ? free_p - need1 : 0;
+  uint32_t need_draft = need1;
   for (int j = 0; j < n; j++)
   {
-    if (!go[j]->g.spec || slack <= 0 || lane_cap(m, go[j], 1) <= 0)
+    if (!go[j]->g.spec || !oseq_draft_ready(go[j]->c.s) || slack <= 0 || lane_cap(m, go[j], 1) <= 0)
       continue;
-    /* Tier 2 draft pressure guard: only let a lane draft across a 512-token page boundary when spare pages exist */
+    /* Tier 2 draft pressure guard: track cumulative need_draft across lanes crossing a 512-token page boundary */
     const uint32_t pos = (uint32_t)oseq_position(go[j]->c.s);
-    const uint32_t p1 = pages_for(pos + 1, pt), pd = pages_for(pos + block + 1, pt);
+    const uint32_t p1 = kv_pages_for((uint64_t)pos + 1, pt), pd = kv_pages_for((uint64_t)pos + block + 1, pt);
     const uint32_t extra = pd > p1 ? pd - p1 : 0;
     if (extra > 0)
     {
-      if (spare < extra)
-      {
-        free_p = multi_reclaim_idle(m, need1 + extra, -1);
-        spare = free_p > need1 ? free_p - need1 : 0;
-      }
-      if (spare < extra)
+      if (free_p < need_draft + extra)
+        free_p = multi_reclaim_idle(m, need_draft + extra, -1);
+      if (free_p < need_draft + extra)
         continue;
-      spare -= extra;
+      need_draft += extra;
     }
     at[nd] = j, ds[nd] = go[j]->c.s, ys[nd++] = go[j]->t;
   }
@@ -228,15 +223,44 @@ static int lanes_of(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (
                             : draft_lane_cum_min((uint32_t)n, m->sv->whole, OSMOS_DRAFT_CUM_MIN);
   if (nd && !oseq_draft_all(ds, ys, (uint32_t)nd, OSMOS_DRAFT_CONF_MIN, cum_min, dr, cf, cnt, err))
   {
-    bool drafted[MAX_LANES] = {false}; /* a drafter's failure the lanes drafted's: one left out (no slack) goes on */
+    bool bad[MAX_LANES] = {false};
+    if (nd == 1)
+      bad[at[0]] = true, snprintf(go[at[0]]->c.err, sizeof go[at[0]]->c.err, "%s", err);
+    else
+      for (int d = 0; d < nd; d++)
+      {
+        cnt[d] = oseq_draft(ds[d], ys[d], OSMOS_DRAFT_CONF_MIN, cum_min, dr[d], cf[d], go[at[d]]->c.err);
+        if (cnt[d] < 0)
+          bad[at[d]] = true;
+      }
+    int32_t dr_ok[MAX_LANES][OSMOS_MAX_BLOCK];
+    float cf_ok[MAX_LANES][OSMOS_MAX_BLOCK];
+    int k_ok[MAX_LANES];
     for (int d = 0; d < nd; d++)
-      drafted[at[d]] = true;
+      if (!bad[at[d]])
+        k_ok[at[d]] = cnt[d], memcpy(dr_ok[at[d]], dr[d], sizeof dr[d]), memcpy(cf_ok[at[d]], cf[d], sizeof cf[d]);
     int kept = 0;
+    uint32_t need1_kept = 0;
     for (int j = 0; j < n; j++)
-      if (drafted[j])
-        snprintf(go[j]->c.err, sizeof go[j]->c.err, "%s", err), lane_fail(m, go[j]);
+    {
+      if (bad[j])
+        lane_fail(m, go[j]);
       else
-        go[kept] = go[j], k[kept++] = 0;
+      {
+        const bool was_d = false;
+        (void)was_d;
+        go[kept] = go[j], k[kept] = 0;
+        for (int d = 0; d < nd; d++)
+          if (at[d] == j)
+            k[kept] = k_ok[j], memcpy(dr[kept], dr_ok[j], sizeof dr[kept]), memcpy(cf[kept], cf_ok[j], sizeof cf[kept]);
+        const uint32_t cur = oseq_pages(go[kept]->c.s);
+        const uint32_t p1 = kv_pages_for((uint64_t)oseq_position(go[kept]->c.s) + 1, pt);
+        if (p1 > cur)
+          need1_kept += p1 - cur;
+        kept++;
+      }
+    }
+    *need1_out = need1_kept;
     return kept;
   }
   for (int j = nd - 1; j >= 0; j--) /* the drafts and confidences to their lanes' rows: at[j] >= j, so the last first */
@@ -245,6 +269,7 @@ static int lanes_of(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (
     if (at[j] != j)
       memcpy(dr[at[j]], dr[j], sizeof dr[j]), memcpy(cf[at[j]], cf[j], sizeof cf[j]);
   }
+  *need1_out = need1;
   return n;
 }
 
@@ -259,8 +284,9 @@ void round_all(Multi *m)
   int kd[MAX_LANES], cap[MAX_LANES], take[MAX_LANES];
   Entry in[MAX_LANES];
   int nin = 0, total = 0;
+  uint32_t need1 = 0;
   ensure_decode_pages(m);
-  const int n = lanes_of(m, go, dr, cf, kd);
+  const int n = lanes_of(m, go, dr, cf, kd, &need1);
   for (int j = 0; j < n; j++)
     cap[j] = go[j]->g.spec ? lane_cap(m, go[j], kd[j]) : 0;
   const uint32_t slack = (int)sv->round_tokens > n ? sv->round_tokens - (uint32_t)n : 0;
@@ -268,14 +294,6 @@ void round_all(Multi *m)
   /* Tier 2 verify page budget: trim draft overshoot if spare KV pages are tight */
   {
     const uint32_t pt = multi_kv_page_tokens(m);
-    uint32_t need1 = 0;
-    for (int j = 0; j < n; j++)
-    {
-      const uint32_t cur = oseq_pages(go[j]->c.s);
-      const uint32_t p1 = pages_for((uint32_t)oseq_position(go[j]->c.s) + 1, pt);
-      if (p1 > cur)
-        need1 += p1 - cur;
-    }
     const uint32_t free_p = multi_kv_free(m, NULL);
     uint32_t spare = free_p > need1 ? free_p - need1 : 0;
     for (int j = 0; j < n; j++)
@@ -283,7 +301,8 @@ void round_all(Multi *m)
       if (!take[j])
         continue;
       const uint32_t pos = (uint32_t)oseq_position(go[j]->c.s);
-      const uint32_t p1 = pages_for(pos + 1, pt), pk = pages_for(pos + 1 + (uint32_t)take[j], pt);
+      const uint32_t p1 = kv_pages_for((uint64_t)pos + 1, pt),
+                     pk = kv_pages_for((uint64_t)pos + 1 + (uint32_t)take[j], pt);
       const uint32_t extra = pk > p1 ? pk - p1 : 0;
       if (extra <= spare)
         spare -= extra;
@@ -352,22 +371,28 @@ void round_all(Multi *m)
       snprintf(in[j].ln->c.err, sizeof in[j].ln->c.err, "%s", err), lane_fail(m, in[j].ln);
     return;
   }
-  bool any_greedy = false;
-  for (int j = 0; j < nin; j++)
-    any_greedy |= !osmos_sampled(&in[j].ln->g.samp);
-  /* greedy picks in one launch when any active lane is greedy; sampled lanes draw their own rows below */
-  if (any_greedy && !osmos_greedy(sv->e, 0, (uint32_t)total, picks, err))
-  {
-    for (int j = 0; j < nin; j++)
-      snprintf(in[j].ln->c.err, sizeof in[j].ln->c.err, "%s", err), lane_fail(m, in[j].ln);
-    return;
-  }
   bool failed[MAX_LANES] = {false};
+  bool all_greedy = true;
+  for (int j = 0; j < nin; j++)
+    all_greedy &= !osmos_sampled(&in[j].ln->g.samp);
+  /* run one batched osmos_greedy when every lane is greedy (with per-lane fallback on refusal); in mixed rounds run
+     greedy only over greedy lanes so sampled lanes' rows are never needlessly argmaxed or cross-poisoned */
+  bool greedy_done = false;
+  if (all_greedy && osmos_greedy(sv->e, 0, (uint32_t)total, picks, err))
+    greedy_done = true;
   for (int j = 0; j < nin; j++) /* a lane's row i: its held, then its toks[off .. off + i]; stop on draft mismatch */
   {
-    if (osmos_sampled(&in[j].ln->g.samp) &&
-        !osmos_sample_batch(sv->e, (uint32_t)in[j].off, (uint32_t)in[j].k + 1, &in[j].ln->g.samp,
-                            (uint64_t)in[j].ln->c.held.n + 1, picks + in[j].off, in[j].ln->c.err))
+    if (osmos_sampled(&in[j].ln->g.samp))
+    {
+      if (!osmos_sample_batch(sv->e, (uint32_t)in[j].off, (uint32_t)in[j].k + 1, &in[j].ln->g.samp,
+                              (uint64_t)in[j].ln->c.held.n + 1, picks + in[j].off, in[j].ln->c.err))
+      {
+        failed[j] = true, lane_fail(m, in[j].ln);
+        continue;
+      }
+    }
+    else if (!greedy_done &&
+             !osmos_greedy(sv->e, (uint32_t)in[j].off, (uint32_t)in[j].k + 1, picks + in[j].off, in[j].ln->c.err))
     {
       failed[j] = true, lane_fail(m, in[j].ln);
       continue;

@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "osmos/err.h"
+#include "osmos/gpu/bufs.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/quant.h"
@@ -97,6 +98,27 @@ void gpu_free_table(OsmosLedger *l, const Gguf *g, void **dev, const bool *share
     if ((!shared || !shared[i]) && dev[i])
       ledger_free(l, dev[i]);
   free(dev);
+}
+
+void *gpu_joint_concat(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev, bool *in_joint,
+                       const GgufTensor *const *t, int k, void **slot_out)
+{
+  uint64_t bytes = 0;
+  for (int i = 0; i < k; i++)
+    bytes += t[i]->bytes;
+  if (!gpu_bufs_one(bufs, l, slot_out, bytes))
+    return NULL;
+  uint8_t *buf = *slot_out;
+  uint64_t at = 0;
+  for (int i = 0; i < k; i++)
+  {
+    const size_t idx = (size_t)(t[i] - g->tensors);
+    if (hipMemcpy(buf + at, dev[idx], t[i]->bytes, hipMemcpyDeviceToDevice) != hipSuccess)
+      return NULL;
+    ledger_free(l, dev[idx]);
+    dev[idx] = buf + at, in_joint[idx] = true, at += t[i]->bytes;
+  }
+  return buf;
 }
 
 bool gpu_q8_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D, void **out)

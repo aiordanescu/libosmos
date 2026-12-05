@@ -141,9 +141,13 @@ int main() {
       }
     }
     CHECK(hipMemcpy(bits, bh.data(), bh.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    void* chunk = nullptr;
+    const uint64_t cb1 = ops_select_scratch(T, K), cb2 = ops_select_scratch(T, KEEP);
+    const uint64_t cbytes = cb1 > cb2 ? cb1 : cb2;
+    CHECK(hipMalloc(&chunk, cbytes) == hipSuccess);
     const double lst = time_ms([&] { CHECK(ops_cand_list(bits, wr, T, list, KEEP, n_list, nullptr)); });
     const double tk = time_ms([&] {
-      CHECK(ops_topk(sa, R, pos, 1, K, bits, BLOCK, wr, T, sel, OPS_MAX_SELECT, n_sel, nullptr));
+      CHECK(ops_topk(sa, R, pos, 1, K, bits, BLOCK, wr, T, sel, OPS_MAX_SELECT, n_sel, chunk, cbytes, nullptr));
     });
     const double tkr = time_ms([&] {
       CHECK(ops_topk_rows(sa, R, pos, 1, K, list, n_list, KEEP, BLOCK, T, sel, OPS_MAX_SELECT, n_sel, nullptr));
@@ -151,12 +155,12 @@ int main() {
     float* bm;
     CHECK(hipMalloc(&bm, (size_t) T * nb * 4) == hipSuccess);
     const double cb = time_ms([&] {
-      CHECK(ops_cand_blocks(sa, R, pos, 1, BLOCK, KEEP, T, bits, wr, nullptr));
+      CHECK(ops_cand_blocks(sa, R, pos, 1, BLOCK, KEEP, T, bits, wr, chunk, cbytes, nullptr));
     });
     std::vector<uint32_t> c1((size_t) T * wr), c2(c1.size());
     CHECK(hipMemcpy(c1.data(), bits, c1.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
     const double cbm = time_ms([&] {
-      CHECK(ops_cand_blocks_max(sa, R, pos, 1, BLOCK, KEEP, T, bits, wr, bm, nb, nullptr));
+      CHECK(ops_cand_blocks_max(sa, R, pos, 1, BLOCK, KEEP, T, bits, wr, bm, nb, chunk, cbytes, nullptr));
     });
     CHECK(hipMemcpy(c2.data(), bits, c2.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(hipFree(bm) == hipSuccess);
@@ -164,8 +168,9 @@ int main() {
                 cbm, cb / cbm, c1 == c2 ? "the same" : "DIFFER");
     CHECK(hipMemcpy(bits, bh.data(), bh.size() * 4, hipMemcpyHostToDevice) == hipSuccess);  // the random mask again
     const double tkp = time_ms([&] {
-      CHECK(ops_topk(sa, R, pos, 1, K, nullptr, BLOCK, wr, T, sel, OPS_MAX_SELECT, n_sel, nullptr));
+      CHECK(ops_topk(sa, R, pos, 1, K, nullptr, BLOCK, wr, T, sel, OPS_MAX_SELECT, n_sel, chunk, cbytes, nullptr));
     });
+    CHECK(hipFree(chunk) == hipSuccess);
     std::vector<int32_t> sh((size_t) T * OPS_MAX_SELECT);  // the picks' FNV-1a: the one-block selection's the same
     CHECK(hipMemcpy(sh.data(), sel, sh.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
     uint64_t hs = 1469598103934665603ull, hb = hs;

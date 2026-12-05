@@ -204,7 +204,7 @@ bool fwd_drafter_plan(const Forward *f, const char *dir, DsparkIndex **ix, bool 
   uint64_t n_tap = 0;
   for (int l = 0; ok && l < f->n_layers; l++)
     n_tap += at[l];
-  ok = ok && ((mk && mp && n_tap && mp->dims[1] == n_tap * f->g->n_embd) ||
+  ok = ok && ((mk && mk->n_dims == 2 && mp && mp->n_dims == 2 && n_tap && mp->dims[1] == n_tap * f->g->n_embd) ||
               osmos_fail(err, "a drafter whose taps are not the model's target layers'"));
   if (!ok)
     dspark_index_destroy(*ix), *ix = NULL;
@@ -229,7 +229,8 @@ Drafter *fwd_drafter_make(Forward *f, DsparkIndex *ix, char *err)
   free(u);
   const DsparkTensor *mk = ok ? dspark_tensor(d->ix, "mtp.2.markov_head.embed.weight") : NULL;
   const DsparkTensor *mp = ok ? dspark_tensor(d->ix, "mtp.0.main_proj.weight") : NULL;
-  ok = ok && ((mk && mp && f->taps) || osmos_fail(err, "the drafter's taps not planned (fwd_drafter_plan)"));
+  ok = ok && ((mk && mk->n_dims == 2 && mp && mp->n_dims == 2 && f->taps) ||
+              osmos_fail(err, "the drafter's taps not planned (fwd_drafter_plan)"));
   if (ok)
   {
     d->rank = (uint32_t)mk->dims[1];
@@ -297,6 +298,8 @@ bool drafter_seed(Drafter *d, Seq *s, int32_t from, int32_t to, char err[OSMOS_E
   Forward *f = d ? d->f : NULL;
   if (!f || !s || s->f != f)
     return osmos_fail(err, "no drafter, or a sequence of another forward");
+  if (from < 0 || from >= to || to > s->pos)
+    return osmos_fail(err, "a seed's range outside the sequence");
   const Geometry *g = f->g;
   const uint32_t W = (uint32_t)g->window, hd = g->head_dim;
   (void)hd; /* (the rings the sequence's from its making) */
@@ -321,7 +324,17 @@ bool drafter_seed(Drafter *d, Seq *s, int32_t from, int32_t to, char err[OSMOS_E
   }
   if (want != to)
     return osmos_fail(err, "a position the last step did not tap");
-  s->dseeded = true; /* its rings this sequence's context from here */
+  if (s->dhi >= from && s->dlo <= from)
+  {
+    if (to > s->dhi)
+      s->dhi = to;
+    if (s->dhi - s->dlo > (int32_t)W)
+      s->dlo = s->dhi - (int32_t)W;
+  }
+  else
+    s->dlo = from, s->dhi = to;
+  const int32_t need_lo = to > (int32_t)W ? to - (int32_t)W : 0;
+  s->dseeded = s->dlo <= need_lo && s->dhi >= to; /* true only when the full window [max(0, to-W), to) is populated */
   return true;
 }
 
@@ -343,7 +356,9 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
   const uint32_t D = g->n_embd, V = (uint32_t)g->n_vocab, T = DRAFTER_BLOCK, C = D + d->rank, n = lanes * T;
   for (uint32_t i = 0; i < lanes; i++)
   {
-    if (!s[i] || s[i]->f != f || !s[i]->dring || !s[i]->dseeded || y[i] < 0 || y[i] >= g->n_vocab)
+    const int32_t need_lo = s[i] && s[i]->pos > (int32_t)g->window ? s[i]->pos - (int32_t)g->window : 0;
+    if (!s[i] || s[i]->f != f || !s[i]->dring || !s[i]->dseeded || s[i]->dlo > need_lo || s[i]->dhi < s[i]->pos ||
+        y[i] < 0 || y[i] >= g->n_vocab)
       return osmos_fail(err, "no drafter, an unseeded sequence or a token outside the vocabulary");
     for (uint32_t j = 0; j < i; j++)
       if (s[j] == s[i])
@@ -360,7 +375,7 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
   if (!fwd_put_async(d->ids, d->pin->ids, n * 4) || !fwd_put_async(d->pos_q, d->pin->pos_q, n * 4) ||
       !fwd_put_async(d->pos_a, d->pin->pos_a, n * 4) ||
       !fwd_put_async(d->oa_cnt, d->pin->oa_cnt, (uint64_t)g->o_groups * 4) || !drafter_blocks(d, s, lanes, err))
-    return err[0] ? false : osmos_fail(err, "a GPU call failed (the drafter's blocks)");
+    return (err && err[0]) ? false : osmos_fail(err, "a GPU call failed (the drafter's blocks)");
   /* the rounds' steps, every lane's together: a lane's row n's confidence sigmoid(conf_w . [x_n ; E[prev]]) - the cut
      before its head and markov step - then the head (every row of every lane, the first time a row passes: the head
      read once), the markov head on each lane's E[prev] and its row's pick. a lane past its cut computed beside the

@@ -77,14 +77,13 @@ bool hy4_mla_kv_paged(const float *kva, const float *norm_w, uint32_t latent, ui
                       uint32_t page_size, bool q8, void *stream);
 bool hy4_mla_kv_runs(const Hy4KvRun *runs, uint32_t n_runs, const float *norm_w, uint32_t latent, uint32_t rope_dim,
                      float eps, const float *freqs, uint32_t slots, bool q8, void *stream);
-uint64_t hy4_mla_table_bytes(uint32_t n_tok, uint32_t heads); /* hy4_mla_q's and hy4_mla_out's table: bytes */
 bool hy4_mla_q(const float *q, const void *k_b, uint32_t heads, uint32_t nope, uint32_t latent, uint32_t rope_dim,
-               const float *freqs, const int32_t *pos, uint32_t n_tok, float *qa, void *table, void *stream);
+               const float *freqs, const int32_t *pos, uint32_t n_tok, float *qa, void *stream);
 bool hy4_mla_qrope(const float *q, uint32_t heads, uint32_t qk, uint32_t row, uint32_t rope_dim, const float *freqs,
                    const int32_t *pos, uint32_t n_tok, float *qa, void *stream);
 bool hy4_gate_mul(float *out, const float *gate, uint64_t n, void *stream);
 bool hy4_mla_out(const float *o_lat, const void *v_b, const float *gate, uint32_t heads, uint32_t latent,
-                 uint32_t v_dim, uint32_t n_tok, float *out, void *table, void *stream);
+                 uint32_t v_dim, uint32_t n_tok, float *out, void *stream);
 bool hy4_ix_pool(const float *keys, const void *w_value, const void *w_gate, const float *ape, const float *norm_w,
                  uint32_t dim, uint32_t pool, uint32_t rope_dim, float eps, const float *freqs, uint32_t g0,
                  uint32_t n_groups, float *groups, void *stream);

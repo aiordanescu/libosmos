@@ -163,12 +163,15 @@ static const Json *thinking_of(const Json *m)
   return t;
 }
 
-static bool assistant(JsonBuf *b, const Json *m, bool keep, char *err)
+static bool assistant(JsonBuf *b, const Json *m, const Json *bm, bool keep, char *err)
 {
-  JsonBuf c = {0};
-  const Json *cv = json_get(m, "content");
+  JsonBuf c = {0}, bc = {0};
+  const Json *cv = json_get(m, "content"), *bcv = json_get(bm, "content");
   bool ok = !truthy(cv) || content(&c, cv, err);
+  if (ok && bm != m && truthy(bcv))
+    ok = content(&bc, bcv, err);
   const Span text = {c.p ? c.p : "", c.n};
+  const Span btext = bm != m ? (Span){bc.p ? bc.p : "", bc.n} : text;
   const Json *th = thinking_of(m);
   if (ok && th && keep)
   {
@@ -182,15 +185,26 @@ static bool assistant(JsonBuf *b, const Json *m, bool keep, char *err)
     }
     json_puts(b, "</think>");
   }
-  else if (ok && keep && !(cv && cv->type == JSON_STRING && memmem(cv->s, cv->len, "</think>", 8)))
+  else if (ok && keep && !(bcv && bcv->type == JSON_STRING && memmem(bcv->s, bcv->len, "</think>", 8)))
     json_puts(b, "<think></think>");
   if (ok && !keep)
   {
     Span rest = text;
-    for (const char *p = text.p; (p = memmem(p, text.n - (size_t)(p - text.p), "</think>", 8));)
-      rest = (Span){p + 8, text.n - (size_t)(p + 8 - text.p)}, p += 8;
-    if (rest.p != text.p)
-      rest = qchat_trim(rest);
+    if (btext.n == text.n)
+    {
+      for (const char *p = btext.p; (p = memmem(p, btext.n - (size_t)(p - btext.p), "</think>", 8));)
+      {
+        const size_t off = (size_t)(p + 8 - btext.p);
+        rest = (Span){text.p + off, text.n - off};
+        p += 8;
+      }
+      if (rest.p != text.p)
+      {
+        const size_t off = (size_t)(rest.p - text.p);
+        const Span trimmed = qchat_trim((Span){btext.p + off, rest.n});
+        rest = (Span){text.p + (size_t)(trimmed.p - btext.p), trimmed.n};
+      }
+    }
     json_puts(b, "<think></think>"), json_put(b, rest.p, rest.n);
   }
   else if (ok)
@@ -198,7 +212,7 @@ static bool assistant(JsonBuf *b, const Json *m, bool keep, char *err)
   const Json *tc = json_get(m, "tool_calls");
   if (ok && tc && tc->type == JSON_ARRAY && tc->n)
     ok = calls(b, tc, err);
-  free(c.p);
+  free(c.p), free(bc.p);
   return ok;
 }
 
@@ -233,7 +247,8 @@ static bool same_call(const Json *a, const Json *b)
          !memcmp(x->s, y->s, x->len);
 }
 
-static bool render(const Json *ms, const Json *tools, ChatMode mode, bool preserve, JsonBuf *b, char *err)
+static bool render(const Json *ms, const Json *br, const Json *tools, ChatMode mode, bool preserve, JsonBuf *b,
+                   char *err)
 {
   size_t first;
   json_puts(b, LCHAT_BOS);
@@ -248,7 +263,7 @@ static bool render(const Json *ms, const Json *tools, ChatMode mode, bool preser
   bool ok = true;
   for (size_t i = first; ok && i < ms->n; i++)
   {
-    const Json *m = ms->item[i];
+    const Json *m = ms->item[i], *bm = br ? br->item[i] : m;
     const char *role = role_of(m);
     if (!role)
     {
@@ -268,11 +283,12 @@ static bool render(const Json *ms, const Json *tools, ChatMode mode, bool preser
     }
     json_puts(b, IM_START), json_puts(b, role), json_puts(b, "\n");
     if (is(role, "assistant"))
-      ok = assistant(b, m, preserve || (long)(i - first) > last_user, err);
+      ok = assistant(b, m, bm, preserve || (long)(i - first) > last_user, err);
     else if (tool)
     {
-      const Json *c = json_get(m, "content");
-      if (!pend && c && c->type == JSON_STRING && memmem(c->s, c->len, "<tool_response>", 15))
+      const Json *c = json_get(m, "content"), *bc = json_get(bm, "content");
+      if (!pend && bc && bc->type == JSON_STRING && memmem(bc->s, bc->len, "<tool_response>", 15) &&
+          c && c->type == JSON_STRING)
         json_put(b, c->s, c->len); /* a result already wrapped: as it is */
       else
       {
@@ -308,21 +324,29 @@ static bool render(const Json *ms, const Json *tools, ChatMode mode, bool preser
   return ok;
 }
 
-bool lchat_render(const Json *messages, const Json *tools, ChatMode mode, bool preserve, JsonBuf *out,
-                  char err[OSMOS_ERR])
+bool lchat_render_with(const Json *messages, const Json *branch, const Json *tools, ChatMode mode, bool preserve,
+                       JsonBuf *out, char err[OSMOS_ERR])
 {
   if (!messages || messages->type != JSON_ARRAY || !messages->n)
     return osmos_fail(err, "No messages provided.");
+  if (branch && (branch->type != JSON_ARRAY || branch->n != messages->n))
+    return osmos_fail(err, "branch: messages of another length");
   for (size_t i = 0; i < messages->n; i++)
-    if (messages->item[i]->type != JSON_OBJECT)
+    if (messages->item[i]->type != JSON_OBJECT || (branch && branch->item[i]->type != JSON_OBJECT))
       return osmos_fail(err, "messages: each an object");
   if (tools && tools->type != JSON_ARRAY && tools->type != JSON_NULL)
     return osmos_fail(err, "tools: a list of function tools");
   const bool ok =
-      render(messages, tools && tools->type == JSON_ARRAY && tools->n ? tools : NULL, mode, preserve, out, err);
+      render(messages, branch, tools && tools->type == JSON_ARRAY && tools->n ? tools : NULL, mode, preserve, out, err);
   if (ok && out->oom)
     return osmos_fail(err, "out of memory");
   return ok;
+}
+
+bool lchat_render(const Json *messages, const Json *tools, ChatMode mode, bool preserve, JsonBuf *out,
+                  char err[OSMOS_ERR])
+{
+  return lchat_render_with(messages, NULL, tools, mode, preserve, out, err);
 }
 
 bool lchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,

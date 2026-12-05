@@ -430,6 +430,13 @@ bool seq_rollback(Seq *s, uint32_t n)
   const int cap = ENGRAM_MAX_NGRAM + SEQ_MAX_BACK;
   memmove(s->last, s->last + n, (size_t)(cap - (int)n) * sizeof *s->last);
   s->n_last -= (int)n, s->pos -= (int32_t)n;
+  if (s->dhi > s->pos)
+    s->dhi = s->pos;
+  const int32_t need_lo = s->pos > (int32_t)s->f->g->window ? s->pos - (int32_t)s->f->g->window : 0;
+  if (s->dhi <= s->dlo)
+    s->dlo = s->dhi = 0, s->dseeded = false;
+  else
+    s->dseeded = s->dseeded && s->dlo <= need_lo && s->dhi >= s->pos;
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
   return true;
 }

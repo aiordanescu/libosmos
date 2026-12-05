@@ -36,9 +36,7 @@ Lfm3Seq *lfm3_seq_create(Lfm3Forward *f, char err[OSMOS_ERR])
       ok = lfm3_alloc(&s->bufs, &s->kc[l], (uint64_t)f->ring * row) &&
            lfm3_alloc(&s->bufs, &s->vc[l], (uint64_t)f->ring * row);
   }
-  const uint64_t ring = f->df ? (uint64_t)f->df_ring * f->df->geo.n_kv_heads * f->df->geo.head_dim * F : 0;
-  for (int l = 0; ok && f->df && l < f->df->geo.n_layers; l++) /* the drafter's rings (its context's keys, values) */
-    ok = lfm3_alloc(&s->bufs, &s->dk[l], ring) && lfm3_alloc(&s->bufs, &s->dv[l], ring);
+  ok = ok && df_rings_alloc(&s->bufs, f->ledger, f->df ? &f->df->geo : NULL, f->df_ring, s->dk, s->dv);
   if (!ok)
     return lfm3_seq_destroy(s), osmos_fail(err, "GPU memory refused (a sequence's state)"), NULL;
   return s;
@@ -91,8 +89,7 @@ bool lfm3_seq_rollback(Lfm3Seq *s, uint32_t n)
   s->pos -= (int32_t)n, s->back -= n, s->cur = (s->cur + LFM3_CONV_SLOTS - n) % LFM3_CONV_SLOTS;
   /* rollback never crosses a closed LSA block (lfm3_seq_reach), so trimmed pages are never owned by closer jobs */
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
-  if (s->df_pos > s->pos) /* the drafter's context past the position dropped (its rows written again when fed) */
-    s->df_pos = s->pos, s->df_lo = s->df_lo < s->df_pos ? s->df_lo : s->df_pos;
+  df_cursor_rollback(&s->df_lo, &s->df_pos, s->pos);
   return true;
 }
 
@@ -108,6 +105,8 @@ void lfm3_seq_fail(Lfm3Seq *s)
 
 uint64_t lfm3_identity(const Lfm3Forward *f)
 {
+  if (!f)
+    return 0;
   const Lfm3Geometry *g = &f->w->geo;
   uint64_t h = fnv_u64(STATE_VERSION, 1469598103934665603ull);
   h = fnv(g, sizeof *g, h), h = fnv_u64(f->ring, h), h = fnv_u64(f->lsa, h), h = fnv_u64(f->lsa_id, h), h = fnv_u64(f->yarn_from, h), h = fnv_u64(f->stages, h), h = fnv_u64(f->yarn_static_ctx, h), h = fnv(f->stage, sizeof f->stage, h);
@@ -178,7 +177,8 @@ bool lfm3_seq_save_to(const Lfm3Seq *s, StateSink sink, void *ctx, char err[OSMO
     return osmos_fail(err, "a sequence after a failed step (its state part written): load it, or make another");
   Header h = {STATE_MAGIC, STATE_VERSION, lfm3_identity(s->f), s->pos, s->closed, s->stage};
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, s->cur, s->closed, p), sink, ctx);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, s->cur, s->closed, p), sink, ctx,
+                                     (void *)s->f->st);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -227,11 +227,9 @@ bool lfm3_seq_load_from(Lfm3Seq *s, uint64_t bytes, StateSource src, void *ctx, 
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
     return (void)lfm3_seq_reset(s, NULL), false;
-  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx);
+  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx, (void *)s->f->st);
   if (why)
     return refuse(s, err, why);
-  if (!gpu_stream_drain((void *)s->f->st))
-    return refuse(s, err, "a GPU call failed (the page table upload)");
   s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->cur = 0, s->closed = h.closed, s->broken = false;
   s->stage = h.stage, s->turned = 0;
   s->step_n = 0, s->df_lo = s->df_pos = s->pos; /* the drafter's rings not the state's: its context starts here */
@@ -282,7 +280,7 @@ bool lfm3_seq_mark_save(const Lfm3Seq *s, void *out, uint64_t bytes, char err[OS
   (void)lsa_closer_join(s->f->closer);
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its state part written): no mark of it");
-  if (hipDeviceSynchronize() != hipSuccess)
+  if (!gpu_stream_drain((void *)s->f->st))
     return osmos_fail(err, "a GPU call failed (before the mark's save)");
   MarkHeader h;
   memset(&h, 0, sizeof h);
@@ -310,7 +308,7 @@ bool lfm3_seq_mark_load(Lfm3Seq *s, const void *in, uint64_t bytes, char err[OSM
     return osmos_fail(err, "a mark before a YaRN stage crossing (earlier cached keys were turned since)");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
-  if (hipDeviceSynchronize() != hipSuccess)
+  if (!gpu_stream_drain((void *)s->f->st))
     return osmos_fail(err, "a GPU call failed (before the mark's load)");
   StatePart p[MAX_PARTS];
   if (state_parts_from_host(p, mark_parts(s, 0, p), (const uint8_t *)in + sizeof h))

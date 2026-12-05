@@ -3,6 +3,7 @@
 // drafted verify (nt = 2..8 sharing one KV read on whole chunks via W = 8 waves) and multi-stream batching
 // (S = 1..64 in one launch) produce bit-for-bit identical outputs to plain 1-token decode (W = 1 wave, zero barriers).
 #pragma once
+#include "attn_g16_common.h"
 #include "block.h"
 #include "launch.h"
 #include "port.h"
@@ -18,13 +19,20 @@ namespace attn_dec16 {
 using launches::ok;
 using launches::st;
 
-constexpr int kHead = Q4X_QK_HEAD_NARROW;  // 128
-constexpr int kTile = Q4X_GQA_MAX;         // 16 (G == 16, one wave owns all 16 query heads of one token)
-constexpr int kCols = kHead / kTile;       // 8
-constexpr int kRowLds = kHead + 8;         // 136 f16s/key
-constexpr int kKeyLds = kTile + 8;         // 24 f16s/dim
-constexpr int kLoad = 8;                   // 8 int8s/item for W = 8 loader
-constexpr uint32_t kStep = kTile;          // 16 keys per WMMA step
+using attn_g16::f8;
+using attn_g16::kCols;
+using attn_g16::kHead;
+using attn_g16::kKeyLds;
+using attn_g16::kRowLds;
+using attn_g16::kStep;
+using attn_g16::kTile;
+using attn_g16::load_q16;
+using attn_g16::merge_partial16;
+using attn_g16::pv_accum16;
+using attn_g16::store_partial16;
+
+static_assert(kHead == Q4X_QK_HEAD_NARROW && kTile == Q4X_GQA_MAX, "GQA-16 HD=128 geometry");
+constexpr int kLoad = 8;                     // 8 int8s/item for W = 8 loader
 // 2-tier fixed absolute chunk schedule (position-only, independent of pos / nt / S for 0-ULP invariance):
 // [0, 4096) in 128-key chunks (fills all 40 CUs at 1K-4K); [4096, inf) in 512-key chunks (1 chunk == 1 KV page, 4x less partial traffic)
 constexpr uint32_t kSmallChunk = 128;
@@ -47,101 +55,15 @@ inline uint32_t whole_for_len(uint32_t len) {
   return len <= kSmallEnd ? (len / kSmallChunk) : (kSmallCnt + (len - kSmallEnd) / kBigChunk);
 }
 
-typedef osmos_f8 f8;
-typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
-
-__device__ inline float other_half(float v) {
-  return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, v), 0x76543210u,
-                                                                  0xfedcba98u, false, false));
-}
-__device__ inline uint32_t other_half_u(uint32_t v) {
-  return (uint32_t) __builtin_amdgcn_permlanex16(0, (int) v, 0x76543210u, 0xfedcba98u, false, false);
-}
-
-// load one token's 16 query heads (G == 16) into B-operand fragments qa[0..7]
-__device__ inline void load_q16(const float* q_tok, uint32_t kvh, uint32_t hrow, osmos_fa qa[kCols]) {
-  const float4* qr = (const float4*) (q_tok + (uint64_t) (kvh * kTile + hrow) * kHead);
-#pragma unroll
-  for (int g = 0; g < kCols; g++) {
-    const float4 x0 = qr[g * 4 + 0], x1 = qr[g * 4 + 1], x2 = qr[g * 4 + 2], x3 = qr[g * 4 + 3];
-    qa[g][0] = (_Float16) x0.x, qa[g][1] = (_Float16) x0.y, qa[g][2] = (_Float16) x0.z, qa[g][3] = (_Float16) x0.w;
-    qa[g][4] = (_Float16) x1.x, qa[g][5] = (_Float16) x1.y, qa[g][6] = (_Float16) x1.z, qa[g][7] = (_Float16) x1.w;
-    qa[g][8] = (_Float16) x2.x, qa[g][9] = (_Float16) x2.y, qa[g][10] = (_Float16) x2.z, qa[g][11] = (_Float16) x2.w;
-    qa[g][12] = (_Float16) x3.x, qa[g][13] = (_Float16) x3.y, qa[g][14] = (_Float16) x3.z, qa[g][15] = (_Float16) x3.w;
-  }
-}
-
-// shared softmax + P^T packing for one 16-key step: identical in W=1 and W=8 so drafted == plain bit-for-bit
 __device__ inline osmos_fb softmax_pack16(f8 s0, uint32_t rem, uint32_t hf, float scale, float& m, float& l,
                                           float& alpha) {
-  float mx = -INFINITY;
-  if (rem >= kStep) {
-#pragma unroll
-    for (int j = 0; j < 8; j++) mx = fmaxf(mx, s0[j]);
-  } else {
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      s0[j] = (2u * (uint32_t) j + hf) < rem ? s0[j] : -INFINITY;
-      mx = fmaxf(mx, s0[j]);
-    }
-  }
-  mx = fmaxf(mx, other_half(mx)) * scale;
-  const float mn = fmaxf(m, mx);
-  const bool none = mn == -INFINITY;
-  alpha = none ? 1.0f : __builtin_amdgcn_exp2f(m - mn);
-  const uint32_t sel0 = hf ? 0x01000504u : 0x05040100u, sel1 = hf ? 0x03020706u : 0x07060302u;
-  float sum = 0.0f;
-  uint32_t own[4];
-#pragma unroll
-  for (int j = 0; j < 8; j += 2) {
-    const float a = none ? 0.0f : __builtin_amdgcn_exp2f(fmaf(s0[j], scale, -mn));
-    const float b = none ? 0.0f : __builtin_amdgcn_exp2f(fmaf(s0[j + 1], scale, -mn));
-    sum += a, sum += b;
-    own[j / 2] = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(a, b));
-  }
-  u32x8 pw;
-#pragma unroll
-  for (int w = 0; w < 4; w++) {
-    const uint32_t oth = other_half_u(own[w]);
-    pw[2 * w] = osmos_perm(oth, own[w], sel0);
-    pw[2 * w + 1] = osmos_perm(oth, own[w], sel1);
-  }
-  sum += other_half(sum);
-  l = l * alpha + sum, m = mn;
-  return __builtin_bit_cast(osmos_fb, pw);
-}
-
-__device__ inline void pv_accum16(const _Float16* vt, osmos_fb pb, float alpha, f8 o[kCols]) {
-  const bool rescale = __any(alpha != 1.0f);
-#pragma unroll
-  for (int c = 0; c < kCols; c++) {
-    f8 x = o[c];
-    if (rescale) x = x * alpha;
-    o[c] = osmos_mma(osmos_load_a(vt + c * kTile * kKeyLds, kKeyLds), pb, x);
-  }
-}
-
-__device__ inline void store_partial(float* ml, float* po, uint32_t kv_heads, uint32_t kvh, uint32_t hrow, uint32_t hf,
-                                     uint32_t chunk_base, uint32_t nc, uint32_t chunk, float m, float l,
-                                     const f8 o[kCols]) {
-  const uint32_t cb = (uint32_t) __builtin_amdgcn_readfirstlane((int) chunk_base);
-  const uint32_t nch = (uint32_t) __builtin_amdgcn_readfirstlane((int) nc);
-  const uint64_t cslot = (uint64_t) cb * kv_heads + (uint64_t) kvh * nch + chunk;
-  if (!hf) ((float2*) ml)[cslot * kTile + hrow] = make_float2(m, l);
-  float* base = po + cslot * (kHead * kTile);
-  const uint32_t voff = hf * kTile + hrow;
-#pragma unroll
-  for (int c = 0; c < kCols; c++) {
-    float* bc = base + c * kTile * kTile;
-#pragma unroll
-    for (int j = 0; j < 8; j++) bc[voff + j * (2 * kTile)] = o[c][j];
-  }
+  return attn_g16::softmax_pack16(s0, 0u, rem, hf, scale, m, l, alpha);
 }
 
 __device__ inline uint64_t phys_row16(uint32_t kb, const int32_t* pages, uint32_t page_shift) {
   if (!pages) return kb;
-  const uint32_t pg = (uint32_t) __builtin_amdgcn_readfirstlane((int) (kb >> page_shift));
-  const uint32_t pp = (uint32_t) __builtin_amdgcn_readfirstlane(pages[pg]);
+  const uint32_t pg = (uint32_t) osmos_readfirstlane((int) (kb >> page_shift));
+  const uint32_t pp = (uint32_t) osmos_readfirstlane(pages[pg]);
   return ((uint64_t) pp << page_shift) + (kb & ((1u << page_shift) - 1u));
 }
 
@@ -248,7 +170,7 @@ __global__ __launch_bounds__(32) void fa_dec16_one_kernel(DecOneBatch<N> b, uint
     pv_accum16(vt, pb, alpha, o);
     osmos_wave_barrier();
   }
-  store_partial(ml, po, kv_heads, kvh, hrow, hf, it.chunk_base, it.nc, chunk, m, l, o);
+  store_partial16(ml, po, kv_heads, kvh, hrow, hf, it.chunk_base, it.nc, chunk, m, l, o);
 }
 
 // --- 8-wave multi-token group kernel (whole chunks of drafted verify: 1 KV read shared across nt = 2..8 tokens) ---
@@ -270,7 +192,7 @@ __global__ __launch_bounds__(256) void fa_dec16_grp_kernel(DecGrpBatch<N> b, uin
   const DecGrp& gr = b.g[blockIdx.z];
   const uint32_t chunk = blockIdx.y, kvh = blockIdx.x;
   if (chunk >= gr.whole) return;
-  const uint32_t wave = (uint32_t) __builtin_amdgcn_readfirstlane((int) (threadIdx.x >> 5));
+  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
   const uint32_t lane = threadIdx.x & 31u, hf = lane >> 4, hrow = lane & 15u;
   const uint32_t k0 = chunk_start(chunk), clen = chunk_len(chunk), k1 = k0 + clen;
   const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
@@ -329,7 +251,7 @@ __global__ __launch_bounds__(256) void fa_dec16_grp_kernel(DecGrpBatch<N> b, uin
     }
   }
   if (wave < gr.nt)
-    store_partial(ml, po, kv_heads, kvh, hrow, hf, gr.chunk_base[wave], gr.nc[wave], chunk, m, l, o);
+    store_partial16(ml, po, kv_heads, kvh, hrow, hf, gr.chunk_base[wave], gr.nc[wave], chunk, m, l, o);
 }
 
 // --- coalesced [tok][kvh][chunk][dim][hrow] merge: 256 threads own 16 dims x 16 heads ---
@@ -351,51 +273,10 @@ __global__ __launch_bounds__(256) void fa_dec16_merge_kernel(DecMergeBatch<N> b,
   const uint32_t kvh = blockIdx.x >> 3, d0 = (blockIdx.x & 7u) * kTile, ti = blockIdx.y;
   const uint32_t tid = threadIdx.x, di = tid >> 4, hrow = tid & 15u;
   const DecMergeItem& it = b.t[ti];
-  const uint32_t nc = it.nc;
-  const uint64_t cslot0 = (uint64_t) it.chunk_base * kv_heads + (uint64_t) kvh * nc;
-  const float2* ml_g = (const float2*) ml + cslot0 * kTile;
-  const float* po_g = po + cslot0 * (kHead * kTile) + (uint64_t) (d0 + di) * kTile + hrow;
-  __shared__ float sw[kTile][kTile + 1], sl[kTile][kTile + 1];
-  float val;
-  if (nc == 1) {
-    val = po_g[0] / ml_g[hrow].y;
-  } else {
-    float mx = -INFINITY;
-    for (uint32_t c = di; c < nc; c += kTile) mx = fmaxf(mx, ml_g[(uint64_t) c * kTile + hrow].x);
-    sw[di][hrow] = mx;
-    __syncthreads();
-    if (di < 8) sw[di][hrow] = fmaxf(sw[di][hrow], sw[di + 8][hrow]);
-    __syncthreads();
-    if (di < 4) sw[di][hrow] = fmaxf(sw[di][hrow], sw[di + 4][hrow]);
-    __syncthreads();
-    if (di < 2) sw[di][hrow] = fmaxf(sw[di][hrow], sw[di + 2][hrow]);
-    __syncthreads();
-    if (di == 0) sw[0][hrow] = fmaxf(sw[0][hrow], sw[1][hrow]);
-    __syncthreads();
-    mx = sw[0][hrow];
-    __syncthreads();
-    float sum = 0.0f, acc = 0.0f;
-    for (uint32_t c0 = 0; c0 < nc; c0 += kTile) {
-      const uint32_t m = nc - c0 < kTile ? nc - c0 : kTile;
-      if (di < m) {
-        const float2 p = ml_g[(uint64_t) (c0 + di) * kTile + hrow];
-        const float w = __builtin_amdgcn_exp2f(p.x - mx);
-        sw[di][hrow] = w, sl[di][hrow] = p.y * w;
-      }
-      __syncthreads();
-      for (uint32_t i = 0; i < m; i++) {
-        sum += sl[i][hrow];
-        acc += po_g[(uint64_t) (c0 + i) * (kHead * kTile)] * sw[i][hrow];
-      }
-      __syncthreads();
-    }
-    val = acc / sum;
-  }
-  sw[hrow][di] = val;
-  __syncthreads();
+  const float merged = merge_partial16(ml, po, kv_heads, kvh, d0, di, hrow, it.chunk_base, it.nc);
   const uint32_t oh = kvh * kTile + di, od = d0 + hrow;
   const uint64_t hi = (uint64_t) oh * kHead + od;
-  const float out_v = sw[di][hrow] * sigmoid(it.gate[hi / gate_span]);
+  const float out_v = merged * sigmoid(it.gate[hi / gate_span]);
   it.out[hi] = out_v;
   if (it.x16) {
     const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
