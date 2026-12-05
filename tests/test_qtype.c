@@ -4,7 +4,6 @@
 #include <string.h>
 
 #include "lane.h"
-#include "osmos/cpu/expert.h"
 #include "osmos/cpu/q8.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
@@ -93,7 +92,6 @@ static void cpu_paths(void)
   for (uint32_t id = 0; id < ID_SWEEP; id++)
   {
     const uint32_t paths = qtype_paths(id);
-    check(cpu_mv_known(id) == !!(paths & QTYPE_CPU_MV), id, "cpu_mv_known disagrees with QTYPE_CPU_MV");
     check(!!lane_q8_type(id) == !!(paths & QTYPE_CPU_Q8), id, "lane_q8_type disagrees with QTYPE_CPU_Q8");
     if (q8)
       check(cpu_q8_rows(id, w, COLS, 0, ROWS, q, d, 1, y, ROWS) == !!(paths & QTYPE_CPU_Q8), id,

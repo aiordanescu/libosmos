@@ -48,14 +48,13 @@ static void layer(int L) {
   float *kb = up(A(key("k_b_q8").c_str())), *vb = up(A(key("v_b_q8").c_str()));
   float *norm = up(A(key("kv_a_norm").c_str())), *sinks = up(A(key("sinks").c_str()));
   float *cache = scratch((size_t) T * row), *qa = scratch((size_t) T * H * row);
-  void* table = scratch(hy4_mla_table_bytes(T, H) / sizeof(float) + 1);
   float* part = scratch(1);
   float *o_lat = scratch((size_t) T * H * lat), *out = scratch((size_t) T * H * vd);
   const float scale = 1.0f / sqrtf((float) (nope + rd));
   CHECK(hy4_mla_kv(kva, norm, lat, rd, 1e-5f, freqs, dpos, T, cache, 0, false, 0));
-  CHECK(hy4_mla_q(q, kb, H, nope, lat, rd, freqs, dpos, T, qa, table, 0));
+  CHECK(hy4_mla_q(q, kb, H, nope, lat, rd, freqs, dpos, T, qa, 0));
   CHECK(core_hy4_mla_attn(qa, cache, 0, false, sinks, H, lat, rd, window, nullptr, nullptr, 0, 0, scale, dpos, T, o_lat, part, false, 0));
-  CHECK(hy4_mla_out(o_lat, vb, gate, H, lat, vd, T, out, table, 0));
+  CHECK(hy4_mla_out(o_lat, vb, gate, H, lat, vd, T, out, 0));
   const std::vector<float> all = down(out, (size_t) T * H * vd);
   match("o_proj's input (gated attention)", all, key("o_in").c_str(), kTol);
 
@@ -63,7 +62,7 @@ static void layer(int L) {
   const uint32_t last = T - 1;
   CHECK(core_hy4_mla_attn(qa + (size_t) last * H * row, cache, 0, false, sinks, H, lat, rd, window, nullptr, nullptr, 0, 0, scale,
                      dpos + last, 1, o_lat, part, false, 0));
-  CHECK(hy4_mla_out(o_lat, vb, gate + (size_t) last * H * vd, H, lat, vd, 1, out, table, 0));
+  CHECK(hy4_mla_out(o_lat, vb, gate + (size_t) last * H * vd, H, lat, vd, 1, out, 0));
   const std::vector<float> one = down(out, (size_t) H * vd);
   CHECK(std::memcmp(one.data(), all.data() + (size_t) last * H * vd, (size_t) H * vd * sizeof(float)) == 0);
   std::printf("  the last token alone: the same bits as in the batch\n");
@@ -79,7 +78,7 @@ static void layer(int L) {
       CHECK(core_hy4_mla_attn(qa + (size_t) t0 * H * row, ring, slots, false, sinks, H, lat, rd, window, nullptr, nullptr, 0, 0,
                          scale, dpos + t0, m, o_lat + (size_t) t0 * H * lat, part, false, 0));
     }
-    CHECK(hy4_mla_out(o_lat, vb, gate, H, lat, vd, T, out, table, 0));
+    CHECK(hy4_mla_out(o_lat, vb, gate, H, lat, vd, T, out, 0));
     const std::vector<float> ringed = down(out, (size_t) T * H * vd);
     CHECK(std::memcmp(ringed.data(), all.data(), all.size() * sizeof(float)) == 0);
     CHECK(!core_hy4_mla_attn(qa, ring, window - 1, false, sinks, H, lat, rd, window, nullptr, nullptr, 0, 0, scale, dpos, 1, o_lat, part, false,
@@ -114,7 +113,7 @@ static void layer(int L) {
     const std::vector<float> od = down(o_lat, (size_t) T * H * lat);
     CHECK(std::memcmp(o8.data(), od.data(), o8.size() * sizeof(float)) == 0);
     CHECK(core_hy4_mla_attn(qa, c8, 0, true, sinks, H, lat, rd, window, nullptr, nullptr, 0, 0, scale, dpos, T, o_lat, part, false, 0));
-    CHECK(hy4_mla_out(o_lat, vb, gate, H, lat, vd, T, out, table, 0));
+    CHECK(hy4_mla_out(o_lat, vb, gate, H, lat, vd, T, out, 0));
     const std::vector<float> q8out = down(out, (size_t) T * H * vd);
     double worst = 0, top = 0;
     const std::vector<float>& ref = A(key("o_in").c_str());
@@ -129,7 +128,7 @@ static void layer(int L) {
       const void* c = k8 ? (const void*) c8 : (const void*) cache;
       CHECK(core_hy4_mla_attn(qa, c, 0, k8, sinks, H, lat, rd, window, nullptr, nullptr, 0, 0, scale, dpos, T, o_lat, part, true, 0));
       const std::vector<float> om = down(o_lat, (size_t) T * H * lat);
-      CHECK(hy4_mla_out(o_lat, vb, gate, H, lat, vd, T, out, table, 0));
+      CHECK(hy4_mla_out(o_lat, vb, gate, H, lat, vd, T, out, 0));
       const std::vector<float> mo = down(out, (size_t) T * H * vd);
       double w = 0;
       for (size_t i = 0; i < ref.size(); i++) w = std::fmax(w, std::fabs((double) mo[i] - ref[i]));

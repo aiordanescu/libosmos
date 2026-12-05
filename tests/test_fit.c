@@ -287,6 +287,16 @@ int main(void)
     printf("  wobble inversion (1.50 GiB): converged safely to %.2f GiB in %d builds\n", (double)budget / GIB,
            q.builds);
   }
+  /* speculative build refusal must not pollute caller err when fit_sized recovers */
+  {
+    Engine q = {16 * GIB, 8 * GIB, 2 * GIB, 40 * GIB, 30, 0, 0, 0, 0, 2, 0, INT64_MAX, 0};
+    char ferr[OSMOS_ERR] = "";
+    budget = 0;
+    assert(fit_sized(build, unbuild, &q, GIB, &budget, ferr) && q.live);
+    assert(ferr[0] == '\0');
+    unbuild(&q);
+    printf("  speculative refusal recovery: err stayed clean\n");
+  }
   printf("[test_fit] ok\n");
   return 0;
 }

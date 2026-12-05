@@ -127,7 +127,8 @@ extern "C" bool q4x_top_fast(const float* logits, uint32_t n, uint32_t rows, uin
   top_max_part_kernel<<<dim3(rows, kTopSplit), kThreads, 0, ss>>>(logits, n, stride, sc);
   if (!ok()) return false;
   top_max_merge_kernel<<<rows, kTopSplit, 0, ss>>>(sc, id, !p);
-  if (!ok() || !p) return ok();
+  if (!ok()) return false;
+  if (!p) return true;
   top_sum_part_kernel<<<dim3(rows, kTopSplit), kTopWave, 0, ss>>>(logits, n, stride, sc);
   if (!ok()) return false;
   top_sum_merge_kernel<<<rows, kTopThreads / 2, 0, ss>>>(sc, id, p);

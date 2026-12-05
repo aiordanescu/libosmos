@@ -10,6 +10,7 @@
 #include "osmos/gpu/state_parts.h"
 #include "osmos/gpu/kvfmt.h"
 #include "osmos/model/fnv.h"
+#include "osmos/run/gpu.h"
 #include "osmos/err.h"
 
 /* a sequence's state as one byte string (forward.h, seq_save): a header, then by position each layer's window rows
@@ -58,6 +59,14 @@ uint64_t forward_identity(const Forward *f)
 
 int32_t seq_position(const Seq *s) { return s ? s->pos : 0; }
 uint32_t seq_pages(const Seq *s) { return s ? s->kv.n_pages : 0; }
+
+bool seq_draft_ready(const Seq *s)
+{
+  if (!s || !s->dring || !s->dseeded)
+    return false;
+  const int32_t need_lo = s->pos > (int32_t)s->f->g->window ? s->pos - (int32_t)s->f->g->window : 0;
+  return s->dlo <= need_lo && s->dhi >= s->pos;
+}
 
 /* the positions a state keeps for a ring of a layer: from back (seq_rollback's depth and the window before it) */
 static int32_t ring_from(const Seq *s) { return s->pos - s->f->g->window - SEQ_MAX_BACK > 0 ? s->pos - s->f->g->window - SEQ_MAX_BACK : 0; }
@@ -143,7 +152,7 @@ bool seq_save_to(const Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
               {0}, s->dring && s->dseeded, (uint32_t)(s->hi - s->pos)};
   memcpy(h.last, s->last, sizeof h.last);
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, p), sink, ctx);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, p), sink, ctx, NULL);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -153,7 +162,7 @@ static void reset(Seq *s)
 {
   kv_pool_release(s->f->kv_pool, &s->kv);
   s->pos = 0, s->prompt_end = 0, s->staged = 0, s->dec_from = 0, s->n_last = 0, s->hi = 0, s->broken = false;
-  s->dseeded = false; /* (the drafter's rings kept, not their rows) */
+  s->dlo = 0, s->dhi = 0, s->dseeded = false; /* (the drafter's rings kept, not their rows) */
   memset(s->last, 0, sizeof s->last);
 }
 
@@ -193,6 +202,8 @@ bool seq_load_from(Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[
   /* (the drafter's rings the sequence's from its making: a state's rings read into them) */
   s->pos = h.pos;
   s->dseeded = h.has_dring; /* the rings the state's, or none (not read until drafter_seed) */
+  s->dhi = h.has_dring ? h.pos : 0;
+  s->dlo = h.has_dring && h.pos > (int32_t)f->g->window ? h.pos - (int32_t)f->g->window : 0;
   StatePart p[MAX_PARTS];
   const int n = parts(s, p);
   if (state_parts_bytes(sizeof h, p, n) != bytes)
@@ -201,11 +212,9 @@ bool seq_load_from(Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[
   kv_pool_trim(f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(f->kv_pool, &s->kv, (uint64_t)h.pos, NULL, &f->kv_full, err))
     return reset(s), false;
-  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx);
+  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx, NULL);
   if (why) /* (its rows already on the GPU: the reset makes them a fresh sequence's, rewritten before read) */
     return refuse(s, err, why);
-  if (hipDeviceSynchronize() != hipSuccess)
-    return refuse(s, err, "a GPU call failed (the page table upload)");
   /* a state saved part-way through its prompt (osmos-serve's points) loads with its prompt's end at its
      position: the next prompt's end told again (seq_prompt), nothing behind it to roll back into */
   s->prompt_end = h.prompt_end < h.pos ? h.prompt_end : h.pos;
@@ -253,7 +262,7 @@ bool seq_mark_save(const Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
     return osmos_fail(err, "no sequence, or a mark's room not its size");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its history past its position): no mark of it");
-  if (hipDeviceSynchronize() != hipSuccess)
+  if (!gpu_stream_drain(NULL))
     return osmos_fail(err, "a GPU call failed (before the mark's save)");
   Header h;
   memset(&h, 0, sizeof h);
@@ -285,7 +294,7 @@ bool seq_mark_load(Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
     return osmos_fail(err, "%s", bad);
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
-  if (hipDeviceSynchronize() != hipSuccess)
+  if (!gpu_stream_drain(NULL))
     return osmos_fail(err, "a GPU call failed (before the mark's load)");
   StatePart p[MAX_PARTS];
   if (state_parts_from_host(p, mark_parts(s, p), (const uint8_t *)in + sizeof h))
@@ -298,6 +307,8 @@ bool seq_mark_load(Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
   s->prompt_end = h.prompt_end < h.pos ? h.prompt_end : h.pos;
   s->dec_from = h.dec_from, s->n_last = h.n_last, s->staged = 0, s->hi = h.pos + (int32_t)h.ahead;
   s->dseeded = h.has_dring;
+  s->dhi = h.has_dring ? h.pos : 0;
+  s->dlo = h.has_dring && h.pos > (int32_t)f->g->window ? h.pos - (int32_t)f->g->window : 0;
   memcpy(s->last, h.last, sizeof s->last);
   s->broken = false;
   return true;

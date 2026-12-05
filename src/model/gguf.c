@@ -228,8 +228,9 @@ static bool open_file(Gguf *g, int file, const char *path, char *err, uint64_t *
 
 static Gguf *create(const char *path, bool siblings, char err[OSMOS_ERR])
 {
-  if (err)
-    err[0] = 0;
+  osmos_clear(err);
+  if (!path)
+    return osmos_fail(err, "no model path"), NULL;
   Gguf *g = calloc(1, sizeof *g);
   if (!g)
     return NULL;

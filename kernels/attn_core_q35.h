@@ -15,9 +15,13 @@
 #include "launch.h"
 #include "osmos/gpu/attn_core.h"
 extern "C" {
-#include "osmos/gpu/q35_ops.h"
+#include "osmos/gpu/attn_shape.h"
 #include "osmos/gpu/q4x_ops.h"
 }
+
+#define Q35_ATTN_DECODE_MAX 4
+#define Q35_ATTN_PARTS 512
+#define Q35_ATTN_GQA_MAX 8
 
 namespace attn_q35 {
 

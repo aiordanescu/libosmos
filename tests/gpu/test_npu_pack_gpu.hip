@@ -360,6 +360,33 @@ static void pack_dense_case(uint32_t n, uint32_t K, uint32_t m_tile) {
   (void) hipFree(dx), (void) hipFree(da);
 }
 
+static void pack_inf_clamp_case() {
+  // Inf / max-finite values whose carry would increment biased exponent past 255 must saturate at 255 (never wrap to 0).
+  const uint32_t K = 256;
+  std::vector<float> x(K, 0.0f);
+  x[0] = INFINITY;
+  x[8] = 3.402823466e+38f;  // FLT_MAX (biased exp 254, mantissa 1.9999999 -> carry to 255, must NOT wrap)
+  std::vector<int32_t> tok(NPU_TOKENS, -1);
+  tok[0] = 0;
+  float* dx = dev_of(x);
+  int32_t* dt = dev_of(tok);
+  uint8_t* da = nullptr;
+  CHECK(hipMalloc(&da, npu_a_bytes(K)) == hipSuccess);
+  CHECK(npu_pack_a(dx, K, dt, 1, da, nullptr) && hipDeviceSynchronize() == hipSuccess);
+  const std::vector<uint8_t> got = host_of(da, npu_a_bytes(K));
+  // kb=0 -> piece=0, sy=0, sx=0, i=0 -> offset 0; kb=1 -> sx=1, i=0 -> offset 8*9 = 72
+  CHECK(got[0] == 255 && got[8 * 9] == 255);
+  uint8_t* dd = nullptr;
+  const uint64_t dbytes = (uint64_t) 256 * K * 9 / 8;
+  CHECK(hipMalloc(&dd, dbytes) == hipSuccess);
+  CHECK(npu_pack_a_dense(dx, 1, K, 16, dd, nullptr) && hipDeviceSynchronize() == hipSuccess);
+  const std::vector<uint8_t> dgot = host_of(dd, dbytes);
+  // m=0, kb=0 -> offset 0; m=0, kb=1 -> i=1, r=0 -> offset 8*9 = 72
+  CHECK(dgot[0] == 255 && dgot[8 * 9] == 255);
+  std::printf("pack_inf_clamp: Inf/FLT_MAX exponent saturates at 255 (no wrap to 0)\n");
+  (void) hipFree(dx), (void) hipFree(dt), (void) hipFree(da), (void) hipFree(dd);
+}
+
 int main() {
   int n = 0;
   if (hipGetDeviceCount(&n) != hipSuccess || n == 0) return std::printf("no GPU: skipped\n"), 77;
@@ -369,6 +396,7 @@ int main() {
   pack16_case(640, 304, 2);  // whole 16-row tiles, as the slots are  // Qwen's down's, in K halves
   pack_dense_case(300, 2048, 16);  // LFM3 dense Q8_0 (1 full 256 + 44 partial padded!)
   pack_dense_case(256, 2048, 32);  // exact 1 slice
+  pack_inf_clamp_case();
   copy_tail_case(640, true);
   copy_tail_case(2560, false);
   copy_tail_case(13, true);

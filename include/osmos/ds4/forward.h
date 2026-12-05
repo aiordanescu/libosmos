@@ -73,6 +73,7 @@ int32_t seq_position(const Seq *s);
 uint32_t seq_pages(const Seq *s);
 uint64_t forward_identity(const Forward *f);
 uint64_t seq_state_bytes(const Seq *s);
+bool seq_draft_ready(const Seq *s);
 bool seq_save_to(const Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR]);
 bool seq_load_from(Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
 uint64_t seq_mark_bytes(const Seq *s);

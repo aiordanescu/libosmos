@@ -20,6 +20,8 @@ _Static_assert(OSMOS_ERR == OSMOS_ERR && LFM3_MAX_LAYERS <= GGUF_META_LIST_MAX, 
 
 bool lfm3_geometry(const Gguf *model, Lfm3Geometry *g, char err[OSMOS_ERR])
 {
+  if (!model || !g)
+    return osmos_fail(err, "%s: no model or geometry", ARCH);
   GgufMeta m = {model, err, NULL, 0};
   memset(g, 0, sizeof *g);
   int ctx = 0;
@@ -123,6 +125,8 @@ static bool rope_pairs(Find *f, const GgufTensor *t, int *pairs)
 
 Lfm3Weights *lfm3_weights_create(const Gguf *model, char err[OSMOS_ERR])
 {
+  if (!model)
+    return osmos_fail(err, "%s: no model", ARCH), NULL;
   Lfm3Weights *w = calloc(1, sizeof *w);
   if (!w)
     return osmos_fail(err, "%s: %s", ARCH, "out of memory"), NULL;

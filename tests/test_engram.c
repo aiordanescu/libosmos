@@ -124,6 +124,13 @@ static void test_own(void)
 int main(void)
 {
   printf("[test_engram] start\n");
+  {
+    Gguf empty = {0};
+    uint64_t rows[1] = {16};
+    const EngramShape bad = {.model = &empty, .arch = "x", .rows = rows, .n_layers = 1, .ngram = 2, .heads = 1};
+    assert(engram_create_shape(&bad, NULL) == NULL); /* NULL err allowed (osmos/err.h) */
+    assert(engram_create(NULL, NULL, NULL) == NULL);
+  }
   test_own();
   char p[512], err[OSMOS_ERR], werr[OSMOS_ERR], eerr[OSMOS_ERR] = "";
   const char *home = getenv("HOME");

@@ -98,7 +98,7 @@ static bool lay_out(Resident *r, char *err)
 
 Resident *resident_create(const PoolUnit *units, size_t n_units, Slots slots, int threads, char err[OSMOS_ERR])
 {
-  err[0] = 0;
+  osmos_clear(err);
   Resident *r = calloc(1, sizeof *r);
   if (!r)
     return osmos_fail(err, "out of memory"), NULL;

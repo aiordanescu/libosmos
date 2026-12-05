@@ -46,6 +46,8 @@ static bool uint_of(const Json *j, uint64_t *v)
 Gguf *st_create(const char *path, char err[OSMOS_ERR])
 {
   osmos_clear(err);
+  if (!path)
+    return osmos_fail(err, "no safetensors path"), NULL;
   Gguf *g = calloc(1, sizeof *g);
   if (!g || !(g->paths = calloc(1, sizeof *g->paths)) || !(g->sizes = calloc(1, sizeof *g->sizes)) ||
       !(g->paths[0] = strdup(path)))

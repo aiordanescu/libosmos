@@ -180,7 +180,7 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
      uses its count) */
   const GpuWant want[] = {
       {&f->h, n * hc * D * F}, {&f->xn, n * D * F}, {&f->y, n * D * F}, {&f->post, n * hc * F}, {&f->hcs, hy4_hc_scratch((uint32_t)n) * F},
-      {&f->table, hy4_mla_table_bytes((uint32_t)n, (uint32_t)H)}, {&f->attn_part, mla_scratch(f, (uint32_t)H)},
+      {&f->attn_part, mla_scratch(f, (uint32_t)H)},
       {&f->qr, n * g->q_lora * F}, {&f->qres, n * g->q_lora * F}, {&f->q, n * H * qk * F}, {&f->kva, n * row * F},
       {&f->gt, n * H * g->v_dim * F}, {&f->qa, n * H * row * F}, {&f->olat, n * H * g->kv_lora * F},
       {&f->ao, n * H * g->v_dim * F}, {&f->out, n * D * F}, {&f->ixk, n * g->ix_dim * F}, {&f->ixkn, n * g->ix_dim * F},
@@ -204,6 +204,12 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
     wide = D;
   if (ffe * (uint64_t)g->n_shexp > wide)
     wide = ffe * (uint64_t)g->n_shexp;
+  if ((uint64_t)g->q_lora > wide)
+    wide = (uint64_t)g->q_lora;
+  if (L > wide)
+    wide = L;
+  if (eg_in > wide)
+    wide = eg_in;
   const uint64_t ecap = hy4_read_entries(n, g), scap = hy4_read_slots(n, g);
   const uint64_t xe = L > ffe ? L : ffe;
   /* compact MoE staging capacity: covers prefill (GPU q4x_expert_tiles or host route) and decode */

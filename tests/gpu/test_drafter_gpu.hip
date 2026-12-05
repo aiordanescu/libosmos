@@ -156,11 +156,11 @@ int main() {
   };
   both("default", true);
   // a prompt whose step's last sub-batch is shorter than the drafter's window (FWD_MAX_BATCH + 77 tokens: sub-batches
-  // of 2,048 and 77, the seed's 127 positions across both - a tool result continuing a cached conversation, rig's
+  // of 2,048 and 77, the seed's 128 positions across both - a tool result continuing a cached conversation, rig's
   // 2026-11-16 fault "a position the last step did not tap"): seeded, and its first drafts the bits of the same
   // prompt read as two steps of one sub-batch each (1,995 + 130)
   {
-    constexpr int kLong = 2048 + 77, kWin = 127;
+    constexpr int kLong = 2048 + 77, kWin = 128;
     std::vector<int32_t> lid(kLong);
     FILE* lf = std::fopen((home + "/bench/osmos-prompts/calib16k.txt").c_str(), "r");
     CHECK(lf);

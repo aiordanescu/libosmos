@@ -98,17 +98,11 @@ static uint64_t dim(const Q4xDflashGeometry *g, Dim d)
 static const GgufTensor *claim(const Gguf *g, bool *taken, const Q4xDflashGeometry *geo, const Role *r, const char *name,
                                char *err)
 {
-  const GgufTensor *t = gguf_tensor(g, name);
-  if (!t)
-    return osmos_fail(err, "%s: %s", name, "missing"), NULL;
   uint64_t want[3];
   int n = 0;
   for (; n < 3 && r->dims[n] != D_NONE; n++)
     want[n] = dim(geo, r->dims[n]);
-  if (!gguf_check_tensor(t, name, want, n, -1, NULL, r->path, 1ull << T_F32, err))
-    return NULL;
-  taken[t - g->tensors] = true;
-  return t;
+  return gguf_claim_tensor(g, taken, name, want, n, r->path, 1ull << T_F32, err);
 }
 
 /* an integer key in lo .. hi, else `why` */
@@ -280,9 +274,7 @@ Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, c
     }
   if (ok && sp && d->conf_proj->type != QTYPE_BF16 && d->conf_proj->type != QTYPE_F32) /* (read at a value's offset) */
     ok = osmos_fail(err, "%s: %s", "conf_proj.weight", "not BF16 or F32 (the confidence head's dots read it by value)");
-  for (size_t i = 0; ok && i < g->n_tensors; i++)
-    if (!taken[i])
-      ok = osmos_fail(err, "%s: %s", g->tensors[i].name, "a tensor no role of the drafter takes");
+  ok = ok && gguf_check_unclaimed(g, taken, NULL, NULL, "a tensor no role of the drafter takes", err);
   free(taken);
   if (!ok)
     return free(d), NULL;

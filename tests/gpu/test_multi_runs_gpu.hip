@@ -1057,7 +1057,6 @@ static void test_hy4_runs() {
     std::vector<float> freqs(RD / 2);
     for (uint32_t i = 0; i < RD / 2; i++) freqs[i] = 1.0f / std::pow(10000.0f, (float) (2 * i) / (float) RD);
     float* dfreqs = dev_up(freqs);
-    void* dtab = dev_zero<uint8_t>(hy4_mla_table_bytes(13, H));
 
     for (uint32_t nt : {1u, 2u, 5u, 8u, 13u}) {
       std::vector<float> q((size_t) nt * H * QK), olat((size_t) nt * H * LAT), gt((size_t) nt * H * VD);
@@ -1072,12 +1071,12 @@ static void test_hy4_runs() {
       float *ao_ref = dev_zero<float>((size_t) nt * H * VD), *ao_got = dev_zero<float>((size_t) nt * H * VD);
       for (uint32_t t = 0; t < nt; t++) {
         CHECK(hy4_mla_q(dq + (size_t) t * H * QK, dkb, H, NOPE, LAT, RD, dfreqs, dpos + t, 1,
-                        qa_ref + (size_t) t * H * ROW, dtab, nullptr));
+                        qa_ref + (size_t) t * H * ROW, nullptr));
         CHECK(hy4_mla_out(dolat + (size_t) t * H * LAT, dvb, dgt + (size_t) t * H * VD, H, LAT, VD, 1,
-                          ao_ref + (size_t) t * H * VD, dtab, nullptr));
+                          ao_ref + (size_t) t * H * VD, nullptr));
       }
-      CHECK(hy4_mla_q(dq, dkb, H, NOPE, LAT, RD, dfreqs, dpos, nt, qa_got, dtab, nullptr));
-      CHECK(hy4_mla_out(dolat, dvb, dgt, H, LAT, VD, nt, ao_got, dtab, nullptr));
+      CHECK(hy4_mla_q(dq, dkb, H, NOPE, LAT, RD, dfreqs, dpos, nt, qa_got, nullptr));
+      CHECK(hy4_mla_out(dolat, dvb, dgt, H, LAT, VD, nt, ao_got, nullptr));
       CHECK(std::memcmp(dev_down(qa_ref, (size_t) nt * H * ROW).data(), dev_down(qa_got, (size_t) nt * H * ROW).data(),
                         (size_t) nt * H * ROW * 4) == 0);
       CHECK(std::memcmp(dev_down(ao_ref, (size_t) nt * H * VD).data(), dev_down(ao_got, (size_t) nt * H * VD).data(),
@@ -1085,7 +1084,7 @@ static void test_hy4_runs() {
       (void) hipFree(dq), (void) hipFree(dolat), (void) hipFree(dgt), (void) hipFree(dpos);
       (void) hipFree(qa_ref), (void) hipFree(qa_got), (void) hipFree(ao_ref), (void) hipFree(ao_got);
     }
-    (void) hipFree(dkb), (void) hipFree(dvb), (void) hipFree(dfreqs), (void) hipFree(dtab);
+    (void) hipFree(dkb), (void) hipFree(dvb), (void) hipFree(dfreqs);
   }
 
   // 2) hy4_mla_kv_runs (Q8 & F32, full & ring)

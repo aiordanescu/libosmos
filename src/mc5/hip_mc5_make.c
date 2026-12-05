@@ -41,7 +41,6 @@ static bool not_resident(const GgufTensor *t, void *arg) { return routed_expert(
 bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err)
 {
   const Mc5Weights *w = f->w;
-  const Gguf *m = w->model;
   const uint32_t E = (uint32_t)w->geo.n_experts, D0 = (uint32_t)w->geo.n_dense, ML = (uint32_t)w->geo.n_layers - D0;
   ExpertTensors t[MC5_MAX_LAYERS];
   for (uint32_t l = 0; l < ML; l++)
@@ -49,36 +48,9 @@ bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err)
     const Mc5Layer *L = &w->layer[D0 + l];
     t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false};
   }
-  const size_t n = (size_t)ML * E;
-  PoolUnit *units = calloc(n, sizeof *units);
-  uint32_t *order = experts_order(ML, E, NULL, false);
-  bool ok = units && order && (f->xfds = malloc((size_t)m->n_files * sizeof *f->xfds));
-  for (int i = 0; ok && i < m->n_files; i++)
-    f->xfds[i] = -1;
-  for (int i = 0; ok && i < m->n_files; i++)
-    ok = (f->xfds[i] = open(m->paths[i], O_RDONLY | O_DIRECT)) >= 0;
-  ok = (ok && expert_units(t, ML, E, f->xfds, units, n) == n) ||
-       osmos_fail(err, "out of memory, a model file not opened O_DIRECT, or the experts not n_experts equal slices");
-  ExpertsPlan plan;
-  char merr[OSMOS_ERR] = "";
-  ok = ok && (experts_plan(units, ML, E, order, 0, budget, f->fixed_bytes, ARENA_GRAIN, &plan) ||
-              osmos_fail(err, "the experts' plan refused"));
-  ok = ok && (experts_create(f->ledger, units, ML, E, order, &plan, ARENA_GRAIN, MC5_EXPERT_READERS, experts_host_copy,
-                             NULL, 0, true, &f->ex, merr) ||
-              osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused"));
-  if (ok)
-    f->pinned_bytes = host_slots_bytes(f->ex.slots) + host_slots_bytes(f->ex.stream);
-  if (ok && (f->whole = membrane_whole(f->ex.mem)))
-  {
-    const void **tab = experts_ready_tab(f->ex.mem, ML, E, 3);
-    ok = (tab && mc5_alloc(&f->bufs, &f->exp_tab, n * 3 * sizeof *tab) &&
-          hipMemcpy(f->exp_tab, tab, n * 3 * sizeof *tab, hipMemcpyHostToDevice) == hipSuccess) ||
-         osmos_fail(err, "the experts' address table not made");
-    f->h_tab = tab;
-  }
-  ok = ok && ((f->h_ex = malloc(E * sizeof *f->h_ex)) || osmos_fail(err, "out of memory"));
-  free(units), free(order);
-  return ok;
+  const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, MC5_EXPERT_READERS, f->ledger, &f->bufs,
+                          &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex};
+  return experts_setup_tensors(&s, err);
 }
 
 void mc5_forward_destroy(Mc5Forward *f)

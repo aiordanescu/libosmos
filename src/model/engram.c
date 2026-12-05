@@ -125,7 +125,7 @@ static Engram *finish(Engram *e, bool ok, uint64_t covered, int32_t pad, const u
       e->map[i] = (int32_t)e->pad;
     ok = check(e, rows, err);
   }
-  else if (!err[0])
+  else if (!err || !err[0])
     fail(err, "a table could not be read");
   if (!ok)
   {

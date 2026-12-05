@@ -33,14 +33,14 @@ static inline StatePart state_part_paged(void *dev, uint64_t bytes, const int32_
 /* the string's bytes: the header, the parts, the sum */
 uint64_t state_parts_bytes(uint64_t head_bytes, const StatePart *p, int n);
 /* the header, the parts (each through a STATE_CHUNK host bounce), the sum, to the sink: NULL, or which step failed.
-   the device's writes to the parts done first (hipDeviceSynchronize) */
+   drains stream first so pending writes to the parts are visible */
 const char *state_parts_save(const void *head, uint64_t head_bytes, const StatePart *p, int n, StateSink sink,
-                             void *ctx);
+                             void *ctx, void *stream);
 /* the parts and the sum from the source, after the caller read and checked its header (head: those bytes, the sum's
    start): NULL, or which step failed - a source or copy, or the sum not the bytes' (the parts then part written: the
-   caller empties the sequence) */
+   caller empties the sequence). drains stream first so the state is not still being read */
 const char *state_parts_load(const void *head, uint64_t head_bytes, const StatePart *p, int n, StateSource src,
-                             void *ctx);
+                             void *ctx, void *stream);
 /* a mark: the parts copied whole into (out) or from (in) a host buffer, in order (a part of no bytes skipped) - NULL,
    or the failed copy. its header and any sum the caller's */
 const char *state_parts_to_host(const StatePart *p, int n, uint8_t *out);

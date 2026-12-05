@@ -26,10 +26,8 @@ Mc5Seq *mc5_seq_create(Mc5Forward *f, char err[OSMOS_ERR])
     return osmos_fail(err, "out of memory"), NULL;
   s->f = f, s->bufs.ledger = f->ledger;
   const uint32_t pages = kv_pages_for(f->max_ctx, KV_PAGE_TOKENS);
-  bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, pages ? pages : 1u);
-  const uint64_t ring = f->df ? (uint64_t)f->df_ring * f->df->geo.n_kv_heads * f->df->geo.head_dim * F : 0;
-  for (int l = 0; ok && f->df && l < f->df->geo.n_layers; l++) /* the drafter's rings (its context's keys, values) */
-    ok = mc5_alloc(&s->bufs, &s->dk[l], ring) && mc5_alloc(&s->bufs, &s->dv[l], ring);
+  bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, pages ? pages : 1u) &&
+            df_rings_alloc(&s->bufs, f->ledger, f->df ? &f->df->geo : NULL, f->df_ring, s->dk, s->dv);
   if (!ok)
     return mc5_seq_destroy(s), osmos_fail(err, "GPU memory refused (a sequence's state)"), NULL;
   return s;
@@ -64,8 +62,7 @@ bool mc5_seq_rollback(Mc5Seq *s, uint32_t n)
     return false;
   s->pos -= (int32_t)n, s->back -= n;
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
-  if (s->df_pos > s->pos) /* the drafter's context past the position dropped (its rows written again when fed) */
-    s->df_pos = s->pos, s->df_lo = s->df_lo < s->df_pos ? s->df_lo : s->df_pos;
+  df_cursor_rollback(&s->df_lo, &s->df_pos, s->pos);
   return true;
 }
 
@@ -123,7 +120,7 @@ bool mc5_seq_save_to(const Mc5Seq *s, StateSink sink, void *ctx, char err[OSMOS_
     return osmos_fail(err, "a sequence after a failed step: load it, or make another");
   Header h = {STATE_MAGIC, STATE_VERSION, mc5_identity(s->f), s->pos, 0};
   StatePart p[2 * MC5_MAX_LAYERS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx, (void *)s->f->st);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -151,10 +148,8 @@ bool mc5_seq_load_from(Mc5Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
     return (void)mc5_seq_reset(s, NULL), false;
-  if (!gpu_stream_drain((void *)s->f->st))
-    return refuse(s, err, "a GPU call failed (the page table upload)");
   const int m = parts(s, h.pos, p); /* (the pages now reserved: their addresses the parts') */
-  const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx);
+  const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx, (void *)s->f->st);
   if (why)
     return refuse(s, err, why);
   s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->broken = false;

@@ -50,7 +50,7 @@ __global__ void pack_kernel(const T* x, uint32_t K, const int32_t* rows, uint32_
       q[j] = (int32_t) rintf(ldexpf(v[j], 133 - (int) e));
       carry |= q[j] > 127;
     }
-    if (!carry) break;
+    if (!carry || e >= 255u) break;
     e++;
   }
   const uint32_t s = kb / 32, kq = kb % 32 / 16, sx = kb % 16, h = m / 64, sy = m % 64 / 8, i = m % 8;
@@ -191,7 +191,7 @@ __global__ void pack_dense_kernel(const float* __restrict__ x, uint32_t n, uint3
       q[j] = (int32_t) rintf(ldexpf(v[j], 133 - (int) e));
       carry |= q[j] > 127;
     }
-    if (!carry) break;
+    if (!carry || e >= 255u) break;
     e++;
   }
   const uint32_t slice = m / 256u, mr = m % 256u;

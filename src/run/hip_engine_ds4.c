@@ -168,35 +168,11 @@ static void e_kept(const void *p, KeptView *k) { forward_kept_view(((const Eng *
 
 static uint32_t e_block(const void *p) { return ((const Eng *)p)->d ? DRAFTER_BLOCK : 0; }
 static bool e_whole(const void *p) { return forward_whole(((const Eng *)p)->f); }
+static bool e_kv_full(const void *p) { return forward_kv_full(((const Eng *)p)->f); }
 
-static void *s_create(void *p, char err[OSMOS_ERR]) { return seq_create(((Eng *)p)->f, err); }
-static void s_destroy(void *s) { seq_destroy(s); }
-static bool s_reset(void *s, char err[OSMOS_ERR]) { return seq_reset(s, err); }
-static bool s_prompt(void *s, uint32_t end) { return seq_prompt(s, end); }
-static bool s_rollback(void *s, uint32_t n) { return seq_rollback(s, n); }
-static uint32_t s_reach(const void *s) { return seq_reach(s); }
-static int32_t s_position(const void *s) { return seq_position(s); }
-static uint64_t s_state_bytes(const void *s) { return seq_state_bytes(s); }
+OSMOS_SEQ_WRAPPERS(seq_, seq_reset)
 
-static bool s_save_to(const void *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
-{
-  return seq_save_to(s, sink, ctx, err);
-}
-
-static bool s_load_from(void *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
-{
-  return seq_load_from(s, bytes, src, ctx, err);
-}
-
-static uint64_t s_mark_bytes(const void *s) { return seq_mark_bytes(s); }
-static bool s_mark_save(const void *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
-{
-  return seq_mark_save(s, out, bytes, err);
-}
-static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
-{
-  return seq_mark_load(s, in, bytes, err);
-}
+static bool s_draft_ready(const void *s) { return seq_draft_ready(s); }
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
@@ -224,9 +200,6 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   return true;
 }
 
-static bool e_kv_full(const void *p) { return forward_kv_full(((const Eng *)p)->f); }
-static uint32_t s_pages(const void *s) { return seq_pages(s); }
-
 const OsmosFamily osmos_ds4 = {
     "deepseek41",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU, /* its options (engine_impl.h) */
@@ -241,4 +214,5 @@ const OsmosFamily osmos_ds4 = {
     e_kv_full,
     s_pages,
     NULL,
+    s_draft_ready,
 };
