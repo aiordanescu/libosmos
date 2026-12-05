@@ -54,7 +54,16 @@ containers all passed.
     accepted 68 of 103 drafts vs 92 of 158, decode `+7.7%`; now 92 of 158 as in 0.24.1) (`tests/test_serve_conv.c`).
   - Raises the slot `.meta` magic to `SUBSLOT2` (`include/osmos/serve/slots.h`), so 0.24's kept conversations (a
     decode's state among them, saved when `prompt.n == 0`) are removed at start rather than read as a prompt's, and
-    `ds4`'s `SEQ_STATE_VERSION` to 4 for `has_dring`'s new meaning (`tests/test_slots.c`).
+    `ds4`'s `SEQ_STATE_VERSION` to 4 for `has_dring`'s new meaning (`tests/test_slots.c`); `hip_ds4_seq.c` (`parts`,
+    `seq_save_to`, `seq_mark_save`) gates `has_dring` on `seq_draft_ready(s)` so advancing unseeded after a seeded turn
+    cannot save stale drafter rings (`tests/gpu/test_seqstate_gpu.hip`).
+  - **Multi-turn & SSD-slot verification (`performance`, 0 hash diffs):** `session_bench --fast --plain --against`
+    (`qwen4-35b-a3b` 17.2 s / 64.5 tok/s, `minicpm5` 15.4 s / 66.9 tok/s, `hy4-flash` 38.1 s / 35.7 tok/s,
+    `osmos-evo-1017` 72.6 s / 41.5 tok/s: 32/32 `drafted == plain` and exact vs prior baselines); 4×8 `agent_bench`
+    (`minicpm5` 112.2 s, `qwen4-35b-a3b` 131.1 s vs 146.2 s in `0.24.0` — 32/32 exact vs `v0.24.0`, `osmos-evo-1017`
+    464.7 s); `throughput_bench` with `SUBSLOT2` SSD slots (`qwen4-35b-a3b` `1/2/4/8` drafted 73.1 / 96.4 / 113.6 /
+    135.6 tok/s, plain 44.2 / 68.4 / 87.3 / 108.8 tok/s, S=8 wall 135.9 s vs 148.2 s in `0.24.0`; `minicpm5` 108.6 /
+    138.8 tok/s; `osmos-evo-1017` 32.9 / 33.4 tok/s at 84% S=4 acceptance — every turn `drafted == plain`).
   - Makes `q4x_mtp_seed_all` idempotent under per-lane fallback retries (validates all lanes before mutating, treats
     already-seeded `(pend_pos == to - 1 && mtp_own >= to)` as a no-op, resets `pend_pos = -1` on copy failure).
   - Fixes `sample_wait()` 100% CPU busy-spin during sampled prefills on `q4x`, `ink2`, `hy4`, `lfm3`, and `mc5` by

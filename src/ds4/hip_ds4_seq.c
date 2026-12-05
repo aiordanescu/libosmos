@@ -129,7 +129,7 @@ static int parts(const Seq *s, StatePart *p)
       add_part(p, &n, (uint8_t *)s->pend_sc[l], hd * F, pend, pf, (uint64_t)s->pos - pf);
     }
   }
-  if (s->dring && s->dseeded) /* (rings not this sequence's: not its state) */
+  if (seq_draft_ready(s)) /* (rings not covering [max(0, pos-W), pos): not saved) */
     add_part(p, &n, s->dring, kv_row_bytes(KV_FP8, (uint32_t)hd), 0, 0, (uint64_t)DRAFTER_BLOCKS * g->window);
   return n;
 }
@@ -149,7 +149,7 @@ bool seq_save_to(const Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its history past its position): no save of it");
   Header h = {STATE_MAGIC, SEQ_STATE_VERSION, forward_identity(s->f), s->pos, s->prompt_end, s->dec_from, s->n_last,
-              {0}, s->dring && s->dseeded, (uint32_t)(s->hi - s->pos)};
+              {0}, seq_draft_ready(s), (uint32_t)(s->hi - s->pos)};
   memcpy(h.last, s->last, sizeof h.last);
   StatePart p[MAX_PARTS];
   const char *why = state_parts_save(&h, sizeof h, p, parts(s, p), sink, ctx, NULL);
@@ -269,7 +269,7 @@ bool seq_mark_save(const Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
   h.magic = MARK_MAGIC, h.version = SEQ_STATE_VERSION, h.identity = forward_identity(s->f);
   h.pos = s->pos, h.prompt_end = s->prompt_end, h.dec_from = s->dec_from, h.n_last = s->n_last;
   memcpy(h.last, s->last, sizeof h.last);
-  h.has_dring = s->dring && s->dseeded;
+  h.has_dring = seq_draft_ready(s);
   h.ahead = (uint32_t)(s->hi - s->pos);
   memcpy(out, &h, sizeof h);
   StatePart p[MAX_PARTS];

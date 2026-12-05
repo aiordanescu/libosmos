@@ -8374,8 +8374,15 @@ changed on valid inputs; the bar is bit-exact hashes against `v0.24.1` and zero 
   turn's seeded tokens (`df_cursor_advance` handles gaps/reloads). exposing `oseq_draft_ready()` on `OsmosFamily`
   (implemented by `ds4`, `true` by default) and checking it in `tools/serve/round.c:lanes_of` lets `spec=0` turns save
   and reload `Slots` everywhere while preventing uninitialized ring reads on `ds4` until `W` contiguous tokens are
-  seeded. verified with `slot_test.py` + `slot_test.py --ram-gb 0` on `minicpm5` and a live `osmos-evo` (`ds4`)
-  `spec=0 -> Slots -> spec=1` test (`reused=255/255`, `drafted=39`, `accepted=28`, bit-exact `bc52b6f6cc889c2b`).
+  seeded. `conv.c:read_piece` reaches back `window + 1` so both `mark` and the prompt point at `n - 1` hold a full
+  `W`-row ring (without it, a follow-up turn adding `< 128` tokens reloaded `has_dring = 0` and waited to refill `W`:
+  `68/103` vs `92/158` accepted/drafted on `osmos-evo`, fixed in `test_serve_conv` case 9). `hip_ds4_seq.c` (`parts`,
+  `seq_save_to`, `seq_mark_save`) gates `has_dring` on `seq_draft_ready(s)` rather than `s->dseeded` alone so a
+  `spec=1 -> spec=0` sequence stepping unseeded cannot save stale rings (`SEQ_STATE_VERSION` raised to 4; regression
+  guard in `test_seqstate_gpu`). `SLOTS_META_MAGIC` raised to `SUBSLOT2` so 0.24's slots (potentially saved with
+  decoded math when `prompt.n == 0`) are evicted cleanly on startup (`test_slots`). verified with `slot_test.py` +
+  `slot_test.py --ram-gb 0` on `minicpm5` and a live `osmos-evo` (`ds4`) `spec=0 -> Slots -> spec=1` test
+  (`reused=255/255`, `drafted=39`, `accepted=28`, bit-exact `bc52b6f6cc889c2b`).
 
 **0-ULP binary, VRAM, and build cuts:**
 - `kernels/q8.h` / `kernels/q8.hip`: `LO` was only checked once at block entry before the inner loop; passing runtime
@@ -8390,7 +8397,14 @@ changed on valid inputs; the bar is bit-exact hashes against `v0.24.1` and zero 
   pure KFD TTM eviction jitter at 115 GiB pressure, zero engine regression.
 
 **checked (2026-12-05, `performance`):** `decode_bench --against` `v0.24.1` on all seven packs plus Qwen4 standalone
-MTP, `osmos1.7b --lsa`, and 32K prompts on Qwen4 / Qwen3.8 / MiniCPM5 (**13/13** bit-exact); full 120-binary HIP GPU
-suite (0 failed, plus 15/15 affected kernel tests after `grid_y` fix); all 7 live `osmos-serve` integration tests;
-53 host tests, 165/165 API tests, 82/82 installer tests; ASan+UBSan, TSan, `ubuntu:24.04` (`gcc 13.3`) and
-`rocm/dev-ubuntu-24.04:7.2` `gpu-build` in podman.
+MTP, `osmos1.7b --lsa`, and 32K prompts on Qwen4 / Qwen3.8 / MiniCPM5 (**13/13** bit-exact); `session_bench --fast
+--plain --against` on `qwen4-35b-a3b` (`17.2 s`, `64.5 / 44.2 tok/s`), `minicpm5` (`15.4 s`, `66.9 / 58.1`),
+`hy4-flash` (`38.1 s`, `35.7 / 18.2`), `osmos-evo-1017` (`72.6 s`, `41.5 / 18.1`) — **32/32** `drafted == plain` and
+exact vs prior baselines; 4×8 `agent_bench` (`minicpm5` `112.2 s` / `135.0 s`, `qwen4-35b-a3b` `131.1 s` / `149.0 s`,
+32/32 exact vs `v0.24.0`, `osmos-evo-1017` `464.7 s`); `throughput_bench` with `SUBSLOT2` SSD slots (`qwen4-35b-a3b`
+`1,2,4,8` S=8 wall `135.9 s` drafted / `157.5 s` plain, `73.1 / 96.4 / 113.6 / 135.6` drafted, `44.2 / 68.4 / 87.3 /
+108.8` plain; `minicpm5` `1,4` `108.6 / 138.8` drafted, `62.2 / 103.1` plain; `osmos-evo-1017` `1,4` `32.9 / 33.4`
+drafted @ 84% S=4 acc, `18.2 / 26.9` plain — 100% `drafted == plain`); full 120-binary HIP GPU suite (0 failed, plus 15/15 affected kernel tests after
+`grid_y` fix and `test_seqstate_gpu` stale-ring guard); all 7 live `osmos-serve` integration tests; 53 host tests,
+165/165 API tests, 82/82 installer tests; ASan+UBSan, TSan, `ubuntu:24.04` (`gcc 13.3`) and `rocm/dev-ubuntu-24.04:7.2`
+`gpu-build` in podman.
