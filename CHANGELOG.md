@@ -11,22 +11,30 @@ math, jasontitus's [dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-ev
   `"loop": {"dir", "passes", "cd", "cd_ref"}`. `OsmosOptions` `loop`, `loop_passes`, `loop_cd`, `loop_cd_first`
   (`OSMOS_TAKES_LOOP`: DeepSeek's alone); `ForwardOptions.loop` (`Ds4LoopOptions`).
 - **The adapter (`include/osmos/ds4/loop.h`; `src/ds4/loop.c` the config files, `loop_map.c` the tensors):**
-  `sushi-dsv41-loop-v1` read and checked whole - every tensor one role (488 of 488 on each published checkpoint), shapes
-  from the model's geometry, the core refused where a pass could not repeat it.
+  `sushi-dsv41-loop-v1` read and checked whole - every tensor one role (488 of 488 on the r5a checkpoints, 428 of 428
+  on v41-000060, whose coda adapts layers 36-37 alone), shapes from the model's geometry, the core refused where a pass
+  could not repeat it; `delta_rms_match: true` and a `coda_lora_layers` that is not the coda's count refused by name.
 - **The ops (`include/osmos/gpu/ds4_loop_ops.h`, `kernels/ds4_loop.hip`):** WorkspaceEntry, LoopCD-Hidden and the
   low-rank delta (F32 rows or wo_a's tiled x16, grouped), each a row's sums in a fixed order.
 - **The forward (`src/ds4/hip_ds4_loop.c`, `hip_ds4_step.c`, `hip_ds4_attn.c`, `hip_ds4_ffn.c`, `hip_ds4_guess.c`,
   `hip_ds4_seq.c`):** a step's loop over visits; the next layer `f->next` and the window ring `f->ring` (the old values
   without a loop); a pass's own window rings saved and loaded with a sequence's state; the loop in its identity.
-- **The installer:** `osmos_install.py osmos-evo-1017 --loop [r5a-000300|r5a-000250] [--loop-passes T] [--loop-cd w]`
-  fetches the adapter (~141 MB, pinned by commit and SHA-256 in `packs.json`'s `loops`), lays it out under
-  `<pack>/loop/` and writes osmos.json's `loop`. Default `r5a-000300`, T 2, LoopCD off: on osmos-evo-1017 it is
-  coherent and answered the one reasoning prompt measured with 24% fewer tokens than T = 1 (2,271 against 2,981, the
-  same answer); the card's `r5a-000250` with omega 0.3 (tuned for sushi's STQ packs) degrades into word salad here
-  (DESIGN.md, "stage 2"). Not measured: speed, evals, the fingerprint tests on this code.
-- **Tests:** `tests/test_ds4_loop.c` (a small synthetic adapter mapped whole, 22 ways broken refused by name, the
-  visit order, the real checkpoints when present); `tests/gpu/test_ds4_loop_gpu.hip` (each op against `math_ops.py`
-  on the CPU at the adapter's weights, kExactRel; mutations fail; batch, in-place and zero-gate bits).
+- **The installer:** `osmos_install.py osmos-evo-1017 --loop [v41-000060|r5a-000300|r5a-000250] [--loop-passes T]
+  [--loop-cd w]` fetches the adapter (~126 MB; an r5a checkpoint ~141 MB; pinned by commit and SHA-256 in
+  `packs.json`'s `loops`), lays it out under `<pack>/loop/` and writes osmos.json's `loop`. Default `v41-000060`, T 2,
+  LoopCD off: the adapter's newer checkpoint, its coda LoRAs on layers 36-37 alone (38-39 the stock layers). It
+  replaces `r5a-000300` as the default because on osmos-evo-1017 r5a-000300's reasoning sometimes never closes on a
+  casual first turn under an agent's system prompt: on the published repro request, seeds 1-15, r5a-000300 ran 1 to
+  the 4,000-token limit with no answer and 1 to 2,717 tokens; v41-000060 closed all 15 in 10-82 tokens (DESIGN.md,
+  "v41-000060 and the reasoning that never closes"; the live agent session was not run again). `r5a-000300` (T 2,
+  LoopCD off) stays on request: coherent on osmos-evo-1017, and it answered the one reasoning prompt measured with 24%
+  fewer tokens than T = 1 (2,271 against 2,981, the same answer); the card's `r5a-000250` with omega 0.3 (tuned for
+  sushi's STQ packs) degrades into word salad here (DESIGN.md, "stage 2"). Not measured: speed by the protocol,
+  evals, the fingerprint tests on this code.
+- **Tests:** `tests/test_ds4_loop.c` (a small synthetic adapter mapped whole, one with a shorter coda, 26 ways broken
+  refused by name, the visit order, the real checkpoints when present - each one's adapters on the coda layers its own
+  loop.json lists); `tests/gpu/test_ds4_loop_gpu.hip` (each op against `math_ops.py` on the CPU at the adapter's
+  weights, kExactRel; mutations fail; batch, in-place and zero-gate bits).
 
 ## [0.25.2]: Full-stack `minicpm5` optimization (+16–26% prefill, 254.6 tok/s S=8 drafted, 101.7 s 4×8 agents)
 

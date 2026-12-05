@@ -647,18 +647,24 @@ class Loop(unittest.TestCase):
     def test_real(self):
         m = manifest.load(REAL)
         r5a = m["loops"]["r5a"]
-        self.assertEqual((r5a["default"], sorted(r5a["checkpoints"])), ("r5a-000300", ["r5a-000250", "r5a-000300"]))
-        for ck, (cd, passes) in {"r5a-000250": (0.3, 2), "r5a-000300": (0, 2)}.items():  # the adapter card's targets
+        self.assertEqual((r5a["default"], sorted(r5a["checkpoints"])),
+                         ("v41-000060", ["r5a-000250", "r5a-000300", "v41-000060"]))
+        r5a_rev, v41_rev = "fd4a69459657a8198257ce1c171ab2e52b606562", "832ac223f41c95ecef5dd46530cb4558cb9f662e"
+        # each checkpoint's omega and passes, the commit it is pinned at, its megabytes (v41-000060's coda: 2 layers of 4)
+        for ck, (cd, passes, rev, mb) in {"r5a-000250": (0.3, 2, r5a_rev, 141), "r5a-000300": (0, 2, r5a_rev, 141),
+                                          "v41-000060": (0, 2, v41_rev, 125)}.items():
             c = r5a["checkpoints"][ck]
             self.assertEqual((c["cd"], c["passes"]), (cd, passes), ck)
             self.assertEqual([m["files"][f]["path"] for f in c["files"]], [f"checkpoints/{ck}/{n}" for n in self.NAMES])
             self.assertEqual({m["files"][f]["repo"] for f in c["files"]}, {"sliderforthewin/Looped-DeepSeek-V4.1-Flash"})
-            self.assertEqual({m["files"][f]["revision"] for f in c["files"]}, {"fd4a69459657a8198257ce1c171ab2e52b606562"})
+            self.assertEqual({m["files"][f]["revision"] for f in c["files"]}, {rev}, ck)
+            self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
         self.assertEqual(m["packs"]["osmos-evo-1017"]["loop"], "r5a")
         self.assertEqual(osmos_install.needed(m, ["ud-iq1_s"], False, loop=None), osmos_install.needed(m, ["ud-iq1_s"], False))
         ids = osmos_install.needed(m, ["osmos-evo-1017"], False, loop={})
-        self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000300"]["files"])  # (the default: r5a-000300, omega 0)
-        self.assertEqual(sum(m["files"][f]["bytes"] for f in ids[-6:]) // 10 ** 6, 141)
+        self.assertEqual(ids[-6:], r5a["checkpoints"]["v41-000060"]["files"])  # (the default: v41-000060, omega 0)
+        ids = osmos_install.needed(m, ["osmos-evo-1017"], False, loop={"checkpoint": "r5a-000300"})
+        self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000300"]["files"])  # (the one before it, on request)
 
     def fixture(self, d):
         have, models = os.path.join(d, "have"), os.path.join(d, "models")
