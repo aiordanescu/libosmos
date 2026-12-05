@@ -1,6 +1,7 @@
 /* ds4_loop_create (osmos/ds4/loop.h): a small adapter written here, every role mapped - then each way one is broken,
    refused by name; then the R5-A's own files (~/Models/looped-dsv41, or OSMOS_TEST_LOOP: its root and every
-   checkpoint under checkpoints/) at DeepSeek-V4.1-Flash's geometry, when on this machine: every tensor mapped */
+   checkpoint under checkpoints/) at DeepSeek-V4.1-Flash's geometry, when on this machine: every tensor mapped, the
+   adapters on the core and on the coda layers the checkpoint's own loop.json lists (v41-000060: 36-37 of 36-39) */
 #include <assert.h>
 #include <stdarg.h>
 #include <dirent.h>
@@ -14,6 +15,7 @@
 
 #include "osmos/ds4/loop.h"
 #include "osmos/model/tensor.h"
+#include "osmos/text/json.h"
 
 static char root[] = "/tmp/test_ds4_loop_XXXXXX";
 
@@ -108,6 +110,7 @@ typedef struct
   const char *f16;           /* a tensor as F16 */
   const char *loop_json;     /* loop.json in place of the good one */
   const char *core_config;   /* core/adapter_config.json in place of the good one */
+  bool short_coda;           /* the coda's adapter on layer 6 alone (layer 7 the stock one) */
 } Case;
 
 static const char *kTargets = "[\"wq_a\",\"wkv\",\"wq_b\",\"wo_a\",\"wo_b\",\"shexp_w1\",\"shexp_w3\",\"shexp_w2\"]";
@@ -161,6 +164,12 @@ static const char *kLoop = "{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[4,6],\
                            "\"targets\":%s},\"coda\":{\"layers\":[6,7],\"targets\":%s}}}";
 static const char *kConfig = "{\"rank\":2,\"alpha\":4.0,\"adapter_layers\":%s,\"expert_adapter_layers\":[],"
                              "\"targets\":%s,\"wo_a_groups\":2}";
+/* v41-000060's shape: the coda's adapter on fewer layers than follow the core, its count and the plain delta said */
+static const char *kLoopShort = "{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[4,6],\"coda\":[6],\"passes\":3,"
+                                "\"entry_rank\":4,\"hidden\":32,\"hc_mult\":2,\"lora_rank\":2,\"lora_scale\":2.0,"
+                                "\"lora_round\":\"trainer\",\"control\":false,\"delta_rms_match\":false,"
+                                "\"adapters\":{\"core\":{\"layers\":[4,5],\"targets\":%s},\"coda\":{\"layers\":[6],"
+                                "\"targets\":%s}},\"coda_lora_layers\":1}";
 
 static void write_case(const Case *c)
 {
@@ -181,7 +190,8 @@ static void write_case(const Case *c)
     }
   }
   st_case(c, root, "entry.safetensors", "entr", t, n);
-  const char *part[2] = {"core", "coda"}, *layers[2] = {"[4,5]", "[6,7]"};
+  const int coda_end = c->short_coda ? 7 : 8;
+  const char *part[2] = {"core", "coda"}, *layers[2] = {"[4,5]", c->short_coda ? "[6]" : "[6,7]"};
   for (int k = 0; k < 2; k++)
   {
     char dir[1024];
@@ -191,7 +201,7 @@ static void write_case(const Case *c)
     snprintf(s, sizeof s, k == 0 && c->core_config ? c->core_config : kConfig, layers[k], kTargets);
     text_write(p, s);
     n = 0;
-    for (int l = 4 + 2 * k; l < 6 + 2 * k; l++)
+    for (int l = 4 + 2 * k; l < (k ? coda_end : 6); l++)
       layer_tensors(&g, l, 2, t, &n);
     st_case(c, dir, "adapter.safetensors", part[k], t, n);
   }
@@ -240,6 +250,31 @@ static bool values(const Gguf *file, const GgufTensor *t, uint64_t n)
   return any;
 }
 
+/* a checkpoint's own coda (its loop.json's "coda", read here, not by the loader): its layers into on[], their count */
+static int coda_of(const char *dir, bool on[WEIGHTS_MAX_LAYERS])
+{
+  enum { kText = 1 << 16 };
+  char path[1024 + 256], jerr[OSMOS_ERR] = "", *text = malloc(kText);
+  pathf(path, sizeof path, "%s/loop.json", dir);
+  FILE *f = fopen(path, "rb");
+  assert(f && text);
+  const size_t len = fread(text, 1, kText, f);
+  fclose(f);
+  Json *j = len < kText ? json_parse(text, len, jerr) : NULL;
+  free(text);
+  const Json *c = j ? json_get(j, "coda") : NULL;
+  assert(c && c->type == JSON_ARRAY);
+  const int n = (int)c->n;
+  for (int i = 0; i < n; i++)
+  {
+    const int l = c->item[i]->type == JSON_INT ? atoi(c->item[i]->s) : -1;
+    assert(l >= 0 && l < WEIGHTS_MAX_LAYERS && !on[l]);
+    on[l] = true;
+  }
+  json_free(j);
+  return n;
+}
+
 static int real(const char *dir)
 {
   const Geometry g = ds4_geo();
@@ -248,17 +283,29 @@ static int real(const char *dir)
   if (!lp)
     fprintf(stderr, "  %s: %s\n", dir, err);
   assert(lp);
+  bool coda[WEIGHTS_MAX_LAYERS] = {false};
+  const int n_coda = coda_of(dir, coda);
   const uint64_t files = lp->entry_file->n_tensors + lp->core_file->n_tensors + lp->coda_file->n_tensors;
   const int n = roles(lp, &g);
-  printf("  %s: core [%d, %d), %d trained passes, ranks %d / %d, scale %g: %llu tensors (entry %zu, core %zu, coda "
-         "%zu), %d roles filled, 0 unmapped\n",
-         dir, lp->core_start, lp->core_end, lp->passes, lp->entry_rank, lp->rank, lp->scale,
+  char listed[64] = "";
+  for (int l = 0, at = 0; l < g.n_layers; l++)
+    if (coda[l])
+      at += snprintf(listed + at, sizeof listed - (size_t)at, "%s%d", at ? ", " : "", l);
+  printf("  %s: core [%d, %d), coda adapters on %s, %d trained passes, ranks %d / %d, scale %g: %llu tensors (entry "
+         "%zu, core %zu, coda %zu), %d roles filled, 0 unmapped\n",
+         dir, lp->core_start, lp->core_end, listed, lp->passes, lp->entry_rank, lp->rank, lp->scale,
          (unsigned long long)files, lp->entry_file->n_tensors, lp->core_file->n_tensors, lp->coda_file->n_tensors, n);
   fflush(stdout);
   assert((uint64_t)n == files); /* each tensor one role, each role one tensor */
   assert(lp->core_start == 24 && lp->core_end == 36 && lp->rank == 16 && lp->scale == 2.0f);
-  for (int l = 24; l < 40; l++)
-    assert(lp->layer[l].file == (l < 36 ? lp->core_file : lp->coda_file));
+  /* an adapter on the core's every layer and on the coda layers the checkpoint lists, on no other */
+  for (int l = 0; l < g.n_layers; l++)
+    assert(lp->layer[l].file == (l < 24 ? NULL : l < 36 ? lp->core_file : coda[l] ? lp->coda_file : NULL));
+  /* a layer's tensors: lora_a and lora_b a site, wo_a's a group (30) - the coda's file its listed layers' alone */
+  const uint64_t per_layer = 2 * (uint64_t)(DS4_LORA_SITES - 1 + g.o_groups);
+  assert(n_coda >= 1 && lp->entry_file->n_tensors == 4 * (uint64_t)(lp->passes - 1) &&
+         lp->core_file->n_tensors == (uint64_t)(lp->core_end - lp->core_start) * per_layer &&
+         lp->coda_file->n_tensors == (uint64_t)n_coda * per_layer);
   /* every value read as the forward reads it: the entries' gates not 0 (a trained entry, not the anchor's copy) */
   const uint64_t hc = g.hc, D = g.n_embd, er = (uint64_t)lp->entry_rank, r = (uint64_t)lp->rank;
   for (int q = 1; q < lp->passes; q++)
@@ -268,7 +315,7 @@ static int real(const char *dir)
     (void)values(lp->entry_file, e->a, 2 * D * er), (void)values(lp->entry_file, e->b, er * D);
   }
   for (int l = 24; l < 40; l++)
-    for (int s = 0; s < DS4_LORA_SITES; s++)
+    for (int s = 0; lp->layer[l].file && s < DS4_LORA_SITES; s++)
     {
       uint32_t in, out, groups;
       assert(ds4_lora_dims(&g, (Ds4LoraSite)s, &in, &out, &groups));
@@ -342,6 +389,16 @@ int main(void)
   printf("  the small adapter: %llu tensors, each its one role (2 entries, 4 layers of 8 sites, wo_a in 2 groups)\n",
          (unsigned long long)files);
 
+  const Case shorter = {.loop_json = kLoopShort, .short_coda = true};
+  write_case(&shorter);
+  lp = ds4_loop_create(root, &g, err);
+  if (!lp)
+    fprintf(stderr, "  %s\n", err);
+  assert(lp && lp->layer[6].file == lp->coda_file && !lp->layer[7].file &&
+         lp->coda_file->n_tensors == 2 * (7 + 2) && roles(lp, &g) == 8 + 3 * 2 * (7 + 2));
+  ds4_loop_destroy(lp);
+  printf("  a coda adapted on layer 6 alone (coda_lora_layers 1, delta_rms_match false): layer 7 the stock one\n");
+
   printf("  each way it is broken, refused:\n");
   refused("a tensor missing", &(Case){.drop = "blocks.5.attn.linears.wo_a.g1.lora_b"}, "lora_a and lora_b needed");
   refused("an entry missing", &(Case){.drop = "entry.p2.gm"}, "gs, gm, a and b needed");
@@ -369,6 +426,14 @@ int main(void)
       {"a core holding Engram", "\"core\":[4,6]", "\"core\":[2,6]", "keeps state of its own"},
       {"a core past the candidate source", "\"core\":[4,6]", "\"core\":[1,6]", "candidate blocks"},
       {"a coda not its adapters'", "\"coda\":[6,7]", "\"coda\":[6]", "coda"},
+      {"an RMS-matched delta", "\"control\":false", "\"control\":false,\"delta_rms_match\":true",
+       "delta_rms_match"},
+      {"delta_rms_match not a boolean", "\"control\":false", "\"control\":false,\"delta_rms_match\":0",
+       "delta_rms_match"},
+      {"coda_lora_layers not the coda's count", "\"control\":false", "\"control\":false,\"coda_lora_layers\":1",
+       "coda_lora_layers"},
+      {"coda_lora_layers not a count", "\"control\":false", "\"control\":false,\"coda_lora_layers\":\"2\"",
+       "coda_lora_layers"},
       {"a target unknown", "\"targets\":%s},\"coda", "\"targets\":[\"wq_a\",\"wkv\",\"wq_b\",\"wo_a\",\"wo_b\","
                                                     "\"shexp_w1\",\"shexp_w3\",\"router\"]},\"coda", "router"},
   };

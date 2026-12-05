@@ -266,19 +266,40 @@
                                 "sha256": "8824d61d2540e226195e9f2a00a6524b59c44779cb0160253ed1761fc3fccc75"},
     "loop-r5a-000300-coda": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
                             "path": "checkpoints/r5a-000300/coda/adapter.safetensors", "bytes": 31404668,
-                            "sha256": "7515059ce1c5923f16a37031cbb6488cbe87f327d5e52e0aa511cdb697db539c"}
+                            "sha256": "7515059ce1c5923f16a37031cbb6488cbe87f327d5e52e0aa511cdb697db539c"},
+    "loop-v41-000060-loop-json": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
+                                 "path": "checkpoints/v41-000060/loop.json", "bytes": 1615,
+                                 "sha256": "da3aa4ecf279c940e480c6846aea4a4f15980bb702979df7b128fc5cf6ea618e"},
+    "loop-v41-000060-entry": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
+                             "path": "checkpoints/v41-000060/entry.safetensors", "bytes": 16056988,
+                             "sha256": "43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251"},
+    "loop-v41-000060-core-cfg": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
+                                "path": "checkpoints/v41-000060/core/adapter_config.json", "bytes": 995,
+                                "sha256": "3f93602afe80b6b6f948a6e493ff34f04e9997b41062c69e5538ea2dfbe34359"},
+    "loop-v41-000060-core": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
+                            "path": "checkpoints/v41-000060/core/adapter.safetensors", "bytes": 94214156,
+                            "sha256": "c9e819bbc5da53267afc221b971edd38e34d9fa1f6a49cbbb48f27ea54c1facd"},
+    "loop-v41-000060-coda-cfg": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
+                                "path": "checkpoints/v41-000060/coda/adapter_config.json", "bytes": 915,
+                                "sha256": "6909c54587d3fbffa402dc0b08f12dedb1f48de34a2b7e2d7e7ac6b586275f5a"},
+    "loop-v41-000060-coda": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
+                            "path": "checkpoints/v41-000060/coda/adapter.safetensors", "bytes": 15702312,
+                            "sha256": "83e16cf07321d0af1a066a51c054f05f4cdd4d52ac6a8dcf9422a08eb7227cd2"}
   },
   "loops": {
     "r5a": {
-      "title": "R5-A recurrent-depth adapter (sliderforthewin/Looped-DeepSeek-V4.1-Flash, ~140 MB a checkpoint): layers 24-35 run T times; --loop",
-      "since": "0.23.0", "default": "r5a-000300",
+      "title": "R5-A recurrent-depth adapter (sliderforthewin/Looped-DeepSeek-V4.1-Flash; v41-000060 ~126 MB, an r5a checkpoint ~141 MB): layers 24-35 run T times; --loop",
+      "since": "0.23.0", "default": "v41-000060",
       "checkpoints": {
         "r5a-000250": {"root": "checkpoints/r5a-000250/", "passes": 2, "cd": 0.3,
                        "note": "the adapter card's recipe for sushi's STQ-1.75bpw packs (T 2, LoopCD omega 0.3); on the packs here it degrades into word salad (#1)",
                        "files": ["loop-r5a-000250-loop-json", "loop-r5a-000250-entry", "loop-r5a-000250-core-cfg", "loop-r5a-000250-core", "loop-r5a-000250-coda-cfg", "loop-r5a-000250-coda"]},
         "r5a-000300": {"root": "checkpoints/r5a-000300/", "passes": 2, "cd": 0,
-                       "note": "the default: T 2, omega 0 (the repo root's own; best on osmos-evo-1017, ~24% fewer thinking tokens than stock on a reasoning prompt)",
-                       "files": ["loop-r5a-000300-loop-json", "loop-r5a-000300-entry", "loop-r5a-000300-core-cfg", "loop-r5a-000300-core", "loop-r5a-000300-coda-cfg", "loop-r5a-000300-coda"]}
+                       "note": "the default before v41-000060: T 2, omega 0 (~24% fewer thinking tokens than stock on a reasoning prompt on osmos-evo-1017); on a ~2-bit pack some casual first turns under an agent's system prompt never close their reasoning",
+                       "files": ["loop-r5a-000300-loop-json", "loop-r5a-000300-entry", "loop-r5a-000300-core-cfg", "loop-r5a-000300-core", "loop-r5a-000300-coda-cfg", "loop-r5a-000300-coda"]},
+        "v41-000060": {"root": "checkpoints/v41-000060/", "passes": 2, "cd": 0,
+                       "note": "the default: T 2, omega 0; the coda's LoRAs on layers 36-37 alone (38-39 the stock layers), which clears r5a-000300's reasoning that never closes on casual agent turns (osmos-evo-1017, 15 seeds: 0 stalls against 1)",
+                       "files": ["loop-v41-000060-loop-json", "loop-v41-000060-entry", "loop-v41-000060-core-cfg", "loop-v41-000060-core", "loop-v41-000060-coda-cfg", "loop-v41-000060-coda"]}
       }
     }
   },
