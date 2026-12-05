@@ -65,32 +65,6 @@ bool experts_create(OsmosLedger *l, const PoolUnit *units, uint32_t layers, uint
                     uint64_t ahead_limit, bool warm_now, Experts *out, char err[OSMOS_ERR]);
 void experts_destroy(Experts *e);
 
-struct Gguf;
-struct GpuBufs;
-struct ExpertTensors;
-
-/* open O_DIRECT fds for model's shards, build ExpertTensors units, plan & create the membrane, and populate the
-   whole-resident device/host pointer tables + per-run h_ex scratch (shared by Hy4 and Mc5) */
-typedef struct ExpertsSetup
-{
-  const struct Gguf *model;
-  const struct ExpertTensors *tensors; /* [n_moe_layers] */
-  uint32_t n_moe_layers, n_experts;
-  uint64_t budget, fixed_bytes;
-  int readers;
-  OsmosLedger *ledger;
-  struct GpuBufs *bufs;
-  int **xfds;               /* out: [model->n_files] O_DIRECT fds */
-  Experts *ex;              /* out */
-  uint64_t *pinned_bytes;   /* out */
-  bool *whole;              /* out */
-  const void ***exp_tab;    /* out: device table when whole */
-  const void ***h_tab;      /* out: host table when whole */
-  const void *(**h_ex)[3];  /* out: [n_experts][3] scratch */
-} ExpertsSetup;
-
-bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR]);
-
 /*
 experts_fit_now
   experts_plan's budget (bytes) for one build on this machine as it stands: fixed (what it has built) plus what l

@@ -433,7 +433,6 @@ extern "C" bool mm_fp4_amax(const void* x_bf16, uint64_t n, uint32_t* bits, floa
   if (hipMemsetAsync(bits, 0, 4, st) != hipSuccess) return false;
   const uint64_t blocks = (n + 255) / 256;
   amax_kernel<<<blocks < 1024 ? blocks : 1024, 256, 0, st>>>((const uint16_t*) x_bf16, n, bits);
-  if (!launches::ok()) return false;
   gs_kernel<<<1, 1, 0, st>>>(bits, gs);
   return launches::ok();
 }
@@ -468,7 +467,6 @@ extern "C" bool mm_2b_grouped(const void* codes, const void* wscale, const float
     return false;
   const hipStream_t st = launches::st(stream);
   tiles_kernel<<<1, 1, 0, st>>>(offsets, e, tile_start);
-  if (!launches::ok()) return false;
   // a grid of every tile there could be (each expert adds at most one partial tile): the ones past the list return
   const dim3 grid((rows + kBN - 1) / kBN, (n + kBM - 1) / kBM + e);
   mm_kernel<kTwoBit><<<grid, kTileThreads, 0, st>>>((const uint8_t*) codes, (const uint8_t*) wscale, rows, cols,
@@ -487,7 +485,6 @@ extern "C" bool mm_w2a16_grouped(const void* codes, const void* wscale, const fl
     return false;
   const hipStream_t st = launches::st(stream);
   tiles_kernel<<<1, 1, 0, st>>>(offsets, e, tile_start);
-  if (!launches::ok()) return false;
   const dim3 grid((nout + kBN - 1) / kBN, (n + kBM - 1) / kBM + e);
   const Experts ex{offsets, tile_start, gsw, e, lut};
   if (trans)

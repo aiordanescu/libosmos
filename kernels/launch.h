@@ -6,12 +6,8 @@
 namespace launches {
 
 constexpr int kThreads = 256;
-// HIP/CUDA gridDim.y ceiling: keep the contiguous inner axis in blockIdx.x (avoiding power-of-2
-// token-stride L2/DRAM conflicts) and grid-stride blockIdx.y when tokens exceed 65535.
-constexpr uint32_t kMaxGridY = 65535u;
 
 inline unsigned grid(uint64_t n) { return (unsigned) ((n + kThreads - 1) / kThreads); }
-inline uint32_t grid_y(uint32_t n) { return n < kMaxGridY ? n : kMaxGridY; }
 inline hipStream_t st(void* s) { return (hipStream_t) s; }
 inline bool ok() { return hipGetLastError() == hipSuccess; }
 

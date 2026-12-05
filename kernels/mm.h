@@ -152,7 +152,7 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       for (; k0 < cols; k0 += S::kWaves * SL, it++) {
         const uint32_t k1 = k0 + S::kWaves * SL;
         if constexpr (decltype(in_step)::value)
-          if (it % kLockstep == 0) osmos_s_barrier();
+          if (it % kLockstep == 0) __builtin_amdgcn_s_barrier();
         if (k1 < cols) fetch(k1, nw);
         osmos_fb bx[G];
         for (int g = 0; g < G; g++) bx[g] = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);

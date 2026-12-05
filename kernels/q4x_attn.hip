@@ -217,3 +217,9 @@ extern "C" bool q4x_kv_put(const float* k, const float* v, uint32_t n_tok, uint3
   return q4x_kv_put_runs(&run, 1, values, stream);
 }
 
+extern "C" bool q4x_kv_put_paged(const float* k, const float* v, uint32_t n_tok, uint32_t values, void* kc, void* vc,
+                                 int32_t pos0, const int32_t* block_table, uint32_t page_size, void* stream) {
+  const Q4xKvPutRun run = {k, v, kc, vc, n_tok, pos0, block_table, page_size};
+  return q4x_kv_put_runs(&run, 1, values, stream);
+}
+

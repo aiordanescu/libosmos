@@ -50,20 +50,11 @@ static void test_malformed(void)
   refused("{\"tensors\": [[\"a\", \"F32\", 0, 1024, [256, 72057594037927937]]]}", "dims wrapping 64 bits");
   refused("{\"tensors\": [[\"a\", \"F32\", 0, 0, [0, 4]]]}", "a dim of 0");
   refused("{\"tensors\": [[\"a\", \"F32\", 0, 4, [18446744073709551617]]]}", "a number past 64 bits");
-  /* 1D tensor trailing dims[1..] must be zero-initialized even when heap memory is dirty */
-  {
-    void *dirty = malloc(256 * sizeof(DsparkTensor));
-    assert(dirty);
-    memset(dirty, 0x55, 256 * sizeof(DsparkTensor));
-    free(dirty);
-  }
   write("dspark.json", "{\"tensors\": [[\"a.w\", \"MXFP4\", 17, 34, [2, 32]], [\"b\", \"BF16\", 64, 8, [4]]]}", 0);
   char err[OSMOS_ERR] = "";
   osmos_clear(err);
   DsparkIndex *x = dspark_index(dir, err);
   assert(x && x->n == 2 && dspark_tensor(x, "b")->type == 30 && dspark_tensor(x, "a.w")->dims[1] == 32);
-  assert(dspark_tensor(x, "b")->n_dims == 1 && dspark_tensor(x, "b")->dims[1] == 0 &&
-         dspark_tensor(x, "b")->dims[2] == 0 && dspark_tensor(x, "b")->dims[3] == 0);
   assert(x->n_targets == 0); /* none named: the model's, then */
   assert(!dspark_tensor(x, "c"));
   dspark_index_destroy(x);

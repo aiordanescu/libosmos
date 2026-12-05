@@ -1,7 +1,6 @@
 /* the engine (osmos/run/engine.h): a model opened by its family, an engine built on the ledger, a step's runs, its
    kept rows' logits, their picks and draws - each call its family's (engine_impl.h's table) */
 #include <hip/hip_runtime_api.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,7 +9,6 @@
 #include "osmos/model/gguf.h"
 #include "osmos/text/answer.h"
 #include "osmos/run/fit.h"
-#include "osmos/run/gpu.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/err_hip.h"
 
@@ -34,6 +32,13 @@ bool engine_named(const OsmosFamily *fam, char err[OSMOS_ERR], bool ok)
   if (!ok)
     osmos_context(err, fam->arch);
   return ok;
+}
+
+int engine_named_count(const OsmosFamily *fam, char err[OSMOS_ERR], int got)
+{
+  if (got < 0)
+    osmos_context(err, fam->arch);
+  return got;
 }
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR])
@@ -130,7 +135,6 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
     return osmos_fail(err, "out of memory"), NULL;
   e->fam = m->fam, e->vocab = (uint32_t)m->facts.vocab;
   e->streams = m->facts.streams, e->round_tokens = m->facts.round_tokens;
-  e->step_cap = o->max_tokens && (!o->max_ctx || o->max_tokens < o->max_ctx) ? o->max_tokens : o->max_ctx;
   if (!(e->row = malloc((size_t)e->vocab * sizeof *e->row)))
     return free(e), osmos_fail(err, "out of memory"), NULL;
   e->ram_kept = o->fill_set ? o->fill : FIT_RAM_FREE;
@@ -145,6 +149,8 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
                     "the engine's sampling host picks") ||
       !ledger_check(e->ledger, ledger_malloc(e->ledger, &e->samp_scr, ops_sample_scratch(OSMOS_SAMPLE_MAX)), err,
                     "the engine's sampling scratch") ||
+      (hipEventCreateWithFlags((hipEvent_t *)&e->samp_ev, hipEventDisableTiming) != hipSuccess &&
+       (osmos_fail(err, "a GPU call failed (the engine's sampling event)"), true)) ||
       !engine_named(m->fam, err, (e->impl = m->fam->create(m->impl, o, e->ledger, err)) != NULL))
     return osmos_destroy(e), NULL;
   e->apart = m->fam->reads_apart || (m->fam->apart && m->fam->apart(e->impl));
@@ -157,6 +163,8 @@ void osmos_destroy(Osmos *e)
     return;
   if (e->impl)
     e->fam->destroy(e->impl); /* (the family's build, its borrowed ledger still here) */
+  if (e->samp_ev)
+    hipEventDestroy((hipEvent_t)e->samp_ev);
   ledger_free(e->ledger, e->samp_scr), ledger_host_free(e->ledger, e->hpick);
   ledger_free(e->ledger, e->drow), ledger_free(e->ledger, e->dpick);
   ledger_destroy(e->ledger); /* last: everything it counted returned */
@@ -237,10 +245,7 @@ bool osmos_whole(const Osmos *e) { return e && (e->fam->whole ? e->fam->whole(e-
 
 uint32_t osmos_round_tokens(const Osmos *e)
 {
-  if (!e)
-    return 0;
-  const uint32_t r = e->fam->round_tokens ? e->fam->round_tokens(e->impl) : e->round_tokens;
-  return e->step_cap && r > e->step_cap ? e->step_cap : r;
+  return !e ? 0 : e->fam->round_tokens ? e->fam->round_tokens(e->impl) : e->round_tokens;
 }
 
 bool osmos_kv_full(const Osmos *e)
@@ -285,24 +290,29 @@ bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
   if (!e || !id || (n && !except))
     return osmos_fail(err, "no engine, or no exceptions list");
-  const KeptView k = kept_of(e);
-  const float *dev = kept_row(&k, row);
+  const float *dev = row_of(e, row);
   if (!dev)
     return osmos_fail(err, "the row's logits not kept");
-  if (!gpu_stream_drain(k.stream) ||
+  if (hipDeviceSynchronize() != hipSuccess ||
       hipMemcpy(e->row, dev, (size_t)e->vocab * sizeof *e->row, hipMemcpyDeviceToHost) != hipSuccess)
     return osmos_fail(err, "a GPU call failed (a row's logits)");
   *id = answer_best(e->row, e->vocab, except, n);
   return *id >= 0 || osmos_fail(err, "every token of the row excepted or NaN");
 }
 
-bool osmos_sampled(const OsmosSampling *s) { return s && isfinite(s->temperature) && s->temperature > 0; }
+bool osmos_sampled(const OsmosSampling *s) { return s && s->temperature > 0; }
 
-static bool sample_wait(const KeptView *k, hipStream_t st)
+static bool sample_wait(Osmos *e, const KeptView *k, hipStream_t st)
 {
   if (k && k->settle)
     return k->settle(k->settle_ctx);
-  return gpu_stream_drain(st);
+  hipEvent_t ev = (hipEvent_t)e->samp_ev;
+  if (hipEventRecord(ev, st) != hipSuccess)
+    return false;
+  hipError_t r;
+  while ((r = hipEventQuery(ev)) == hipErrorNotReady)
+    ;
+  return r == hipSuccess;
 }
 
 static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t stride, const KeptView *k,
@@ -320,7 +330,7 @@ static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t strid
     if (!ops_sample_batch(dev + (uint64_t)off * stride, e->vocab, nr, stride, s->temperature, s->top_p, s->top_k, u,
                           e->dpick, e->samp_scr, k ? k->stream : NULL) ||
         hipMemcpyAsync(e->hpick, e->dpick, (size_t)nr * sizeof *ids, hipMemcpyDeviceToHost, st) != hipSuccess ||
-        !sample_wait(k, st))
+        !sample_wait(e, k, st))
       return osmos_fail(err, "a GPU call failed (a sampled token)");
     memcpy(ids + off, e->hpick, (size_t)nr * sizeof *ids);
     for (uint32_t i = 0; i < nr; i++)
@@ -333,8 +343,6 @@ static bool draw_batch(Osmos *e, const float *dev, uint32_t rows, uint32_t strid
 bool osmos_sample(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, int32_t *id, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
-  if (s && (!isfinite(s->temperature) || s->temperature < 0))
-    return osmos_fail(err, "sampling: temperature must be finite and >= 0");
   if (!osmos_sampled(s))
     return osmos_greedy(e, row, 1, id, err);
   if (!e || !id)
@@ -350,8 +358,6 @@ bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampl
                         char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if (s && (!isfinite(s->temperature) || s->temperature < 0))
-    return osmos_fail(err, "sampling: temperature must be finite and >= 0");
   if (!osmos_sampled(s))
     return osmos_greedy(e, row0, rows, ids, err);
   if (!e || !ids || !rows)
@@ -369,8 +375,6 @@ bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_
                          uint32_t n, int32_t *id, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
-  if (s && (!isfinite(s->temperature) || s->temperature < 0))
-    return osmos_fail(err, "sampling: temperature must be finite and >= 0");
   if (!osmos_sampled(s))
     return osmos_greedy_except(e, row, except, n, id, err);
   if (!e || !id || (n && !except))

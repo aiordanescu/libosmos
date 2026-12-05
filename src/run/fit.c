@@ -146,8 +146,7 @@ static bool sized(FitBuild build, FitUnbuild unbuild, void *ctx, uint64_t headro
       want = over > dense + FIT_SLACK ? over - FIT_SLACK : dense;
     if (live)
       unbuild(ctx);
-    char perr[OSMOS_ERR] = "";
-    live = build(ctx, want, &built, &room, perr);
+    live = build(ctx, want, &built, &room, err);
     if (!live)
     {
       over = want < over ? want : over; /* refused: past what fits (it cleaned up after itself) */

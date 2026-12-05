@@ -14,55 +14,11 @@
 #include "osmos/mem/kv_pool.h"
 #include "osmos/err.h"
 
-#define SERVE_LINE_MAX (16u << 20) /* max stdin command line bytes (~1M token GEN + headroom) */
-#define SERVE_WAIT_MAX 4096        /* max queued waiting requests */
-
 typedef struct LineEv
 {
   Multi *m;
   char *line;
-  struct LineEv *prev, *next;
 } LineEv;
-
-static pthread_mutex_t g_ev_mu = PTHREAD_MUTEX_INITIALIZER;
-static LineEv *g_ev_head;
-
-static void ev_track(LineEv *ev)
-{
-  pthread_mutex_lock(&g_ev_mu);
-  ev->prev = NULL, ev->next = g_ev_head;
-  if (g_ev_head)
-    g_ev_head->prev = ev;
-  g_ev_head = ev;
-  pthread_mutex_unlock(&g_ev_mu);
-}
-
-static void ev_untrack(LineEv *ev)
-{
-  pthread_mutex_lock(&g_ev_mu);
-  if (ev->prev)
-    ev->prev->next = ev->next;
-  else if (g_ev_head == ev)
-    g_ev_head = ev->next;
-  if (ev->next)
-    ev->next->prev = ev->prev;
-  ev->prev = ev->next = NULL;
-  pthread_mutex_unlock(&g_ev_mu);
-}
-
-static void ev_drain_pending(void)
-{
-  pthread_mutex_lock(&g_ev_mu);
-  LineEv *ev = g_ev_head;
-  g_ev_head = NULL;
-  pthread_mutex_unlock(&g_ev_mu);
-  while (ev)
-  {
-    LineEv *nx = ev->next;
-    free(ev->line), free(ev);
-    ev = nx;
-  }
-}
 
 static void turn(void *scope);
 
@@ -129,6 +85,11 @@ static int pick_lane(const Multi *m, const Gen *g)
   return best >= 0 ? best : lru;
 }
 
+static uint32_t pages_for(uint32_t tokens, uint32_t pt)
+{
+  return tokens ? (tokens + pt - 1) / pt : 0;
+}
+
 uint32_t multi_kv_page_tokens(const Multi *m)
 {
   OsmosStats st;
@@ -162,7 +123,7 @@ static uint32_t committed_reading_pages(const Multi *m, uint32_t pt)
     const Lane *ln = &m->lane[i];
     if (ln->st != READING)
       continue;
-    const uint32_t want = kv_pages_for(ln->g.n, pt), cur = oseq_pages(ln->c.s);
+    const uint32_t want = pages_for(ln->g.n, pt), cur = oseq_pages(ln->c.s);
     if (want > cur)
       sum += want - cur;
   }
@@ -237,19 +198,8 @@ bool multi_preempt_reading(Multi *m, uint64_t after)
   return true;
 }
 
-/* pages free now plus those IDLE lanes hold (Tier 1's to reclaim) */
-static uint32_t pages_reachable(const Multi *m)
-{
-  uint32_t p = multi_kv_free(m, NULL);
-  for (int i = 0; i < m->n; i++)
-    if (m->lane[i].st == IDLE)
-      p += oseq_pages(m->lane[i].c.s);
-  return p;
-}
-
 /* Tier 1 + Tier 2 admission gate: verify free pages (after reclaiming other IDLE lanes) cover g's prompt plus
-   already-committed READING pages and 1 reserve page per ANSWERING lane. Pre-check reachability before evicting
-   hot IDLE lanes */
+   already-committed READING pages and 1 reserve page per ANSWERING lane */
 static bool can_admit(Multi *m, const Gen *g, int lane_idx)
 {
   uint32_t total_p = 0;
@@ -257,13 +207,11 @@ static bool can_admit(Multi *m, const Gen *g, int lane_idx)
   if (!total_p)
     return true;
   const uint32_t pt = multi_kv_page_tokens(m);
-  const uint32_t want_p = kv_pages_for(g->n, pt);
+  const uint32_t want_p = pages_for(g->n, pt);
   const uint32_t had_i = oseq_pages(m->lane[lane_idx].c.s);
   const uint32_t committed = committed_reading_pages(m, pt);
   const uint32_t reserve = count_state(m, ANSWERING);
   const uint32_t target = want_p + committed + reserve;
-  if (pages_reachable(m) < target)
-    return false;
   const uint32_t need_before = target > had_i ? target - had_i : 0;
   return multi_reclaim_idle(m, need_before, lane_idx) >= need_before;
 }
@@ -327,8 +275,8 @@ static void stop(Multi *m, bool all, long long rid, bool drop_wait)
     Lane *ln = &m->lane[i];
     if (ln->st == IDLE || (!all && ln->g.rid != rid))
       continue;
-    if (ln->st == READING && !conv_cancel_read(&ln->c, m->sv))
-      conv_failed(&ln->c, m->sv);
+    if (ln->st == READING)
+      conv_cancel_read(&ln->c, m->sv);
     lane_finish(m, ln, "cancel");
   }
   for (int k = 0; drop_wait && k < m->nwait;)
@@ -351,10 +299,7 @@ static void gen(Multi *m, char *line)
   char why[256];
   if (!gen_parse(line, &g, why, sizeof why))
   {
-    if (m->framed && g.has_rid)
-      out("ERR %lld %s\n", g.rid, why);
-    else
-      out("ERR %s\n", why);
+    out("ERR %s\n", why);
     return;
   }
   uint32_t total_p = 0;
@@ -362,13 +307,13 @@ static void gen(Multi *m, char *line)
   const char *bad = m->framed && !g.has_rid ? "this engine runs several conversations: GEN needs rid=<id>"
                     : g.spec > 0 && !osmos_block(m->sv->e) ? "spec=1 without a drafter (--dspark)"
                     : g.n >= m->sv->max_ctx ? "a prompt past the context"
-                    : total_p && kv_pages_for((uint64_t)g.n + 1, multi_kv_page_tokens(m)) > total_p
+                    : total_p && pages_for(g.n + 1, multi_kv_page_tokens(m)) > total_p
                         ? "a prompt past the KV cache pool (its answer's first token included)"
                     : m->framed && (lane_of(m, g.rid) || waiting_rid(m, g.rid)) ? "a rid already running"
                                                                                  : NULL;
   if (bad)
   {
-    if (m->framed && g.has_rid)
+    if (m->framed)
       out("ERR %lld %s\n", g.rid, bad);
     else
       out("ERR %s\n", bad);
@@ -382,13 +327,12 @@ static void gen(Multi *m, char *line)
     admit(m, i, &g);
   else
   {
-    if (m->nwait >= SERVE_WAIT_MAX || !grow_wait(m))
+    if (!grow_wait(m))
     {
-      const char *werr = m->nwait >= SERVE_WAIT_MAX ? "wait queue full" : "out of memory";
       if (m->framed)
-        out("ERR %lld %s\n", g.rid, werr);
+        out("ERR %lld out of memory\n", g.rid);
       else
-        out("ERR %s\n", werr);
+        out("ERR out of memory\n");
       free(g.ids);
       return;
     }
@@ -399,13 +343,10 @@ static void gen(Multi *m, char *line)
 static void on_line(void *scope)
 {
   LineEv *ev = scope;
-  ev_untrack(ev);
   Multi *m = ev->m;
   char *line = ev->line;
   free(ev);
-  if (!strncmp(line, "\x01ERR ", 5))
-    out("ERR %s\n", line + 5);
-  else if (!strcmp(line, "QUIT"))
+  if (!strcmp(line, "QUIT"))
   {
     stop(m, true, 0, true);
     engine_stop(m->evt);
@@ -434,8 +375,18 @@ static void on_line(void *scope)
 static uint32_t piece_need(const Multi *m, const Lane *ln, uint32_t pt)
 {
   const uint32_t rem = ln->g.n - ln->c.held.n, k = rem < m->sv->max_tokens ? rem : m->sv->max_tokens;
-  const uint32_t cur = oseq_pages(ln->c.s), want = kv_pages_for((uint64_t)ln->c.held.n + k, pt);
+  const uint32_t cur = oseq_pages(ln->c.s), want = pages_for(ln->c.held.n + k, pt);
   return want > cur ? want - cur : 0;
+}
+
+/* pages free now plus those IDLE lanes hold (Tier 1's to reclaim) */
+static uint32_t pages_reachable(const Multi *m)
+{
+  uint32_t p = multi_kv_free(m, NULL);
+  for (int i = 0; i < m->n; i++)
+    if (m->lane[i].st == IDLE)
+      p += oseq_pages(m->lane[i].c.s);
+  return p;
 }
 
 /* Tier 2 prefill pacing: lane ln's next piece fits beside 1 reserve page per ANSWERING lane */
@@ -524,7 +475,7 @@ static void piece(Multi *m)
         ln->c.via ? ln->c.via : "none");
   if (ln->c.held.n < n)
     return;
-  if (!osmos_sample_batch(sv->e, row, 1, &ln->g.samp, (uint64_t)ln->c.held.n, &ln->t, ln->c.err) ||
+  if (!server_picks(sv, &ln->g.samp, row, 1, (uint64_t)ln->c.held.n, &ln->t, ln->c.err) ||
       !server_answer(sv, &ln->g.samp, &ln->c.held, NULL, 0, row, &ln->t, ln->c.err))
   {
     lane_fail(m, ln);
@@ -554,103 +505,40 @@ static void turn(void *scope)
     }
 }
 
-/* bounded stdin line read: rejects lines past SERVE_LINE_MAX and embedded NUL bytes instead of OOM or truncation.
-   returns length >= 0 on a line, -1 on EOF, -2 on OOM */
-static ssize_t read_bounded_line(FILE *f, char **buf, size_t *cap, bool *too_long, bool *has_nul)
-{
-  *too_long = false, *has_nul = false;
-  size_t len = 0;
-  for (;;)
-  {
-    const int ch = getc_unlocked(f);
-    if (ch == EOF)
-      break;
-    if (ch == '\n')
-    {
-      if (!*buf)
-      {
-        *buf = malloc(256);
-        if (!*buf)
-          return -2;
-        *cap = 256;
-      }
-      (*buf)[len] = 0;
-      return (ssize_t)len;
-    }
-    if (ch == 0)
-      *has_nul = true;
-    if (*too_long)
-      continue;
-    if (len >= SERVE_LINE_MAX)
-    {
-      *too_long = true;
-      continue;
-    }
-    if (len + 1 >= *cap)
-    {
-      size_t nc = *cap ? *cap * 2 : 4096;
-      if (nc > SERVE_LINE_MAX + 1)
-        nc = SERVE_LINE_MAX + 1;
-      char *nb = realloc(*buf, nc);
-      if (!nb)
-        return -2;
-      *buf = nb, *cap = nc;
-    }
-    (*buf)[len++] = (char)ch;
-  }
-  if (!len && !*too_long && !*has_nul)
-    return -1;
-  if (*buf)
-    (*buf)[len] = 0;
-  return (ssize_t)len;
-}
-
-static bool post_line(Multi *m, const char *text)
-{
-  LineEv *ev = calloc(1, sizeof *ev);
-  Context *ctx = ev ? context_create(ev, on_line) : NULL;
-  if (!ctx || !(ev->m = m, ev->line = strdup(text)))
-  {
-    free(ev ? ev->line : NULL), free(ev), context_destroy(ctx);
-    return false;
-  }
-  ev_track(ev);
-  if (!engine_add(m->evt, ctx, PRIO_LINE))
-  {
-    ev_untrack(ev);
-    free(ev->line), free(ev), context_destroy(ctx);
-    return false;
-  }
-  return true;
-}
-
 /* stdin's lines, each an event; its end (or an error/OOM) stops the engine */
 static void *reader(void *arg)
 {
   Multi *m = arg;
   char *buf = NULL;
   size_t cap = 0;
-  bool quit_sent = false, too_long = false, has_nul = false;
-  for (ssize_t len; (len = read_bounded_line(stdin, &buf, &cap, &too_long, &has_nul)) >= 0;)
+  bool quit_sent = false;
+  for (ssize_t len; (len = getline(&buf, &cap, stdin)) >= 0;)
   {
-    if (too_long || has_nul)
-    {
-      if (!post_line(m, too_long ? "\x01ERR command line past maximum length" : "\x01ERR NUL byte in command line"))
-        break;
-      continue;
-    }
-    while (len && buf[len - 1] == '\r')
+    while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
       buf[--len] = 0;
-    if (!post_line(m, buf))
+    LineEv *ev = malloc(sizeof *ev);
+    Context *ctx = ev ? context_create(ev, on_line) : NULL;
+    if (!ctx || !(ev->m = m, ev->line = strdup(buf)) || !engine_add(m->evt, ctx, PRIO_LINE))
+    {
+      free(ev ? ev->line : NULL), free(ev), context_destroy(ctx);
       break;
+    }
     if (!strcmp(buf, "QUIT"))
     {
       quit_sent = true;
       break;
     }
   }
-  if (!quit_sent && !post_line(m, "QUIT"))
-    engine_stop(m->evt);
+  if (!quit_sent)
+  {
+    LineEv *ev = malloc(sizeof *ev);
+    Context *ctx = ev ? context_create(ev, on_line) : NULL;
+    if (!ctx || !(ev->m = m, ev->line = strdup("QUIT")) || !engine_add(m->evt, ctx, PRIO_LINE))
+    {
+      free(ev ? ev->line : NULL), free(ev), context_destroy(ctx);
+      engine_stop(m->evt);
+    }
+  }
   free(buf);
   return NULL;
 }
@@ -679,17 +567,8 @@ int serve_multi(Server *sv, Conv *lanes, int n, bool framed)
   engine_run(m.evt);
   pthread_join(th, NULL); /* (it ends after the QUIT it read, or stdin's end it posted as one) */
   for (int i = 0; i < n; i++)
-  {
-    if (m.lane[i].st == READING && !conv_cancel_read(&m.lane[i].c, sv))
-      (void)conv_restart(&m.lane[i].c, sv);
-    free(m.lane[i].g.ids);
-    m.lane[i].g.ids = NULL;
     lanes[i] = m.lane[i].c;
-  }
-  for (int k = 0; k < m.nwait; k++)
-    free(m.wait[k].ids);
   engine_destroy(m.evt);
-  ev_drain_pending();
   free(m.lane);
   free(m.wait);
   return 0;

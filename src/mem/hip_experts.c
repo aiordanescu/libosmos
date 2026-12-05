@@ -1,18 +1,11 @@
 /* the experts' store built from a plan (osmos/mem/experts.h): its pool's and stream's pinned host slots, then the
    membrane over them */
-#define _GNU_SOURCE
-#include <fcntl.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-#include "osmos/gpu/bufs.h"
-#include "osmos/mem/arena.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/host_slots.h"
-#include "osmos/model/expert_units.h"
-#include "osmos/model/gguf.h"
 #include "osmos/run/fit.h"
 
 #include <hip/hip_runtime_api.h>
@@ -42,44 +35,6 @@ void experts_destroy(Experts *e)
   membrane_destroy(e->mem); /* its readers stopped, then its memory */
   host_slots_destroy(e->stream), host_slots_destroy(e->slots);
   memset(e, 0, sizeof *e);
-}
-
-bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR])
-{
-  const Gguf *m = s->model;
-  const uint32_t ML = s->n_moe_layers, E = s->n_experts;
-  if (!ML)
-    return true;
-  const size_t n = (size_t)ML * E;
-  PoolUnit *units = calloc(n, sizeof *units);
-  uint32_t *order = experts_order(ML, E, NULL, false);
-  bool ok = units && order && (*s->xfds = malloc((size_t)m->n_files * sizeof **s->xfds));
-  for (int i = 0; ok && i < m->n_files; i++)
-    (*s->xfds)[i] = -1;
-  for (int i = 0; ok && i < m->n_files; i++)
-    ok = ((*s->xfds)[i] = open(m->paths[i], O_RDONLY | O_DIRECT)) >= 0;
-  ok = (ok && expert_units(s->tensors, ML, E, *s->xfds, units, n) == n) ||
-       osmos_fail(err, "out of memory, a model file not opened O_DIRECT, or the experts not n_experts equal slices");
-  ExpertsPlan plan;
-  char merr[OSMOS_ERR] = "";
-  ok = ok && (experts_plan(units, ML, E, order, 0, s->budget, s->fixed_bytes, ARENA_GRAIN, &plan) ||
-              osmos_fail(err, "the experts' plan refused"));
-  ok = ok && (experts_create(s->ledger, units, ML, E, order, &plan, ARENA_GRAIN, s->readers, experts_host_copy, NULL, 0,
-                             true, s->ex, merr) ||
-              osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused"));
-  if (ok)
-    *s->pinned_bytes = host_slots_bytes(s->ex->slots) + host_slots_bytes(s->ex->stream);
-  if (ok && (*s->whole = membrane_whole(s->ex->mem)))
-  {
-    const void **tab = experts_ready_tab(s->ex->mem, ML, E, 3);
-    ok = (tab && gpu_bufs_one(s->bufs, s->ledger, s->exp_tab, n * 3 * sizeof *tab) &&
-          hipMemcpy((void *)*s->exp_tab, tab, n * 3 * sizeof *tab, hipMemcpyHostToDevice) == hipSuccess) ||
-         osmos_fail(err, "the experts' address table not made");
-    *s->h_tab = tab;
-  }
-  ok = ok && ((*s->h_ex = malloc(E * sizeof **s->h_ex)) || osmos_fail(err, "out of memory"));
-  free(units), free(order);
-  return ok;
 }
 
 uint64_t experts_fit_now(OsmosLedger *l, uint64_t fixed)

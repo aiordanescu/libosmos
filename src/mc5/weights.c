@@ -91,11 +91,17 @@ static bool applies(const Mc5Geometry *g, When w, int l)
 static const GgufTensor *claim(const Gguf *model, const Mc5Geometry *g, bool *taken, const Role *r, const char *name,
                                char *err)
 {
+  const GgufTensor *t = gguf_tensor(model, name);
+  if (!t)
+    return osmos_fail(err, "%s: %s", name, "missing"), NULL;
   uint64_t want[GGUF_MAX_DIMS];
   int n = 0;
   for (; n < GGUF_MAX_DIMS && r->dims[n] != D_NONE; n++)
     want[n] = dim(g, r->dims[n]);
-  return gguf_claim_tensor(model, taken, name, want, n, r->path, r->types, err);
+  if (!gguf_check_tensor(t, name, want, n, -1, NULL, r->path, r->types, err))
+    return NULL;
+  taken[t - model->tensors] = true;
+  return t;
 }
 
 void mc5_weights_destroy(Mc5Weights *w) { free(w); }
@@ -122,7 +128,9 @@ Mc5Weights *mc5_weights_create(const Gguf *model, char err[OSMOS_ERR])
         ok = (*(const GgufTensor **)((char *)&w->layer[l] + roles[i].field) =
                   claim(model, g, taken, &roles[i], name, err));
       }
-  ok = ok && gguf_check_unclaimed(model, taken, NULL, NULL, "a tensor no role of this layer's kind takes", err);
+  for (size_t i = 0; ok && i < model->n_tensors; i++)
+    if (!taken[i])
+      ok = osmos_fail(err, "%s: %s", model->tensors[i].name, "a tensor no role of this layer's kind takes");
   free(taken);
   if (!ok)
     return free(w), NULL;

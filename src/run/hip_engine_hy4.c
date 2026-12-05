@@ -20,7 +20,7 @@ _Static_assert(HY4_MAX_BACK >= OSMOS_MAX_BLOCK, "a drafted round's tokens within
 
 /* a step's most tokens when the server names none (a prompt's chunk), and a round's most kept rows */
 #define HY4_STEP_TOKENS 2048
-#define HY4_LOGIT_ROWS OSMOS_LOGIT_ROWS
+#define HY4_LOGIT_ROWS (OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1))
 #define HY4_MAX_FILES 16
 
 typedef struct Model
@@ -134,9 +134,35 @@ static void e_kept(const void *p, KeptView *k) { hy4_kept(((const Eng *)p)->f, k
 
 static uint32_t e_block(const void *p) { return ((const Eng *)p)->drafts; }
 static bool e_whole(const void *p) { return hy4_forward_whole(((const Eng *)p)->f); }
-static bool e_kv_full(const void *p) { return hy4_forward_kv_full(((const Eng *)p)->f); }
 
-OSMOS_SEQ_WRAPPERS(hy4_seq_, hy4_seq_reset)
+static void *s_create(void *p, char err[OSMOS_ERR]) { return hy4_seq_create(((Eng *)p)->f, err); }
+static void s_destroy(void *s) { hy4_seq_destroy(s); }
+static bool s_reset(void *s, char err[OSMOS_ERR]) { return hy4_seq_reset(s, err); }
+static bool s_prompt(void *s, uint32_t end) { return hy4_seq_prompt(s, end); }
+static bool s_rollback(void *s, uint32_t n) { return hy4_seq_rollback(s, n); }
+static uint32_t s_reach(const void *s) { return hy4_seq_reach(s); }
+static int32_t s_position(const void *s) { return hy4_seq_position(s); }
+static uint64_t s_state_bytes(const void *s) { return hy4_seq_state_bytes(s); }
+
+static bool s_save_to(const void *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
+{
+  return hy4_seq_save_to(s, sink, ctx, err);
+}
+
+static bool s_load_from(void *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
+{
+  return hy4_seq_load_from(s, bytes, src, ctx, err);
+}
+
+static uint64_t s_mark_bytes(const void *s) { return hy4_seq_mark_bytes(s); }
+static bool s_mark_save(const void *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return hy4_seq_mark_save(s, out, bytes, err);
+}
+static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return hy4_seq_mark_load(s, in, bytes, err);
+}
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
@@ -158,39 +184,38 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   Eng *e = p;
   if (cum_min < HY4_DRAFT_CUM_MIN)
     cum_min = HY4_DRAFT_CUM_MIN;
-  for (uint32_t base = 0; base < n; base += OSMOS_MAX_LANES)
+  uint32_t most[OSMOS_MAX_LANES];
+  bool done[OSMOS_MAX_LANES];
+  for (uint32_t i = 0; i < n; i++)
+    most[i] = e->drafts ? hy4_seq_draft_most(e->f, oseq_impl(seqs[i]), y[i], e->drafts) : 0, done[i] = !most[i],
+    counts[i] = 0;
+  for (uint32_t i = 0; i < n; i++)
   {
-    const uint32_t chunk = n - base < OSMOS_MAX_LANES ? n - base : OSMOS_MAX_LANES;
-    uint32_t most[OSMOS_MAX_LANES];
-    bool done[OSMOS_MAX_LANES];
-    for (uint32_t i = 0; i < chunk; i++)
-      most[i] = e->drafts ? hy4_seq_draft_most(e->f, oseq_impl(seqs[base + i]), y[base + i], e->drafts) : 0,
-      done[i] = !most[i], counts[base + i] = 0;
-    for (uint32_t i = 0; i < chunk; i++)
+    if (done[i])
+      continue;
+    Hy4Seq *s[HY4_DRAFT_LANES];
+    int32_t ys[HY4_DRAFT_LANES];
+    uint32_t at[HY4_DRAFT_LANES], k = 0;
+    for (uint32_t j = i; j < n && k < HY4_DRAFT_LANES; j++) /* the lanes of i's block, in order */
+      if (!done[j] && most[j] == most[i])
+        at[k] = j, s[k] = oseq_impl(seqs[j]), ys[k++] = y[j], done[j] = true;
+    int32_t d[HY4_DRAFT_LANES][OSMOS_MAX_BLOCK];
+    float c[HY4_DRAFT_LANES][OSMOS_MAX_BLOCK];
+    int got[HY4_DRAFT_LANES];
+    if (!hy4_seq_draft_all(e->f, s, ys, k, most[i], conf_min, cum_min, d[0], c[0], OSMOS_MAX_BLOCK, got, err))
+      return false;
+    e->draft_passes++;
+    for (uint32_t m = 0; m < k; m++)
     {
-      if (done[i])
-        continue;
-      Hy4Seq *s[HY4_DRAFT_LANES];
-      int32_t ys[HY4_DRAFT_LANES];
-      uint32_t at[HY4_DRAFT_LANES], k = 0;
-      for (uint32_t j = i; j < chunk && k < HY4_DRAFT_LANES; j++) /* the lanes of i's block, in order */
-        if (!done[j] && most[j] == most[i])
-          at[k] = base + j, s[k] = oseq_impl(seqs[base + j]), ys[k++] = y[base + j], done[j] = true;
-      int32_t d[HY4_DRAFT_LANES][OSMOS_MAX_BLOCK];
-      float c[HY4_DRAFT_LANES][OSMOS_MAX_BLOCK];
-      int got[HY4_DRAFT_LANES];
-      if (!hy4_seq_draft_all(e->f, s, ys, k, most[i], conf_min, cum_min, d[0], c[0], OSMOS_MAX_BLOCK, got, err))
-        return false;
-      e->draft_passes++;
-      for (uint32_t m = 0; m < k; m++)
-      {
-        counts[at[m]] = got[m];
-        memcpy(drafts[at[m]], d[m], sizeof d[m]), memcpy(conf[at[m]], c[m], sizeof c[m]);
-      }
+      counts[at[m]] = got[m];
+      memcpy(drafts[at[m]], d[m], sizeof d[m]), memcpy(conf[at[m]], c[m], sizeof c[m]);
     }
   }
   return true;
 }
+
+static bool e_kv_full(const void *p) { return hy4_forward_kv_full(((const Eng *)p)->f); }
+static uint32_t s_pages(const void *s) { return hy4_seq_pages(s); }
 
 const OsmosFamily osmos_hy4 = {
     "hy_v4_flash",
@@ -205,6 +230,5 @@ const OsmosFamily osmos_hy4 = {
     NULL,
     e_kv_full,
     s_pages,
-    NULL,
     NULL,
 };

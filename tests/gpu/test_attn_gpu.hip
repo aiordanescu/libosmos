@@ -240,7 +240,7 @@ static void gathered(uint32_t heads) {
   std::vector<int32_t> s1((size_t) kGTok * OPS_MAX_SELECT), s2(s1.size()), n1(kGTok), n2(kGTok);
   for (int pass = 0; pass < 2; pass++) {
     CHECK(ops_topk(pass ? part : full, stride, pos, ratio, kSel, db, kGBlock, words, kGTok, sel, OPS_MAX_SELECT, n_sel,
-                   nullptr, 0, nullptr));
+                   nullptr));
     CHECK(hipMemcpy((pass ? s2 : s1).data(), sel, s1.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(hipMemcpy((pass ? n2 : n1).data(), n_sel, kGTok * 4, hipMemcpyDeviceToHost) == hipSuccess);
   }

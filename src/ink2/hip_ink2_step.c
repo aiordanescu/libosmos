@@ -378,6 +378,12 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
     f->pf.total[kind][b] += f->pf.step[b], f->pf.step[b] = 0;
   if (f->pf.on)
     f->pf.tokens[kind] += n, f->pf.steps[kind]++;
+  for (uint32_t r = 0; r < runs; r++)
+  {
+    Ink2Seq *s = seqs[r];
+    s->pos += (int32_t)lens[r];
+    s->reach = s->reach + lens[r] < INK2_MAX_BACK ? s->reach + lens[r] : INK2_MAX_BACK;
+  }
   return true;
 }
 
@@ -439,7 +445,7 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   ok = ok && ((overflow_read(&f->ovf, f->st) && gpu_stream_wait(f->wait_ev, f->st, total <= MV_MAX_TOKENS)) ||
               osmos_fail(err, "a GPU call failed"));
   if (!ok)
-    (void)gpu_stream_drain((void *)f->st);
+    (void)hipDeviceSynchronize();
   membrane_end(f->mem);
   const int32_t overflow = ok ? *f->pin_overflow : 0;
   if (ok && overflow)
@@ -454,12 +460,6 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
       ink2_seq_fail(seqs[i]);
     }
     return false;
-  }
-  for (uint32_t r = 0; r < runs; r++)
-  {
-    Ink2Seq *s = seqs[r];
-    s->pos += (int32_t)lens[r];
-    s->reach = s->reach + lens[r] < INK2_MAX_BACK ? s->reach + lens[r] : INK2_MAX_BACK;
   }
   f->n = (uint32_t)total;
   return true;

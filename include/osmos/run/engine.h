@@ -139,7 +139,6 @@ bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_
 bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
 
 uint32_t osmos_block(const Osmos *e);
-bool oseq_draft_ready(const OsmosSeq *s);
 bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR]);
 bool oseq_seed_all(OsmosSeq *const *s, const int32_t *from, const int32_t *to, uint32_t n, char err[OSMOS_ERR]);
 int oseq_draft(OsmosSeq *s, int32_t y, float conf_min, float cum_min, int32_t drafts[OSMOS_MAX_BLOCK],

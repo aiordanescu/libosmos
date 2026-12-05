@@ -23,6 +23,8 @@ static void npu_free(Forward *f)
     hipEventDestroy(f->npu_packed), f->npu_packed = NULL;
   if (f->npu_gpu_done)
     hipEventDestroy(f->npu_gpu_done), f->npu_gpu_done = NULL;
+  if (f->npu_resumed)
+    hipEventDestroy(f->npu_resumed), f->npu_resumed = NULL;
   if (f->npu_tok)
     ledger_host_free(f->ledger, f->npu_tok);
   if (f->npu_tails)
@@ -82,7 +84,8 @@ bool fwd_npu_make(Forward *f, const char *dir, float share, char *err)
       !(f->npu_wu = malloc(cap * sizeof *f->npu_wu)) || !(f->npu_c0 = malloc(max * sizeof *f->npu_c0)) ||
       !(f->npu_c1 = malloc(max * sizeof *f->npu_c1)) ||
       hipEventCreateWithFlags(&f->npu_packed, hipEventDisableTiming) != hipSuccess ||
-      hipEventCreateWithFlags(&f->npu_gpu_done, hipEventDisableTiming) != hipSuccess)
+      hipEventCreateWithFlags(&f->npu_gpu_done, hipEventDisableTiming) != hipSuccess ||
+      hipEventCreateWithFlags(&f->npu_resumed, hipEventDisableTiming) != hipSuccess)
   {
     npu_free(f);
     return osmos_fail(err, "the NPU: out of memory");
@@ -193,6 +196,8 @@ bool fwd_npu_run(Forward *f, NpuKind kind, int l, uint32_t parts, char *err)
   const uint32_t cols = gu ? g->expert_ff : g->n_embd;
   const QTypeInfo *qi = qtype_info(qt);
   char nerr[OSMOS_ERR] = "";
+  if (f->npu_timed)
+    f->npu_timed = false;
   if (!qi || hipEventRecord(f->npu_gpu_done, NULL) != hipSuccess)
     return osmos_fail(err, "the NPU's packing failed");
   const uint64_t w_bytes = (uint64_t)g->expert_ff * g->n_embd / qi->values * qi->bytes; /* either matrix: D x FF */
@@ -230,6 +235,9 @@ bool fwd_npu_run(Forward *f, NpuKind kind, int l, uint32_t parts, char *err)
     }
   }
   f->npu_gpu_ahead_ms += ahead && hipEventQuery(f->npu_gpu_done) == hipErrorNotReady;
+  if (hipEventRecord(f->npu_resumed, NULL) != hipSuccess)
+    return osmos_fail(err, "the NPU's resume event");
+  f->npu_timed = true;
   return true;
 }
 

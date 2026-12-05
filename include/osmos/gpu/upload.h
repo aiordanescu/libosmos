@@ -28,13 +28,6 @@ void gpu_free_table(OsmosLedger *l, const Gguf *g, void **dev, const bool *share
 /* the bytes a table holds (each tensor read, a shared one - shared[i] - not its): a build's count of its upload */
 uint64_t gpu_table_bytes(const Gguf *g, void *const *dev, const bool *shared);
 
-struct GpuBufs;
-/* concatenate k resident tensors of g into one new GpuBufs allocation (*slot_out): copies each dev[i] into the
-   combined buffer, frees each original dev[i] via l, repoints dev[i] into the buffer, and marks in_joint[i].
-   returns the combined buffer, or NULL on allocation/copy failure */
-void *gpu_joint_concat(struct GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev, bool *in_joint,
-                       const GgufTensor *const *t, int k, void **slot_out);
-
 /* a head's Q8_0 copy: V rows of D values (type, row_bytes apart on the device) dequantized and quantized again by
    ggml's Q8_0 (q4x_kv_put: blocks of 32, d = amax / 127) 4,096 rows at a time, into a new allocation *out - Qwen3.5's
    and LFM3's head. false (*out NULL) where the GPU refused or a launch failed; *out l's (freed

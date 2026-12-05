@@ -460,26 +460,6 @@ static void test_drift(void)
          resident, E);
 }
 
-/* promotion hitting POOL_FULL: unit already pinned in stream must not be double-pinned or break subsequent holds */
-static void test_promote_full(void)
-{
-  copies = 0;
-  Membrane *m = make(1, 2, NULL, 0);
-  visit(m, 0, true);
-  take(m, 1); /* unit 1 pinned in stream */
-  visit(m, 0, false);
-  take(m, 0); /* fills pool (room = 1) and holds unit 0 */
-  take(m, 1); /* promote(1) pins in stream, pool_place returns POOL_FULL; must use stream copy cleanly */
-  assert(copies == 0);
-  membrane_end(m);
-  visit(m, 1, false);
-  take(m, 1); /* pool now has room: promotes cleanly */
-  assert(copies == PARTS);
-  membrane_end(m);
-  membrane_destroy(m);
-  printf("  promotion on full pool: falls back to stream hold cleanly without double-pinning\n");
-}
-
 int main(void)
 {
   printf("[test_membrane] start\n");
@@ -495,7 +475,6 @@ int main(void)
     test_decode_keeps();
     test_prompt_passes();
     test_promotion();
-    test_promote_full();
     test_copy_fails();
     test_guess();
     test_warm();

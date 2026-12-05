@@ -58,13 +58,7 @@ bool oseq_save_to(const OsmosSeq *s, StateSink sink, void *ctx, char err[OSMOS_E
 bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
-  if (!s || !src)
-    return osmos_fail(err, "no sequence or source");
-  Osmos *e = s->e;
-  e->kv_refused = false;
-  const bool ok = e->fam->load_from(s->impl, bytes, src, ctx, err);
-  e->kv_refused = !ok && e->fam->kv_full && e->fam->kv_full(e->impl);
-  return engine_named(e->fam, err, ok);
+  return s && src ? engine_named(s->e->fam, err, s->e->fam->load_from(s->impl, bytes, src, ctx, err)) : osmos_fail(err, "no sequence or source");
 }
 
 /* one buffer as the pieces' sink and source: its bytes in order, never past its end */
@@ -134,13 +128,6 @@ bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_
   if (!s || !in)
     return osmos_fail(err, "no sequence or mark");
   return s->e->fam->mark_load ? engine_named(s->e->fam, err, s->e->fam->mark_load(s->impl, in, bytes, err)) : oseq_load(s, in, bytes, err);
-}
-
-bool oseq_draft_ready(const OsmosSeq *s)
-{
-  if (!s || !osmos_block(s->e))
-    return false;
-  return s->e->fam->seq_draft_ready ? s->e->fam->seq_draft_ready(s->impl) : true;
 }
 
 bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])

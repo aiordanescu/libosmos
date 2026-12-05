@@ -12,6 +12,13 @@ bool request_qwen(const Json *body, Request *r, char err[OSMOS_ERR])
 {
   const Json *msgs = json_get(body, "messages"), *eff = request_effort(body);
   const Json *pt = json_get(json_get(body, "chat_template_kwargs"), "preserve_thinking");
+  JsonBuf rf = {0};
+  const bool rf_ok = request_format(body, &rf, err), formatted = rf.n > 0;
+  free(rf.p);
+  if (!rf_ok)
+    return false;
+  if (formatted)
+    return osmos_fail(err, "response_format: Qwen's template has no response format (text only)");
   if (eff && eff->type != JSON_NULL && (eff->type != JSON_STRING || eff->len >= sizeof r->level))
     return osmos_fail(err, "reasoning_effort: low, medium, high, xhigh or none");
   if (pt && pt->type != JSON_TRUE && pt->type != JSON_FALSE && pt->type != JSON_NULL)
@@ -33,6 +40,13 @@ bool request_qwen4(const Json *body, Request *r, char err[OSMOS_ERR])
   const Json *msgs = json_get(body, "messages"), *eff = request_effort(body);
   const Json *kw = json_get(body, "chat_template_kwargs");
   const Json *pt = json_get(kw, "preserve_thinking"), *et = json_get(kw, "enable_thinking");
+  JsonBuf rf = {0};
+  const bool rf_ok = request_format(body, &rf, err), formatted = rf.n > 0;
+  free(rf.p);
+  if (!rf_ok)
+    return false;
+  if (formatted)
+    return osmos_fail(err, "response_format: Qwen4's template has no response format (text only)");
   if (et && et->type != JSON_TRUE && et->type != JSON_FALSE && et->type != JSON_NULL)
     return osmos_fail(err, "chat_template_kwargs.enable_thinking: true or false");
   if (pt && pt->type != JSON_TRUE && pt->type != JSON_FALSE && pt->type != JSON_NULL)

@@ -45,13 +45,10 @@ __device__ float norm_rope(float x, const float* w, float eps, float pos, const 
 }
 
 // a block a (head, token)
-__global__ __launch_bounds__(kDim) void ix_q_kernel(const float* x, uint32_t n_tok, uint32_t heads, Q4xRope rope,
-                                                    const float* w, float eps, int32_t pos0, float* q) {
-  const uint32_t h = blockIdx.x;
-  for (uint32_t t = blockIdx.y; t < n_tok; t += gridDim.y) {
-    const uint64_t i = ((uint64_t) t * heads + h) * kDim + threadIdx.x;
-    q[i] = norm_rope(x[i], w, eps, (float) (pos0 + (int32_t) t), rope);
-  }
+__global__ __launch_bounds__(kDim) void ix_q_kernel(const float* x, uint32_t heads, Q4xRope rope, const float* w,
+                                                    float eps, int32_t pos0, float* q) {
+  const uint64_t i = ((uint64_t) blockIdx.y * heads + blockIdx.x) * kDim + threadIdx.x;
+  q[i] = norm_rope(x[i], w, eps, (float) (pos0 + (int32_t) blockIdx.y), rope);
 }
 
 // a block a pooled block j: its members summed in order, times 1 / ratio, normed and rotated at its first
@@ -108,11 +105,9 @@ template <uint32_t N>
 __global__ __launch_bounds__(kDim) void ix_q_runs_kernel(IxQBatch<N> b, uint32_t heads, Q4xRope rope, const float* w,
                                                          float eps) {
   const Q4xIxQRun& run = b.r[blockIdx.z];
-  const uint32_t h = blockIdx.x;
-  for (uint32_t t = blockIdx.y; t < run.n_tok; t += gridDim.y) {
-    const uint64_t i = ((uint64_t) t * heads + h) * kDim + threadIdx.x;
-    run.q[i] = norm_rope(run.x[i], w, eps, (float) (run.pos0 + (int32_t) t), rope);
-  }
+  if (blockIdx.y >= run.n_tok) return;
+  const uint64_t i = ((uint64_t) blockIdx.y * heads + blockIdx.x) * kDim + threadIdx.x;
+  run.q[i] = norm_rope(run.x[i], w, eps, (float) (run.pos0 + (int32_t) blockIdx.y), rope);
 }
 
 template <uint32_t N>
@@ -315,24 +310,20 @@ __global__ __launch_bounds__(sel::kSelectThreads) void ix_pick_kernel(const floa
 // a small step's pick on many blocks: each of sel::kChunks chunks' top `blocks` (ix_chunk_kernel), then the
 // top `blocks` of those (ix_merge_kernel) - the same blocks, in the same order (attn.hip's chunk_kernel)
 __global__ __launch_bounds__(sel::kSelectThreads) void ix_chunk_kernel(const float* score, int32_t p0, uint32_t ratio,
-                                                                       uint32_t blocks, uint32_t stride,
-                                                                       uint32_t* ckey, uint32_t* citem,
-                                                                       uint32_t* ccount) {
+                                                                       uint32_t blocks, uint32_t stride) {
   const uint32_t m = blockIdx.x, t = blockIdx.y, nv = (uint32_t) (p0 + (int32_t) t + 1) / ratio;
   if (nv <= blocks) return;  // ix_merge_kernel's: every block
   const uint32_t per = (nv + sel::kChunks - 1) / sel::kChunks, lo = min(nv, m * per), hi = min(nv, lo + per);
   const uint32_t* key = (const uint32_t*) (score + (uint64_t) t * stride);
-  uint32_t* ck = ckey + ((uint64_t) t * sel::kChunks + m) * blocks;
-  uint32_t* ci = citem + ((uint64_t) t * sel::kChunks + m) * blocks;
+  uint32_t* ck = sel::g_ckey + ((uint64_t) t * sel::kChunks + m) * sel::kChunkK;
+  uint32_t* ci = sel::g_citem + ((uint64_t) t * sel::kChunks + m) * sel::kChunkK;
   const uint32_t got = sel::select_core(hi - lo, blocks, [&](uint32_t c) { return key[lo + c]; },
                                         [&](uint32_t c, uint32_t slot) { ck[slot] = key[lo + c], ci[slot] = lo + c; });
-  if (threadIdx.x == 0) ccount[t * sel::kChunks + m] = got;
+  if (threadIdx.x == 0) sel::g_ccount[t * sel::kChunks + m] = got;
 }
 
 __global__ __launch_bounds__(sel::kSelectThreads) void ix_merge_kernel(int32_t p0, uint32_t ratio, uint32_t blocks,
-                                                                       int32_t* out, int32_t* npick,
-                                                                       const uint32_t* ckey, const uint32_t* citem,
-                                                                       const uint32_t* ccount) {
+                                                                       int32_t* out, int32_t* npick) {
   __shared__ uint32_t off[sel::kChunks + 1];
   const uint32_t t = blockIdx.x, nv = (uint32_t) (p0 + (int32_t) t + 1) / ratio;
   if (nv <= blocks) {
@@ -341,14 +332,14 @@ __global__ __launch_bounds__(sel::kSelectThreads) void ix_merge_kernel(int32_t p
   }
   if (threadIdx.x == 0) {
     off[0] = 0;
-    for (uint32_t m = 0; m < sel::kChunks; m++) off[m + 1] = off[m] + ccount[t * sel::kChunks + m];
+    for (uint32_t m = 0; m < sel::kChunks; m++) off[m + 1] = off[m] + sel::g_ccount[t * sel::kChunks + m];
   }
   __syncthreads();
-  const uint32_t* ck = ckey + (uint64_t) t * sel::kChunks * blocks;
-  const uint32_t* ci = citem + (uint64_t) t * sel::kChunks * blocks;
+  const uint32_t* ck = sel::g_ckey + (uint64_t) t * sel::kChunks * sel::kChunkK;
+  const uint32_t* ci = sel::g_citem + (uint64_t) t * sel::kChunks * sel::kChunkK;
   int32_t* row = out + (uint64_t) t * blocks;
-  sel::select_core(off[sel::kChunks], blocks, [&](uint32_t i) { return ck[sel::chunk_slot(off, blocks, i)]; },
-                   [&](uint32_t i, uint32_t slot) { row[slot] = (int32_t) ci[sel::chunk_slot(off, blocks, i)]; });
+  sel::select_core(off[sel::kChunks], blocks, [&](uint32_t i) { return ck[sel::chunk_slot(off, i)]; },
+                   [&](uint32_t i, uint32_t slot) { row[slot] = (int32_t) ci[sel::chunk_slot(off, i)]; });
   if (threadIdx.x == 0) npick[t] = (int32_t) blocks;
 }
 
@@ -380,7 +371,7 @@ bool launch_ix_q_n(const Q4xIxQRun* runs, uint32_t m, uint32_t heads, const Q4xR
     b.r[i] = runs[i];
     if (b.r[i].n_tok > max_tok) max_tok = b.r[i].n_tok;
   }
-  ix_q_runs_kernel<N><<<dim3(heads, launches::grid_y(max_tok), m), kDim, 0, s>>>(b, heads, rope, norm, eps);
+  ix_q_runs_kernel<N><<<dim3(heads, max_tok, m), kDim, 0, s>>>(b, heads, rope, norm, eps);
   return ok();
 }
 
@@ -475,16 +466,11 @@ static bool ix_pick_one(const Q4xIxPickRun& r, uint32_t heads, uint32_t ratio, u
             r.q + (uint64_t) t0 * heads * kDim, r.pooled, n, heads, p0, ratio, nv, scratch, r.block_table, bpp);
       if (!ok()) return false;
     }
-    const uint64_t score_floats = (uint64_t) n * nv;
-    if (sel::chunked(n, nv, blocks) && scratch_floats >= score_floats + sel::chunk_words(n, blocks)) {
-      uint32_t* ck = (uint32_t*) (scratch + score_floats);
-      uint32_t* ci = ck + (uint64_t) n * sel::kChunks * blocks;
-      uint32_t* cc = ci + (uint64_t) n * sel::kChunks * blocks;
-      ix_chunk_kernel<<<dim3(sel::kChunks, n), sel::kSelectThreads, 0, st(stream)>>>(scratch, p0, ratio, blocks, nv,
-                                                                                     ck, ci, cc);
+    if (sel::chunked(n, nv, blocks)) {
+      ix_chunk_kernel<<<dim3(sel::kChunks, n), sel::kSelectThreads, 0, st(stream)>>>(scratch, p0, ratio, blocks, nv);
       if (!ok()) return false;
       ix_merge_kernel<<<n, sel::kSelectThreads, 0, st(stream)>>>(p0, ratio, blocks, r.sel + (uint64_t) t0 * blocks,
-                                                                  r.npick + t0, ck, ci, cc);
+                                                                  r.npick + t0);
     } else {
       ix_pick_kernel<<<n, sel::kSelectThreads, 0, st(stream)>>>(scratch, p0, ratio, blocks, nv,
                                                                  r.sel + (uint64_t) t0 * blocks, r.npick + t0);
@@ -497,7 +483,7 @@ static bool ix_pick_one(const Q4xIxPickRun& r, uint32_t heads, uint32_t ratio, u
 extern "C" bool q4x_ix_q(const float* x, uint32_t n_tok, uint32_t heads, const Q4xRope* rope, const float* norm,
                          float eps, int32_t pos0, float* q, void* stream) {
   if (!x || !norm || !q || !n_tok || !heads || !rope_ok(rope) || pos0 < 0) return false;
-  ix_q_kernel<<<dim3(heads, launches::grid_y(n_tok)), kDim, 0, st(stream)>>>(x, n_tok, heads, *rope, norm, eps, pos0, q);
+  ix_q_kernel<<<dim3(heads, n_tok), kDim, 0, st(stream)>>>(x, heads, *rope, norm, eps, pos0, q);
   return ok();
 }
 

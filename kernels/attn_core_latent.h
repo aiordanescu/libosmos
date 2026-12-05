@@ -276,7 +276,7 @@ __global__ __launch_bounds__((HT / VR) * (VD / VC)) void values_kernel(Keys K, c
 
 // a launch's three kernels: small tiles for a few tokens, the large ones else; F every key F32
 template <bool F>
-bool launch(const Keys& K, const float* q, const float* sink, float scale, uint32_t heads, uint32_t head_dim,
+void launch(const Keys& K, const float* q, const float* sink, float scale, uint32_t heads, uint32_t head_dim,
             uint32_t keys, uint32_t n_tok, float* scores, float* den, float* o, hipStream_t ss) {
   if (n_tok < kSmallTok) {
     constexpr int ST = (kSmallHeads / kSmallR) * (kSmallKeys / kSmallC);
@@ -284,25 +284,20 @@ bool launch(const Keys& K, const float* q, const float* sink, float scale, uint3
     scores_kernel<kSmallHeads, kSmallR, kSmallC, kSmallKeys, F>
         <<<dim3((keys + kSmallKeys - 1) / kSmallKeys, heads / kSmallHeads, n_tok), ST, 0, ss>>>(K, q, scale, heads,
                                                                                                 scores);
-    if (!ok()) return false;
     softmax_kernel<<<dim3((heads + kSmThreads / kWave - 1) / (kSmThreads / kWave), n_tok), kSmThreads, 0, ss>>>(
         K, sink, heads, scores, den);
-    if (!ok()) return false;
     values_kernel<kSmallHeads, kSmallR, kSmallC, kSmallDims, F>
         <<<dim3(head_dim / kSmallDims, heads / kSmallHeads, n_tok), VT, 0, ss>>>(K, scores, den, heads, o);
-    return ok();
+    return;
   }
   constexpr int ST = (kHeads / kSr) * (kSkeys / kSc), VT = (kHeads / kVr) * (kVdims / kVc);
   const uint32_t ht = heads / kHeads;
   scores_kernel<kHeads, kSr, kSc, kSkeys, F><<<dim3((keys + kSkeys - 1) / kSkeys, ht, n_tok), ST, 0, ss>>>(
       K, q, scale, heads, scores);
-  if (!ok()) return false;
   softmax_kernel<<<dim3((heads + kSmThreads / kWave - 1) / (kSmThreads / kWave), n_tok), kSmThreads, 0, ss>>>(
       K, sink, heads, scores, den);
-  if (!ok()) return false;
   values_kernel<kHeads, kVr, kVc, kVdims, F><<<dim3(head_dim / kVdims, ht, n_tok), VT, 0, ss>>>(K, scores, den,
                                                                                                heads, o);
-  return ok();
 }
 
 
@@ -323,8 +318,10 @@ inline bool run(const float* q, const void* ring, uint32_t ring_fmt, uint32_t sl
                kv_row_bytes((KvFmt) ring_fmt, head_dim), kv_row_bytes((KvFmt) ckv_fmt, head_dim)};
   float* den = scores + (uint64_t) n_tok * heads * K.stride;
   if (ring_fmt == KV_F32 && (!ckv || ckv_fmt == KV_F32))
-    return launch<true>(K, q, sink, scale, heads, head_dim, keys, n_tok, scores, den, o, st(stream));
-  return launch<false>(K, q, sink, scale, heads, head_dim, keys, n_tok, scores, den, o, st(stream));
+    launch<true>(K, q, sink, scale, heads, head_dim, keys, n_tok, scores, den, o, st(stream));
+  else
+    launch<false>(K, q, sink, scale, heads, head_dim, keys, n_tok, scores, den, o, st(stream));
+  return ok();
 }
 
 // Multi-sequence batched latent decode/verify: flattens up to kSmallTok (16) tokens across independent sequences
@@ -394,10 +391,8 @@ inline bool launch_many(const Ds4Tok* toks, uint32_t nt, const AttnCoreDesc& d, 
   scores_many_kernel<kSmallHeads, kSmallR, kSmallC, kSmallKeys, F, N>
       <<<dim3((keys + kSmallKeys - 1) / kSmallKeys, d.heads / kSmallHeads, nt), ST, 0, ss>>>(
           b, d.slots, d.window, d.dk, stride, ckv_page_shift, d.scaling, d.heads, scores);
-  if (!ok()) return false;
   softmax_many_kernel<N><<<dim3((d.heads + kSmThreads / kWave - 1) / (kSmThreads / kWave), nt), kSmThreads, 0, ss>>>(
       b, d.slots, d.window, d.dk, stride, sink, d.heads, scores, den);
-  if (!ok()) return false;
   values_many_kernel<kSmallHeads, kSmallR, kSmallC, kSmallDims, F, N>
       <<<dim3(d.dk / kSmallDims, d.heads / kSmallHeads, nt), VT, 0, ss>>>(
           b, d.slots, d.window, d.dk, stride, ckv_page_shift, scores, den, d.heads);

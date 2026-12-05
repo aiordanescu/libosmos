@@ -231,6 +231,42 @@ __device__ inline float bf16_round(float v) {  // to nearest, ties to even (src/
   return __uint_as_float(u & 0xFFFF0000u);
 }
 
+// a block a token, a thread a dim of the index: the input gathered (and a query's heads summed) into LDS, the dot in
+// double over the input in order, the norm thread 0's (the dims in order), as lsa_index
+__global__ __launch_bounds__(LSA_DIM) void index_kernel(const float* __restrict__ src, uint32_t row_stride,
+                                                        uint32_t kv_heads, uint32_t group, uint32_t head_dim,
+                                                        LsaDims dims, uint32_t in, const float* __restrict__ W,
+                                                        bool bf16, float* __restrict__ out, uint32_t pos0,
+                                                        const int32_t* __restrict__ bt, uint32_t page_size) {
+  __shared__ float x[LSA_IN_MAX];
+  __shared__ double y[LSA_DIM];
+  __shared__ double norm;
+  const uint32_t t = blockIdx.x, d = threadIdx.x, n0 = dims.hi0 - dims.lo0, free = n0 + (dims.hi1 - dims.lo1);
+  const float* row = src + (uint64_t) t * row_stride;
+  for (uint32_t i = d; i < in; i += LSA_DIM) {
+    const uint32_t h = i / free, j = i % free, dim = j < n0 ? dims.lo0 + j : dims.lo1 + (j - n0);
+    float v = 0.0f;
+    for (uint32_t g = 0; g < group; g++) v += row[(h * group + g) * head_dim + dim];
+    x[i] = v;
+  }
+  __syncthreads();
+  double s = 0.0;
+  for (uint32_t i = 0; i < in; i++) s = __dadd_rn(s, __dmul_rn((double) x[i], (double) W[(uint64_t) i * LSA_DIM + d]));
+  y[d] = s;
+  __syncthreads();
+  if (d == 0) {
+    double n = 0.0;
+    for (int k = 0; k < LSA_DIM; k++) n = __dadd_rn(n, __dmul_rn(y[k], y[k]));
+    n = sqrt(n);
+    norm = n > 1e-12 ? n : 1e-12;
+  }
+  __syncthreads();
+  const float v = (float) (y[d] / norm);
+  const uint64_t out_row =
+      bt ? (uint64_t) (uint32_t) bt[(pos0 + t) / page_size] * page_size + ((pos0 + t) & (page_size - 1u)) : (uint64_t) t;
+  out[out_row * LSA_DIM + d] = bf16 ? bf16_round(v) : v;
+}
+
 template <uint32_t N>
 struct IndexBatch {
   LsaIndexRun r[N];
@@ -472,8 +508,19 @@ extern "C" bool lsa_index_paged_gpu(const float* src, uint32_t n, uint32_t row_s
                                     uint32_t group, uint32_t head_dim, const LsaDims* dims, const float* W, bool bf16,
                                     float* out, uint32_t pos0, const int32_t* block_table, uint32_t page_size,
                                     void* stream) {
-  const LsaIndexRun run = {src, out, n, pos0, block_table, page_size};
-  return lsa_index_runs_gpu(&run, 1, row_stride, kv_heads, group, head_dim, dims, W, bf16, stream);
+  if (!src || !W || !out || !n || !group || !dims || dims->lo0 > dims->hi0 || dims->lo1 > dims->hi1 ||
+      dims->hi0 > head_dim || dims->hi1 > head_dim || (dims->hi1 > dims->lo1 && dims->lo1 < dims->hi0))
+    return false;
+  if (block_table) {
+    if (!page_size || (page_size & (page_size - 1u)) != 0) return false;
+  } else if (page_size) {
+    return false;
+  }
+  const uint32_t in = kv_heads * ((dims->hi0 - dims->lo0) + (dims->hi1 - dims->lo1));
+  if (!in || in > LSA_IN_MAX) return false;
+  index_kernel<<<n, LSA_DIM, 0, launches::st(stream)>>>(src, row_stride, kv_heads, group, head_dim, *dims, in, W, bf16,
+                                                        out, pos0, block_table, page_size);
+  return launches::ok();
 }
 
 extern "C" bool lsa_index_gpu(const float* src, uint32_t n, uint32_t row_stride, uint32_t kv_heads, uint32_t group,
@@ -532,22 +579,17 @@ extern "C" bool lsa_read_paged_gpu(const float* iq, uint32_t p, const float* cen
   if (nb && !all) {  // the K-th largest key, a byte at a time from the top, every step on the device
     const uint32_t grid = (nb + 255) / 256 < 512 ? (nb + 255) / 256 : 512;
     sel_init_kernel<<<1, 1, 0, st>>>(s->sel);
-    if (!launches::ok()) return false;
     for (int shift = 56; shift >= 0; shift -= 8) {
       hist_kernel<<<grid, 256, 0, st>>>(s->key, nb, s->sel, shift, s->hist);
-      if (!launches::ok()) return false;
       choose_kernel<<<1, 256, 0, st>>>(s->hist, s->sel, shift);
-      if (!launches::ok()) return false;
     }
+    if (!launches::ok()) return false;
   }
   if (nb && !all) {
     const uint32_t chunks = (nb + kChunk - 1) / kChunk;
     count_kernel<<<chunks, kChunkThreads, 0, st>>>(s->key, nb, s->sel, s->gt, s->eq);
-    if (!launches::ok()) return false;
     offsets_kernel<<<1, kThreads, 0, st>>>(s->gt, s->eq, chunks);
-    if (!launches::ok()) return false;
     write_kernel<<<chunks, kChunkThreads, 0, st>>>(s->key, nb, s->sel, s->gt, s->eq, s->picks);
-    if (!launches::ok()) return false;
   }
   if (nb) {
     sort_kernel<<<1, kThreads, 0, st>>>(s->key, nb, all, s->picks);

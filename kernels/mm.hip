@@ -98,8 +98,7 @@ __global__ void x16_kernel(const float* x, uint32_t xs, uint32_t n, uint32_t col
 // x16_put's conversion: the same bits
 constexpr uint32_t kX16Vec = 8;
 __global__ void x16_vec_kernel(const float* x, uint32_t xs, uint32_t n, uint32_t cols, _Float16* x16, int32_t* overflow) {
-  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
-  const uint32_t per = cols / kX16Vec, t = (uint32_t) (i / per), c = (uint32_t) (i % per) * kX16Vec;
+  const uint32_t i = blockIdx.x * kThreads + threadIdx.x, per = cols / kX16Vec, t = i / per, c = i % per * kX16Vec;
   if (t >= (n + mm::kTile - 1) / mm::kTile * mm::kTile) return;
   float4 a = make_float4(0, 0, 0, 0), b = a;
   if (t < n) {
@@ -559,17 +558,12 @@ extern "C" bool mm_x16(const float* x, uint32_t xs, uint32_t n, uint32_t cols, v
                        void* stream) {
   if (!n || n > MM_MAX_TOKENS || !cols || cols % mm::kTile || (n > 1 && xs < cols)) return false;
   const uint64_t work = (uint64_t) (n + mm::kTile - 1) / mm::kTile * mm::kTile * cols;  // whole tiles: past n, zero
-  if ((uintptr_t) x % 16 == 0 && xs % 4 == 0 && (uintptr_t) x16 % 16 == 0) {
-    const uint64_t blocks = (work / kX16Vec + kThreads - 1) / kThreads;
-    if (blocks > 0xffffffffu) return false;
-    x16_vec_kernel<<<(unsigned) blocks, kThreads, 0, (hipStream_t) stream>>>(
+  if ((uintptr_t) x % 16 == 0 && xs % 4 == 0 && (uintptr_t) x16 % 16 == 0 && work / kX16Vec < (1ull << 32))
+    x16_vec_kernel<<<(unsigned) ((work / kX16Vec + kThreads - 1) / kThreads), kThreads, 0, (hipStream_t) stream>>>(
         x, xs, n, cols, (_Float16*) x16, overflow);
-  } else {
-    const uint64_t blocks = (work + kThreads - 1) / kThreads;
-    if (blocks > 0xffffffffu) return false;
-    x16_kernel<<<(unsigned) blocks, kThreads, 0, (hipStream_t) stream>>>(
+  else
+    x16_kernel<<<(unsigned) ((work + kThreads - 1) / kThreads), kThreads, 0, (hipStream_t) stream>>>(
         x, xs, n, cols, (_Float16*) x16, overflow);
-  }
   return hipGetLastError() == hipSuccess;
 }
 
@@ -794,11 +788,8 @@ extern "C" bool mm_tokens(uint32_t type, const void* w0, uint32_t rows0, float* 
 // conversion: the same bits as mm_x16 a head at a time
 __global__ void x16_heads_kernel(const float* x, uint32_t xs, uint32_t n, uint32_t heads, uint32_t hs, uint32_t cols,
                                  _Float16* x16, int32_t* overflow) {
-  const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
-  const uint32_t per = cols / kX16Vec;
-  const uint64_t hper = (uint64_t) heads * per;
-  const uint32_t t = (uint32_t) (i / hper), h = (uint32_t) (i / per % heads), c = (uint32_t) (i % per) * kX16Vec;
-  const uint32_t n16 = (n + mm::kTile - 1) / mm::kTile * mm::kTile;
+  const uint32_t per = cols / kX16Vec, i = blockIdx.x * kThreads + threadIdx.x, t = i / (heads * per);
+  const uint32_t h = i / per % heads, c = i % per * kX16Vec, n16 = (n + mm::kTile - 1) / mm::kTile * mm::kTile;
   if (t >= n16) return;
   float4 a = make_float4(0, 0, 0, 0), b = a;
   if (t < n) {
@@ -820,9 +811,8 @@ extern "C" bool mm_x16_heads(const float* x, uint32_t xs, uint32_t n, uint32_t h
       (uintptr_t) x16 % 16 || (heads - 1) * (uint64_t) hs + cols > xs)
     return false;
   const uint64_t work = (uint64_t) (n + mm::kTile - 1) / mm::kTile * mm::kTile * heads * (cols / kX16Vec);
-  const uint64_t blocks = (work + kThreads - 1) / kThreads;
-  if (blocks > 0xffffffffu) return false;
-  x16_heads_kernel<<<(unsigned) blocks, kThreads, 0, (hipStream_t) stream>>>(
+  if (work >= (1ull << 32)) return false;
+  x16_heads_kernel<<<(unsigned) ((work + kThreads - 1) / kThreads), kThreads, 0, (hipStream_t) stream>>>(
       x, xs, n, heads, hs, cols, (_Float16*) x16, overflow);
   return hipGetLastError() == hipSuccess;
 }

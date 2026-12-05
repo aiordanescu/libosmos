@@ -12,8 +12,7 @@
 #include "osmos/err.h"
 
 /* HTTP/1.1, as little as a local OpenAI client needs: one request a connection (Connection: close), its body by
-   Content-Length or bounded Transfer-Encoding: chunked, headers and body each capped; answers whole or as
-   server-sent events */
+   Content-Length (a chunked one refused), headers and body each capped; answers whole or as server-sent events */
 
 static bool send_all(int fd, const char *p, size_t n)
 {
@@ -67,41 +66,10 @@ static ssize_t recv_by(int fd, void *p, size_t n, double deadline)
   return r < 0 ? -1 : recv(fd, p, n, 0);
 }
 
-static bool valid_header_list(const char *v, size_t n)
+/* the request read: 0, or the status to answer with (err why) - whole within its deadline (API_REQUEST_S, then
+   API_BODY_S_MB a MB of body) from its first byte */
+int http_read(Http *h, char err[OSMOS_ERR])
 {
-  for (size_t i = 0; i < n; i++)
-  {
-    const unsigned char c = (unsigned char)v[i];
-    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
-                    c == '_' || c == '.' || c == ',' || c == ' ' || c == '\t';
-    if (!ok)
-      return false;
-  }
-  return n > 0;
-}
-
-static int hex_val(unsigned char c)
-{
-  if (c >= '0' && c <= '9')
-    return c - '0';
-  if (c >= 'a' && c <= 'f')
-    return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F')
-    return c - 'A' + 10;
-  return -1;
-}
-
-void http_head_free(HttpHead *rd)
-{
-  free(rd->buf);
-  rd->buf = NULL;
-}
-
-/* the request's headers read and validated before Host/Origin checks and body allocation: 0, or the status to answer
-   with (err why). caller must pass rd to http_read_body or http_head_free */
-int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
-{
-  memset(rd, 0, sizeof *rd);
   char *head = malloc(API_HEAD_MAX + 1);
   size_t n = 0;
   char *end = NULL;
@@ -118,64 +86,30 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
     if (k <= 0)
       return free(head), osmos_fail(err, "the connection closed in the headers"), 400;
     if (!n)
-      deadline = now_s() + API_REQUEST_S, rd->any_bytes = true;
+      deadline = now_s() + API_REQUEST_S;
     n += (size_t)k, head[n] = 0;
-    end = memmem(head, n, "\r\n\r\n", 4);
+    end = strstr(head, "\r\n\r\n");
   }
-  const size_t head_len = (size_t)(end + 2 - head); /* through the last header's CRLF */
-  if (memchr(head, 0, head_len))
-    return free(head), osmos_fail(err, "NUL byte in HTTP headers"), 400;
-  for (const char *p = head; p < head + head_len; p++)
-    if (*p == '\r')
-    {
-      if (p + 1 >= head + head_len || p[1] != '\n')
-        return free(head), osmos_fail(err, "bare CR in HTTP headers"), 400;
-      p++;
-    }
-    else if (*p == '\n')
-      return free(head), osmos_fail(err, "bare LF in HTTP headers"), 400;
-  const char *rl_end = memmem(head, head_len, "\r\n", 2);
-  const char *sp1 = rl_end ? memchr(head, ' ', (size_t)(rl_end - head)) : NULL;
-  const char *sp2 = sp1 ? memchr(sp1 + 1, ' ', (size_t)(rl_end - (sp1 + 1))) : NULL;
-  const size_t mlen = sp1 ? (size_t)(sp1 - head) : 0;
-  const size_t plen = sp2 ? (size_t)(sp2 - (sp1 + 1)) : 0;
-  const size_t vlen = sp2 ? (size_t)(rl_end - (sp2 + 1)) : 0;
-  if (!sp1 || !sp2 || !mlen || mlen >= sizeof h->method || !plen || plen >= sizeof h->path || vlen != 8 ||
-      memcmp(sp2 + 1, "HTTP/1.", 7) || (sp2[8] != '0' && sp2[8] != '1') || memchr(sp2 + 1, ' ', vlen))
+  char version[16];
+  if (sscanf(head, "%7s %255s %15s", h->method, h->path, version) != 3 || strncmp(version, "HTTP/1.", 7))
     return free(head), osmos_fail(err, "not an HTTP/1.x request line"), 400;
-  memcpy(h->method, head, mlen), h->method[mlen] = 0;
-  memcpy(h->path, sp1 + 1, plen), h->path[plen] = 0;
   size_t length = 0;
-  bool has_length = false, has_te = false, has_origin = false, cont = false;
-  for (char *l = (char *)rl_end + 2; l < end;)
+  bool has_length = false, has_origin = false, cont = false;
+  for (char *l = strstr(head, "\r\n") + 2; l < end; l = strstr(l, "\r\n") + 2)
   {
-    char *le = memmem(l, (size_t)(end + 2 - l), "\r\n", 2);
-    if (!le)
-      break;
     if (!strncasecmp(l, "Content-Length:", 15))
     { /* digits alone, then the line's end (RFC 9110: 1*DIGIT: no "-1", no "12xyz"); a second one that says otherwise
          refused, not the last taken */
       const char *d = l + 15;
-      while (d < le && (*d == ' ' || *d == '\t'))
+      while (*d == ' ' || *d == '\t')
         d++;
       char *e;
-      const unsigned long long v = d < le && *d >= '0' && *d <= '9' ? strtoull(d, &e, 10) : 0;
-      if (d >= le || *d < '0' || *d > '9' || (strspn(e, " \t") + e) != le || (has_length && v != length))
+      const unsigned long long v = *d >= '0' && *d <= '9' ? strtoull(d, &e, 10) : 0;
+      if (*d < '0' || *d > '9' || (strspn(e, " \t") + e)[0] != '\r' || (has_length && v != length))
         return free(head), osmos_fail(err, "a Content-Length not one number of bytes"), 400;
       if (v > API_BODY_MAX)
         return free(head), osmos_fail(err, "a body past %u bytes", API_BODY_MAX), 413;
       length = (size_t)v, has_length = true;
-    }
-    else if (!strncasecmp(l, "Transfer-Encoding:", 18))
-    {
-      const char *v = l + 18, *e = le;
-      while (v < e && (*v == ' ' || *v == '\t'))
-        v++;
-      while (e > v && (e[-1] == ' ' || e[-1] == '\t'))
-        e--;
-      if (has_te || (size_t)(e - v) != 7 || strncasecmp(v, "chunked", 7))
-        return free(head), osmos_fail(err, "unsupported Transfer-Encoding (chunked only)"), 400;
-      has_te = true;
     }
     else if (!strncasecmp(l, "Origin:", 7))
     { /* its value, spaces around it dropped; one longer than the buffer kept as unmatchable (refused: a browser's);
@@ -183,17 +117,17 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
       if (has_origin)
         return free(head), osmos_fail(err, "two Origin headers"), 400;
       has_origin = true;
-      const char *v = l + 7, *e = le;
+      const char *v = l + 7, *e = strstr(l, "\r\n");
       while (v < e && (*v == ' ' || *v == '\t'))
         v++;
       while (e > v && (e[-1] == ' ' || e[-1] == '\t'))
         e--;
-      const size_t on = (size_t)(e - v) < sizeof h->origin ? (size_t)(e - v) : 0;
-      memcpy(h->origin, on ? v : "?", on ? on : 1), h->origin[on ? on : 1] = 0;
+      const size_t n = (size_t)(e - v) < sizeof h->origin ? (size_t)(e - v) : 0;
+      memcpy(h->origin, n ? v : "?", n ? n : 1), h->origin[n ? n : 1] = 0;
     }
     else if (!strncasecmp(l, "Host:", 5))
     { /* its value, spaces around it dropped; one longer than the buffer refused (no Host of ours is) */
-      const char *v = l + 5, *e = le;
+      const char *v = l + 5, *e = strstr(l, "\r\n");
       while (v < e && (*v == ' ' || *v == '\t'))
         v++;
       while (e > v && (e[-1] == ' ' || e[-1] == '\t'))
@@ -202,201 +136,30 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
         return free(head), osmos_fail(err, "a Host header too long, or two"), 400;
       memcpy(h->host, v, (size_t)(e - v)), h->host[e - v] = 0;
     }
-    else if (!strncasecmp(l, "Access-Control-Request-Headers:", 31))
-    {
-      const char *v = l + 31, *e = le;
-      while (v < e && (*v == ' ' || *v == '\t'))
-        v++;
-      while (e > v && (e[-1] == ' ' || e[-1] == '\t'))
-        e--;
-      const size_t rn = (size_t)(e - v);
-      if (rn < sizeof h->req_headers && valid_header_list(v, rn))
-        memcpy(h->req_headers, v, rn), h->req_headers[rn] = 0;
-    }
-    else if (!strncasecmp(l, "Expect:", 7))
-    {
-      const char *c100 = strcasestr(l + 7, "100-continue");
-      if (c100 && c100 < le)
-        cont = true;
-    }
-    l = le + 2;
+    else if (!strncasecmp(l, "Transfer-Encoding:", 18))
+      return free(head), osmos_fail(err, "a chunked body (send its Content-Length)"), 411;
+    else if (!strncasecmp(l, "Expect:", 7) && strcasestr(l, "100-continue") && strcasestr(l, "100-continue") < strstr(l, "\r\n"))
+      cont = true;
   }
-  if (has_te && has_length)
-    return free(head), osmos_fail(err, "both Content-Length and Transfer-Encoding"), 400;
-  if (strcmp(h->method, "POST") == 0 && !has_length && !has_te)
+  if (strcmp(h->method, "POST") == 0 && !has_length)
     return free(head), osmos_fail(err, "a POST without Content-Length"), 411;
-  rd->buf = head, rd->len = n, rd->body_off = (size_t)(end + 4 - head);
-  rd->content_len = length, rd->chunked = has_te, rd->cont = cont, rd->deadline = deadline;
-  return 0;
-}
-
-static int chunk_fill(int fd, char *buf, size_t cap, size_t *at, size_t *len, double deadline, char err[OSMOS_ERR])
-{
-  if (*at > 0)
-  {
-    const size_t rem = *len - *at;
-    if (rem)
-      memmove(buf, buf + *at, rem);
-    *len = rem, *at = 0;
-  }
-  if (*len >= cap)
-    return osmos_fail(err, "chunk header too long"), 400;
-  const ssize_t k = recv_by(fd, buf + *len, cap - *len, deadline);
-  if (k == -2)
-    return osmos_fail(err, "the request's body not whole within its deadline (%d s and %d s a MB)", API_REQUEST_S,
-                      API_BODY_S_MB),
-           408;
-  if (k <= 0)
-    return osmos_fail(err, "the connection closed in the body"), 400;
-  *len += (size_t)k;
-  return 0;
-}
-
-static int read_chunked_body(Http *h, HttpHead *rd, char err[OSMOS_ERR])
-{
-  char *buf = rd->buf;
-  size_t at = rd->body_off, len = rd->len;
-  const size_t cap = API_HEAD_MAX;
-  if (rd->cont)
-    send_all(h->fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
-  char *out = NULL;
-  size_t out_n = 0, out_cap = 0;
-  for (;;)
-  {
-    /* read chunk-size line up to CRLF (max 1024 bytes) */
-    const double deadline = rd->deadline + (double)API_BODY_S_MB * ((double)out_n / (1u << 20));
-    char *le = NULL;
-    while (!(le = memmem(buf + at, len - at, "\r\n", 2)))
-    {
-      if (len - at >= 1024)
-        return free(out), http_head_free(rd), osmos_fail(err, "chunk header too long"), 400;
-      const int st = chunk_fill(h->fd, buf, cap, &at, &len, deadline, err);
-      if (st)
-        return free(out), http_head_free(rd), st;
-    }
-    const size_t llen = (size_t)(le - (buf + at));
-    if (llen == 0 || llen >= 1024 || memchr(buf + at, '\n', llen) || memchr(buf + at, '\r', llen) ||
-        memchr(buf + at, 0, llen))
-      return free(out), http_head_free(rd), osmos_fail(err, "malformed chunk header"), 400;
-    size_t sz = 0, i = 0;
-    int hv;
-    while (i < llen && (hv = hex_val((unsigned char)buf[at + i])) >= 0)
-    {
-      if (sz > (API_BODY_MAX - (size_t)hv) / 16)
-        return free(out), http_head_free(rd), osmos_fail(err, "a body past %u bytes", API_BODY_MAX), 413;
-      sz = sz * 16 + (size_t)hv;
-      i++;
-    }
-    if (i == 0)
-      return free(out), http_head_free(rd), osmos_fail(err, "malformed chunk size"), 400;
-    while (i < llen && (buf[at + i] == ' ' || buf[at + i] == '\t'))
-      i++;
-    if (i < llen && buf[at + i] != ';')
-      return free(out), http_head_free(rd), osmos_fail(err, "malformed chunk header"), 400;
-    at = (size_t)(le + 2 - buf);
-    if (sz == 0)
-    {
-      /* drain optional trailers until empty line CRLF (capped at API_HEAD_MAX) */
-      size_t tbytes = 0;
-      for (;;)
-      {
-        char *te = NULL;
-        while (!(te = memmem(buf + at, len - at, "\r\n", 2)))
-        {
-          if (tbytes + (len - at) >= API_HEAD_MAX)
-            return free(out), http_head_free(rd), osmos_fail(err, "chunk trailers too large"), 431;
-          const int st = chunk_fill(h->fd, buf, cap, &at, &len, deadline, err);
-          if (st)
-            return free(out), http_head_free(rd), st;
-        }
-        const size_t tl = (size_t)(te - (buf + at));
-        if (memchr(buf + at, '\n', tl) || memchr(buf + at, '\r', tl) || memchr(buf + at, 0, tl))
-          return free(out), http_head_free(rd), osmos_fail(err, "malformed chunk trailer"), 400;
-        at = (size_t)(te + 2 - buf);
-        tbytes += tl + 2;
-        if (tl == 0)
-          break;
-        if (tbytes >= API_HEAD_MAX)
-          return free(out), http_head_free(rd), osmos_fail(err, "chunk trailers too large"), 431;
-      }
-      if (!out)
-      {
-        out = malloc(1);
-        if (!out)
-          return http_head_free(rd), osmos_fail(err, "out of memory"), 500;
-      }
-      out[out_n] = 0;
-      h->body = out, h->body_n = out_n;
-      http_head_free(rd);
-      return 0;
-    }
-    if (sz > API_BODY_MAX - out_n)
-      return free(out), http_head_free(rd), osmos_fail(err, "a body past %u bytes", API_BODY_MAX), 413;
-    const size_t need = out_n + sz + 1;
-    if (need > out_cap)
-    {
-      size_t nc = out_cap ? out_cap : 4096;
-      while (nc < need)
-        nc = nc > (API_BODY_MAX + 1) / 2 ? API_BODY_MAX + 1 : nc * 2;
-      char *no = realloc(out, nc);
-      if (!no)
-        return free(out), http_head_free(rd), osmos_fail(err, "out of memory"), 500;
-      out = no, out_cap = nc;
-    }
-    size_t got = 0;
-    while (got < sz)
-    {
-      if (at < len)
-      {
-        const size_t take = (len - at) < (sz - got) ? (len - at) : (sz - got);
-        memcpy(out + out_n, buf + at, take);
-        out_n += take, got += take, at += take;
-      }
-      else
-      {
-        const double dl = rd->deadline + (double)API_BODY_S_MB * ((double)out_n / (1u << 20));
-        const int st = chunk_fill(h->fd, buf, cap, &at, &len, dl, err);
-        if (st)
-          return free(out), http_head_free(rd), st;
-      }
-    }
-    while (len - at < 2)
-    {
-      const double dl = rd->deadline + (double)API_BODY_S_MB * ((double)out_n / (1u << 20));
-      const int st = chunk_fill(h->fd, buf, cap, &at, &len, dl, err);
-      if (st)
-        return free(out), http_head_free(rd), st;
-    }
-    if (buf[at] != '\r' || buf[at + 1] != '\n')
-      return free(out), http_head_free(rd), osmos_fail(err, "malformed chunked body"), 400;
-    at += 2;
-  }
-}
-
-int http_read_body(Http *h, HttpHead *rd, char err[OSMOS_ERR])
-{
-  if (rd->chunked)
-    return read_chunked_body(h, rd, err);
-  const size_t length = rd->content_len;
   h->body = malloc(length + 1);
   if (!h->body)
-    return http_head_free(rd), osmos_fail(err, "out of memory"), 500;
-  const size_t have = rd->len - rd->body_off;
+    return free(head), osmos_fail(err, "out of memory"), 500;
+  const size_t have = n - (size_t)(end + 4 - head);
   h->body_n = have < length ? have : length;
-  if (h->body_n)
-    memcpy(h->body, rd->buf + rd->body_off, h->body_n);
-  http_head_free(rd);
-  if (rd->cont && h->body_n < length) /* the client waits for this before its body (curl's, past 1 KB:
-                                         else a second lost a request) */
+  memcpy(h->body, end + 4, h->body_n);
+  free(head);
+  if (cont && h->body_n < length) /* the client waits for this before its body (curl's, past 1 KB:
+                                     else a second lost a request) */
     send_all(h->fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
-  const double deadline = rd->deadline + (double)API_BODY_S_MB * ((double)length / (1u << 20));
+  deadline += (double)API_BODY_S_MB * ((double)length / (1u << 20)); /* (its body's time past the headers') */
   while (h->body_n < length)
   {
     const ssize_t k = recv_by(h->fd, h->body + h->body_n, length - h->body_n, deadline);
     if (k == -2)
       return osmos_fail(err, "the request's body not whole within its deadline (%d s and %d s a MB)", API_REQUEST_S,
-                        API_BODY_S_MB),
-             408;
+                        API_BODY_S_MB), 408;
     if (k <= 0)
       return osmos_fail(err, "the connection closed in the body"), 400;
     h->body_n += (size_t)k;
@@ -421,25 +184,20 @@ bool http_send_h(const Http *h, int status, const char *type, const char *body, 
   return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k) && send_all(h->fd, body, n);
 }
 
-bool http_send_head(const Http *h, int status, const char *type, size_t n, const char *head)
+bool http_preflight(const Http *h)
 {
-  char t[1536];
+  char t[768];
   const int k = snprintf(t, sizeof t,
-                         "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n%s%s\r\n",
-                         status, reason(status), type, n, h->cors, head ? head : "");
+                         "HTTP/1.1 204 No Content\r\n%sAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                         "Access-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Max-Age: 600\r\n"
+                         "Content-Length: 0\r\nConnection: close\r\n\r\n",
+                         h->cors);
   return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k);
 }
 
-bool http_preflight(const Http *h)
+bool http_stream_open(const Http *h)
 {
-  char t[1024];
-  const char *hdrs = h->req_headers[0] ? h->req_headers : "Content-Type, Authorization";
-  const int k = snprintf(t, sizeof t,
-                         "HTTP/1.1 204 No Content\r\n%sAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                         "Access-Control-Allow-Headers: %s\r\nAccess-Control-Max-Age: 600\r\n"
-                         "Content-Length: 0\r\nConnection: close\r\n\r\n",
-                         h->cors, hdrs);
-  return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k);
+  return http_stream_open_h(h, NULL);
 }
 
 bool http_stream_open_h(const Http *h, const char *head)

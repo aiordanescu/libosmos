@@ -505,29 +505,19 @@ inline bool run(const float* qa, const void* cache, uint32_t slots, bool q8, con
   const hipStream_t s = st(stream);
   if (read && heads % 16 == 0 && latent % 64 == 0 && (latent + rope_dim) % 16 == 0 &&
       latent + rope_dim <= kMlaRow && rope_dim <= 64) {
-    const uint32_t row = latent + rope_dim;
-    for (uint32_t t0 = 0; t0 < n_tok; t0 += launches::kMaxGridY) {
-      const uint32_t nt = n_tok - t0 < launches::kMaxGridY ? n_tok - t0 : launches::kMaxGridY;
-      const float* qa0 = qa + (uint64_t) t0 * heads * row;
-      const int32_t* sel0 = sel ? sel + (uint64_t) t0 * sel_cap : nullptr;
-      const int32_t* nsel0 = n_sel ? n_sel + t0 : nullptr;
-      const int32_t* pos0 = pos + t0;
-      float* ol0 = o_lat + (uint64_t) t0 * heads * latent;
-      if (heads % 64 == 0)
-        mla_mm_kernel<4><<<dim3(heads / 64, nt), 512, 0, s>>>(
-            qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel0,
-            nsel0, sel_cap, pool, scale, pos0, ol0);
-      else if (heads % 32 == 0)
-        mla_mm_kernel<2><<<dim3(heads / 32, nt), 256, 0, s>>>(
-            qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel0,
-            nsel0, sel_cap, pool, scale, pos0, ol0);
-      else
-        mla_mm_kernel<1><<<dim3(heads / 16, nt), 128, 0, s>>>(
-            qa0, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel0,
-            nsel0, sel_cap, pool, scale, pos0, ol0);
-      if (!ok()) return false;
-    }
-    return true;
+    if (heads % 64 == 0)
+      mla_mm_kernel<4><<<dim3(heads / 64, n_tok), 512, 0, s>>>(
+          qa, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel, n_sel,
+          sel_cap, pool, scale, pos, o_lat);
+    else if (heads % 32 == 0)
+      mla_mm_kernel<2><<<dim3(heads / 32, n_tok), 256, 0, s>>>(
+          qa, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel, n_sel,
+          sel_cap, pool, scale, pos, o_lat);
+    else
+      mla_mm_kernel<1><<<dim3(heads / 16, n_tok), 128, 0, s>>>(
+          qa, (const uint8_t*) cache, slots, pages, page_shift, q8, sinks, heads, latent, rope_dim, window, sel, n_sel,
+          sel_cap, pool, scale, pos, o_lat);
+    return ok();
   }
   const uint32_t row = latent + rope_dim;
   const uint32_t max_k = window ? window : sel ? sel_cap * pool : HY4_MLA_MAX_KEYS;

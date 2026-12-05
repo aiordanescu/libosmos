@@ -39,11 +39,15 @@ typedef float fa_f8 __attribute__((ext_vector_type(8)));
 // the same partners as __shfl_xor's, so the same values in the same order; not ds_bpermute's trip through LDS)
 template <int O>
 __device__ inline float fa_xor(float v) {
-  return osmos_xor16<O>(v);
+  return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x160 + O, 0xF, 0xF, false));
 }
+// the max a v_max_f32 with its DPP operand: one instruction a step, not fmaxf's move, canonicalize and max (the
+// scores never NaN - a finite value or -inf - so the canonicalize kept nothing: the same values)
 template <int O>
 __device__ inline float fa_max_xor(float v) {
-  return osmos_max_xor16<O>(v);
+  float r;
+  asm volatile("v_max_f32_dpp %0, %1, %1 row_xmask:%2 row_mask:0xf bank_mask:0xf bound_ctrl:1" : "=v"(r) : "v"(v), "i"(O));
+  return r;
 }
 __device__ inline float fa_row_max(float v) {
   v = fa_max_xor<1>(v), v = fa_max_xor<2>(v), v = fa_max_xor<4>(v);
@@ -357,7 +361,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
         qg = dst.h;
       } else
         qg = qa[g];
-      sacc = osmos_wmma_f16(qg, kb16, sacc);
+      sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qg, kb16, sacc);
     }
     if constexpr (kKD)
       if (kb + kFaTile <= khi) fetch_k(kb + kFaTile);
@@ -385,7 +389,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
       l[j] = l[j] * alpha[j] + fa_row_sum(pv), m[j] = mn;
       ps[wave][(2 * j + half) * kFaKey + col] = (_Float16) pv;
     }
-    osmos_wave_barrier();
+    __builtin_amdgcn_wave_barrier();
     const fa_h16 pa = *(const fa_h16*) (ps[wave] + col * kFaKey);
     // a row whose own key is in this tile (not its last): its p . v over the tile's values up to its own alone - the
     // WMMA's sum moves with a value whose p is 0, and the keys past a query are the prompt's next tokens in one
@@ -399,11 +403,11 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
         for (int j = 0; j < 8; j++) o[nt][j] *= alpha[j];
         const fa_h16 bv = *(const fa_h16*) (vt + (nt * kFaTile + col) * kVKey + sub * kFaTile);
         const fa_f8 prev = o[nt];
-        o[nt] = osmos_wmma_f16(pa, bv, prev);
+        o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, bv, prev);
         for (int c = cmin; c <= cmax; c++) {
           fa_h16 bc = bv;
           for (int e = c + 1; e < kFaTile; e++) bc[e] = (_Float16) 0.0f;
-          const fa_f8 d = osmos_wmma_f16(pa, bc, prev);
+          const fa_f8 d = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, bc, prev);
           for (int j = 0; j < 8; j++)
             if ((int64_t) (base + rtok(2 * j + half)) == (int64_t) kb + c) o[nt][j] = d[j];
         }
@@ -413,16 +417,16 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
       for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
         for (int j = 0; j < 8; j++) o[nt][j] *= alpha[j];
         const fa_h16 bv = *(const fa_h16*) (vt + (nt * kFaTile + col) * kVKey + sub * kFaTile);
-        o[nt] = osmos_wmma_f16(pa, bv, o[nt]);
+        o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, bv, o[nt]);
       }
     }
-    osmos_wave_barrier();
+    __builtin_amdgcn_wave_barrier();
     if constexpr (!SPLIT)
       if ((pos0 + kb + kFaTile) % kFaUnit == 0 || kb + kFaTile > khi) {  // a unit's end: folded, the next from nothing
         for (int j = 0; j < 8; j++) {
           float ca, cb, fgm = gm(j), fgl = gl(j);
           fa_fold_coef(fgm, fgl, m[j], l[j], ca, cb);
-          osmos_wave_barrier();
+          __builtin_amdgcn_wave_barrier();
           if (col == 0) gm(j) = fgm, gl(j) = fgl;
           const uint32_t t = rtok(2 * j + half);
           for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
@@ -589,7 +593,7 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
       for (int g = 0; g < kFaHead / kFaTile; g++) {
         fa_h16 kb_n{};
         if (g + 1 < kFaHead / kFaTile) kb_n = *(const fa_h16*) (kp + (g + 1) * kFaTile);
-        sacc = osmos_wmma_f16(qa[g], kb_c, sacc);
+        sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[g], kb_c, sacc);
         if (g + 1 < kFaHead / kFaTile) kb_c = kb_n;
       }
 
@@ -615,7 +619,7 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
         l[j] = l[j] * alpha[j] + rs[j], m[j] = mn[j];
       }
 
-      osmos_wave_barrier();
+      __builtin_amdgcn_wave_barrier();
       if (__any(any_chg)) {
 #pragma unroll
         for (int nt = 0; nt < kFaHead / kFaTile; nt++)
@@ -628,10 +632,10 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
       for (int nt = 0; nt < kFaHead / kFaTile; nt++) {
         fa_h16 bv_n{};
         if (nt + 1 < kFaHead / kFaTile) bv_n = *(const fa_h16*) (vp + (nt + 1) * kFaTile * kVKey);
-        o[nt] = osmos_wmma_f16(pa, bv_c, o[nt]);
+        o[nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, bv_c, o[nt]);
         if (nt + 1 < kFaHead / kFaTile) bv_c = bv_n;
       }
-      osmos_wave_barrier();
+      __builtin_amdgcn_wave_barrier();
       if ((pos0 + kb + kFaTile) % kFaUnit == 0) {
         for (int j = 0; j < 8; j++) {
           float ca, cb, fgm = gmr[j], fgl = glr[j];

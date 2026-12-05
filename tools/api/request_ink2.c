@@ -14,6 +14,13 @@
 bool request_ink2(const Json *body, Request *r, char err[OSMOS_ERR])
 {
   const Json *msgs = json_get(body, "messages"), *eff = request_effort(body);
+  JsonBuf rf = {0};
+  const bool rf_ok = request_format(body, &rf, err), formatted = rf.n > 0;
+  free(rf.p);
+  if (!rf_ok)
+    return false;
+  if (formatted)
+    return osmos_fail(err, "response_format: Inkling's template has no response format (text only)");
   static const Json off = {.type = JSON_STRING, .s = (char *)"none", .len = 4};
   if (r->mode == CHAT_PLAIN)
     eff = &off;
@@ -31,5 +38,16 @@ bool request_ink2(const Json *body, Request *r, char err[OSMOS_ERR])
   }
   if (!request_messages(msgs, &r->messages, err))
     return false;
+  for (size_t i = 0; r->messages && i < r->messages->n; i++)
+  {
+    Json *role = (Json *)json_get(r->messages->item[i], "role");
+    if (role && role->type == JSON_STRING && !strcmp(role->s, "developer"))
+    {
+      char *sys = strdup("system");
+      if (!sys)
+        return osmos_fail(err, "out of memory");
+      free(role->s), role->s = sys, role->len = 6;
+    }
+  }
   return request_tools(body, &r->tools, err);
 }

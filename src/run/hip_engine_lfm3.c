@@ -19,7 +19,7 @@ _Static_assert(Q4X_DFLASH_BLOCK_MAX - 1 <= OSMOS_MAX_BLOCK, "a DFlash block's dr
 
 /* a step's most tokens when the server names none (a prompt's chunk), and a round's most kept rows */
 #define LFM3_STEP_TOKENS 2048
-#define LFM3_LOGIT_ROWS OSMOS_LOGIT_ROWS
+#define LFM3_LOGIT_ROWS (OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1))
 
 typedef struct Model
 {
@@ -154,9 +154,35 @@ static uint32_t e_block(const void *p)
   const Eng *e = p;
   return e->df ? (uint32_t)e->df->geo.block - 1 : 0;
 }
-static bool e_kv_full(const void *p) { return lfm3_forward_kv_full(((const Eng *)p)->f); }
 
-OSMOS_SEQ_WRAPPERS(lfm3_seq_, lfm3_seq_reset)
+static void *s_create(void *p, char err[OSMOS_ERR]) { return lfm3_seq_create(((Eng *)p)->f, err); }
+static void s_destroy(void *s) { lfm3_seq_destroy(s); }
+static bool s_reset(void *s, char err[OSMOS_ERR]) { return lfm3_seq_reset(s, err); }
+static bool s_prompt(void *s, uint32_t end) { return lfm3_seq_prompt(s, end); }
+static bool s_rollback(void *s, uint32_t n) { return lfm3_seq_rollback(s, n); }
+static uint32_t s_reach(const void *s) { return lfm3_seq_reach(s); }
+static int32_t s_position(const void *s) { return lfm3_seq_position(s); }
+static uint64_t s_state_bytes(const void *s) { return lfm3_seq_state_bytes(s); }
+
+static bool s_save_to(const void *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
+{
+  return lfm3_seq_save_to(s, sink, ctx, err);
+}
+
+static bool s_load_from(void *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
+{
+  return lfm3_seq_load_from(s, bytes, src, ctx, err);
+}
+
+static uint64_t s_mark_bytes(const void *s) { return lfm3_seq_mark_bytes(s); }
+static bool s_mark_save(const void *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return lfm3_seq_mark_save(s, out, bytes, err);
+}
+static bool s_mark_load(void *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return lfm3_seq_mark_load(s, in, bytes, err);
+}
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
@@ -180,6 +206,9 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
                            &((Eng *)p)->draft_passes, err);
 }
 
+static bool e_kv_full(const void *p) { return lfm3_forward_kv_full(((const Eng *)p)->f); }
+static uint32_t s_pages(const void *s) { return lfm3_seq_pages(s); }
+
 const OsmosFamily osmos_lfm3 = {
     "lfm3",
     OSMOS_TAKES_DRAFTER | OSMOS_TAKES_ROPE_STAGES | OSMOS_TAKES_NPU, /* its options (engine_impl.h) */
@@ -192,6 +221,5 @@ const OsmosFamily osmos_lfm3 = {
     NULL, NULL,
     e_kv_full,
     s_pages,
-    NULL,
     NULL,
 };

@@ -55,8 +55,6 @@ __global__ __launch_bounds__(kRouteThreads) void route_kernel(const int32_t* idx
   }
   __syncthreads();
   if (bad) {
-    for (uint32_t m = tid; m < nk; m += kRouteThreads)
-      cnt[m] = 0, gidx[m] = 0, sidx[m] = 0, wsel[m] = 0.0f, xrow[m] = 0;
     if (tid == 0) *fault = 1;
     return;
   }
@@ -149,8 +147,7 @@ __global__ __launch_bounds__(kRouteThreads) void route_kernel(const int32_t* idx
 extern "C" bool route_tok(const int32_t* idx, const float* wtok, uint32_t n_tok, uint32_t k, uint32_t n_exp,
                           uint32_t chunk, const void* const* tab, int32_t* gidx, int32_t* sidx, float* wsel,
                           int32_t* cnt, int32_t* xrow, const void** wptr, int32_t* fault, void* stream) {
-  if (!k || k > ROUTE_MAX_K || !n_exp || n_exp > ROUTE_MAX_EXPERTS || !chunk || chunk > ROUTE_MAX_CHUNK || !n_tok ||
-      (uint64_t) n_tok * k > 0xffffffffu || !tab || !idx ||
+  if (!k || k > ROUTE_MAX_K || !n_exp || n_exp > ROUTE_MAX_EXPERTS || !chunk || chunk > ROUTE_MAX_CHUNK || !n_tok || !tab || !idx ||
       !wtok || !gidx || !sidx || !wsel || !cnt || !xrow || !wptr || !fault)
     return false;
   route_kernel<<<1, kRouteThreads, 0, st(stream)>>>(idx, wtok, n_tok, k, n_exp, chunk, tab, gidx, sidx, wsel, cnt, xrow,

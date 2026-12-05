@@ -296,7 +296,10 @@ void loop_read(const Json *ms, Loop *l)
     const Json *c = calls_of(ms->item[i]);
     if (is_role(ms->item[i], "tool") && (i == 0 || !is_role(ms->item[i - 1], "tool")))
     { /* a run of results with no assistant's calls before it (the message before the run not a call) */
-      if (i == 0 || !calls_of(ms->item[i - 1]))
+      size_t j = i;
+      while (j > 0 && is_role(ms->item[j - 1], "tool"))
+        j--;
+      if (j == 0 || !calls_of(ms->item[j - 1]))
         for (size_t t = i; t < ms->n && is_role(ms->item[t], "tool"); t++)
           keep(l->orphan_results, &l->n_orphan_results, json_str(ms->item[t], "tool_call_id"));
     }

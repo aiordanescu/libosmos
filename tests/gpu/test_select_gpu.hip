@@ -92,7 +92,7 @@ int main() {
         hipMemset(dkeep, 0xA5, (size_t) kTok * kWords * 4) == hipSuccess);
 
   // the candidate blocks
-  CHECK(ops_cand_blocks(ds, kStride, dpos, kRatio, kBlock, kKeepBlocks, kTok, dkeep, kWords, nullptr, 0, nullptr));
+  CHECK(ops_cand_blocks(ds, kStride, dpos, kRatio, kBlock, kKeepBlocks, kTok, dkeep, kWords, nullptr));
   std::vector<uint32_t> keep((size_t) kTok * kWords);
   CHECK(hipDeviceSynchronize() == hipSuccess &&
         hipMemcpy(keep.data(), dkeep, keep.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
@@ -113,7 +113,7 @@ int main() {
   for (int with = 0; with < 2; with++) {
     CHECK(hipMemset(dsel, 0xFF, (size_t) kTok * OPS_MAX_SELECT * 4) == hipSuccess);
     CHECK(ops_topk(ds, kStride, dpos, kRatio, kK, with ? dkeep : nullptr, kBlock, kWords, kTok, dsel, OPS_MAX_SELECT,
-                   dn, nullptr, 0, nullptr));
+                   dn, nullptr));
     std::vector<int32_t> sel((size_t) kTok * OPS_MAX_SELECT), n_sel(kTok);
     CHECK(hipDeviceSynchronize() == hipSuccess &&
           hipMemcpy(sel.data(), dsel, sel.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
@@ -141,16 +141,13 @@ int main() {
     float* d2;
     int32_t *dp2, *ds2, *dn2;
     uint32_t* dk2;
-    void* dchunk;
-    const uint64_t cb1 = ops_select_scratch(T, kK), cb2 = ops_select_scratch(T, kKeepBlocks);
-    const uint64_t cbytes = cb1 > cb2 ? cb1 : cb2;
-    CHECK(cbytes > 0 && hipMalloc(&d2, s2.size() * 4) == hipSuccess && hipMalloc(&dp2, T * 4) == hipSuccess &&
+    CHECK(hipMalloc(&d2, s2.size() * 4) == hipSuccess && hipMalloc(&dp2, T * 4) == hipSuccess &&
           hipMalloc(&ds2, (size_t) T * OPS_MAX_SELECT * 4) == hipSuccess && hipMalloc(&dn2, T * 4) == hipSuccess &&
-          hipMalloc(&dk2, (size_t) T * W * 4) == hipSuccess && hipMalloc(&dchunk, cbytes) == hipSuccess);
+          hipMalloc(&dk2, (size_t) T * W * 4) == hipSuccess);
     CHECK(hipMemcpy(d2, s2.data(), s2.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
           hipMemcpy(dp2, p2, T * 4, hipMemcpyHostToDevice) == hipSuccess &&
           hipMemset(dk2, 0xA5, (size_t) T * W * 4) == hipSuccess);
-    CHECK(ops_cand_blocks(d2, S, dp2, kRatio, kBlock, kKeepBlocks, T, dk2, W, dchunk, cbytes, nullptr));
+    CHECK(ops_cand_blocks(d2, S, dp2, kRatio, kBlock, kKeepBlocks, T, dk2, W, nullptr));
     std::vector<uint32_t> k2((size_t) T * W);
     CHECK(hipDeviceSynchronize() == hipSuccess &&
           hipMemcpy(k2.data(), dk2, k2.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
@@ -163,8 +160,7 @@ int main() {
     }
     for (int with = 0; with < 2; with++) {
       CHECK(hipMemset(ds2, 0xFF, (size_t) T * OPS_MAX_SELECT * 4) == hipSuccess);
-      CHECK(ops_topk(d2, S, dp2, kRatio, kK, with ? dk2 : nullptr, kBlock, W, T, ds2, OPS_MAX_SELECT, dn2, dchunk,
-                     cbytes, nullptr));
+      CHECK(ops_topk(d2, S, dp2, kRatio, kK, with ? dk2 : nullptr, kBlock, W, T, ds2, OPS_MAX_SELECT, dn2, nullptr));
       std::vector<int32_t> sel((size_t) T * OPS_MAX_SELECT), n_sel(T);
       CHECK(hipDeviceSynchronize() == hipSuccess &&
             hipMemcpy(sel.data(), ds2, sel.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
@@ -181,7 +177,7 @@ int main() {
       }
     }
     CHECK(hipFree(d2) == hipSuccess && hipFree(dp2) == hipSuccess && hipFree(ds2) == hipSuccess &&
-          hipFree(dn2) == hipSuccess && hipFree(dk2) == hipSuccess && hipFree(dchunk) == hipSuccess);
+          hipFree(dn2) == hipSuccess && hipFree(dk2) == hipSuccess);
     std::printf("  a small step over %u rows (chunked): the candidate bits and the top %u, plain and masked, the host's\n",
                 S, kK);
   }
@@ -199,16 +195,14 @@ int main() {
     CHECK(hipMalloc(&dz, sz.size() * 4) == hipSuccess && hipMalloc(&dbm, (size_t) kTok * bstride * 4) == hipSuccess);
     CHECK(hipMalloc(&k1, (size_t) kTok * kWords * 4) == hipSuccess && hipMalloc(&k2, (size_t) kTok * kWords * 4) == hipSuccess);
     CHECK(hipMemcpy(dz, sz.data(), sz.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
-    CHECK(ops_cand_blocks(dz, kStride, dpos, kRatio, kBlock, kKeepBlocks, kTok, k1, kWords, nullptr, 0, nullptr));
-    CHECK(ops_cand_blocks_max(dz, kStride, dpos, kRatio, kBlock, kKeepBlocks, kTok, k2, kWords, dbm, bstride, nullptr, 0,
-                              nullptr));
+    CHECK(ops_cand_blocks(dz, kStride, dpos, kRatio, kBlock, kKeepBlocks, kTok, k1, kWords, nullptr));
+    CHECK(ops_cand_blocks_max(dz, kStride, dpos, kRatio, kBlock, kKeepBlocks, kTok, k2, kWords, dbm, bstride, nullptr));
     std::vector<uint32_t> b1((size_t) kTok * kWords), b2(b1.size());
     CHECK(hipDeviceSynchronize() == hipSuccess &&
           hipMemcpy(b1.data(), k1, b1.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
           hipMemcpy(b2.data(), k2, b2.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
     CHECK(b1 == b2 && negz > 0);
-    CHECK(!ops_cand_blocks_max(dz, kStride, dpos, kRatio, kBlock, kKeepBlocks, kTok, k2, kWords, dbm, bstride - 1,
-                               nullptr, 0, nullptr));
+    CHECK(!ops_cand_blocks_max(dz, kStride, dpos, kRatio, kBlock, kKeepBlocks, kTok, k2, kWords, dbm, bstride - 1, nullptr));
     for (void* p : {(void*) dz, (void*) dbm, (void*) k1, (void*) k2}) CHECK(hipFree(p) == hipSuccess);
     std::printf("  candidate blocks, their keys folded once: the bits of the fold in the selection (%u -0s among the"
                 " zeros), a block stride short refused\n", negz);
@@ -238,10 +232,9 @@ int main() {
                 kK);
   }
   // refusals
-  CHECK(!ops_cand_blocks(ds, kStride, dpos, kRatio, 0, kKeepBlocks, kTok, dkeep, kWords, nullptr, 0, nullptr) &&
-        !ops_cand_blocks(ds, kStride, dpos, kRatio, kBlock, kKeepBlocks, kTok, dkeep, kWords - 1, nullptr, 0, nullptr) &&
-        !ops_topk(ds, kStride, dpos, kRatio, kK, dkeep, kBlock, kWords - 1, kTok, dsel, OPS_MAX_SELECT, dn, nullptr, 0,
-                  nullptr));
+  CHECK(!ops_cand_blocks(ds, kStride, dpos, kRatio, 0, kKeepBlocks, kTok, dkeep, kWords, nullptr) &&
+        !ops_cand_blocks(ds, kStride, dpos, kRatio, kBlock, kKeepBlocks, kTok, dkeep, kWords - 1, nullptr) &&
+        !ops_topk(ds, kStride, dpos, kRatio, kK, dkeep, kBlock, kWords - 1, kTok, dsel, OPS_MAX_SELECT, dn, nullptr));
   std::printf("  refusals: a block of 0, bits shorter than the stride's blocks\n");
   for (void* p : {(void*) ds, (void*) dpos, (void*) dsel, (void*) dn, (void*) dkeep}) CHECK(hipFree(p) == hipSuccess);
   std::printf("[test_select_gpu] ok\n");

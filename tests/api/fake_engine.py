@@ -54,9 +54,6 @@ def answer(rid, prompt_n):
     if finish == "error":
         out(f"ERR {rid} fake failure")
         return
-    if finish == "kv_full":
-        out(f"ERR {rid} KV cache pool full")
-        return
     n = 0
     for t in ids:
         if rid in stopped:
@@ -75,9 +72,6 @@ def answer(rid, prompt_n):
 log("ARGV " + " ".join(sys.argv[1:]))
 while not os.path.exists(os.path.join(D, "ready")):
     time.sleep(0.02)
-kn = os.path.join(D, "kv_note")
-if os.path.exists(kn):
-    out(open(kn).read().strip())
 out("READY 4096 stop multi=1")
 for line in sys.stdin:
     line = line.rstrip("\n")

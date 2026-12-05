@@ -4,7 +4,6 @@
 
 #include "osmos/gpu/state_parts.h"
 #include "osmos/model/fnv.h"
-#include "osmos/run/gpu.h"
 
 uint64_t state_parts_bytes(uint64_t head_bytes, const StatePart *p, int n)
 {
@@ -64,9 +63,9 @@ static bool move(const StatePart *p, uint8_t *bounce, StateSink sink, StateSourc
 }
 
 const char *state_parts_save(const void *head, uint64_t head_bytes, const StatePart *p, int n, StateSink sink,
-                             void *ctx, void *stream)
+                             void *ctx)
 {
-  if (!gpu_stream_drain(stream)) /* pending writes to the state done */
+  if (hipDeviceSynchronize() != hipSuccess) /* every stream's writes of the state done */
     return "a GPU call failed (before the state's save)";
   uint8_t *bounce = malloc(STATE_CHUNK);
   if (!bounce)
@@ -81,9 +80,9 @@ const char *state_parts_save(const void *head, uint64_t head_bytes, const StateP
 }
 
 const char *state_parts_load(const void *head, uint64_t head_bytes, const StatePart *p, int n, StateSource src,
-                             void *ctx, void *stream)
+                             void *ctx)
 {
-  if (!gpu_stream_drain(stream)) /* the sequence's state not still being read */
+  if (hipDeviceSynchronize() != hipSuccess) /* the sequence's state not still being read */
     return "a GPU call failed (before the state's load)";
   uint8_t *bounce = malloc(STATE_CHUNK);
   if (!bounce)
@@ -119,21 +118,17 @@ const char *state_tokens_check(const int32_t *t, int64_t n, uint32_t vocab)
   return NULL;
 }
 
-static const char *move_host(const StatePart *p, int n, uint8_t *host, bool to_host)
+const char *state_parts_to_host(const StatePart *p, int n, uint8_t *out)
 {
-  const char *fail = to_host ? "a GPU copy failed (the mark's save)" : "a GPU copy failed (the mark's load)";
-  const enum hipMemcpyKind kind = to_host ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice;
   for (int i = 0; i < n; i++)
   {
     if (!p[i].bytes)
       continue;
     if (!p[i].pages)
     {
-      const hipError_t e = to_host ? hipMemcpy(host, p[i].dev, p[i].bytes, kind)
-                                   : hipMemcpy(p[i].dev, host, p[i].bytes, kind);
-      if (e != hipSuccess)
-        return fail;
-      host += p[i].bytes;
+      if (hipMemcpy(out, p[i].dev, p[i].bytes, hipMemcpyDeviceToHost) != hipSuccess)
+        return "a GPU copy failed (the mark's save)";
+      out += p[i].bytes;
       continue;
     }
     if (!p[i].page_bytes)
@@ -142,18 +137,39 @@ static const char *move_host(const StatePart *p, int n, uint8_t *host, bool to_h
     {
       const int32_t phys = p[i].pages[pg];
       const uint64_t m = p[i].bytes - done < p[i].page_bytes ? p[i].bytes - done : p[i].page_bytes;
-      uint8_t *dev = (uint8_t *)p[i].dev + (uint64_t)phys * p[i].page_bytes;
-      if (phys < 0 || (to_host ? hipMemcpy(host, dev, m, kind) : hipMemcpy(dev, host, m, kind)) != hipSuccess)
-        return fail;
-      host += m, done += m;
+      if (phys < 0 ||
+          hipMemcpy(out, (uint8_t *)p[i].dev + (uint64_t)phys * p[i].page_bytes, m, hipMemcpyDeviceToHost) != hipSuccess)
+        return "a GPU copy failed (the mark's save)";
+      out += m, done += m;
     }
   }
   return NULL;
 }
 
-const char *state_parts_to_host(const StatePart *p, int n, uint8_t *out) { return move_host(p, n, out, true); }
-
 const char *state_parts_from_host(const StatePart *p, int n, const uint8_t *in)
 {
-  return move_host(p, n, (uint8_t *)in, false);
+  for (int i = 0; i < n; i++)
+  {
+    if (!p[i].bytes)
+      continue;
+    if (!p[i].pages)
+    {
+      if (hipMemcpy(p[i].dev, in, p[i].bytes, hipMemcpyHostToDevice) != hipSuccess)
+        return "a GPU copy failed (the mark's load)";
+      in += p[i].bytes;
+      continue;
+    }
+    if (!p[i].page_bytes)
+      return "a paged state part without page_bytes";
+    for (uint64_t done = 0, pg = 0; done < p[i].bytes; pg++)
+    {
+      const int32_t phys = p[i].pages[pg];
+      const uint64_t m = p[i].bytes - done < p[i].page_bytes ? p[i].bytes - done : p[i].page_bytes;
+      if (phys < 0 ||
+          hipMemcpy((uint8_t *)p[i].dev + (uint64_t)phys * p[i].page_bytes, in, m, hipMemcpyHostToDevice) != hipSuccess)
+        return "a GPU copy failed (the mark's load)";
+      in += m, done += m;
+    }
+  }
+  return NULL;
 }

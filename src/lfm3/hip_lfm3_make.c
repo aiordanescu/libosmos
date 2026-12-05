@@ -10,6 +10,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/gpu/q35_ops.h"
 #include "osmos/gpu/quant.h"
 #include "osmos/model/qtype.h"
 #include "osmos/gpu/upload.h"
@@ -84,15 +85,21 @@ static bool lfm3_df_buffers(Lfm3Forward *f, char *err)
 static bool df_make(Lfm3Forward *f, const Q4xDflash *df, char *err)
 {
   const Lfm3Geometry *g = &f->w->geo;
-  if (!df_validate_taps(df ? &df->geo : NULL, g->n_layers, false, f->tap_of, LFM3_MAX_LAYERS, err))
-    return false;
+  for (int l = 0; l < LFM3_MAX_LAYERS; l++)
+    f->tap_of[l] = -1;
   if (!df)
     return true;
   const Q4xDflashGeometry *dg = &df->geo;
-  if (dg->n_embd != g->n_embd || dg->n_vocab != g->n_vocab)
-    return osmos_fail(err, "a drafter not of these weights (its width or vocabulary)");
+  if (dg->n_embd != g->n_embd || dg->n_vocab != g->n_vocab || dg->n_taps < 1)
+    return osmos_fail(err, "a drafter not of these weights (its width, its vocabulary, no taps)");
+  for (int i = 0; i < dg->n_taps; i++)
+  {
+    if (dg->taps[i] < 0 || dg->taps[i] >= g->n_layers)
+      return osmos_fail(err, "a drafter's tap past the model's layers");
+    f->tap_of[dg->taps[i]] = i;
+  }
   f->df = df;
-  f->df_ring = df_ring_size((uint32_t)dg->window, LFM3_CONV_SLOTS, f->max_ctx);
+  f->df_ring = (uint32_t)dg->window + LFM3_CONV_SLOTS < f->max_ctx ? (uint32_t)dg->window + LFM3_CONV_SLOTS : f->max_ctx;
   return upload_file(f, df->model, &f->df_dev, err) && lfm3_df_buffers(f, err);
 }
 
@@ -100,12 +107,25 @@ static bool df_make(Lfm3Forward *f, const Q4xDflash *df, char *err)
    differ or one is missing */
 static const void *join(Lfm3Forward *f, const GgufTensor *const *t, int k, bool *ok)
 {
+  const Gguf *g = f->w->model;
+  uint64_t bytes = 0;
   for (int i = 0; i < k; i++)
+  {
     if (!t[i] || t[i]->type != t[0]->type)
       return NULL;
-  void *buf = gpu_joint_concat(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, t, k, &f->joints[f->n_joints++]);
-  if (!buf)
-    *ok = false;
+    bytes += t[i]->bytes;
+  }
+  if (!lfm3_alloc(&f->bufs, &f->joints[f->n_joints], bytes)) /* (its table's slot recorded: freed from it) */
+    return *ok = false, NULL;
+  uint8_t *buf = f->joints[f->n_joints++];
+  uint64_t at = 0;
+  for (int i = 0; i < k && *ok; i++)
+  {
+    const size_t idx = (size_t)(t[i] - g->tensors);
+    *ok = hipMemcpy(buf + at, f->dev[idx], t[i]->bytes, hipMemcpyDeviceToDevice) == hipSuccess;
+    lfm3_free(f, f->dev[idx]);
+    f->dev[idx] = buf + at, f->in_joint[idx] = true, at += t[i]->bytes;
+  }
   return buf;
 }
 
@@ -211,9 +231,9 @@ void lfm3_forward_destroy(Lfm3Forward *f)
 {
   if (!f)
     return;
+  npu_close(f->npu), f->npu = NULL;
   if (f->npu_st)
     (void)gpu_stream_drain(f->npu_st), (void)hipStreamDestroy(f->npu_st), f->npu_st = NULL;
-  npu_close(f->npu), f->npu = NULL;
   if (f->npu_ready)
     (void)hipEventDestroy(f->npu_ready), f->npu_ready = NULL;
   if (f->npu_packed)
@@ -250,8 +270,6 @@ const uint32_t lfm3_stages_default_n = sizeof lfm3_stages_default / sizeof lfm3_
    else: a malformed string refused whole */
 bool lfm3_stages_parse(const char *c, Lfm3Stage t[LFM3_MAX_STAGES], uint32_t *n)
 {
-  if (!c || !t || !n)
-    return false;
   uint32_t m = 0;
   for (;;)
   {
@@ -372,6 +390,7 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   ok = ok && (gpu_bufs_alloc(&f->bufs, f->ledger, want, sizeof want / sizeof *want) ||
               osmos_fail(err, "GPU memory refused (a step's buffers)"));
   ok = ok && gpu_bufs_host(&f->bufs, f->ledger, &f->pin_tok, n * 4) &&
+       gpu_bufs_host(&f->bufs, f->ledger, &f->pin_logits, lr * g->n_vocab * F) &&
        gpu_bufs_host(&f->bufs, f->ledger, &f->pin_overflow, 4) && !(*f->pin_overflow = 0) &&
        (f->slot = malloc(n * 4)) &&
        (f->ovf = (OverflowFlag){f->overflow, 4, false, f->pin_overflow}, overflow_reset(&f->ovf, err)) &&

@@ -1,5 +1,3 @@
-#include <float.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +31,7 @@ static bool num(const Json *v, double *out, const char *key, char *err)
   if (v->type != JSON_INT && v->type != JSON_FLOAT)
     return fail(err, "a number", key);
   *out = v->type == JSON_INT ? atof(v->s) : v->f;
-  if (!isfinite(*out) || *out <= 0)
+  if (*out <= 0)
     return fail(err, "a positive number", key);
   return true;
 }
@@ -75,7 +73,7 @@ static bool slots(Config *c, const Json *v, char *err)
       if (x->type != JSON_INT && x->type != JSON_FLOAT)
         return fail(err, "a number, 0 or more", name);
       d = x->type == JSON_INT ? atof(x->s) : x->f;
-      if (!isfinite(d) || !(d >= 0) || d > 1e7)
+      if (!(d >= 0) || d > 1e7)
         return fail(err, "a number, 0 or more", name);
       if (!strcmp(k, "ram_gb"))
         c->slot_ram_gb_set = true;
@@ -117,7 +115,7 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
     if (v->type != JSON_INT && v->type != JSON_FLOAT)
       return fail(err, "a number of GiB, 0 or more", k);
     c->fill_gib = v->type == JSON_INT ? atof(v->s) : v->f, c->fill_set = true;
-    return (isfinite(c->fill_gib) && c->fill_gib >= 0) || fail(err, "a number of GiB, 0 or more", k);
+    return c->fill_gib >= 0 || fail(err, "a number of GiB, 0 or more", k);
   }
   if (!strcmp(k, "preserve_thinking"))
     return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->preserve_thinking = v->type == JSON_TRUE, c->preserve_set = true, true
@@ -132,24 +130,22 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
     return str(v, c->npu, sizeof c->npu, k, err);
   if (!strcmp(k, "npu_share"))
     return (v->type == JSON_INT || v->type == JSON_FLOAT) && (c->npu_share = v->type == JSON_INT ? atof(v->s) : v->f) > 0 &&
-                   isfinite(c->npu_share) && c->npu_share < 1
+                   c->npu_share < 1
                ? true
                : fail(err, "a share between 0 and 1", k);
   if (!strcmp(k, "stream_ngram"))
     return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->stream_ngram = v->type == JSON_TRUE, true
                                                          : fail(err, "true or false", k);
-  if (!strcmp(k, "temperature")) /* 0: greedy; non-zero finite normal float <= 100 */
+  if (!strcmp(k, "temperature")) /* 0: greedy */
     return (v->type == JSON_INT || v->type == JSON_FLOAT) &&
-                   isfinite(c->temperature = v->type == JSON_INT ? atof(v->s) : v->f) && c->temperature >= 0 &&
-                   c->temperature <= 100 && (c->temperature == 0 || c->temperature >= (double)FLT_MIN)
+                   (c->temperature = v->type == JSON_INT ? atof(v->s) : v->f) >= 0 && c->temperature < 100
                ? true
-               : fail(err, "0 (greedy) or a positive float (>= 1.2e-38, <= 100)", k);
+               : fail(err, "a number, 0 or more", k);
   if (!strcmp(k, "top_p"))
-    return (v->type == JSON_INT || v->type == JSON_FLOAT) &&
-                   isfinite(c->top_p = v->type == JSON_INT ? atof(v->s) : v->f) && c->top_p >= (double)FLT_MIN &&
+    return (v->type == JSON_INT || v->type == JSON_FLOAT) && (c->top_p = v->type == JSON_INT ? atof(v->s) : v->f) > 0 &&
                    c->top_p <= 1
                ? true
-               : fail(err, "a float above 0 (>= 1.2e-38), 1 at most", k);
+               : fail(err, "a share above 0, 1 at most", k);
   if (!strcmp(k, "top_k")) /* 0: every token */
     return v->type == JSON_INT && v->s[0] != '-' && strlen(v->s) <= 9 ? (c->top_k = (unsigned)atol(v->s), true)
                                                                          : fail(err, "an integer, 0 (every token) or more", k);
@@ -206,10 +202,7 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
   Json *j = n && n < CONFIG_MAX ? json_parse(text, n, jerr) : NULL;
   free(text);
   if (!j || j->type != JSON_OBJECT)
-    return json_free(j), fail(err, !j && n == CONFIG_MAX ? "file too large"
-                                   : !j && jerr[0]       ? jerr
-                                                         : "not a JSON object",
-                              NULL);
+    return json_free(j), fail(err, "not a JSON object", NULL);
   bool ok = true;
   for (size_t i = 0; ok && i < j->n; i++)
     ok = field(c, j->key[i], j->item[i], err);
@@ -223,68 +216,54 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
   return ok;
 }
 
-static bool push(char *argv[CONFIG_ARGS_MAX], int *n, char *arg)
-{
-  if (*n + 1 >= CONFIG_ARGS_MAX)
-    return false;
-  argv[(*n)++] = arg;
-  return true;
-}
-
-static bool push2(char *argv[CONFIG_ARGS_MAX], int *n, char *a, char *b)
-{
-  return push(argv, n, a) && push(argv, n, b);
-}
-
 bool config_argv(Config *c, const char *engine, int eos, const char *answer_after, char *argv[CONFIG_ARGS_MAX],
                  char err[OSMOS_ERR])
 {
   int n = 0;
-  bool ok = true;
   snprintf(c->eng, sizeof c->eng, "%s", engine);
   snprintf(c->num[0], sizeof c->num[0], "%u", c->max_context);
   const double b = c->drafter[0] ? c->drafted_budget_gib : c->budget_gib; /* 0: auto (osmos-serve sizes it) */
   snprintf(c->num[1], sizeof c->num[1], b > 0 ? "%g" : "auto", b);
   snprintf(c->num[2], sizeof c->num[2], "%d", eos);
   snprintf(c->num[3], sizeof c->num[3], "%u", c->parallel);
-  ok = ok && push(argv, &n, c->eng) && push2(argv, &n, "--model", c->model);
-  if (ok && c->engram[0])
-    ok = push2(argv, &n, "--engram", c->engram);
-  if (ok && c->picks[0])
-    ok = push2(argv, &n, "--picks", c->picks);
-  if (ok && c->drafter[0])
-    ok = push2(argv, &n, "--dspark", c->drafter);
-  if (ok && c->overlay[0])
-    ok = push2(argv, &n, "--overlay", c->overlay);
-  if (ok && c->lsa[0])
-    ok = push2(argv, &n, "--lsa", c->lsa);
-  ok = ok && push2(argv, &n, "--max-context", c->num[0]);
-  ok = ok && push2(argv, &n, "--budget", c->num[1]);
-  ok = ok && push2(argv, &n, "--eos", c->num[2]);
-  if (ok && answer_after)
-    ok = push2(argv, &n, "--answer-after", (char *)answer_after);
-  ok = ok && push2(argv, &n, "--parallel", c->num[3]);
-  if (ok && c->max_tokens)
+  argv[n++] = c->eng, argv[n++] = "--model", argv[n++] = c->model;
+  if (c->engram[0])
+    argv[n++] = "--engram", argv[n++] = c->engram;
+  if (c->picks[0])
+    argv[n++] = "--picks", argv[n++] = c->picks;
+  if (c->drafter[0])
+    argv[n++] = "--dspark", argv[n++] = c->drafter;
+  if (c->overlay[0])
+    argv[n++] = "--overlay", argv[n++] = c->overlay;
+  if (c->lsa[0])
+    argv[n++] = "--lsa", argv[n++] = c->lsa;
+  argv[n++] = "--max-context", argv[n++] = c->num[0];
+  argv[n++] = "--budget", argv[n++] = c->num[1];
+  argv[n++] = "--eos", argv[n++] = c->num[2];
+  if (answer_after)
+    argv[n++] = "--answer-after", argv[n++] = (char *)answer_after;
+  argv[n++] = "--parallel", argv[n++] = c->num[3];
+  if (c->max_tokens)
   {
     snprintf(c->num[4], sizeof c->num[4], "%u", c->max_tokens);
-    ok = push2(argv, &n, "--max-tokens", c->num[4]);
+    argv[n++] = "--max-tokens", argv[n++] = c->num[4];
   }
-  if (ok && c->no_guess)
-    ok = push(argv, &n, "--no-guess");
-  if (ok && c->stream_ngram)
-    ok = push(argv, &n, "--stream-ngram");
-  if (ok && c->kv_q8)
-    ok = push(argv, &n, "--kv-q8");
-  if (ok && c->no_int8)
-    ok = push(argv, &n, "--no-int8");
-  if (ok && c->profile)
-    ok = push(argv, &n, "--profile");
-  if (ok && c->stats)
-    ok = push(argv, &n, "--stats");
-  if (ok && c->slots_off)
-    ok = push(argv, &n, "--no-slots");
-  if (ok && c->slot_dir[0])
-    ok = push2(argv, &n, "--slot-dir", c->slot_dir);
+  if (c->no_guess)
+    argv[n++] = "--no-guess";
+  if (c->stream_ngram)
+    argv[n++] = "--stream-ngram";
+  if (c->kv_q8)
+    argv[n++] = "--kv-q8";
+  if (c->no_int8)
+    argv[n++] = "--no-int8";
+  if (c->profile)
+    argv[n++] = "--profile";
+  if (c->stats)
+    argv[n++] = "--stats";
+  if (c->slots_off)
+    argv[n++] = "--no-slots";
+  if (c->slot_dir[0])
+    argv[n++] = "--slot-dir", argv[n++] = c->slot_dir;
   const struct
   {
     const char *flag;
@@ -295,38 +274,37 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
                    {"--slot-ram-gb", c->slot_ram_gb, c->slot_ram_gb_set || c->slot_ram_gb > 0},
                    {"--slot-min", c->slot_min, c->slot_min > 0},
                    {"--slot-days", c->slot_days, c->slot_days_set || c->slot_days > 0}};
-  for (size_t i = 0; ok && i < sizeof slot_nums / sizeof *slot_nums; i++)
+  for (size_t i = 0; i < sizeof slot_nums / sizeof *slot_nums; i++)
     if (slot_nums[i].set)
     {
       snprintf(c->num[7 + i], sizeof c->num[7 + i], "%g", slot_nums[i].v);
-      ok = push2(argv, &n, (char *)slot_nums[i].flag, c->num[7 + i]);
+      argv[n++] = (char *)slot_nums[i].flag, argv[n++] = c->num[7 + i];
     }
-  if (ok && c->rope_stages[0])
-    ok = push2(argv, &n, "--rope-stages", c->rope_stages);
-  if (ok && c->npu[0])
-    ok = push2(argv, &n, "--npu", c->npu);
-  if (ok && c->npu[0] && c->npu_share > 0)
+  if (c->rope_stages[0])
+    argv[n++] = "--rope-stages", argv[n++] = c->rope_stages;
+  if (c->npu[0])
+    argv[n++] = "--npu", argv[n++] = c->npu;
+  if (c->npu[0] && c->npu_share > 0)
   {
     snprintf(c->num[6], sizeof c->num[6], "%g", c->npu_share);
-    ok = push2(argv, &n, "--npu-share", c->num[6]);
+    argv[n++] = "--npu-share", argv[n++] = c->num[6];
   }
-  if (ok && c->fill_set)
+  if (c->fill_set)
   {
     snprintf(c->num[5], sizeof c->num[5], "%g", c->fill_gib);
-    ok = push2(argv, &n, "--fill", c->num[5]);
+    argv[n++] = "--fill", argv[n++] = c->num[5];
   }
-  if (ok && c->kv_tokens)
+  if (c->kv_tokens)
   {
     snprintf(c->num[12], sizeof c->num[12], "%u", c->kv_tokens);
-    ok = push2(argv, &n, "--kv-tokens", c->num[12]);
+    argv[n++] = "--kv-tokens", argv[n++] = c->num[12];
   }
-  else if (ok && c->kv_gb > 0)
+  else if (c->kv_gb > 0)
   {
     snprintf(c->num[12], sizeof c->num[12], "%g", c->kv_gb);
-    ok = push2(argv, &n, "--kv-gb", c->num[12]);
+    argv[n++] = "--kv-gb", argv[n++] = c->num[12];
   }
-  if (!ok)
-    return osmos_fail(err, "osmos-serve argv exceeded %d entries", CONFIG_ARGS_MAX), false;
   argv[n] = NULL;
+  (void)err;
   return true;
 }

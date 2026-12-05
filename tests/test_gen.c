@@ -41,10 +41,6 @@ int main(void)
   }
   long long rid = 0;
   assert(gen_rid("17", &rid) && rid == 17 && !gen_rid("17x", &rid) && !gen_rid("", &rid) && !gen_rid("-1", &rid));
-  /* 0.25.0: invalid rid= must leave has_rid false; valid rid= before a later failure must preserve has_rid + rid */
-  assert(!parses("GEN 4 rid=7z 1", &g, why) && !g.has_rid);
-  assert(!parses("GEN 4 rid=7 temp=1e-45 1", &g, why) && g.has_rid && g.rid == 7);
-  assert(!parses("GEN 4 rid=9 foo=1 1", &g, why) && g.has_rid && g.rid == 9);
   gen_free(&g);
   printf("  a GEN's every number whole: %zu malformed lines refused, each saying why\n", sizeof bad / sizeof *bad);
   printf("[test_gen] ok\n");

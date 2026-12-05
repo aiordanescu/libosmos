@@ -41,39 +41,26 @@ static Json *copy(const Json *j, bool *oom)
   return c;
 }
 
-/* a part element's text string: bare JSON_STRING (Qwen4/LFM3/Hy4) or {"text": "..."} */
-static Json *part_str(Json *item)
-{
-  if (!item)
-    return NULL;
-  if (item->type == JSON_STRING)
-    return item;
-  Json *x = (Json *)json_get(item, "text");
-  return x && x->type == JSON_STRING ? x : NULL;
-}
-
-/* an array's text parts' strings as one (a template joins them with nothing between), defused, the bytes written back:
-   a special token's text cut across two parts is text too. fails closed via *oom */
-static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
+/* an array's text parts' strings as one (a template joins them: Qwen's with nothing between), defused, the bytes
+   written back: a special token's text cut across two parts is text too. a part's own the string's defuse finds */
+static size_t defuse_parts(Json *arr, const Tokenizer *t)
 {
   JsonBuf all = {0};
   size_t parts = 0, changed = 0;
   for (size_t i = 0; i < arr->n; i++)
   {
-    Json *x = part_str(arr->item[i]);
-    if (x)
+    const Json *x = json_get(arr->item[i], "text");
+    if (x && x->type == JSON_STRING)
       json_put(&all, x->s, x->len), parts++;
   }
-  if (all.oom)
-    return free(all.p), *oom = true, (size_t)0;
-  if (parts > 1)
+  if (parts > 1 && !all.oom)
   {
     changed = tokenizer_defuse(t, all.p, all.n);
     size_t at = 0;
     for (size_t i = 0; i < arr->n; i++)
     {
-      Json *x = part_str(arr->item[i]);
-      if (x)
+      Json *x = (Json *)json_get(arr->item[i], "text");
+      if (x && x->type == JSON_STRING)
         memcpy(x->s, all.p + at, x->len), at += x->len;
     }
   }
@@ -81,18 +68,18 @@ static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
   return changed;
 }
 
-/* j's strings and keys defused in place (tokenizer_defuse), the bytes changed. a call's "arguments" as a JSON string
-   (inside tool_calls) the template reads as its object (chat_tools.c's arguments(): decoded twice at most): an escaped
-   special token's text in it is that text once decoded - so its object, decoded and defused, in its place */
-static size_t defuse(Json *j, const Tokenizer *t, bool in_call, bool *oom)
+/* j's strings and keys defused in place (tokenizer_defuse), the bytes changed. a call's
+   "arguments" as a JSON string the template reads as its object (chat_tools.c's arguments(): decoded twice at most):
+   an escaped special token's text in it is that text once decoded - so its object, decoded and defused, in its place */
+static size_t defuse(Json *j, const Tokenizer *t)
 {
   size_t changed = j->type == JSON_STRING ? tokenizer_defuse(t, j->s, j->len) : 0;
   if (j->type == JSON_ARRAY)
-    changed += defuse_parts(j, t, oom);
-  for (size_t i = 0; !*oom && i < j->n; i++)
+    changed += defuse_parts(j, t);
+  for (size_t i = 0; i < j->n; i++)
   {
     Json *v = j->item[i];
-    if (in_call && j->key && !strcmp(j->key[i], "arguments") && v->type == JSON_STRING)
+    if (j->key && !strcmp(j->key[i], "arguments") && v->type == JSON_STRING)
     {
       char jerr[OSMOS_ERR] = "";
       Json *o = NULL;
@@ -103,16 +90,14 @@ static size_t defuse(Json *j, const Tokenizer *t, bool in_call, bool *oom)
           break;
         json_free(o), o = next;
       }
-      const size_t q = o && o->type == JSON_OBJECT ? defuse(o, t, false, oom) : 0;
-      if (q && !*oom)
+      const size_t q = o && o->type == JSON_OBJECT ? defuse(o, t) : 0;
+      if (q)
         json_free(v), j->item[i] = v = o, o = NULL, changed += q;
       json_free(o);
       if (q)
         continue;
     }
-    const bool child_call =
-        j->type == JSON_ARRAY ? in_call : (j->key && (!strcmp(j->key[i], "tool_calls") || (in_call && !strcmp(j->key[i], "function"))));
-    changed += defuse(v, t, child_call, oom);
+    changed += defuse(v, t);
     if (j->key)
       changed += tokenizer_defuse(t, j->key[i], j->klen[i]);
   }
@@ -121,7 +106,7 @@ static size_t defuse(Json *j, const Tokenizer *t, bool in_call, bool *oom)
 
 /* read-only pre-check: whether j may contain any special token text (or multi-part text / escaped tool arguments
    that need full copy+defuse); skips deep-cloning messages/tools in the common clean case */
-static bool needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool join_str)
+static bool needs_defuse(const Json *j, const Tokenizer *t)
 {
   if (!j)
     return false;
@@ -132,8 +117,7 @@ static bool needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool j
     size_t parts = 0;
     for (size_t i = 0; i < j->n; i++)
     {
-      const Json *it = j->item[i];
-      const Json *x = it && it->type == JSON_STRING ? (join_str ? it : NULL) : json_get(it, "text");
+      const Json *x = json_get(j->item[i], "text");
       if (x && x->type == JSON_STRING && ++parts > 1)
         return true;
     }
@@ -143,13 +127,9 @@ static bool needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool j
     const Json *v = j->item[i];
     if (j->key && tokenizer_has_special(t, j->key[i], j->klen[i]))
       return true;
-    if (in_call && j->key && !strcmp(j->key[i], "arguments") && v->type == JSON_STRING && memchr(v->s, '\\', v->len))
+    if (j->key && !strcmp(j->key[i], "arguments") && v->type == JSON_STRING && memchr(v->s, '\\', v->len))
       return true;
-    const bool child_call =
-        j->type == JSON_ARRAY ? in_call : (j->key && (!strcmp(j->key[i], "tool_calls") || (in_call && !strcmp(j->key[i], "function"))));
-    const bool child_join =
-        j->key && (!strcmp(j->key[i], "content") || !strcmp(j->key[i], "reasoning_content") || !strcmp(j->key[i], "reasoning"));
-    if (needs_defuse(v, t, child_call, child_join))
+    if (needs_defuse(v, t))
       return true;
   }
   return false;
@@ -167,15 +147,15 @@ static int32_t *prompt_ids(Api *a, const Request *rq, size_t *n, char err[OSMOS_
     return free(text.p), osmos_fail(err, "%s", cerr), NULL;
   size_t changed = 0;
   bool oom = text.oom;
-  if (!oom && (needs_defuse(rq->messages, a->tok, false, false) || needs_defuse(rq->tools, a->tok, false, false)))
+  if (!oom && (needs_defuse(rq->messages, a->tok) || needs_defuse(rq->tools, a->tok)))
   {
     Request sh = *rq;
     sh.messages = copy(rq->messages, &oom), sh.tools = copy(rq->tools, &oom);
     sh.branch = rq->messages; /* the template's choices the text's (a defused string reads otherwise) */
-    if (sh.messages && !oom)
-      changed += defuse(sh.messages, a->tok, false, &oom);
-    if (sh.tools && !oom)
-      changed += defuse(sh.tools, a->tok, false, &oom);
+    if (sh.messages)
+      changed += defuse(sh.messages, a->tok);
+    if (sh.tools)
+      changed += defuse(sh.tools, a->tok);
     if (!oom && changed && !a->d->render(&sh, &shape, cerr))
       oom = false, changed = 0, shape.oom = false, free(shape.p), shape.p = NULL, shape.n = (size_t)-1; /* flagged below */
     json_free(sh.messages), json_free(sh.tools);
@@ -298,41 +278,21 @@ void api_chat(Api *a, Http *h)
   size_t n = 0;
   int32_t *ids = prompt_ids(a, &rq, &n, err);
   unsigned ctx = 0;
-  bool loading = false, over = false, oom = !ids && !strcmp(err, "out of memory");
+  bool loading = false, over = false; /* the refusal's kind: a 503 to retry, OpenAI's context_length_exceeded */
   if (ids && !engine_ready(&a->engine, &ctx)) /* loading: no context known yet (its 503 below, said as it is) */
     snprintf(err, sizeof err, "the engine is not ready (loading)"), free(ids), ids = NULL, loading = true;
-  else if (ids)
-  {
-    const unsigned kvt = engine_kv_tokens(&a->engine);
-    const unsigned lim = kvt && kvt < ctx ? kvt : ctx;
-    if (n >= lim)
-    {
-      if (kvt && kvt < ctx)
-        snprintf(err, sizeof err, "the prompt is %zu tokens: the KV cache pool holds %u", n, kvt);
-      else
-        snprintf(err, sizeof err, "the prompt is %zu tokens: the context is %u", n, ctx);
-      free(ids), ids = NULL, over = true;
-    }
-    else if (rq.max_tokens && n + rq.max_tokens > lim)
-      rq.max_tokens = (unsigned)(lim - n); /* past the limit: as many as it leaves (finish "length") */
-  }
+  else if (ids && n >= ctx)
+    snprintf(err, sizeof err, "the prompt is %zu tokens: the context is %u", n, ctx), free(ids), ids = NULL, over = true;
+  if (ids && rq.max_tokens && n + rq.max_tokens > ctx)
+    rq.max_tokens = (unsigned)(ctx - n); /* past the context: as many as it leaves (finish "length") */
   const Sampling samp = {rq.temperature, rq.top_p, rq.seed, rq.top_k};
   const uint64_t phash = ids && rq.loop.has_assistant ? prompt_hash_ids(ids, n, &samp) : 0;
   Run *r = ids ? engine_run(&a->engine, ids, n, rq.max_tokens, next_mark(a, &rq, ids, n), &samp, err) : NULL;
-  if (ids && !r)
-  {
-    if (!strcmp(err, "out of memory"))
-      oom = true;
-    else if (strstr(err, "not ready"))
-      loading = true;
-  }
   free(ids);
-  if (!r)
+  if (!r) /* 503 for loading alone (a request's own fault - its template's - a 400 then too, never retried) */
   {
     if (over)
       http_error_code(h, 400, err, "messages", "context_length_exceeded");
-    else if (oom)
-      http_error(h, 500, err);
     else
       http_error_head(h, loading ? 503 : 400, err, NULL, NULL,
                       loading ? "Retry-After: 10\r\n" : NULL); /* (a load takes minutes: a client's retries spaced) */
@@ -364,43 +324,22 @@ void api_chat(Api *a, Http *h)
   answer_chunk(&s, "{\"role\": \"assistant\", \"content\": \"\"}", NULL, "");
   size_t seen = 0;
   while (reply_more(a, r, &seen, &s) && !s.gone)
-    if (rq.stream)
-      answer_advance(&s);
+    answer_advance(&s);
   if (s.gone)
   {
     engine_stop(&a->engine, r);
     while (reply_more(a, r, &seen, &s)) /* its DONE (cancel) awaited: the run is the engine's until then */
       ;
-    if (s.oom && !rq.stream)
-      http_error(h, 500, "out of memory");
   }
   else if (!strcmp(r->finish, "error"))
-  {
-    if (strstr(r->err, "KV cache pool full"))
-    {
-      if (rq.stream)
-        reply_fail_at(h, 503, true, r->err, NULL, NULL);
-      else
-        http_error_head(h, 503, r->err, NULL, NULL, "Retry-After: 5\r\n");
-    }
-    else if (strstr(r->err, "past the KV cache pool"))
-    {
-      if (rq.stream)
-        reply_fail_at(h, 400, true, r->err, NULL, NULL);
-      else
-        http_error_code(h, 400, r->err, "messages", "context_length_exceeded");
-    }
-    else
-      reply_fail(h, rq.stream, r->err, NULL, NULL);
-  }
+    reply_fail(h, rq.stream, r->err, NULL, NULL);
   else if (!strcmp(r->finish, "cancel")) /* cancelled with its client still here: the engine's QUIT (this server
                                             stopping) - a cut answer, never a "stop": a stream's error event,
                                             no [DONE]; a whole answer's 503, its retry for the next server */
     reply_fail_at(h, 503, rq.stream, "the server stopped before the answer's end (osmos-api shutting down)", NULL, NULL);
   else
   {
-    if (rq.stream)
-      answer_advance(&s);
+    answer_advance(&s);
     char perr[OSMOS_ERR] = "";
     bool parsed;
     Json *m = reply_message(&s, &rq, r->rid, &parsed, perr);

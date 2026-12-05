@@ -36,10 +36,10 @@ HIP_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(HIP_SRCS))
 # the kernels (HIP C++, gfx1151 only) behind their C interfaces, into the HIP library; no contraction but the fmaf
 # a kernel writes, so a sum's rounding is the source's and the same in every instantiation
 KERNEL_DIR := kernels
-KERNEL_SRCS := $(filter-out $(KERNEL_DIR)/mm_fp4.hip,$(wildcard $(KERNEL_DIR)/*.hip))
+KERNEL_SRCS := $(wildcard $(KERNEL_DIR)/*.hip)
 KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.hip,$(OBJ_DIR)/kernels/%.o,$(KERNEL_SRCS))
 KERNEL_HDRS := $(wildcard $(KERNEL_DIR)/*.h)
-GPU_TESTS := $(patsubst $(TEST_DIR)/gpu/%.hip, $(BIN_DIR)/gpu/%, $(filter-out $(TEST_DIR)/gpu/test_mm_fp4_gpu.hip,$(wildcard $(TEST_DIR)/gpu/*.hip)))
+GPU_TESTS := $(patsubst $(TEST_DIR)/gpu/%.hip, $(BIN_DIR)/gpu/%, $(wildcard $(TEST_DIR)/gpu/*.hip))
 BENCH := $(patsubst tools/bench/%.hip, $(BIN_DIR)/bench/%, $(wildcard tools/bench/*.hip))
 ROCM ?= /opt/rocm
 HIPCC := $(ROCM)/bin/hipcc
@@ -89,7 +89,7 @@ $(BIN_DIR)/test_qtype: override CFLAGS += -I$(KERNEL_DIR)
 # the host code that calls the HIP runtime (hip_*.c): its headers
 $(HIP_OBJS): CFLAGS += -I$(ROCM)/include -D__HIP_PLATFORM_AMD__ -Isrc/run -I$(KERNEL_DIR)
 
-$(OBJ_DIR)/kernels/%.o: $(KERNEL_DIR)/%.hip
+$(OBJ_DIR)/kernels/%.o: $(KERNEL_DIR)/%.hip $(KERNEL_HDRS)
 	@mkdir -p $(dir $@)
 	$(HIPCC) -O2 -ffp-contract=off -Wall -Werror $(DEPFLAGS) -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) -c $< -o $@
 

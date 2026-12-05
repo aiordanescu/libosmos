@@ -161,7 +161,6 @@ extern "C" bool q4x_expert_tiles(const int32_t* ids, uint32_t n, uint32_t k, uin
     if ((!t->tab[j] && (!t->base[j] || !t->bytes[j])) || !t->ptr[j]) return false;
   Q4xExpertBounds bd;
   q4x_expert_bounds(n, n_exp, &bd);
-  if ((uint64_t) bd.slots * (dim > ff ? dim : ff) > UINT32_MAX) return false;
   tiles_kernel<<<1, kGroupThreads, 0, st(stream)>>>(ids, n, k, n_exp, dim, ff, *t, bd);
   if (!ok()) return false;
   if (n > kPlaceInline) place_kernel<<<n_exp, kThreads, 0, st(stream)>>>(ids, n, k, n_exp, *t);  // an expert a block
@@ -183,9 +182,7 @@ extern "C" bool q4x_swiglu_rows(const float* g, const float* u, uint32_t ff, con
                                 void* x16, int32_t* overflow, void* stream) {
   if (!g || !u || !idx || !x16 || !overflow || !slots || !ff || ff % mm::kTile) return false;
   const uint64_t work = (uint64_t) slots * ff;
-  const uint64_t blocks = (work + kThreads - 1) / kThreads;
-  if (blocks > UINT32_MAX) return false;
-  swiglu_rows_kernel<<<(unsigned) blocks, kThreads, 0, st(stream)>>>(
+  swiglu_rows_kernel<<<(unsigned) ((work + kThreads - 1) / kThreads), kThreads, 0, st(stream)>>>(
       g, u, ff, idx, slots, (_Float16*) x16, overflow);
   return ok();
 }

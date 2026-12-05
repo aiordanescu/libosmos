@@ -23,7 +23,7 @@ void api_models_read(Api *a, const char *model, const char *engram, const char *
     const GgufKv *sc = h ? gguf_kv(h, "split.count") : NULL;
     int64_t count = 0;
     if (h && (!sc || (gguf_int(sc, 0, &count) && count <= 2)))
-      m = h, osmos_clear(err);
+      m = h;
     else
       gguf_destroy(h);
   }
@@ -50,8 +50,7 @@ void api_models(Api *a, Http *h)
   const bool ready = engine_ready(&a->engine, &ctx); /* listed while loading, said so - and the context once known */
   json_puts(&b, "{\"object\": \"list\", \"data\": [{\"id\": ");
   json_dump_string(&b, a->model, strlen(a->model));
-  snprintf(t, sizeof t, ", \"object\": \"model\", \"created\": %lld, \"owned_by\": \"osmos\"", a->started);
-  json_puts(&b, t);
+  json_puts(&b, ", \"object\": \"model\", \"owned_by\": \"osmos\"");
   if (a->has_quant)
     json_puts(&b, ", \"quantization\": "), json_dump_string(&b, a->quant.weights.types, strlen(a->quant.weights.types));
   if (ready)

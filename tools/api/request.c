@@ -1,5 +1,3 @@
-#include <float.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,7 +82,7 @@ static bool sampled(const Json *v, double greedy)
   return x != greedy;
 }
 
-/* a number field: absent or null keeps *x; else a finite number in [lo, hi] (lo_open: above lo) */
+/* a number field: absent or null keeps *x; else a number in [lo, hi] (lo_open: above lo) */
 static bool number(const Json *v, double lo, bool lo_open, double hi, double *x)
 {
   if (!v || v->type == JSON_NULL)
@@ -92,7 +90,7 @@ static bool number(const Json *v, double lo, bool lo_open, double hi, double *x)
   if (v->type != JSON_INT && v->type != JSON_FLOAT)
     return false;
   const double y = v->type == JSON_INT ? atof(v->s) : v->f;
-  if (!isfinite(y) || !(lo_open ? y > lo : y >= lo) || !(y <= hi))
+  if (!(lo_open ? y > lo : y >= lo) || !(y <= hi))
     return false;
   return *x = y, true;
 }
@@ -148,13 +146,12 @@ bool request_read(const Json *body, const Dialect *d, bool fill_orphans, bool pr
   for (size_t i = 0; i < msgs->n; i++)
     if (msgs->item[i]->type != JSON_OBJECT)
       return osmos_fail(err, "messages: each an object");
-  /* sampling - as asked, else the pack's (temperature 0 greedy); reject subnormal non-zero floats that strtof flags */
+  /* sampling - as asked, else the pack's (temperature 0 greedy); a seed as asked, else drawn */
   r->temperature = temperature, r->top_p = top_p;
-  if (!number(json_get(body, "temperature"), 0, false, 100, &r->temperature) ||
-      (r->temperature > 0 && r->temperature < (double)FLT_MIN))
-    return osmos_fail(err, "temperature: 0 (greedy) or a positive float (at least 1.2e-38, 100 at most)");
-  if (!number(json_get(body, "top_p"), (double)FLT_MIN, false, 1, &r->top_p))
-    return osmos_fail(err, "top_p: a float above 0 (at least 1.2e-38), 1 at most");
+  if (!number(json_get(body, "temperature"), 0, false, 100, &r->temperature))
+    return osmos_fail(err, "temperature: a number, 0 (greedy) or more");
+  if (!number(json_get(body, "top_p"), 0, true, 1, &r->top_p))
+    return osmos_fail(err, "top_p: a number above 0, 1 at most");
   r->top_k = top_k; /* an integer; 0 or -1 (vLLM's, a client's default) every token */
   const Json *tk = json_get(body, "top_k");
   if (tk && tk->type != JSON_NULL)
@@ -173,16 +170,17 @@ bool request_read(const Json *body, const Dialect *d, bool fill_orphans, bool pr
     return osmos_fail(err, "stop: stop strings are not built (the model's own end of turn ends it)");
   if (n && n->type != JSON_NULL && sampled(n, 1)) /* (2.0, a float, is not one) */
     return osmos_fail(err, "n: one choice a request");
-  /* sampling's other fields: their default values taken (a client's defaults), any other refused by name */
+  /* sampling's other fields: their greedy values taken (a client's defaults), any other refused by name */
   const char *const zero[] = {"presence_penalty", "frequency_penalty", "top_logprobs"};
   for (size_t k = 0; k < sizeof zero / sizeof *zero; k++)
     if (sampled(json_get(body, zero[k]), 0))
-      return osmos_fail(err, "%s: penalties and log-probabilities are not built", zero[k]), false;
+      return osmos_fail(err, "%s: osmos decodes greedily - penalties and log-probabilities are not built",
+                      zero[k]), false;
   if (sampled(json_get(body, "repetition_penalty"), 1))
-    return osmos_fail(err, "repetition_penalty: penalties are not built");
+    return osmos_fail(err, "repetition_penalty: osmos decodes greedily - penalties are not built");
   const Json *bias = json_get(body, "logit_bias"), *lp = json_get(body, "logprobs");
   if (bias && bias->type != JSON_NULL && !(bias->type == JSON_OBJECT && !bias->n))
-    return osmos_fail(err, "logit_bias: a bias is not built");
+    return osmos_fail(err, "logit_bias: osmos decodes greedily - a bias is not built");
   if (lp && lp->type != JSON_NULL && lp->type != JSON_FALSE)
     return osmos_fail(err, "logprobs: log-probabilities are not built");
   const Json *tl = json_get(body, "tools");
@@ -190,43 +188,18 @@ bool request_read(const Json *body, const Dialect *d, bool fill_orphans, bool pr
   if (choice && !(choice->type == JSON_STRING && !strcmp(choice->s, "auto")) && choice->type != JSON_NULL &&
       !(no_tools && choice->type == JSON_STRING && !strcmp(choice->s, "none"))) /* (none with no tools: asks nothing) */
     return osmos_fail(err, "tool_choice: auto only (a forced or a disabled call is not built)");
-  const Json *th = json_get(body, "thinking"), *kw = json_get(body, "chat_template_kwargs");
-  if (th && th->type != JSON_NULL && th->type != JSON_OBJECT)
-    return osmos_fail(err, "thinking: an object (e.g. {\"type\": \"disabled\"})");
-  if (th && th->type == JSON_OBJECT)
-  {
-    const Json *tt = json_get(th, "type");
-    if (tt && tt->type != JSON_NULL && tt->type != JSON_STRING)
-      return osmos_fail(err, "thinking.type: a string");
-  }
-  if (kw && kw->type != JSON_NULL && kw->type != JSON_OBJECT)
-    return osmos_fail(err, "chat_template_kwargs: an object");
-  const Json *eff = request_effort(body);
-  const Json *et = json_get(kw, "enable_thinking");
+  const Json *th = json_get(body, "thinking"), *eff = request_effort(body);
+  const Json *et = json_get(json_get(body, "chat_template_kwargs"), "enable_thinking");
   r->mode = CHAT_THINKING;
   if ((et && et->type == JSON_FALSE) || (eff && eff->type == JSON_STRING && !strcmp(eff->s, "none")) ||
       (th && json_str(th, "type") && !strcmp(json_str(th, "type"), "disabled")))
     r->mode = CHAT_PLAIN;
-  if (!d->has_format)
-  {
-    JsonBuf rf = {0};
-    const bool rf_ok = request_format(body, &rf, err), formatted = rf.n > 0;
-    free(rf.p);
-    if (!rf_ok)
-      return false;
-    if (formatted)
-      return osmos_fail(err, "response_format: %s's template has no response format (text only)", d->arch);
-  }
   /* the history's loop signals; its orphaned calls given a placeholder result only when asked (the
      request's osmos.fill_orphans, else the pack's) - else the prompt is the template's of what was sent */
   loop_read(msgs, &r->loop);
   const Json *os = json_get(body, "osmos"), *fo = json_get(os, "fill_orphans");
   if (os && os->type != JSON_OBJECT && os->type != JSON_NULL)
     return osmos_fail(err, "osmos: an object (its fill_orphans)");
-  if (os && os->type == JSON_OBJECT)
-    for (size_t i = 0; i < os->n; i++)
-      if (strcmp(os->key[i], "fill_orphans"))
-        return osmos_fail(err, "osmos.%.64s: a key osmos does not take (fill_orphans)", os->key[i]);
   if (fo && fo->type != JSON_TRUE && fo->type != JSON_FALSE && fo->type != JSON_NULL)
     return osmos_fail(err, "osmos.fill_orphans: true or false");
   const bool fill = fo && fo->type != JSON_NULL ? fo->type == JSON_TRUE : fill_orphans;
@@ -238,7 +211,7 @@ bool request_read(const Json *body, const Dialect *d, bool fill_orphans, bool pr
     filled = loop_fill(body, &b) ? json_parse_within(b.p, b.n, API_TREE_MAX, NULL, jerr) : NULL;
     free(b.p);
     if (!filled)
-      return osmos_fail(err, "%s", jerr[0] ? jerr : "out of memory (the orphans' results)");
+      return osmos_fail(err, "out of memory (the orphans' results)");
     r->loop.filled = true;
   }
   const bool read = d->read(filled ? filled : body, r, err);
@@ -256,14 +229,8 @@ bool request_read(const Json *body, const Dialect *d, bool fill_orphans, bool pr
   else if (mt && mt->type != JSON_NULL)
     return request_free(r), osmos_fail(err, "max_tokens: a positive integer");
   const Json *st = json_get(body, "stream"), *so = json_get(body, "stream_options");
-  if (st && st->type != JSON_NULL && st->type != JSON_TRUE && st->type != JSON_FALSE)
-    return request_free(r), osmos_fail(err, "stream: true or false");
-  if (so && so->type != JSON_NULL && so->type != JSON_OBJECT)
-    return request_free(r), osmos_fail(err, "stream_options: an object");
   r->stream = st && st->type == JSON_TRUE;
   const Json *iu = json_get(so, "include_usage");
-  if (iu && iu->type != JSON_NULL && iu->type != JSON_TRUE && iu->type != JSON_FALSE)
-    return request_free(r), osmos_fail(err, "stream_options.include_usage: true or false");
   r->usage = iu && iu->type == JSON_TRUE;
   return true;
 }

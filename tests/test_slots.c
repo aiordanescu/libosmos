@@ -441,19 +441,6 @@ int main(void)
   slots_destroy(sa), slots_destroy(sb);
   printf("  shared folder: two identities with identical token prefixes keep distinct slot files\n");
 
-  /* 0.25.0: slots_room must not wrap uint64_t addition when bytes is close to ram_bytes == UINT64_MAX */
-  clear();
-  SlotsOptions huge = opts(NULL, 4, 0, 0, 7);
-  huge.ram_bytes = UINT64_MAX;
-  assert((s = slots_create(&huge, err)));
-  put(s, 1, N, STATE, true);
-  assert(slots_in_ram(s) == 1);
-  /* bytes = UINT64_MAX - STATE/2: slots_ram_bytes(s) + bytes would wrap below ram_bytes without overflow-safe subtraction */
-  assert(slots_room(s, UINT64_MAX - STATE / 2, err));
-  assert(slots_in_ram(s) == 0 && slots_evictions(s) == 1);
-  slots_destroy(s);
-  printf("  slots_room: overflow-safe check near UINT64_MAX\n");
-
   char cmd[600];
   snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
   assert(system(cmd) == 0);

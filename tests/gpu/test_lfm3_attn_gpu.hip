@@ -15,6 +15,7 @@
 
 extern "C" {
 #include "osmos/gpu/attn_shape.h"
+#include "osmos/gpu/q35_ops.h"
 #include "osmos/gpu/q4x_ops.h"
 }
 

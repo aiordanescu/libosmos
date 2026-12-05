@@ -123,8 +123,6 @@ static bool targets(const char *text, const char *end, DsparkIndex *x, char *err
 
 DsparkIndex *dspark_index(const char *dir, char err[OSMOS_ERR])
 {
-  if (!dir)
-    return osmos_fail(err, "no dspark directory"), NULL;
   char path[4096];
   struct stat st;
   DsparkIndex *x = calloc(1, sizeof *x);
@@ -174,7 +172,6 @@ DsparkIndex *dspark_index(const char *dir, char err[OSMOS_ERR])
       }
       x->t = grown;
     }
-    memset(&x->t[x->n], 0, sizeof x->t[x->n]);
     ok = entry(&c, &x->t[x->n], (uint64_t)st.st_size, err);
     x->n += ok;
   }

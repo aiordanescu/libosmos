@@ -57,8 +57,6 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
   pthread_mutex_lock(&r->mu);
   while (*seen == r->n && !r->done)
   {
-    if (r->local_oom && !s->gone)
-      break;
     if (s->stream && !s->gone && r->pp_seq != s->pp_seen)
     {
       s->pp_seen = r->pp_seq;
@@ -76,7 +74,7 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
       break;
     }
     struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
+    clock_gettime(CLOCK_REALTIME, &t);
     t.tv_nsec += WAIT_MS * 1000000L;
     t.tv_sec += t.tv_nsec / 1000000000L, t.tv_nsec %= 1000000000L;
     pthread_cond_timedwait(&r->cv, &r->mu, &t);
@@ -86,8 +84,6 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
       break;
     }
   }
-  if (r->local_oom)
-    s->gone = s->oom = true;
   const size_t from = *seen, to = r->n;
   if (s->gone) /* draining after client disconnect or OOM: wait for r->done without allocating or decoding */
   {
@@ -113,10 +109,10 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
   else if (ping)
     s->idle = 0, s->gone = s->gone || !http_stream_comment(s->fd);
   if (to > from && !tok)
-    return s->gone = s->oom = true, false; /* out of memory: given up as a client gone */
+    return s->gone = true, false; /* out of memory: given up as a client gone */
   for (size_t i = 0; i < to - from; i++)
     if (!answer_take(s, a->tok, tok[i]))
-      return free(tok), s->gone = s->oom = true, false; /* out of memory: given up as a client gone */
+      return free(tok), s->gone = true, false; /* out of memory: given up as a client gone */
   free(tok);
   *seen = to;
   if (!done && !s->stream && !s->gone && closed(s->fd))
@@ -253,8 +249,7 @@ static void osmos_json(JsonBuf *b, const Loop *l, const Run *r, size_t prompt_n)
 static void usage(JsonBuf *b, const Run *r, size_t prompt_n)
 {
   char t[512];
-  const size_t computed = prompt_n > r->reused ? prompt_n - r->reused : 0;
-  const double pps = r->prompt_ms > 0 ? 1e3 * (double)computed / r->prompt_ms : 0;
+  const double pps = r->prompt_ms > 0 ? 1e3 * (double)(prompt_n - r->reused) / r->prompt_ms : 0;
   const double dps = r->decode_ms > 0 ? 1e3 * (double)r->n / r->decode_ms : 0;
   snprintf(t, sizeof t,
            ", \"usage\": {\"prompt_tokens\": %zu, \"completion_tokens\": %zu, \"total_tokens\": %zu, "
@@ -292,23 +287,15 @@ void reply_stream_end(Answer *s, const Request *rq, const Run *r, const Json *m,
       json_puts(&d, "}");
     }
     json_puts(&d, "]}");
-    if (d.oom)
-    {
-      s->gone = s->oom = true;
-      free(d.p);
-      return;
-    }
-    answer_chunk(s, d.p, NULL, "");
+    if (!d.oom)
+      answer_chunk(s, d.p, NULL, "");
     free(d.p);
   }
   JsonBuf u = {0};
   if (rq->usage)
     usage(&u, r, prompt_n);
   osmos_json(&u, &rq->loop, r, prompt_n); /* loop signals and prompt reuse source, every stream's last chunk */
-  if (u.oom)
-    s->gone = s->oom = true;
-  else
-    answer_chunk(s, "{}", finish_of(r, m), u.p ? u.p : "");
+  answer_chunk(s, "{}", finish_of(r, m), u.p ? u.p : "");
   free(u.p);
   if (!s->gone)
     s->gone = !http_stream_event(s->fd, "[DONE]", 6);

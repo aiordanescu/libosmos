@@ -113,27 +113,27 @@ __device__ inline uint32_t select_core(uint32_t n, uint32_t k, const Key& key, c
 // a small step's selection on many blocks - a token's items cut into kChunks chunks, each chunk's k highest
 // (select_core: the same order - key, then the lower item) written with their keys in item order (chunk_kernel), then
 // the k highest of those (merge_kernel). every item of the whole's k highest is among its chunk's k highest, and the
-// candidates are in item order, so the same items, emitted as the one-block selection emits them. caller-owned scratch
-// (ckey[n_tok * kChunks * k], citem[n_tok * kChunks * k], ccount[n_tok * kChunks]): zero static GPU BSS, stream-safe
-constexpr uint32_t kChunks = 32, kChunkTok = 16;
-inline uint64_t chunk_words(uint32_t n_tok, uint32_t k) {
-  return (uint64_t) n_tok * kChunks * (2ull * k + 1ull);
-}
+// candidates are in item order, so the same items, emitted as the one-block selection emits them. the chunks' scratch
+// one per library (a TU's): a chunked selection's two kernels on one stream, never two at once (DeepSeek's selections
+// in a layer's order on its stream; Qwen's pick on the side stream joined before the next layer's)
+constexpr uint32_t kChunks = 32, kChunkTok = 16, kChunkK = OPS_MAX_SELECT > 2048 ? OPS_MAX_SELECT : 2048;
+static __device__ uint32_t g_ckey[kChunkTok * kChunks * kChunkK], g_citem[kChunkTok * kChunks * kChunkK];
+static __device__ uint32_t g_ccount[kChunkTok * kChunks];
 // (host) the chunked selection: a small step (decode's, a draft's verify) over items enough that a block a token idles the
 // GPU - kChunks chunks each well above k (the picks the one-block selection's, bit for bit)
 inline bool chunked(uint32_t n_tok, uint32_t items, uint32_t k) {
-  return n_tok <= kChunkTok && k > 0 && items >= 4u * kChunks * k;
+  return n_tok <= kChunkTok && k <= kChunkK && items >= 4u * kChunks * k;
 }
 
 // candidate i's slot in a token's chunk scratch, from its chunks' offsets (off[m]: the candidates before chunk m)
-__device__ inline uint32_t chunk_slot(const uint32_t* off, uint32_t stride_k, uint32_t i) {
+__device__ inline uint32_t chunk_slot(const uint32_t* off, uint32_t i) {
   uint32_t lo = 0, hi = kChunks;  // the chunk m with off[m] <= i < off[m + 1]
   while (hi - lo > 1) {
     const uint32_t mid = (lo + hi) / 2;
     if (off[mid] <= i) lo = mid;
     else hi = mid;
   }
-  return lo * stride_k + (i - off[lo]);
+  return lo * kChunkK + (i - off[lo]);
 }
 
 }  // namespace sel

@@ -54,12 +54,11 @@ bool gpu_bufs_mapped(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes)
   return one(b, l, p, bytes, true, hipHostMallocMapped | hipHostMallocCoherent);
 }
 
-bool gpu_bufs_adopt(GpuBufs *b, void *p, uint64_t bytes)
+bool gpu_bufs_adopt(GpuBufs *b, void *p)
 {
   if (!room(b))
     return false;
   b->slot[b->n++] = (GpuBuf){(void **)p, false};
-  b->bytes += bytes;
   return true;
 }
 

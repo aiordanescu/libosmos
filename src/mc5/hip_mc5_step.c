@@ -22,11 +22,11 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
   const Mc5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   double t = f->pf.on > 1 ? mc5_now() : 0;
-  const bool x16_0 = read && n <= MM_MAX_TOKENS && g->n_layers > 0 && mc5_attn_x16(f, 0);
   bool ok = ops_embed(f->w->embed->type, mc5_dev(f, f->w->embed), D, f->tok, n, 1, f->h, f->st) &&
-            (x16_0 ? ops_rms_x16(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->x16,
-                                 f->overflow, f->st)
-                   : ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st)) &&
+            (read && n <= MM_MAX_TOKENS
+                 ? ops_rms_x16(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->x16,
+                               f->overflow, f->st)
+                 : ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st)) &&
             mc5_part(f, 11, &t);
   const uint64_t T = f->df ? (uint64_t)f->df->geo.n_taps * D : 0; /* a token's taps (the drafter's) */
   for (int l = 0; ok && l < g->n_layers; l++)
@@ -125,6 +125,8 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
             launches(f, run, runs, n, kept, read) && overflow_read(&f->ovf, f->st);
   const bool drained = gpu_stream_wait(f->wait_ev, f->st, !read);
   ok = ok && drained;
+  if (f->ex.mem)
+    membrane_end(f->ex.mem); /* the step's holds ended (its experts' kernels done) */
   const int32_t over = ok ? f->pin_flags[0] : 0, fault = ok ? f->pin_flags[1] : 0;
   f->rows = ok && !over && !fault ? n : 0;
   if (!ok || over || fault)
@@ -132,8 +134,6 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
     if (!drained)
       (void)gpu_stream_drain((void *)f->st);
     (void)gpu_stream_drain((void *)f->s2);
-    if (f->ex.mem)
-      membrane_end(f->ex.mem); /* release holds only after all GPU streams are drained */
     for (uint32_t r = 0; r < runs; r++)
       kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos), run[r].s->broken = true;
     char rerr[OSMOS_ERR] = "";
@@ -142,8 +142,6 @@ static bool step(Mc5Forward *f, Mc5Seq *const *seqs, const uint32_t *lens, uint3
                                  : fault ? "the router picked an expert out of range or twice (the step refused)"
                                          : "a GPU call failed in the step (its sequences refused until a load)");
   }
-  if (f->ex.mem)
-    membrane_end(f->ex.mem); /* the step's holds ended (its experts' kernels done) */
   f->steps++;
   for (uint32_t r = 0; r < runs; r++)
   {

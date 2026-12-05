@@ -8,7 +8,6 @@
 #include "osmos/gpu/ink2_ops.h"
 #include "osmos/gpu/state_parts.h"
 #include "osmos/model/fnv.h"
-#include "osmos/run/gpu.h"
 #include "osmos/err.h"
 #include "osmos/err_hip.h"
 
@@ -120,7 +119,7 @@ void ink2_seq_destroy(Ink2Seq *s)
 {
   if (!s)
     return;
-  (void)gpu_stream_drain((void *)s->f->st);
+  hipDeviceSynchronize();
   OsmosLedger *led = s->f->ledger; /* (its memory its forward's ledger's) */
   kv_seq_pages_free(s->f->kv_pool, &s->kv, led);
   for (int l = 0; l < INK2_MAX_LAYERS; l++)
@@ -181,7 +180,8 @@ bool ink2_seq_rollback(Ink2Seq *s, uint32_t n)
       s->mend = s->pos;
     s->mlast_ok = false;
   }
-  df_cursor_rollback(&s->df_lo, &s->df_pos, s->pos);
+  if (s->df_pos > s->pos)
+    s->df_pos = s->pos, s->df_lo = s->df_lo < s->df_pos ? s->df_lo : s->df_pos;
   return true;
 }
 
@@ -307,9 +307,11 @@ bool ink2_seq_save_to(const Ink2Seq *s, StateSink sink, void *ctx, char err[OSMO
 {
   if (!s || s->failed)
     return osmos_fail(err, "no sequence, or a failed one");
+  if (hipDeviceSynchronize() != hipSuccess)
+    return osmos_fail(err, "a GPU call failed (the save)");
   const Head h = {STATE_MAGIC, ink2_identity(s->f), STATE_VERSION, s->pos};
   Part p[MAX_PARTS];
-  return !state_parts_save(&h, sizeof h, p, parts(s, s->pos, false, false, p), sink, ctx, (void *)s->f->st) ||
+  return !state_parts_save(&h, sizeof h, p, parts(s, s->pos, false, false, p), sink, ctx) ||
          osmos_fail(err, "a GPU copy or the sink failed (the save)");
 }
 
@@ -330,7 +332,7 @@ bool ink2_seq_load_from(Ink2Seq *s, uint64_t bytes, StateSource src, void *ctx, 
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
     return (void)ink2_seq_reset(s, NULL), false;
   Part p[MAX_PARTS];
-  const bool ok = !state_parts_load(&h, sizeof h, p, parts(s, h.pos, false, true, p), src, ctx, (void *)s->f->st);
+  const bool ok = !state_parts_load(&h, sizeof h, p, parts(s, h.pos, false, true, p), src, ctx);
   if (ok)
     settle(s, h.pos);
   else
@@ -342,7 +344,7 @@ bool ink2_seq_mark_save(const Ink2Seq *s, void *out, uint64_t bytes, char err[OS
 {
   if (!s || s->failed || bytes != ink2_seq_mark_bytes(s))
     return osmos_fail(err, "no sequence, a failed one, or not its mark's size");
-  if (!gpu_stream_drain((void *)s->f->st))
+  if (hipDeviceSynchronize() != hipSuccess)
     return osmos_fail(err, "a GPU call failed (the mark)");
   const Head h = {MARK_MAGIC, ink2_identity(s->f), STATE_VERSION, s->pos};
   uint8_t *o = out;
@@ -375,7 +377,7 @@ bool ink2_seq_mark_load(Ink2Seq *s, const void *in, uint64_t bytes, char err[OSM
   memcpy(&sum, (const uint8_t *)in + bytes - 8, 8);
   if (sum != fnv(in, bytes - 8, FNV_SEED))
     return osmos_fail(err, "a damaged mark");
-  if (!gpu_stream_drain((void *)s->f->st))
+  if (hipDeviceSynchronize() != hipSuccess)
     return osmos_fail(err, "a GPU call failed (the mark)");
   Part p[MAX_PARTS];
   if (state_parts_from_host(p, parts(s, h.pos, true, true, p), (const uint8_t *)in + sizeof h))

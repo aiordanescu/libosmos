@@ -237,11 +237,7 @@ static bool promote(Membrane *m, uint32_t unit, bool *done, char *err)
     return true;
   held(m, m->stream, unit);
   if (pool_place(m->pool, unit, dst) != POOL_OK)
-  {
-    m->is_held[unit] = true;
-    *done = true; /* already pinned in m->stream: do not fall through and double-pin */
     return true;
-  }
   held(m, m->pool, unit), m->is_held[unit] = true;
   for (int k = 0; k < m->units[unit].n_parts; k++)
     if (!m->copy((void *)dst[k], src[k], m->units[unit].part[k].bytes, m->copy_ctx))

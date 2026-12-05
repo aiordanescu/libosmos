@@ -114,8 +114,8 @@ int main() {
   CHECK(state_parts_bytes(sizeof hdr, p_contig, 1) == state_parts_bytes(sizeof hdr, p_paged, 1));
 
   VecSink s_contig, s_paged;
-  CHECK(state_parts_save(hdr, sizeof hdr, p_contig, 1, sink_write, &s_contig, nullptr) == nullptr);
-  CHECK(state_parts_save(hdr, sizeof hdr, p_paged, 1, sink_write, &s_paged, nullptr) == nullptr);
+  CHECK(state_parts_save(hdr, sizeof hdr, p_contig, 1, sink_write, &s_contig) == nullptr);
+  CHECK(state_parts_save(hdr, sizeof hdr, p_paged, 1, sink_write, &s_paged) == nullptr);
   CHECK(s_contig.buf == s_paged.buf);
 
   // Load saved stream into a SECOND sequence `b` (different shuffled physical pages!)
@@ -124,7 +124,7 @@ int main() {
   uint64_t got_hdr[2] = {0};
   CHECK(src_read(&s_paged, got_hdr, sizeof got_hdr));
   CHECK(std::memcmp(got_hdr, hdr, sizeof hdr) == 0);
-  CHECK(state_parts_load(got_hdr, sizeof got_hdr, p_load, 1, src_read, &s_paged, nullptr) == nullptr);
+  CHECK(state_parts_load(got_hdr, sizeof got_hdr, p_load, 1, src_read, &s_paged) == nullptr);
 
   // Verify via state_parts_to_host and state_parts_from_host round-trip too
   std::vector<uint8_t> back(logical_bytes, 0);

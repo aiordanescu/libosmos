@@ -219,12 +219,18 @@ static bool applies(const Ink2Geometry *g, When w, int l)
 static const GgufTensor *claim(const Gguf *model, bool *taken, const Ink2Geometry *g, const Role *r, const char *name,
                                char *err)
 {
+  const GgufTensor *t = gguf_tensor(model, name);
+  if (!t)
+    return osmos_fail(err, "%s: %s", name, "missing"), NULL;
   const Dim *dims = r->as[g->keys].dims;
   uint64_t want[GGUF_MAX_DIMS];
   int n = 0;
   for (; n < GGUF_MAX_DIMS && dims[n] != D_NONE; n++)
     want[n] = dim(g, dims[n]);
-  return gguf_claim_tensor(model, taken, name, want, n, r->path, r->types, err);
+  if (!gguf_check_tensor(t, name, want, n, -1, NULL, r->path, r->types, err))
+    return NULL;
+  taken[t - model->tensors] = true;
+  return t;
 }
 
 /* a role's tensor in its slot of `base`: `prefix` before its name (a layer's blk.N.) */
@@ -269,12 +275,6 @@ static bool expert_scales(const Gguf *model, bool *taken, const Ink2Geometry *g,
   return true;
 }
 
-static bool ignore_drafter(const char *name, const void *arg)
-{
-  (void)arg;
-  return strncmp(name, DRAFTER, strlen(DRAFTER)) == 0;
-}
-
 void ink2_weights_destroy(Ink2Weights *w) { free(w); }
 
 Ink2Weights *ink2_weights_create(const Gguf *model, char err[OSMOS_ERR])
@@ -306,7 +306,9 @@ Ink2Weights *ink2_weights_create(const Gguf *model, char err[OSMOS_ERR])
     L->exp_fused = ok && L->exp_gate == L->exp_up;
     ok = ok && expert_scales(model, taken, g, l, L, err);
   }
-  ok = ok && gguf_check_unclaimed(model, taken, ignore_drafter, NULL, "a tensor no role of this layer's kind takes", err);
+  for (size_t i = 0; ok && i < model->n_tensors; i++)
+    if (!taken[i] && strncmp(model->tensors[i].name, DRAFTER, strlen(DRAFTER)) != 0)
+      ok = osmos_fail(err, "%s: %s", model->tensors[i].name, "a tensor no role of this layer's kind takes");
   free(taken);
   if (!ok)
     return free(w), NULL;

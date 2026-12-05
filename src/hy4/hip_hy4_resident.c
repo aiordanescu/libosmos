@@ -74,6 +74,7 @@ static bool not_resident(const GgufTensor *t, void *arg)
 bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
 {
   const Hy4Weights *w = f->w;
+  const Gguf *m = w->model;
   const uint32_t E = (uint32_t)w->geo.n_experts, D0 = (uint32_t)w->geo.n_dense, ML = (uint32_t)w->geo.n_layers - D0;
   if (!ML)
     return true;
@@ -83,9 +84,36 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
     const Hy4Layer *L = &w->layer[D0 + l];
     t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false};
   }
-  const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, HY4_EXPERT_READERS, f->ledger, &f->bufs,
-                          &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex};
-  return experts_setup_tensors(&s, err);
+  const size_t n = (size_t)ML * E;
+  PoolUnit *units = calloc(n, sizeof *units);
+  uint32_t *order = experts_order(ML, E, NULL, false);
+  bool ok = units && order && (f->xfds = malloc((size_t)m->n_files * sizeof *f->xfds));
+  for (int i = 0; ok && i < m->n_files; i++)
+    f->xfds[i] = -1;
+  for (int i = 0; ok && i < m->n_files; i++)
+    ok = (f->xfds[i] = open(m->paths[i], O_RDONLY | O_DIRECT)) >= 0;
+  ok = (ok && expert_units(t, ML, E, f->xfds, units, n) == n) ||
+       osmos_fail(err, "out of memory, a model file not opened O_DIRECT, or the experts not n_experts equal slices");
+  ExpertsPlan plan;
+  char merr[OSMOS_ERR] = "";
+  ok = ok && (experts_plan(units, ML, E, order, 0, budget, f->fixed_bytes, ARENA_GRAIN, &plan) ||
+              osmos_fail(err, "the experts' plan refused"));
+  ok = ok && (experts_create(f->ledger, units, ML, E, order, &plan, ARENA_GRAIN, HY4_EXPERT_READERS, experts_host_copy,
+                             NULL, 0, true, &f->ex, merr) ||
+              osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused"));
+  if (ok)
+    f->pinned_bytes = host_slots_bytes(f->ex.slots) + host_slots_bytes(f->ex.stream);
+  if (ok && (f->whole = membrane_whole(f->ex.mem)))
+  {
+    const void **tab = experts_ready_tab(f->ex.mem, ML, E, 3);
+    ok = (tab && hy4_alloc(&f->bufs, &f->exp_tab, n * 3 * sizeof *tab) &&
+          hipMemcpy(f->exp_tab, tab, n * 3 * sizeof *tab, hipMemcpyHostToDevice) == hipSuccess) ||
+         osmos_fail(err, "the experts' address table not made");
+    f->h_tab = tab;
+  }
+  ok = ok && ((f->h_ex = malloc(E * sizeof *f->h_ex)) || osmos_fail(err, "out of memory"));
+  free(units), free(order);
+  return ok;
 }
 
 bool hy4_upload(Hy4Forward *f, char *err)
@@ -104,17 +132,30 @@ static bool joint_make(Hy4Forward *f, const GgufTensor *const *m, const uint32_t
   {
     if (!m[a] || done[a])
       continue;
-    const uint32_t type = m[a]->type;
-    uint32_t sum = 0;
-    const GgufTensor *grp[HY4_JOINT_MAX];
+    uint32_t type = m[a]->type, sum = 0;
+    uint64_t bytes = 0;
     int count = 0;
     for (int b = a; b < k; b++)
       if (m[b] && !done[b] && m[b]->type == type)
-        j->off[b] = j->total + sum, sum += rows[b], grp[count++] = m[b];
+        j->off[b] = j->total + sum, sum += rows[b], bytes += m[b]->bytes, count++;
     const void *w = hy4_dev(f, m[a]);
-    if (count > 1 && !(w = gpu_joint_concat(&f->bufs, f->ledger, g, f->dev, f->in_joint, grp, count,
-                                            &f->joints[f->n_joints++])))
-      return false;
+    if (count > 1)
+    {
+      if (!hy4_alloc(&f->bufs, &f->joints[f->n_joints], bytes)) /* (its table's slot recorded: freed from it) */
+        return false;
+      uint8_t *buf = f->joints[f->n_joints++];
+      w = buf;
+      uint64_t at = 0;
+      for (int b = a; b < k; b++)
+        if (m[b] && !done[b] && m[b]->type == type)
+        {
+          const size_t i = (size_t)(m[b] - g->tensors);
+          if (hipMemcpy(buf + at, f->dev[i], m[b]->bytes, hipMemcpyDeviceToDevice) != hipSuccess)
+            return false;
+          ledger_free(f->ledger, f->dev[i]);
+          f->dev[i] = buf + at, f->in_joint[i] = true, at += m[b]->bytes;
+        }
+    }
     uint32_t n_mem = 0;
     uint8_t mem[HY4_JOINT_MAX] = {0};
     uint32_t m_rows[HY4_JOINT_MAX] = {0};

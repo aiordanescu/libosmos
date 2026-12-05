@@ -25,10 +25,10 @@ CUDA_HOST_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CUDA_OBJ)/%.o,$(CUDA_HOST_SRCS))
 # q4x_qsa.hip (Qwen-Next's indexer) out: its tiles' 57.6 KB of static shared memory past CUDA's 48 KB (RDNA's LDS
 # is 64 KB) - dynamic shared memory when Qwen-Next comes to CUDA. -Wno-pass-failed: an unroll clang's CUDA pipeline
 # declines (the MoE routers') is a speed, not a result
-CUDA_KERNEL_SRCS := $(filter-out $(KERNEL_DIR)/q4x_qsa.hip,$(wildcard $(KERNEL_DIR)/*.hip))
+CUDA_KERNEL_SRCS := $(filter-out $(KERNEL_DIR)/q4x_qsa.hip,$(KERNEL_SRCS))
 CUDA_KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.hip,$(CUDA_OBJ)/kernels/%.o,$(CUDA_KERNEL_SRCS))
 CUDA_LIB := $(LIB_DIR)/libosmos_cuda.a
-CUDA_TESTS ?= test_kvfmt_gpu test_mv_gpu test_mv_f32_wide_gpu test_mm_gpu test_q8_gpu test_quant_gpu \
+CUDA_TESTS ?= test_kvfmt_gpu test_mv_gpu test_mv_f32_wide_gpu test_mm_gpu test_mmq_gpu test_q8_gpu test_quant_gpu \
 	test_attn_gpu test_select_gpu test_argmax_gpu test_fuse_gpu test_copy_gpu test_gated_mean_gpu \
 	test_wait_gpu test_q4x_attn_gpu test_q4x_deltanet_gpu test_q4x_conv_sum_gpu test_lsa_gpu test_mm_fp4_gpu test_lfm3_rope_gpu
 CUDA_TEST_BINS := $(patsubst %,$(BIN_DIR)/cuda/%,$(CUDA_TESTS))
@@ -44,7 +44,7 @@ $(CUDA_OBJ)/%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -I$(CUDA_SHIM) -I$(CUDA)/include -Isrc/run -I$(KERNEL_DIR) -c $< -o $@
 
-$(CUDA_OBJ)/kernels/%.o: $(KERNEL_DIR)/%.hip $(CUDA_VIEW)/.made
+$(CUDA_OBJ)/kernels/%.o: $(KERNEL_DIR)/%.hip $(KERNEL_HDRS) $(CUDA_VIEW)/.made
 	@mkdir -p $(dir $@)
 	$(CLANG_CUDA) $(CUDA_GPUFLAGS) $(DEPFLAGS) -c $< -o $@
 

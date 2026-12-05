@@ -172,7 +172,6 @@ inline bool run(const float* q, uint32_t n_q, int32_t pos0, const float* kb, con
   attn_part_kernel<<<dim3(kv_heads, spans, (n_q + qpb - 1) / qpb), kThreads, 0, st(stream)>>>(
       q, n_q, pos0, kb, vb, (const _Float16*) kr, (const _Float16*) vr, ring_rows, pages, page_shift, lo, ctx_from,
       heads, kv_heads, window, per * kTile, qpb, scratch, spans);
-  if (!ok()) return false;
   attn_merge_kernel<<<n_q * heads, kHead, 0, st(stream)>>>(scratch, spans, out);
   return ok();
 }

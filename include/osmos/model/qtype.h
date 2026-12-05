@@ -10,10 +10,11 @@
 #define QTYPE_MV_TOK (1u << 3)  /* the GPU's matvec, an expert's tokens (mv_group_tok) */
 #define QTYPE_MM (1u << 4)      /* the GPU's prompt matmul (mm_run, mm_run2, mm_group, mm_col_tiles) */
 #define QTYPE_Q8 (1u << 5)      /* the int8 experts on the GPU (q8_group_tok, q8_gate_up, q8_mm: q8_takes) */
+#define QTYPE_CPU_MV (1u << 6)  /* the CPU lane's matvec (cpu_mv_rows) */
 #define QTYPE_CPU_Q8 (1u << 7)  /* the CPU lane's int8 experts (cpu/q8.c) */
 #define QTYPE_EMBED (1u << 8)   /* a token's row of the embedding (ops_embed) */
 
-#define QTYPE_IQ (QTYPE_FILE | QTYPE_DECODE | QTYPE_MV | QTYPE_MV_TOK | QTYPE_MM | QTYPE_Q8 | QTYPE_CPU_Q8)
+#define QTYPE_IQ (QTYPE_FILE | QTYPE_DECODE | QTYPE_MV | QTYPE_MV_TOK | QTYPE_MM | QTYPE_Q8 | QTYPE_CPU_MV | QTYPE_CPU_Q8)
 
 /* each type this build reads, once: X(name, ggml id, a block's values, a block's bytes, paths) */
 /* (40: NVFP4 as ggml lays it - 64 values: 4 UE4M3 scales, one a 16, then 32 bytes of E2M1 codes; a tensor's own

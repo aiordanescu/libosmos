@@ -28,13 +28,7 @@ __device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
   __shared__ int count[kMaxExperts], sc[A][kMaxExperts], live[A];
   for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads) count[e] = 0;
   __syncthreads();
-  for (uint32_t i = threadIdx.x; i < n; i += kGroupThreads) {
-    const int32_t e = ids[i];
-    if (e >= 0 && (uint32_t) e < n_exp)
-      atomicAdd(&count[e], 1);
-    else
-      t.where[i] = 0;
-  }
+  for (uint32_t i = threadIdx.x; i < n; i += kGroupThreads) atomicAdd(&count[ids[i]], 1);
   __syncthreads();
   auto own = [&](uint32_t e, int a) {  // expert e's own share of scan a
     const int c = count[e];

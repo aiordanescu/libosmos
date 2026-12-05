@@ -200,24 +200,3 @@ bool gguf_check_tensor(const GgufTensor *t, const char *name, const uint64_t *wa
     return osmos_fail(err, "%s: %s", name, "its bytes not its type's for its shape");
   return true;
 }
-
-const GgufTensor *gguf_claim_tensor(const Gguf *model, bool *taken, const char *name, const uint64_t *want_dims,
-                                    int n_dims, uint32_t path, uint64_t types_mask, char *err)
-{
-  const GgufTensor *t = gguf_tensor(model, name);
-  if (!t)
-    return osmos_fail(err, "%s: %s", name, "missing"), NULL;
-  if (!gguf_check_tensor(t, name, want_dims, n_dims, -1, NULL, path, types_mask, err))
-    return NULL;
-  taken[t - model->tensors] = true;
-  return t;
-}
-
-bool gguf_check_unclaimed(const Gguf *model, const bool *taken, bool (*ignore)(const char *name, const void *arg),
-                          const void *arg, const char *why, char *err)
-{
-  for (size_t i = 0; i < model->n_tensors; i++)
-    if (!taken[i] && (!ignore || !ignore(model->tensors[i].name, arg)))
-      return osmos_fail(err, "%s: %s", model->tensors[i].name, why);
-  return true;
-}

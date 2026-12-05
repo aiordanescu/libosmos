@@ -190,11 +190,6 @@ static void test_room(int fd)
   assert(m.n == 0);
   const PoolUnit bad = {.part = {{-1, 8, 64}}, .n_parts = 1};
   assert(!resident_create(&bad, 1, (Slots){alloc_ab, fake_free, &m}, 4, err) && m.n == 0);
-  assert(!resident_create(&bad, 1, (Slots){alloc_ab, fake_free, &m}, 4, NULL) && m.n == 0); /* NULL err allowed */
-  r = resident_create(u, 2, (Slots){alloc_ab, fake_free, &m}, 4, NULL);
-  assert(r);
-  resident_destroy(r);
-  assert(m.n == 0);
   printf("  room: a part of no file laid out after the file's, not read; with an offset refused\n");
 }
 

@@ -136,6 +136,8 @@ typedef struct Q4xKvPutRun
 } Q4xKvPutRun;
 
 bool q4x_kv_put(const float *k, const float *v, uint32_t n_tok, uint32_t values, void *kc, void *vc, void *stream);
+bool q4x_kv_put_paged(const float *k, const float *v, uint32_t n_tok, uint32_t values, void *kc, void *vc, int32_t pos0,
+                      const int32_t *block_table, uint32_t page_size, void *stream);
 bool q4x_kv_put_runs(const Q4xKvPutRun *runs, uint32_t n_runs, uint32_t values, void *stream);
 /* QSA's picks (q4x_ix_pick): a token's blocks of `ratio` keys, `blocks` at most - sel[t][i] ascending, npick[t] of
    them; npick[t] the token's visible blocks every one (none read from sel) */

@@ -289,7 +289,7 @@ static bool check_unit(Slot *s, size_t i, uint64_t align, FdSize *cache, size_t 
 Pool *pool_create(const PoolUnit *units, size_t n_units, uint64_t budget, Slots slots, Fetcher fetcher,
                   uint64_t read_align, pool_event_fn on_event, void *event_arg, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
+  err[0] = 0;
   if (read_align & (read_align - 1))
     return osmos_fail(err, "a read alignment of %llu: not a power of two", (unsigned long long)read_align), NULL;
   Pool *p = calloc(1, sizeof *p);
@@ -310,7 +310,7 @@ Pool *pool_create(const PoolUnit *units, size_t n_units, uint64_t budget, Slots 
     Slot *s = &p->s[i];
     s->u = units[i];
     const bool fits = check_unit(s, i, read_align, fcache, &n_fcache, 64, err) && s->size <= budget;
-    if (!fits && (!err || !err[0]))
+    if (!fits && !err[0])
       osmos_fail(err, "unit %zu: %llu bytes, more than the budget", i, (unsigned long long)s->size);
     if (!fits)
     {

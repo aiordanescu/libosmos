@@ -34,7 +34,7 @@ typedef struct Run
   pthread_cond_t cv;
   int32_t *tok;
   size_t n, cap;
-  bool done, local_oom;
+  bool done;
   char finish[16];     /* stop / length / cancel; "error" with err */
   char err[OSMOS_ERR];
   unsigned prompt_n, prompt_done, reused;
@@ -88,7 +88,7 @@ typedef struct Engine
   Run *runs;
   long long next_rid;
   bool ready, dead;
-  unsigned max_ctx, kv_tokens;
+  unsigned max_ctx;
   bool spec;          /* a drafter: GEN spec=1 */
   EngineMetrics metrics;
   pthread_t reader;
@@ -107,7 +107,6 @@ Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsig
 void engine_stop(Engine *e, Run *r);
 void engine_release(Engine *e, Run *r);
 bool engine_ready(Engine *e, unsigned *max_ctx);
-unsigned engine_kv_tokens(Engine *e);
 void engine_metrics(Engine *e, EngineMetrics *out);
 void engine_note_stuck(Engine *e);
 bool engine_quit(Engine *e, int wait_s);
@@ -120,28 +119,17 @@ typedef struct Http
   char path[256];
   char *body;
   size_t body_n;
-  char origin[256];      /* the Origin header's value ("" none: a local client's; one past it refused - a browser's) */
-  char host[256];        /* the Host header's value ("" none) */
-  char req_headers[256]; /* validated Access-Control-Request-Headers for CORS preflight */
-  char cors[512];        /* an allowed origin's (--allow-origin) CORS header lines, every response's: "" none */
+  char origin[256]; /* the Origin header's value ("" none: a local client's; one past it refused - a browser's) */
+  char host[256];   /* the Host header's value ("" none) */
+  char cors[400];   /* an allowed origin's (--allow-origin) CORS header lines, every response's: "" none */
 } Http;
 
-typedef struct HttpHead
-{
-  char *buf;
-  size_t len, body_off, content_len;
-  bool chunked, cont, any_bytes;
-  double deadline;
-} HttpHead;
-
-int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR]);
-int http_read_body(Http *h, HttpHead *rd, char err[OSMOS_ERR]);
-void http_head_free(HttpHead *rd);
+int http_read(Http *h, char err[OSMOS_ERR]);
 bool http_send(const Http *h, int status, const char *type, const char *body, size_t n);
 bool http_send_h(const Http *h, int status, const char *type, const char *body, size_t n, const char *head);
-bool http_send_head(const Http *h, int status, const char *type, size_t n, const char *head);
 /* a CORS preflight's answer (OPTIONS from an allowed origin): 204, the methods and headers a page may send */
 bool http_preflight(const Http *h);
+bool http_stream_open(const Http *h);
 bool http_stream_open_h(const Http *h, const char *head);
 bool http_stream_event(int fd, const char *data, size_t n);
 /* an SSE comment (": keep-alive"), every client's to pass over: a long prompt's read not silent */
@@ -183,7 +171,6 @@ typedef struct Api
   const char *allow[API_ORIGINS_MAX]; /* --allow-origin's: browsers' origins taken (CORS), any other refused */
   uint32_t keepalive_ms; /* a stream's keep-alive comment past this quiet (--keepalive-ms) */
   int n_allow;
-  long long started;
   pthread_mutex_t seen_mu;
   PromptSeen seen[API_PROMPT_RING];
   uint64_t seen_seq;

@@ -76,15 +76,14 @@ bool launch_split_many(const AttnCore& c, const AttnStep* steps, uint32_t n_step
     const uint32_t fold_rows = tok_acc + (is_last ? pad_total : 0);
     bool launched = false;
 #define FSW(g, w)                                                                                                  \
-  if constexpr (w > 1 || sizeof(KV) == 1)                                                                          \
-    if (G == g && W == w) {                                                                                        \
-      fa_split_many_kernel<g, KV, w, kBatch><<<grid, w * 32, 0, stream>>>(a, sb, rel_proj);                        \
-      if (hipGetLastError() == hipSuccess) {                                                                       \
-        fa_fold_many_kernel<kBatch><<<fold_rows * d.heads, kFaHead, 0, stream>>>(fb, d.heads, x16, overflow,       \
-                                                                                 grand_tok);                       \
-        launched = hipGetLastError() == hipSuccess;                                                                \
-      }                                                                                                            \
-    }
+  if (G == g && W == w) {                                                                                          \
+    fa_split_many_kernel<g, KV, w, kBatch><<<grid, w * 32, 0, stream>>>(a, sb, rel_proj);                          \
+    if (hipGetLastError() == hipSuccess) {                                                                         \
+      fa_fold_many_kernel<kBatch><<<fold_rows * d.heads, kFaHead, 0, stream>>>(fb, d.heads, x16, overflow,         \
+                                                                               grand_tok);                         \
+      launched = hipGetLastError() == hipSuccess;                                                                  \
+    }                                                                                                              \
+  }
 #define FS(g) FSW(g, 1) FSW(g, 2) FSW(g, 4) FSW(g, 8)
     FS(1) FS(2) FS(3) FS(4) FS(6) FS(8)
 #undef FS

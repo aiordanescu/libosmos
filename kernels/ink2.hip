@@ -656,9 +656,8 @@ extern "C" bool ink2_attn_prep_runs(const Ink2PrepShared* sh, const Ink2PrepRun*
 
 extern "C" bool ink2_clip_rows(float* x, uint32_t n_tok, uint32_t per_tok, uint32_t dim, const float* w, float clip,
                                Ink2Tau tau, void* stream) {
-  const uint64_t blocks = (uint64_t) n_tok * per_tok;
-  if (!x || !n_tok || !per_tok || blocks > 0xffffffffu || !dim || (tau.alpha > 0 && !(tau.floor > 0))) return false;
-  clip_rows_kernel<<<(uint32_t) blocks, kThreads, 0, st(stream)>>>(x, per_tok, dim, w, clip, tau);
+  if (!x || !n_tok || !per_tok || !dim || (tau.alpha > 0 && !(tau.floor > 0))) return false;
+  clip_rows_kernel<<<n_tok * per_tok, kThreads, 0, st(stream)>>>(x, per_tok, dim, w, clip, tau);
   return ok();
 }
 
@@ -666,12 +665,11 @@ extern "C" bool ink2_attn(const Ink2Attn* a, const float* q, const float* rel, c
                           uint32_t n_tok, const float* k, const float* v, uint32_t n_keys, const float* rel_proj,
                           float* out, void* stream) {
   if (!a || !q || !rel || !sink || !k || !v || !rel_proj || !out || !n_tok || n_tok > n_keys ||
-      (uint64_t) n_tok * a->heads > 0xffffffffu ||
       a->head_dim != INK2_MAX_HEAD || !a->kv_heads || a->heads % a->kv_heads || !a->d_rel ||
       a->d_rel > INK2_MAX_REL || !a->extent || a->extent > INK2_MAX_EXTENT)
     return false;
-  attn_kernel<<<(uint32_t) ((uint64_t) n_tok * a->heads), a->head_dim, 0, st(stream)>>>(*a, q, rel, sink, gate, n_tok,
-                                                                                        k, v, n_keys, rel_proj, out);
+  attn_kernel<<<n_tok * a->heads, a->head_dim, 0, st(stream)>>>(*a, q, rel, sink, gate, n_tok, k, v, n_keys, rel_proj,
+                                                                out);
   return ok();
 }
 
@@ -679,17 +677,15 @@ extern "C" bool ink2_moe_prep(const float* logits, const float* bias, uint32_t n
                               uint32_t n_tok, int32_t* idx, float* w, uint32_t dim, uint32_t ff,
                               const Q4xExpertTiles* t, const float* scale, float* sg, float* su, float* a,
                               uint32_t* picks, void* stream) {
-  const uint64_t P64 = (uint64_t) n_tok * k;
+  const uint32_t P = n_tok * k;
   if (!logits || !bias || !n_exp || n_exp > 32u * kPrepLane || !k || k > OPS_MAX_TOPK || k > n_exp || !n_tok ||
-      P64 > moe_tiles::kPlaceInline || !idx || !w || !dim || !ff || !t || !t->cnt || !t->gidx || !t->hidx || !t->xg ||
+      P > moe_tiles::kPlaceInline || !idx || !w || !dim || !ff || !t || !t->cnt || !t->gidx || !t->hidx || !t->xg ||
       !t->yg || !t->xd || !t->yd || !t->where || !t->off || !scale || !sg || !su || !a || !picks)
     return false;
-  const uint32_t P = (uint32_t) P64;
   for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
     if ((!t->tab[j] && (!t->base[j] || !t->bytes[j])) || !t->ptr[j]) return false;
   Q4xExpertBounds bd;
   q4x_expert_bounds(P, n_exp, &bd);
-  if ((uint64_t) bd.slots * (dim > ff ? dim : ff) > 0xffffffffu) return false;
   moe_prep_kernel<<<1, moe_tiles::kGroupThreads, 0, st(stream)>>>(logits, bias, n_exp, k, route_scale, n_tok, idx, w,
                                                                   dim, ff, *t, bd, scale, sg, su, a, picks);
   return ok();
@@ -862,7 +858,6 @@ extern "C" bool ink2_attn_res(const float* query, uint32_t queries, const float*
   if (scratch && n_tok <= INK2_RES_SPLIT_TOKENS) {
     attn_res_dots_kernel<<<dim3(n_blocks + 1, 1 + queries, n_tok), kThreads, 0, st(stream)>>>(
         query, queries, blocks, n_blocks, b_stride, partial, dim, scratch);
-    if (!ok()) return false;
     attn_res_mix_kernel<<<dim3((dim + kThreads - 1) / kThreads, n_tok), kThreads, 0, st(stream)>>>(
         queries, blocks, n_blocks, b_stride, partial, dim, eps, scale, n_tok, scratch, out);
     return ok();

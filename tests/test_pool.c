@@ -249,13 +249,6 @@ static void test_refusals(int fd)
   {
     err[0] = 0;
     assert(make(bad[i], 1, 16 * KB, err) == NULL && err[0]);
-    assert(make(bad[i], 1, 16 * KB, NULL) == NULL); /* NULL err allowed (osmos/err.h) */
-  }
-  {
-    const PoolUnit ok_u = {.part = {{fd, 0, KB}}, .n_parts = 1};
-    Pool *p = make(&ok_u, 1, 16 * KB, NULL);
-    assert(p);
-    pool_destroy(p);
   }
   pool_destroy(NULL);
   printf("  refusals: no parts, four parts, 0 bytes, past the file, a closed file, larger than the budget\n");

@@ -1,6 +1,5 @@
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "osmos/run/fit.h"
 #include "serve.h"
@@ -90,9 +89,9 @@ bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOp
     return osmos_fail(err, "%s; the smallest build does not fit (a smaller --fill, pack or --max-context)", ferr);
   if (sv->fit_hint[0]) /* (not kept: the next start sizes as this one did) */
   {
-    char tmp[sizeof sv->fit_hint + 32];
-    const int tw = snprintf(tmp, sizeof tmp, "%s.%ld.tmp", sv->fit_hint, (long)getpid());
-    FILE *w = tw > 0 && (size_t)tw < sizeof tmp ? fopen(tmp, "w") : NULL;
+    char tmp[sizeof sv->fit_hint + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", sv->fit_hint);
+    FILE *w = fopen(tmp, "w");
     const bool ok =
         w && fprintf(w, "%llu %llu %llu %llu %d\n", (unsigned long long)hint.dense_room,
                      (unsigned long long)hint.budget, (unsigned long long)hint.start_room,

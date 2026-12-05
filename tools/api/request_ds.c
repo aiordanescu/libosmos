@@ -99,7 +99,7 @@ bool request_ds(const Json *body, Request *r, char err[OSMOS_ERR])
   r->messages = b.oom ? NULL : json_parse_within(b.p, b.n, API_TREE_MAX, NULL, jerr);
   free(b.p);
   if (!r->messages)
-    return osmos_fail(err, "%s", jerr[0] ? jerr : "out of memory");
+    return osmos_fail(err, "out of memory");
   r->effort = r->mode == CHAT_PLAIN ? 75 : effort_of(request_effort(body), err);
   return r->effort >= 0;
 }

@@ -43,9 +43,9 @@ bool gpu_bufs_host(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes);
 /* pinned host memory mapped and coherent (the GPU reads what the CPU wrote, uncached: hipHostMallocMapped |
    hipHostMallocCoherent), recorded alike */
 bool gpu_bufs_mapped(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes);
-/* a device buffer made through b's ledger elsewhere (gpu_read_tensor's: p its pointer's address, bytes its size)
-   recorded as if made here; false (nothing recorded: the caller frees it) without memory for the record */
-bool gpu_bufs_adopt(GpuBufs *b, void *p, uint64_t bytes);
+/* a device buffer made through b's ledger elsewhere (gpu_read_tensor's: p its pointer's address) recorded as if made
+   here; false (nothing recorded: the caller frees it) without memory for the record */
+bool gpu_bufs_adopt(GpuBufs *b, void *p);
 /* every recorded buffer freed, the last made first, its pointer NULL; the record gone - before the memory holding the
    pointers is (the record writes NULL to each) */
 void gpu_bufs_free(GpuBufs *b);

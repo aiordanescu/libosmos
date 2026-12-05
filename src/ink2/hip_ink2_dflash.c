@@ -23,27 +23,21 @@ typedef struct DfCtx
 
 static const void *ddev(const Ink2Forward *f, const GgufTensor *t) { return f->df_dev[t - f->df->model->tensors]; }
 
-static bool df_mat_type(Ink2Forward *f, uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x,
-                        uint32_t xs, uint32_t n, float *y, uint32_t ys)
-{
-  if (!ink2_mm_takes(f, type, rows, cols))
-    return mv_strided(type, w, rows, cols, x, xs, n, y, ys, f->st);
-  return mm_tokens(type, w, rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->df_x16, f->df_overflow, false, f->st);
-}
-
-/* DFlash2's own tensors are uploaded raw via gpu_upload_table (never repacked to Q5_KR), so use t->type directly */
 static bool df_mat(Ink2Forward *f, const GgufTensor *t, const void *w, uint32_t rows, uint32_t cols, const float *x,
                    uint32_t xs, uint32_t n, float *y, uint32_t ys)
 {
-  return df_mat_type(f, t->type, w, rows, cols, x, xs, n, y, ys);
+  const uint32_t type = ink2_type(t);
+  if (!ink2_mm_takes(f, type, rows, cols))
+    return mv_strided(type, w, rows, cols, x, xs, n, y, ys, f->st);
+  return mm_tokens(type, w, rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->df_x16, f->df_overflow, false, f->st);
 }
 
 static bool df_mat2(Ink2Forward *f, const GgufTensor *t0, const void *w0, uint32_t rows0, float *y0, uint32_t ys0,
                     const GgufTensor *t1, const void *w1, uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols,
                     const float *x, uint32_t xs, uint32_t n)
 {
-  const uint32_t type = t0->type;
-  if (!ink2_mm_takes(f, type, rows0, cols) || t1->type != type || !ink2_mm_takes(f, type, rows1, cols))
+  const uint32_t type = ink2_type(t0);
+  if (!ink2_mm_takes(f, type, rows0, cols) || ink2_type(t1) != type || !ink2_mm_takes(f, type, rows1, cols))
     return df_mat(f, t0, w0, rows0, cols, x, xs, n, y0, ys0) && df_mat(f, t1, w1, rows1, cols, x, xs, n, y1, ys1);
   return mm_tokens(type, w0, rows0, y0, ys0, w1, rows1, y1, ys1, cols, x, xs, n, f->df_x16, f->df_overflow, false, f->st);
 }
@@ -76,7 +70,6 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
 {
   Ink2Forward *f = ((DfCtx *)c)->f;
   const GgufTensor *t = f->w->output;
-  const uint32_t type = ink2_type(t); /* target output weight may be repacked Q5_KR */
   const uint32_t C = (uint32_t)f->w->geo.n_embd, VR = (uint32_t)t->dims[1], V = f->vocab;
   for (uint32_t a = 0; a < n; a += f->head_rows)
   {
@@ -84,10 +77,10 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
     float *dst = logits + (uint64_t)a * V;
     if (VR == V)
     {
-      if (!df_mat_type(f, type, f->output, VR, C, x + (uint64_t)a * xs, xs, k, dst, V))
+      if (!df_mat(f, t, f->output, VR, C, x + (uint64_t)a * xs, xs, k, dst, V))
         return false;
     }
-    else if (!df_mat_type(f, type, f->output, VR, C, x + (uint64_t)a * xs, xs, k, f->head, VR) ||
+    else if (!df_mat(f, t, f->output, VR, C, x + (uint64_t)a * xs, xs, k, f->head, VR) ||
              hipMemcpy2DAsync(dst, (uint64_t)V * 4, f->head, (uint64_t)VR * 4, (uint64_t)V * 4, k,
                               hipMemcpyDeviceToDevice, f->st) != hipSuccess)
       return false;
@@ -130,9 +123,14 @@ bool ink2_df_make(Ink2Forward *f, char *err)
     return osmos_fail(err, "dflash2: not of these Inkling weights (width, vocab, or final_tap)");
   if (df->sel_pred->type != QTYPE_Q8_0 || df->sel_succ->type != QTYPE_Q8_0)
     return osmos_fail(err, "dflash2: selector codebooks must be Q8_0");
-  if (!df_validate_taps(dg, g->n_slots, true, NULL, 0, err))
-    return false;
-  f->df_ring = df_ring_size((uint32_t)dg->window, INK2_MAX_BACK, f->max_ctx);
+  for (int i = 0; i < dg->n_taps; i++)
+  {
+    const bool last = i + 1 == dg->n_taps;
+    if (last ? dg->taps[i] != g->n_slots : (dg->taps[i] < 0 || dg->taps[i] >= g->n_slots))
+      return osmos_fail(err, "dflash2: tap layer outside Inkling's slots");
+  }
+  const uint32_t want_ring = (uint32_t)dg->window + INK2_MAX_BACK;
+  f->df_ring = want_ring < f->max_ctx ? want_ring : f->max_ctx;
   if (!gpu_upload_table(f->ledger, df->model, DF_READ_PIECE, NULL, NULL, &f->df_dev, err))
     return false;
   const uint64_t C = (uint64_t)dg->n_embd, T = (uint64_t)dg->n_taps * C,
@@ -172,13 +170,27 @@ bool ink2_df_tap(Ink2Forward *f, int slot, const float *x, uint32_t n, uint32_t 
 bool ink2_df_seq_make(Ink2Seq *s)
 {
   const Ink2Forward *f = s->f;
-  if (!df_rings_alloc(NULL, f->ledger, &f->df->geo, f->df_ring, s->dk, s->dv))
-    return false;
+  const Q4xDflashGeometry *dg = &f->df->geo;
+  const uint64_t bytes = (uint64_t)f->df_ring * (uint64_t)dg->n_kv_heads * (uint64_t)dg->head_dim * sizeof(float);
+  for (int l = 0; l < dg->n_layers; l++)
+    if (ledger_malloc(f->ledger, (void **)&s->dk[l], bytes) != hipSuccess ||
+        ledger_malloc(f->ledger, (void **)&s->dv[l], bytes) != hipSuccess)
+      return false;
   s->df_lo = s->df_pos = 0;
   return true;
 }
 
-void ink2_df_seq_free(Ink2Seq *s) { df_rings_free(s->f->ledger, s->dk, s->dv); }
+void ink2_df_seq_free(Ink2Seq *s)
+{
+  OsmosLedger *l = s->f->ledger;
+  for (int i = 0; i < Q4X_DFLASH_MAX_LAYERS; i++)
+  {
+    if (s->dk[i])
+      ledger_free(l, s->dk[i]), s->dk[i] = NULL;
+    if (s->dv[i])
+      ledger_free(l, s->dv[i]), s->dv[i] = NULL;
+  }
+}
 
 bool ink2_df_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
@@ -202,12 +214,7 @@ bool ink2_df_seed(Ink2Forward *f, Ink2Seq *s, int32_t from, int32_t to, char err
   const bool ok = df_seed(&h, f->df, &f->df_buf, &r, taps, from, n) && overflow_read(&f->df_ovf, f->st) &&
                   gpu_stream_wait(f->df_buf.wait_ev, f->st, n <= MV_MAX_TOKENS);
   if (!ok)
-  {
-    (void)gpu_stream_drain((void *)f->st);
-    char rerr[OSMOS_ERR] = "";
-    overflow_reset(&f->df_ovf, rerr);
     return osmos_fail(err, "a GPU call failed (the drafter's context)");
-  }
   if (*f->df_pin_overflow)
     return overflow_reset(&f->df_ovf, NULL), osmos_fail(err, "the drafter's context past f16's range");
   df_cursor_advance(&s->df_lo, &s->df_pos, from, to);
@@ -239,11 +246,5 @@ int ink2_df_draft(Ink2Forward *f, Ink2Seq *s, int32_t y, uint32_t max, float con
   const int k = df_draft(&h, f->df, &f->df_buf, &r, y, pos0, ctx_from, n, conf_min, cum_min, drafts, conf, err);
   if (ctx.ovf_hit)
     return overflow_reset(&f->df_ovf, err) ? 0 : -1;
-  if (k < 0)
-  {
-    (void)gpu_stream_drain((void *)f->st);
-    char rerr[OSMOS_ERR] = "";
-    overflow_reset(&f->df_ovf, rerr);
-  }
   return k;
 }
