@@ -8,15 +8,28 @@
 >
 > **Use it:**
 > ```sh
-> python3 tools/install/osmos_install.py osmos-evo-1017 --loop --serve   # r5a-000300, T 2, LoopCD off by default
+> python3 tools/install/osmos_install.py osmos-evo-1017 --loop --serve   # v41-000060, T 2, LoopCD off by default
 > # or by hand:
 > bin/osmos-serve ... --loop <pack>/loop --loop-passes 2 --loop-cd 0 [--loop-cd-ref prev|first]
 > ```
 > osmos.json takes the same as `"loop": {"dir", "passes", "cd", "cd_ref"}`; without `--loop` the engine is upstream's.
 >
 > **Status:** the R5-A loop runs on the real model on a Strix Halo (Ryzen AI Max+ 395, 128 GB) with the
-> `osmos-evo-1017` pack, T = 2, checkpoint `r5a-000300`, LoopCD off: coherent, and on a reasoning prompt it reached the same right answer as stock with ~24% fewer thinking tokens. `r5a-000250` with LoopCD omega 0.3 (the adapter card's recipe for sushi's STQ-1.75bpw packs, and this fork's first default) degrades into word salad on these packs; see [#1](https://github.com/aiordanescu/libosmos/issues/1). Drafter + loop:
-> coming soon (currently refused). Benchmarks, evals and the on-model T = 1 bit-exact check: coming soon.
+> `osmos-evo-1017` pack. Default: checkpoint `v41-000060` (the adapter's newer one: coda LoRAs on layers 36-37 only,
+> 38-39 stock), T = 2, LoopCD off.
+>
+> **Fixed by the new adapter:** with the earlier default `r5a-000300`, on this ~2-bit pack some casual first turns
+> under an agent system prompt never closed their reasoning. On the
+> [published repro request](https://gist.github.com/aiordanescu/a63ee09d2d90018534726819a15851ab), seeds 1-15,
+> `r5a-000300` ran 1 to the 4,000-token limit with no answer and 1 more to 2,717 tokens; `v41-000060` closed all 15 in
+> 10-82 tokens (12.4 tok/s, against 12.1 for `r5a-000300` and 19.6 with the loop off). Not run again with it: the live
+> agent session with a random seed, and any eval (DESIGN.md, "v41-000060 and the reasoning that never closes").
+>
+> Still installable with `--loop <checkpoint>`: `r5a-000300` (coherent; on a reasoning prompt the same right answer as
+> stock with ~24% fewer thinking tokens) and `r5a-000250` with LoopCD omega 0.3 (the adapter card's recipe for sushi's
+> STQ-1.75bpw packs, and this fork's first default), which degrades into word salad on these packs; see
+> [#1](https://github.com/aiordanescu/libosmos/issues/1). Drafter + loop: coming soon (currently refused). Benchmarks,
+> evals and the on-model T = 1 bit-exact check: coming soon.
 >
 > Also on this fork: `fix/engram-dir` (the installer makes a fetched file's parent folder before a direct download).
 
@@ -315,7 +328,7 @@ Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine er
 - **Shared expert cache (the membrane):** dense weights stay in GPU memory while routed experts share one LRU cache auto-sized to available RAM (leaving 8 GiB free via `--fill`). Calibration preloads hot experts; misses stream via `O_DIRECT` into registered host memory scheduled by [libevt](https://github.com/mrsirg97-rgb/libevt), with separate prompt read pools so prefills never evict decode's hot experts.
 - **Bit-exact unified int8 decode (`kernels/q8.h`, `kernels/lane.h`):** every MoE family decodes routed experts at any batch size through one int8 `v_dot4` kernel with fixed-order scaling (identical bits on GPU and AVX-512 CPU lane). Dense matmuls run on matrix cores with f16 activations and F32 sums.
 - **Batched multi-lane serving & drafting:** `osmos-serve --parallel N` batches active lanes through paged `attn_core_run_many` and per-family multi-run kernels. Ink2, Hy4, and DS4 draft all active lanes in one batched pass (`oseq_draft_all`) with deterministic confidence-ranked draft allocation (`draft_rank_alloc`).
-- **The R5-A loop (DeepSeek-V4.1-Flash-1017, `--loop <dir> --loop-passes T`):** a recurrent-depth adapter run on the stock model - the core layers 24-35 T times through a WorkspaceEntry, rank-16 F32 LoRA on the looped core and the coda, each pass its own window cache, optional LoopCD-Hidden (`--loop-cd 0.3`); `T = 1` is designed to be the stock forward bit for bit, on-model check coming soon (DESIGN.md, "the R5-A loop").
+- **The R5-A loop (DeepSeek-V4.1-Flash-1017, `--loop <dir> --loop-passes T`):** a recurrent-depth adapter run on the stock model - the core layers 24-35 T times through a WorkspaceEntry, rank-16 F32 LoRA on the looped core and the coda, each pass its own window cache, optional LoopCD-Hidden (`--loop-cd 0.3`); `T = 1` is designed to be the stock forward bit for bit, on-model check coming soon; `osmos_install.py osmos-evo-1017 --loop` lays out `v41-000060` (coda adapters on layers 36-37 alone), T 2, LoopCD off (DESIGN.md, "the R5-A loop").
 - **Compact caches & exact rollback:** FP8/FP4 MLA caches (DeepSeek: ~0.9 KB/token), Q8_0 MLA (Hy4: ~11 KB/token), Q8_0 KV (Qwen: ~7.7 GiB/512K; Mini: ~17 GiB/1M), Q4_0 KV + LSA maps (`osmos1.7b`), with exact state rollback for rejected drafts (including DeltaNet recurrence and conv tails).
 
 See [DESIGN.md](DESIGN.md) for every measurement, kernel derivation, and reverted experiment, and [CHANGELOG.md](CHANGELOG.md) for release notes.

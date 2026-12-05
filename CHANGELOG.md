@@ -8,26 +8,37 @@ math, jasontitus's [dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-ev
 `--loop-passes 1`, every launch is the stock forward's (DESIGN.md, "the R5-A loop").
 
 **Status:** the R5-A loop runs on the real model on a Strix Halo (Ryzen AI Max+ 395, 128 GB) with the
-`osmos-evo-1017` pack, T = 2, checkpoint `r5a-000250`, LoopCD omega 0.3, but its output is broken for now: short replies are fine, longer generations degrade into word salad, while the same pack without `--loop` is clean. Being fixed in [#1](https://github.com/aiordanescu/libosmos/issues/1). Drafter + loop:
-coming soon (currently refused). Benchmarks, evals and the on-model T = 1 bit-exact check: coming soon.
+`osmos-evo-1017` pack. The default is checkpoint `v41-000060` (the adapter's newer one: coda LoRAs on layers 36-37
+only, 38-39 stock), T = 2, LoopCD off. It replaces `r5a-000300`, with which some casual first turns under an agent
+system prompt never closed their reasoning on this ~2-bit pack: on the
+[published repro request](https://gist.github.com/aiordanescu/a63ee09d2d90018534726819a15851ab), seeds 1-15,
+`r5a-000300` ran 1 to the 4,000-token limit with no answer and 1 more to 2,717 tokens; `v41-000060` closed all 15 in
+10-82 tokens. The fix is the new adapter, not an engine change. Not run again with it: the live agent session with a
+random seed, and any eval (DESIGN.md, "v41-000060 and the reasoning that never closes"). `r5a-000250` with LoopCD
+omega 0.3 (this fork's first default) degrades into word salad on these packs
+([#1](https://github.com/aiordanescu/libosmos/issues/1)). Drafter + loop: coming soon (currently refused). Benchmarks,
+evals and the on-model T = 1 bit-exact check: coming soon.
 
 - **Options:** `osmos-serve --loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]`; osmos.json's
   `"loop": {"dir", "passes", "cd", "cd_ref"}`. `OsmosOptions` `loop`, `loop_passes`, `loop_cd`, `loop_cd_first`
   (`OSMOS_TAKES_LOOP`: DeepSeek's alone); `ForwardOptions.loop` (`Ds4LoopOptions`).
 - **The adapter (`include/osmos/ds4/loop.h`, `src/ds4/loop.c`):** `sushi-dsv41-loop-v1` read and checked whole - every
-  tensor one role (488 of 488 on each published checkpoint), shapes from the model's geometry, the core refused where
-  a pass could not repeat it.
+  tensor one role (488 of 488 on the r5a checkpoints, 428 of 428 on v41-000060, whose coda adapts layers 36-37 alone),
+  shapes from the model's geometry, the core refused where a pass could not repeat it; `delta_rms_match: true` and a
+  `coda_lora_layers` that is not the coda's count refused by name.
 - **The ops (`include/osmos/gpu/ds4_loop_ops.h`, `kernels/ds4_loop.hip`):** WorkspaceEntry, LoopCD-Hidden and the
   low-rank delta (F32 rows or wo_a's tiled x16, grouped), each a row's sums in a fixed order.
 - **The forward (`src/ds4/hip_ds4_loop.c`, `hip_ds4_step.c`, `hip_ds4_attn.c`, `hip_ds4_ffn.c`, `hip_ds4_guess.c`,
   `hip_ds4_seq.c`):** a step's loop over visits; the next layer `f->next` and the window ring `f->ring` (the old values
   without a loop); a pass's own window rings saved and loaded with a sequence's state; the loop in its identity.
-- **Tests:** `tests/test_ds4_loop.c` (a small synthetic adapter mapped whole, 22 ways broken refused by name, the
-  visit order, the real checkpoints when present); `tests/gpu/test_ds4_loop_gpu.hip` (each op against `math_ops.py`
-  on the CPU at the adapter's weights, kExactRel; mutations fail; batch, in-place and zero-gate bits).
-- **Installer:** `osmos_install.py osmos-evo-1017 --loop [r5a-000250|r5a-000300] [--loop-passes T] [--loop-cd omega]`
-  fetches the adapter (~141 MB, pinned by SHA-256) and writes osmos.json's `loop`; a fetched file's parent folder is
-  made before a direct download writes it.
+- **Tests:** `tests/test_ds4_loop.c` (a small synthetic adapter mapped whole, one with a shorter coda, 26 ways broken
+  refused by name, the visit order, the real checkpoints when present - each one's adapters on the coda layers its own
+  loop.json lists); `tests/gpu/test_ds4_loop_gpu.hip` (each op against `math_ops.py` on the CPU at the adapter's
+  weights, kExactRel; mutations fail; batch, in-place and zero-gate bits).
+- **Installer:** `osmos_install.py osmos-evo-1017 --loop [v41-000060|r5a-000300|r5a-000250] [--loop-passes T]
+  [--loop-cd omega]` fetches the adapter (~126 MB; an r5a checkpoint ~141 MB; pinned by commit and SHA-256) and writes
+  osmos.json's `loop` - `v41-000060`, T 2, LoopCD off by default; a fetched file's parent folder is made before a
+  direct download writes it.
 
 ## [0.22.1]: `GET /v1/models` reports what a pack serves: quantization, bits a weight, pack, file type, Engram table
 
