@@ -30,7 +30,8 @@ typedef struct Answer
   Phase cut;  /* the phase DONE was reached in (a flush sends what was held in its field) */
   bool begun; /* the phase has streamed text (until then a trimming dialect's whitespace is passed over) */
   bool boundary; /* a block-shaped dialect's: the next bytes a block's header (its field theirs to say) */
-  bool gone; /* the client stopped reading */
+  bool gone; /* the client stopped reading or local OOM aborted the stream */
+  bool oom;  /* local OOM caused gone (fail closed) */
   uint32_t idle; /* a stream's waits with nothing new since its last bytes (a keep-alive comment past KEEPALIVE_MS) */
   unsigned pp_seen; /* latest PP sequence emitted to the SSE stream */
   const Loop *loop; /* the request's loop signals: beside the answer's usage, its header */
