@@ -1,40 +1,48 @@
 # Changelog
 
-## Unreleased: the R5-A loop - DeepSeek-V4.1-Flash-1017 with a recurrent-depth adapter
+## Unreleased: the recur module - recurrent-depth ("looped") adapters, DeepSeek-V4.1-Flash-1017's R5-A the first
 
-The DeepSeek family runs sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
-(R5-A) on the stock model: the prelude once, the core (layers 24-35) T times, the coda - the reference's schedule and
-math, jasontitus's [dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval) (MIT). Without the option, and at
-`--loop-passes 1`, every launch is the stock forward's (DESIGN.md, "the R5-A loop").
+A core, opt-in module runs a recurrent-depth adapter on a stock model: the prelude once, the core T times (each pass
+after the first entered through a bridge, its layers adapted by LoRA, its own state slots), then the coda. One
+in-memory description of an adapter (`RecurSpec`) filled by a small loader for each on-disk format, one schedule and
+state-slot builder, shared kernels with a C reference, and small per-family hooks. DeepSeek-V4.1-Flash-1017 with Jason
+Titus's R5-A adapter ([Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash);
+its reference math [jasontitus/dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval), MIT) is the first
+family on it - #93's `--loop`, reworked into the module with no bit of its output moved. Without an adapter, and at
+`--recur-passes 1`, every launch is the stock forward's (DESIGN.md, "the recur module").
 
-- **Options:** `osmos-serve --loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]`; osmos.json's
-  `"loop": {"dir", "passes", "cd", "cd_ref"}`. `OsmosOptions` `loop`, `loop_passes`, `loop_cd`, `loop_cd_first`
-  (`OSMOS_TAKES_LOOP`: DeepSeek's alone); `ForwardOptions.loop` (`Ds4LoopOptions`).
-- **The adapter (`include/osmos/ds4/loop.h`; `src/ds4/loop.c` the config files, `loop_map.c` the tensors):**
-  `sushi-dsv41-loop-v1` read and checked whole - every tensor one role (488 of 488 on the r5a checkpoints, 428 of 428
-  on v41-000060, whose coda adapts layers 36-37 alone), shapes from the model's geometry, the core refused where a pass
-  could not repeat it; `delta_rms_match: true` and a `coda_lora_layers` that is not the coda's count refused by name.
-- **The ops (`include/osmos/gpu/ds4_loop_ops.h`, `kernels/ds4_loop.hip`):** WorkspaceEntry, LoopCD-Hidden and the
-  low-rank delta (F32 rows or wo_a's tiled x16, grouped), each a row's sums in a fixed order.
-- **The forward (`src/ds4/hip_ds4_loop.c`, `hip_ds4_step.c`, `hip_ds4_attn.c`, `hip_ds4_ffn.c`, `hip_ds4_guess.c`,
-  `hip_ds4_seq.c`):** a step's loop over visits; the next layer `f->next` and the window ring `f->ring` (the old values
-  without a loop); a pass's own window rings saved and loaded with a sequence's state; the loop in its identity.
-- **The installer:** `osmos_install.py osmos-evo-1017 --loop [v41-000060|r5a-000300|r5a-000250] [--loop-passes T]
-  [--loop-cd w]` fetches the adapter (~126 MB; an r5a checkpoint ~141 MB; pinned by commit and SHA-256 in
-  `packs.json`'s `loops`), lays it out under `<pack>/loop/` and writes osmos.json's `loop`. Default `v41-000060`, T 2,
-  LoopCD off: the adapter's newer checkpoint, its coda LoRAs on layers 36-37 alone (38-39 the stock layers). It
-  replaces `r5a-000300` as the default because on osmos-evo-1017 r5a-000300's reasoning sometimes never closes on a
-  casual first turn under an agent's system prompt: on the published repro request, seeds 1-15, r5a-000300 ran 1 to
-  the 4,000-token limit with no answer and 1 to 2,717 tokens; v41-000060 closed all 15 in 10-82 tokens (DESIGN.md,
-  "v41-000060 and the reasoning that never closes"; the live agent session was not run again). `r5a-000300` (T 2,
-  LoopCD off) stays on request: coherent on osmos-evo-1017, and it answered the one reasoning prompt measured with 24%
-  fewer tokens than T = 1 (2,271 against 2,981, the same answer); the card's `r5a-000250` with omega 0.3 (tuned for
-  sushi's STQ packs) degrades into word salad here (DESIGN.md, "stage 2"). Not measured: speed by the protocol,
-  evals, the fingerprint tests on this code.
-- **Tests:** `tests/test_ds4_loop.c` (a small synthetic adapter mapped whole, one with a shorter coda, 26 ways broken
-  refused by name, the visit order, the real checkpoints when present - each one's adapters on the coda layers its own
-  loop.json lists); `tests/gpu/test_ds4_loop_gpu.hip` (each op against `math_ops.py` on the CPU at the adapter's
-  weights, kExactRel; mutations fail; batch, in-place and zero-gate bits).
+- **Options:** `osmos-serve --recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]`;
+  osmos.json's `"recur": {"path", "passes", "cd", "cd_ref"}`, any other key refused. `OsmosOptions` `recur`,
+  `recur_passes`, `recur_cd`, `recur_cd_first` (`OSMOS_TAKES_RECUR`: DeepSeek-V4.1's family; the others refuse it by
+  name). osmos-api says what it runs: `GET /v1/models`' `osmos.recur` (`adapter`, `passes`) and `/metrics`'
+  `osmos_recur_info` (`osmos_loop_*` stays the repetition detector's).
+- **The module (`include/osmos/recur/`, `src/recur/`, `kernels/recur.hip`):** `spec.h` (`RecurSpec`, `RecurModel`,
+  `RecurSite`), `schedule.h` (the visits and slots: n_layers + (T - 1) core, Inkling-2-Mini's formula), `recur.h` (the
+  runtime and the hooks a family's forward calls: `recur_in`, `recur_out`, `recur_lora`, `recur_identity`),
+  `osmos/gpu/recur_ops.h` (`recur_lora_add`, `recur_entry_r5a`, `recur_cd`: #93's kernels renamed) and `ref.h` (each op
+  on the CPU in its kernel's summation order). The bridge kinds of alesha-v3 and Loop4-HC are named; this release reads
+  R5-A's format alone and refuses the others by name.
+- **The R5-A loader (`src/recur/fmt_r5a.c`, `fmt_r5a_map.c`):** #93's `sushi-dsv41-loop-v1` reader writing the spec,
+  stricter: every key of loop.json, `adapters.*` and each `adapter_config.json` is used, checked or listed as
+  informational, any other refused by name. Every tensor one role (488 of 488 on the r5a checkpoints, 428 of 428 on
+  v41-000060), shapes from the model's sites.
+- **DeepSeek on it (`include/osmos/ds4/recur.h`, `src/ds4/ds4_recur.c`, `hip_ds4_recur.c`):** its eight sites by
+  canonical name, its rule for a repeatable core; the step iterates the module's schedule (the window ring a visit's
+  slot, the f_pre mix the anchor's aux), `recur_lora` after each adapted projection. #93's `osmos/ds4/loop.h`,
+  `loop.c`, `loop_map.c`, `hip_ds4_loop.c`, `ds4_loop_ops.h` and `ds4_loop.hip` are gone into the module.
+- **The installer:** `osmos_install.py osmos-evo-1017 --recur [v41-000060|r5a-000300|r5a-000250] [--recur-passes T]
+  [--recur-cd w]` fetches the adapter (~126 MB; an r5a checkpoint ~141 MB; pinned by commit and SHA-256 in
+  `packs.json`'s `recur`, its `format` `r5a`), lays it out under `<pack>/recur/` and writes osmos.json's `recur`.
+  Default `v41-000060`, T 2, LoopCD off: its coda LoRAs on layers 36-37 alone, where `r5a-000300`'s reasoning sometimes
+  never closed on a casual agent turn (DESIGN.md, "v41-000060 and the reasoning that never closes"). `--recur --rig` is
+  refused until the release rig builds runs the module (`recur.<id>.since`: 0.26.0).
+- **Tests:** `test_recur_schedule` (every core of every model to 24 layers, 40 and 64, T 2 .. 8: #93's visits and
+  slots), `test_recur_r5a` (#93's 26 broken adapters refused by name, unknown keys, the format rules, the six real
+  checkpoints), `test_recur_ref` and `test_recur_ops_gpu` (each op against the reference's `math_ops.py` and the C
+  reference: lora_add's and LoopCD's bits, the entry to rel L2 6e-9), `test_recur_ds4_golden` (greedy ids and every
+  step's logits, hashed, at the stock forward, T 1, 2 and 3 with LoopCD, 1, 4 and 8 streams, a 5K prompt in two chunk
+  sizes, a saved and loaded state, a mark, a held turn: written by #93's forward rebased onto 0.25.2, the same bits on
+  the module), `tests/api` (`Recur`), `tools/install/test_install.py` (`Recur`).
 
 ## [0.25.2]: Full-stack `minicpm5` optimization (+16–26% prefill, 254.6 tok/s S=8 drafted, 101.7 s 4×8 agents)
 
