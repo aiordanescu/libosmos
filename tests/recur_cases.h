@@ -1,6 +1,6 @@
-/* the q4x loop adapters' reference cases (tools/convert/recur_cases.py, ~/osmos-oracle/recur-cases): read, their
+/* the q4x loop adapters' reference cases (tools/convert/recur_q4x_cases.py, ~/osmos-oracle/recur-cases): read, their
    adapters opened and folded (osmos/recur/fold.h) into the ops' arguments, results held to the references'. shared by
-   tests/test_recur_ref.c (the CPU reference) and tests/gpu/test_recur_gpu.hip (the kernels); C and C++ alike */
+   tests/test_recur_ref_q4x.c (the CPU reference) and tests/gpu/test_recur_bridges_gpu.hip (the kernels); C and C++ alike */
 #ifndef TESTS_RECUR_CASES_H
 #define TESTS_RECUR_CASES_H
 
