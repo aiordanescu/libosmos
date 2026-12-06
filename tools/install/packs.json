@@ -135,6 +135,9 @@
     "qwen4-35b-q4km-1": {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
                          "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "bytes": 23664328800,
                          "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"},
+    "qwen4-35b-fp8": {"repo": "mrsirg97-rgb/Qwen4-35B-A3B-FP8-GGUF", "revision": "f874a5a85f95019332458827a6ea138c238c4021",
+                      "path": "Qwen4-35B-A3B-FP8.gguf", "bytes": 39821326752,
+                      "sha256": "d03b3fe12c2ef04228b21498eb068606328ebfd29bcd97b467911e1414be087a"},
     "qwen4-35b-engram-bf16": {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
                               "path": "engram/Qwen4-35B-A3B-engram-BF16.gguf_file", "bytes": 40960917696,
                               "sha256": "a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f"},
@@ -256,7 +259,7 @@
                         "path": "MiniCPM5-15B-A2.5B-DSpark.gguf", "bytes": 862445472,
                         "sha256": "13841d58795d722acfe260b30f8ef2bcd7dfa83709309287d399bb7ecd46df9e"}
   },
-  "aliases": {"osmos-evo": "osmos-evo-1017", "osmos-evo-a": "osmos-evo-1017", "vibes1.7b": "osmos1.7b"},
+  "aliases": {"osmos-evo": "osmos-evo-1017", "osmos-evo-a": "osmos-evo-1017", "vibes1.7b": "osmos1.7b", "qwen4-35b-a3b": "qwen4-35b-a3b-q4"},
   "packs": {
     "osmos-evo-1017": {
       "title": "DeepSeek-V4.1-Flash-1017 osmos-evo-1017 (the default): halfway from UD-IQ1_M's quality to UD-IQ2_XXS's, faster than either, 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1578, "agent_kld": 0.0422},
@@ -372,11 +375,18 @@
       "rig": {"id": "minicpm5", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "high"], "effort": "high", "aliases": ["minicpm5-q8"]},
       "settings": {"max_context": 524288, "max_tokens": 4096, "temperature": 1.0, "top_p": 0.95}
     },
-    "qwen4-35b-a3b": {
-      "title": "Qwen4-35B-A3B UD-Q4_K_M with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
+    "qwen4-35b-a3b-q4": {
+      "title": "Qwen4-35B-A3B UD-Q4_K_M (fast; was qwen4-35b-a3b) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context", "quality": {"wiki_kld": 0.0338},
       "shards": ["qwen4-35b-q4km-1"], "gpu_gib": 22,
       "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "overlay": null,
-      "rig": {"id": "qwen4-35b-a3b", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4"]},
+      "rig": {"id": "qwen4-35b-a3b-q4", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4-s", "qwen4-q4", "qwen4-35b-a3b"]},
+      "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
+    },
+    "qwen4-35b-a3b-fp8": {
+      "title": "Qwen4-35B-A3B-FP8 (lossless FP8_128 experts + BF16 dense) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context", "quality": {"wiki_kld": 0.0},
+      "shards": ["qwen4-35b-fp8"], "gpu_gib": 30,
+      "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "overlay": null,
+      "rig": {"id": "qwen4-35b-a3b-fp8", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4", "qwen4-fp8"]},
       "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
     }
   }
