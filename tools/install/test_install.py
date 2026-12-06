@@ -1496,6 +1496,22 @@ class Rig(unittest.TestCase):
             all_aliases = [a for r in rows for a in r["aliases"]]
             self.assertEqual(len(all_aliases), len(set(all_aliases)))
 
+    def test_new_row_takes_its_aliases_from_other_rows(self):  # fp8 registered while the old qwen4 row holds "qwen4"
+        with tempfile.TemporaryDirectory() as home:
+            fp8 = self.PACKS["qwen4-35b-a3b-fp8"]["rig"]
+            old = {"id": "qwen4-35b-a3b", "window": 1048576, "maxTokens": 131072, "reserve": 131072,
+                   "keepRecent": 262144, "command": "/old/osmos-api --config /m/q4.json --port ${PORT}",
+                   "port": 8096, "aliases": ["qwen4", "keep-me"]}
+            put(os.path.join(home, "models.json"), json.dumps([old]).encode())
+            cfg_fp8 = dict(self.CFG, pack="qwen4-35b-a3b-fp8", max_context=1048576)
+            rig.register(home, cfg_fp8, "/b/osmos-api", "/m/fp8.json", default=False, row=fp8)
+            with open(os.path.join(home, "models.json")) as f:
+                rows = {r["id"]: r for r in json.load(f)}
+            self.assertEqual(sorted(rows), ["qwen4-35b-a3b", "qwen4-35b-a3b-fp8"])
+            self.assertEqual(rows["qwen4-35b-a3b"]["aliases"], ["keep-me"])
+            self.assertEqual(rows["qwen4-35b-a3b"]["command"], old["command"])
+            self.assertEqual(rows["qwen4-35b-a3b-fp8"]["aliases"], ["qwen4", "qwen4-fp8"])
+
     def test_a_default_not_ours_kept(self):              # not asked, not the old row: settings.json untouched
         with tempfile.TemporaryDirectory() as home:
             s = os.path.join(home, "settings.json")
