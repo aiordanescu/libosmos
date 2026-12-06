@@ -242,11 +242,11 @@ bool fwd_attention(Forward *f, int l, char *err)
      the adapted latent, as the reference's */
   bool ok = fwd_mat2(f, L->q_a, fwd_dev(f, L->q_a), QL, b->qa, QL, L->kv, fwd_dev(f, L->kv), HD, b->kv, HD, D, b->x, D,
                      n, !f->probe) &&
-            fwd_lora(f, DS4_LORA_Q_A, b->x, D, NULL, n, b->qa, QL) &&
-            fwd_lora(f, DS4_LORA_KV, b->x, D, NULL, n, b->kv, HD) &&
+            fwd_lora(f, DS4_SITE_Q_A, b->x, D, NULL, n, b->qa, QL) &&
+            fwd_lora(f, DS4_SITE_KV, b->x, D, NULL, n, b->kv, HD) &&
             ops_rms_x16(b->qa, QL, QL, F(f, L->q_a_norm), g->rms_eps, n, b->qa, QL, b->x16, b->overflow, NULL) &&
             fwd_mat_ready(f, L->q_b, fwd_dev(f, L->q_b), H * HD, QL, b->qa, QL, n, b->q, H * HD, true) &&
-            fwd_lora(f, DS4_LORA_Q_B, b->qa, QL, NULL, n, b->q, H * HD) &&
+            fwd_lora(f, DS4_SITE_Q_B, b->qa, QL, NULL, n, b->q, H * HD) &&
             (!f->probe || ops_rope(b->q, H, HD, RD, H * HD, freqs, b->pos, false, n, NULL));
   /* every token's keys finished and into its sequence's window before any attends (a later one of a sequence reads
      an earlier's), its queries roped: one launch a run; with a probe the steps apart, the keys probed (or stood in)
@@ -348,9 +348,9 @@ bool fwd_attention(Forward *f, int l, char *err)
        mm_group(fwd_type(f, L->out_a), f->oa_tab + (size_t)l * OG, b->oa_cnt, OG, n, OL, oin, b->x16, f->oa_xoff,
                 H * HD, b->oa, f->oa_yoff, OG * OL, NULL);
   /* a looped visit's wo_a adapter on the groups' x16 (wo_a's own input), its wo_b one on their outputs */
-  ok = ok && fwd_lora(f, DS4_LORA_O_A, NULL, 0, b->x16, n, b->oa, OG * OL) &&
+  ok = ok && fwd_lora(f, DS4_SITE_O_A, NULL, 0, b->x16, n, b->oa, OG * OL) &&
        fwd_mat(f, L->out_b, fwd_dev(f, L->out_b), D, OG * OL, b->oa, OG * OL, n, b->y, D) &&
-       fwd_lora(f, DS4_LORA_O_B, b->oa, OG * OL, NULL, n, b->y, D);
+       fwd_lora(f, DS4_SITE_O_B, b->oa, OG * OL, NULL, n, b->y, D);
   if (!ok)
     return osmos_fail(err, "a GPU call failed (the attention's output)");
   fwd_probe(f, "attn_out", l, f->at, b->y, n * D, false);

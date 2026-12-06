@@ -48,7 +48,7 @@ uint64_t forward_identity(const Forward *f)
     const char *p = i < f->w->n_files ? f->w->paths[i] : f->w->engram->paths[i - f->w->n_files];
     h = fnv_file(p, h);
   }
-  h = fwd_loop_identity(f, h); /* a looped forward's: its adapter's files and knobs (nothing without one) */
+  h = fwd_recur_identity(f, h); /* a looped forward's: its adapter's files and knobs (nothing without one) */
   if (f->npu) /* the NPU's sums its own, its static expert set by share (forward_npu): another's states */
   {
     uint32_t share;
@@ -135,7 +135,7 @@ static int parts(const Seq *s, StatePart *p)
       add_part(p, &n, (uint8_t *)s->pend_sc[l], hd * F, pend, pf, (uint64_t)s->pos - pf);
     }
   }
-  for (int r = f->n_layers; r < f->n_rings; r++) /* the loop's passes' rings (none without one) */
+  for (int r = f->n_layers; r < f->n_rings; r++) /* a looped core's passes' rings (none without one) */
     add_part(p, &n, s->ring[r], kv_row_bytes(KV_FP8, (uint32_t)hd), f->slots, (uint64_t)rf, (uint64_t)(s->pos - rf));
   if (seq_draft_ready(s)) /* (rings not covering [max(0, pos-W), pos): not saved) */
     add_part(p, &n, s->dring, kv_row_bytes(KV_FP8, (uint32_t)hd), 0, 0, (uint64_t)DRAFTER_BLOCKS * g->window);
