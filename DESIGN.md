@@ -8535,6 +8535,9 @@ bit-exact against `v0.25.1`.
     4.39`; `v0.25.1` prefill `mc5_step_read` already has `row 0 KL = 4.58` on the same token, and serving prefills
     pos-0 via `mc5_step_read`), yielding combined `wiki` `KL 0.0070 ± 0.0006`, top-1 `96.81%`, ppl **9.2445** (vs
     `9.2544` on F32 `mv`).
+- **its cost:** against Step 5's 0-ULP checkpoint, `decode_bench` plain `S=1/2` `67.1/101.8 -> 66.0/99.7` and drafted
+  `S=2` `134.8 -> 130.3` went down (plain `S=4/8` and drafted `S=1/4/8` up); the checkpoint's `session_bench` read
+  `13.8 s`, the final `14.6 s`. and decode now refuses a step past f16's range, as a prompt does.
 
 **final `minicpm5` measurements (`v0.25.2`, `performance`, 100% `drafted == plain` and `S=1..8` bit-exact):**
 - `decode_bench` (`2K/128`, 32K ctx, `S=1/2/4/8`): plain **66.0 / 99.7 / 145.3 / 196.2 tok/s** (`2.97×`), drafted
@@ -8545,7 +8548,8 @@ bit-exact against `v0.25.1`.
 - `session_bench --fast --sampled --plain` (512K ctx): **14.6 s** wall, **74.3 tok/s** drafted median (`62.8` plain),
   p50 first **0.55 s**, `8/8` parsed, `8/8` `drafted == plain`.
 - 4×8 `agent_bench`: **101.7 s** wall (down from `112.2 s`), first-token p50/p95 **0.67 / 10.44 s** (`−23%` p50),
-  turn-done p50/p95 **7.88 / 20.81 s** (`−25.4%` p50), 32/32 answered, 28/28 in-place.
+  turn-done p50/p95 **7.88 / 20.81 s** (`−25.4%` p50), 32/32 answered, 28/28 in-place; the p95s rose
+  (`10.15 -> 10.44 s`, `18.81 -> 20.81 s`).
 - `throughput_bench` (`S=1/2/4/8` SSD slots): drafted clean decode **119.0 / 128.6 / 152.8 / 186.8 tok/s** (`S=8` wall
   **91.5 s** vs `109.1 s`), plain **65.5 / 90.5 / 110.9 / 137.9 tok/s** (`117.2 s`), 32/32 turns bit-exact.
 
