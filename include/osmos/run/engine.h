@@ -68,7 +68,7 @@ typedef struct OsmosOptions
   /* a recurrent-depth ("looped") adapter (osmos/recur/recur.h; osmos-serve's --recur, --recur-passes, --recur-cd,
      --recur-cd-ref): its path (NULL: none), the core's passes T (1: the stock model, the adapter checked),
      LoopCD-Hidden's omega (0: off) and its reference (false: the pass before the last, true: the first). DeepSeek-V4.1
-     takes it (R5-A); the other families refuse it */
+     takes it (R5-A), Qwen4 and Qwen3.8-Flash-Next too (alesha-v3, Loop4-HC); the other families refuse it */
   const char *recur;
   uint32_t recur_passes;
   float recur_cd;

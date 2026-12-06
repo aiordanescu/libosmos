@@ -27,6 +27,7 @@ void q4x_forward_destroy(Q4xForward *f)
     return;
   (void)hipDeviceSynchronize(); /* a failed step's kernels done: the experts' host memory is unmapped below */
   q4x_npu_destroy(f);            /* its imports of the buffers and weights first: freed below */
+  q4x_recur_destroy(f);
   membrane_destroy(f->mem); /* its readers stopped, then its memory */
   host_slots_destroy(f->exp_slots), host_slots_destroy(f->exp_stream);
   for (int i = 0; f->exp_fds && i < f->w->model->n_files; i++)
@@ -138,6 +139,13 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   if (!q4x_rope((uint32_t)w->geo.rope_dim, (uint32_t)w->geo.rope_dim / 2, w->geo.rope_base, w->geo.native_ctx, max_ctx, Q4X_THETA_GGML, &f->rope))
     return osmos_fail(err, "no rotation for this context (q4x_rope: past 64 times the native)"), q4x_forward_destroy(f),
            NULL;
+  /* a looped adapter: read and checked (its GPU part before the KV pool and the experts, which take what is left), its
+     schedule's state slots the pool's and the sequences' */
+  if (!q4x_recur_make(f, &o->recur, err))
+    return q4x_forward_destroy(f), NULL;
+  if (f->recur && o->npu)
+    return osmos_fail(err, "recur: not beside the NPU (its experts' share not run under a looped core)"),
+           q4x_forward_destroy(f), NULL;
   /* the weights' bytes - every file's tensors (but skipped/shadowed/membrane/unused inline MTP) - against the memory
      left, before any is read: a forward that cannot fit takes nothing */
   f->exp_units = q4x_weights_experts(w, NULL, NULL, 0) > 0;
@@ -161,8 +169,19 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
       weights += f->df->model->tensors[i].bytes;
   if (w->layer[w->geo.ple_layer].ple_conv->type != QTYPE_F32)
     weights += gguf_values(w->layer[w->geo.ple_layer].ple_conv) * F;
-  const uint32_t kv_tokens = o->kv_tokens ? o->kv_tokens : max_ctx;
-  const uint64_t kv_est = q4x_kv_pool_bytes(&w->geo, mtp != NULL, kv_tokens);
+  uint32_t kv_tokens = o->kv_tokens ? o->kv_tokens : max_ctx;
+  const uint32_t attn_slots = q4x_attn_slots(f);
+  if (o->kv_bytes) /* the pool's bytes: its whole pages (a page every attention slot's slabs) */
+  {
+    const uint64_t page = q4x_kv_page_bytes(&w->geo, mtp != NULL, attn_slots);
+    if (!page || o->kv_bytes < page)
+      return osmos_fail(err, "kv_bytes (%.2f MiB) smaller than one KV page (%.2f MiB)",
+                        (double)o->kv_bytes / (1024.0 * 1024.0), (double)page / (1024.0 * 1024.0)),
+             q4x_forward_destroy(f), NULL;
+    const uint64_t pages = o->kv_bytes / page, most = (uint64_t)UINT32_MAX / KV_PAGE_TOKENS;
+    kv_tokens = (uint32_t)((pages < most ? pages : most) * KV_PAGE_TOKENS);
+  }
+  const uint64_t kv_est = q4x_kv_pool_bytes(&w->geo, mtp != NULL, attn_slots, kv_tokens);
   if (!q4x_room_left_past(f, weights + kv_est, "the forward", err))
     return q4x_forward_destroy(f), NULL;
   const GgufTensor *ov_skip = f->stream_ngram ? w->ple_table : NULL;
@@ -246,9 +265,10 @@ Q4xSeq *q4x_seq_create(Q4xForward *f, char err[OSMOS_ERR])
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
   bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, kv_pages_for(f->max_ctx, KV_PAGE_TOKENS)) &&
             q4x_seq_alloc(s, &s->ple_hist, Q4X_SLOTS * sb.ple);
-  for (int l = 0; ok && l < g->n_layers; l++)
-    ok = g->recurrent[l] ? q4x_seq_alloc(s, &s->ssm[l], Q4X_SLOTS * sb.ssm) && q4x_seq_alloc(s, &s->conv[l], Q4X_SLOTS * sb.conv)
-                         : q4x_seq_alloc(s, &s->ixr[l], sb.ix_ring);
+  for (int k = 0; ok && k < f->n_slots; k++) /* every state slot: a layer's own, a looped core's passes' past them */
+    ok = g->recurrent[q4x_slot_layer(f, k)]
+             ? q4x_seq_alloc(s, &s->ssm[k], Q4X_SLOTS * sb.ssm) && q4x_seq_alloc(s, &s->conv[k], Q4X_SLOTS * sb.conv)
+             : q4x_seq_alloc(s, &s->ixr[k], sb.ix_ring);
   if (ok && f->mtp) /* the head's O(1) raw keys ring, its pending h, its last step's tokens (KV/ixk live in f->kv_pool) */
     ok = q4x_seq_alloc(s, &s->mixr, sb.ix_ring) &&
          q4x_seq_alloc(s, &s->pend, (uint64_t)g->hc * g->n_embd * F) && (s->step_tok = calloc(f->max_tokens, 4));

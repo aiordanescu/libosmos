@@ -18,6 +18,10 @@
 #include "osmos/model/moe_route.h"
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/recur/recur.h"
+
+/* a sequence's state slots at most: each layer's own, and a looped core's extra passes' (osmos/recur/schedule.h) */
+#define Q4X_MAX_STATES (Q4X_MAX_LAYERS + (RECUR_PASSES_MAX - 1) * RECUR_CORE_MAX)
 
 /* a step's buffers, for max_tokens tokens */
 typedef struct Q4xBuf
@@ -100,8 +104,12 @@ struct Q4xForward
   Q4xBuf b;
   AttnCore *attn; /* the full layers' attention (attn_core: its scratch b.fa, borrowed) */
   KvPool *kv_pool; /* shared physical KV page pool across all sequences */
-  uint8_t *kc_pool[Q4X_MAX_LAYERS], *vc_pool[Q4X_MAX_LAYERS]; /* attention layers' paged Q8_0 KV slabs */
-  float *ixk_pool[Q4X_MAX_LAYERS]; /* attention layers' paged QSA pooled indexer keys */
+  /* a looped adapter's module (osmos/recur/recur.h; NULL: the stock forward) and the state slots its schedule visits:
+     n_slots of them, slot s < n_layers layer s's own, past it a core layer's on a pass >= 1 (q4x_slot_layer) */
+  Recur *recur;
+  int n_slots, core_start, core;
+  uint8_t *kc_pool[Q4X_MAX_STATES], *vc_pool[Q4X_MAX_STATES]; /* attention slots' paged Q8_0 KV slabs */
+  float *ixk_pool[Q4X_MAX_STATES]; /* attention slots' paged QSA pooled indexer keys */
   uint8_t *mkc_pool, *mvc_pool; /* MTP head's paged Q8_0 KV slabs (when mtp != NULL) */
   float *mixk_pool; /* MTP head's paged QSA pooled indexer keys (when mtp != NULL) */
   uint64_t kv_bytes; /* total bytes of physical KV pool slabs (counted in fixed_bytes / bufs) */
@@ -192,8 +200,8 @@ struct Q4xSeq
   Q4xForward *f;
   int32_t pos;
   int32_t prompt_end; /* q4x_seq_prompt's: no logits for its tokens before prompt_end - 1 (0: none) */
-  float *ssm[Q4X_MAX_LAYERS], *conv[Q4X_MAX_LAYERS]; /* a DeltaNet layer's S and conv history, Q4X_SLOTS each */
-  float *ixr[Q4X_MAX_LAYERS];                        /* an attention layer's raw indexer keys' O(1) ring */
+  float *ssm[Q4X_MAX_STATES], *conv[Q4X_MAX_STATES]; /* a DeltaNet slot's S and conv history, Q4X_SLOTS each */
+  float *ixr[Q4X_MAX_STATES];                        /* an attention slot's raw indexer keys' O(1) ring */
   KvSeqPages kv;                                     /* shared KV pool page table (target QSA + MTP head) */
   float *ple_hist;                                   /* the n-gram layer's conv history, Q4X_SLOTS of them */
   uint32_t cur, back;                                /* the rings' latest slot, and the states kept behind it */
@@ -227,6 +235,19 @@ typedef struct Q4xSeqBytes
 #define Q4X_IX_RING(ratio) ((uint32_t)(ratio) - 1u + Q4X_MAX_BACK)
 
 Q4xSeqBytes q4x_seq_bytes(const Q4xGeometry *g);
+/* the physical layer of state slot s (its weights' and kind's): s itself below n_layers, else its core layer */
+static inline int q4x_slot_layer(const Q4xForward *f, int s)
+{
+  return s < f->w->geo.n_layers || !f->core ? s : f->core_start + (s - f->w->geo.n_layers) % f->core;
+}
+/* hip_q4x_recur.c: the module made for Q4xOptions' recur (none: the stock forward, n_slots n_layers), and gone */
+bool q4x_recur_make(Q4xForward *f, const RecurOptions *o, char err[OSMOS_ERR]);
+void q4x_recur_destroy(Q4xForward *f);
+/* the module around a visit over the step's n rows (b.h): before its layer (a bridge, LoopCD) and after (the anchor,
+   a pass's exit, LoopCD's reference) - *pending the layer before's MoE output, combined into b.h first where a bridge
+   reads it (and then false) */
+bool q4x_recur_in(Q4xForward *f, const RecurVisit *v, uint32_t n, bool *pending, char err[OSMOS_ERR]);
+bool q4x_recur_out(Q4xForward *f, const RecurVisit *v, uint32_t n, bool *pending, char err[OSMOS_ERR]);
 bool q4x_seq_reset(Q4xSeq *s); /* hip_q4x_seq.c: empty, position 0 (its recurrent states and histories zeroed) */
 
 /* y = W x for n tokens (rows xs, ys apart): mm (f16 activations, WMMA) for a matrix it tiles, else the matvec - by the
@@ -284,7 +305,7 @@ typedef struct Q4xCache
   uint32_t t0, n;
 } Q4xCache;
 /* the blocks with a sequence's own: the step's n tokens through the weights at once, each run's through its own */
-bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n);
+bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot, uint32_t n);
 bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n);
 bool q4x_attention_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n);
 bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n); /* b.sh, b.sl: before q4x_moe, which reads them */
@@ -294,7 +315,11 @@ bool q4x_ple_issue(Q4xForward *f, uint32_t n); /* stream_ngram: the step's n tok
 
 /* hip_q4x_resident.c's, for hip_q4x_make.c */
 bool q4x_buffers(Q4xForward *f, char *err);
-uint64_t q4x_kv_pool_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t kv_tokens);
+/* the pool's bytes for kv_tokens with attn_slots attention slots (the model's attention layers and a looped core's
+   extra passes'), and a page's */
+uint64_t q4x_kv_pool_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t attn_slots, uint32_t kv_tokens);
+uint64_t q4x_kv_page_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t attn_slots);
+uint32_t q4x_attn_slots(const Q4xForward *f);
 bool q4x_kv_pool_make(Q4xForward *f, uint32_t kv_tokens, char *err);
 bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err);
 void q4x_free_table(Q4xForward *f, const Gguf *g, void **dev);

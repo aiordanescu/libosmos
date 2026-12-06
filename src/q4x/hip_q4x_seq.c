@@ -9,8 +9,9 @@
 #include "osmos/err.h"
 
 /* a sequence as one byte string (osmos/q4x/forward.h, q4x_seq_save): a header, the n-gram layer's conv history,
-   each layer's own - a DeltaNet's state and conv history, an attention's cache rows below the position, keys then
-   values, then its indexer's pooled keys below the position's blocks and its raw keys' ring - then a checksum */
+   each state slot's own (each layer's, then a looped core's passes' past them) - a DeltaNet's state and conv history,
+   an attention's cache rows below the position, keys then values, then its indexer's pooled keys below the
+   position's blocks and its raw keys' ring - then a checksum */
 
 #define STATE_MAGIC 0x53583451u /* "Q4XS" */
 #define STATE_VERSION 4u /* 2: the attention cache in Q8_0; 3: QSA's pooled keys and ring; 4: the MTP head's
@@ -27,7 +28,7 @@ typedef struct Header
 
 typedef StatePart Part;
 
-#define MAX_PARTS (1 + 4 * Q4X_MAX_LAYERS + 5)
+#define MAX_PARTS (1 + 4 * Q4X_MAX_STATES + 5)
 
 /* the parts of a sequence at position pos (its rings' latest slot), in the string's order: their count */
 static int parts(const Q4xSeq *s, int32_t pos, Part *p)
@@ -39,15 +40,15 @@ static int parts(const Q4xSeq *s, int32_t pos, Part *p)
   const uint64_t ix_pb = (KV_PAGE_TOKENS / (uint64_t)g->ix_ratio) * sb.ix_block;
   int n = 0;
   p[n++] = state_part((uint8_t *)s->ple_hist + s->cur * sb.ple, sb.ple);
-  for (int l = 0; l < g->n_layers; l++)
-    if (g->recurrent[l])
-      p[n++] = state_part((uint8_t *)s->ssm[l] + s->cur * sb.ssm, sb.ssm),
-      p[n++] = state_part((uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv);
+  for (int k = 0; k < f->n_slots; k++)
+    if (g->recurrent[q4x_slot_layer(f, k)])
+      p[n++] = state_part((uint8_t *)s->ssm[k] + s->cur * sb.ssm, sb.ssm),
+      p[n++] = state_part((uint8_t *)s->conv[k] + s->cur * sb.conv, sb.conv);
     else
-      p[n++] = state_part_paged(f->kc_pool[l], (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
-      p[n++] = state_part_paged(f->vc_pool[l], (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
-      p[n++] = state_part_paged(f->ixk_pool[l], (uint64_t)(pos / g->ix_ratio) * sb.ix_block, s->kv.h_pages, ix_pb),
-      p[n++] = state_part(s->ixr[l], sb.ix_ring);
+      p[n++] = state_part_paged(f->kc_pool[k], (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
+      p[n++] = state_part_paged(f->vc_pool[k], (uint64_t)pos * sb.kv_row, s->kv.h_pages, kv_pb),
+      p[n++] = state_part_paged(f->ixk_pool[k], (uint64_t)(pos / g->ix_ratio) * sb.ix_block, s->kv.h_pages, ix_pb),
+      p[n++] = state_part(s->ixr[k], sb.ix_ring);
   /* the MTP head's: its cache, indexer and pending h - a state taken back drafts as the conversation never set aside
      did. without them the head's attention reads the rows another conversation's seeding left (it has no lower bound:
      every position from 0) */
@@ -95,7 +96,7 @@ uint64_t q4x_identity(const Q4xForward *f)
     if (files[k])
       for (int i = 0; i < files[k]->n_files; i++) /* each file: fnv.h's fnv_file */
         h = fnv_file(files[k]->paths[i], h);
-  return h;
+  return recur_identity(f->recur, h); /* a looped forward's: its adapter's files and knobs (nothing without one) */
 }
 
 bool q4x_seq_reset(Q4xSeq *s)
@@ -106,9 +107,9 @@ bool q4x_seq_reset(Q4xSeq *s)
   s->cur = 0, s->back = 0; /* slot 0 the latest, zeroed: the others not read until a step writes them */
   bool ok = hipMemset(s->ple_hist, 0, sb.ple) == hipSuccess &&
             (!s->mixr || hipMemset(s->mixr, 0, sb.ix_ring) == hipSuccess);
-  for (int l = 0; ok && l < g->n_layers; l++)
-    ok = !g->recurrent[l] ||
-         (hipMemset(s->ssm[l], 0, sb.ssm) == hipSuccess && hipMemset(s->conv[l], 0, sb.conv) == hipSuccess);
+  for (int k = 0; ok && k < s->f->n_slots; k++)
+    ok = !g->recurrent[q4x_slot_layer(s->f, k)] ||
+         (hipMemset(s->ssm[k], 0, sb.ssm) == hipSuccess && hipMemset(s->conv[k], 0, sb.conv) == hipSuccess);
   s->pos = 0, s->n_last = 0, s->prompt_end = 0;
   memset(s->last, 0, sizeof s->last);
   s->pend_pos = -1, s->step_n = 0, s->mtp_own = 0; /* the head: nothing pending, no step to seed from */
@@ -233,12 +234,12 @@ static int mark_parts(const Q4xSeq *s, Part *p)
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
   int n = 0;
   p[n++] = state_part((uint8_t *)s->ple_hist + s->cur * sb.ple, sb.ple);
-  for (int l = 0; l < g->n_layers; l++)
-    if (g->recurrent[l])
-      p[n++] = state_part((uint8_t *)s->ssm[l] + s->cur * sb.ssm, sb.ssm),
-      p[n++] = state_part((uint8_t *)s->conv[l] + s->cur * sb.conv, sb.conv);
+  for (int k = 0; k < s->f->n_slots; k++)
+    if (g->recurrent[q4x_slot_layer(s->f, k)])
+      p[n++] = state_part((uint8_t *)s->ssm[k] + s->cur * sb.ssm, sb.ssm),
+      p[n++] = state_part((uint8_t *)s->conv[k] + s->cur * sb.conv, sb.conv);
     else
-      p[n++] = state_part(s->ixr[l], sb.ix_ring);
+      p[n++] = state_part(s->ixr[k], sb.ix_ring);
   if (s->f->mtp) /* the head's raw keys' ring and pending h: later tokens change them (its cache rows below the mark they
                     do not - the same conversation's) */
     p[n++] = state_part(s->mixr, sb.ix_ring), p[n++] = state_part(s->pend, (uint64_t)g->hc * g->n_embd * sizeof(float));
