@@ -8477,3 +8477,83 @@ table, not the checkpoint's FP8 one). All 8 existing packs measured hash bit-exa
 (including `test_qwen4_rename_migrates_and_frees_alias`); all 7 live `osmos-serve` integration tests (`minicpm5` +
 `osmos-evo-1017` `fill_test`, plus `sample`/`answer`/`parallel`/`turn`/`slot`+`--ram-gb 0`/`kv_pool` directly on
 `qwen4-35b-a3b-fp8`); ASan+UBSan and TSan.
+
+
+### 0.25.2: Full-stack `minicpm5` optimization push (2026-12-06)
+
+Six-stage optimization pass across MiniCPM5 (`mc5`: `MiniCPM5-15B-A2.5B-Q8_0.gguf` + `DSpark` drafter) covering
+DSpark drafting, `Q8_0` decode matvec & routed experts, long-context `fa_dec16` decode attention, `Q8_0` prefill GEMM
+& fused MoE SwiGLU, `fa_span_t` + `span_merge_wide` prefill attention, and dense WMMA `mm` decode. Steps 1–5 are
+strictly 0-ULP bit-exact with `v0.25.1`; Step 6 moves `mc5` decode's dense `Q8_0` projections onto f16 WMMA `mm`
+(matching `mc5` prefill and `q4x`, keeping `L->router` in F32 `mv`) while keeping all 7 other shipped packs 0-ULP
+bit-exact against `v0.25.1`.
+
+**Steps 1–5 (pure 0-ULP kernel, attention & fusion push — verified 0 hash diffs vs `v0.25.1` before Step 6):**
+1. **DSpark drafter (`src/dflash/hip_dflash_core.c`, `src/mc5/hip_mc5_draft.c`, `kernels/{q4x_dflash,attn_core_draft_g16}.hip`):**
+   cut draft launches from `145 -> 75` per pass, switched the context ring to `ATTN_ROWS_F16` (`640 -> 320 MB`), and
+   emitted `x16` side outputs directly.
+2. **`Q8_0` `mv` & wide tiles (`kernels/mv.{h,hip}`):** added VOPD dual-issue `J_OUTER` and tuned `pick_q8_wide`
+   (`{4,16}, {5,20}, {3,24}`). Larger `NW=32, 48` F32 `mv` tiles spilled VGPRs (`20–60 GB/s`) and were abandoned.
+3. **`Q8_0` routed experts & decode fusions (`kernels/{q8,q8_experts,ops,route,q4x_attn}.{h,hip}`, `src/mc5/`):**
+   single-launch multi-branch `q8` routed experts (`13 -> 2` launches/layer, `~225 GB/s` DRAM), fused `q8_round` in LDS
+   (`h == NULL`), `ops_rms_add_rms_q8`, `route_tok_scored`, and `q4x_qk_kv_put_runs`.
+4. **Long-context decode attention (`kernels/{port,attn_core_dec16}.h`):** added portable packed-f16
+   `osmos_q8_dequant4_u32`, 2-wave K/V-split `fa_dec16_one_kernel` (wave 0 QK + softmax + `o[0..3]`, wave 1 pipelined V
+   packed-f16 dequant + `o[4..7]`), packed-f16 `fa_dec16_grp_kernel`, and 1-wave `fa_dec16_merge_kernel`.
+5. **Prefill `Q8_0` GEMM, fused MoE SwiGLU & attention (`kernels/{quant,mm,attn_core_heads}.{h,hip}`, `src/mc5/`):**
+   - Packed-f16 `decode_h/hn<kQ8_0>`, `kRuns` + `NR=4` in `mm::gemm_kernel<kQ8_0>` (`37–41 TFLOPS`, 0 spills),
+     `ONE_BUF=true` for `cols <= 1024` in `mm::group_gemm_kernel`, and `f->x16` sized to `f->x16_rows` (`4096`,
+     eliminating `4,508` `x16_vec` launches at 64K).
+   - Fused `mm_group_swiglu` / `mm_group_tile_runs_swiglu` (`group_swiglu_kernel` `CT=1,2,4` + 32 KB XOR-swizzled
+     `group_gemm_swiglu_kernel`): eliminates `mm_x16_rows`, `eg_g`/`eg_u` DRAM round-trips, and `ops_swiglu_x16_rows`
+     (`14.51 -> 8.31 ms/layer`, `1.75×`).
+   - Rewrote `fa_span_t_kernel<HD, W, SINGLE_SPAN>` (`2`-buf `37,888 B` LDS -> 2 blocks/WGP = 8 waves/SIMD on
+     `gfx1151`'s `128 KB`/WGP LDS, 189 VGPRs / 0 spills, `osmos_xor1_u32` + bank-conflict-free 32-bit V stores,
+     hoisted wave-uniform `rescale_o`, coalesced LDS-transposed `float4` epilogue) with fused `SINGLE_SPAN=true` path
+     (`<= 8K` prefills skip `po`/`ml` and `span_merge`, `4K` microbench `6.29 -> 4.32 ms`, `1.46×`) and 3D-grid
+     multi-wave `float4` `span_merge_wide_kernel<W>` (`213–222 GB/s`).
+   - **abandoned prefill experiments:** XOR-swizzled 32 KB `fa_span_t` (`+52` VALU ops, `+4 ms`, no occupancy gain since
+     `37.9 KB` already fits 2 blocks/WGP in 128 KB LDS); smaller `piece` (`128..512`, slower due to lower KV reuse);
+     `T`-fastest `(t, g, kvh)` grid in `span_merge` (`19–36 GB/s` strided reads vs `213–222 GB/s` for `(g/8, kvh, t)`).
+   - Pure 0-ULP checkpoint vs `v0.25.1` (all hashes exact): prefill `4K/32K/64K` `3318/2040/1401 -> 4192/2520/1673
+     tok/s` (`+19.4–26.4%`), plain `decode_bench` `S=1/2/4/8` `64.8/98.2/138.6/181.1 -> 67.1/101.8/144.4/190.5`,
+     drafted `87.8/126.5/166.8/216.4 -> 93.2/134.8/180.8/236.7`, `session_bench` `15.4 -> 13.8 s` (`67.1 -> 72.4`).
+
+**Step 6 (dense WMMA `mm` decode on `mc5` — `src/mc5/hip_mc5_{layer,moe,step}.c`):**
+- Re-profiling pure 0-ULP `S=8` drafted decode showed `q8` routed experts at hardware DRAM roofline (`54.3%`,
+  `~225 GB/s`) while scalar F32 `mv` on dense `Q8_0` projections was `20.7%` and `2.3–2.9×` slower than f16 WMMA `mm`
+  at `n=24..48`.
+- Switched dense `Q8_0` decode projections (`q+gate+k+v` via single-launch `mm_batch` for `n <= 64`, `attn_out` with
+  `fa_dec16` `att_x16` side-write for `n <= 32`, layer-0 dense FFN, shared expert on `s2`, and `output` head `v16+rem`)
+  onto f16 WMMA `mm`, keeping `L->router` explicitly on F32 `mv_strided`. Strictly batch-invariant (`plain == drafted`,
+  `S=1..8` bit-exact) and aligned with `mc5` prefill and `q4x`.
+- **BF16-oracle KLD (`bin/bench/ekld`, `step=8`, all 10 segments in `mc5-kl/ref/`):**
+  - `hold` (8 chat/coding segments, 11,138 assistant rows): `KL 0.0064 ± 0.0001` (med `0.0026`, p99 `0.048`, top-1
+    **96.84%**, ppl `4.6805`) vs F32 `mv` decode (`KL 0.0064 ± 0.0001`, p99 `0.052`, top-1 `96.64%`, ppl `4.6754`).
+  - `wiki` (8,190 rows): `wiki_0` identical (`0.00354` vs `0.00345`, top-1 `97.39%` vs `97.36%`); `wiki_1` starts
+    mid-article on token `1974` (`\n`, no BOS) where pos-0 triggers a Layer-4 attention-sink shift in f16 (`row 0 KL =
+    4.39`; `v0.25.1` prefill `mc5_step_read` already has `row 0 KL = 4.58` on the same token, and serving prefills
+    pos-0 via `mc5_step_read`), yielding combined `wiki` `KL 0.0070 ± 0.0006`, top-1 `96.81%`, ppl **9.2445** (vs
+    `9.2544` on F32 `mv`).
+
+**final `minicpm5` measurements (`v0.25.2`, `performance`, 100% `drafted == plain` and `S=1..8` bit-exact):**
+- `decode_bench` (`2K/128`, 32K ctx, `S=1/2/4/8`): plain **66.0 / 99.7 / 145.3 / 196.2 tok/s** (`2.97×`), drafted
+  **99.4 / 130.3 / 197.2 / 254.6 tok/s** (`2.56×`, `+15.8%` vs `0.24.1` README `219.8` / `+17.7%` vs `0.25.1` `216.4`).
+- depth sweep (`4K / 16K / 32K / 64K / 128K / 256K`, fresh `--no-slots` per depth, 256 plain tok): prefill **4,168 /
+  3,263 / 2,480 / 1,653 / 979 / 535 tok/s** (`+16.5–25.8%`, `4K` `0.983 s`, `256K` `490.4 s` vs `571.2 s`), plain
+  decode **65.3 / 60.9 / 56.3 / 47.6 / 37.1 / 25.9 tok/s** (`+2.5–11.7%`, `4K -> 128K` `−43.2%`).
+- `session_bench --fast --sampled --plain` (512K ctx): **14.6 s** wall, **74.3 tok/s** drafted median (`62.8` plain),
+  p50 first **0.55 s**, `8/8` parsed, `8/8` `drafted == plain`.
+- 4×8 `agent_bench`: **101.7 s** wall (down from `112.2 s`), first-token p50/p95 **0.67 / 10.44 s** (`−23%` p50),
+  turn-done p50/p95 **7.88 / 20.81 s** (`−25.4%` p50), 32/32 answered, 28/28 in-place.
+- `throughput_bench` (`S=1/2/4/8` SSD slots): drafted clean decode **119.0 / 128.6 / 152.8 / 186.8 tok/s** (`S=8` wall
+  **91.5 s** vs `109.1 s`), plain **65.5 / 90.5 / 110.9 / 137.9 tok/s** (`117.2 s`), 32/32 turns bit-exact.
+
+**checked (2026-12-06, `performance`):** 0-ULP bit-exact `decode_bench --against` `v0.25.1` (`S=1,4`, plain + drafted)
+across all 7 other shipped packs (`osmos1.7b --lsa`, `inkling-2-mini --kv-q8`, `qwen4-35b-a3b-q4`, `qwen4-35b-a3b-fp8`,
+`qwen38-ud-iq3_xxs`, `hy4-flash`, `osmos-evo-1017`: 0 hash diffs); 120-binary GPU suite **118 passed / 2 skipped / 0
+failed** (including new tests in `test_ops_rms_add_rms_gpu`, `test_route_tok_gpu`, `test_mc5_qk_gpu`,
+`test_q8_experts_gpu`, `test_mm_gpu`, `test_q4x_dflash_ops_gpu`); **53/53** host tests, **165/165** API tests,
+**84/84** installer tests; all 7 live `osmos-serve` integration tests (`turn`, `parallel`, `kv_pool`, `sample` on
+`p8192.txt`, `answer`, `slot` + `--ram-gb 0` on `minicpm5`, plus `fill_test` on `osmos-evo-1017`); ASan+LSan+UBSan
+and TSan.
