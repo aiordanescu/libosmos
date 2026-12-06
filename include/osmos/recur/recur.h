@@ -10,13 +10,14 @@
 #include "osmos/recur/spec.h"
 
 /* the adapter as a build asks for it (OsmosOptions' recur_*): its path (NULL: none), the core's passes T (1: the stock
-   model, the adapter checked), LoopCD-Hidden's omega (0: off) and its reference */
+   model, the adapter checked), LoopCD-Hidden's omega (0: off) and its reference, Prompt-Split (the format's) */
 typedef struct RecurOptions
 {
   const char *path;
   uint32_t passes;
   float cd;
   bool cd_first;
+  bool prompt_split;
 } RecurOptions;
 
 /* what the family's build holds the module's step buffers for */
@@ -78,7 +79,8 @@ recur_make
   before the family's experts, which take what is left) with its step buffers and schedule: *out the module. no
   adapter (o->path NULL, passes 0), or T = 1 (the adapter read and checked, then dropped): *out NULL, true - the family
   runs its stock forward, nothing of the module's launched. false with why for passes without a path, T past
-  RECUR_PASSES_MAX, omega not finite, an adapter refused, or GPU memory refused. alesha-v3's bridges run (its gated
+  RECUR_PASSES_MAX, omega not finite, an adapter refused, Prompt-Split for a format without it (at T = 1 too), or GPU
+  memory refused. alesha-v3's bridges run (its gated
   entry and mixers, recur_v3_entry and recur_v3_mixer, a pass whose gates are all zero the references' short circuit:
   the entry the anchor, a mixer nothing), its LoRAs where all zero (skipped, as Titus's); Loop4-HC's bridges where
   their gates are zero; others refused by name, not run by this build yet, as is loop_cd_thinking with an omega.
@@ -105,7 +107,8 @@ recur_lora_on, recur_lora, recur_lora_at
 
 recur_identity
   h folded with the adapter's identity: its format's tag, T, LoopCD's reference and omega, the trained passes, its
-  files' bytes - a looped build's saved states are not the stock build's, nor another adapter's or T's. a family
+  files' bytes, Prompt-Split when on - a looped build's saved states are not the stock build's, nor another
+  adapter's, T's or mode's (a Prompt-Split state's later passes hold a prompt's rows unbridged). a family
   folds it into its own only when it has a module (no adapter, T = 1: its identity unchanged).
 
 recur_device_bytes
