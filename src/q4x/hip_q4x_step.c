@@ -51,9 +51,10 @@ static bool embed(Q4xForward *f, const Q4xRun *r, uint32_t runs, const int32_t *
 }
 
 /* a layer's part before its routed experts, over n tokens (b's rows from 0, the runs' t0 from 0): the n-gram layer,
-   the mixer, the DeltaNet or the attention, the FFN's mixer into b.mixed, the shared expert. pending: the layer before's MoE output not yet
-   in b.h - combined in the mixer's norm launch, or alone where the residual is read first (the n-gram layer, a probe) */
-static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n, bool pending)
+   the mixer, the DeltaNet or the attention (its state slot's: the layer's own, or a looped core's pass's), the FFN's
+   mixer into b.mixed, the shared expert. pending: the layer before's MoE output not yet in b.h - combined in the
+   mixer's norm launch, or alone where the residual is read first (the n-gram layer, a probe) */
+static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot, uint32_t n, bool pending)
 {
   const Q4xGeometry *g = &f->w->geo;
   const Q4xLayer *L = &f->w->layer[l];
@@ -62,14 +63,14 @@ static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uin
   const float inv = 1.0f / (float)hc; /* the inject's scale (llama.cpp's 1 / hc before the sigmoid) */
   Q4xCache c[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++)
-    c[i] = (Q4xCache){f->kc_pool[l], f->vc_pool[l], f->ixk_pool[l], r[i].s->ixr[l], r[i].s->kv.d_pages,
+    c[i] = (Q4xCache){f->kc_pool[slot], f->vc_pool[slot], f->ixk_pool[slot], r[i].s->ixr[slot], r[i].s->kv.d_pages,
                       r[i].s->pos, r[i].t0, r[i].n};
   bool ok = true;
   if (pending && (l == g->ple_layer || f->probe))
     ok = q4x_inj_wait(f) && q4x_hc_combine(b->h, b->out, b->inj, n, hc, D, inv, NULL), pending = false;
   return ok && (l != g->ple_layer || q4x_ple(f, r, runs, l, n)) &&
          q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, pending) &&
-         (g->recurrent[l] ? q4x_deltanet(f, r, runs, l, n) : q4x_attention(f, L, c, runs, n)) &&
+         (g->recurrent[l] ? q4x_deltanet(f, r, runs, l, slot, n) : q4x_attention(f, L, c, runs, n)) &&
          q4x_mix(f, L->hc_ffn_norm, L->hc_ffn_down, L->hc_ffn_up, L->hc_ffn_inject, n, true) &&
          q4x_moe_shared(f, L, n);
 }
@@ -101,12 +102,13 @@ static uint32_t sub_begin(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_
 
 static void sub_end(Q4xForward *f, const Q4xBuf *saved) { f->b = *saved; }
 
-/* a layer; *pending: the layer before's MoE output not yet in b.h (in, then this layer's: out). a step past
-   MM_MAX_TOKENS: its part a sub-batch of MM_MAX_TOKENS at a time - a 2K step's activations stay in the cache, the
-   bigger step's would not - then its experts over the step whole (each expert's weights read once for all its tokens:
-   more of them a read). the same bits as steps of MM_MAX_TOKENS */
-static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n, bool *pending)
+/* a layer at its visit (v's layer, its state slot); *pending: the layer before's MoE output not yet in b.h (in, then
+   this layer's: out). a step past MM_MAX_TOKENS: its part a sub-batch of MM_MAX_TOKENS at a time - a 2K step's
+   activations stay in the cache, the bigger step's would not - then its experts over the step whole (each expert's
+   weights read once for all its tokens: more of them a read). the same bits as steps of MM_MAX_TOKENS */
+static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisit *v, uint32_t n, bool *pending)
 {
+  const int l = v->layer, slot = v->slot;
   const Q4xGeometry *g = &f->w->geo;
   const Q4xLayer *L = &f->w->layer[l];
   Q4xBuf *b = &f->b;
@@ -114,7 +116,7 @@ static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
   const float inv = 1.0f / (float)hc;
   bool ok = true;
   if (n <= MM_MAX_TOKENS)
-    ok = layer_part(f, r, runs, l, n, *pending);
+    ok = layer_part(f, r, runs, l, slot, n, *pending);
   else
     for (uint32_t k0 = 0; ok && k0 < n; k0 += MM_MAX_TOKENS)
     {
@@ -122,7 +124,7 @@ static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
       Q4xRun sr[Q4X_MAX_RUNS];
       Q4xBuf saved;
       const uint32_t sn = sub_begin(f, r, runs, k0, m, sr, &saved);
-      ok = layer_part(f, sr, sn, l, m, *pending);
+      ok = layer_part(f, sr, sn, l, slot, m, *pending);
       sub_end(f, &saved);
     }
   ok = ok && q4x_moe(f, L, n);
@@ -284,12 +286,18 @@ bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t
   const char *stage = "the embedding";
   bool ok = embed(f, r, runs, tokens, n);
   bool pending = false;
-  for (int l = 0; ok && l < g->n_layers; l++)
+  /* the visits: the layers in order (the stock forward), or a looped adapter's schedule - the module around each */
+  const RecurSchedule *sch = recur_schedule_of(f->recur);
+  const int visits = sch ? sch->n_visits : g->n_layers;
+  for (int i = 0; ok && i < visits; i++)
   {
+    const RecurVisit stock = {.layer = (int16_t)i, .slot = (int16_t)i, .core_step = -1};
+    const RecurVisit *v = sch ? &sch->v[i] : &stock;
     stage = "a layer";
-    ok = layer(f, r, runs, l, n, &pending);
+    ok = q4x_recur_in(f, v, n, &pending, err) && layer(f, r, runs, v, n, &pending) &&
+         q4x_recur_out(f, v, n, &pending, err);
     if (ok)
-      q4x_seen(f, "l_last", l, b->h, n * hd);
+      q4x_seen(f, "l_last", v->layer, b->h, n * hd);
   }
   const Q4xWeights *w = f->w;
   if (ok)
