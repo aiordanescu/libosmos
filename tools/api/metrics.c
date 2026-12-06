@@ -86,10 +86,12 @@ void api_metrics(Api *a, Http *h)
   if (a->recur[0]) /* the looped adapter it runs (the recur module), its passes: 1 a server */
   {
     char tail[64];
-    json_puts(&b, "# HELP osmos_recur_info The recurrent-depth adapter this server runs and its passes.\n"
+    json_puts(&b, "# HELP osmos_recur_info The recurrent-depth adapter this server runs, its passes and mode.\n"
                   "# TYPE osmos_recur_info gauge\nosmos_recur_info{model_name=");
     prom_label(&b, a->model), json_puts(&b, ",adapter="), prom_label(&b, a->recur);
-    snprintf(tail, sizeof tail, ",passes=\"%u\"} 1\n", a->recur_passes), json_puts(&b, tail);
+    snprintf(tail, sizeof tail, ",passes=\"%u\",mode=\"%s\"} 1\n", a->recur_passes,
+             a->recur_prompt_split ? "prompt_split" : "uniform");
+    json_puts(&b, tail);
   }
   if (b.oom)
     http_error(h, 500, "out of memory");
