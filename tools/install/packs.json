@@ -313,9 +313,10 @@
                             "path": "checkpoints/v41-000060/coda/adapter.safetensors", "bytes": 15702312,
                             "sha256": "83e16cf07321d0af1a066a51c054f05f4cdd4d52ac6a8dcf9422a08eb7227cd2"}
   },
-  "loops": {
+  "recur": {
     "r5a": {
-      "title": "R5-A recurrent-depth adapter (sliderforthewin/Looped-DeepSeek-V4.1-Flash; v41-000060 ~126 MB, an r5a checkpoint ~141 MB): layers 24-35 run T times; --loop",
+      "title": "R5-A recurrent-depth adapter (sliderforthewin/Looped-DeepSeek-V4.1-Flash; v41-000060 ~126 MB, an r5a checkpoint ~141 MB): layers 24-35 run T times; --recur",
+      "format": "r5a",
       "since": "0.26.0", "default": "v41-000060",
       "checkpoints": {
         "r5a-000250": {"root": "checkpoints/r5a-000250/", "passes": 2, "cd": 0.3,
@@ -335,7 +336,7 @@
     "osmos-evo-1017": {
       "title": "DeepSeek-V4.1-Flash-1017 osmos-evo-1017 (the default): halfway from UD-IQ1_M's quality to UD-IQ2_XXS's, faster than either, 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1578, "agent_kld": 0.0422},
       "shards": ["evo-a2-1", "evo-a2-2", "evo-a2-3", "evo-a2-4"], "gpu_gib": 7,
-      "loop": "r5a",
+      "recur": "r5a",
       "table": {"file": "engram-mxfp8", "slot": [5, 5]},
       "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_m", "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-evo", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
