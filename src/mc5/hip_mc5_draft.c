@@ -259,7 +259,7 @@ bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char er
   /* a prompt's rows (past MV_MAX_TOKENS) on the matrix cores, their f16 checked here (past its range: the rows again on
      the matvec, F32); a round's few on the matvec, nothing to check (no context row past f16 unchecked in the rings) */
   Mc5DfCtx ctx = {f, n > MV_MAX_TOKENS, false};
-  const DfHost h = host(&ctx);
+  DfHost h = host(&ctx);
   const DfRings r = rings(f, s);
   if (!df_seed(&h, f->df, &f->d, &r, taps, from, n))
   {
@@ -280,6 +280,7 @@ bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char er
     if (*f->df_pin_overflow)
     {
       ctx.mm = false;
+      h = host(&ctx); /* no x16 side: the rows again on F32 alone (nothing sets the flag none reads) */
       if (!overflow_reset(&f->df_ovf, err))
         return false;
       if (!df_seed(&h, f->df, &f->d, &r, taps, from, n))

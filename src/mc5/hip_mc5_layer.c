@@ -47,9 +47,8 @@ bool mc5_ffn_x16(const Mc5Forward *f, int l)
 }
 
 bool mc5_mat_ready(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
-                   float *y, bool read, bool ready)
+                   float *y, bool ready)
 {
-  (void)read;
   const void *w = mc5_dev(f, t);
   if (mm_known(t->type) && mm_fits(t->type, rows, cols))
     return ready ? mm_tokens_x16(t->type, w, rows, y, rows, NULL, 0, NULL, 0, cols, f->x16, n, f->st)
@@ -58,17 +57,16 @@ bool mc5_mat_ready(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t c
   return mv_strided(t->type, w, rows, cols, x, cols, n, y, rows, f->st);
 }
 
-bool mc5_mat(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
-             bool read)
+bool mc5_mat(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y)
 {
-  return mc5_mat_ready(f, t, rows, cols, x, n, y, read, false);
+  return mc5_mat_ready(f, t, rows, cols, x, n, y, false);
 }
 
 static bool mat_on(Mc5Forward *f, const GgufTensor *t, uint32_t rows, float *y, const float *x, uint32_t cols,
-                   uint32_t n, bool read, bool *ready)
+                   uint32_t n, bool *ready)
 {
   if (!(mm_known(t->type) && mm_fits(t->type, rows, cols)))
-    return mc5_mat(f, t, rows, cols, x, n, y, read);
+    return mc5_mat(f, t, rows, cols, x, n, y);
   if (*ready)
     return mm_tokens_x16(t->type, mc5_dev(f, t), rows, y, rows, NULL, 0, NULL, 0, cols, f->x16, n, f->st);
   if (n > MM_MAX_TOKENS && n <= f->x16_rows)
@@ -85,13 +83,13 @@ static bool mat_on(Mc5Forward *f, const GgufTensor *t, uint32_t rows, float *y, 
 }
 
 bool mc5_mat_pair(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
-                  float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready)
+                  float *y1, const float *x, uint32_t cols, uint32_t n, bool *ready)
 {
   const bool both = t1 && t1->type == t0->type && mm_known(t0->type) && mm_fits(t0->type, rows0, cols) &&
                     mm_fits(t1->type, rows1, cols);
   if (!both)
-    return mat_on(f, t0, rows0, y0, x, cols, n, read, ready) &&
-           (!t1 || mat_on(f, t1, rows1, y1, x, cols, n, read, ready));
+    return mat_on(f, t0, rows0, y0, x, cols, n, ready) &&
+           (!t1 || mat_on(f, t1, rows1, y1, x, cols, n, ready));
   if (*ready)
     return mm_tokens_x16(t0->type, mc5_dev(f, t0), rows0, y0, rows0, mc5_dev(f, t1), rows1, y1, rows1, cols, f->x16, n,
                          f->st);
@@ -185,11 +183,6 @@ bool mc5_joint_on(const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, 
   return ok;
 }
 
-bool mc5_joint(Mc5Forward *f, const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts)
-{
-  return mc5_joint_on(j, cols, x, n, dsts, f->st);
-}
-
 /* every run's q and k roped (no norms) and its K and V rows into its pages, then the attention over each run's
    positions, the gate a value, into att; the output projection into y */
 static bool attention(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int l, bool read)
@@ -209,10 +202,11 @@ static bool attention(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t 
                   {mc5_dev(f, L->v), kv, f->x16, f->v, kv}};
   bool ok = mc5_seen(f, "attn_x", l, f->xn, (uint64_t)n * D, false) &&
             (batch4 ? mm_batch(L->q->type, D, ap, 4, n, f->st)
-                    : (mc5_mat_pair(f, L->q, q, f->q, L->gate, q, f->gate, f->xn, D, n, read, &ready) &&
-                       mc5_mat_pair(f, L->k, kv, f->k, L->v, kv, f->v, f->xn, D, n, read, &ready))) &&
+                    : (mc5_mat_pair(f, L->q, q, f->q, L->gate, q, f->gate, f->xn, D, n, &ready) &&
+                       mc5_mat_pair(f, L->k, kv, f->k, L->v, kv, f->v, f->xn, D, n, &ready))) &&
             mc5_part(f, 0, &t);
-  const bool att_x16 = ((!read && n <= 32) || (read && !(n % MM_TILE))) && n <= f->x16_rows && mm_takes(L->out, D, q);
+  const bool att_x16 = ((!read && n <= MC5_ATT_X16_DECODE) || (read && !(n % MM_TILE))) && n <= f->x16_rows &&
+                       mm_takes(L->out, D, q);
   Q4xQkKvRun qkr[MC5_MAX_RUNS];
   AttnStep st[MC5_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
@@ -232,11 +226,11 @@ static bool attention(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t 
   return ok && q4x_qk_kv_put_runs(qkr, runs, H, KV, hd, &f->rope, NULL, NULL, 0.0f, f->st) && mc5_part(f, 1, &t) &&
          attn_core_run_many(f->attn, st, runs, f->st) && mc5_part(f, 2, &t) &&
          mc5_seen(f, "attn_out_x", l, f->att, (uint64_t)n * q, false) &&
-         mc5_mat_ready(f, L->out, D, q, f->att, n, f->y, read, att_x16) && mc5_part(f, 3, &t);
+         mc5_mat_ready(f, L->out, D, q, f->att, n, f->y, att_x16) && mc5_part(f, 3, &t);
 }
 
 /* the dense layer's SwiGLU on xn into y */
-static bool dense(Mc5Forward *f, uint32_t n, int l, bool read)
+static bool dense(Mc5Forward *f, uint32_t n, int l)
 {
   const Mc5Geometry *g = &f->w->geo;
   const Mc5Layer *L = &f->w->layer[l];
@@ -245,12 +239,12 @@ static bool dense(Mc5Forward *f, uint32_t n, int l, bool read)
   bool ready = n <= f->x16_rows && mc5_ffn_x16(f, l);
   const bool sw_x16 = n <= f->x16_rows && mm_known(L->ffn_down->type) && mm_fits(L->ffn_down->type, D, ff);
   return mc5_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
-         mc5_mat_pair(f, L->ffn_gate, ff, f->ga, L->ffn_up, ff, f->up, f->xn, D, n, read, &ready) &&
+         mc5_mat_pair(f, L->ffn_gate, ff, f->ga, L->ffn_up, ff, f->up, f->xn, D, n, &ready) &&
          (sw_x16 ? ops_swiglu_x16(f->ga, f->up, ff, INFINITY, NULL, n, f->probe ? f->act : NULL, f->x16, f->overflow,
                                   f->st)
                  : ops_swiglu(f->ga, f->up, ff, INFINITY, NULL, n, f->act, f->st)) &&
          mc5_seen(f, "ffn_down_x", l, f->act, (uint64_t)n * ff, false) &&
-         mc5_mat_ready(f, L->ffn_down, D, ff, f->act, n, f->y, read, sw_x16) && mc5_part(f, 10, &t);
+         mc5_mat_ready(f, L->ffn_down, D, ff, f->act, n, f->y, sw_x16) && mc5_part(f, 10, &t);
 }
 
 /* y into the residual, then h normed (w) into xn (x16 when the next block uses mm; xq/xqd on MoE decodes when the
@@ -277,6 +271,6 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
   const GgufTensor *next = l + 1 < g->n_layers ? f->w->layer[l + 1].attn_norm : NULL;
   const bool moe_q8 = l >= g->n_dense && mc5_moe_q8(f, l);
   return attention(f, run, runs, n, l, read) && residual(f, n, L->ffn_norm, read, mc5_ffn_x16(f, l), moe_q8) &&
-         (l < g->n_dense ? dense(f, n, l, read) : mc5_moe(f, n, l, read)) &&
+         (l < g->n_dense ? dense(f, n, l) : mc5_moe(f, n, l, read)) &&
          residual(f, n, next, read, next != NULL && mc5_attn_x16(f, l + 1), false);
 }

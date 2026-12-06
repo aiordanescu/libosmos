@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "osmos/gpu/ops.h"
 #include "osmos/model/qtype.h"
 #include "osmos/q4x/dflash.h"
 #include "../model/gguf_meta.h"
@@ -274,6 +275,8 @@ Q4xDflash *q4x_dflash_create_for(const Gguf *g, const Q4xDflashTarget *target, c
     }
   if (ok && sp && d->conf_proj->type != QTYPE_BF16 && d->conf_proj->type != QTYPE_F32) /* (read at a value's offset) */
     ok = osmos_fail(err, "%s: %s", "conf_proj.weight", "not BF16 or F32 (the confidence head's dots read it by value)");
+  if (ok && !d->geo.conv_group && d->geo.n_embd > OPS_RMS_ADD_MAX_DIM) /* its blocks' norms one launch each */
+    ok = osmos_fail(err, "%s: %s", "embedding_length", "past the 6,144 a drafter's fused norms take");
   ok = ok && gguf_check_unclaimed(g, taken, NULL, NULL, "a tensor no role of the drafter takes", err);
   free(taken);
   if (!ok)

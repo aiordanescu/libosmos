@@ -417,6 +417,22 @@ static void fused_qk_and_seed() {
   CHECK(q4x_df_qk_rms_rope(dq_got, dk_got, nt, hq, hk, qs, ks, dwq, dwk, eps, dpos, 0, base, nullptr));
   CHECK(host_of(dq_ref, (size_t) nt * qs) == host_of(dq_got, (size_t) nt * qs));
   CHECK(host_of(dk_ref, (size_t) nt * ks) == host_of(dk_got, (size_t) nt * ks));
+  // no positions (pos NULL: pos0 + i, single-lane df_draft's) against the unfused ops over pos0 + i spelled out
+  {
+    const int32_t pos0 = 4093;
+    std::vector<int32_t> cpos(nt);
+    for (uint32_t i = 0; i < nt; i++) cpos[i] = pos0 + (int32_t) i;
+    int32_t* dcpos = dev_of(cpos);
+    float *dq_r = dev_of(hq0), *dk_r = dev_of(hk0), *dq_g = dev_of(hq0), *dk_g = dev_of(hk0);
+    CHECK(ops_rms(dq_r, hd, hd, dwq, eps, nt * hq, dq_r, hd, nullptr) &&
+          q4x_df_rope(dq_r, nt, hq, qs, dcpos, base, nullptr) &&
+          ops_rms(dk_r, hd, hd, dwk, eps, nt * hk, dk_r, hd, nullptr) &&
+          q4x_df_rope(dk_r, nt, hk, ks, dcpos, base, nullptr));
+    CHECK(q4x_df_qk_rms_rope(dq_g, dk_g, nt, hq, hk, qs, ks, dwq, dwk, eps, nullptr, pos0, base, nullptr));
+    CHECK(host_of(dq_r, (size_t) nt * qs) == host_of(dq_g, (size_t) nt * qs));
+    CHECK(host_of(dk_r, (size_t) nt * ks) == host_of(dk_g, (size_t) nt * ks));
+    hipFree(dcpos), hipFree(dq_r), hipFree(dk_r), hipFree(dq_g), hipFree(dk_g);
+  }
 
   // fused k_rms_rope_ring_f16 vs ops_rms + q4x_df_rope + q4x_df_ring + (_Float16) cast across 2 lanes (incl. wrap)
   const uint32_t ring = 10, n0 = 4, n1 = 10;

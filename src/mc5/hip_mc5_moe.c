@@ -19,7 +19,6 @@
 #include "osmos/gpu/route.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/model/moe_route.h"
-#include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 #include "mc5_impl.h"
 
@@ -85,7 +84,7 @@ static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sid
   *sidx = dt.sidx;
   if (use_q8)
   {
-    const bool fuse_h = L->exp_gate->type == QTYPE_Q8_0 && L->exp_up->type == QTYPE_Q8_0 && D < 4096;
+    const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, ffe);
     const Q8Experts e = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
                          .wg = dt.wg, .wu = dt.wu, .wd = dt.wd, .cnt = dt.cnt, .xrow = dt.xrow, .xin = dt.gidx,
                          .n = dt.ne, .max_cnt = chunk, .max_entries = f->whole ? route_tok_max_entries(nk, E, chunk) : 0,
@@ -203,11 +202,11 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read)
          ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n, f->idx,
                            f->wtok, f->st) && mc5_part(f, 5, &t) &&
          (read ? read_experts(f, l, n, ready, &sidx) : decode_experts(f, l, n, &sidx, false)) && mc5_part(f, 6, &t) &&
-         mc5_mat_pair(f, L->sh_gate, sh, f->ga, L->sh_up, sh, f->up, f->xn, D, n, read, &ready) &&
+         mc5_mat_pair(f, L->sh_gate, sh, f->ga, L->sh_up, sh, f->up, f->xn, D, n, &ready) &&
          (sw_x16 ? ops_swiglu_x16(f->ga, f->up, sh, INFINITY, NULL, n, f->probe ? f->act : NULL, f->x16, f->overflow,
                                   f->st)
                  : ops_swiglu(f->ga, f->up, sh, INFINITY, NULL, n, f->act, f->st)) &&
          mc5_seen(f, "sh_down_x", l, f->act, (uint64_t)n * sh, false) &&
-         mc5_mat_ready(f, L->sh_down, D, sh, f->act, n, f->sh, read, sw_x16) && mc5_part(f, 8, &t) &&
+         mc5_mat_ready(f, L->sh_down, D, sh, f->act, n, f->sh, sw_x16) && mc5_part(f, 8, &t) &&
          ops_gather_sum_add(f->y, f->eg_y, sidx, K, n, D, f->sh, f->st) && mc5_part(f, 7, &t);
 }

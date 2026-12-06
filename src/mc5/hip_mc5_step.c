@@ -88,7 +88,7 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
                                V, f->st));
     }
     else if (ok)
-      ok = mc5_mat(f, ot, V, D, f->xf, kept, f->logits, read);
+      ok = mc5_mat(f, ot, V, D, f->xf, kept, f->logits);
   }
   return ok && mc5_part(f, 11, &t);
 }

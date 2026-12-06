@@ -1235,6 +1235,7 @@ extern "C" bool ops_embed(uint32_t type, const void* table, uint32_t dim, const 
 // rms_kernel's sums on the new h into xn. a thread's values (i = its index + kThreads j) held in registers between the
 // halves: each read once, each written once
 constexpr uint32_t kRmsAddRegs = 24;  // a row's values a thread at most: 6,144 wide
+static_assert(kRmsAddRegs * kThreads == OPS_RMS_ADD_MAX_DIM, "ops.h's widest row the kernel's");
 template <bool X16, bool Q8 = false>
 __global__ void rms_add_rms_kernel(float* h, float* y, const float* w_post, const float* w_next, float eps, uint32_t n,
                                    uint32_t rows, float* xn, _Float16* x16, int32_t* overflow, int8_t* xq,
