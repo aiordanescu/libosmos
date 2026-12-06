@@ -123,8 +123,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              o->drafter,
                              o->no_int8,
                              kv_tokens,
-                             {o->loop, o->loop_passes, o->loop_cd,
-                              o->loop_cd_first ? DS4_LOOP_REF_FIRST : DS4_LOOP_REF_PREV}};
+                             {o->loop, o->loop_passes, o->loop_cd, o->loop_cd_first}};
   if (!(e->f = forward_create_with(m->w, &fo, err)))
     return e_destroy(e), NULL;
   e->d = forward_drafter(e->f); /* (borrowed: the forward's) */

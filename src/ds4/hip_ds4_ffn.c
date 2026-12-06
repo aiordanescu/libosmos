@@ -139,12 +139,12 @@ static bool shared(Forward *f, int l)
      the SwiGLU, w2's onto the output */
   return fwd_mat2(f, L->sh_gate, fwd_dev(f, L->sh_gate), FF, b->sga, FF, L->sh_up, fwd_dev(f, L->sh_up), FF, b->sup,
                   FF, D, b->xf, D, n, f->xf_x16) &&
-         fwd_lora(f, DS4_LORA_SH_GATE, b->xf, D, NULL, n, b->sga, FF) &&
-         fwd_lora(f, DS4_LORA_SH_UP, b->xf, D, NULL, n, b->sup, FF) &&
+         fwd_lora(f, DS4_SITE_SH_GATE, b->xf, D, NULL, n, b->sga, FF) &&
+         fwd_lora(f, DS4_SITE_SH_UP, b->xf, D, NULL, n, b->sup, FF) &&
          (fits ? ops_swiglu_x16(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, b->x16, b->overflow, NULL)
                : ops_swiglu(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, NULL)) &&
          fwd_mat_ready(f, L->sh_down, fwd_dev(f, L->sh_down), D, FF, b->shh, FF, n, b->sye, D, fits) &&
-         fwd_lora(f, DS4_LORA_SH_DOWN, b->shh, FF, NULL, n, b->sye, D);
+         fwd_lora(f, DS4_SITE_SH_DOWN, b->shh, FF, NULL, n, b->sye, D);
 }
 
 /* the next layer's experts a prompt's step will pick read into the stream while this one runs (a decode's few would
