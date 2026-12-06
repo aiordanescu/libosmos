@@ -75,6 +75,32 @@ static void one(RecurSchedule *sch, int n, int start, int end, int T, float omeg
   checked++;
 }
 
+/* alesha-v3's (entry, mixers before 15, 19, 23, 27) and Loop4-HC's (entry, mixers after them) on Qwen4's core: the
+   entry, each mixer on passes >= 1 at its layer, the core's exit kept on passes 0 .. T - 2 */
+static void q4x_kinds(RecurSchedule *sch, bool hist, int T)
+{
+  RecurSpec *s = spec(12, 28);
+  s->n_bridges = 5;
+  s->bridge[0].kind = hist ? RECUR_ENTRY_HIST : RECUR_ENTRY_GATED;
+  for (int b = 1; b < 5; b++)
+    s->bridge[b] = (RecurBridge){.kind = hist ? RECUR_MIXER_HIST : RECUR_MIXER_GATED, .layer = 11 + 4 * b, .after = hist};
+  char err[OSMOS_ERR] = "";
+  assert(recur_schedule(s, 40, (uint32_t)T, 0, false, sch, err));
+  int entries = 0, before = 0, after = 0, exits = 0;
+  for (int v = 0; v < sch->n_visits; v++)
+  {
+    const RecurVisit *x = &sch->v[v];
+    const bool mixer = x->layer >= 15 && x->layer <= 27 && (x->layer - 15) % 4 == 0 && x->pass > 0;
+    entries += !!(x->in & RECUR_IN_ENTRY), before += !!(x->in & RECUR_IN_MIXER), after += !!(x->out & RECUR_OUT_MIXER);
+    exits += !!(x->out & RECUR_OUT_EXIT);
+    assert(!(x->in & RECUR_IN_ENTRY) || (x->layer == 12 && x->pass > 0));
+    assert(!!(x->in & RECUR_IN_MIXER) == (mixer && !hist) && !!(x->out & RECUR_OUT_MIXER) == (mixer && hist));
+    assert(!(x->out & RECUR_OUT_EXIT) || (x->layer == 27 && x->pass < T - 1));
+  }
+  assert(entries == T - 1 && before == (hist ? 0 : 4 * (T - 1)) && after == (hist ? 4 * (T - 1) : 0) && exits == T - 1);
+  free(s);
+}
+
 int main(void)
 {
   printf("[test_recur_schedule] start\n");
@@ -104,10 +130,23 @@ int main(void)
   s->core_start = 0;
   osmos_clear(err);
   assert(!recur_schedule(s, 8, 2, 0, false, sch, err) && strstr(err, "core"));
-  s->core_start = 4, s->bridge[0].kind = RECUR_ENTRY_GATED;
+  s->core_start = 4, s->bridge[0].kind = RECUR_BRIDGE_KINDS;
   osmos_clear(err);
   assert(!recur_schedule(s, 8, 2, 0, false, sch, err) && strstr(err, "bridge kind"));
-  printf("  refused: T 1 and 9, a core past the layers or at layer 0, a bridge not run here\n");
+  s->bridge[0].kind = RECUR_ENTRY_GATED, s->bridge[0].layer = 5; /* an entry not at the core's start */
+  osmos_clear(err);
+  assert(!recur_schedule(s, 8, 2, 0, false, sch, err) && strstr(err, "bridge kind"));
+  s->bridge[0].layer = 4, s->n_bridges = 2;
+  s->bridge[1] = (RecurBridge){.kind = RECUR_MIXER_GATED, .layer = 6}; /* a mixer past the core */
+  osmos_clear(err);
+  assert(!recur_schedule(s, 8, 2, 0, false, sch, err) && strstr(err, "bridge kind"));
+  s->bridge[1] = (RecurBridge){.kind = RECUR_MIXER_GATED, .layer = 5, .after = true}; /* alesha-v3's runs before */
+  osmos_clear(err);
+  assert(!recur_schedule(s, 8, 2, 0, false, sch, err) && strstr(err, "bridge kind"));
+  printf("  refused: T 1 and 9, a core past the layers or at layer 0, a bridge kind not run here or not where it runs\n");
+  for (int T = 2; T <= RECUR_PASSES_MAX; T++)
+    q4x_kinds(sch, false, T), q4x_kinds(sch, true, T);
+  printf("  alesha-v3's and Loop4-HC's kinds on Qwen4's core, T 2 .. 8: entry, mixers before / after, the exits\n");
   free(s), free(sch);
   printf("[test_recur_schedule] ok\n");
   return 0;
