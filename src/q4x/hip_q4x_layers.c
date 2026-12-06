@@ -192,7 +192,7 @@ bool q4x_mix(Q4xForward *f, const GgufTensor *norm, const GgufTensor *down, cons
          (!inject || inject_of(f, inject, inj_row0, n, hc, hd)) && down_up(f, down, up, n, hc, D, r, ready);
 }
 
-bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
+bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot, uint32_t n)
 {
   const Q4xGeometry *g = &f->w->geo;
   const Q4xLayer *L = &f->w->layer[l];
@@ -251,11 +251,11 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
       const Q4xSeq *s = r[i].s;
       const uint64_t t0 = r[i].t0;
       pr[i] = (Q4xSsmPrepRun){b->qkv + t0 * ch, prep_gates ? b->al + t0 * vh : NULL,
-                              prep_gates ? b->be + t0 * vh : NULL, s->conv[l], b->cv + t0 * ch,
+                              prep_gates ? b->be + t0 * vh : NULL, s->conv[slot], b->cv + t0 * ch,
                               b->qkn + t0 * 2 * kh * dim, prep_gates ? b->g + t0 * vh : NULL,
                               prep_gates ? b->b + t0 * vh : NULL, r[i].n, s->cur};
       dr[i] = (Q4xDeltaNormRun){b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, fuse_norm ? b->z + t0 * in : NULL,
-                                b->qkn + t0 * 2 * kh * dim, s->ssm[l], (fuse_norm ? b->fo : b->ro) + t0 * in, r[i].n,
+                                b->qkn + t0 * 2 * kh * dim, s->ssm[slot], (fuse_norm ? b->fo : b->ro) + t0 * in, r[i].n,
                                 s->cur, (uint32_t)t0};
     }
     ok = ok &&
@@ -275,8 +275,8 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
     {
       const Q4xSeq *s = r[i].s;
       const uint64_t t0 = r[i].t0;
-      cr[i] = (Q4xConvRun){b->qkv + t0 * ch, s->conv[l], b->cv + t0 * ch, r[i].n, s->cur};
-      dr[i] = (Q4xDeltaRun){b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, b->qkn + t0 * 2 * kh * dim, s->ssm[l],
+      cr[i] = (Q4xConvRun){b->qkv + t0 * ch, s->conv[slot], b->cv + t0 * ch, r[i].n, s->cur};
+      dr[i] = (Q4xDeltaRun){b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, b->qkn + t0 * 2 * kh * dim, s->ssm[slot],
                             b->ro + t0 * in, r[i].n, s->cur};
     }
     ok = ok && q4x_conv_runs(cr, runs, ch, (uint32_t)g->ssm_conv, 1, q4x_fv(f, L->conv), Q4X_SLOTS, NULL) &&

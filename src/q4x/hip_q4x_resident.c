@@ -454,19 +454,26 @@ static AttnCoreDesc attn_desc(const Q4xForward *f)
                         .page_size = KV_PAGE_TOKENS};
 }
 
-uint64_t q4x_kv_pool_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t kv_tokens)
+uint32_t q4x_attn_slots(const Q4xForward *f)
+{
+  uint32_t n = 0;
+  for (int s = 0; s < f->n_slots; s++)
+    n += !f->w->geo.recurrent[q4x_slot_layer(f, s)];
+  return n;
+}
+
+uint64_t q4x_kv_page_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t attn_slots)
 {
   if (!g || !g->ix_ratio || KV_PAGE_TOKENS % (uint32_t)g->ix_ratio != 0)
     return 0;
-  const uint32_t kv_pages = kv_pages_for(kv_tokens, KV_PAGE_TOKENS);
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
-  const uint64_t kv_slab = (uint64_t)kv_pages * KV_PAGE_TOKENS * sb.kv_row;
-  const uint64_t ix_slab = (uint64_t)kv_pages * (KV_PAGE_TOKENS / (uint32_t)g->ix_ratio) * sb.ix_block;
-  uint32_t n_attn = has_mtp ? 1u : 0u;
-  for (int l = 0; l < g->n_layers; l++)
-    if (!g->recurrent[l])
-      n_attn++;
-  return (uint64_t)n_attn * (2 * kv_slab + ix_slab);
+  const uint64_t kv = (uint64_t)KV_PAGE_TOKENS * sb.kv_row, ix = (uint64_t)(KV_PAGE_TOKENS / (uint32_t)g->ix_ratio) * sb.ix_block;
+  return (uint64_t)(attn_slots + (has_mtp ? 1u : 0u)) * (2 * kv + ix);
+}
+
+uint64_t q4x_kv_pool_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t attn_slots, uint32_t kv_tokens)
+{
+  return (uint64_t)kv_pages_for(kv_tokens, KV_PAGE_TOKENS) * q4x_kv_page_bytes(g, has_mtp, attn_slots);
 }
 
 bool q4x_kv_pool_make(Q4xForward *f, uint32_t kv_tokens, char *err)
@@ -480,12 +487,12 @@ bool q4x_kv_pool_make(Q4xForward *f, uint32_t kv_tokens, char *err)
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
   const uint64_t kv_slab = (uint64_t)kv_pages * KV_PAGE_TOKENS * sb.kv_row;
   const uint64_t ix_slab = (uint64_t)kv_pages * (KV_PAGE_TOKENS / (uint32_t)g->ix_ratio) * sb.ix_block;
-  for (int l = 0; l < g->n_layers; l++)
+  for (int s = 0; s < f->n_slots; s++) /* every attention slot its slabs, under the sequences' one page table */
   {
-    if (g->recurrent[l])
+    if (g->recurrent[q4x_slot_layer(f, s)])
       continue;
-    if (!alloc(f, &f->kc_pool[l], kv_slab) || !alloc(f, &f->vc_pool[l], kv_slab) ||
-        !alloc(f, &f->ixk_pool[l], ix_slab))
+    if (!alloc(f, &f->kc_pool[s], kv_slab) || !alloc(f, &f->vc_pool[s], kv_slab) ||
+        !alloc(f, &f->ixk_pool[s], ix_slab))
       return osmos_fail(err, "GPU memory refused (the KV cache pool)");
     f->kv_bytes += 2 * kv_slab + ix_slab;
   }

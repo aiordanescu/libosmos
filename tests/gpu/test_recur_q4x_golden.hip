@@ -5,10 +5,14 @@
 // lines are keyed ("<config> <workload>"): a config the file does not hold is checked for its properties alone.
 // OSMOS_RECUR_GOLDEN_WRITE=1 writes it (~/osmos-oracle/recur-q4x-golden/golden.txt, or OSMOS_RECUR_GOLDEN's dir).
 // properties checked whatever the file says: a row's bits whatever it is batched with, a prompt's whatever its chunks,
-// a loaded state, a mark and a rollback continue as the sequence did; configs past the first (an adapter) T = 1 the
-// stock bits and identity. needs a gfx1151 and Qwen4-35B-A3B (OSMOS_TEST_QWEN4: its first shard, default
-// ~/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf); 77 without it. OSMOS_RECUR_GOLDEN_CFGS: the
-// configs to run (comma-separated names; default every one this build has).
+// a loaded state, a mark and a rollback continue as the sequence did; an adapter at T = 1 the stock bits and identity,
+// and "gate 0" - an adapter whose every bridge gate is zero (tools/convert/recur_zero_gates.py), each pass then the
+// first again in its own state slots - the stock bits at T = 2 and 3 (schedule, slots, rings, rollback, parts), its
+// identity not stock's. needs a gfx1151 and Qwen4-35B-A3B (OSMOS_TEST_QWEN4: its first shard, default
+// ~/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf); 77 without it. adapters under
+// OSMOS_TEST_RECUR (~/osmos-recur-adapters), the zeroed copies under OSMOS_TEST_RECUR_GEN (~/osmos-oracle/recur-gen:
+// titus-zero/, l4hc-zero/); a config whose adapter is not there skipped, said. OSMOS_RECUR_GOLDEN_CFGS: the configs
+// to run (comma-separated names; default every one).
 #include <hip/hip_runtime.h>
 
 #include <unistd.h>
@@ -46,13 +50,19 @@ constexpr int kStreams = 8;
 
 struct Cfg {
   const char* name;
-  const char* adapter;  // the adapter's path under OSMOS_TEST_RECUR (NULL: none)
+  const char* adapter;  // the adapter's path under OSMOS_TEST_RECUR, "@gen/..." under OSMOS_TEST_RECUR_GEN (NULL: none)
   uint32_t passes;
   float cd;
   bool first;
+  bool stock;  // every workload the stock bits (T = 1, gate 0)
 };
-// the stock forward, then T = 1 with an adapter (its bits must be stock's)
-const Cfg kCfgs[] = {{"stock", nullptr, 0, 0, false}};
+const Cfg kCfgs[] = {
+    {"stock", nullptr, 0, 0, false, true},
+    {"t1", "titus/ckpt_best_alesha_v3.safetensors", 1, 0, false, true},
+    {"z2", "@gen/titus-zero/ckpt_best_alesha_v3.safetensors", 2, 0, false, true},
+    {"z3", "@gen/titus-zero/ckpt_best_alesha_v3.safetensors", 3, 0, false, true},
+    {"lz3", "@gen/l4hc-zero/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors", 3, 0, false, true},
+};
 
 const char* kPrompts[kStreams] = {
     "Question: How many ways are there to tile a 3x8 rectangle with 2x1 dominoes?\nAnswer:",
@@ -160,9 +170,11 @@ int main() {
   const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
   const char* mv = std::getenv("OSMOS_TEST_QWEN4");
   const char* rv = std::getenv("OSMOS_TEST_RECUR");
+  const char* xv = std::getenv("OSMOS_TEST_RECUR_GEN");
   const char* gv = std::getenv("OSMOS_RECUR_GOLDEN");
   const std::string model = mv ? mv : home + "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
   const std::string adapters = rv ? rv : home + "/osmos-recur-adapters";
+  const std::string gen = xv ? xv : home + "/osmos-oracle/recur-gen";
   const std::string gdir = gv ? gv : home + "/osmos-oracle/recur-q4x-golden";
   const std::string golden = gdir + "/golden.txt";
   const bool write = std::getenv("OSMOS_RECUR_GOLDEN_WRITE") != nullptr;
@@ -194,7 +206,9 @@ int main() {
     OsmosOptions o = {};
     o.max_ctx = kCtx, o.max_tokens = kStep, o.kv_tokens = 4 * kCtx;
     o.budget = (uint64_t) (gib * (double) (1ull << 30));
-    const std::string ad = g.adapter ? adapters + "/" + g.adapter : "";
+    const std::string ad = !g.adapter ? ""
+                           : !std::strncmp(g.adapter, "@gen/", 5) ? gen + "/" + (g.adapter + 5)
+                                                                   : adapters + "/" + g.adapter;
     if (g.adapter) {
       if (access(ad.c_str(), R_OK)) {
         std::printf("  %s: skipped (no %s)\n", g.name, ad.c_str());
@@ -214,6 +228,7 @@ int main() {
     if (!g.adapter) stock_id = id;
     if (g.adapter && g.passes == 1 && stock_id) CHECK(id == stock_id);  // T = 1: the stock forward's states
     if (g.adapter && g.passes > 1) CHECK(id != stock_id);                // a looped build's states are not stock's
+    if (g.adapter) std::printf("  %s: %s, T %u\n", g.name, ad.c_str(), g.passes);
     std::vector<OsmosSeq*> s(kStreams);
     for (auto& q : s) CHECK(q = oseq_create(c.e, c.err));
     std::vector<std::pair<std::string, Run>> runs;
@@ -282,8 +297,8 @@ int main() {
       const std::string l = line(g.name, w, r);
       out.push_back(l);
       if (!g.adapter) stock[w] = l.substr(l.find(' '));
-      if (g.adapter && g.passes == 1 && stock.count(w) && stock[w] != l.substr(l.find(' ')))
-        std::printf("  %s %s: not the stock bits\n", g.name, w.c_str()), bad++;  // T = 1: every line stock's
+      if (g.adapter && g.stock && stock.count(w) && stock[w] != l.substr(l.find(' ')))
+        std::printf("  %s %s: not the stock bits\n", g.name, w.c_str()), bad++;  // T = 1, gate 0: every line stock's
     }
     std::printf("  %s: %zu workloads, identity %016llx\n", g.name, runs.size(), (unsigned long long) id);
     for (auto& q : s) oseq_destroy(q);
