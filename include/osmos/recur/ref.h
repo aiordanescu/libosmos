@@ -48,7 +48,7 @@ recur_ref_v3_entry, recur_ref_v3_mixer, recur_ref_hist, recur_ref_sumsq, recur_r
   each op of its kernel (kernels/recur_v3.hip, recur_hc.hip), the kernel's order kept step for step: a thread's
   strided fmaf run (RECUR_THREADS of them), then block_sum's tree; the low-rank product's parts and chunks; the depth
   attention's 4-part runs; lane.h's exp. so the GPU test compares bits, and the PyTorch fixtures
-  (tools/convert/recur_cases.py) hold both to the references' math within F32's rounding. built with
+  (tools/convert/recur_q4x_cases.py) hold both to the references' math within F32's rounding. built with
   -ffp-contract=off (the Makefile's rule for src/recur), as the kernels are. RECUR_BREAK_FOR_TEST breaks them as it
   breaks the kernels, so a broken build fails the fixtures here too.
 */
