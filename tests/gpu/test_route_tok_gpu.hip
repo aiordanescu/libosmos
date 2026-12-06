@@ -10,12 +10,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
 
 extern "C" {
 #include "osmos/gpu/hy4_ops.h"
+#include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
 }
 
@@ -163,6 +166,75 @@ int main() {
   for (int kind : {1, 2})
     for (uint32_t n : {1u, 7u, 300u}) check(rng, n, 16, 512, 4, kind), cases++;
   std::printf("[test_route_tok_gpu] %u cases: the host's tables bit for bit; a bad pick faults\n", cases);
+
+  // q4x_route_tok (fused q4x_route + route_tok for E <= 256, nk <= 1024): every output bit for bit identical to
+  // q4x_route followed by route_tok across n=1 (single-wave fast path) and n=2..64, including ties and NaNs
+  uint32_t fused_cases = 0;
+  for (uint32_t n : {1u, 2u, 3u, 8u, 17u, 64u})
+    for (auto [k, E] : {std::pair<uint32_t, uint32_t>{8, 256}, {4, 64}, {1, 3}, {16, 256}})
+      for (uint32_t chunk : {1u, 4u, 16u}) {
+        const uint32_t nk = n * k;
+        if (nk > 1024u) continue;
+        std::vector<float> h_lg((size_t) n * E);
+        for (size_t i = 0; i < h_lg.size(); i++) h_lg[i] = ((int32_t) (rng() % 2001) - 1000) * 0.01f;
+        // inject exact ties and a NaN on one token to verify tie-breaking and NaN handling match q4x_route
+        if (E >= 8) {
+          h_lg[1] = h_lg[0];
+          h_lg[2] = h_lg[0];
+          if (n > 1) h_lg[E + 3] = std::numeric_limits<float>::quiet_NaN();
+        }
+        std::vector<const void*> tab_h(3 * (size_t) E);
+        for (int q = 0; q < 3; q++)
+          for (uint32_t e = 0; e < E; e++)
+            tab_h[(size_t) q * E + e] = (const void*) (0x10000000ull * (q + 1) + (uint64_t) e * 4096ull);
+        float *d_lg = dev<float>((size_t) n * E), *w0 = dev<float>(nk), *w1 = dev<float>(nk);
+        float *ws0 = dev<float>(nk), *ws1 = dev<float>(nk);
+        int32_t *id0 = dev<int32_t>(nk), *id1 = dev<int32_t>(nk), *r0 = dev<int32_t>(nk), *r1 = dev<int32_t>(nk);
+        int32_t *gi0 = dev<int32_t>(nk), *gi1 = dev<int32_t>(nk), *si0 = dev<int32_t>(nk), *si1 = dev<int32_t>(nk);
+        int32_t *c0 = dev<int32_t>(nk), *c1 = dev<int32_t>(nk), *x0 = dev<int32_t>(nk), *x1 = dev<int32_t>(nk);
+        int32_t *flt = dev<int32_t>(1);
+        const void **tab = dev<const void*>(3 * (size_t) E), **p0 = dev<const void*>(3 * nk), **p1 = dev<const void*>(3 * nk);
+        CHECK(hipMemset(flt, 0, 4) == hipSuccess);
+        CHECK(hipMemcpy(d_lg, h_lg.data(), h_lg.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(hipMemcpy(tab, tab_h.data(), tab_h.size() * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+        const uint32_t x_cols = 2048u;
+        std::vector<float> h_x((size_t) n * x_cols);
+        for (size_t i = 0; i < h_x.size(); i++) h_x[i] = ((int32_t) (rng() % 4001) - 2000) * 0.005f;
+        float *d_x = dev<float>(h_x.size()), *xd0 = dev<float>((size_t) n * (x_cols / 32)),
+              *xd1 = dev<float>((size_t) n * (x_cols / 32));
+        int8_t *xq0 = dev<int8_t>(h_x.size()), *xq1 = dev<int8_t>(h_x.size());
+        CHECK(hipMemcpy(d_x, h_x.data(), h_x.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(q4x_route(d_lg, n, E, k, id0, w0, r0, nullptr) &&
+              route_tok(id0, w0, n, k, E, chunk, tab, gi0, si0, ws0, c0, x0, p0, flt, nullptr) &&
+              q8_round(d_x, n, x_cols, x_cols, xq0, xd0, nullptr));
+        CHECK(q4x_route_tok(d_lg, n, E, k, chunk, tab, id1, w1, r1, gi1, si1, ws1, c1, x1, p1, d_x, x_cols, xq1, xd1,
+                            nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        CHECK(down(flt, 1)[0] == 0);
+        CHECK(down(xq0, h_x.size()) == down(xq1, h_x.size()));
+        const auto hxd0 = down(xd0, (size_t) n * (x_cols / 32)), hxd1 = down(xd1, (size_t) n * (x_cols / 32));
+        CHECK(std::memcmp(hxd0.data(), hxd1.data(), hxd0.size() * 4) == 0);
+        CHECK(down(id0, nk) == down(id1, nk) && down(r0, nk) == down(r1, nk));
+        const auto hw0 = down(w0, nk), hw1 = down(w1, nk), hws0 = down(ws0, nk), hws1 = down(ws1, nk);
+        CHECK(std::memcmp(hw0.data(), hw1.data(), nk * 4) == 0 && std::memcmp(hws0.data(), hws1.data(), nk * 4) == 0);
+        const auto hc0 = down(c0, nk), hc1 = down(c1, nk), hx0 = down(x0, nk), hx1 = down(x1, nk);
+        const auto hp0 = down(p0, 3 * nk), hp1 = down(p1, 3 * nk);
+        CHECK(down(gi0, nk) == down(gi1, nk) && down(si0, nk) == down(si1, nk) && hc0 == hc1);
+        for (uint32_t i = 0; i < nk; i++)
+          if (hc0[i]) {
+            CHECK(hx0[i] == hx1[i]);
+            for (int q = 0; q < 3; q++) CHECK(hp0[(size_t) q * nk + i] == hp1[(size_t) q * nk + i]);
+          }
+        for (void* ptr : {(void*) d_lg, (void*) w0, (void*) w1, (void*) ws0, (void*) ws1, (void*) id0, (void*) id1,
+                          (void*) r0, (void*) r1, (void*) gi0, (void*) gi1, (void*) si0, (void*) si1, (void*) c0,
+                          (void*) c1, (void*) x0, (void*) x1, (void*) flt, (void*) tab, (void*) p0, (void*) p1,
+                          (void*) d_x, (void*) xd0, (void*) xd1, (void*) xq0, (void*) xq1})
+          CHECK(hipFree(ptr) == hipSuccess);
+        fused_cases++;
+      }
+  CHECK(!q4x_route_tok(nullptr, 1, 257, 8, 16, t, p, nullptr, p, p, p, nullptr, p, p, nullptr, nullptr, 0, nullptr,
+                       nullptr, nullptr));
+  std::printf("[test_route_tok_gpu] %u fused q4x_route_tok cases: bit for bit q4x_route + route_tok\n", fused_cases);
   std::printf("[test_route_tok_gpu] ok\n");
   return 0;
 }

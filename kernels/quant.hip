@@ -82,7 +82,32 @@ __global__ void repack_q5k_kernel(const uint8_t* __restrict__ src, uint64_t item
   }
 }
 
+// row r rotated right by (r & 15) * 16 chunks ((r & 15) * 128 BF16 values = (r & 15) * 256 bytes) mod cpr; staging
+// each row in dynamic LDS makes src == dst in-place repack race-free with zero extra GPU memory
+__global__ void repack_bf16r_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, uint32_t rows,
+                                    uint32_t cpr) {
+  extern __shared__ uint4 row_lds[];
+  const uint32_t mask = cpr - 1u;
+  for (uint32_t r = blockIdx.x; r < rows; r += gridDim.x) {
+    const uint64_t off = (uint64_t) r * cpr;
+    for (uint32_t k = threadIdx.x; k < cpr; k += kThreads) row_lds[k] = src[off + k];
+    __syncthreads();
+    const uint32_t shift = (r & 15u) << 4;
+    for (uint32_t k = threadIdx.x; k < cpr; k += kThreads) dst[off + ((k + shift) & mask)] = row_lds[k];
+    __syncthreads();
+  }
+}
+
 }  // namespace
+
+extern "C" bool quant_repack_bf16r(const void* src, uint32_t rows, uint32_t cols, void* dst, void* stream) {
+  if (!src || !dst || !rows || rows % 16 || cols < 2048 || cols > 16384 || (cols & (cols - 1))) return false;
+  const uint32_t cpr = cols / quant::kChunk;
+  const uint32_t blocks = rows < kMaxBlocks ? rows : (uint32_t) kMaxBlocks;
+  repack_bf16r_kernel<<<blocks, kThreads, (size_t) cols * QTYPE_BF16_BYTES, (hipStream_t) stream>>>(
+      (const uint4*) src, (uint4*) dst, rows, cpr);
+  return hipGetLastError() == hipSuccess;
+}
 
 extern "C" bool quant_repack_q5k(const void* src, uint32_t rows, uint32_t cols, void* dst, void* stream) {
   if (!src || !dst || src == dst || !rows || rows % quant::kQ5rRows || !cols || cols % quant::kQK) return false;
@@ -110,6 +135,7 @@ extern "C" bool quant_dequant(uint32_t type, const void* src, uint64_t values, f
     case quant::kBF16: return launch<quant::kBF16>(src, values, dst, s);
     case quant::kMXFP4: return launch<quant::kMXFP4>(src, values, dst, s);
     case quant::kMXFP8: return launch<quant::kMXFP8>(src, values, dst, s);
+    case quant::kFP8_128: return launch<quant::kFP8_128>(src, values, dst, s);
     case quant::kNVFP4: return launch<quant::kNVFP4>(src, values, dst, s);
     case quant::kIQ3_XXS: return launch<quant::kIQ3_XXS>(src, values, dst, s);
     case quant::kIQ4_XS: return launch<quant::kIQ4_XS>(src, values, dst, s);
@@ -129,7 +155,7 @@ extern "C" bool quant_dequant_f16(uint32_t type, const void* src, uint64_t value
   switch (type) {
 #define H(t) \
   case quant::t: return launch_h<quant::t>(src, values, dst, s);
-    H(kQ8_0) H(kQ5_K) H(kQ6_K) H(kIQ2_XXS) H(kIQ2_XS) H(kIQ4_NL) H(kIQ1_M) H(kBF16) H(kMXFP4) H(kMXFP8) H(kNVFP4) H(kIQ1_S) H(kIQ2_S)
+    H(kQ8_0) H(kQ5_K) H(kQ6_K) H(kIQ2_XXS) H(kIQ2_XS) H(kIQ4_NL) H(kIQ1_M) H(kBF16) H(kMXFP4) H(kMXFP8) H(kFP8_128) H(kNVFP4) H(kIQ1_S) H(kIQ2_S)
     H(kIQ3_XXS) H(kIQ4_XS) H(kQ4_0) H(kQ2_0) H(kQ2_K) H(kQ3_K) H(kQ4_K) H(kQ5_1) H(kF8_E4M3)
 #undef H
     default: return false;

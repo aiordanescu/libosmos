@@ -98,7 +98,7 @@ int main() {
   CHECK(hipDeviceSynchronize() == hipSuccess);
 
   for (uint32_t id = 0; id < kSweep; id++) {
-    if (id == QUANT_Q5_KR) continue;  // the forward's repack, made at load (quant_repack_q5k): mm's and mv's alone
+    if (id == QUANT_Q5_KR || id == QUANT_BF16R) continue;  // the forward's repacks, made at load: mm's alone
     agree(quant_known(id), id, QTYPE_DECODE, "quant_known");
     agree(quant_dequant(id, w, kCols, dec, nullptr), id, QTYPE_DECODE, "quant_dequant");
     agree(quant_dequant_f16(id, w, kCols, dec16, nullptr), id, QTYPE_DECODE, "quant_dequant_f16");
@@ -120,7 +120,7 @@ int main() {
     agree(ops_embed(id, w, kCols, ids, 1, kHc, h, nullptr), id, QTYPE_EMBED, "ops_embed");
     const QTypeInfo* ti = qtype_info(id);
     const uint64_t rb = ti && (kCols % ti->values == 0) ? (uint64_t) (kCols / ti->values) * ti->bytes : kCols;
-    const bool want_rows = id < 32 && ((1u << id) & Q4X_ROWS_TYPES) != 0;
+    const bool want_rows = id < 64 && ((1ull << id) & Q4X_ROWS_TYPES) != 0;
     const bool took_rows = q4x_rows(id, wpat, rb, kCols, rid1, 1, rdec, nullptr);
     if (took_rows != want_rows) {
       std::fprintf(stderr, "  type %u (%s): q4x_rows %s it, Q4X_ROWS_TYPES %s\n", id,

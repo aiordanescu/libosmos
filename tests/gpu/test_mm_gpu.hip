@@ -212,6 +212,9 @@ static void shape(const Gguf* g, const Shape& s) {
         CHECK(hipMemcpy(dc, &n, 4, hipMemcpyHostToDevice) == hipSuccess && hipMemset(yg, 0xff, (size_t) 128 * rows * 4) == hipSuccess);
         CHECK(mm_group(t->type, dw, dc, 1, (uint32_t) n, rows, cols, x16b, dx, cols, yg, dy, rows, nullptr));
         CHECK(host_of(yg, (size_t) n * rows) == std::vector<float>(yr.begin(), yr.begin() + (size_t) n * rows));
+        CHECK(hipMemset(yg, 0xff, (size_t) 128 * rows * 4) == hipSuccess);  // xoff NULL: x16 from 0, the same bits
+        CHECK(mm_group(t->type, dw, dc, 1, (uint32_t) n, rows, cols, x16b, nullptr, cols, yg, dy, rows, nullptr));
+        CHECK(host_of(yg, (size_t) n * rows) == std::vector<float>(yr.begin(), yr.begin() + (size_t) n * rows));
       }
       {  // an entry of no tokens (a caller's table: NULL weights) beside the matrix: never read, the matrix's bits
         const void** dw2;
@@ -237,7 +240,7 @@ static void shape(const Gguf* g, const Shape& s) {
       }
       CHECK(hipFree(dw) == hipSuccess && hipFree(dc) == hipSuccess && hipFree(dx) == hipSuccess &&
             hipFree(dy) == hipSuccess && hipFree(yg) == hipSuccess);
-      std::printf("  %s: mm_group at 1 / 2 / 5 / 16 / 24 / 37 / 64 / 100 / 128 tokens, mm_run's bits; an empty NULL "
+      std::printf("  %s: mm_group at 1 / 2 / 5 / 16 / 24 / 37 / 64 / 100 / 128 tokens (xoff NULL too), mm_run's bits; an empty NULL "
                   "entry beside it never read\n", s.tensor);
     }
     CHECK(hipFree(xb) == hipSuccess && hipFree(yb) == hipSuccess && hipFree(x16b) == hipSuccess);
@@ -444,7 +447,7 @@ static void attn_x16() {
 static void bf16_case() {
   constexpr uint32_t kRows = 64;
   const uint32_t counts[] = {1, 16, 65, (uint32_t) kBig};
-  for (uint32_t cols : {64u, 2304u, 3072u, 4608u}) {
+  for (uint32_t cols : {64u, 256u, 512u, 2048u, 2304u, 3072u, 4096u, 4608u, 8192u}) {
     std::vector<uint16_t> wh((size_t) kRows * cols);
     for (auto& v : wh) {  // a bf16 of a value 2^-12 .. 2^-2, either sign; some below f16's normal range
       const float f = uniform() * std::ldexp(1.0f, (int) ((uniform() + 1) * 5) - 12) * (uniform() > 0.98f ? 1e-4f : 1.0f);
@@ -509,9 +512,104 @@ static void bf16_case() {
       CHECK(!mm_run_x16(30, w, kRows, cols, x16, 1, y2, kRows, x16, ovf, nullptr));                     // its own x16
       CHECK(hipFree(y2) == hipSuccess && hipFree(xo1) == hipSuccess && hipFree(xo2) == hipSuccess);
     }
+    if (cols == 256u || cols == 8192u || cols == 2048u) {
+      // mm_run_silu (BF16): mm_run then q4x_scale_silu's bits at 1, 16 and 64 tokens
+      constexpr float kScale = 0.25f;
+      float *ys1 = nullptr, *ys2 = nullptr;
+      void *xo1 = nullptr, *xo2 = nullptr;
+      CHECK(hipMalloc(&ys1, (size_t) 64 * kRows * 4) == hipSuccess && hipMalloc(&ys2, (size_t) 64 * kRows * 4) == hipSuccess &&
+            hipMalloc(&xo1, (size_t) 64 * kRows * 2) == hipSuccess && hipMalloc(&xo2, (size_t) 64 * kRows * 2) == hipSuccess);
+      for (uint32_t nt : {1u, 16u, 64u}) {
+        CHECK(mm_x16(x, cols, nt, cols, x16, ovf, nullptr));
+        CHECK(hipMemset(xo1, 0, (size_t) 64 * kRows * 2) == hipSuccess && hipMemset(xo2, 0, (size_t) 64 * kRows * 2) == hipSuccess);
+        CHECK(mm_run_silu(30, w, kRows, cols, x16, nt, ys1, kRows, kScale, xo1, ovf, nullptr));
+        const Q4xX16 side = {xo2, ovf, kRows, 0};
+        CHECK(mm_run(30, w, kRows, cols, x16, nt, ys2, kRows, nullptr) &&
+              q4x_scale_silu(ys2, (uint64_t) nt * kRows, kScale, &side, nullptr));
+        CHECK(host_of(ys1, (size_t) nt * kRows) == host_of(ys2, (size_t) nt * kRows));
+        std::vector<uint16_t> h1((size_t) 64 * kRows), h2(h1.size());
+        CHECK(hipMemcpy(h1.data(), xo1, h1.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+              hipMemcpy(h2.data(), xo2, h2.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(h1 == h2);
+      }
+      CHECK(hipFree(ys1) == hipSuccess && hipFree(ys2) == hipSuccess && hipFree(xo1) == hipSuccess && hipFree(xo2) == hipSuccess);
+      // mm_run_gated_mean (BF16): hc = 4, dim = kRows / 4 = 16, at 1, 16, 64 and 160 tokens (tile + gemm)
+      constexpr uint32_t kHc = 4, kDim = kRows / kHc;
+      std::vector<float> xnh((size_t) 160 * kRows);
+      for (float& v : xnh) v = uniform();
+      float *dxn = nullptr, *go1 = nullptr, *go2 = nullptr, *gt = nullptr;
+      void *mo1 = nullptr, *mo2 = nullptr;
+      CHECK(hipMalloc(&dxn, xnh.size() * 4) == hipSuccess && hipMemcpy(dxn, xnh.data(), xnh.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      CHECK(hipMalloc(&go1, (size_t) 160 * kDim * 4) == hipSuccess && hipMalloc(&go2, (size_t) 160 * kDim * 4) == hipSuccess &&
+            hipMalloc(&gt, (size_t) 160 * kRows * 4) == hipSuccess &&
+            hipMalloc(&mo1, (size_t) 160 * kDim * 2) == hipSuccess && hipMalloc(&mo2, (size_t) 160 * kDim * 2) == hipSuccess);
+      for (uint32_t nt : {1u, 16u, 64u, 160u}) {
+        CHECK(mm_x16(x, cols, nt, cols, x16, ovf, nullptr));
+        CHECK(hipMemset(mo1, 0, (size_t) 160 * kDim * 2) == hipSuccess && hipMemset(mo2, 0, (size_t) 160 * kDim * 2) == hipSuccess);
+        CHECK(mm_run_gated_mean(30, w, kHc, kDim, cols, x16, nt, dxn, go1, mo1, 0, ovf, nullptr));
+        const Q4xX16 side = {mo2, ovf, kDim, 0};
+        CHECK(mm_run(30, w, kRows, cols, x16, nt, gt, kRows, nullptr) &&
+              q4x_hc_gated_mean(dxn, gt, nt, kHc, kDim, go2, &side, nullptr));
+        CHECK(host_of(go1, (size_t) nt * kDim) == host_of(go2, (size_t) nt * kDim));
+        std::vector<uint16_t> h1((size_t) 160 * kDim), h2(h1.size());
+        CHECK(hipMemcpy(h1.data(), mo1, h1.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+              hipMemcpy(h2.data(), mo2, h2.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(h1 == h2);
+      }
+      CHECK(hipFree(dxn) == hipSuccess && hipFree(go1) == hipSuccess && hipFree(go2) == hipSuccess &&
+            hipFree(gt) == hipSuccess && hipFree(mo1) == hipSuccess && hipFree(mo2) == hipSuccess);
+    }
     std::printf("  BF16 %4u columns: a token's row the same bits at 1, 16, 65 and %d tokens; %.1f u|wx| from a double sum; "
                 "mm_run_x16 mm_run then mm_x16's bytes\n",
                 cols, kBig, worst);
+    if (cols == 2048u || cols == 4096u || cols == 8192u) {
+      // QUANT_BF16R (in-place and out-of-place quant_repack_bf16r): bit-exact across 1, 16, 65, 256 tokens and
+      // mm_batch; also 0-ULP bit-exact to QTYPE_BF16 at 4096/8192 (2048 uses W=8 Tuned + GEMM vs QTYPE_BF16's W=4)
+      uint8_t* wr = nullptr;
+      float *yr1 = nullptr, *yr2 = nullptr;
+      CHECK(hipMalloc(&wr, (size_t) kRows * cols * 2) == hipSuccess &&
+            hipMalloc(&yr1, (size_t) 256 * kRows * 4) == hipSuccess &&
+            hipMalloc(&yr2, (size_t) 256 * kRows * 4) == hipSuccess);
+      CHECK(quant_repack_bf16r(w, kRows, cols, wr, nullptr));  // out-of-place
+      std::vector<float> r_tok0;
+      for (uint32_t nt : {1u, 16u, 65u, 256u}) {
+        CHECK(mm_x16(x, cols, nt, cols, x16, ovf, nullptr));
+        CHECK(mm_run(30, w, kRows, cols, x16, nt, yr1, kRows, nullptr));
+        CHECK(mm_run(QUANT_BF16R, wr, kRows, cols, x16, nt, yr2, kRows, nullptr));
+        const std::vector<float> v1 = host_of(yr1, (size_t) nt * kRows);
+        const std::vector<float> v2 = host_of(yr2, (size_t) nt * kRows);
+        if (cols == 2048u) {
+          // prompt == decode bit-exactness for QUANT_BF16R across tile (1, 16) and GEMM (65, 256)
+          std::vector<float> t0(v2.begin(), v2.begin() + kRows);
+          if (r_tok0.empty()) r_tok0 = t0;
+          else CHECK(t0 == r_tok0);
+          for (size_t i = 0; i < v1.size(); i++) CHECK(std::fabs(v1[i] - v2[i]) <= 1e-4f);
+        } else {
+          CHECK(v1 == v2);
+        }
+      }
+      // in-place repack produces exact same bytes as out-of-place
+      uint8_t* wip = nullptr;
+      CHECK(hipMalloc(&wip, (size_t) kRows * cols * 2) == hipSuccess &&
+            hipMemcpy(wip, w, (size_t) kRows * cols * 2, hipMemcpyDeviceToDevice) == hipSuccess &&
+            quant_repack_bf16r(wip, kRows, cols, wip, nullptr));
+      std::vector<uint8_t> h1((size_t) kRows * cols * 2), h2(h1.size());
+      CHECK(hipMemcpy(h1.data(), wr, h1.size(), hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(h2.data(), wip, h2.size(), hipMemcpyDeviceToHost) == hipSuccess && h1 == h2);
+      // mm_batch with QUANT_BF16R matches mm_run with QUANT_BF16R bit-for-bit
+      CHECK(mm_x16(x, cols, 16, cols, x16, ovf, nullptr));
+      const MmPart bp[2] = {{wr, kRows, x16, yr2, kRows}, {wip, kRows, x16, yr2 + 16 * kRows, kRows}};
+      CHECK(mm_batch(QUANT_BF16R, cols, bp, 2, 16, nullptr));
+      CHECK(mm_run(QUANT_BF16R, wr, kRows, cols, x16, 16, yr1, kRows, nullptr));
+      const std::vector<float> ref16 = host_of(yr1, (size_t) 16 * kRows);
+      CHECK(host_of(yr2, (size_t) 16 * kRows) == ref16 && host_of(yr2 + 16 * kRows, (size_t) 16 * kRows) == ref16);
+      // refusals for non-power-of-2 or out-of-range cols / bad rows
+      CHECK(!quant_repack_bf16r(w, 15, cols, wr, nullptr) && !quant_repack_bf16r(w, kRows, 1024, wr, nullptr) &&
+            !quant_repack_bf16r(w, kRows, 2304, wr, nullptr) && !mm_fits(QUANT_BF16R, kRows, 2304));
+      CHECK(hipFree(wr) == hipSuccess && hipFree(wip) == hipSuccess && hipFree(yr1) == hipSuccess &&
+            hipFree(yr2) == hipSuccess);
+      std::printf("  BF16R %3u columns: in-place & out-of-place repack bit-exact across 1/16/65/256 + mm_batch\n", cols);
+    }
     CHECK(hipFree(w) == hipSuccess && hipFree(x) == hipSuccess && hipFree(y) == hipSuccess && hipFree(x16) == hipSuccess &&
           hipFree(ovf) == hipSuccess);
   }
@@ -650,23 +748,25 @@ int main() {
   // synthetic Q5_K (13), Q6_K (14), IQ4_XS (23) mm_group (group_gemm at > 64 tokens, group_ct below): bit-exact vs
   // 1-token mm_group (and vs mm_tokens where Tuned == Short), plus Q5_K quant_dequant_f16 bit-exact vs (_Float16)dequant
   {
-    struct KCase { uint32_t type, bsz, rows, cols; bool eq_tok; const char* name; };
+    struct KCase { uint32_t type, bval, bsz, rows, cols; bool eq_tok; const char* name; };
     const KCase cases[] = {
-        {13u, 176u, 128u, 512u, true, "Q5_K"},
-        {13u, 176u, 128u, 2048u, true, "Q5_K"},
-        {14u, 210u, 128u, 512u, false, "Q6_K"},
-        {14u, 210u, 128u, 2048u, true, "Q6_K"},
-        {23u, 136u, 128u, 2048u, true, "IQ4_XS"},
+        {13u, 256u, 176u, 128u, 512u, true, "Q5_K"},
+        {13u, 256u, 176u, 128u, 2048u, true, "Q5_K"},
+        {14u, 256u, 210u, 128u, 512u, false, "Q6_K"},
+        {14u, 256u, 210u, 128u, 2048u, true, "Q6_K"},
+        {23u, 256u, 136u, 128u, 2048u, true, "IQ4_XS"},
+        {60u, 128u, 132u, 128u, 512u, true, "FP8_128"},
+        {60u, 128u, 132u, 128u, 2048u, true, "FP8_128"},
     };
     constexpr uint32_t nmat = 3, ntok = 160;
     for (const KCase& kc : cases) {
-      const uint64_t bpr = (uint64_t) kc.cols / 256u * kc.bsz, mat = (uint64_t) kc.rows * bpr;
+      const uint64_t bpr = (uint64_t) kc.cols / kc.bval * kc.bsz, mat = (uint64_t) kc.rows * bpr;
       std::vector<uint8_t> wh(nmat * mat);
       for (size_t i = 0; i < wh.size(); i++) wh[i] = (uint8_t) (i * 73u + 19u);
-      // sanitize f16 scale bytes (avoid Inf/NaN while keeping edge values including negative & subnormal)
+      // sanitize scale bytes (avoid Inf/NaN while keeping edge values including negative & subnormal)
       for (uint64_t m = 0; m < nmat; m++)
         for (uint64_t r = 0; r < kc.rows; r++)
-          for (uint64_t b = 0; b < kc.cols / 256u; b++) {
+          for (uint64_t b = 0; b < kc.cols / kc.bval; b++) {
             uint8_t* p = wh.data() + m * mat + r * bpr + b * kc.bsz;
             auto clean = [](uint8_t* q) {
               uint16_t h;
@@ -676,16 +776,21 @@ int main() {
             };
             if (kc.type == 13u) { clean(p); clean(p + 2); }
             else if (kc.type == 14u) clean(p + 208);
-            else clean(p);
+            else if (kc.type == 60u) {
+              const float sc = ((r + b) % 2 ? -1.0f : 1.0f) * (0.002f + 0.01f * (float) ((r * 7 + b) % 13));
+              std::memcpy(p, &sc, 4);
+              for (uint32_t j = 4; j < kc.bsz; j++)
+                if ((p[j] & 0x7Fu) == 0x7Fu) p[j] &= 0xFEu;  // finite E4M3FN
+            } else clean(p);
           }
       uint8_t* wd = nullptr;
       CHECK(hipMalloc(&wd, wh.size()) == hipSuccess && hipMemcpy(wd, wh.data(), wh.size(), hipMemcpyHostToDevice) == hipSuccess);
-      if (kc.type == 13u && kc.cols == 512u) {
+      if ((kc.type == 13u || kc.type == 60u) && kc.cols == 512u) {
         const uint64_t nv = (uint64_t) kc.rows * kc.cols;
         float* df = nullptr;
         _Float16* dh = nullptr;
         CHECK(hipMalloc(&df, nv * 4) == hipSuccess && hipMalloc(&dh, nv * 2) == hipSuccess);
-        CHECK(quant_dequant(13u, wd, nv, df, nullptr) && quant_dequant_f16(13u, wd, nv, dh, nullptr));
+        CHECK(quant_dequant(kc.type, wd, nv, df, nullptr) && quant_dequant_f16(kc.type, wd, nv, dh, nullptr));
         const std::vector<float> vf = host_of(df, nv);
         std::vector<_Float16> vh(nv);
         CHECK(hipMemcpy(vh.data(), dh, nv * 2, hipMemcpyDeviceToHost) == hipSuccess);
@@ -751,12 +856,87 @@ int main() {
             CHECK(std::memcmp(got.data(), want.data(), got.size() * 4) == 0);
           }
         }
+        // xoff == NULL past one tile (group_rm, group_gemm past 64): every matrix reads x16 from 0, the bits of
+        // explicit zero offsets
+        const std::vector<uint32_t> zeros(nmat, 0u);
+        CHECK(hipMemcpy(dxo, zeros.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(mm_group(kc.type, dw, dcnt, nmat, nt, kc.rows, kc.cols, x16g, dxo, kc.cols, yg, dyo, kc.rows, nullptr));
+        const std::vector<float> want0 = host_of(yg, (size_t) nmat * nt * kc.rows);
+        CHECK(hipMemset(yg, 0xff, (size_t) nmat * nt * kc.rows * 4) == hipSuccess);
+        CHECK(mm_group(kc.type, dw, dcnt, nmat, nt, kc.rows, kc.cols, x16g, nullptr, kc.cols, yg, dyo, kc.rows, nullptr));
+        const std::vector<float> got0 = host_of(yg, (size_t) nmat * nt * kc.rows);
+        CHECK(std::memcmp(got0.data(), want0.data(), got0.size() * 4) == 0);
+      }
+      if (kc.type == 60u) {
+        // FP8_128: xoff == NULL (shared single-token x16) + mm_group_pair (Short W=4 at 512, Tuned W=8 at 2048)
+        const void** dw1 = nullptr;
+        float* yg1 = nullptr;
+        CHECK(hipMalloc(&dw1, nmat * sizeof(void*)) == hipSuccess &&
+              hipMalloc(&yg1, (size_t) nmat * ntok * kc.rows * 4) == hipSuccess);
+        std::vector<const void*> hw1(nmat);
+        for (uint32_t m = 0; m < nmat; m++) hw1[m] = hw[(m + 1) % nmat];
+        CHECK(hipMemcpy(dw1, hw1.data(), nmat * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+        // xoff == NULL with shared x16r (token 0 of xd) on both mm_group and mm_group_pair
+        std::vector<int32_t> ones(nmat, 1);
+        for (uint32_t m = 0; m < nmat; m++) hyo[m] = m * kc.rows;
+        CHECK(mm_x16(xd, kc.cols, 1, kc.cols, x16r, ovf, nullptr));
+        CHECK(hipMemcpy(dcnt, ones.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(dyo, hyo.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(hipMemset(yg, 0xff, (size_t) nmat * kc.rows * 4) == hipSuccess &&
+              hipMemset(yg1, 0xff, (size_t) nmat * kc.rows * 4) == hipSuccess);
+        CHECK(mm_group(kc.type, dw, dcnt, nmat, 1, kc.rows, kc.cols, x16r, nullptr, kc.cols, yg, dyo, kc.rows, nullptr));
+        std::vector<float> ref_shared((size_t) nmat * kc.rows);
+        for (uint32_t m = 0; m < nmat; m++) {
+          CHECK(mm_tokens(kc.type, hw[m], kc.rows, yr, kc.rows, nullptr, 0, nullptr, 0, kc.cols, xd, kc.cols, 1, x16g,
+                          ovf, false, nullptr));
+          const std::vector<float> want = host_of(yr, kc.rows), got = host_of(yg + (size_t) hyo[m], kc.rows);
+          CHECK(got == want);
+          std::memcpy(&ref_shared[(size_t) m * kc.rows], want.data(), kc.rows * 4);
+        }
+        CHECK(hipMemset(yg, 0xff, (size_t) nmat * kc.rows * 4) == hipSuccess &&
+              hipMemset(yg1, 0xff, (size_t) nmat * kc.rows * 4) == hipSuccess);
+        CHECK(mm_group_pair(kc.type, dw, dw1, dcnt, nmat, 1, kc.rows, kc.cols, x16r, nullptr, kc.cols, yg, yg1, dyo,
+                            kc.rows, nullptr));
+        for (uint32_t m = 0; m < nmat; m++) {
+          const std::vector<float> g0 = host_of(yg + (size_t) hyo[m], kc.rows),
+                                   g1 = host_of(yg1 + (size_t) hyo[m], kc.rows);
+          CHECK(std::memcmp(g0.data(), &ref_shared[(size_t) m * kc.rows], kc.rows * 4) == 0);
+          CHECK(std::memcmp(g1.data(), &ref_shared[(size_t) ((m + 1) % nmat) * kc.rows], kc.rows * 4) == 0);
+        }
+        // mm_group_pair with xoff != NULL across CT=1 (1, 7, 16) and fallback (17)
+        for (uint32_t nt : {1u, 7u, 16u, 17u}) {
+          const uint32_t nt16 = (nt + MM_TILE - 1) / MM_TILE * MM_TILE;
+          std::vector<int32_t> hcnt(nmat, (int32_t) nt);
+          for (uint32_t m = 0; m < nmat; m++) {
+            hxo[m] = m * nt16 * kc.cols, hyo[m] = m * nt * kc.rows;
+            CHECK(mm_x16(xd + (size_t) m * ntok * kc.cols, kc.cols, nt, kc.cols, (uint16_t*) x16g + (size_t) hxo[m],
+                         ovf, nullptr));
+          }
+          CHECK(hipMemcpy(dcnt, hcnt.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+                hipMemcpy(dxo, hxo.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+                hipMemcpy(dyo, hyo.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess);
+          CHECK(hipMemset(yg, 0xff, (size_t) nmat * nt * kc.rows * 4) == hipSuccess &&
+                hipMemset(yg1, 0xff, (size_t) nmat * nt * kc.rows * 4) == hipSuccess);
+          CHECK(mm_group_pair(kc.type, dw, dw1, dcnt, nmat, nt, kc.rows, kc.cols, x16g, dxo, kc.cols, yg, yg1, dyo,
+                              kc.rows, nullptr));
+          for (uint32_t m = 0; m < nmat; m++) {
+            const std::vector<float> g0 = host_of(yg + (size_t) hyo[m], (size_t) nt * kc.rows),
+                                     g1 = host_of(yg1 + (size_t) hyo[m], (size_t) nt * kc.rows);
+            CHECK(std::memcmp(g0.data(), &ref_g[(size_t) m * ntok * kc.rows], g0.size() * 4) == 0);
+            CHECK(mm_tokens(kc.type, hw1[m], kc.rows, yr, kc.rows, nullptr, 0, nullptr, 0, kc.cols,
+                            xd + (size_t) m * ntok * kc.cols, kc.cols, nt, x16r, ovf, false, nullptr));
+            const std::vector<float> want1 = host_of(yr, (size_t) nt * kc.rows);
+            CHECK(g1 == want1);
+          }
+        }
+        CHECK(hipFree(dw1) == hipSuccess && hipFree(yg1) == hipSuccess);
+        std::printf("  mm_group_pair + xoff==NULL %s %ux%u: bit-exact at 1/7/16/17 tokens\n", kc.name, kc.rows, kc.cols);
       }
       CHECK(hipFree(wd) == hipSuccess && hipFree(xd) == hipSuccess && hipFree(yg) == hipSuccess &&
             hipFree(yr) == hipSuccess && hipFree(x16g) == hipSuccess && hipFree(x16r) == hipSuccess &&
             hipFree(ovf) == hipSuccess && hipFree(dw) == hipSuccess && hipFree(dcnt) == hipSuccess &&
             hipFree(dxo) == hipSuccess && hipFree(dyo) == hipSuccess);
-      std::printf("  mm_group %s %ux%u: bit-exact at 17..160 tokens\n", kc.name, kc.rows, kc.cols);
+      std::printf("  mm_group %s %ux%u: bit-exact at 17..160 tokens (xoff NULL too)\n", kc.name, kc.rows, kc.cols);
     }
   }
   attn_x16();

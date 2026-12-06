@@ -227,6 +227,114 @@ struct DeltaBatch {
 };
 
 template <uint32_t N>
+struct SsmPrepBatch {
+  Q4xSsmPrepRun r[N];
+};
+
+template <uint32_t N>
+struct DeltaNormBatch {
+  Q4xDeltaNormRun r[N];
+};
+
+// fused 4-tap dilation-1 conv + ring update + Q/K L2 norm (+ optional gates) for small runs (1..kConvRun tokens):
+// blockIdx.x = head (0 .. 2*k_heads - 1: Q/K straight to qk; 2*k_heads .. : V written to y), blockIdx.y = run;
+// block 0 also computes g/b when dt != nullptr. Same sums and tree as conv + qk_norm + gates -> bit-exact
+template <bool ONE, uint32_t N>
+__global__ __launch_bounds__(kHead) void ssm_prep_runs_kernel(SsmPrepBatch<N> b, uint32_t k_heads, uint32_t v_heads,
+                                                              const float* __restrict__ conv_w,
+                                                              const float* __restrict__ dt,
+                                                              const float* __restrict__ a, float eps, uint32_t slots) {
+  __shared__ float lds[kHead];
+  constexpr uint32_t TAPS = 4, H = TAPS - 1;
+  const uint32_t hh = blockIdx.x, j = threadIdx.x, c = hh * kHead + j;
+  const uint32_t ch = (2u * k_heads + v_heads) * kHead;
+  const Q4xSsmPrepRun& run = b.r[blockIdx.y];
+  const uint64_t slot = (uint64_t) H * ch;
+  const float* old_slot = run.ring + (uint64_t) run.cur * slot;
+  float wk[TAPS], old[H];
+#pragma unroll
+  for (int k = 0; k < (int) TAPS; k++) wk[k] = conv_w[(uint64_t) c * TAPS + k];
+#pragma unroll
+  for (uint32_t k = 0; k < H; k++) old[k] = old_slot[(uint64_t) k * ch + c];
+
+  if constexpr (ONE) {
+    const float x0 = run.x[c];
+    float sum = 0;
+    sum += old[0] * wk[0];
+    sum += old[1] * wk[1];
+    sum += old[2] * wk[2];
+    sum += x0 * wk[3];
+    const float cv = silu(sum);
+    float* dst = run.ring + (uint64_t) ((run.cur + 1) % slots) * slot;
+    dst[c] = old[1];
+    dst[ch + c] = old[2];
+    dst[2ull * ch + c] = x0;
+    if (hh < 2u * k_heads) {
+      const float r = 1.0f / sqrtf(block_sum<kHead>(cv * cv, lds) / (float) kHead + eps / (float) kHead);
+      run.qk[(uint64_t) hh * kHead + j] = cv * r * (1.0f / sqrtf((float) kHead));
+    } else {
+      run.y[c] = cv;
+    }
+    if (hh == 0 && dt) {
+      for (uint32_t h = j; h < v_heads; h += kHead) {
+        const float z = run.alpha[h] + dt[h];
+        run.g[h] = softplus(z) * a[h];
+        run.b[h] = sigmoid(run.beta[h]);
+      }
+    }
+    return;
+  }
+
+  const uint32_t n_tok = run.n_tok;
+  float win[kConvRun + H];
+#pragma unroll
+  for (uint32_t k = 0; k < H; k++) win[k] = old[k];
+#pragma unroll
+  for (uint32_t t = 0; t < kConvRun; t++) win[H + t] = t < n_tok ? run.x[(uint64_t) t * ch + c] : 0.0f;
+#pragma unroll
+  for (uint32_t t = 0; t < kConvRun; t++) {
+    if (t >= n_tok) break;
+    float sum = 0;
+#pragma unroll
+    for (int k = 0; k < (int) TAPS; k++) sum += win[t + k] * wk[k];
+    const float cv = silu(sum);
+    if (hh < 2u * k_heads) {
+      const float r = 1.0f / sqrtf(block_sum<kHead>(cv * cv, lds) / (float) kHead + eps / (float) kHead);
+      run.qk[((uint64_t) t * 2 * k_heads + hh) * kHead + j] = cv * r * (1.0f / sqrtf((float) kHead));
+    } else {
+      run.y[(uint64_t) t * ch + c] = cv;
+    }
+  }
+  const uint32_t keep = n_tok < slots ? n_tok : slots;
+  for (uint32_t t = n_tok - keep; t < n_tok; t++) {
+    float* dst = run.ring + (uint64_t) ((run.cur + 1 + t) % slots) * slot + c;
+#pragma unroll
+    for (uint32_t k = 0; k < H; k++) {
+      const uint32_t at = t + 1 + k;
+      float v;
+      if (at >= H) {
+        v = run.x[(uint64_t) (at - H) * ch + c];
+      } else {
+        v = old[0];
+#pragma unroll
+        for (uint32_t u = 1; u < H; u++)
+          if (at == u) v = old[u];
+      }
+      dst[(uint64_t) k * ch] = v;
+    }
+  }
+  if (hh == 0 && dt) {
+    const uint64_t ng = (uint64_t) n_tok * v_heads;
+    for (uint64_t i = j; i < ng; i += kHead) {
+      const uint32_t h = (uint32_t) (i % v_heads);
+      const float z = run.alpha[i] + dt[h];
+      run.g[i] = softplus(z) * a[h];
+      run.b[i] = sigmoid(run.beta[i]);
+    }
+  }
+}
+
+template <uint32_t N>
 __global__ __launch_bounds__(kHead) void qk_norm_runs_kernel(DeltaBatch<N> b, uint32_t k_heads, uint32_t v_heads,
                                                              float eps) {
   const Q4xDeltaRun& run = b.r[blockIdx.z];
@@ -320,6 +428,131 @@ __global__ __launch_bounds__(2 * kHead / SPLIT) void delta_runs_kernel(DeltaBatc
   const Q4xDeltaRun& run = db.r[blockIdx.z];
   const uint32_t keep = run.n_tok < slots ? run.n_tok : slots;
   delta_body<SPLIT>(run.qkv, run.qk, run.g, run.b, run.n_tok, k_heads, v_heads, run.ring, slots, run.cur, keep, run.out);
+}
+
+// fused SPLIT=1 delta rule + gated RMS norm + optional x16 side output: eliminates intermediate ro buffer and
+// gated_norm_kernel launch while matching delta_body<1> + block_sum<128> gated_norm_kernel bit-for-bit
+template <uint32_t N, bool HAS_SIDE>
+__global__ __launch_bounds__(2 * kHead) void delta_norm_runs_kernel(DeltaNormBatch<N> db, uint32_t k_heads,
+                                                                    uint32_t v_heads, float eps, uint32_t slots,
+                                                                    const float* __restrict__ norm_w, Q4xX16 side) {
+  __shared__ float qs[2][kQkLds], ks[2][kQkLds], nlds[kHead];
+  const Q4xDeltaNormRun& run = db.r[blockIdx.z];
+  const uint32_t n_tok = run.n_tok, cur = run.cur, keep = n_tok < slots ? n_tok : slots;
+  const uint32_t h = blockIdx.x, j = threadIdx.x >> 1, half = threadIdx.x & 1, kg = h % k_heads;
+  const uint32_t r0 = half * kHalfRows, l0 = qk_at(r0);
+  const uint64_t ch = 2ull * k_heads * kHead + (uint64_t) v_heads * kHead, qkr = 2ull * k_heads * kHead;
+  const uint64_t slot = (uint64_t) v_heads * kHead * kHead, col = ((uint64_t) h * kHead + j) * kHead + r0;
+  float s[kHalfRows];
+#pragma unroll
+  for (int i = 0; i < kHalfRows; i++) s[i] = run.ring[cur * slot + col + i];
+  const float scale = 1.0f / sqrtf((float) kHead);
+  const float nw = !half ? norm_w[j] : 0.0f;
+  auto load = [&](uint32_t t, float* x, float* v, float* gg, float* bb) {
+    *x = run.qk[t * qkr + (uint64_t) (half ? k_heads + kg : kg) * kHead + j];
+    *v = run.qkv[t * ch + 2ull * k_heads * kHead + (uint64_t) h * kHead + j];
+    *gg = run.g[(uint64_t) t * v_heads + h], *bb = run.b[(uint64_t) t * v_heads + h];
+  };
+  float nx, nv, ng, nb;
+  load(0, &nx, &nv, &ng, &nb);
+  for (uint32_t t = 0; t < n_tok; t++) {
+    const int buf = t & 1;
+    (half ? ks : qs)[buf][qk_at(j)] = nx;
+    const float v = nv, decay = expf(ng), beta = nb;
+    if (t + 1 < n_tok) load(t + 1, &nx, &nv, &ng, &nb);
+    __syncthreads();
+    const float *qb = qs[buf] + l0, *kb = ks[buf] + l0;
+    float part = 0;
+#pragma unroll
+    for (int i = 0; i < kHalfRows; i++) s[i] *= decay, part += s[i] * kb[i];
+    const float other = __shfl_xor(part, 1);
+    const float dot = half ? other + part : part + other;
+    const float delta = (v - dot) * beta;
+    float po = 0;
+#pragma unroll
+    for (int i = 0; i < kHalfRows; i++) s[i] += kb[i] * delta, po += s[i] * qb[i];
+    const float oo = __shfl_xor(po, 1);
+    const float out_v = (po + oo) * scale;
+    if (!half) nlds[j] = out_v * out_v;
+    __syncthreads();
+    if (threadIdx.x < 64) nlds[threadIdx.x] += nlds[threadIdx.x + 64];
+    __syncthreads();
+    if (threadIdx.x < 32) {
+      float u = nlds[threadIdx.x] + nlds[threadIdx.x + 32];
+      u += __shfl_down(u, 16, 32);
+      u += __shfl_down(u, 8, 32);
+      u += __shfl_down(u, 4, 32);
+      u += __shfl_down(u, 2, 32);
+      u += __shfl_down(u, 1, 32);
+      if (threadIdx.x == 0) nlds[0] = u;
+    }
+    __syncthreads();
+    if (!half) {
+      const float r = 1.0f / sqrtf(nlds[0] / (float) kHead + eps);
+      const uint64_t at = ((uint64_t) t * v_heads + h) * kHead + j;
+      const float yv = out_v * r * nw * sigmoid(run.z[at]);
+      run.out[at] = yv;
+      if constexpr (HAS_SIDE)
+        mm::x16_put((_Float16*) side.x16, side.row0 + run.row0 + t, h * kHead + j, side.cols, yv, side.overflow);
+    }
+    if (t >= n_tok - keep) {
+      float* to = run.ring + (cur + 1 + t) % slots * slot + col;
+#pragma unroll
+      for (int i = 0; i < kHalfRows; i++) to[i] = s[i];
+    }
+  }
+}
+
+template <uint32_t N>
+bool launch_ssm_prep_n(const Q4xSsmPrepRun* runs, uint32_t m, uint32_t k_heads, uint32_t v_heads, const float* conv_w,
+                       const float* dt, const float* a, float eps, uint32_t slots, hipStream_t s) {
+  SsmPrepBatch<N> b{};
+  bool all_one = true;
+  for (uint32_t i = 0; i < m; i++) {
+    b.r[i] = runs[i];
+    if (b.r[i].n_tok != 1) all_one = false;
+  }
+  const dim3 g(2u * k_heads + v_heads, m);
+  if (all_one)
+    ssm_prep_runs_kernel<true, N><<<g, kHead, 0, s>>>(b, k_heads, v_heads, conv_w, dt, a, eps, slots);
+  else
+    ssm_prep_runs_kernel<false, N><<<g, kHead, 0, s>>>(b, k_heads, v_heads, conv_w, dt, a, eps, slots);
+  return ok();
+}
+
+template <uint32_t N>
+bool launch_delta_norm_n(const Q4xDeltaNormRun* runs, uint32_t m, uint32_t k_heads, uint32_t v_heads, float eps,
+                         uint32_t slots, bool skip_qk, const float* norm_w, Q4xX16 side, hipStream_t s) {
+  if (!skip_qk) {
+    DeltaBatch<N> b{};
+    uint32_t max_tok = 0;
+    for (uint32_t i = 0; i < m; i++) {
+      b.r[i] = {runs[i].qkv, runs[i].g, runs[i].b, runs[i].qk, runs[i].ring, runs[i].out, runs[i].n_tok, runs[i].cur};
+      if (runs[i].n_tok > max_tok) max_tok = runs[i].n_tok;
+    }
+    qk_norm_runs_kernel<N><<<dim3(2 * k_heads, launches::grid_y(max_tok), m), kHead, 0, s>>>(b, k_heads, v_heads, eps);
+    if (!ok()) return false;
+  }
+  if (norm_w) {
+    DeltaNormBatch<N> b{};
+    for (uint32_t i = 0; i < m; i++) b.r[i] = runs[i];
+    if (side.x16)
+      delta_norm_runs_kernel<N, true><<<dim3(v_heads, 1, m), 2 * kHead, 0, s>>>(b, k_heads, v_heads, eps, slots, norm_w,
+                                                                                side);
+    else
+      delta_norm_runs_kernel<N, false><<<dim3(v_heads, 1, m), 2 * kHead, 0, s>>>(b, k_heads, v_heads, eps, slots,
+                                                                                 norm_w, side);
+    return ok();
+  }
+  DeltaBatch<N> b{};
+  for (uint32_t i = 0; i < m; i++)
+    b.r[i] = {runs[i].qkv, runs[i].g, runs[i].b, runs[i].qk, runs[i].ring, runs[i].out, runs[i].n_tok, runs[i].cur};
+  if (m >= 4)
+    delta_runs_kernel<1, N><<<dim3(v_heads, 1, m), 2 * kHead, 0, s>>>(b, k_heads, v_heads, slots);
+  else
+    delta_runs_kernel<kDeltaSplit, N><<<dim3(v_heads, kDeltaSplit, m), 2 * kHead / kDeltaSplit, 0, s>>>(
+        b, k_heads, v_heads, slots);
+  return ok();
 }
 
 template <uint32_t N>
@@ -433,6 +666,53 @@ extern "C" bool q4x_ssm_gates(const float* alpha, const float* beta, const float
   if (!alpha || !beta || !dt || !a || !g || !b || !n_tok || !heads) return false;
   gates_kernel<<<grid((uint64_t) n_tok * heads), kThreads, 0, st(stream)>>>(alpha, beta, dt, a, n_tok, heads, g, b);
   return ok();
+}
+
+extern "C" bool q4x_ssm_prep_runs(const Q4xSsmPrepRun* runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads,
+                                  uint32_t dim, uint32_t taps, const float* conv_w, const float* dt, const float* a,
+                                  float eps, uint32_t slots, void* stream) {
+  if (!runs || !n_runs || !k_heads || !v_heads || v_heads % k_heads || dim != kHead || taps != 4 || !conv_w || !slots ||
+      ((dt != nullptr) != (a != nullptr)))
+    return false;
+  for (uint32_t i = 0; i < n_runs; i++) {
+    const Q4xSsmPrepRun& r = runs[i];
+    if (!r.x || !r.ring || !r.y || !r.qk || !r.n_tok || r.n_tok > kConvRun || r.cur >= slots) return false;
+    if (dt && (!r.alpha || !r.beta || !r.g || !r.b)) return false;
+  }
+  const hipStream_t s = st(stream);
+  for (uint32_t r0 = 0; r0 < n_runs; r0 += Q4X_SSM_RUNS_MAX) {
+    const uint32_t m = n_runs - r0 < Q4X_SSM_RUNS_MAX ? n_runs - r0 : Q4X_SSM_RUNS_MAX;
+    const bool ok_l = m == 1   ? launch_ssm_prep_n<1>(runs + r0, m, k_heads, v_heads, conv_w, dt, a, eps, slots, s)
+                      : m <= 8 ? launch_ssm_prep_n<8>(runs + r0, m, k_heads, v_heads, conv_w, dt, a, eps, slots, s)
+                               : launch_ssm_prep_n<Q4X_SSM_RUNS_MAX>(runs + r0, m, k_heads, v_heads, conv_w, dt, a, eps,
+                                                                     slots, s);
+    if (!ok_l) return false;
+  }
+  return true;
+}
+
+extern "C" bool q4x_delta_fused_runs(const Q4xDeltaNormRun* runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads,
+                                     uint32_t dim, float eps, uint32_t slots, bool skip_qk, const float* norm_w,
+                                     const Q4xX16* side, void* stream) {
+  if (!runs || !n_runs || !k_heads || !v_heads || v_heads % k_heads || dim != kHead || !slots) return false;
+  if (side && side->x16 && (!norm_w || side->cols != v_heads * kHead)) return false;
+  for (uint32_t i = 0; i < n_runs; i++) {
+    const Q4xDeltaNormRun& r = runs[i];
+    if (!r.qkv || !r.g || !r.b || !r.qk || !r.ring || !r.out || !r.n_tok || r.cur >= slots) return false;
+    if (norm_w && !r.z) return false;
+  }
+  const hipStream_t s = st(stream);
+  const Q4xX16 sd = side_of(side);
+  for (uint32_t r0 = 0; r0 < n_runs; r0 += Q4X_SSM_RUNS_MAX) {
+    const uint32_t m = n_runs - r0 < Q4X_SSM_RUNS_MAX ? n_runs - r0 : Q4X_SSM_RUNS_MAX;
+    const bool ok_l = m == 1 ? launch_delta_norm_n<1>(runs + r0, m, k_heads, v_heads, eps, slots, skip_qk, norm_w, sd, s)
+                      : m <= 8
+                          ? launch_delta_norm_n<8>(runs + r0, m, k_heads, v_heads, eps, slots, skip_qk, norm_w, sd, s)
+                          : launch_delta_norm_n<Q4X_SSM_RUNS_MAX>(runs + r0, m, k_heads, v_heads, eps, slots, skip_qk,
+                                                                  norm_w, sd, s);
+    if (!ok_l) return false;
+  }
+  return true;
 }
 
 static bool launch_delta_one(const Q4xDeltaRun& r, uint32_t k_heads, uint32_t v_heads, float eps, uint32_t slots,

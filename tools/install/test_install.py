@@ -72,7 +72,8 @@ class Manifest(unittest.TestCase):
         self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "qwen38-ud-iq3_xxs",
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
-                                           "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b"})  # 0.6.10: one Qwen context, 512K - no 1M pack
+                                           "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
+                                           "qwen4-35b-a3b-fp8"})  # 0.6.10: one Qwen context, 512K - no 1M pack
         v = m["packs"]["osmos1.7b"]  # 0.10.0: LFM3's, its LSA maps beside it; 0.17.1: v-r15 (Q8_0), 256K; 0.21.0: npu-lfm3
         self.assertEqual((v["shards"], v["lsa"], v["npu"]), (["osmos1.7b-q8_0"], "osmos1.7b-lsa", "npu-lfm3"))
         for nid in ("npu-ds", "npu-qwen", "npu-lfm3"):
@@ -107,7 +108,8 @@ class Manifest(unittest.TestCase):
                    "inkling-2-mini": (1.0, None, None),
                    "inkling-2-mini-liberated": (1.0, None, None), "inkling-2-mini-liberated-s": (1.0, None, None),
                    "minicpm5": (1.0, 0.95, None),  # (0.23.0: its card's thinking mode - the pack thinks by default)
-                   "qwen4-35b-a3b": (1.0, 0.95, 20)}  # (0.24.0: Qwen4 card thinking mode, streamed BF16 Engram, inline MTP)
+                   "qwen4-35b-a3b-q4": (1.0, 0.95, 20),  # (0.24.0; 0.25.1: renamed -q4, streamed BF16 Engram, inline MTP)
+                   "qwen4-35b-a3b-fp8": (1.0, 0.95, 20)}  # (0.25.1: lossless FP8_128 + BF16 + streamed BF16 Engram)
         for pid, (t, p, k) in release.items():
             st = m["packs"][pid]["settings"]
             self.assertEqual((st.get("temperature"), st.get("top_p"), st.get("top_k")), (t, p, k), pid)
@@ -123,15 +125,25 @@ class Manifest(unittest.TestCase):
             self.assertEqual((c["rig"]["efforts"], c["rig"]["effort"]), (["none", "high"], "high"), pid)  # on / off
         self.assertEqual((m["files"]["minicpm5-dspark"]["repo"], m["files"]["minicpm5-dspark"]["path"]),
                          ("openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF", "MiniCPM5-15B-A2.5B-DSpark.gguf"))
-        q4 = m["packs"]["qwen4-35b-a3b"]  # 0.24.0: UD-Q4_K_M shard 1 + streamed lossless BF16 Engram + inline MTP
+        q4_settings = {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": True,
+                       "preserve_thinking": True, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
+        q4 = m["packs"]["qwen4-35b-a3b-q4"]  # 0.24.0; 0.25.1: renamed -q4, UD-Q4_K_M + streamed BF16 Engram + inline MTP
         self.assertEqual((q4["shards"], q4["engram"], q4["table"], q4["drafter"], q4["drafter_kind"], q4["overlay"]),
                          (["qwen4-35b-q4km-1"], "qwen4-35b-engram-bf16", None, [], "inline", None))
-        self.assertEqual(q4["settings"], {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": True,
-                                          "preserve_thinking": True, "temperature": 1.0, "top_p": 0.95, "top_k": 20})
+        self.assertEqual(q4["settings"], q4_settings)
         self.assertEqual((q4["rig"]["efforts"], q4["rig"]["effort"], q4["rig"]["aliases"]),
-                         (["none", "low", "high", "xhigh"], "high", ["qwen4"]))
+                         (["none", "low", "high", "xhigh"], "high", ["qwen4-s", "qwen4-q4", "qwen4-35b-a3b"]))
         self.assertEqual({m["files"][f]["repo"] for f in q4["shards"] + [q4["engram"]]},
                          {"unsloth/Qwen4-35B-A3B-GGUF"})
+        self.assertEqual(manifest.pack_id(m, "qwen4-35b-a3b"), "qwen4-35b-a3b-q4")
+        q4f = m["packs"]["qwen4-35b-a3b-fp8"]  # 0.25.1: lossless FP8_128 + BF16 + streamed lossless BF16 Engram
+        self.assertEqual((q4f["shards"], q4f["engram"], q4f["table"], q4f["drafter"], q4f["drafter_kind"], q4f["overlay"]),
+                         (["qwen4-35b-fp8"], "qwen4-35b-engram-bf16", None, [], "inline", None))
+        self.assertEqual(q4f["settings"], q4_settings)
+        self.assertEqual((q4f["rig"]["efforts"], q4f["rig"]["effort"], q4f["rig"]["aliases"]),
+                         (["none", "low", "high", "xhigh"], "high", ["qwen4", "qwen4-fp8"]))
+        self.assertEqual(m["files"]["qwen4-35b-fp8"]["repo"], "mrsirg97-rgb/Qwen4-35B-A3B-FP8-GGUF")
+        self.assertEqual(m["files"][q4f["engram"]]["repo"], "unsloth/Qwen4-35B-A3B-GGUF")
         h = m["packs"]["hy4-flash"]  # 0.11.0: AngelSlim's Q3_K (the Engram table its shard 2), Tencent's own DFly2
         self.assertEqual((h["drafter"], h["drafter_kind"], h["table"]), (["hy4-dfly2"], "dfly", None))
         self.assertEqual({m["files"][f]["repo"] for f in h["shards"]}, {"AngelSlim/Hy4-flash-GGUF"})
@@ -1423,7 +1435,8 @@ class Rig(unittest.TestCase):
                        "osmos-evo-hy4": "hy4-flash-evo", "hy4-flash": "hy4-flash", "inkling-2-mini": "inkling-2-mini",
                        "inkling-2-mini-liberated": "inkling-2-mini-liberated",
                        "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s",
-                       "minicpm5": "minicpm5", "qwen4-35b-a3b": "qwen4-35b-a3b"})
+                       "minicpm5": "minicpm5", "qwen4-35b-a3b-q4": "qwen4-35b-a3b-q4",
+                       "qwen4-35b-a3b-fp8": "qwen4-35b-a3b-fp8"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'
 
@@ -1457,6 +1470,47 @@ class Rig(unittest.TestCase):
             self.assertEqual((row["port"], "deepseek-1017-evo-a" in row["aliases"]), (8097, True))
             with open(os.path.join(home, "settings.json")) as f:
                 self.assertEqual(json.load(f), {"model": "deepseek-1017-evo"})
+
+    def test_qwen4_rename_migrates_and_frees_alias(self):  # 0.25.1: qwen4-35b-a3b -> -q4; fp8 owns "qwen4"
+        with tempfile.TemporaryDirectory() as home:
+            q4 = self.PACKS["qwen4-35b-a3b-q4"]["rig"]
+            fp8 = self.PACKS["qwen4-35b-a3b-fp8"]["rig"]
+            old = {"id": "qwen4-35b-a3b", "window": 1048576, "maxTokens": 131072, "reserve": 131072,
+                   "keepRecent": 262144, "command": "/old/osmos-api --config /m/q4.json --port ${PORT}",
+                   "port": 8096, "aliases": ["qwen4"]}
+            put(os.path.join(home, "models.json"), json.dumps([old]).encode())
+            put(os.path.join(home, "settings.json"), json.dumps({"model": "qwen4-35b-a3b"}).encode())
+            cfg_q4 = dict(self.CFG, pack="qwen4-35b-a3b-q4", max_context=1048576)
+            row_q4 = rig.register(home, cfg_q4, "/b/osmos-api", "/m/q4.json", default=False, row=q4)
+            self.assertEqual((row_q4["id"], row_q4["port"]), ("qwen4-35b-a3b-q4", 8096))
+            self.assertEqual(row_q4["aliases"], ["qwen4-s", "qwen4-q4", "qwen4-35b-a3b"])
+            with open(os.path.join(home, "settings.json")) as f:
+                self.assertEqual(json.load(f), {"model": "qwen4-35b-a3b-q4"})
+            cfg_fp8 = dict(self.CFG, pack="qwen4-35b-a3b-fp8", max_context=1048576)
+            row_fp8 = rig.register(home, cfg_fp8, "/b/osmos-api", "/m/fp8.json", default=False, row=fp8)
+            self.assertEqual((row_fp8["id"], row_fp8["aliases"]), ("qwen4-35b-a3b-fp8", ["qwen4", "qwen4-fp8"]))
+            self.assertNotEqual(row_fp8["port"], row_q4["port"])
+            with open(os.path.join(home, "models.json")) as f:
+                rows = json.load(f)
+            self.assertEqual([r["id"] for r in rows], ["qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"])
+            all_aliases = [a for r in rows for a in r["aliases"]]
+            self.assertEqual(len(all_aliases), len(set(all_aliases)))
+
+    def test_new_row_takes_its_aliases_from_other_rows(self):  # fp8 registered while the old qwen4 row holds "qwen4"
+        with tempfile.TemporaryDirectory() as home:
+            fp8 = self.PACKS["qwen4-35b-a3b-fp8"]["rig"]
+            old = {"id": "qwen4-35b-a3b", "window": 1048576, "maxTokens": 131072, "reserve": 131072,
+                   "keepRecent": 262144, "command": "/old/osmos-api --config /m/q4.json --port ${PORT}",
+                   "port": 8096, "aliases": ["qwen4", "keep-me"]}
+            put(os.path.join(home, "models.json"), json.dumps([old]).encode())
+            cfg_fp8 = dict(self.CFG, pack="qwen4-35b-a3b-fp8", max_context=1048576)
+            rig.register(home, cfg_fp8, "/b/osmos-api", "/m/fp8.json", default=False, row=fp8)
+            with open(os.path.join(home, "models.json")) as f:
+                rows = {r["id"]: r for r in json.load(f)}
+            self.assertEqual(sorted(rows), ["qwen4-35b-a3b", "qwen4-35b-a3b-fp8"])
+            self.assertEqual(rows["qwen4-35b-a3b"]["aliases"], ["keep-me"])
+            self.assertEqual(rows["qwen4-35b-a3b"]["command"], old["command"])
+            self.assertEqual(rows["qwen4-35b-a3b-fp8"]["aliases"], ["qwen4", "qwen4-fp8"])
 
     def test_a_default_not_ours_kept(self):              # not asked, not the old row: settings.json untouched
         with tempfile.TemporaryDirectory() as home:

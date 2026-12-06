@@ -343,6 +343,9 @@ extern "C" bool q4x_hc_norm_inject_t(float* h, const float* out, const float* in
   if (winj_type == quant::kF32)
     return hc_norm_inject_launch<quant::kF32>(h, out, inject, n_tok, hc, dim, inject_scale, w, eps, xn, side, winj, inj,
                                               combine, stream);
+  if (winj_type == quant::kBF16)
+    return hc_norm_inject_launch<quant::kBF16>(h, out, inject, n_tok, hc, dim, inject_scale, w, eps, xn, side, winj,
+                                               inj, combine, stream);
   if (winj_type == quant::kQ8_0 && dim % quant::Block<quant::kQ8_0>::values == 0)
     return hc_norm_inject_launch<quant::kQ8_0>(h, out, inject, n_tok, hc, dim, inject_scale, w, eps, xn, side, winj,
                                                inj, combine, stream);

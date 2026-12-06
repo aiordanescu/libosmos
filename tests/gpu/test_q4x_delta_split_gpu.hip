@@ -117,6 +117,70 @@ static void run(uint32_t n, uint32_t slots) {
   for (float* p : {qkv, g, b, ring0, ra, rb, qk, oa, ob}) CHECK(hipFree(p) == hipSuccess);
 }
 
+// verify q4x_delta_fused_runs (skip_qk + fused gated_norm + x16 side) bit-exact vs q4x_delta_runs + q4x_gated_norm
+static void run_fused(uint32_t n_runs, const uint32_t* n_toks, uint32_t kh, uint32_t vh, uint32_t slots,
+                      bool skip_qk, bool with_norm, bool with_side) {
+  const uint64_t ch = 2ull * kh * kHead + (uint64_t) vh * kHead, in = (uint64_t) vh * kHead;
+  const uint64_t state = (uint64_t) vh * kHead * kHead, qk_ch = 2ull * kh * kHead;
+  uint32_t tot = 0;
+  for (uint32_t r = 0; r < n_runs; r++) tot += n_toks[r];
+  float *qkv = dev(tot * ch, 1.0f), *g = dev((size_t) tot * vh, 0.5f, -0.6f), *b = dev((size_t) tot * vh, 0.5f, 0.5f);
+  float *z = dev(tot * in, 2.0f), *nw = dev(kHead, 1.5f);
+  float *qk = nullptr, *ro_ref = nullptr, *fo_ref = nullptr, *fo_got = nullptr;
+  CHECK(hipMalloc(&qk, tot * qk_ch * 4) == hipSuccess);
+  CHECK(hipMalloc(&ro_ref, tot * in * 4) == hipSuccess && hipMalloc(&fo_ref, tot * in * 4) == hipSuccess &&
+        hipMalloc(&fo_got, tot * in * 4) == hipSuccess);
+  const size_t sx = (size_t) ((tot + 15) / 16) * 16 * in * 2;
+  void *x16_ref = nullptr, *x16_got = nullptr;
+  int32_t *ov_ref = nullptr, *ov_got = nullptr;
+  CHECK(hipMalloc(&x16_ref, sx) == hipSuccess && hipMalloc(&x16_got, sx) == hipSuccess);
+  CHECK(hipMemset(x16_ref, 0x5A, sx) == hipSuccess && hipMemset(x16_got, 0x5A, sx) == hipSuccess);
+  CHECK(hipMalloc(&ov_ref, 4) == hipSuccess && hipMalloc(&ov_got, 4) == hipSuccess);
+  CHECK(hipMemset(ov_ref, 0, 4) == hipSuccess && hipMemset(ov_got, 0, 4) == hipSuccess);
+
+  std::vector<float*> ra(n_runs), rb(n_runs);
+  std::vector<Q4xDeltaRun> dr(n_runs);
+  std::vector<Q4xDeltaNormRun> fr(n_runs);
+  uint32_t t0 = 0;
+  for (uint32_t r = 0; r < n_runs; r++) {
+    float* r0 = dev(slots * state, 0.1f);
+    ra[r] = r0;
+    CHECK(hipMalloc(&rb[r], slots * state * 4) == hipSuccess &&
+          hipMemcpy(rb[r], r0, slots * state * 4, hipMemcpyDeviceToDevice) == hipSuccess);
+    const uint32_t cur = (r * 3) % slots;
+    dr[r] = {qkv + t0 * ch, g + (size_t) t0 * vh, b + (size_t) t0 * vh, qk + t0 * qk_ch, ra[r], ro_ref + t0 * in,
+             n_toks[r], cur};
+    fr[r] = {qkv + t0 * ch, g + (size_t) t0 * vh, b + (size_t) t0 * vh, with_norm ? z + t0 * in : nullptr,
+             qk + t0 * qk_ch, rb[r], fo_got + t0 * in, n_toks[r], cur, t0};
+    t0 += n_toks[r];
+  }
+  const float eps = 1e-6f;
+  const Q4xX16 sd_ref = {x16_ref, ov_ref, (uint32_t) in, 0}, sd_got = {x16_got, ov_got, (uint32_t) in, 0};
+  CHECK(q4x_delta_runs(dr.data(), n_runs, kh, vh, kHead, eps, slots, nullptr));
+  if (with_norm) CHECK(q4x_gated_norm(ro_ref, nw, z, tot, vh, kHead, eps, fo_ref, with_side ? &sd_ref : nullptr, nullptr));
+  CHECK(q4x_delta_fused_runs(fr.data(), n_runs, kh, vh, kHead, eps, slots, skip_qk, with_norm ? nw : nullptr,
+                             (with_norm && with_side) ? &sd_got : nullptr, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  CHECK(bytes(fo_got, tot * in) == bytes(with_norm ? fo_ref : ro_ref, tot * in));
+  for (uint32_t r = 0; r < n_runs; r++) {
+    CHECK(bytes(rb[r], slots * state) == bytes(ra[r], slots * state));
+    CHECK(hipFree(ra[r]) == hipSuccess && hipFree(rb[r]) == hipSuccess);
+  }
+  if (with_norm && with_side) {
+    std::vector<uint8_t> hr(sx), hg(sx);
+    CHECK(hipMemcpy(hr.data(), x16_ref, sx, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hg.data(), x16_got, sx, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hr == hg);
+    int32_t or_ = 0, og_ = 0;
+    CHECK(hipMemcpy(&or_, ov_ref, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(&og_, ov_got, 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(or_ == og_);
+  }
+  for (float* p : {qkv, g, b, z, nw, qk, ro_ref, fo_ref, fo_got}) CHECK(hipFree(p) == hipSuccess);
+  CHECK(hipFree(x16_ref) == hipSuccess && hipFree(x16_got) == hipSuccess && hipFree(ov_ref) == hipSuccess &&
+        hipFree(ov_got) == hipSuccess);
+}
+
 int main() {
   std::printf("[test_q4x_delta_split_gpu] start\n");
   int ndev = 0;
@@ -128,6 +192,19 @@ int main() {
   run(5, 4);     // a decode's verify: the ring's slots for each token
   run(37, 4);
   run(2048, 1);  // a prompt's step
+  {
+    const uint32_t t1[] = {1};
+    const uint32_t t4[] = {4};
+    const uint32_t t8_1[] = {1, 1, 1, 1, 1, 1, 1, 1};
+    const uint32_t t8_mix[] = {1, 4, 2, 5, 1, 4, 3, 4};
+    run_fused(1, t1, 16, 32, 10, true, true, true);
+    run_fused(1, t4, 16, 32, 10, true, true, true);
+    run_fused(1, t4, 16, 32, 10, true, false, false);
+    run_fused(8, t8_1, 16, 32, 10, true, true, true);
+    run_fused(8, t8_mix, 16, 32, 10, true, true, true);
+    run_fused(8, t8_mix, 16, 48, 4, false, true, false);
+    std::printf("  delta_fused_runs: skip_qk + fused gated_norm + x16 side (1..8 runs): bit-exact\n");
+  }
   std::printf("[test_q4x_delta_split_gpu] ok\n");
   return 0;
 }

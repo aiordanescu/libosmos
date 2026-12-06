@@ -61,6 +61,9 @@ bool mm_x16_heads(const float *x, uint32_t xs, uint32_t n, uint32_t heads, uint3
 bool mm_group(uint32_t type, const void *const *w, const int32_t *cnt, uint32_t n_mat, uint32_t max_cnt, uint32_t rows,
               uint32_t cols, const void *x16, const uint32_t *xoff, uint32_t xts, float *y, const uint32_t *yoff,
               uint32_t ys, void *stream);
+bool mm_group_pair(uint32_t type, const void *const *w0, const void *const *w1, const int32_t *cnt, uint32_t n_mat,
+                   uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff, uint32_t xts,
+                   float *y0, float *y1, const uint32_t *yoff, uint32_t ys, void *stream);
 /* one role's experts (entries sorted by ascending h_cnt): one mm_group launch per run of equal mm_col_tiles */
 static inline bool mm_group_runs(uint32_t type, const void *const *w, const int32_t *h_cnt, const int32_t *cnt,
                                  uint32_t ne, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xo,
@@ -88,8 +91,25 @@ static inline bool mm_group_tile_runs(uint32_t type, const void *const *ptr, con
     if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
     {
       const uint32_t at = first[r];
-      ok = mm_group(type, ptr + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16, xo + at, cols, y,
-                    yo + at, rows, stream);
+      ok = mm_group(type, ptr + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16, xo ? xo + at : NULL,
+                    cols, y, yo + at, rows, stream);
+    }
+  return ok;
+}
+/* pair of same-type roles (gate and up) over fixed tile runs: uses mm_group_pair for CT=1 runs when eligible */
+static inline bool mm_group_tile_runs_pair(uint32_t type, const void *const *p0, const void *const *p1,
+                                           const int32_t *cnt, const uint32_t *first, const uint32_t *count,
+                                           uint32_t n_runs, uint32_t limit, uint32_t rows, uint32_t cols,
+                                           const void *x16, const uint32_t *xo, float *y0, float *y1,
+                                           const uint32_t *yo, void *stream)
+{
+  bool ok = true;
+  for (uint32_t r = 0; ok && r < n_runs; r++)
+    if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
+    {
+      const uint32_t at = first[r];
+      ok = mm_group_pair(type, p0 + at, p1 + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+                         xo ? xo + at : NULL, cols, y0, y1, yo + at, rows, stream);
     }
   return ok;
 }
@@ -242,5 +262,5 @@ mm_group
   bits - but for Q6_K under 2,048 columns (mm_run's short shape, 64-value slabs; mm_group's its tuned 128: another K
   split, other bits). a token's bits its own either way.
   false for cols not a multiple of 128 (mm_fits takes some: Q8_0 at 320, Q6_K at 1,344 - mm_run then, not this).
-  `w`, `cnt`, `xoff`, `yoff` on the device.
+  `w`, `cnt`, `xoff`, `yoff` on the device; `xoff` NULL: every matrix's x16 from x16 itself (offsets 0).
 */

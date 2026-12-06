@@ -100,7 +100,11 @@ def register(home, cfg, api, cfg_path, default, row):
            "aliases": list(row["aliases"]), "stopGrace": STOP_GRACE, "places": 1}
     prev = next((r for r in rows if r.get("id") == rid), None) or next((r for r in rows if r.get("id") in olds), {})
     out = {**{k: v for k, v in prev.items() if k not in out and k != "id"}, **out}  # 0.9.2: a row's other keys kept
-    rows = [r for r in rows if r.get("id") != rid and r.get("id") not in olds] + [out]
+    # 0.25.1: a name this row answers to taken from every other row (a renamed pack's old row keeps its id, not the
+    # alias a new pack now owns - two rows on one name would leave rig to pick)
+    names = {rid, *out["aliases"]}
+    rows = [{**r, "aliases": [a for a in r["aliases"] if a not in names]} if r.get("aliases") else r
+            for r in rows if r.get("id") != rid and r.get("id") not in olds] + [out]
     _write(mpath, rows)
     if not default and os.path.exists(spath):  # a default left on the old row: moved with it (rig would find none)
         settings = _read(spath, {})
