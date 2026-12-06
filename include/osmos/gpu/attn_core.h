@@ -68,8 +68,13 @@ typedef enum AttnBlock
   ATTN_BLOCK_HEADS,
   ATTN_BLOCK_DRAFT, /* a drafter's block: its queries against the ring's context (from keys.key0 to the block, a
                        position's row position % slots) and the block's own keys (keys.own_k / own_v, F32), not causal;
-                       the ring's rows its family's kernel: f16 Inkling's MTP, F32 Qwen's DFlash */
+                       the ring's rows its family's kernel: f16 Inkling's MTP, F32 Qwen's DFlash; a group of
+                       ATTN_DRAFT_G16 over an unpaged ring of either, DSpark's */
 } AttnBlock;
+
+/* a drafter block's query heads a KV head that takes DSpark's GQA-16 kernel (heads of 128, an unpaged ring, f16 or F32)
+   whatever the ring's rows: a family's other drafters (Inkling's MTP) refuse this group */
+#define ATTN_DRAFT_G16 16
 
 /* what one gate value scales: none, a head's values, a value */
 typedef enum AttnGate

@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "gguf_meta.h"
+#include "osmos/gpu/attn_core.h"
 #include "osmos/ink2/mtp.h"
 #include "osmos/model/qtype.h"
 #include "osmos/err.h"
@@ -69,6 +70,8 @@ Ink2Mtp *ink2_mtp_create(const Gguf *g, const Ink2Weights *target, char err[OSMO
     ok = osmos_fail(err, "the drafter: %s: %s", ARCH ".embedding_length", "not the target's width");
   else if (heads_dim != INK2_MTP_HEAD || m->n_heads % m->n_kv_heads)
     ok = osmos_fail(err, "the drafter: %s: %s", ARCH ".attention.key_length", "heads not of 128 (the kernels'), or not a KV heads' multiple");
+  else if (m->n_heads / m->n_kv_heads == ATTN_DRAFT_G16)
+    ok = osmos_fail(err, "the drafter: %s: %s", ARCH ".attention.head_count_kv", "a group of 16 heads a KV head (DSpark's attention's, not the MTP's)");
   else if (m->block * (m->n_heads / m->n_kv_heads) > INK2_MTP_ATTN_ROWS)
     ok = osmos_fail(err, "the drafter: %s: %s", ARCH ".block_size", "a block's queries times a KV head's heads past the attention's 48 rows");
   else if (m->rank != INK2_MTP_RANK)

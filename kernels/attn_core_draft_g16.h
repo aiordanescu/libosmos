@@ -228,14 +228,14 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     if (!n_mrg) return true;
     float* ml = scratch;
     float* po = scratch + used_chunks * d.heads * 2;
-    bool rp;
-    if (f16)
+    bool rp = true;  // a batch of x16 pad rows alone (their merges write zeros): no parts to launch
+    if (n_grp && f16)
       rp = n_grp <= 8
                ? launch_parts<8, true>(grps, n_grp, max_nc, d.heads, d.kv_heads, d.slots, d.window, scale, ml, po,
                                        stream)
                : launch_parts<kGrpBatch, true>(grps, n_grp, max_nc, d.heads, d.kv_heads, d.slots, d.window, scale, ml,
                                                po, stream);
-    else
+    else if (n_grp)
       rp = n_grp <= 8
                ? launch_parts<8, false>(grps, n_grp, max_nc, d.heads, d.kv_heads, d.slots, d.window, scale, ml, po,
                                         stream)

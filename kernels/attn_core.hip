@@ -260,8 +260,9 @@ bool latent_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
 bool is_df16(const AttnCoreDesc& d) {
   return d.block == ATTN_BLOCK_DRAFT && (d.k_rows == ATTN_ROWS_F32 || d.k_rows == ATTN_ROWS_F16) &&
          d.v_rows == d.k_rows && d.dk == Q4X_DF_HEAD && d.kv_heads &&
-         d.heads / d.kv_heads == (uint32_t) attn_df16::kTile && d.slots >= attn_df16::kStep && !d.page_size;
+         d.heads / d.kv_heads == (uint32_t) ATTN_DRAFT_G16 && d.slots >= attn_df16::kStep && !d.page_size;
 }
+static_assert(ATTN_DRAFT_G16 == attn_df16::kTile, "DSpark's group the GQA-16 kernel's tile");
 
 // a drafter's block desc (Inkling's MTP: an f16 ring or paged pool; Qwen's DFlash: an F32 ring): its refusal, or nullptr
 const char* draft_bad(const AttnCoreDesc& d) {
