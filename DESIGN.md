@@ -8661,7 +8661,109 @@ a cross-layer score (router mass or measured loss, not raw counts); the other fa
 against its own bar; the README's `osmos-evo-1017` prefill row is a cold first request's (its footnote's steady state
 629-634 tok/s at 16K-64K), not this table's method.
 
-### unreleased: the R5-A loop - DeepSeek-V4.1-Flash-1017 looped (design, 2026-12-02)
+### unreleased: the recur module - recurrent-depth ("looped") adapters (design, 2026-12-06)
+
+the operator's, with the maintainer's ask on #93: #93's `--loop` ran one adapter (R5-A) on one family (DeepSeek) inside
+`src/ds4`; a looped adapter is a tuning any model can gain, and three formats are published (R5-A for DeepSeek-V4.1,
+alesha-v3 and Loop4-HC v3.0 for Qwen4-35B-A3B and Qwen3.8-Flash-Next). so a core module, opt-in, with DeepSeek moved
+onto it first and no bit of its output moved; the q4x family is the next (its own change). libosmos already runs a
+native looped model (Inkling-2-Mini, "0.12.0") with the same slot formula, so the shape is the tree's own.
+
+**the name**: `recur` ("recurrent-depth adapters"): `osmos.loop`, `x-osmos-loop` and `osmos_loop_stuck_total` are
+osmos-api's repetition detector, and "depth" is context depth everywhere here. user docs say "looped" beside it.
+
+**one description, per-format loaders** (`osmos/recur/spec.h`): adapter authors publish in their own formats and keep
+doing so, so nothing is re-exported: each format has a loader that fills one `RecurSpec` - the core, the passes it was
+trained for, its bridges (a kind, the layer it runs at, before or after it, its per-pass parts), its LoRAs (a layer, the
+family's site, rank, groups, scale, core or coda), LoopCD's defaults, the files its identity hashes - and everything
+after the loader sees the spec alone. the format is told by a fixed rule list (a directory with loop.json: R5-A; a
+safetensors checkpoint whose sidecar says `"version": 3`: alesha-v3, `"loop4-hc-..."`: Loop4-HC - both named and
+refused until their loaders land); anything else is refused with the rules in the error. **every key allowlisted**:
+each key of a format's files is used, checked against the model, or listed as informational with why it is safe to
+skip (R5-A's `entry`, `*_sha256`, `source`, `zero_gates`; adapter_config.json's trainer notes); any other is refused by
+name (`loop.json: zero_gate: not a key this build reads (format sushi-dsv41-loop-v1)`) - #93 read the keys it knew
+and ignored the rest. every tensor gets one role, every role is filled once, shapes come from the model's sites.
+
+**the family's side** (`RecurModel`, `RecurSite`): the sites it can adapt under canonical names (DeepSeek's eight:
+`attn.q_a`, `attn.kv`, `attn.q_b`, `attn.o_a` in o_groups groups, `attn.o_b`, `shexp.gate`, `shexp.up`, `shexp.down`),
+their shapes from its geometry, rows in a fused output and a row layout where it has them (Qwen's), and its rule for
+a repeatable core (DeepSeek: #93's - no KV source, Engram or compressed KV from inside the core, the candidate blocks'
+source and the decoder skip's first layer before it). R5-A's loader maps its target names (`wq_a`, ..., `shexp_w2`)
+onto those sites.
+
+**the schedule** (`osmos/recur/schedule.h`): #93's visit order and slots, model-free - pass 0 to the core's end, the
+core again a pass at a time, the coda; a visit's slot its layer's on pass 0, else n_layers + (pass - 1) core + layer -
+core_start (Inkling-2-Mini's `n_layers + (passes - 1) core`). each visit carries what the module does around it:
+`RECUR_IN_ENTRY` / `_MIXER` / `_CD` before the layer, `RECUR_OUT_ANCHOR` / `_CD_REF` / `_EXIT` / `_MIXER` after, whether
+its LoRAs are on, whether h changes across its end (`edge`: nothing fused across). `test_recur_schedule` checks every
+core of every model to 24 layers, DeepSeek's 40 and 64, at T 2 .. 8, against #93's `ds4_loop_visit` / `ds4_loop_slot`.
+
+**the runtime and the hooks** (`osmos/recur/recur.h`): `recur_make` reads and checks the adapter, and at T >= 2 puts
+it on the GPU through the build's ledger (F32: each LoRA a site of a layer, the bridges' parts, the sub-batches'
+anchors with the family's aux state beside them, LoopCD's reference) - before the experts, which take what is left; at
+T = 1 it drops it (no module, the family's stock layers). a family's forward iterates `recur_schedule_of` in place of
+its layers, indexes per-sequence state by the visit's slot, calls `recur_in` before a visit's input and `recur_out`
+after its output, `recur_lora` after each adapted projection (`recur_lora_on` tells a fused fast path to step aside),
+and folds `recur_identity` into its own. `RecurHooks.flush` makes h whole before a bridge reads it (Qwen's pending MoE
+output; DeepSeek has none: its fusion is off at edges); `RecurRows.prompt_row` is Prompt-Split's per-row flag (unused
+by R5-A).
+
+**the kernels** (`osmos/gpu/recur_ops.h`, `kernels/recur.hip`): #93's three, renamed, the same code -
+`recur_lora_add` (any power-of-two rank to 256, F32 rows or mm.h's tiled x16, groups), `recur_entry_r5a`, `recur_cd`.
+`src/recur/ref.c` is each on the CPU in its kernel's summation order: `recur_lora_add` and `recur_cd` are the C
+reference's bits on the GPU; the entry is within rel L2 6e-9 of it (its `tanhf` each library's, its output's
+cancellation aside), on the adapter's own weights (`test_recur_ops_gpu`).
+
+**DeepSeek on it**: `hip_ds4_recur.c` holds the forward's side - the visit (`f->next`, `f->ring` the slot, `f->visit`),
+the entry's f_pre mix as the anchor's aux, the probes. #93's forward edits stay as they were (the visits loop, the next
+layer for the guess and the read ahead, the window ring, no fused hc dot at a pass's last core layer). the module's
+GPU bytes count in the forward's fixed part (`built()`), as #93's did in its own records, so the experts' room is
+the same; its identity is #93's hash in #93's order.
+
+**guarantees, and how each is held**: opt-in; no adapter, or T = 1, is the stock forward's launches (no module made)
+and identity (`test_recur_ds4_golden`: T = 1's lines and identity the stock config's); a malformed adapter is refused
+by name (`test_recur_r5a`); a row's bits are its own whatever it is batched with (every kernel sums a row in a fixed
+order: `test_recur_ops_gpu`'s alone / batched cases; the golden's 1, 4 and 8 streams); #93's output is unchanged
+(`test_recur_ds4_golden`, below). a drafter beside an adapter stays refused, as in #93 (its taps are a layer's one
+visit).
+
+**#93's outputs, written down before the move** (`tests/gpu/test_recur_ds4_golden.hip`): on #93 rebased onto 0.25.2,
+before any of this, greedy ids and every step's logits hashed for the stock forward, T = 1 with v41-000060, T = 2, T =
+3 with LoopCD 0.3 (prev and first): eight short prompts alone, four and eight batched, a 5,066-token prompt read in
+chunks of 4096 and of 1500, a state saved and loaded into another sequence, a mark loaded back, a held second turn -
+125 lines (`~/osmos-oracle/recur-ds4-golden/golden.txt`). in the run that wrote them T = 1 was the stock config's
+every line and identity, and one, four and eight streams the same bits a prompt, at every config. on the module's
+build every line is the same (`test_recur_ds4_golden`: 125 of 125, identities included), and so is the server's side
+(osmos-serve, greedy: the four configs' ids at one and four lanes, a turn after its conversation was set aside to a
+slot and taken back the ids of one held in a lane, a drafter beside the adapter refused by name). the move found one
+bug of its own before it landed: the runtime recorded two locals' addresses as a LoRA's buffers, so a looped
+engine's teardown freed the wrong pointers and the next build failed - `test_engine_ledger_gpu` now builds
+osmos-evo-1017 with the adapter at T = 2 and checks every byte given back.
+
+**speed** (quick, not by the measuring protocol: osmos-serve greedy, one stream, `--budget auto`, one process a config
+after a warm-up, 3 runs of 256 decoded tokens and of a ~5K-token prompt read cold; the box's platform profile as it
+was, `performance`; a small osmos-serve driver, not in the tree):
+
+| | decode tok/s (min .. max) | prompt tok/s | decode vs stock |
+|---|---|---|---|
+| stock | 17.0 (16.6 .. 17.4) | 528 | 1 |
+| T = 2, v41-000060 | 12.1 (11.9 .. 12.4) | 344 | 0.71x |
+| T = 3, v41-000060 | 9.0 (8.6 .. 9.1) | 238 | 0.53x |
+
+the reads alone would give 40/52 = 0.77x and 40/64 = 0.63x; the rest is the entry, the LoRAs and the experts' reads
+of the core's layers again (their membrane hits the same). #93 measured 12.4 at T = 2 against 19.6 stock on its own
+build and budget (0.63x); not the same run, so not compared further.
+
+**not in this change**: alesha-v3 and Loop4-HC (their loaders, kernels and the q4x family's hooks: slots for its
+DeltaNet states and paged KV slabs, fused rows, the GDN value-head order, Prompt-Split), per-request passes (needs row
+compaction and mode-tagged cache keys), a drafter beside an adapter, an installer-written `recur.json` naming the
+format (one format here: the rule list is enough), the membrane's "wanted again n_layers visits on" guess counted in
+visits.
+
+#### R5-A on DeepSeek-V4.1-Flash-1017: #93's loop, the module's first (design, 2026-12-02)
+
+(the options here were #93's `--loop` names before the module took them over: `--recur`, `--recur-passes`, `--recur-cd`,
+`--recur-cd-ref`, osmos.json's `recur`; the files named are the module's now.)
 
 the operator's: sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
 (R5-A, a recurrent-depth adapter of the stock model) served by the DeepSeek family, its math jasontitus's
@@ -8669,7 +8771,7 @@ the operator's: sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://huggingfa
 `plugin.py` - the vLLM plugin this follows, op for op). nothing of the model changes; the adapter is ~126 MB of F32
 (v41-000060, the default; an r5a checkpoint ~141 MB).
 
-**the schedule** (`ds4_loop_visit`, `fwd_visit`): the prelude (layers 0-23) once, the core (24-35) T times, the coda
+**the schedule** (`recur_schedule`, `fwd_visit`): the prelude (layers 0-23) once, the core (24-35) T times, the coda
 (36-39) - n_layers + (T - 1) x 12 visits, every sub-batch through a visit before the next, as through a layer.
 
 - pass 0 is the stock core. before pass p >= 1, the **WorkspaceEntry** mixes the 4 streams with the anchor (the
@@ -8677,21 +8779,21 @@ the operator's: sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://huggingfa
   rms(a) / rms(s/rms s)`, eps 1e-6), its slot `min(p, trained - 1)`; zero gates the anchor itself (copied, the
   reference's short circuit). every pass enters layer 24 with the anchor's pre mix (layer 23's FFN pre), the coda with
   the last pass's.
-- a pass p >= 1's core layer has its own window ring (`ds4_loop_slot`: n_layers + (p - 1) 12 + l - 24) - the
+- a pass p >= 1's core layer has its own window ring (the schedule's slot: n_layers + (p - 1) 12 + l - 24) - the
   reference's per-pass 128-token SWA caches; a sequence keeps n_layers + (T - 1) 12 rings, saved, marked and loaded
-  with the rest. the core reads the prelude's compressed KV and indexer keys (layer 20's: `loop.h` refuses a core
+  with the rest. the core reads the prelude's compressed KV and indexer keys (layer 20's: `ds4_recur.c` refuses a core
   layer that is a KV source, Engram's, or reads a source in or past the core) and writes nothing else.
 - index-source layers 24, 28, 32 run their indexer again on each pass, on the pass's adapted latent (the reference's
   "refined qr") - nothing to add: `select_rows` runs at each visit of an index source.
-- **LoRA** (rank 16, scale alpha / rank 2.0, F32: `ds4_lora_add`) at 8 sites: wq_a and wkv onto their outputs before
+- **LoRA** (rank 16, scale alpha / rank 2.0, F32: `recur_lora_add`) at 8 sites: wq_a and wkv onto their outputs before
   the norms (input attn_x), wq_b onto the heads' queries before RoPE (input the normed latent), wo_a a group at a time
   onto its o_lora (input wo_a's own x16), wo_b onto the attention's output, the shared expert's w1 / w3 before the
   SwiGLU and w2 onto its output (input the SwiGLU's). on core layers for p >= 1, on the coda when T > 1 - the coda
   layers the adapter's `coda` lists: 36-39 in the r5a checkpoints, 36-37 in v41-000060, whose layers 38-39 are the
   stock ones (the author's change for a reasoning that closes; measured below).
-- **LoopCD-Hidden** (`--loop-cd omega`, 0 off): `pushed = f + omega (f - r)`, `out = pushed rms(f) / rms(pushed)` on
+- **LoopCD-Hidden** (`--recur-cd omega`, 0 off): `pushed = f + omega (f - r)`, `out = pushed rms(f) / rms(pushed)` on
   the streams before layer 36, r the streams after pass T - 2 (`prev`) or pass 0 (`first`). T >= 2 alone.
-- **T = 1 is the stock forward**: the adapter read and checked, then dropped - `f->loop` NULL, `n_visits = n_rings =
+- **T = 1 is the stock forward**: the adapter read and checked, then dropped - `f->recur` NULL, `n_visits = n_rings =
   n_layers`, `fwd_visit(v)` = layer v, ring v, no site adapted, `next` = l + 1 - the same launches in the same order,
   the identity (`forward_identity`) unchanged.
 
@@ -8708,24 +8810,24 @@ a correctness rule (a follow-up: n_visits there).
 **where the bits are not the reference's**: the streams are F32 (the reference's BF16 rounds the entry, LoopCD and
 every delta once to the anchor's dtype - osmos keeps F32 throughout, as its stock forward does); wo_a's adapter reads
 wo_a's own input (rotated back, FP8-rounded, f16 - osmos's stock path), the reference's an unquantized BF16 copy of
-it (`requires_unquantized_input`); every sum is F32 in a fixed order (`ds4_loop.hip`: a token's bits the same alone
+it (`requires_unquantized_input`); every sum is F32 in a fixed order (`recur.hip`: a token's bits the same alone
 or batched). against `math_ops.py` in F32 on the CPU, at the adapter's own weights: the entry 9.7e-9 rel L2, LoopCD
-7.9e-8, the 8 sites 3.7e-7 .. 1.1e-6 (`tests/gpu/test_ds4_loop_gpu.hip`, cases `tools/convert/ds4_loop_cases.py`).
+7.9e-8, the 8 sites 3.7e-7 .. 1.1e-6 (`tests/gpu/test_recur_ops_gpu.hip`, cases `tools/convert/recur_cases.py`).
 
 **refused, named**: a drafter with a loop (its taps are a layer's one visit), a forward of fewer than every layer,
 passes outside 1 .. 8, a non-finite omega, `control: true` (adapters on pass 0: not implemented),
 `delta_rms_match: true` (the reference's other entry - `tanh(gm)` times the delta scaled to the anchor's rms: not
 implemented; false or left out is the entry above, `gm` times the delta, and v41-000060 says false), a
-`coda_lora_layers` that is not the count of `coda`'s layers (v41-000060's 2), any adapter `ds4_loop_create` does not
+`coda_lora_layers` that is not the count of `coda`'s layers (v41-000060's 2), any adapter `recur_spec_open` does not
 map whole (every tensor one role, 488 of 488 on r5a-000300, r5a-000250, r5a-000225, r4bp-000200, 428 of 428 on
-v41-000060 - its coda 60 tensors, 2 layers of 30, not 120), and the option on any other family (`OSMOS_TAKES_LOOP`).
+v41-000060 - its coda 60 tensors, 2 layers of 30, not 120), and the option on any other family (`OSMOS_TAKES_RECUR`).
 
 **memory**: T = 2 adds the adapter (~126 MB, v41-000060; ~141 MB an r5a checkpoint), an anchor a sub-batch (step x 4
 x 5120 F32: 168 MB at 2,048 tokens), the same again for LoopCD's reference when omega is not 0, and 12 window rings a
 sequence (~1.1 MB each at a 2,048-token step). taken before the experts' budget, as the drafter's is.
 
-**options**: `osmos-serve --loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]`; osmos.json
-`"loop": {"dir": ..., "passes": T, "cd": omega, "cd_ref": "prev"|"first"}`. the default here is
+**options**: `osmos-serve --recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]`; osmos.json
+`"recur": {"path": ..., "passes": T, "cd": omega, "cd_ref": "prev"|"first"}`. the default here is
 `checkpoints/v41-000060`, T 2, omega 0. how it got there: the adapter card's recipe for a low-bit base,
 `checkpoints/r5a-000250`, T 2, omega 0.3, was tuned on sushi's STQ-1.75bpw packs and degrades into word salad on
 osmos-evo-1017 (below), so the first default was `r5a-000300`, T 2, omega 0 (the card's full-precision recipe); on
@@ -8735,20 +8837,20 @@ v41-000060 - the author's newer checkpoint, the coda's LoRAs on layers 36-37 alo
 lower-latency one: T 2, omega 0 is the default here (12.4 tok/s against ~9 at T 3 in the runs below; omega 0.3 was
 r5a-000250's word salad on this pack, and 15 short runs at T 3 do not clear it for long generations).
 
-**the installer**: `osmos_install.py osmos-evo-1017 --loop [v41-000060|r5a-000300|r5a-000250] [--loop-passes T] [--loop-cd omega]`
+**the installer**: `osmos_install.py osmos-evo-1017 --recur [v41-000060|r5a-000300|r5a-000250] [--recur-passes T] [--recur-cd omega]`
 (opt-in, ~126 MB; an r5a checkpoint ~141 MB). `packs.json` pins the adapter's three checkpoints file by file
 (`sliderforthewin/Looped-DeepSeek-V4.1-Flash`: v41-000060 at commit 832ac22, SHA-256s the Hub's, its three safetensors'
 also its loop.json's own; the r5a two at commit fd4a694, SHA-256s the Hub's and `SHA256SUMS`'s); a pack names its
-`loop`, the manifest's `loops` give each checkpoint's files, passes and omega - v41-000060, T 2, omega 0 by default;
+`recur` adapter, the manifest's `recur` gives each checkpoint's files, passes and omega (and its `format`: `r5a`) - v41-000060, T 2, omega 0 by default;
 r5a-000300 (T 2, omega 0: the default before it) and r5a-000250 (T 2, omega 0.3: the card's STQ recipe) on request.
-The checkpoint is laid out as its own tree under `<pack>/loop/` and osmos.json gets
-`"loop": {"dir", "passes", "cd"}`; a run without `--loop` writes osmos.json without it. `--loop --rig` is refused until
-the release rig builds is one that runs the loop (`loops.<id>.since`); `--rig-dev` registers this checkout's own.
+The checkpoint is laid out as its own tree under `<pack>/recur/` and osmos.json gets
+`"recur": {"path", "passes", "cd"}`; a run without `--recur` writes osmos.json without it. `--recur --rig` is refused until
+the release rig builds is one that runs the module (`recur.<id>.since`: 0.26.0); `--rig-dev` registers this checkout's own.
 
 **stage 2: on the model** (Strix Halo gfx1151, 128 GB; the osmos-evo-1017 pack; drafter off; one model loaded;
 `osmos-api` with `reasoning_effort: "high"`; the code before its rebase onto 0.22.2, which changed only the installer):
 
-- `test_ds4_loop_gpu` on the GPU: every op the same bits in place, alone and batched, and against `math_ops.py` as
+- `test_ds4_loop_gpu` (now `test_recur_ops_gpu`) on the GPU: every op the same bits in place, alone and batched, and against `math_ops.py` as
   above.
 - **gate 0, the reference's**: an adapter copy with the entry's `gs`/`gm` and every `lora_b` zeroed (so the entry is
   the anchor and every delta 0), T = 2, temperature 0, 1,500 tokens: the token ids T = 1's (`--loop-passes 1`) one for
@@ -8812,10 +8914,10 @@ loader checks, which move nothing in the forward of an adapter they accept):
   essays and the domino prompt of stage 2 were not repeated with it. the GPU tests were not rerun for this change
   (it touches the config reader, the installer and the host test; no kernel, no forward).
 
-**not measured**: T = 1 against no `--loop`, bit for bit, on the model (the argument: the adapter is dropped, `f->loop`
-NULL, the same launches); the fingerprint tests (`test_lane_gpu`, `test_drafter_gpu`, `test_model_gpu`, `test_batch_gpu`,
-`test_longctx_gpu`) and `make gpu-tests` on this code; a saved-and-loaded state's continuation and `--parallel 4` bits
-at T = 2; KL against T = 1; speed by the measuring protocol (decode and prompt tok/s at T = 1, 2, 3 - T = 2 adds 12 of
+**not measured** (when #93 was written; the module's golden test has since measured T = 1 against no adapter, a
+saved-and-loaded state's continuation and four and eight streams at T = 2 and 3, bit for bit): the fingerprint tests
+(`test_lane_gpu`, `test_drafter_gpu`, `test_model_gpu`, `test_batch_gpu`, `test_longctx_gpu`, which need the UD-IQ1_M
+pack) with an adapter; KL against T = 1; speed by the measuring protocol (decode and prompt tok/s at T = 1, 2, 3 - T = 2 adds 12 of
 40 layers' reads, so ~0.75x of stock decode was the expectation; the short runs above gave 12.4 against 19.6 tok/s,
 0.63x); any eval past the prompts above. one prompt at temperature 0 (the essay) reasons without closing at T = 2 with
 r5a-000300 ("Final. Ok. Let's write." to the token limit); whether T = 1 does the same on it, and whether v41-000060
