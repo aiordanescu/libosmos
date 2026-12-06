@@ -8413,8 +8413,8 @@ drafted @ 84% S=4 acc, `18.2 / 26.9` plain — 100% `drafted == plain`); full 12
 ### 0.25.1: Qwen4 0-ULP decode push & lossless `qwen4-35b-a3b-fp8` pack (2026-12-06)
 
 Two tracks on `0.25.0`: (1) 0-ULP launch and kernel fusion for `q4x` (`qwen4-35b-a3b-q4`), and (2) first-class lossless
-`QTYPE_FP8_128` + `QUANT_BF16R` support and a new zero-loss pack from `Qwen/Qwen4-35B-A3B-FP8` (`qwen4-35b-a3b-fp8`).
-Every existing pack hashes bit-exact against `v0.25.0`.
+`QTYPE_FP8_128` + `QUANT_BF16R` support and a new pack storing `Qwen/Qwen4-35B-A3B-FP8`'s weights bit-for-bit (`qwen4-35b-a3b-fp8`; its Engram the BF16
+table, not the checkpoint's FP8 one). All 8 existing packs measured hash bit-exact against `v0.25.0`.
 
 **Track 1 — `q4x` 0-ULP decode push:**
 - flattened `mm::batch_kernel` to a 1D `total_tiles` grid (`kernels/mm.{h,hip}`, `src/q4x/hip_q4x_layers.c`), fused
@@ -8424,7 +8424,7 @@ Every existing pack hashes bit-exact against `v0.25.0`.
 - `qwen4-35b-a3b-q4` (`decode_bench` 2K/128, 32K ctx, `S=1/2/4/8`, 0 hash diffs vs `v0.25.0`): plain `43.6 / 74.8 /
   122.5 / 187.1` -> **46.4 / 78.0 / 125.8 / 191.7 tok/s** (`+6.4%` at `S=1`), drafted `64.3 / 103.0 / 163.2 / 223.5` ->
   **67.1 / 107.7 / 168.3 / 235.1 tok/s** (`+5.2%` at `S=8`); `session_bench --fast` (1M ctx) `17.2 -> 16.0 s` (`-7.0%`,
-  `68.3 / 47.4 tok/s`); depth sweep plain decode **+4.5–6.6%** across `4K..256K` (`46.7 -> 37.7 tok/s`); 4×8
+  `68.3 / 47.4 tok/s`); depth sweep plain decode **+4.2–6.6%** across `4K..256K` (`46.7 -> 37.7 tok/s`); 4×8
   `agent_bench` **129.3 s** (vs `131.1 s` in `0.25.0`); `throughput_bench` drafted **74.5 / 99.2 / 116.8 / 136.1
   tok/s** (`134.1 s` wall, 32/32 bit-exact).
 
@@ -8458,7 +8458,7 @@ Every existing pack hashes bit-exact against `v0.25.0`.
      `kBF16`/`kFP8_128` in `kRegA`.
 - **final `qwen4-35b-a3b-fp8` measurements (`performance`, 100% bit-exact):**
   - 1M fit: `57.80 GiB` all-resident (`51.32 GiB` free), `29.03 GiB` min streamed (`gpu_gib: 30`).
-  - `decode_bench` (`2K/128`, 32K ctx, `S=1/2/4/8`): plain **29.4 / 50.6 / 84.5 / 131.2 tok/s** (`4.47×`, up from
+  - `decode_bench` (`2K/128`, 32K ctx, `S=1/2/4/8`): plain **29.4 / 50.6 / 84.5 / 131.2 tok/s** (`4.46×`, up from
     `27.4..126.7`), drafted **45.2 / 76.7 / 118.2 / 174.6 tok/s** (`3.86×`, up from `41.1..163.0`).
   - depth sweep (`4K..256K`, 1M ctx): prefill **1,789 / 1,679 / 1,644 / 1,590 / 1,497 / 1,341 tok/s** (matches Q4's
     `1,338` at 256K), plain decode **29.2 / 29.1 / 28.7 / 28.2 / 27.3 / 25.6 tok/s** (`−6.5%` 4K -> 128K).

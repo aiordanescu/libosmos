@@ -19,13 +19,20 @@ Every weight value in the official FP8 checkpoint is preserved with zero requant
 Streaming & tight-disk safety:
   Each HF safetensors shard (~1.8-2.0 GB) is processed independently and written directly at its precomputed GGUF
   offset via os.pwrite, then deleted when --delete-source is set. Peak disk overhead above final outputs is ~2 GB.
-  Progress is saved per shard in <out-dir>/.convert_progress.json so interrupted runs resume cleanly.
+  Each output keeps its own progress beside its .part (<file>.part.progress.json: the shards written into it), valid
+  only for that .part: a .part made fresh starts over, and a run of --model-only / --engram-only advances only its
+  output's progress. A .part becomes its final name only once every byte of every tensor was written.
+
+Verification (--check):
+  Re-runs the one per-key transform (convert_keys) over every shard and compares each byte it would write with the
+  files, requiring every byte of every tensor to be compared exactly once; checks the tensor list against the plan
+  (and, with --vocab-from, the whole model header); then runs independent decode spot checks of the mapping.
 
 Usage:
   python3 tools/convert/qwen4_fp8_gguf.py \\
       --vocab-from <path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf> \\
       --out-dir <out-dir> --delete-source
-  python3 tools/convert/qwen4_fp8_gguf.py --out-dir <out-dir> --check
+  python3 tools/convert/qwen4_fp8_gguf.py --vocab-from <same GGUF> --out-dir <out-dir> --check [--src <hf dir>]
 """
 from __future__ import annotations
 
@@ -48,6 +55,7 @@ DEFAULT_REPO = "Qwen/Qwen4-35B-A3B-FP8"
 DEFAULT_REV = "4d35041fcd017a5608bd83bb65388757919d029c"
 MODEL_FILENAME = "Qwen4-35B-A3B-FP8.gguf"
 ENGRAM_FILENAME = "Qwen4-35B-A3B-engram-FP8.gguf_file"
+ENGRAM_TENSOR = "per_layer_token_embd.weight"
 
 # GGUF v3 constants
 GGUF_MAGIC = 0x46554747
@@ -80,6 +88,11 @@ TYPE_BLOCK = {
 }
 
 F16_MAX = 65504.0
+
+RE_LAYER = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
+RE_MTP_LAYER = re.compile(r"^mtp\.layers\.0\.(.+)$")
+RE_EXP = re.compile(r"^mlp\.experts\.(\d+)\.(gate|up|down)_proj\.(weight|weight_scale_inv)$")
+RE_PLE_SH = re.compile(r"^ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
 
 
 def align_up(x: int, a: int = GGUF_ALIGN) -> int:
@@ -504,8 +517,8 @@ def build_model_kvs(cfg: dict, ple_meta: dict, vocab_kvs: list[bytes], repo: str
     return kvs
 
 
-def init_gguf_file(path: str, kvs: list[bytes], plan: list[tuple[str, list[int], int]]) -> tuple[int, dict[str, tuple[int, int, list[int], int]], int]:
-    """Create or reopen a pre-sized GGUF .part file and return (data0, {name: (abs_off, nbytes, dims, ttype)}, total_size)."""
+def build_gguf_header(kvs: list[bytes], plan: list[tuple[str, list[int], int]]) -> tuple[bytes, dict[str, tuple[int, int, list[int], int]], int]:
+    """(header bytes padded to the data start, {name: (abs_off, nbytes, dims, ttype)}, total file size)."""
     hdr = bytearray()
     hdr += struct.pack("<IIQQ", GGUF_MAGIC, GGUF_VERSION, len(plan), len(kvs))
     for kv in kvs:
@@ -524,21 +537,25 @@ def init_gguf_file(path: str, kvs: list[bytes], plan: list[tuple[str, list[int],
 
     data0 = align_up(len(hdr))
     hdr += bytes(data0 - len(hdr))
-    total_size = data0 + rel_off
+    layout = {name: (data0 + ro, nb, dims, ttype) for name, ro, nb, dims, ttype in rel_offsets}
+    return bytes(hdr), layout, data0 + rel_off
 
+
+def init_gguf_file(path: str, lay: "Layout") -> bool:
+    """Create the pre-sized .part (True) or reopen one whose header is conversion's (False)."""
     if not os.path.exists(path):
         fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
         try:
-            pwrite_all(fd, hdr, 0)
-            os.ftruncate(fd, total_size)
+            pwrite_all(fd, lay.header, 0)
+            os.ftruncate(fd, lay.total)
         finally:
             os.close(fd)
-    else:
-        st = os.stat(path)
-        assert st.st_size == total_size, f"existing {path} size {st.st_size} != expected {total_size}"
-
-    layout = {name: (data0 + ro, nb, dims, ttype) for name, ro, nb, dims, ttype in rel_offsets}
-    return data0, layout, total_size
+        return True
+    st = os.stat(path)
+    assert st.st_size == lay.total, f"existing {path} size {st.st_size} != expected {lay.total}"
+    with open(path, "rb") as f:
+        assert f.read(len(lay.header)) == lay.header, f"existing {path}: header differs from this run's (delete it)"
+    return False
 
 
 def pack_fp8_128_2d(w_u8: np.ndarray, scale_f32: np.ndarray) -> tuple[bytes, float]:
@@ -588,6 +605,7 @@ def ensure_shard(shard: str, src_dir: str | None, tmp_dir: str, repo: str, rev: 
         os.makedirs(tmp_dir, exist_ok=True)
         cmd = ["hf", "download", repo, shard, "--revision", rev, "--local-dir", tmp_dir, "--quiet"]
         env = dict(os.environ)
+        env["HF_HUB_DISABLE_XET"] = "1"  # (Xet's client grows RSS with every byte downloaded)
         env["HF_XET_CHUNK_CACHE_SIZE_BYTES"] = "0"
         t0 = time.time()
         print(f"[dl] {shard} ...", file=sys.stderr, flush=True)
@@ -609,110 +627,487 @@ def cleanup_temp_shard(tmp_dir: str, shard: str) -> None:
         shutil.rmtree(cdir, ignore_errors=True)
 
 
-def run_convert(args: argparse.Namespace) -> None:
-    base_url = f"https://huggingface.co/{args.repo}/resolve/{args.revision}"
-    os.makedirs(args.out_dir, exist_ok=True)
-    meta_dir = os.path.join(args.out_dir, ".meta")
-    os.makedirs(meta_dir, exist_ok=True)
+class Source:
+    """The checkpoint's config, weight map, tokenizer and PLE metadata: from --src when it has them, else cached in
+    <out-dir>/.meta from HF. Shared by conversion and --check so both read the same inputs."""
 
-    # 1. Load config.json, model.safetensors.index.json, tokenizer-compat/tokenizer.json
-    def load_json_file(fname: str) -> dict:
-        if args.src and os.path.exists(os.path.join(args.src, fname)):
-            return json.load(open(os.path.join(args.src, fname), encoding="utf-8"))
-        cached = os.path.join(meta_dir, os.path.basename(fname))
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        self.base_url = f"https://huggingface.co/{args.repo}/resolve/{args.revision}"
+        self.meta_dir = os.path.join(args.out_dir, ".meta")
+        os.makedirs(self.meta_dir, exist_ok=True)
+        self.cfg = self.load_json("config.json")
+        self.idx = self.load_json("model.safetensors.index.json")["weight_map"]
+        self.tok_json = self.load_json("tokenizer-compat/tokenizer.json")
+        self.tc = self.cfg["text_config"]
+        self.hdr_cache: dict = {}
+        self.ple_meta = self.load_ple_meta()
+
+    def local(self, shard: str) -> str | None:
+        p = os.path.join(self.args.src, shard) if self.args.src else None
+        return p if p and os.path.exists(p) else None
+
+    def load_json(self, fname: str) -> dict:
+        if self.args.src and os.path.exists(os.path.join(self.args.src, fname)):
+            return json.load(open(os.path.join(self.args.src, fname), encoding="utf-8"))
+        cached = os.path.join(self.meta_dir, os.path.basename(fname))
         if not os.path.exists(cached):
-            txt = fetch_url_text(f"{base_url}/{fname}")
+            txt = fetch_url_text(f"{self.base_url}/{fname}")
             with open(cached + ".part", "w", encoding="utf-8") as f:
                 f.write(txt)
             os.rename(cached + ".part", cached)
         return json.load(open(cached, encoding="utf-8"))
 
-    cfg = load_json_file("config.json")
-    idx = load_json_file("model.safetensors.index.json")["weight_map"]
-    tok_json = load_json_file("tokenizer-compat/tokenizer.json")
-    tc = cfg["text_config"]
-    ple_layer = tc["ple_layer_ids"][0] - 1
-    assert ple_layer == 1
-    kh = tc["linear_num_key_heads"]
-    vh = tc["linear_num_value_heads"]
-    ratio_v = vh // kh
-    assert ratio_v == 2 and kh == 16 and vh == 32
-    v_perm = np.array([(h % kh) * ratio_v + (h // kh) for h in range(vh)], dtype=np.int64)
-
-    # 2. Fetch tiny PLE metadata arrays (I64) + Engram global weight_scale (BF16)
-    ple_meta_cache = os.path.join(meta_dir, "ple_meta.json")
-    if os.path.exists(ple_meta_cache):
-        ple_meta = json.load(open(ple_meta_cache))
-    else:
-        hdr_cache: dict = {}
-        ple_pfx = f"model.language_model.layers.{ple_layer}.ple.ple_embedding."
-        ple_meta = {}
-        for dst, src_k in [
-            ("layer_multipliers", "layer_multipliers"),
-            ("head_offsets", "ngram_heads_offsets"),
-            ("head_vocab_sizes", "ngram_heads_vocab_sizes"),
-        ]:
-            k = ple_pfx + src_k
-            if args.src and os.path.exists(os.path.join(args.src, idx[k])):
-                with SafeTensorsFile(os.path.join(args.src, idx[k])) as sf:
-                    dt, shp, arr = sf.read_array(k)
+    def shard_header(self, shard: str) -> tuple[int, dict]:
+        if shard not in self.hdr_cache:
+            lp = self.local(shard)
+            if lp:
+                with SafeTensorsFile(lp) as sf:
+                    self.hdr_cache[shard] = (sf.data0, sf.header)
             else:
-                dt, shp, raw = read_remote_st_tensor(base_url, idx, k, hdr_cache)
-                arr = np.frombuffer(raw, dtype=np.int64).reshape(shp)
-            assert dt == "I64", (k, dt)
-            ple_meta[dst] = [int(x) for x in arr.tolist()]
-
-        wk = ple_pfx + "ngram_embedding.weight_scale"
-        if args.src and os.path.exists(os.path.join(args.src, idx[wk])):
-            with SafeTensorsFile(os.path.join(args.src, idx[wk])) as sf:
-                dt, shp, arr = sf.read_array(wk)
-                scale_f32 = float(bf16_u16_to_f32(arr)[0]) if dt == "BF16" else float(arr.reshape(-1)[0])
-        else:
-            dt, shp, raw = read_remote_st_tensor(base_url, idx, wk, hdr_cache)
-            if dt == "BF16":
-                scale_f32 = float(bf16_u16_to_f32(np.frombuffer(raw, dtype=np.uint16))[0])
-            else:
-                assert dt == "F32"
-                scale_f32 = float(struct.unpack("<f", raw)[0])
-        assert math.isfinite(scale_f32) and scale_f32 > 0
-        ple_meta["weight_scale_f32"] = scale_f32
-
-        # Read shard_0 shape to get rows_per_shard
-        s0k = ple_pfx + "ngram_embedding.shard_0.weight"
-        if args.src and os.path.exists(os.path.join(args.src, idx[s0k])):
-            with SafeTensorsFile(os.path.join(args.src, idx[s0k])) as sf:
-                dt0, shp0 = sf.meta(s0k)
-        else:
-            sh0 = idx[s0k]
-            if sh0 not in hdr_cache:
-                url = f"{base_url}/{sh0}"
+                url = f"{self.base_url}/{shard}"
                 hlen = struct.unpack("<Q", fetch_url_range(url, 0, 8))[0]
-                hdr_cache[sh0] = (8 + hlen, json.loads(fetch_url_range(url, 8, hlen)))
-            t0 = hdr_cache[sh0][1][s0k]
-            dt0, shp0 = t0["dtype"], list(t0["shape"])
-        assert dt0 == "F8_E4M3" and shp0[1] == 128
-        ple_meta["shard_rows"] = int(shp0[0])
-        ple_meta["n_shards"] = int(tc["split_ngram_parts"])
-        with open(ple_meta_cache + ".part", "w") as f:
-            json.dump(ple_meta, f, indent=2)
-        os.rename(ple_meta_cache + ".part", ple_meta_cache)
+                self.hdr_cache[shard] = (8 + hlen, json.loads(fetch_url_range(url, 8, hlen)))
+        return self.hdr_cache[shard]
 
-    engram_scale_f32 = np.float32(ple_meta["weight_scale_f32"])
-    engram_scale_bytes = struct.pack("<f", float(engram_scale_f32))
-    engram_shard_rows = int(ple_meta["shard_rows"])
-    engram_n_shards = int(ple_meta["n_shards"])
-    engram_total_rows = engram_shard_rows * engram_n_shards
-    print(f"[meta] engram: {engram_n_shards} shards x {engram_shard_rows} rows = {engram_total_rows} rows, "
-          f"scale={float(engram_scale_f32):.10f}", file=sys.stderr, flush=True)
+    def read_range(self, key: str, start: int, length: int) -> bytes:
+        """`length` bytes of tensor `key` from byte `start` of its data: the local shard, else an HF Range request."""
+        shard = self.idx[key]
+        d0, hdr = self.shard_header(shard)
+        s, e = hdr[key]["data_offsets"]
+        assert 0 <= start and start + length <= e - s, (key, start, length)
+        lp = self.local(shard)
+        if lp:
+            with open(lp, "rb") as f:
+                f.seek(d0 + s + start)
+                data = f.read(length)
+            assert len(data) == length, f"truncated {lp} reading {key}"
+            return data
+        return fetch_url_range(f"{self.base_url}/{shard}", d0 + s + start, length)
 
-    # 3. Prepare output GGUF .part files
+    def read_tensor(self, key: str) -> tuple[str, list[int], bytes]:
+        _, hdr = self.shard_header(self.idx[key])
+        t = hdr[key]
+        s, e = t["data_offsets"]
+        return t["dtype"], list(t["shape"]), self.read_range(key, 0, e - s)
+
+    def load_ple_meta(self) -> dict:
+        cache = os.path.join(self.meta_dir, "ple_meta.json")
+        if os.path.exists(cache):
+            return json.load(open(cache))
+        ple_layer = self.tc["ple_layer_ids"][0] - 1
+        pfx = f"model.language_model.layers.{ple_layer}.ple.ple_embedding."
+        meta = {}
+        for dst, src_k in [("layer_multipliers", "layer_multipliers"), ("head_offsets", "ngram_heads_offsets"),
+                           ("head_vocab_sizes", "ngram_heads_vocab_sizes")]:
+            dt, shp, raw = self.read_tensor(pfx + src_k)
+            assert dt == "I64", (src_k, dt)
+            meta[dst] = [int(x) for x in np.frombuffer(raw, dtype=np.int64).reshape(shp).reshape(-1).tolist()]
+        dt, _, raw = self.read_tensor(pfx + "ngram_embedding.weight_scale")
+        if dt == "BF16":
+            scale_f32 = float(bf16_u16_to_f32(np.frombuffer(raw, dtype=np.uint16))[0])
+        else:
+            assert dt == "F32", dt
+            scale_f32 = float(np.frombuffer(raw, dtype=np.float32)[0])
+        assert math.isfinite(scale_f32) and scale_f32 > 0
+        meta["weight_scale_f32"] = scale_f32
+        s0k = pfx + "ngram_embedding.shard_0.weight"
+        t0 = self.shard_header(self.idx[s0k])[1][s0k]
+        assert t0["dtype"] == "F8_E4M3" and t0["shape"][1] == 128, t0
+        meta["shard_rows"] = int(t0["shape"][0])
+        meta["n_shards"] = int(self.tc["split_ngram_parts"])
+        with open(cache + ".part", "w") as f:
+            json.dump(meta, f, indent=2)
+        os.rename(cache + ".part", cache)
+        return meta
+
+    def text_shards(self) -> dict[str, list[str]]:
+        """{shard: sorted keys} for every non-vision tensor, shards in name order."""
+        by_shard: dict[str, list[str]] = defaultdict(list)
+        for k, sh in self.idx.items():
+            if not k.startswith("model.visual."):
+                by_shard[sh].append(k)
+        return {sh: sorted(by_shard[sh]) for sh in sorted(by_shard)}
+
+
+def shard_roles(keys: list[str]) -> tuple[bool, bool]:
+    """(has model tensors, has engram rows) of one shard's keys."""
+    has_engram = any("ngram_embedding.shard_" in k for k in keys)
+    has_model = any(("ngram_embedding." not in k and "ple_embedding.layer_multipliers" not in k
+                     and "ple_embedding.ngram_heads_" not in k) for k in keys)
+    return has_model, has_engram
+
+
+class Layout:
+    """What conversion writes for one output: its header bytes and {name: (abs_off, nbytes, dims, ttype)}."""
+
+    def __init__(self, kvs: list[bytes], plan: list[tuple[str, list[int], int]]):
+        self.plan = plan
+        self.header, self.tensors, self.total = build_gguf_header(kvs, plan)
+
+
+def model_layout(args: argparse.Namespace, src: Source) -> Layout:
+    vocab_kvs = read_vocab_kvs(args.vocab_from, src.tok_json, src.tc["vocab_size"])
+    return Layout(build_model_kvs(src.cfg, src.ple_meta, vocab_kvs, args.repo, args.revision), build_model_plan(src.tc))
+
+
+def engram_layout(args: argparse.Namespace, src: Source) -> Layout:
+    rows = int(src.ple_meta["shard_rows"]) * int(src.ple_meta["n_shards"])
+    kvs = [
+        pack_kv_scalar("general.name", GGUF_T_STRING, "Qwen4-35B-A3B-FP8 Engram (lossless FP8_128)"),
+        pack_kv_scalar("general.quantized_by", GGUF_T_STRING, "osmos qwen4_fp8_gguf.py: lossless"),
+        pack_kv_scalar("qwen4exp.source_repo", GGUF_T_STRING, args.repo),
+        pack_kv_scalar("qwen4exp.source_revision", GGUF_T_STRING, args.revision),
+    ]
+    return Layout(kvs, [(ENGRAM_TENSOR, [128, rows], GGML_FP8_128)])
+
+
+class ShardContext:
+    """The per-checkpoint values the per-key transform needs."""
+
+    def __init__(self, src: Source):
+        tc = src.tc
+        assert tc["ple_layer_ids"][0] - 1 == 1
+        kh, self.vh = tc["linear_num_key_heads"], tc["linear_num_value_heads"]
+        assert self.vh // kh == 2 and kh == 16 and self.vh == 32
+        self.v_perm = np.array([(h % kh) * (self.vh // kh) + (h // kh) for h in range(self.vh)], dtype=np.int64)
+        self.engram_scale_f32 = np.float32(src.ple_meta["weight_scale_f32"])
+        self.engram_scale_bytes = struct.pack("<f", float(self.engram_scale_f32))
+        self.engram_shard_rows = int(src.ple_meta["shard_rows"])
+
+
+def convert_keys(sf: SafeTensorsFile, keys: list[str], cx: ShardContext, want_model: bool, want_engram: bool,
+                 emit_model, emit_engram, stats: dict) -> None:
+    """The one HF -> GGUF transform: every output byte of one shard's keys, handed to emit_model / emit_engram as
+    (gguf_name, data, sub_off). Conversion writes what it is handed; --check compares it with the file."""
+    v_perm, vh = cx.v_perm, cx.vh
+    engram_scale_f32, engram_scale_bytes, engram_shard_rows = cx.engram_scale_f32, cx.engram_scale_bytes, cx.engram_shard_rows
+    # Track MTP fc_embedding/fc_hidden pair in shard 32
+    mtp_fc: dict[str, np.ndarray] = {}
+    for k in keys:
+        # Skip metadata-only tensors already captured in ple_meta
+        if (k.endswith("ple_embedding.layer_multipliers")
+                or k.endswith("ple_embedding.ngram_heads_offsets")
+                or k.endswith("ple_embedding.ngram_heads_vocab_sizes")
+                or k.endswith("ngram_embedding.weight_scale")):
+            continue
+
+        # Skip scale_inv directly (handled with its paired .weight)
+        if k.endswith(".weight_scale_inv"):
+            continue
+
+        # Top-level non-layer tensors
+        if k == "model.language_model.embed_tokens.weight":
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                assert dt == "BF16"
+                stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+                emit_model("token_embd.weight", arr.tobytes())
+            continue
+        if k == "lm_head.weight":
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                assert dt == "BF16"
+                stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+                emit_model("output.weight", arr.tobytes())
+            continue
+        if k == "model.language_model.hyper_connection_mixer.hc_norm.weight":
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)) + np.float32(1.0)
+                check_f32_finite(f32, k)
+                emit_model("output_hc_norm.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
+            continue
+        if k == "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight":
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                assert dt == "BF16"
+                stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+                emit_model("output_hc_down.weight", arr.tobytes())
+            continue
+        if k == "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight":
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                assert dt == "BF16"
+                stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+                emit_model("output_hc_up.weight", arr.tobytes())
+            continue
+
+        # MTP top-level tensors (layer 40 nextn.*)
+        if k in ("mtp.fc_embedding.weight", "mtp.fc_hidden.weight"):
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                assert dt == "BF16" and arr.shape == (2048, 2048)
+                stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+                mtp_fc[k] = arr.copy()
+                if len(mtp_fc) == 2:
+                    eh = np.ascontiguousarray(
+                        np.concatenate([mtp_fc["mtp.fc_embedding.weight"], mtp_fc["mtp.fc_hidden.weight"]], axis=1)
+                    )
+                    emit_model("blk.40.nextn.eh_proj.weight", eh.tobytes())
+            continue
+        if k == "mtp.pre_fc_norm_embedding.weight":
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)) + np.float32(1.0)
+                check_f32_finite(f32, k)
+                emit_model("blk.40.nextn.enorm.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
+            continue
+        if k == "mtp.pre_fc_norm_hidden.weight":
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)) + np.float32(1.0)
+                check_f32_finite(f32, k)
+                emit_model("blk.40.nextn.hnorm.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
+            continue
+        if k == "mtp.hyper_connection_mixer.hc_norm.weight":
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)) + np.float32(1.0)
+                check_f32_finite(f32, k)
+                emit_model("blk.40.nextn.hc_head_norm.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
+            continue
+        if k == "mtp.hyper_connection_mixer.input_mix_weight_down.weight":
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                assert dt == "BF16"
+                stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+                emit_model("blk.40.nextn.hc_head_down.weight", arr.tobytes())
+            continue
+        if k == "mtp.hyper_connection_mixer.input_mix_weight_up.weight":
+            if want_model:
+                dt, _, arr = sf.read_array(k)
+                assert dt == "BF16"
+                stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+                emit_model("blk.40.nextn.hc_head_up.weight", arr.tobytes())
+            continue
+
+        # Layer tensors (0..39 backbone, or 40 inline MTP)
+        ml = RE_LAYER.match(k)
+        mm = RE_MTP_LAYER.match(k)
+        if ml:
+            l = int(ml.group(1))
+            sub = ml.group(2)
+        elif mm:
+            l = 40
+            sub = mm.group(1)
+        else:
+            raise KeyError(f"unmapped HF tensor key: {k}")
+
+        # Engram shard
+        mp = RE_PLE_SH.match(sub)
+        if mp:
+            if want_engram:
+                s_id = int(mp.group(1))
+                dt, shp, w_u8 = sf.read_array(k)
+                assert dt == "F8_E4M3" and shp == [engram_shard_rows, 128], (k, dt, shp)
+                assert not np.any((w_u8 & 0x7F) == 0x7F), f"{k}: E4M3 NaN"
+                stats["max_fp8"] = max(stats["max_fp8"], float(engram_scale_f32) * 448.0)
+                # Pack 132-byte FP8_128 rows: [4B scale, 128B E4M3]
+                out = np.empty((engram_shard_rows, 132), dtype=np.uint8)
+                out[:, :4] = np.frombuffer(engram_scale_bytes, dtype=np.uint8)
+                out[:, 4:] = w_u8
+                emit_engram(ENGRAM_TENSOR, out.tobytes(), s_id * engram_shard_rows * TYPE_BLOCK[GGML_FP8_128][1])
+            continue
+
+        if not want_model:
+            continue
+
+        # Routed experts (FP8_128)
+        me = RE_EXP.match(sub)
+        if me:
+            e_id = int(me.group(1))
+            proj = me.group(2)
+            assert me.group(3) == "weight"
+            dt, shp, w_u8 = sf.read_array(k)
+            dts, shps, s_f32 = sf.read_array(k + "_scale_inv")
+            assert dt == "F8_E4M3" and dts == "F32", (k, dt, dts)
+            packed, mx = pack_fp8_128_2d(w_u8, s_f32)
+            stats["max_fp8"] = max(stats["max_fp8"], mx)
+            gname = f"blk.{l}.ffn_{proj}_exps.weight"
+            emit_model(gname, packed, sub_off=e_id * len(packed))
+            continue
+
+        # Indexer QK split
+        if sub == "self_attn.indexer.index_qk_proj.weight":
+            dt, shp, arr = sf.read_array(k)
+            assert dt == "BF16" and shp == [640, 2048], (k, dt, shp)
+            stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+            emit_model(f"blk.{l}.indexer.q_proj.weight", np.ascontiguousarray(arr[:512]).tobytes())
+            emit_model(f"blk.{l}.indexer.k_proj.weight", np.ascontiguousarray(arr[512:]).tobytes())
+            continue
+
+        # Zero-centered (+1.0f) norms -> F32
+        plus1_norms = {
+            "attn_hyper_connection.hc_norm.weight": f"blk.{l}.hc_attn_norm.weight",
+            "mlp_hyper_connection.hc_norm.weight": f"blk.{l}.hc_ffn_norm.weight",
+            "self_attn.q_norm.weight": f"blk.{l}.attn_q_norm.weight",
+            "self_attn.k_norm.weight": f"blk.{l}.attn_k_norm.weight",
+            "self_attn.indexer.q_layernorm.weight": f"blk.{l}.indexer.q_norm.weight",
+            "self_attn.indexer.k_layernorm.weight": f"blk.{l}.indexer.k_norm.weight",
+            "ple.norm_key.weight": f"blk.{l}.ple_norm_key.weight",
+            "ple.norm_query.weight": f"blk.{l}.ple_norm_query.weight",
+            "ple.norm_conv.weight": f"blk.{l}.ple_norm_conv.weight",
+        }
+        if sub in plus1_norms:
+            dt, _, arr = sf.read_array(k)
+            f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)) + np.float32(1.0)
+            check_f32_finite(f32, k)
+            emit_model(plus1_norms[sub], np.ascontiguousarray(f32, dtype="<f4").tobytes())
+            continue
+
+        # Direct (NO +1) norm: ssm_norm.weight
+        if sub == "linear_attn.norm.weight":
+            dt, _, arr = sf.read_array(k)
+            f32 = bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)
+            check_f32_finite(f32, k)
+            emit_model(f"blk.{l}.ssm_norm.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
+            continue
+
+        # DeltaNet V-head permuted tensors
+        if sub == "linear_attn.A_log":
+            dt, _, arr = sf.read_array(k)
+            f32 = bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)
+            out = -np.exp(f32[v_perm]).astype(np.float32)
+            check_f32_finite(out, k)
+            emit_model(f"blk.{l}.ssm_a", np.ascontiguousarray(out, dtype="<f4").tobytes())
+            continue
+        if sub == "linear_attn.dt_bias":
+            dt, _, arr = sf.read_array(k)
+            f32 = bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)
+            out = f32[v_perm]
+            check_f32_finite(out, k)
+            emit_model(f"blk.{l}.ssm_dt.bias", np.ascontiguousarray(out, dtype="<f4").tobytes())
+            continue
+        if sub == "linear_attn.conv1d.weight":
+            dt, shp, arr = sf.read_array(k)
+            assert shp == [8192, 1, 4], (k, shp)
+            f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32))[:, 0, :].copy()
+            v_part = f32[4096:].reshape(vh, 128, 4)[v_perm].reshape(4096, 4)
+            f32[4096:] = v_part
+            check_f32_finite(f32, k)
+            emit_model(f"blk.{l}.ssm_conv1d.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
+            continue
+        if sub == "linear_attn.in_proj_a.weight":
+            dt, shp, arr = sf.read_array(k)
+            assert dt == "BF16" and shp == [32, 2048]
+            stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+            out = np.ascontiguousarray(arr[v_perm])
+            emit_model(f"blk.{l}.ssm_alpha.weight", out.tobytes())
+            continue
+        if sub == "linear_attn.in_proj_b.weight":
+            dt, shp, arr = sf.read_array(k)
+            assert dt == "BF16" and shp == [32, 2048]
+            stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+            out = np.ascontiguousarray(arr[v_perm])
+            emit_model(f"blk.{l}.ssm_beta.weight", out.tobytes())
+            continue
+        if sub == "linear_attn.in_proj_qkv.weight":
+            dt, shp, arr = sf.read_array(k)
+            assert dt == "BF16" and shp == [8192, 2048]
+            stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+            out = arr.copy()
+            out[4096:] = out[4096:].reshape(vh, 128, 2048)[v_perm].reshape(4096, 2048)
+            emit_model(f"blk.{l}.attn_qkv.weight", np.ascontiguousarray(out).tobytes())
+            continue
+        if sub == "linear_attn.in_proj_z.weight":
+            dt, shp, arr = sf.read_array(k)
+            assert dt == "BF16" and shp == [4096, 2048]
+            stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+            out = np.ascontiguousarray(arr.reshape(vh, 128, 2048)[v_perm].reshape(4096, 2048))
+            emit_model(f"blk.{l}.attn_gate.weight", out.tobytes())
+            continue
+        if sub == "linear_attn.out_proj.weight":
+            dt, shp, arr = sf.read_array(k)
+            assert dt == "BF16" and shp == [2048, 4096]
+            stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+            out = np.ascontiguousarray(arr.reshape(2048, vh, 128)[:, v_perm, :].reshape(2048, 4096))
+            emit_model(f"blk.{l}.ssm_out.weight", out.tobytes())
+            continue
+
+        # Squeeze [1, 2048] -> [2048] F32
+        if sub == "mlp.shared_expert_gate.weight":
+            dt, shp, arr = sf.read_array(k)
+            assert shp == [1, 2048]
+            f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)).reshape(2048)
+            check_f32_finite(f32, k)
+            emit_model(f"blk.{l}.ffn_gate_inp_shexp.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
+            continue
+
+        # PLE conv1d [8192, 1, 4] -> [8192, 4] BF16
+        if sub == "ple.conv1d.weight":
+            dt, shp, arr = sf.read_array(k)
+            assert dt == "BF16" and shp == [8192, 1, 4]
+            stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+            emit_model(f"blk.{l}.ple_conv1d.weight", np.ascontiguousarray(arr[:, 0, :]).tobytes())
+            continue
+
+        # Direct verbatim BF16 matrices
+        direct_bf16 = {
+            "attn_hyper_connection.input_mix_weight_down.weight": f"blk.{l}.hc_attn_down.weight",
+            "attn_hyper_connection.block_inject_weight.weight": f"blk.{l}.hc_attn_inject.weight",
+            "attn_hyper_connection.input_mix_weight_up.weight": f"blk.{l}.hc_attn_up.weight",
+            "mlp_hyper_connection.input_mix_weight_down.weight": f"blk.{l}.hc_ffn_down.weight",
+            "mlp_hyper_connection.block_inject_weight.weight": f"blk.{l}.hc_ffn_inject.weight",
+            "mlp_hyper_connection.input_mix_weight_up.weight": f"blk.{l}.hc_ffn_up.weight",
+            "self_attn.q_proj.weight": f"blk.{l}.attn_q.weight",
+            "self_attn.k_proj.weight": f"blk.{l}.attn_k.weight",
+            "self_attn.v_proj.weight": f"blk.{l}.attn_v.weight",
+            "self_attn.o_proj.weight": f"blk.{l}.attn_output.weight",
+            "ple.key_proj.weight": f"blk.{l}.ple_key.weight",
+            "ple.value_proj.weight": f"blk.{l}.ple_value.weight",
+            "mlp.gate.weight": f"blk.{l}.ffn_gate_inp.weight",
+            "mlp.shared_expert.gate_proj.weight": f"blk.{l}.ffn_gate_shexp.weight",
+            "mlp.shared_expert.up_proj.weight": f"blk.{l}.ffn_up_shexp.weight",
+            "mlp.shared_expert.down_proj.weight": f"blk.{l}.ffn_down_shexp.weight",
+        }
+        if sub in direct_bf16:
+            dt, _, arr = sf.read_array(k)
+            assert dt == "BF16", (k, dt)
+            stats["max_bf16"] = max(stats["max_bf16"], check_bf16_finite(arr, k))
+            emit_model(direct_bf16[sub], arr.tobytes())
+            continue
+
+        raise KeyError(f"unhandled layer key: {k} (sub={sub})")
+
+
+def progress_path(part: str) -> str:
+    return part + ".progress.json"
+
+
+def load_progress(part: str, created: bool, fresh: dict) -> dict:
+    """An output's resume state: valid only beside the .part it describes (a fresh .part starts from none)."""
+    pp = progress_path(part)
+    if created and os.path.exists(pp):
+        os.remove(pp)
+    if not os.path.exists(pp):
+        return fresh
+    prog = json.load(open(pp))
+    assert set(prog) == set(fresh), f"{pp}: unexpected keys {sorted(prog)}"
+    return prog
+
+
+def save_progress(part: str, prog: dict) -> None:
+    pp = progress_path(part)
+    with open(pp + ".part", "w") as f:
+        json.dump(prog, f)
+    os.rename(pp + ".part", pp)
+
+
+def run_convert(args: argparse.Namespace) -> None:
+    os.makedirs(args.out_dir, exist_ok=True)
+    src = Source(args)
+    cx = ShardContext(src)
+    engram_n_shards = int(src.ple_meta["n_shards"])
+    print(f"[meta] engram: {engram_n_shards} shards x {cx.engram_shard_rows} rows, "
+          f"scale={float(cx.engram_scale_f32):.10f}", file=sys.stderr, flush=True)
+
     do_model = not args.engram_only
     do_engram = not args.model_only
     model_final = os.path.join(args.out_dir, MODEL_FILENAME)
     engram_final = os.path.join(args.out_dir, ENGRAM_FILENAME)
     model_part = model_final + ".part"
     engram_part = engram_final + ".part"
-
     if do_model and os.path.exists(model_final):
         print(f"[skip] {model_final} already exists", file=sys.stderr, flush=True)
         do_model = False
@@ -720,423 +1115,101 @@ def run_convert(args: argparse.Namespace) -> None:
         print(f"[skip] {engram_final} already exists", file=sys.stderr, flush=True)
         do_engram = False
     if not do_model and not do_engram:
-        print("[done] both outputs already exist", file=sys.stderr, flush=True)
+        print("[done] the selected outputs already exist", file=sys.stderr, flush=True)
         return
 
-    model_layout: dict[str, tuple[int, int, list[int], int]] = {}
-    engram_layout: dict[str, tuple[int, int, list[int], int]] = {}
+    mlay = elay = None
+    mprog = {"done_shards": [], "written_model": {}, "max_bf16": 0.0, "max_fp8": 0.0}
+    eprog = {"done_shards": [], "written_engram_shards": [], "max_fp8": 0.0}
     if do_model:
         assert args.vocab_from, "--vocab-from is required to write the model GGUF"
-        vocab_kvs = read_vocab_kvs(args.vocab_from, tok_json, tc["vocab_size"])
-        model_plan = build_model_plan(tc)
-        model_kvs = build_model_kvs(cfg, ple_meta, vocab_kvs, args.repo, args.revision)
-        _, model_layout, model_total = init_gguf_file(model_part, model_kvs, model_plan)
-        print(f"[init] {model_part}: {len(model_plan)} tensors, {model_total / 1e9:.2f} GB ({model_total / (1 << 30):.2f} GiB)",
-              file=sys.stderr, flush=True)
+        mlay = model_layout(args, src)
+        mprog = load_progress(model_part, init_gguf_file(model_part, mlay), mprog)
+        print(f"[init] {model_part}: {len(mlay.plan)} tensors, {mlay.total / 1e9:.2f} GB ({mlay.total / (1 << 30):.2f} GiB), "
+              f"{len(mprog['done_shards'])} shards done", file=sys.stderr, flush=True)
     if do_engram:
-        engram_plan = [("per_layer_token_embd.weight", [128, engram_total_rows], GGML_FP8_128)]
-        engram_kvs = [
-            pack_kv_scalar("general.name", GGUF_T_STRING, "Qwen4-35B-A3B-FP8 Engram (lossless FP8_128)"),
-            pack_kv_scalar("general.quantized_by", GGUF_T_STRING, "osmos qwen4_fp8_gguf.py: lossless"),
-            pack_kv_scalar("qwen4exp.source_repo", GGUF_T_STRING, args.repo),
-            pack_kv_scalar("qwen4exp.source_revision", GGUF_T_STRING, args.revision),
-        ]
-        _, engram_layout, engram_total = init_gguf_file(engram_part, engram_kvs, engram_plan)
-        print(f"[init] {engram_part}: 1 tensor, {engram_total / 1e9:.2f} GB ({engram_total / (1 << 30):.2f} GiB)",
-              file=sys.stderr, flush=True)
+        elay = engram_layout(args, src)
+        eprog = load_progress(engram_part, init_gguf_file(engram_part, elay), eprog)
+        print(f"[init] {engram_part}: 1 tensor, {elay.total / 1e9:.2f} GB ({elay.total / (1 << 30):.2f} GiB), "
+              f"{len(eprog['done_shards'])} shards done", file=sys.stderr, flush=True)
 
-    # 4. Group text keys by HF shard
-    by_shard: dict[str, list[str]] = defaultdict(list)
-    for k, sh in idx.items():
-        if k.startswith("model.visual."):
-            continue
-        by_shard[sh].append(k)
-
-    # Progress tracking for crash-safe resume
-    prog_path = os.path.join(args.out_dir, ".convert_progress.json")
-    if os.path.exists(prog_path):
-        prog = json.load(open(prog_path))
-    else:
-        prog = {"done_shards": [], "written_model": {}, "written_engram_shards": [], "max_bf16": 0.0, "max_fp8": 0.0}
-
-    done_shards = set(prog["done_shards"])
-    written_model: dict[str, int] = dict(prog["written_model"])  # gguf_name -> bytes written
-    written_engram_shards: set[int] = set(prog["written_engram_shards"])
-    max_bf16 = float(prog["max_bf16"])
-    max_fp8 = float(prog["max_fp8"])
+    model_done, engram_done = set(mprog["done_shards"]), set(eprog["done_shards"])
+    written_model: dict[str, int] = dict(mprog["written_model"])  # gguf_name -> bytes written
+    written_engram_shards: set[int] = set(eprog["written_engram_shards"])
+    stats = {"max_bf16": float(mprog["max_bf16"]), "max_fp8": max(float(mprog["max_fp8"]), float(eprog["max_fp8"]))}
+    engram_shard_bytes = cx.engram_shard_rows * TYPE_BLOCK[GGML_FP8_128][1]
 
     model_fd = os.open(model_part, os.O_RDWR) if do_model else -1
     engram_fd = os.open(engram_part, os.O_RDWR) if do_engram else -1
     tmp_dir = os.path.join(args.out_dir, ".tmp_shards")
 
-    re_layer = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
-    re_mtp_layer = re.compile(r"^mtp\.layers\.0\.(.+)$")
-    re_exp = re.compile(r"^mlp\.experts\.(\d+)\.(gate|up|down)_proj\.(weight|weight_scale_inv)$")
-    re_ple_sh = re.compile(r"^ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
-
-    def write_model_tensor(name: str, data: bytes, sub_off: int = 0) -> None:
-        abs_off, nb, _dims, _tt = model_layout[name]
+    def write_model(name: str, data: bytes, sub_off: int = 0) -> None:
+        abs_off, nb, _dims, _tt = mlay.tensors[name]
         assert sub_off + len(data) <= nb, f"{name}: write [{sub_off}:{sub_off + len(data)}] > {nb}"
         pwrite_all(model_fd, data, abs_off + sub_off)
         written_model[name] = written_model.get(name, 0) + len(data)
 
-    try:
-        all_shards = sorted(by_shard.keys())
-        for sh_idx, sh in enumerate(all_shards, 1):
-            if sh in done_shards:
-                print(f"[shard {sh_idx:2d}/{len(all_shards)}] {sh}: already done, skipped", file=sys.stderr, flush=True)
-                continue
-            keys = sorted(by_shard[sh])
-            # Skip shard if not needed for selected mode
-            has_engram = any("ngram_embedding.shard_" in k for k in keys)
-            has_model = any(("ngram_embedding." not in k and "ple_embedding.layer_multipliers" not in k
-                             and "ple_embedding.ngram_heads_" not in k) for k in keys)
-            if not ((do_engram and has_engram) or (do_model and has_model)):
-                done_shards.add(sh)
-                continue
+    def write_engram(name: str, data: bytes, sub_off: int = 0) -> None:
+        abs_off, nb, _dims, _tt = elay.tensors[name]
+        assert sub_off % engram_shard_bytes == 0 and len(data) == engram_shard_bytes and sub_off + len(data) <= nb
+        pwrite_all(engram_fd, data, abs_off + sub_off)
+        written_engram_shards.add(sub_off // engram_shard_bytes)
 
+    try:
+        shards = src.text_shards()
+        for sh_idx, (sh, keys) in enumerate(shards.items(), 1):
+            has_model, has_engram = shard_roles(keys)
+            want_model = do_model and has_model and sh not in model_done
+            want_engram = do_engram and has_engram and sh not in engram_done
+            if not (want_model or want_engram):
+                print(f"[shard {sh_idx:2d}/{len(shards)}] {sh}: nothing to write, skipped", file=sys.stderr, flush=True)
+                continue
             sh_path, is_tmp = ensure_shard(sh, args.src, tmp_dir, args.repo, args.revision)
             t_proc = time.time()
             with SafeTensorsFile(sh_path) as sf:
-                # Track MTP fc_embedding/fc_hidden pair in shard 32
-                mtp_fc: dict[str, np.ndarray] = {}
-                for k in keys:
-                    # Skip metadata-only tensors already captured in ple_meta
-                    if (k.endswith("ple_embedding.layer_multipliers")
-                            or k.endswith("ple_embedding.ngram_heads_offsets")
-                            or k.endswith("ple_embedding.ngram_heads_vocab_sizes")
-                            or k.endswith("ngram_embedding.weight_scale")):
-                        continue
-
-                    # Skip scale_inv directly (handled with its paired .weight)
-                    if k.endswith(".weight_scale_inv"):
-                        continue
-
-                    # Top-level non-layer tensors
-                    if k == "model.language_model.embed_tokens.weight":
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            assert dt == "BF16"
-                            max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                            write_model_tensor("token_embd.weight", arr.tobytes())
-                        continue
-                    if k == "lm_head.weight":
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            assert dt == "BF16"
-                            max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                            write_model_tensor("output.weight", arr.tobytes())
-                        continue
-                    if k == "model.language_model.hyper_connection_mixer.hc_norm.weight":
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)) + np.float32(1.0)
-                            check_f32_finite(f32, k)
-                            write_model_tensor("output_hc_norm.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
-                        continue
-                    if k == "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight":
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            assert dt == "BF16"
-                            max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                            write_model_tensor("output_hc_down.weight", arr.tobytes())
-                        continue
-                    if k == "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight":
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            assert dt == "BF16"
-                            max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                            write_model_tensor("output_hc_up.weight", arr.tobytes())
-                        continue
-
-                    # MTP top-level tensors (layer 40 nextn.*)
-                    if k in ("mtp.fc_embedding.weight", "mtp.fc_hidden.weight"):
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            assert dt == "BF16" and arr.shape == (2048, 2048)
-                            max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                            mtp_fc[k] = arr.copy()
-                            if len(mtp_fc) == 2:
-                                eh = np.ascontiguousarray(
-                                    np.concatenate([mtp_fc["mtp.fc_embedding.weight"], mtp_fc["mtp.fc_hidden.weight"]], axis=1)
-                                )
-                                write_model_tensor("blk.40.nextn.eh_proj.weight", eh.tobytes())
-                        continue
-                    if k == "mtp.pre_fc_norm_embedding.weight":
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)) + np.float32(1.0)
-                            check_f32_finite(f32, k)
-                            write_model_tensor("blk.40.nextn.enorm.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
-                        continue
-                    if k == "mtp.pre_fc_norm_hidden.weight":
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)) + np.float32(1.0)
-                            check_f32_finite(f32, k)
-                            write_model_tensor("blk.40.nextn.hnorm.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
-                        continue
-                    if k == "mtp.hyper_connection_mixer.hc_norm.weight":
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)) + np.float32(1.0)
-                            check_f32_finite(f32, k)
-                            write_model_tensor("blk.40.nextn.hc_head_norm.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
-                        continue
-                    if k == "mtp.hyper_connection_mixer.input_mix_weight_down.weight":
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            assert dt == "BF16"
-                            max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                            write_model_tensor("blk.40.nextn.hc_head_down.weight", arr.tobytes())
-                        continue
-                    if k == "mtp.hyper_connection_mixer.input_mix_weight_up.weight":
-                        if do_model:
-                            dt, _, arr = sf.read_array(k)
-                            assert dt == "BF16"
-                            max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                            write_model_tensor("blk.40.nextn.hc_head_up.weight", arr.tobytes())
-                        continue
-
-                    # Layer tensors (0..39 backbone, or 40 inline MTP)
-                    ml = re_layer.match(k)
-                    mm = re_mtp_layer.match(k)
-                    if ml:
-                        l = int(ml.group(1))
-                        sub = ml.group(2)
-                    elif mm:
-                        l = 40
-                        sub = mm.group(1)
-                    else:
-                        raise KeyError(f"unmapped HF tensor key: {k}")
-
-                    # Engram shard
-                    mp = re_ple_sh.match(sub)
-                    if mp:
-                        if do_engram:
-                            s_id = int(mp.group(1))
-                            dt, shp, w_u8 = sf.read_array(k)
-                            assert dt == "F8_E4M3" and shp == [engram_shard_rows, 128], (k, dt, shp)
-                            assert not np.any((w_u8 & 0x7F) == 0x7F), f"{k}: E4M3 NaN"
-                            max_fp8 = max(max_fp8, float(engram_scale_f32) * 448.0)
-                            # Pack 132-byte FP8_128 rows: [4B scale, 128B E4M3]
-                            out = np.empty((engram_shard_rows, 132), dtype=np.uint8)
-                            out[:, :4] = np.frombuffer(engram_scale_bytes, dtype=np.uint8)
-                            out[:, 4:] = w_u8
-                            abs_off, _nb, _dims, _tt = engram_layout["per_layer_token_embd.weight"]
-                            row_off = s_id * engram_shard_rows * 132
-                            pwrite_all(engram_fd, out.tobytes(), abs_off + row_off)
-                            written_engram_shards.add(s_id)
-                        continue
-
-                    if not do_model:
-                        continue
-
-                    # Routed experts (FP8_128)
-                    me = re_exp.match(sub)
-                    if me:
-                        e_id = int(me.group(1))
-                        proj = me.group(2)
-                        assert me.group(3) == "weight"
-                        dt, shp, w_u8 = sf.read_array(k)
-                        dts, shps, s_f32 = sf.read_array(k + "_scale_inv")
-                        assert dt == "F8_E4M3" and dts == "F32", (k, dt, dts)
-                        packed, mx = pack_fp8_128_2d(w_u8, s_f32)
-                        max_fp8 = max(max_fp8, mx)
-                        gname = f"blk.{l}.ffn_{proj}_exps.weight"
-                        write_model_tensor(gname, packed, sub_off=e_id * len(packed))
-                        continue
-
-                    # Indexer QK split
-                    if sub == "self_attn.indexer.index_qk_proj.weight":
-                        dt, shp, arr = sf.read_array(k)
-                        assert dt == "BF16" and shp == [640, 2048], (k, dt, shp)
-                        max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                        write_model_tensor(f"blk.{l}.indexer.q_proj.weight", np.ascontiguousarray(arr[:512]).tobytes())
-                        write_model_tensor(f"blk.{l}.indexer.k_proj.weight", np.ascontiguousarray(arr[512:]).tobytes())
-                        continue
-
-                    # Zero-centered (+1.0f) norms -> F32
-                    plus1_norms = {
-                        "attn_hyper_connection.hc_norm.weight": f"blk.{l}.hc_attn_norm.weight",
-                        "mlp_hyper_connection.hc_norm.weight": f"blk.{l}.hc_ffn_norm.weight",
-                        "self_attn.q_norm.weight": f"blk.{l}.attn_q_norm.weight",
-                        "self_attn.k_norm.weight": f"blk.{l}.attn_k_norm.weight",
-                        "self_attn.indexer.q_layernorm.weight": f"blk.{l}.indexer.q_norm.weight",
-                        "self_attn.indexer.k_layernorm.weight": f"blk.{l}.indexer.k_norm.weight",
-                        "ple.norm_key.weight": f"blk.{l}.ple_norm_key.weight",
-                        "ple.norm_query.weight": f"blk.{l}.ple_norm_query.weight",
-                        "ple.norm_conv.weight": f"blk.{l}.ple_norm_conv.weight",
-                    }
-                    if sub in plus1_norms:
-                        dt, _, arr = sf.read_array(k)
-                        f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)) + np.float32(1.0)
-                        check_f32_finite(f32, k)
-                        write_model_tensor(plus1_norms[sub], np.ascontiguousarray(f32, dtype="<f4").tobytes())
-                        continue
-
-                    # Direct (NO +1) norm: ssm_norm.weight
-                    if sub == "linear_attn.norm.weight":
-                        dt, _, arr = sf.read_array(k)
-                        f32 = bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)
-                        check_f32_finite(f32, k)
-                        write_model_tensor(f"blk.{l}.ssm_norm.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
-                        continue
-
-                    # DeltaNet V-head permuted tensors
-                    if sub == "linear_attn.A_log":
-                        dt, _, arr = sf.read_array(k)
-                        f32 = bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)
-                        out = -np.exp(f32[v_perm]).astype(np.float32)
-                        check_f32_finite(out, k)
-                        write_model_tensor(f"blk.{l}.ssm_a", np.ascontiguousarray(out, dtype="<f4").tobytes())
-                        continue
-                    if sub == "linear_attn.dt_bias":
-                        dt, _, arr = sf.read_array(k)
-                        f32 = bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)
-                        out = f32[v_perm]
-                        check_f32_finite(out, k)
-                        write_model_tensor(f"blk.{l}.ssm_dt.bias", np.ascontiguousarray(out, dtype="<f4").tobytes())
-                        continue
-                    if sub == "linear_attn.conv1d.weight":
-                        dt, shp, arr = sf.read_array(k)
-                        assert shp == [8192, 1, 4], (k, shp)
-                        f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32))[:, 0, :].copy()
-                        v_part = f32[4096:].reshape(vh, 128, 4)[v_perm].reshape(4096, 4)
-                        f32[4096:] = v_part
-                        check_f32_finite(f32, k)
-                        write_model_tensor(f"blk.{l}.ssm_conv1d.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
-                        continue
-                    if sub == "linear_attn.in_proj_a.weight":
-                        dt, shp, arr = sf.read_array(k)
-                        assert dt == "BF16" and shp == [32, 2048]
-                        max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                        out = np.ascontiguousarray(arr[v_perm])
-                        write_model_tensor(f"blk.{l}.ssm_alpha.weight", out.tobytes())
-                        continue
-                    if sub == "linear_attn.in_proj_b.weight":
-                        dt, shp, arr = sf.read_array(k)
-                        assert dt == "BF16" and shp == [32, 2048]
-                        max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                        out = np.ascontiguousarray(arr[v_perm])
-                        write_model_tensor(f"blk.{l}.ssm_beta.weight", out.tobytes())
-                        continue
-                    if sub == "linear_attn.in_proj_qkv.weight":
-                        dt, shp, arr = sf.read_array(k)
-                        assert dt == "BF16" and shp == [8192, 2048]
-                        max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                        out = arr.copy()
-                        out[4096:] = out[4096:].reshape(vh, 128, 2048)[v_perm].reshape(4096, 2048)
-                        write_model_tensor(f"blk.{l}.attn_qkv.weight", np.ascontiguousarray(out).tobytes())
-                        continue
-                    if sub == "linear_attn.in_proj_z.weight":
-                        dt, shp, arr = sf.read_array(k)
-                        assert dt == "BF16" and shp == [4096, 2048]
-                        max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                        out = np.ascontiguousarray(arr.reshape(vh, 128, 2048)[v_perm].reshape(4096, 2048))
-                        write_model_tensor(f"blk.{l}.attn_gate.weight", out.tobytes())
-                        continue
-                    if sub == "linear_attn.out_proj.weight":
-                        dt, shp, arr = sf.read_array(k)
-                        assert dt == "BF16" and shp == [2048, 4096]
-                        max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                        out = np.ascontiguousarray(arr.reshape(2048, vh, 128)[:, v_perm, :].reshape(2048, 4096))
-                        write_model_tensor(f"blk.{l}.ssm_out.weight", out.tobytes())
-                        continue
-
-                    # Squeeze [1, 2048] -> [2048] F32
-                    if sub == "mlp.shared_expert_gate.weight":
-                        dt, shp, arr = sf.read_array(k)
-                        assert shp == [1, 2048]
-                        f32 = (bf16_u16_to_f32(arr) if dt == "BF16" else arr.astype(np.float32)).reshape(2048)
-                        check_f32_finite(f32, k)
-                        write_model_tensor(f"blk.{l}.ffn_gate_inp_shexp.weight", np.ascontiguousarray(f32, dtype="<f4").tobytes())
-                        continue
-
-                    # PLE conv1d [8192, 1, 4] -> [8192, 4] BF16
-                    if sub == "ple.conv1d.weight":
-                        dt, shp, arr = sf.read_array(k)
-                        assert dt == "BF16" and shp == [8192, 1, 4]
-                        max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                        write_model_tensor(f"blk.{l}.ple_conv1d.weight", np.ascontiguousarray(arr[:, 0, :]).tobytes())
-                        continue
-
-                    # Direct verbatim BF16 matrices
-                    direct_bf16 = {
-                        "attn_hyper_connection.input_mix_weight_down.weight": f"blk.{l}.hc_attn_down.weight",
-                        "attn_hyper_connection.block_inject_weight.weight": f"blk.{l}.hc_attn_inject.weight",
-                        "attn_hyper_connection.input_mix_weight_up.weight": f"blk.{l}.hc_attn_up.weight",
-                        "mlp_hyper_connection.input_mix_weight_down.weight": f"blk.{l}.hc_ffn_down.weight",
-                        "mlp_hyper_connection.block_inject_weight.weight": f"blk.{l}.hc_ffn_inject.weight",
-                        "mlp_hyper_connection.input_mix_weight_up.weight": f"blk.{l}.hc_ffn_up.weight",
-                        "self_attn.q_proj.weight": f"blk.{l}.attn_q.weight",
-                        "self_attn.k_proj.weight": f"blk.{l}.attn_k.weight",
-                        "self_attn.v_proj.weight": f"blk.{l}.attn_v.weight",
-                        "self_attn.o_proj.weight": f"blk.{l}.attn_output.weight",
-                        "ple.key_proj.weight": f"blk.{l}.ple_key.weight",
-                        "ple.value_proj.weight": f"blk.{l}.ple_value.weight",
-                        "mlp.gate.weight": f"blk.{l}.ffn_gate_inp.weight",
-                        "mlp.shared_expert.gate_proj.weight": f"blk.{l}.ffn_gate_shexp.weight",
-                        "mlp.shared_expert.up_proj.weight": f"blk.{l}.ffn_up_shexp.weight",
-                        "mlp.shared_expert.down_proj.weight": f"blk.{l}.ffn_down_shexp.weight",
-                    }
-                    if sub in direct_bf16:
-                        dt, _, arr = sf.read_array(k)
-                        assert dt == "BF16", (k, dt)
-                        max_bf16 = max(max_bf16, check_bf16_finite(arr, k))
-                        write_model_tensor(direct_bf16[sub], arr.tobytes())
-                        continue
-
-                    raise KeyError(f"unhandled layer key: {k} (sub={sub})")
-
-            if model_fd >= 0:
+                convert_keys(sf, keys, cx, want_model, want_engram, write_model, write_engram, stats)
+            if want_model:
                 os.fsync(model_fd)
-            if engram_fd >= 0:
+                model_done.add(sh)
+                save_progress(model_part, {"done_shards": sorted(model_done), "written_model": written_model,
+                                           "max_bf16": stats["max_bf16"], "max_fp8": stats["max_fp8"]})
+            if want_engram:
                 os.fsync(engram_fd)
-            done_shards.add(sh)
-            prog = {
-                "done_shards": sorted(done_shards),
-                "written_model": written_model,
-                "written_engram_shards": sorted(written_engram_shards),
-                "max_bf16": max_bf16,
-                "max_fp8": max_fp8,
-            }
-            with open(prog_path + ".part", "w") as f:
-                json.dump(prog, f)
-            os.rename(prog_path + ".part", prog_path)
+                engram_done.add(sh)
+                save_progress(engram_part, {"done_shards": sorted(engram_done),
+                                            "written_engram_shards": sorted(written_engram_shards),
+                                            "max_fp8": stats["max_fp8"]})
             if args.delete_source and is_tmp:
                 cleanup_temp_shard(tmp_dir, sh)
-            print(f"[shard {sh_idx:2d}/{len(all_shards)}] {sh}: processed in {time.time() - t_proc:.1f}s "
-                  f"(max_bf16={max_bf16:.3f}, max_fp8={max_fp8:.3f})", file=sys.stderr, flush=True)
+            print(f"[shard {sh_idx:2d}/{len(shards)}] {sh}: processed in {time.time() - t_proc:.1f}s "
+                  f"(max_bf16={stats['max_bf16']:.3f}, max_fp8={stats['max_fp8']:.3f})", file=sys.stderr, flush=True)
     finally:
         if model_fd >= 0:
             os.close(model_fd)
         if engram_fd >= 0:
             os.close(engram_fd)
 
-    # 5. Assert 100% completeness before renaming .part -> final
+    # every byte of every tensor written before a .part becomes its final name
     if do_model:
-        missing = [(nm, nb, written_model.get(nm, 0)) for nm, (_, nb, _, _) in model_layout.items()
+        missing = [(nm, nb, written_model.get(nm, 0)) for nm, (_, nb, _, _) in mlay.tensors.items()
                    if written_model.get(nm, 0) != nb]
         assert not missing, f"incomplete model tensors ({len(missing)}): {missing[:5]}"
         os.rename(model_part, model_final)
-        print(f"[ok] wrote {model_final} ({len(model_layout)} tensors, max_bf16={max_bf16:.4f}, max_fp8={max_fp8:.4f})",
-              file=sys.stderr, flush=True)
+        os.remove(progress_path(model_part))
+        print(f"[ok] wrote {model_final} ({len(mlay.tensors)} tensors, max_bf16={stats['max_bf16']:.4f}, "
+              f"max_fp8={stats['max_fp8']:.4f})", file=sys.stderr, flush=True)
     if do_engram:
-        assert len(written_engram_shards) == engram_n_shards, \
+        assert written_engram_shards == set(range(engram_n_shards)), \
             f"engram shards written {len(written_engram_shards)} != {engram_n_shards}"
         os.rename(engram_part, engram_final)
-        print(f"[ok] wrote {engram_final} ({engram_n_shards} shards, {engram_total_rows} rows, FP8_128)",
-              file=sys.stderr, flush=True)
-
-    # Clean up temp dirs + progress file once complete
-    if os.path.exists(prog_path) and os.path.exists(model_final) and os.path.exists(engram_final):
-        os.remove(prog_path)
+        os.remove(progress_path(engram_part))
+        print(f"[ok] wrote {engram_final} ({engram_n_shards} shards, FP8_128)", file=sys.stderr, flush=True)
     if os.path.isdir(tmp_dir) and not os.listdir(tmp_dir):
         os.rmdir(tmp_dir)
 
 
 def open_gguf_index(path: str) -> tuple[dict, dict[str, tuple[int, list[int], int]]]:
+    """(kvs, {name: (abs_off, dims, ttype)} in the file's tensor order)."""
     with open(path, "rb") as f:
         assert f.read(4) == b"GGUF", f"{path}: not GGUF"
         ver, nt, nkv = struct.unpack("<IQQ", f.read(20))
@@ -1176,118 +1249,204 @@ def open_gguf_index(path: str) -> tuple[dict, dict[str, tuple[int, list[int], in
         return kvs, {nm: (data0 + off, dims, tt) for nm, dims, tt, off in ts}
 
 
+class FileChecker:
+    """Compares the bytes conversion would write with one output file, recording which bytes of which tensor were
+    compared so the check can require every byte of every tensor exactly once."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.kvs, self.index = open_gguf_index(path)
+        self.fd = os.open(path, os.O_RDONLY)
+        self.spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        self.compared = 0
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+    def read(self, off: int, n: int) -> bytes:
+        data = os.pread(self.fd, n, off)
+        assert len(data) == n, f"{self.path}: short read at {off}"
+        return data
+
+    def emit(self, name: str, data: bytes, sub_off: int = 0) -> None:
+        assert name in self.index, f"{self.path}: no tensor {name}"
+        off, dims, tt = self.index[name]
+        assert sub_off + len(data) <= tensor_nbytes(dims, tt), f"{name}: [{sub_off}:{sub_off + len(data)}] past its end"
+        got = self.read(off + sub_off, len(data))
+        if got != data:
+            a, b = np.frombuffer(got, dtype=np.uint8), np.frombuffer(data, dtype=np.uint8)
+            at = int(np.flatnonzero(a != b)[0])
+            raise AssertionError(f"{self.path}: {name} byte {sub_off + at} is {a[at]:#04x}, conversion writes {b[at]:#04x}")
+        self.spans[name].append((sub_off, len(data)))
+        self.compared += len(data)
+
+    def uncovered(self, names) -> list[str]:
+        """Of `names`, those whose bytes were not each compared exactly once."""
+        bad = []
+        for nm in names:
+            off, dims, tt = self.index[nm]
+            at = 0
+            for s, n in sorted(self.spans.get(nm, [])):
+                if s != at:
+                    break
+                at += n
+            if at != tensor_nbytes(dims, tt) or sum(n for _, n in self.spans.get(nm, [])) != at:
+                bad.append(nm)
+        return bad
+
+    def assert_complete(self) -> None:
+        bad = self.uncovered(self.index)
+        assert not bad, f"{self.path}: {len(bad)} tensors not compared exactly once in full (first: {bad[:5]})"
+
+
+def check_header(chk: FileChecker, lay: Layout | None, plan: list[tuple[str, list[int], int]]) -> str:
+    """The file's tensor list against the plan, and its whole header against conversion's when `lay` is known."""
+    got = [(nm, dims, tt) for nm, (_, dims, tt) in chk.index.items()]
+    assert got == [(nm, list(d), tt) for nm, d, tt in plan], f"{chk.path}: tensor list differs from the plan"
+    size = os.path.getsize(chk.path)
+    if lay is None:
+        last, (off, dims, tt) = next(reversed(chk.index.items()))
+        assert size == align_up(off + tensor_nbytes(dims, tt)), f"{chk.path}: size {size} disagrees with its tensors"
+        return f"tensor list = plan ({len(plan)})"
+    assert size == lay.total, f"{chk.path}: size {size} != {lay.total}"
+    assert chk.read(0, len(lay.header)) == lay.header, f"{chk.path}: header differs from conversion's"
+    return f"header + tensor list identical ({len(plan)} tensors, {len(lay.header)} header bytes)"
+
+
+def spot_checks(src: Source, model: FileChecker | None, engram: FileChecker | None) -> int:
+    """Independent of convert_keys: decode the file's values and the checkpoint's, compare bits. Returns the count."""
+    v_perm = ShardContext(src).v_perm
+    n = 0
+
+    def gg(chk: FileChecker, name: str, sub_off: int = 0, nbytes: int | None = None) -> bytes:
+        off, dims, tt = chk.index[name]
+        return chk.read(off + sub_off, tensor_nbytes(dims, tt) if nbytes is None else nbytes)
+
+    if model:
+        for gname, hkey, plus1 in [
+            ("output_hc_norm.weight", "model.language_model.hyper_connection_mixer.hc_norm.weight", True),
+            ("blk.0.hc_attn_norm.weight", "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight", True),
+            ("blk.0.ssm_norm.weight", "model.language_model.layers.0.linear_attn.norm.weight", False),
+            ("blk.3.attn_q_norm.weight", "model.language_model.layers.3.self_attn.q_norm.weight", True),
+            ("blk.40.nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight", True),
+        ]:
+            dt, _, raw = src.read_tensor(hkey)
+            ref = bf16_u16_to_f32(np.frombuffer(raw, dtype=np.uint16)) if dt == "BF16" else np.frombuffer(raw, dtype=np.float32)
+            if plus1:
+                ref = ref + np.float32(1.0)
+            got = np.frombuffer(gg(model, gname), dtype=np.float32)
+            assert np.array_equal(ref.view(np.uint32), got.view(np.uint32)), f"{gname} bit mismatch"
+            n += 1
+
+        for l in (0, 38):
+            dt_a, _, raw_a = src.read_tensor(f"model.language_model.layers.{l}.linear_attn.A_log")
+            a_f32 = bf16_u16_to_f32(np.frombuffer(raw_a, dtype=np.uint16)) if dt_a == "BF16" else np.frombuffer(raw_a, dtype=np.float32)
+            ref_a = -np.exp(a_f32[v_perm]).astype(np.float32)
+            got_a = np.frombuffer(gg(model, f"blk.{l}.ssm_a"), dtype=np.float32)
+            assert np.array_equal(ref_a.view(np.uint32), got_a.view(np.uint32)), f"blk.{l}.ssm_a mismatch"
+            _, _, raw_b = src.read_tensor(f"model.language_model.layers.{l}.linear_attn.in_proj_b.weight")
+            ref_b = np.frombuffer(raw_b, dtype=np.uint16).reshape(32, 2048)[v_perm]
+            got_b = np.frombuffer(gg(model, f"blk.{l}.ssm_beta.weight"), dtype=np.uint16).reshape(32, 2048)
+            assert np.array_equal(ref_b, got_b), f"blk.{l}.ssm_beta mismatch"
+            _, _, raw_o = src.read_tensor(f"model.language_model.layers.{l}.linear_attn.out_proj.weight")
+            ref_o = np.frombuffer(raw_o, dtype=np.uint16).reshape(2048, 32, 128)[:, v_perm, :].reshape(2048, 4096)
+            got_o = np.frombuffer(gg(model, f"blk.{l}.ssm_out.weight"), dtype=np.uint16).reshape(2048, 4096)
+            assert np.array_equal(ref_o, got_o), f"blk.{l}.ssm_out mismatch"
+            n += 3
+
+        _, _, raw_iqk = src.read_tensor("model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight")
+        arr_iqk = np.frombuffer(raw_iqk, dtype=np.uint16).reshape(640, 2048)
+        assert np.array_equal(arr_iqk[:512], np.frombuffer(gg(model, "blk.3.indexer.q_proj.weight"), dtype=np.uint16).reshape(512, 2048))
+        assert np.array_equal(arr_iqk[512:], np.frombuffer(gg(model, "blk.3.indexer.k_proj.weight"), dtype=np.uint16).reshape(128, 2048))
+        _, _, raw_fe = src.read_tensor("mtp.fc_embedding.weight")
+        _, _, raw_fh = src.read_tensor("mtp.fc_hidden.weight")
+        ref_eh = np.concatenate([np.frombuffer(raw_fe, dtype=np.uint16).reshape(2048, 2048),
+                                 np.frombuffer(raw_fh, dtype=np.uint16).reshape(2048, 2048)], axis=1)
+        got_eh = np.frombuffer(gg(model, "blk.40.nextn.eh_proj.weight"), dtype=np.uint16).reshape(2048, 4096)
+        assert np.array_equal(ref_eh, got_eh), "blk.40.nextn.eh_proj mismatch"
+        n += 3
+
+        for l, e, proj in [(0, 0, "gate"), (0, 255, "down"), (19, 73, "up"), (39, 128, "down"), (40, 42, "gate")]:
+            pfx = "mtp.layers.0" if l == 40 else f"model.language_model.layers.{l}"
+            wk = f"{pfx}.mlp.experts.{e}.{proj}_proj.weight"
+            _, shp, raw_w = src.read_tensor(wk)
+            _, shps, raw_s = src.read_tensor(wk + "_scale_inv")
+            w_u8 = np.frombuffer(raw_w, dtype=np.uint8).reshape(shp)
+            s_f32 = np.frombuffer(raw_s, dtype=np.float32).reshape(shps)
+            ref_f32 = e4m3_u8_to_f32(w_u8) * np.repeat(np.repeat(s_f32, 128, axis=0), 128, axis=1)
+            ebytes = (shp[0] * shp[1] // 128) * 132
+            got_raw = np.frombuffer(gg(model, f"blk.{l}.ffn_{proj}_exps.weight", e * ebytes, ebytes),
+                                    dtype=np.uint8).reshape(shp[0], shp[1] // 128, 132)
+            got_s = np.ascontiguousarray(got_raw[:, :, :4]).view(np.float32)
+            got_f32 = (e4m3_u8_to_f32(got_raw[:, :, 4:]) * got_s).reshape(shp)
+            assert np.array_equal(ref_f32.view(np.uint32), got_f32.view(np.uint32)), f"blk.{l} e={e} {proj} FP8_128 mismatch"
+            n += 1
+
+    if engram:
+        s_engram = np.float32(src.ple_meta["weight_scale_f32"])
+        sh_rows = int(src.ple_meta["shard_rows"])
+        for s_id, r_local in [(0, 0), (0, 12345), (63, 500000), (127, sh_rows - 1)]:
+            key = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s_id}.weight"
+            ref_row = e4m3_u8_to_f32(np.frombuffer(src.read_range(key, r_local * 128, 128), dtype=np.uint8)) * s_engram
+            got_raw = np.frombuffer(gg(engram, ENGRAM_TENSOR, (s_id * sh_rows + r_local) * 132, 132), dtype=np.uint8)
+            got_row = e4m3_u8_to_f32(got_raw[4:]) * np.frombuffer(got_raw[:4], dtype=np.float32)[0]
+            assert np.array_equal(ref_row.view(np.uint32), got_row.view(np.uint32)), f"engram shard {s_id} row {r_local} mismatch"
+            n += 1
+    return n
+
+
+def check_shard(src: Source, cx: ShardContext, sh: str, keys: list[str], model: FileChecker | None,
+                engram: FileChecker | None, tmp_dir: str) -> None:
+    """Re-run conversion of one shard, comparing every byte it would write with the files."""
+    has_model, has_engram = shard_roles(keys)
+    want_model, want_engram = bool(model) and has_model, bool(engram) and has_engram
+    if not (want_model or want_engram):
+        return
+    sh_path, is_tmp = ensure_shard(sh, src.args.src, tmp_dir, src.args.repo, src.args.revision)
+    try:
+        with SafeTensorsFile(sh_path) as sf:
+            convert_keys(sf, keys, cx, want_model, want_engram, model.emit if model else None,
+                         engram.emit if engram else None, {"max_bf16": 0.0, "max_fp8": 0.0})
+    finally:
+        if is_tmp:
+            cleanup_temp_shard(tmp_dir, sh)
+
+
 def run_check(args: argparse.Namespace) -> None:
-    """Bit-for-bit verification of converted GGUF + Engram against raw HF safetensors via Range requests."""
-    base_url = f"https://huggingface.co/{args.repo}/resolve/{args.revision}"
-    meta_dir = os.path.join(args.out_dir, ".meta")
-    idx = json.load(open(os.path.join(meta_dir, "model.safetensors.index.json")))["weight_map"]
-    model_path = os.path.join(args.out_dir, MODEL_FILENAME)
-    engram_path = os.path.join(args.out_dir, ENGRAM_FILENAME)
-    hdr_cache: dict = {}
-    v_perm = np.array([(h % 16) * 2 + (h // 16) for h in range(32)], dtype=np.int64)
-
-    kvs, m_idx = open_gguf_index(model_path)
-    _, e_idx = open_gguf_index(engram_path)
-    print(f"[check] model={len(m_idx)} tensors (arch={kvs['general.architecture']}, blocks={kvs['qwen4exp.block_count']}), "
-          f"engram={list(e_idx.keys())}", flush=True)
-
-    def read_gg(path: str, index: dict, name: str, sub_off: int = 0, nbytes: int | None = None) -> bytes:
-        off, dims, tt = index[name]
-        nb = tensor_nbytes(dims, tt) if nbytes is None else nbytes
-        with open(path, "rb") as f:
-            f.seek(off + sub_off)
-            return f.read(nb)
-
-    # 1. Check norms (+1 vs direct ssm_norm)
-    for gname, hkey, plus1 in [
-        ("output_hc_norm.weight", "model.language_model.hyper_connection_mixer.hc_norm.weight", True),
-        ("blk.0.hc_attn_norm.weight", "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight", True),
-        ("blk.0.ssm_norm.weight", "model.language_model.layers.0.linear_attn.norm.weight", False),
-        ("blk.3.attn_q_norm.weight", "model.language_model.layers.3.self_attn.q_norm.weight", True),
-        ("blk.40.nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight", True),
-    ]:
-        dt, shp, raw = read_remote_st_tensor(base_url, idx, hkey, hdr_cache)
-        ref = bf16_u16_to_f32(np.frombuffer(raw, dtype=np.uint16)) if dt == "BF16" else np.frombuffer(raw, dtype=np.float32)
-        if plus1:
-            ref = ref + np.float32(1.0)
-        got = np.frombuffer(read_gg(model_path, m_idx, gname), dtype=np.float32)
-        assert np.array_equal(ref.view(np.uint32), got.view(np.uint32)), f"{gname} bit mismatch"
-        print(f"  OK {gname:34s} exact bit match ({len(got)} f32)", flush=True)
-
-    # 2. Check DeltaNet permuted tensors (blk.0 & blk.38)
-    for l in (0, 38):
-        dt_a, _, raw_a = read_remote_st_tensor(base_url, idx, f"model.language_model.layers.{l}.linear_attn.A_log", hdr_cache)
-        a_f32 = bf16_u16_to_f32(np.frombuffer(raw_a, dtype=np.uint16)) if dt_a == "BF16" else np.frombuffer(raw_a, dtype=np.float32)
-        ref_a = -np.exp(a_f32[v_perm]).astype(np.float32)
-        got_a = np.frombuffer(read_gg(model_path, m_idx, f"blk.{l}.ssm_a"), dtype=np.float32)
-        assert np.array_equal(ref_a.view(np.uint32), got_a.view(np.uint32)), f"blk.{l}.ssm_a mismatch"
-
-        dt_b, _, raw_b = read_remote_st_tensor(base_url, idx, f"model.language_model.layers.{l}.linear_attn.in_proj_b.weight", hdr_cache)
-        ref_b = np.frombuffer(raw_b, dtype=np.uint16).reshape(32, 2048)[v_perm]
-        got_b = np.frombuffer(read_gg(model_path, m_idx, f"blk.{l}.ssm_beta.weight"), dtype=np.uint16).reshape(32, 2048)
-        assert np.array_equal(ref_b, got_b), f"blk.{l}.ssm_beta mismatch"
-
-        _, _, raw_o = read_remote_st_tensor(base_url, idx, f"model.language_model.layers.{l}.linear_attn.out_proj.weight", hdr_cache)
-        ref_o = np.frombuffer(raw_o, dtype=np.uint16).reshape(2048, 32, 128)[:, v_perm, :].reshape(2048, 4096)
-        got_o = np.frombuffer(read_gg(model_path, m_idx, f"blk.{l}.ssm_out.weight"), dtype=np.uint16).reshape(2048, 4096)
-        assert np.array_equal(ref_o, got_o), f"blk.{l}.ssm_out mismatch"
-        print(f"  OK blk.{l:2d} DeltaNet ssm_a / ssm_beta / ssm_out exact bit match", flush=True)
-
-    # 3. Check indexer split & MTP eh_proj concat
-    _, _, raw_iqk = read_remote_st_tensor(base_url, idx, "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight", hdr_cache)
-    arr_iqk = np.frombuffer(raw_iqk, dtype=np.uint16).reshape(640, 2048)
-    assert np.array_equal(arr_iqk[:512], np.frombuffer(read_gg(model_path, m_idx, "blk.3.indexer.q_proj.weight"), dtype=np.uint16).reshape(512, 2048))
-    assert np.array_equal(arr_iqk[512:], np.frombuffer(read_gg(model_path, m_idx, "blk.3.indexer.k_proj.weight"), dtype=np.uint16).reshape(128, 2048))
-    _, _, raw_fe = read_remote_st_tensor(base_url, idx, "mtp.fc_embedding.weight", hdr_cache)
-    _, _, raw_fh = read_remote_st_tensor(base_url, idx, "mtp.fc_hidden.weight", hdr_cache)
-    ref_eh = np.concatenate([np.frombuffer(raw_fe, dtype=np.uint16).reshape(2048, 2048),
-                             np.frombuffer(raw_fh, dtype=np.uint16).reshape(2048, 2048)], axis=1)
-    got_eh = np.frombuffer(read_gg(model_path, m_idx, "blk.40.nextn.eh_proj.weight"), dtype=np.uint16).reshape(2048, 4096)
-    assert np.array_equal(ref_eh, got_eh), "blk.40.nextn.eh_proj mismatch"
-    print("  OK indexer split + blk.40.nextn.eh_proj concat exact bit match", flush=True)
-
-    # 4. Check routed FP8_128 experts bit-for-bit across layers 0, 19, 39, 40
-    for l, e, proj in [(0, 0, "gate"), (0, 255, "down"), (19, 73, "up"), (39, 128, "down"), (40, 42, "gate")]:
-        pfx = f"mtp.layers.0" if l == 40 else f"model.language_model.layers.{l}"
-        wk = f"{pfx}.mlp.experts.{e}.{proj}_proj.weight"
-        sk = wk + "_scale_inv"
-        _, shp, raw_w = read_remote_st_tensor(base_url, idx, wk, hdr_cache)
-        _, shps, raw_s = read_remote_st_tensor(base_url, idx, sk, hdr_cache)
-        w_u8 = np.frombuffer(raw_w, dtype=np.uint8).reshape(shp)
-        s_f32 = np.frombuffer(raw_s, dtype=np.float32).reshape(shps)
-        ref_f32 = e4m3_u8_to_f32(w_u8) * np.repeat(np.repeat(s_f32, 128, axis=0), 128, axis=1)
-        ebytes = (shp[0] * shp[1] // 128) * 132
-        got_raw = np.frombuffer(read_gg(model_path, m_idx, f"blk.{l}.ffn_{proj}_exps.weight", e * ebytes, ebytes),
-                                dtype=np.uint8).reshape(shp[0], shp[1] // 128, 132)
-        got_s = np.ascontiguousarray(got_raw[:, :, :4]).view(np.float32)  # [R, nb, 1]
-        got_q = e4m3_u8_to_f32(got_raw[:, :, 4:])  # [R, nb, 128]
-        got_f32 = (got_q * got_s).reshape(shp)
-        assert np.array_equal(ref_f32.view(np.uint32), got_f32.view(np.uint32)), f"blk.{l} e={e} {proj} FP8_128 mismatch"
-        print(f"  OK blk.{l:2d} expert[{e:3d}] {proj:4s} FP8_128 exact 0-ULP bit match ({shp})", flush=True)
-
-    # 5. Check Engram FP8_128 sampled rows across shards 0, 63, 127
-    ple_meta = json.load(open(os.path.join(meta_dir, "ple_meta.json")))
-    s_engram = np.float32(ple_meta["weight_scale_f32"])
-    sh_rows = int(ple_meta["shard_rows"])
-    for s_id, r_local in [(0, 0), (0, 12345), (63, 500000), (127, sh_rows - 1)]:
-        key = f"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s_id}.weight"
-        sh_file = idx[key]
-        if sh_file not in hdr_cache:
-            url = f"{base_url}/{sh_file}"
-            hlen = struct.unpack("<Q", fetch_url_range(url, 0, 8))[0]
-            hdr_cache[sh_file] = (8 + hlen, json.loads(fetch_url_range(url, 8, hlen)))
-        d0, hdr = hdr_cache[sh_file]
-        t = hdr[key]
-        raw_row = fetch_url_range(f"{base_url}/{sh_file}", d0 + t["data_offsets"][0] + r_local * 128, 128)
-        ref_row = e4m3_u8_to_f32(np.frombuffer(raw_row, dtype=np.uint8)) * s_engram
-        g_row = s_id * sh_rows + r_local
-        got_raw = np.frombuffer(read_gg(engram_path, e_idx, "per_layer_token_embd.weight", g_row * 132, 132), dtype=np.uint8)
-        got_s = np.frombuffer(got_raw[:4], dtype=np.float32)[0]
-        got_row = e4m3_u8_to_f32(got_raw[4:]) * got_s
-        assert np.array_equal(ref_row.view(np.uint32), got_row.view(np.uint32)), f"engram shard {s_id} row {r_local} mismatch"
-        print(f"  OK engram shard_{s_id:3d} row {r_local:7d} (global {g_row:9d}) exact 0-ULP bit match", flush=True)
-
-    print("[check] ALL VERIFICATIONS PASSED 100% BIT-EXACT!", flush=True)
+    """Verify the outputs against the checkpoint: every byte of every tensor against a fresh conversion of every
+    shard (one transform, convert_keys), the tensor list against the plan and, with --vocab-from, the whole header;
+    then independent decode spot checks of the mapping (permutations, splits, +1 norms, FP8_128 values)."""
+    src = Source(args)
+    cx = ShardContext(src)
+    model = FileChecker(os.path.join(args.out_dir, MODEL_FILENAME)) if not args.engram_only else None
+    engram = FileChecker(os.path.join(args.out_dir, ENGRAM_FILENAME)) if not args.model_only else None
+    tmp_dir = os.path.join(args.out_dir, ".check_shards")
+    said = []
+    try:
+        if model:
+            lay = model_layout(args, src) if args.vocab_from else None
+            said.append(f"model {check_header(model, lay, build_model_plan(src.tc))}")
+        if engram:
+            elay = engram_layout(args, src)
+            said.append(f"engram {check_header(engram, elay, elay.plan)}")
+        shards = src.text_shards()
+        for i, (sh, keys) in enumerate(shards.items(), 1):
+            t0 = time.time()
+            check_shard(src, cx, sh, keys, model, engram, tmp_dir)
+            print(f"[check {i:2d}/{len(shards)}] {sh}: {time.time() - t0:.1f}s", file=sys.stderr, flush=True)
+        for chk in (model, engram):
+            if chk:
+                chk.assert_complete()
+                said.append(f"every byte of {os.path.basename(chk.path)}'s {len(chk.index)} tensors "
+                            f"({chk.compared / 1e9:.2f} GB) matches a fresh conversion")
+        said.append(f"{spot_checks(src, model, engram)} independent decode spot checks match the checkpoint")
+    finally:
+        for chk in (model, engram):
+            if chk:
+                chk.close()
+        if os.path.isdir(tmp_dir) and not os.listdir(tmp_dir):
+            os.rmdir(tmp_dir)
+    print("[check] passed: " + "; ".join(said), flush=True)
 
 
 def main() -> None:
@@ -1295,13 +1454,17 @@ def main() -> None:
     ap.add_argument("--repo", default=DEFAULT_REPO)
     ap.add_argument("--revision", default=DEFAULT_REV)
     ap.add_argument("--src", default=None, help="optional local HF checkpoint dir (else stream per-shard via hf download)")
-    ap.add_argument("--vocab-from", default="", help="existing Qwen4 GGUF to copy verified tokenizer.ggml.* from")
+    ap.add_argument("--vocab-from", default="", help="existing Qwen4 GGUF to copy verified tokenizer.ggml.* from "
+                                                     "(with --check: also compare the model's whole header)")
     ap.add_argument("--out-dir", required=True, help="output directory for Qwen4-35B-A3B-FP8.gguf and engram")
     ap.add_argument("--delete-source", action="store_true", help="delete each downloaded HF shard immediately after writing")
     ap.add_argument("--model-only", action="store_true")
     ap.add_argument("--engram-only", action="store_true")
-    ap.add_argument("--check", action="store_true", help="verify converted outputs bit-for-bit against HF checkpoint")
+    ap.add_argument("--check", action="store_true",
+                    help="verify the outputs: every tensor byte against a fresh conversion of every shard, plus "
+                         "independent decode spot checks (downloads each shard not in --src, then deletes it)")
     args = ap.parse_args()
+    assert not (args.model_only and args.engram_only), "--model-only and --engram-only exclude each other"
     if args.check:
         run_check(args)
     else:

@@ -61,7 +61,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | `osmos-evo-1017` | 147 GB (UD-IQ1_M + 34 GB delta + 23 GB patch) + 203 GB Engram | 1M | **default DeepSeek**: halfway from IQ1_M to IQ2_XXS quality, faster than either |
 | `ud-iq1_s` / `ud-iq1_m` / `ud-iq2_xxs` | 122 / 140 / 165 GB + 203 GB Engram | 1M | stock unsloth DeepSeek quants (speed -> closest to BF16) |
 | `qwen38-ud-iq3_xxs` | 84 GB + 3 GB MTP head | 512K | Qwen3.8, 100% resident in GPU memory (`qwen38-ud-q4_k_xl`: 111 GB, SSD n-gram) |
-| `qwen4-35b-a3b-fp8` | 39.8 GB (lossless `FP8_128` + verbatim BF16, inline MTP) + 41.0 GB BF16 Engram (SSD-streamed) | 1M | **lossless Qwen4** (`rig`: `qwen4`): 0-loss vs official FP8 checkpoint, Wiki10K PPL 6.3784, 57.8 GiB resident @ 1M (51 GiB free) |
+| `qwen4-35b-a3b-fp8` | 39.8 GB (lossless `FP8_128` + verbatim BF16, inline MTP) + 41.0 GB BF16 Engram (SSD-streamed) | 1M | **lossless-weights Qwen4** (`rig`: `qwen4`): the official FP8 checkpoint's weights bit-for-bit + BF16 Engram, Wiki10K PPL 6.3784, 57.8 GiB resident @ 1M (51 GiB free) |
 | `qwen4-35b-a3b-q4` | 23.7 GB (`UD-Q4_K_M`, inline MTP) + 41.0 GB BF16 Engram (SSD-streamed) | 1M | fast Qwen4 (`rig`: `qwen4-s`; alias: `qwen4-35b-a3b`): 67–235 tok/s drafted, 39.1 GiB resident @ 1M |
 | `osmos-evo-inkling` | 158 GB (UD-IQ1_S + 55.5 GB delta) + 1.3 GB drafter | 512K | Inkling-2-Small (IQ2_S/IQ3_XXS down, Q5_K attn/head, Q8 KV) |
 | `hy4-flash` | 92 GB (~79 GiB resident) + 63 GB Engram + 1.7 GB DFly2 | 1M | Tencent Hy4-flash 220B (~11B active), AngelSlim Q3_K |
@@ -154,7 +154,7 @@ Single-stream prompt prefill (`0 → D`) and plain decode throughput across cont
 | `osmos-evo-1017` (1M, 768B) | 166\* | **372** | **468** | **536** | **539** | **285** @ 1,013K |
 | `osmos-evo-inkling` (512K, `q8`) | **352** | **353** | **337** | **312** | **288** | **236** @ 256K |
 
-`qwen4-35b-a3b-q4` and `qwen4-35b-a3b-fp8` (`v0.25.1`), `minicpm5` (`v0.24.1`): one `osmos-serve --no-slots` per depth at the pack's shipped settings, the first D tokens of one non-repeating text (`0 → D` timed), then 256 plain tokens. Lossless `qwen4-35b-a3b-fp8` tracks `qwen4-35b-a3b-q4` prefill within 1–2% through 128K and matches it outright at 256K (**1,341** vs **1,338** tok/s), while `qwen4-35b-a3b-q4` plain decode gains **+4.5–6.6%** across every depth vs `v0.24.1` with 0 hash diffs.
+`qwen4-35b-a3b-q4` and `qwen4-35b-a3b-fp8` (`v0.25.1`), `minicpm5` (`v0.24.1`): one `osmos-serve --no-slots` per depth at the pack's shipped settings, the first D tokens of one non-repeating text (`0 → D` timed), then 256 plain tokens. Lossless `qwen4-35b-a3b-fp8` tracks `qwen4-35b-a3b-q4` prefill within 1.2–2.3% through 128K and matches it outright at 256K (**1,341** vs **1,338** tok/s), while `qwen4-35b-a3b-q4` plain decode gains **+4.2–6.6%** across every depth vs `v0.24.1` with 0 hash diffs.
 
 \*Cold-start 4K includes initial SSD Engram/expert warmup; steady-state marginal prefill across 16K–64K runs at **629–634 tok/s** on `osmos-evo-1017` and **552–567 tok/s** on `hy4-flash`.
 
@@ -194,7 +194,7 @@ Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prom
 | `osmos1.7b` (no drafter) | 32K | 101.0 / 196.1 / 360.8 / **544.6 tok/s (5.39×)** | — |
 | `qwen4-35b-a3b-q4` (`0.25.1`) | 32K | 46.4 / 78.0 / 125.8 / **191.7 tok/s (4.13×)** | 67.1 / 107.7 / 168.3 / **235.1 tok/s (3.50×)** |
 | `minicpm5` (`0.24.1`) | 32K | 62.9 / 98.5 / 138.2 / **181.4 tok/s (2.88×)** | 88.1 / 127.4 / 170.6 / **219.8 tok/s (2.49×)** |
-| `qwen4-35b-a3b-fp8` (`0.25.1`) | 32K | 29.4 / 50.6 / 84.5 / **131.2 tok/s (4.47×)** | 45.2 / 76.7 / 118.2 / **174.6 tok/s (3.86×)** |
+| `qwen4-35b-a3b-fp8` (`0.25.1`) | 32K | 29.4 / 50.6 / 84.5 / **131.2 tok/s (4.46×)** | 45.2 / 76.7 / 118.2 / **174.6 tok/s (3.86×)** |
 | `qwen38-ud-iq3_xxs` | 32K (512K S=4) | 29.6 / 51.3 / 61.0 (64.3) / **97.4 tok/s** | 40.1 / 61.9 / 78.1 (**84.1**) / **109.6 tok/s** |
 | `inkling-2-mini` (`0.22.0`) | **1M** | 28.9 / — / 58.1 / **81.9 tok/s (2.84×)** | 35.5 / — / 73.1 / **97.9 tok/s (2.76×)** |
 | `inkling-2-mini-liberated` | 32K | 29.2 / 42.3 / 65.2 / **86.2 tok/s (2.95×)** | 34.4 / 50.0 / 79.6 / **103.3 tok/s (3.00×)** |
