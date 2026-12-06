@@ -182,9 +182,12 @@ bool fwd_dense(Forward *f, char *err)
   return ok;
 }
 
-/* what the forward has built so far (its records' bytes, the resident set's, the drafter's): the plan's fixed part,
-   counted - not a reading of the GPU's free memory (others' work moves that) */
-static uint64_t built(const Forward *f) { return f->bufs.bytes + resident_bytes(f->res) + fwd_drafter_bytes(f->drafter); }
+/* what the forward has built so far (its records' bytes, the resident set's, the drafter's, a looped adapter's): the
+   plan's fixed part, counted - not a reading of the GPU's free memory (others' work moves that) */
+static uint64_t built(const Forward *f)
+{
+  return f->bufs.bytes + resident_bytes(f->res) + fwd_drafter_bytes(f->drafter) + recur_device_bytes(f->recur);
+}
 
 /* the experts through the membrane (osmos/mem/experts.h): the shared plan, the whole build's budget - the experts'
    room what the rest leaves (the build so far, the stream, the slack; budget 0 the least: a layer's) - their warm

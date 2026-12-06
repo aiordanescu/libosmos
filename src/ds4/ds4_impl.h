@@ -32,7 +32,8 @@
 #include "osmos/ds4/forward.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/model/dspark.h"
-#include "osmos/ds4/loop.h"
+#include "osmos/ds4/recur.h"
+#include "osmos/recur/recur.h"
 
 #define FWD_MAX_FILES WEIGHTS_MAX_FILES
 #define FWD_SCORE_BYTES (512ull << 20) /* the indexer's scores at most: past it a step is scored in chunks of
@@ -48,9 +49,9 @@
 #define FWD_MAX_GROUPS 64                           /* a layer's wo_a groups */
 #define LANE_PAIRS OPS_MAX_EXPERTS             /* a small step's pairs (the lane's): fewer than a layer's experts */
 #define LANE_ROWS (LANE_PAIRS + MV_MAX_TOKENS) /* the lane's rows' buffers: an entry's rows past it read, not used */
-/* a sequence's window rings at most: a layer's, and the R5-A loop's core layers' again for each pass past the first
-   (hip_ds4_loop.c: ds4_loop_slot's) */
-#define FWD_MAX_RINGS (WEIGHTS_MAX_LAYERS * DS4_LOOP_PASSES_MAX)
+/* a sequence's window rings at most: a layer's, and a looped core's layers' again for each pass past the first (the
+   recur module's slots: osmos/recur/schedule.h) */
+#define FWD_MAX_RINGS (WEIGHTS_MAX_LAYERS * RECUR_PASSES_MAX)
 #define FWD_GUESS_K 6 /* a token's next-layer experts guessed (hip_ds4_guess.c): the router's top this many */
 /* a layer's routing tables at most for `pairs` pairs: 3 matrix pointers, 4 offsets, a count an entry (an expert, or
    a part of MM_MAX_TOKENS of one: at most pairs entries); an order and a pair a pair; 2 x 16 slots an expert; plus
@@ -297,12 +298,12 @@ struct Forward
   int32_t *slot;
   OsmosProbe probe;
   void *probe_arg;
-  /* the visits (hip_ds4_loop.c): a layer's once, or with the R5-A loop its core's T times. next: the layer the next
-     visit runs (n_layers past the last), ring: this visit's window ring (the layer's, or its pass's), lora: this
-     visit's adapter sites (NULL: the stock layer). loop NULL: none, every visit the stock forward's */
+  /* the visits (hip_ds4_recur.c): a layer's once, or with a looped adapter its core's T times (the recur module's
+     schedule). next: the layer the next visit runs (n_layers past the last), ring: this visit's window ring (its
+     slot), visit: the module's (NULL: the stock layer). recur NULL: none, every visit the stock forward's */
   int n_visits, n_rings, next, ring;
-  const Ds4LoraDev *lora;
-  struct FwdLoop *loop;
+  const RecurVisit *visit;
+  Recur *recur;
 };
 
 struct Seq
@@ -379,21 +380,20 @@ bool fwd_lane_q8(const Forward *f, int l);
 bool fwd_npu_make(Forward *f, const char *dir, float share, char *err);
 /* the drafter's plan, read before the forward's GPU memory (its index, its target layers checked: at[]), and the
    drafter made from it at the forward's end (ix its from then on); destroyed with the forward */
-/* hip_ds4_loop.c: the R5-A loop (DESIGN.md, "the R5-A loop"). fwd_loop_make: o's adapter read, checked against the
-   forward and kept on the GPU (F32) - before the experts, which take what is left; at T = 1 the adapter checked, then
-   dropped: nothing made, every visit the stock forward's. fwd_visit: visit v's layer and pass (and Forward's next,
-   ring and lora for it). fwd_loop_in, fwd_loop_out: the running sub-batch's streams before a visit's layer_in (the
-   entry, LoopCD-Hidden) and after its layer_out (the anchor, LoopCD's reference). fwd_lora: y += the visit's site's
-   delta, nothing without one */
-bool fwd_loop_make(Forward *f, const Ds4LoopOptions *o, char *err);
-void fwd_loop_destroy(Forward *f);
+/* hip_ds4_recur.c: the forward on the recur module (DESIGN.md, "the recur module"). fwd_recur_make: o's adapter read,
+   checked against the forward and kept on the GPU (F32) - before the experts, which take what is left; at T = 1 the
+   adapter checked, then dropped: nothing made, every visit the stock forward's. fwd_visit: visit v's layer and pass
+   (and Forward's next, ring and visit for it). fwd_recur_in, fwd_recur_out: the running sub-batch's streams before a
+   visit's layer_in (the entry, LoopCD-Hidden) and after its layer_out (the anchor, LoopCD's reference). fwd_lora: y +=
+   the visit's site's delta, nothing without one */
+bool fwd_recur_make(Forward *f, const RecurOptions *o, char *err);
+void fwd_recur_destroy(Forward *f);
 int fwd_visit(Forward *f, int v, int *pass);
-bool fwd_loop_edge(const Forward *f, int l); /* the streams change between layer l's end and the next visit's start */
-bool fwd_loop_in(Forward *f, int l, int pass, char *err);
-bool fwd_loop_out(Forward *f, int l, int pass, char *err);
-bool fwd_lora(Forward *f, Ds4LoraSite site, const float *x, uint32_t xs, const void *x16, uint32_t n, float *y,
-              uint32_t ys);
-uint64_t fwd_loop_identity(const Forward *f, uint64_t h);
+bool fwd_recur_edge(const Forward *f); /* the streams change between this visit's end and the next's start */
+bool fwd_recur_in(Forward *f, char *err);
+bool fwd_recur_out(Forward *f, char *err);
+bool fwd_lora(Forward *f, Ds4Site site, const float *x, uint32_t xs, const void *x16, uint32_t n, float *y, uint32_t ys);
+uint64_t fwd_recur_identity(const Forward *f, uint64_t h);
 bool fwd_drafter_plan(const Forward *f, const char *dir, DsparkIndex **ix, bool *at, char *err);
 struct Drafter *fwd_drafter_make(Forward *f, DsparkIndex *ix, char *err);
 void fwd_drafter_destroy(struct Drafter *d);

@@ -126,8 +126,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              o->no_int8,
                              kv_tokens,
                              o->keep,
-                             {o->loop, o->loop_passes, o->loop_cd,
-                              o->loop_cd_first ? DS4_LOOP_REF_FIRST : DS4_LOOP_REF_PREV}};
+                             {o->loop, o->loop_passes, o->loop_cd, o->loop_cd_first}};
   e->experts = (uint32_t)m->w->geo.n_experts;
   if (!(e->f = forward_create_with(m->w, &fo, err)))
     return e_destroy(e), NULL;

@@ -139,19 +139,19 @@ static bool shared_on(Forward *f, int l, void *stream)
   Scratch *b = &f->b;
   const uint32_t D = g->n_embd, FF = g->expert_ff, n = f->n;
   const bool fits = n <= MM_MAX_TOKENS; /* the swiglu writes the down's x16 (ops_swiglu_x16) */
-  const bool drop_shh = fits && !f->probe && !f->loop && mm_known(fwd_type(f, L->sh_down));
+  const bool drop_shh = fits && !f->probe && !f->recur && mm_known(fwd_type(f, L->sh_down));
   /* the input's x16 the FFN's mix wrote (f->xf_x16; the router's and the guess's matrices, between, read F32 - or
      write this same x16 of xf). a looped visit's adapter (fwd_lora: nothing on a stock one) onto w1's and w3's before
      the SwiGLU, w2's onto the output */
   return fwd_mat2_on(f, L->sh_gate, fwd_dev(f, L->sh_gate), FF, b->sga, FF, L->sh_up, fwd_dev(f, L->sh_up), FF, b->sup,
                      FF, D, b->xf, D, n, f->xf_x16, stream) &&
-         fwd_lora(f, DS4_LORA_SH_GATE, b->xf, D, NULL, n, b->sga, FF) &&
-         fwd_lora(f, DS4_LORA_SH_UP, b->xf, D, NULL, n, b->sup, FF) &&
+         fwd_lora(f, DS4_SITE_SH_GATE, b->xf, D, NULL, n, b->sga, FF) &&
+         fwd_lora(f, DS4_SITE_SH_UP, b->xf, D, NULL, n, b->sup, FF) &&
          (fits ? ops_swiglu_x16(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, drop_shh ? NULL : b->shh, b->x16,
                                 b->overflow, stream)
                : ops_swiglu(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, stream)) &&
          fwd_mat_ready_on(f, L->sh_down, fwd_dev(f, L->sh_down), D, FF, b->shh, FF, n, b->sye, D, fits, stream) &&
-         fwd_lora(f, DS4_LORA_SH_DOWN, b->shh, FF, NULL, n, b->sye, D);
+         fwd_lora(f, DS4_SITE_SH_DOWN, b->shh, FF, NULL, n, b->sye, D);
 }
 
 static bool shared(Forward *f, int l) { return shared_on(f, l, NULL); }
@@ -199,7 +199,7 @@ static bool fwd_moe_whole_small(Forward *f, int l, char *err)
       !moe_stage_carve(&c, 3ull * P * sizeof *dwptr, (void **)&dwptr))
     return osmos_fail(err, "the experts' staging buffer overflowed");
   const void *const *tab = f->exp_tab + (uint64_t)l * 3 * E;
-  const bool side = f->s2 && !f->loop && n <= 2 && !mm_known(fwd_type(f, L->router));
+  const bool side = f->s2 && !f->recur && n <= 2 && !mm_known(fwd_type(f, L->router));
   bool ok = true;
   if (side)
     ok = hipEventRecord(f->e_sh_in, NULL) == hipSuccess &&
