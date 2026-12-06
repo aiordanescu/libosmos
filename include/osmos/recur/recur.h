@@ -40,7 +40,8 @@ typedef struct RecurHooks
 } RecurHooks;
 
 /* the running sub-batch's rows: its streams h ([n][hc][d] F32) and the family's aux ([n][aux]), its index; with
-   Prompt-Split each row's flag (1: a prompt row, its bridges off; NULL: none) */
+   Prompt-Split each row's flag (host memory, n of them: 1 a prompt row, its bridges off; NULL: none - every row
+   bridged) */
 typedef struct RecurRows
 {
   float *h, *aux;
@@ -82,8 +83,8 @@ recur_make
   RECUR_PASSES_MAX, omega not finite, an adapter refused, Prompt-Split for a format without it (at T = 1 too), or GPU
   memory refused. alesha-v3's bridges run (its gated
   entry and mixers, recur_v3_entry and recur_v3_mixer, a pass whose gates are all zero the references' short circuit:
-  the entry the anchor, a mixer nothing), its LoRAs where all zero (skipped, as Titus's); Loop4-HC's bridges where
-  their gates are zero; others refused by name, not run by this build yet, as is loop_cd_thinking with an omega.
+  the entry the anchor, a mixer nothing), its LoRAs where all zero (skipped, as Titus's); Loop4-HC's depth-attention
+  bridges and their history (recur_hist.h); loop_cd_thinking with an omega refused by name, not run by this build.
   LoopCD's RMS: a stream's row (R5-A, per_stream) or a token's hc streams (alesha-v3's global).
 
 recur_destroy
@@ -93,10 +94,12 @@ recur_schedule_of
   the visits the family's forward iterates in place of its layers (osmos/recur/schedule.h).
 
 recur_in, recur_out
-  the running sub-batch around a visit: in before its layer's input (the entry bridge, a mixer, LoopCD), out after its
-  layer's output (the anchor and aux kept, LoopCD's reference, a pass's exit, a mixer after its layer) - nothing for a
-  visit with no flag of its side. k's flush first (h made whole) wherever a side has a flag. queued on the default
-  stream; false with why for a GPU call refused.
+  the running sub-batch around a visit: in before its layer's input (the entry bridge, a mixer, LoopCD, Prompt-Split's
+  prompt rows taking the first pass's exit), out after its layer's output (the anchor and aux kept, a mixer after its
+  layer, the layer's output kept in the history, LoopCD's reference, a pass's exit) - nothing for a visit with no flag
+  of its side. k's flush first (h made whole) wherever a side has a flag. a depth-attention bridge (Loop4-HC) over
+  rows that are all a prompt's launches nothing (the entry the anchor's copy, a mixer nothing: the reference's masks'
+  values), over some the kernels' row flags. queued on the default stream; false with why for a GPU call refused.
 
 recur_lora_on, recur_lora, recur_lora_at
   whether visit v adapts the site (a LoRA of v's layer, v.lora: R5-A's the same every pass, alesha-v3's B gated by v's
