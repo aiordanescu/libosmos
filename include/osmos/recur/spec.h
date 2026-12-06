@@ -9,6 +9,8 @@
 
 #define RECUR_PASSES_MAX 8   /* a core's passes T at most: the depths every reference evaluates (1 .. 8) */
 #define RECUR_LAYERS_MAX 64  /* a model's layers at most: every family's (WEIGHTS_MAX_LAYERS, Q4X_MAX_LAYERS) */
+#define RECUR_CORE_MAX 32    /* a core's layers at most (Flash-Next's 16, Qwen4's 16, twice over) */
+#define RECUR_LORAS_MAX 640  /* an adapter's LoRAs at most: 13 sites a layer over a core and a coda of 24 layers */
 #define RECUR_GROUPS_MAX 64  /* a site's groups at most: DeepSeek's wo_a (the forward's FWD_MAX_GROUPS) */
 #define RECUR_RANK_MAX 256   /* a low rank at most, a power of two: one block's threads (kernels/recur.hip) */
 #define RECUR_SITES_MAX 16   /* a family's adaptable projections at most (DeepSeek 8, Qwen4 13) */
@@ -23,8 +25,8 @@
 typedef enum RecurFormat
 {
   RECUR_FMT_R5A,  /* sushi-dsv41-loop-v1: loop.json, entry.safetensors, core/ and coda/ (DeepSeek-V4.1's R5-A) */
-  RECUR_FMT_V3,   /* alesha-v3: ckpt.safetensors + ckpt.json (Qwen4, Qwen3.8-Flash-Next) - not read by this build */
-  RECUR_FMT_L4HC, /* Loop4-HC v3.0: *.safetensors + its .json (Qwen4) - not read by this build */
+  RECUR_FMT_V3,   /* alesha-v3: ckpt.safetensors + its sibling ckpt.json, "version": 3 (Qwen4, Qwen3.8-Flash-Next) */
+  RECUR_FMT_L4HC, /* Loop4-HC v3.0: *.safetensors + its sibling .json, "version": "loop4-hc-v3.0-zero-lora" (Qwen4) */
 } RecurFormat;
 
 typedef enum RecurBridgeKind
@@ -40,11 +42,40 @@ typedef enum RecurBridgeKind
 /* an R5-A entry's parts (entry.p<q>.{gs, gm, a, b}): gates [hc][d], a [2 d][rank], b [rank][d] */
 enum { RECUR_R5A_GS, RECUR_R5A_GM, RECUR_R5A_A, RECUR_R5A_B, RECUR_R5A_PARTS };
 
+/* a gated (alesha-v3) or depth-attention (Loop4-HC) bridge's parts, as the files store them (one slot: part[0][p]) */
+typedef enum RecurPart
+{
+  RECUR_NORM1,                           /* norm_s (entries) / norm (mixers): [hc d] */
+  RECUR_NORM2,                           /* norm_a (entries) */
+  RECUR_A,                               /* [rank][in]: entry in 2 hc d ([s | anchor]), mixer hc d */
+  RECUR_B,                               /* [hc d][rank] */
+  RECUR_G1, RECUR_G1_PASS, RECUR_G1_REM, /* the gate on (s - base) / on the mixer's base: [hc d], [rows][hc d] */
+  RECUR_G2, RECUR_G2_PASS, RECUR_G2_REM, /* the gate on the low-rank delta */
+  RECUR_Q_PROJ, RECUR_K_PROJ,            /* Loop4-HC: [hc][d][query] */
+  RECUR_Q_PASS, RECUR_Q_REM,             /* Loop4-HC: [rows][hc][query] */
+  RECUR_BIAS0, RECUR_SLOT_BIAS,          /* Loop4-HC: [hc] (the anchor's / self's), [rows][hc] */
+  RECUR_PARTS
+} RecurPart;
+_Static_assert(RECUR_PARTS <= RECUR_PARTS_MAX, "a bridge's parts fit its row");
+
+/* a layer's kind, as a site names the kinds it is on (0: every layer) */
+enum
+{
+  RECUR_KIND_ATTENTION = 1u << 0, /* full attention (Qwen's QSA layers) */
+  RECUR_KIND_RECURRENT = 1u << 1, /* a recurrent mixer (Qwen's Gated DeltaNet layers) */
+};
+
 /* LoopCD-Hidden's RMS: a row's (R5-A), the whole hidden's (alesha-v3), each hc stream's (Titus, Loop4-HC) */
 typedef enum RecurCdRms { RECUR_CD_RMS_ROW, RECUR_CD_RMS_GLOBAL, RECUR_CD_RMS_STREAM } RecurCdRms;
 
-/* the layout of a site's output rows against the checkpoint's (Qwen's GDN value heads: the GGUF's tiled order) */
-typedef enum RecurPerm { RECUR_PERM_NONE, RECUR_PERM_VHEAD_TILED } RecurPerm;
+/* the layout of a site's rows (or inputs) against the checkpoint's: Qwen's GDN value heads in the GGUF's tiled order
+   (llama.cpp's converter) where the checkpoint groups them */
+typedef enum RecurPerm
+{
+  RECUR_PERM_NONE,
+  RECUR_PERM_VHEAD_TILED,    /* the output rows from perm_at on: value heads of perm_w rows */
+  RECUR_PERM_VHEAD_TILED_IN, /* the inputs from perm_at on (the projection out of the value heads) */
+} RecurPerm;
 
 /* a tensor of one of the adapter's files (t NULL: none) */
 typedef struct RecurTensor
@@ -72,8 +103,9 @@ typedef struct RecurLora
   bool coda;      /* past the core (runs on the coda's one visit when T > 1), else the core's (passes >= 1) */
   uint32_t rank, groups;
   float scale;    /* alpha / rank */
-  RecurTensor a[RECUR_GROUPS_MAX], b[RECUR_GROUPS_MAX];
-  RecurTensor pass_gate, rem_gate; /* alesha-v3's per-pass scales of b (folded at upload); none for R5-A */
+  RecurTensor a[RECUR_GROUPS_MAX], b[RECUR_GROUPS_MAX]; /* R5-A's as above; alesha-v3's as torch stores them: a [rank][in],
+                                                           b [out][rank] (the fold transposes) */
+  RecurTensor pass_gate, rem_gate; /* alesha-v3's per-pass scales of b ([rows][rank], folded at upload); none for R5-A */
 } RecurLora;
 
 /* LoopCD-Hidden as the adapter ships it (the build's options choose omega and the reference) */
@@ -117,6 +149,9 @@ typedef struct RecurSite
   uint32_t in, out, groups;
   uint32_t out_at, out_w;       /* its rows in a fused output buffer (0, 0: not fused) */
   RecurPerm perm;
+  uint32_t perm_at, perm_k, perm_v, perm_w; /* the permuted part: from index perm_at, perm_v value heads of perm_w over
+                                               perm_k key heads */
+  uint8_t kinds;                /* RECUR_KIND_* of the layers it is on (0: every layer) */
 } RecurSite;
 
 /* a family's model as a loader checks an adapter against it */
@@ -125,6 +160,8 @@ typedef struct RecurModel
   const char *arch;             /* general.architecture: "deepseek41" */
   int n_layers;
   uint32_t hc, d;               /* the streams: [token][hc][d] F32 */
+  uint32_t n_experts;           /* the routed experts (an adapter's sidecar may name them; 0: not checked) */
+  uint8_t kind[RECUR_LAYERS_MAX]; /* each layer's RECUR_KIND_* (0: one kind throughout) */
   uint32_t n_sites;
   const RecurSite *site;
   const void *fam;
@@ -135,6 +172,10 @@ typedef struct RecurModel
 RecurSpec *recur_spec_open(const char *path, const RecurModel *m, char err[OSMOS_ERR]);
 void recur_spec_close(RecurSpec *s);
 int recur_site_of(const RecurModel *m, const char *name);
+/* whether site k is on layer l */
+bool recur_site_on(const RecurModel *m, uint32_t k, int l);
+/* the pass-gate row a bridge or LoRA reads for pass index idx ((p - 1) or (T - 1 - p)): clamped to 0 .. slot_cap */
+static inline int recur_slot(const RecurSpec *s, int idx) { return idx < 0 ? 0 : idx > s->slot_cap ? s->slot_cap : idx; }
 
 #endif
 
@@ -154,21 +195,32 @@ RecurSpec
 
 RecurBridge
   part[slot][p]: R5-A's entry has one slot a trained pass past the first (entry.p<q>: slot q - 1, a pass p >= 1 reading
-  slot min(p, trained - 1) - 1), its parts RECUR_R5A_*; the other kinds keep one slot, their parts named with their
-  loaders, their per-pass gates as rows folded at upload (row min(p - 1, slot_cap) and min(T - 1 - p, slot_cap)).
+  slot min(p, trained - 1) - 1), its parts RECUR_R5A_*; the other kinds keep one slot, their parts RecurPart, their
+  per-pass gates as rows folded at upload (osmos/recur/fold.h: row recur_slot(p - 1) and recur_slot(T - 1 - p)).
+  alesha-v3's entry runs before core_start, its mixers before their layer; Loop4-HC's mixers after theirs (after).
 
 RecurModel
-  the family's side of a load: its layers and streams, the sites it can adapt (canonical names, shapes from its
-  geometry, fused rows, row layout) and whether a core is repeatable (DeepSeek: no KV source, Engram or compressed KV
-  from inside the core, the candidate blocks' source before it). recur_site_of: a site's index by its canonical name,
-  or -1.
+  the family's side of a load: its layers (and each one's kind) and streams, its experts, the sites it can adapt
+  (canonical names, shapes from its geometry, fused rows, row layout, the layer kinds they are on) and whether a core
+  is repeatable (DeepSeek: no KV source, Engram or compressed KV from inside the core, the candidate blocks' source
+  before it; Qwen: not the Engram's layer). recur_site_of: a site's index by its canonical name, or -1. recur_site_on:
+  the site's kinds hold layer l's kind (a site of no kinds is on every layer).
 
 recur_spec_open
   the adapter at path, its format told by a fixed rule list: a directory holding loop.json is R5-A's; a safetensors
-  file whose sibling .json says "version": 3 is alesha-v3's, "version": "loop4-hc-..." Loop4-HC's (both refused by
-  name: not read by this build); anything else refused, the rules named. then the format's loader, then the checks
-  every format shares (the core inside the model's layers past the first and repeatable, hc and d the model's, the
-  trained passes 2 .. RECUR_PASSES_MAX). NULL with the file, key or tensor and why in err.
+  file whose sibling .json says "version": 3 is alesha-v3's, "version": "loop4-hc-..." Loop4-HC's; anything else
+  refused, the rules named. then the format's loader, then the checks every format shares (the core inside the model's
+  layers past the first and repeatable, hc and d the model's, the trained passes 2 .. RECUR_PASSES_MAX). NULL with the
+  file, key or tensor and why in err. alesha-v3 (src/recur/fmt_v3.c, fmt_v3_map.c): every sidecar key allowlisted -
+  used, checked against the model or the tensors, informational, or refused by name (mixer_source other than
+  core_exit, mode other than gated_workspace, loop_cd_rms_match false, per_pass_conditioning false); the loop's keys in
+  "loop_config" when it is there, else at the top level; every tensor one role (workspace_entry.*,
+  core_steps.<i>.mixer.*, core_steps.<i>.layer.<site>.*, coda.<j>.<site>.*, dflash_bridges.* unused) shaped by the
+  model's sites on the layer's kind; the forms defaulting as the reference's v3 reader (mul_ref_rms, global LoopCD
+  RMS, ref prev, no delta RMS match, a mixer every core step); slot_cap min(rows - 1, max_trained_passes - 2).
+  Loop4-HC (fmt_l4hc.c): "version" loop4-hc-v3.0-zero-lora; layers, hidden size, streams and experts the model's;
+  query_dim 64, rms_eps 1e-6, every LoRA rank 0; its 16 entry and 15 a mixer tensors by name and shape; mixers after
+  the listed layers; slot_cap max_trained_passes - 2; LoopCD ref first, per stream.
 
 recur_spec_close
   the spec and its files. NULL is nothing to do.
