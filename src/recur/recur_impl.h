@@ -3,6 +3,8 @@
 #pragma once
 
 #include "osmos/recur/spec.h"
+#include <stddef.h>
+
 #include "osmos/text/json.h"
 
 #define RECUR_CONFIG_BYTES_MAX (1u << 20) /* a config file at most (R5-A's loop.json, adapter_config.json: under 2 KB) */
@@ -34,3 +36,46 @@ bool recur_r5a_adapter(RecurSpec *s, const RecurModel *m, const Gguf *f, const b
                        float scale, const char *file, char *err);
 bool recur_r5a_targets(const Json *x, const char *file, const char *key, char *err);
 bool recur_r5a_sites(const RecurModel *m, const char *file, char *err);
+
+/* how a format treats a sidecar key: read and used, checked against the model or the tensors, informational (safe to
+   skip: why says it), or refused whatever its value (a known option this build does not implement) */
+typedef enum RecurKeyRole
+{
+  RECUR_KEY_USED,
+  RECUR_KEY_CHECKED,
+  RECUR_KEY_INFO,
+  RECUR_KEY_REFUSED,
+} RecurKeyRole;
+
+typedef struct RecurKey
+{
+  const char *name;
+  RecurKeyRole role;
+  const char *why;
+} RecurKey;
+
+/* keys.c: every key of obj one of keys[] (or of more[], when given): false naming the first that is not, or a refused
+   one, with where it was */
+bool recur_keys_allowed(const Json *obj, const RecurKey *keys, size_t n, const RecurKey *more, size_t n_more,
+                        const char *file, const char *where, char *err);
+/* a key of obj if it is there (*have false, and true, when absent or null): a finite number, an integer in lo .. hi,
+   true or false, one of the strings alts (NULL-ended: its index) */
+bool recur_key_num(const Json *obj, const char *key, bool *have, double *v, const char *file, char *err);
+bool recur_key_int(const Json *obj, const char *key, bool *have, int64_t lo, int64_t hi, int64_t *v, const char *file,
+                   char *err);
+bool recur_key_bool(const Json *obj, const char *key, bool *have, bool *v, const char *file, char *err);
+bool recur_key_pick(const Json *obj, const char *key, bool *have, const char *const *alts, int *v, const char *file,
+                    char *err);
+/* a checkpoint's .safetensors path split into s's dir and the file's name, its sidecar's name (the stem's .json) beside
+   it; the sidecar read whole (NULL, why in err) */
+Json *recur_sidecar(RecurSpec *s, const char *st_path, char name[RECUR_PATH_MAX], char side[RECUR_PATH_MAX], char *err);
+/* a tensor's dims (ggml's order: the row's values first) as torch's shape is written ([d1][d0] etc.), F32 or BF16 */
+bool recur_shape(const GgufTensor *t, uint32_t n_dims, const uint64_t *torch_shape);
+/* "[a, b, c]" of a tensor's torch shape, for errors */
+const char *recur_shape_str(const GgufTensor *t, char buf[64]);
+/* a decimal index without sign or leading zero at *p, advanced past it; false if none or past max */
+bool recur_index(const char **p, int max, int *v);
+
+/* fmt_v3.c, fmt_v3_map.c: an alesha-v3 checkpoint (st_path and its sidecar) into s; fmt_l4hc.c: a Loop4-HC v3.0 one */
+bool recur_v3_read(RecurSpec *s, const RecurModel *m, const char *st_path, char *err);
+bool recur_l4hc_read(RecurSpec *s, const RecurModel *m, const char *st_path, char *err);
