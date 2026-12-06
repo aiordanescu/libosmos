@@ -8408,3 +8408,72 @@ drafted @ 84% S=4 acc, `18.2 / 26.9` plain — 100% `drafted == plain`); full 12
 `grid_y` fix and `test_seqstate_gpu` stale-ring guard); all 7 live `osmos-serve` integration tests; 53 host tests,
 165/165 API tests, 82/82 installer tests; ASan+UBSan, TSan, `ubuntu:24.04` (`gcc 13.3`) and `rocm/dev-ubuntu-24.04:7.2`
 `gpu-build` in podman.
+
+
+### 0.25.1: Qwen4 0-ULP decode push & lossless `qwen4-35b-a3b-fp8` pack (2026-12-06)
+
+Two tracks on `0.25.0`: (1) 0-ULP launch and kernel fusion for `q4x` (`qwen4-35b-a3b-q4`), and (2) first-class lossless
+`QTYPE_FP8_128` + `QUANT_BF16R` support and a new zero-loss pack from `Qwen/Qwen4-35B-A3B-FP8` (`qwen4-35b-a3b-fp8`).
+Every existing pack hashes bit-exact against `v0.25.0`.
+
+**Track 1 — `q4x` 0-ULP decode push:**
+- flattened `mm::batch_kernel` to a 1D `total_tiles` grid (`kernels/mm.{h,hip}`, `src/q4x/hip_q4x_layers.c`), fused
+  `q4x_route_tok` + piggybacked `q8_round(b->mixed)` (`kernels/q4x_moe.hip`, `src/q4x/hip_q4x_moe.c`), fused
+  `q4x_ssm_prep_runs` + `q4x_delta_fused_runs` (`kernels/q4x_ssm.hip`), and raised `q4x_hc_norm_inject_t` threshold to
+  `n > Q4X_SIDE_STEP` (64).
+- `qwen4-35b-a3b-q4` (`decode_bench` 2K/128, 32K ctx, `S=1/2/4/8`, 0 hash diffs vs `v0.25.0`): plain `43.6 / 74.8 /
+  122.5 / 187.1` -> **46.4 / 78.0 / 125.8 / 191.7 tok/s** (`+6.4%` at `S=1`), drafted `64.3 / 103.0 / 163.2 / 223.5` ->
+  **67.1 / 107.7 / 168.3 / 235.1 tok/s** (`+5.2%` at `S=8`); `session_bench --fast` (1M ctx) `17.2 -> 16.0 s` (`-7.0%`,
+  `68.3 / 47.4 tok/s`); depth sweep plain decode **+4.5–6.6%** across `4K..256K` (`46.7 -> 37.7 tok/s`); 4×8
+  `agent_bench` **129.3 s** (vs `131.1 s` in `0.25.0`); `throughput_bench` drafted **74.5 / 99.2 / 116.8 / 136.1
+  tok/s** (`134.1 s` wall, 32/32 bit-exact).
+
+**Track 2 — lossless `QTYPE_FP8_128`, `QUANT_BF16R`, and bandwidth tuning:**
+- `tools/convert/qwen4_fp8_gguf.py` converts `Qwen/Qwen4-35B-A3B-FP8` (`4d35041f`) losslessly to `Qwen4-35B-A3B-FP8.gguf`
+  (`37.09 GiB`, SHA-256 `d03b3fe1...`): verbatim BF16 dense/HC/router/shared/head + `QTYPE_FP8_128` (type 60: 1×128
+  block = 4 B F32 `weight_scale_inv` + 128 E4M3FN codes, exact 0-ULP weight parity with PyTorch `e4m3fn * f32 scale`).
+  Paired with lossless BF16 Engram (`unsloth/Qwen4-35B-A3B-GGUF`, `--stream-ngram`): WikiText-2 10K (`q4x_kld`,
+  `STREAM=1`) measures **6.3784 PPL** (ref) vs `6.3834` with official FP8 Engram (`KLD 0.0123`, `95.93%` top-1) vs
+  `6.3847` on `UD-Q4_K_M` (`KLD 0.0338`, `92.86%` top-1).
+- **why `QUANT_BF16R` matters on Strix Halo (`gfx1151`):** `qwen4-35b-a3b-fp8` reads ~`5.8 GB/tok` (`4.73 GB` verbatim
+  BF16 dense/HC/head + `1.04 GB` `FP8_128` experts). Dense BF16 rows of power-of-two byte widths (`4096 / 8192 / 16384
+  B`) camp on the same LPDDR5X channels across all 16 rows of a `kTile=16` workgroup. In-place row rotation by `(r & 15)
+  * 128` BF16 values (`quant_repack_bf16r`, `QUANT_BF16R = 0x100 | QUANT_BF16`, zero extra VRAM) spreads every tile
+  evenly across all 16 DRAM channels.
+- **Round-2 0-ULP FP8 push (microbench-driven, `steady_clock` over `>=256 MB` streaming rings because ROCm 7.2 / Linux
+  7.2 `gfx1151` AQL `End_Timestamp == Start_Timestamp` zeros `hipEventElapsedTime`):**
+  1. Scoped `bf16_four(cols)` strictly to `QTYPE_BF16` (`osmos1.7b-bf16` untouched) so `QUANT_BF16R` `cols=2048`
+     (`dn_qkv`, `q+k+v`, `output.weight`) takes `Shape<128, 8, 8>` (`dn_qkv` `198 -> 225 GB/s`, `output` `235 -> 240 GB/s`)
+     and `gemm_kernel` on prefill (`dn_qkv` 2K `5.08 -> 3.06 ms`, −40%).
+  2. Streamed `g = 0..G-1` one fragment at a time at `CT == 1` in `kernels/mm.h` for `QUANT_BF16R` and `QTYPE_FP8_128`
+     (cuts ~100 VGPRs; `dn_out` `198 -> 219 GB/s`, 0-ULP identical).
+  3. Switched `Tuned<kFP8_128>` to `Shape<128, 8, 8>` (`cols >= 2048`: `exp_gate`/`exp_up`) with `Short<kFP8_128> =
+     Shape<128, 4, 8>` (`cols < 2048`: `exp_down`, leaving `Q6_K` `group_launch` untouched), added `mm_group_pair`
+     fusing `FP8_128` `exp_gate` + `exp_up` into one `grid.y = 2 * n_mat` launch at `CT == 1` (`S=1` `0.136 -> 0.091 ms`,
+     −33%; `S=8` `0.729 -> 0.671 ms`, −8%), and skipped `mm_x16_rows` at `n == 1` when `b->x16` is ready (`xoff == NULL`,
+     saving 40 launches + 20 MB copies/tok).
+  4. **reverted / abandoned microbench candidates:** zero-LDS register `bf16r_reg` / `bf16r_reg_dbuf` (slower than
+     streamed LDS: `211` vs `225 GB/s` on `dn_qkv`, `205` vs `219` on `dn_out`, `230` vs `240` on `output`); register
+     `fp8_reg_stream` and fused `fp8_fused_gu_swiglu` at `W=8` (`0.100` vs `0.091 ms` for `mm_group_pair` LDS);
+     `kBF16`/`kFP8_128` in `kRegA`.
+- **final `qwen4-35b-a3b-fp8` measurements (`performance`, 100% bit-exact):**
+  - 1M fit: `57.80 GiB` all-resident (`51.32 GiB` free), `29.03 GiB` min streamed (`gpu_gib: 30`).
+  - `decode_bench` (`2K/128`, 32K ctx, `S=1/2/4/8`): plain **29.4 / 50.6 / 84.5 / 131.2 tok/s** (`4.47×`, up from
+    `27.4..126.7`), drafted **45.2 / 76.7 / 118.2 / 174.6 tok/s** (`3.86×`, up from `41.1..163.0`).
+  - depth sweep (`4K..256K`, 1M ctx): prefill **1,789 / 1,679 / 1,644 / 1,590 / 1,497 / 1,341 tok/s** (matches Q4's
+    `1,338` at 256K), plain decode **29.2 / 29.1 / 28.7 / 28.2 / 27.3 / 25.6 tok/s** (`−6.5%` 4K -> 128K).
+  - `session_bench --fast --plain` (1M ctx): **19.8 s** drafted (**44.7 tok/s**, flat `28.3 GiB` GPU) / **24.9 s** plain
+    (**29.8 tok/s**), `8/8` parsed, `8/8` `drafted == plain`.
+  - 4×8 `agent_bench`: **147.0 s** drafted / **177.8 s** plain (`p50/p95` TTFT `1.00 / 14.21 s`, turn done `11.85 /
+    25.22 s`, `61.5 GiB` free, `32/32` `drafted == plain`); `throughput_bench` (`S=1/2/4/8` SSD slots): drafted **50.1 /
+    71.7 / 89.2 / 104.5 tok/s** (`161.9 s` wall), plain **29.4 / 47.7 / 64.2 / 82.9 tok/s**, `32/32` bit-exact.
+  - `osmos-api` eval (`P=8`, `ctx=16384`, `max_tokens=4096`): HumanEval-164 **153/164 (93.3%)** (`134.1 agg tok/s`),
+    GSM8K-100 **99/100 (99.0%)** (`141.6 agg tok/s`), 0 errors.
+
+**checked (2026-12-06, `performance`):** `decode_bench --against` `v0.25.0` across all 8 existing packs (`S=1,8`, plain
++ drafted, plus post-Round-2 recheck on `qwen4-35b-a3b`, `qwen38-ud-iq3_xxs`, `minicpm5`, `inkling-2-mini`,
+`osmos1.7b-bf16`: 0 hash diffs); 120-binary GPU suite **118 passed / 2 skipped / 0 failed** (including `BF16R` +
+`FP8_128` `mm_group_pair` / `xoff==NULL` in `test_mm_gpu`); 53/53 host tests, 165/165 API tests, 83/83 installer tests
+(including `test_qwen4_rename_migrates_and_frees_alias`); all 7 live `osmos-serve` integration tests (`minicpm5` +
+`osmos-evo-1017` `fill_test`, plus `sample`/`answer`/`parallel`/`turn`/`slot`+`--ram-gb 0`/`kv_pool` directly on
+`qwen4-35b-a3b-fp8`); ASan+UBSan and TSan.
