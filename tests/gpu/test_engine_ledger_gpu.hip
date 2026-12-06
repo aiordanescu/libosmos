@@ -2,7 +2,8 @@
 // through its ledger - what the library's own code holds from HIP and HSA (alloc_count.h: the linker's --wrap) the
 // ledger's count, byte for byte, after osmos_create, with sequences, after a step and a drafted round, after a
 // sequence's destroy; and after osmos_destroy and osmos_close nothing held at all. every family's pack (a name: that
-// pack alone); 77 if none here.
+// pack alone), and DeepSeek's with a looped adapter at T = 2 (the recur module's buffers its own record's); 77 if none
+// here.
 #include <hip/hip_runtime.h>
 
 #include <cstdio>
@@ -29,6 +30,7 @@ struct Pack {
   const char* drafter;  // under $HOME, or NULL
   bool smallest;        // the smallest build (every expert streamed): a pack past this machine's memory whole
   bool need_drafter;    // skip if drafter is absent (avoids duplicating the base pack without it)
+  const char* recur;    // under $HOME: a looped adapter run at T = 2 (skipped when absent), or NULL
 };
 
 static const Pack kPacks[] = {
@@ -47,6 +49,8 @@ static const Pack kPacks[] = {
      "/Models/osmos/hy4-flash/model-00148-of-00148.safetensors", true},
     {"osmos-evo", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf", nullptr, nullptr,
      false},
+    {"osmos-evo-recur", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf", nullptr,
+     nullptr, false, false, "/Models/looped-dsv41/checkpoints/v41-000060"},
     {"coder27", "/Models/coder390-halo/models/osmos-vibes-nvfp4.gguf", nullptr, nullptr,
      false},  // (the 27B: no pack ships it, the engine still builds it)
 };
@@ -70,8 +74,9 @@ static void same(const char* pack, const char* when, const Osmos* e, uint64_t ou
 }
 
 static bool one(const Pack& p) {
-  const std::string model = home(p.model), lsa = home(p.lsa), drafter = home(p.drafter);
-  if (access(model.c_str(), R_OK) || (p.need_drafter && (!p.drafter || access(drafter.c_str(), R_OK))))
+  const std::string model = home(p.model), lsa = home(p.lsa), drafter = home(p.drafter), recur = home(p.recur);
+  if (access(model.c_str(), R_OK) || (p.need_drafter && (!p.drafter || access(drafter.c_str(), R_OK))) ||
+      (p.recur && access((recur + "/loop.json").c_str(), R_OK)))
     return std::printf("  %s: no pack, skipped\n", p.name), false;
   const uint64_t before = alloc_count::held();
   char err[OSMOS_ERR] = "";
@@ -82,6 +87,7 @@ static bool one(const Pack& p) {
   OsmosOptions o = small_pack_options(m, 4096);
   if (p.drafter && !access(drafter.c_str(), R_OK)) o.drafter = drafter.c_str();
   if (p.smallest) o.budget = 1;
+  if (p.recur) o.recur = recur.c_str(), o.recur_passes = 2;
   Osmos* e = nullptr;
   if (!std::strcmp(osmos_facts(m).family, "deepseek41")) {
     // DeepSeek's budget its resident experts' alone (phase 4's one meaning): sized as its engine test sizes it
