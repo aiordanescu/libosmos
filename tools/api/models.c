@@ -71,7 +71,9 @@ void api_models(Api *a, Http *h)
   if (a->recur[0]) /* the looped adapter it runs (osmos.json's recur) */
   {
     json_puts(&b, ", \"recur\": {\"adapter\": "), json_dump_string(&b, a->recur, strlen(a->recur));
-    snprintf(t, sizeof t, ", \"passes\": %u}", a->recur_passes), json_puts(&b, t);
+    snprintf(t, sizeof t, ", \"passes\": %u, \"prompt_split\": %s}", a->recur_passes,
+             a->recur_prompt_split ? "true" : "false");
+    json_puts(&b, t);
   }
   json_puts(&b, "}}]}");
   if (!b.oom)

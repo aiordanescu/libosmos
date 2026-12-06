@@ -394,7 +394,7 @@ int main(int argc, char **argv)
     while (at && c.recur[at - 1] != '/')
       at--;
     snprintf(api.recur, sizeof api.recur, "%.*s", (int)(n - at), c.recur + at);
-    api.recur_passes = c.recur_passes;
+    api.recur_passes = c.recur_passes, api.recur_prompt_split = c.recur_prompt_split;
   }
   api_models_read(&api, c.model, c.engram, c.overlay);
   osmos_clear(err);

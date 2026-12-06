@@ -1499,9 +1499,10 @@ class Npu(Served, unittest.TestCase):
 
 
 class Recur(Served, unittest.TestCase):
-    """osmos.json's recur (a looped adapter, the recur module): osmos-serve's --recur, --recur-passes, --recur-cd and
-    --recur-cd-ref; path and passes needed, cd a number (0: not passed), cd_ref prev or first, another key refused;
-    GET /v1/models says the adapter and its passes, /metrics osmos_recur_info"""
+    """osmos.json's recur (a looped adapter, the recur module): osmos-serve's --recur, --recur-passes, --recur-cd,
+    --recur-cd-ref and --recur-prompt-split; path and passes needed, cd a number (0: not passed), cd_ref prev or first,
+    prompt_split true or false (false: not passed), another key refused; GET /v1/models says the adapter, its passes
+    and mode, /metrics osmos_recur_info"""
     settings = {"recur": {"path": "/models/looped-dsv41/checkpoints/v41-000060/", "passes": 2, "cd": 0.3,
                           "cd_ref": "first"}}
 
@@ -1513,12 +1514,15 @@ class Recur(Served, unittest.TestCase):
         self.assertEqual(float(argv[argv.index("--recur-cd") + 1]), 0.3)
         self.assertEqual(argv[argv.index("--recur-cd-ref") + 1], "first")
         self.assertNotIn("--loop", argv)
+        self.assertNotIn("--recur-prompt-split", argv)
 
     def test_1_refused(self):
         for bad in ({"passes": 2}, {"path": "/x"}, {"path": "/x", "passes": 0}, {"path": "/x", "passes": "2"},
                     {"path": "/x", "passes": 2, "cd": "0.3"}, {"path": "/x", "passes": 2, "cd": 1e40},
                     {"path": "/x", "passes": 2, "cd": -1e40}, {"path": "/x", "passes": 2, "cd_ref": "last"},
-                    {"path": "/x", "passes": 2, "depth": 3}, {"dir": "/x", "passes": 2}):
+                    {"path": "/x", "passes": 2, "depth": 3}, {"dir": "/x", "passes": 2},
+                    {"path": "/x", "passes": 2, "prompt_split": 1}, {"path": "/x", "passes": 2, "prompt_split": "on"},
+                    {"path": "/x", "passes": 2, "split": True}):
             Npu.refused(self, {"recur": bad}, "recur")
         Npu.refused(self, {"recur": "/x"}, "recur")
         Npu.refused(self, {"loop": {"dir": "/x", "passes": 2}}, "loop")  # (#93's name, never released: unknown)
@@ -1526,9 +1530,10 @@ class Recur(Served, unittest.TestCase):
     def test_2_models_and_metrics(self):
         self.ready()
         osmos = json.loads(self.get("/v1/models")[1])["data"][0]["osmos"]
-        self.assertEqual(osmos["recur"], {"adapter": "v41-000060", "passes": 2})
+        self.assertEqual(osmos["recur"], {"adapter": "v41-000060", "passes": 2, "prompt_split": False})
         body = self.get("/metrics")[1].decode()
-        self.assertIn('osmos_recur_info{model_name="osmos-test",adapter="v41-000060",passes="2"} 1', body)
+        self.assertIn('osmos_recur_info{model_name="osmos-test",adapter="v41-000060",passes="2",mode="uniform"} 1',
+                      body)
         self.assertIn("# TYPE osmos_recur_info gauge", body)
 
 
@@ -1539,7 +1544,7 @@ class RecurMaxArgv(Served, unittest.TestCase):
         "no_guess": True, "stream_ngram": True, "kv_q8": True, "int8": False, "keep": 271, "profile": True,
         "stats": True, "rope_stages": "0:1", "npu": "/n", "npu_share": 0.15, "fill_gib": 8, "kv_tokens": 4096,
         "slots": {"keep": False, "dir": "/s", "cap": 4, "gb": 16, "ram_gb": 8, "min": 1024, "days": 7},
-        "recur": {"path": "/r", "passes": 2, "cd": 0.3, "cd_ref": "first"},
+        "recur": {"path": "/r", "passes": 2, "cd": 0.3, "cd_ref": "first", "prompt_split": True},
     }
 
     def test_0_all_flags_fit(self):
@@ -1548,6 +1553,30 @@ class RecurMaxArgv(Served, unittest.TestCase):
         self.assertIn("--keep", argv)
         self.assertIn("--recur", argv)
         self.assertIn("--recur-cd-ref", argv)
+        self.assertIn("--recur-prompt-split", argv)
+
+
+class RecurPromptSplit(Served, unittest.TestCase):
+    """osmos.json's recur.prompt_split true: osmos-serve's --recur-prompt-split (Loop4-HC's Prompt-Split; the engine
+    refuses it for a format without it), the mode said by GET /v1/models and /metrics"""
+    settings = {"recur": {"path": "/models/loop4hc/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors", "passes": 3,
+                          "prompt_split": True}}
+
+    def test_0_passed_on(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertEqual(argv[argv.index("--recur-passes") + 1], "3")
+        self.assertIn("--recur-prompt-split", argv)
+        self.assertNotIn("--recur-cd", argv)
+
+    def test_1_models_and_metrics(self):
+        self.ready()
+        osmos = json.loads(self.get("/v1/models")[1])["data"][0]["osmos"]
+        self.assertEqual(osmos["recur"], {"adapter": "loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors", "passes": 3,
+                                          "prompt_split": True})
+        body = self.get("/metrics")[1].decode()
+        self.assertIn('adapter="loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors",passes="3",mode="prompt_split"} 1',
+                      body)
 
 
 class FillZero(Fill):

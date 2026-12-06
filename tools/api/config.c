@@ -90,12 +90,12 @@ static bool slots(Config *c, const Json *v, char *err)
 }
 
 /* osmos.json's recur object (a looped adapter: osmos-serve's --recur flags): path and passes (a whole count, 1 or
-   more) needed, cd (LoopCD-Hidden's omega, any number; 0 off) and cd_ref ("prev" or "first") not; another key
-   refused */
+   more) needed, cd (LoopCD-Hidden's omega, any number; 0 off), cd_ref ("prev" or "first") and prompt_split (true or
+   false) not; another key refused */
 static bool recur(Config *c, const Json *v, char *err)
 {
   if (v->type != JSON_OBJECT)
-    return fail(err, "an object (path, passes, cd, cd_ref)", "recur");
+    return fail(err, "an object (path, passes, cd, cd_ref, prompt_split)", "recur");
   for (size_t i = 0; i < v->n; i++)
   {
     const char *k = v->key[i];
@@ -124,8 +124,14 @@ static bool recur(Config *c, const Json *v, char *err)
         return fail(err, "\"prev\" or \"first\"", "recur.cd_ref");
       c->recur_cd_first = !strcmp(x->s, "first");
     }
+    else if (!strcmp(k, "prompt_split"))
+    {
+      if (x->type != JSON_TRUE && x->type != JSON_FALSE)
+        return fail(err, "true or false (Prompt-Split: Loop4-HC's)", "recur.prompt_split");
+      c->recur_prompt_split = x->type == JSON_TRUE;
+    }
     else
-      return fail(err, "a key recur does not take (path, passes, cd, cd_ref)", "recur");
+      return fail(err, "a key recur does not take (path, passes, cd, cd_ref, prompt_split)", "recur");
   }
   return c->recur[0] && c->recur_passes ? true : fail(err, "path and passes are needed", "recur");
 }
@@ -390,6 +396,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     }
     if (ok && c->recur_cd_first)
       ok = push2(argv, &n, "--recur-cd-ref", "first");
+    if (ok && c->recur_prompt_split)
+      ok = push(argv, &n, "--recur-prompt-split");
   }
   if (!ok)
     return osmos_fail(err, "osmos-serve argv exceeded %d entries", CONFIG_ARGS_MAX), false;
