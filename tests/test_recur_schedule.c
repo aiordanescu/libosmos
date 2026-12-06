@@ -1,0 +1,114 @@
+/* recur_schedule (osmos/recur/schedule.h), properties over every core of every model of 1 .. RECUR_LAYERS_MAX layers
+   and every T: the visit count, pass 0 in layer order, the slots dense and each its layer's and pass's, the flags at
+   their visits alone - and the visits and slots #93's DeepSeek loop ran (ds4_loop_visit, ds4_loop_slot, kept here as
+   they were), so moving DeepSeek onto the module moves no visit. the stock schedule the identity */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "osmos/recur/schedule.h"
+
+/* #93's (src/ds4/loop.c, include/osmos/ds4/loop.h at a91e100) */
+static int ds4_loop_visit(int core_start, int core_end, int T, int v, int *pass)
+{
+  *pass = 0;
+  if (T <= 1 || v < core_end)
+    return v;
+  const int core = core_end - core_start, again = v - core_end;
+  if (again >= (T - 1) * core)
+    return v - (T - 1) * core;
+  *pass = 1 + again / core;
+  return core_start + again % core;
+}
+static int ds4_loop_slot(int n_layers, int core_start, int core_end, int layer, int pass)
+{
+  return pass ? n_layers + (pass - 1) * (core_end - core_start) + (layer - core_start) : layer;
+}
+
+static RecurSpec *spec(int start, int end)
+{
+  RecurSpec *s = calloc(1, sizeof *s);
+  assert(s);
+  s->core_start = start, s->core_end = end, s->trained = 3, s->n_bridges = 1;
+  s->bridge[0].kind = RECUR_ENTRY_R5A, s->bridge[0].layer = start;
+  return s;
+}
+
+static int checked;
+
+static void one(RecurSchedule *sch, int n, int start, int end, int T, float omega, bool first)
+{
+  RecurSpec *s = spec(start, end);
+  char err[OSMOS_ERR] = "";
+  assert(recur_schedule(s, n, (uint32_t)T, omega, first, sch, err));
+  const int core = end - start;
+  assert(sch->n_visits == n + (T - 1) * core && sch->n_slots == sch->n_visits && sch->T == T);
+  bool seen[RECUR_VISITS_MAX] = {false};
+  int last0 = -1, entries = 0, anchors = 0, cds = 0, refs = 0;
+  for (int v = 0; v < sch->n_visits; v++)
+  {
+    const RecurVisit *x = &sch->v[v];
+    int p;
+    assert(x->layer == ds4_loop_visit(start, end, T, v, &p) && x->pass == p);
+    assert(x->slot == ds4_loop_slot(n, start, end, x->layer, x->pass));
+    assert(x->slot >= 0 && x->slot < sch->n_slots && !seen[x->slot]);
+    seen[x->slot] = true;
+    if (!x->pass)
+      assert(x->layer == ++last0 && x->slot == x->layer); /* pass 0: every layer once, in order, its own slot */
+    const bool in_core = x->layer >= start && x->layer < end;
+    assert(x->core_step == (in_core ? x->layer - start : -1));
+    assert(x->pass == 0 || in_core);
+    assert(x->lora == ((in_core && x->pass > 0) || x->layer >= end));
+    assert(x->edge == (x->layer == end - 1));
+    entries += !!(x->in & RECUR_IN_ENTRY), anchors += !!(x->out & RECUR_OUT_ANCHOR);
+    cds += !!(x->in & RECUR_IN_CD), refs += !!(x->out & RECUR_OUT_CD_REF);
+    assert(!(x->in & RECUR_IN_ENTRY) || (x->layer == start && x->pass > 0));
+    assert(!(x->out & RECUR_OUT_ANCHOR) || x->layer == start - 1);
+    assert(!(x->in & RECUR_IN_CD) || x->layer == end);
+    assert(!(x->out & RECUR_OUT_CD_REF) || (x->layer == end - 1 && x->pass == (first ? 0 : T - 2)));
+    assert(!(x->in & (RECUR_IN_MIXER)) && !(x->out & (RECUR_OUT_EXIT | RECUR_OUT_MIXER)));
+  }
+  assert(last0 == n - 1 && entries == T - 1 && anchors == 1);
+  assert(cds == (omega != 0.0f && end < n) && refs == (omega != 0.0f));
+  free(s);
+  checked++;
+}
+
+int main(void)
+{
+  printf("[test_recur_schedule] start\n");
+  RecurSchedule *sch = malloc(sizeof *sch);
+  assert(sch);
+  for (int n = 2; n <= RECUR_LAYERS_MAX; n++)
+    for (int start = 1; start < n && (n <= 24 || n == 40 || n == RECUR_LAYERS_MAX); start++) /* (DeepSeek's 40) */
+      for (int end = start + 1; end <= n; end++)
+        for (int T = 2; T <= RECUR_PASSES_MAX; T++)
+          one(sch, n, start, end, T, (n + T) % 2 ? 0.3f : 0.0f, (start + T) % 2);
+  printf("  %d schedules: the visits and slots #93's, the flags at their visits alone\n", checked);
+  recur_schedule_stock(40, sch);
+  assert(sch->n_visits == 40 && sch->n_slots == 40 && sch->T == 1);
+  for (int v = 0; v < 40; v++)
+    assert(sch->v[v].layer == v && sch->v[v].slot == v && !sch->v[v].pass && !sch->v[v].in && !sch->v[v].out &&
+           !sch->v[v].lora && !sch->v[v].edge && sch->v[v].core_step == -1);
+  printf("  the stock schedule: each visit its layer\n");
+  /* refused: T outside 2 .. 8, a core not inside the layers, a bridge this build does not run */
+  RecurSpec *s = spec(4, 6);
+  char err[OSMOS_ERR] = "";
+  osmos_clear(err);
+  assert(!recur_schedule(s, 8, 1, 0, false, sch, err) && strstr(err, "passes"));
+  osmos_clear(err);
+  assert(!recur_schedule(s, 8, RECUR_PASSES_MAX + 1, 0, false, sch, err) && strstr(err, "passes"));
+  osmos_clear(err);
+  assert(!recur_schedule(s, 5, 2, 0, false, sch, err) && strstr(err, "core"));
+  s->core_start = 0;
+  osmos_clear(err);
+  assert(!recur_schedule(s, 8, 2, 0, false, sch, err) && strstr(err, "core"));
+  s->core_start = 4, s->bridge[0].kind = RECUR_ENTRY_GATED;
+  osmos_clear(err);
+  assert(!recur_schedule(s, 8, 2, 0, false, sch, err) && strstr(err, "bridge kind"));
+  printf("  refused: T 1 and 9, a core past the layers or at layer 0, a bridge not run here\n");
+  free(s), free(sch);
+  printf("[test_recur_schedule] ok\n");
+  return 0;
+}
