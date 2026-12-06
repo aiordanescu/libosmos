@@ -123,7 +123,10 @@ static bool zero_bridge(const RecurSpec *s, int b, int T, char *err)
   return true;
 }
 
-/* the format's tag, T, LoopCD's reference and omega, the trained passes, the adapter's files: #93's hash, in its order */
+#define RECUR_PROMPT_SPLIT_TAG 0x5350u /* "PS": a Prompt-Split build's identity apart from its Uniform one */
+
+/* the format's tag, T, LoopCD's reference and omega, the trained passes, the adapter's files: #93's hash, in its order;
+   then Prompt-Split when on (R5-A has none: its identity #93's) */
 static uint64_t identity(const RecurSpec *s, const RecurOptions *o)
 {
   const float cd = o->cd == 0.0f ? 0.0f : o->cd;
@@ -138,7 +141,7 @@ static uint64_t identity(const RecurSpec *s, const RecurOptions *o)
     const int n = snprintf(p, sizeof p, "%s/%s", s->dir, s->ident[i]);
     h = n > 0 && n < (int)sizeof p ? fnv_file(p, h) : fnv_u64(0, h);
   }
-  return h;
+  return o->prompt_split ? fnv_u64(RECUR_PROMPT_SPLIT_TAG, h) : h;
 }
 
 static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurOptions *o, const RecurBuild *b,
@@ -150,7 +153,7 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
   if (s->cd.thinking_only && o->cd != 0.0f) /* (xupremix's: its rows would need to know they are thinking) */
     return osmos_fail(err, "recur: loop_cd_thinking (LoopCD on thinking tokens alone): not run by this build - "
                            "LoopCD off (omega 0) runs the adapter");
-  if (!recur_schedule(s, m->n_layers, o->passes, o->cd, o->cd_first, false, &r->sch, err))
+  if (!recur_schedule(s, m->n_layers, o->passes, o->cd, o->cd_first, o->prompt_split, &r->sch, err))
     return false;
   uint64_t widest = 0, max_groups = 0; /* a LoRA's groups x rank at most: the middle product's row */
   for (int i = 0; i < s->n_lora; i++)
@@ -248,6 +251,12 @@ bool recur_make(const RecurOptions *o, const RecurModel *m, const RecurBuild *b,
   RecurSpec *s = recur_spec_open(o->path, m, err);
   if (!s)
     return false;
+  if (o->prompt_split && !s->prompt_split_ok) /* (at T = 1 too: an option the format has not is refused, not dropped) */
+  {
+    osmos_fail(err, "recur: Prompt-Split: not %s's (Loop4-HC's alone)", s->version);
+    recur_spec_close(s);
+    return false;
+  }
   bool ok = true;
   if (o->passes > 1) /* (T = 1: the adapter checked, nothing made - the stock forward) */
   {

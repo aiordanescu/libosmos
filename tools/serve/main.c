@@ -6,7 +6,8 @@
                      [--stream-ngram] [--kv-q8] [--no-int8] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text>]
                      [--profile] [--rope-stages <from:factor,...>] [--npu <dir> [--npu-share S]] [--stats]
                      [--no-fit-hint] [--draft-max N] [--keep N]
-                     [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]]
+                     [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]
+                      [--recur-prompt-split]]
                      [--no-slots | --slot-cap N --slot-dir <dir> --slot-gb GB --slot-min N --slot-ram-gb GB
                       --slot-days D] [--serve]
      osmos-serve --version
@@ -42,8 +43,10 @@
    Looped-DeepSeek-V4.1-Flash checkpoint, or an alesha-v3 checkpoint's .safetensors such as Looped-Qwen4-35B-A3B's,
    its sidecar .json beside it) and the core's passes T (1 .. 8; 1: the stock model's bits, the adapter checked) -
    together; --recur-cd: LoopCD-Hidden's omega (0, the default: off), --recur-cd-ref its reference, prev (s_{T-2},
-   the default) or first (s_0). OsmosOptions' recur: DeepSeek-V4.1's family and Qwen4's / Qwen3.8's take it, the
-   others refuse it (DESIGN.md, "the recur module").
+   the default) or first (s_0); --recur-prompt-split: Prompt-Split (Loop4-HC's: a prompt read with every pass's
+   bridges off, the coda reading the first pass's exit, the answer's tokens bridged - the engine then reads apart).
+   OsmosOptions' recur: DeepSeek-V4.1's family and Qwen4's / Qwen3.8's take it, the others refuse it (DESIGN.md, "the
+   recur module").
    --budget: GiB of experts and dense weights in GPU memory, or auto (the default): sized to this GPU (build.c).
    --fill: GiB of the system's RAM kept free - 8 by default (FIT_RAM_FREE: room for an editor, a browser, language
    servers and the agent harness beside the model), 0 or more: auto's sizing fills past it, and saved conversations'
@@ -85,7 +88,8 @@ static const char kUsage[] =
     "       [--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8]\n"
     "       [--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text|#id>]\n"
     "       [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F]\n"
-    "       [--keep N] [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]]\n"
+    "       [--keep N] [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]\n"
+    "        [--recur-prompt-split]]\n"
     "       [--no-slots | --slot-dir <dir> --slot-cap N --slot-gb GB --slot-ram-gb GB --slot-min N --slot-days D]\n"
     "       [--stats] [--serve] [--version] [--help]\n";
 
@@ -257,6 +261,11 @@ static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOption
     memcpy(&cd_bits, &cd, sizeof cd_bits);
     const uint64_t recur_nums[] = {o->recur_passes, cd_bits, (uint64_t)cd_first};
     h = hint_mix(hint_str(h, o->recur), recur_nums, sizeof recur_nums);
+    if (o->recur_prompt_split) /* (its own builds: a hint apart from the Uniform one's) */
+    {
+      const uint64_t split[] = {1};
+      h = hint_mix(h, split, sizeof split);
+    }
   }
   const char *slash = strrchr(files->model, '/');
   snprintf(sv->fit_hint, sizeof sv->fit_hint, "%.*s/.osmos-fit-%016llx", slash ? (int)(slash - files->model) : 1,
@@ -267,7 +276,7 @@ int main(int argc, char **argv)
 {
   bool want_version = false, want_help = false;
   bool no_guess = false, stream_ngram = false, kv_q8 = false, no_int8 = false, profile = false, stats = false,
-       no_slots = false, no_fit_hint = false;
+       no_slots = false, no_fit_hint = false, recur_prompt_split = false;
   const char *model = NULL, *engram = NULL, *picks = NULL, *dspark = NULL, *overlay = NULL, *lsa = NULL;
   const char *max_ctx_arg = NULL, *max_tok_arg = NULL, *budget_arg = NULL, *fill_arg = NULL, *par_arg = NULL;
   const char *kv_tok_arg = NULL, *kv_gb_arg = NULL, *eos_arg = NULL, *answer_after = NULL;
@@ -299,6 +308,8 @@ int main(int argc, char **argv)
       no_slots = true;
     else if (!strcmp(a, "--no-fit-hint"))
       no_fit_hint = true;
+    else if (!strcmp(a, "--recur-prompt-split"))
+      recur_prompt_split = true;
     else if (!strcmp(a, "--serve"))
       ; /* maya compatibility: accepted and ignored */
     else if (!strcmp(a, "--model") || !strcmp(a, "--engram") || !strcmp(a, "--picks") || !strcmp(a, "--dspark") ||
@@ -395,8 +406,8 @@ int main(int argc, char **argv)
     return die("--recur-cd takes LoopCD-Hidden's omega, a number (0: off)");
   if (!recur != !recur_passes)
     return die("--recur and --recur-passes go together: the adapter's path and the core's passes");
-  if (!recur && (recur_cd_arg || cd_ref))
-    return die("--recur-cd and --recur-cd-ref are nothing without --recur");
+  if (!recur && (recur_cd_arg || cd_ref || recur_prompt_split))
+    return die("--recur-cd, --recur-cd-ref and --recur-prompt-split are nothing without --recur");
   if (cd_ref && strcmp(cd_ref, "prev") && strcmp(cd_ref, "first"))
     return die("--recur-cd-ref takes prev or first");
   sv.draft_max = (uint32_t)draft_max;
@@ -482,7 +493,8 @@ int main(int argc, char **argv)
                           .recur = recur,
                           .recur_passes = recur_passes,
                           .recur_cd = (float)recur_cd,
-                          .recur_cd_first = cd_ref && !strcmp(cd_ref, "first")};
+                          .recur_cd_first = cd_ref && !strcmp(cd_ref, "first"),
+                          .recur_prompt_split = recur_prompt_split};
   if (!no_fit_hint)
     fit_hint_path(&sv, &files, &o, lanes);
   conv = calloc((size_t)lanes, sizeof *conv);

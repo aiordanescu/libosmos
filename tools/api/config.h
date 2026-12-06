@@ -41,12 +41,13 @@ typedef struct Config
   char slot_dir[PATH_MAX];
   double slot_cap, slot_gb, slot_ram_gb, slot_min, slot_days;
   bool stats; /* osmos-serve's --stats (the engine's counters at its end: a bench's) */
-  /* osmos-serve's --recur, --recur-passes, --recur-cd, --recur-cd-ref (the recur object: a looped adapter): recur ""
-     none */
+  /* osmos-serve's --recur, --recur-passes, --recur-cd, --recur-cd-ref, --recur-prompt-split (the recur object: a
+     looped adapter): recur "" none */
   char recur[PATH_MAX];
   unsigned recur_passes;
   double recur_cd;
   bool recur_cd_first;
+  bool recur_prompt_split;
   char num[16][32]; /* config_argv's numbers as text */
   char eng[PATH_MAX];
 } Config;
