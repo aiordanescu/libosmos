@@ -3,7 +3,10 @@ release asset (osmos's own GitHub release) into <models>/.releases/<tag>/ - then
 manifest's before anything uses it. a file there already and right is not fetched again; a wrong one is refused, never
 used. a file past HF_CLI_MAX (the hub's 50 GB a file without Xet, which the CLI then refuses - and Xet's own
 download holds what it fetched in memory: a 105 GB shard, a 128 GB box) is fetched over HTTPS at the same pinned
-revision, resumed from its .part where a run stopped (0.11.0: Hy4-flash's Q4_K_M shards, 105 and 63 GB)."""
+revision, resumed from its .part where a run stopped (0.11.0: Hy4-flash's Q4_K_M shards, 105 and 63 GB). one
+installer at a time fetches a file: the others wait on its .lock, then find it there and right (two packs sharing a
+file installed at once - every DeepSeek pack's Engram - fetch it once, never write one .part twice)."""
+import fcntl
 import os
 import shutil
 import subprocess
@@ -88,6 +91,16 @@ def fetcher(models, opener=None):
     def fetch(entry):
         d = cache(models, entry)
         p = os.path.join(d, entry["path"])
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p + ".lock", "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print(f"  waiting: another installer is fetching {entry['path']}", flush=True)
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            return locked(entry, d, p)
+
+    def locked(entry, d, p):
         if not (os.path.exists(p) and userfiles.matches(p, entry)) and "release" in entry:
             _asset(entry, d, p)
             if not userfiles.matches(p, entry):

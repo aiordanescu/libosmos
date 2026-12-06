@@ -416,6 +416,28 @@ class Fetch(unittest.TestCase):
                 self.run_fetch(d, self.Server(self.BODY), self.entry(b"another file"))
             self.assertFalse(os.path.exists(p))
 
+    def test_one_installer_at_a_time(self):
+        """two installers fetching one file (two packs' shared Engram): the second waits on the first's lock, then
+        finds the file there and right - fetched once, its .part never written by two"""
+        import threading
+        import fcntl
+        import fetch
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(fetch.cache(d, self.entry()), "big.gguf")
+            os.makedirs(os.path.dirname(p))
+            with open(p + ".lock", "a") as held:  # the first installer, mid-fetch
+                fcntl.flock(held, fcntl.LOCK_EX)
+                s, got = self.Server(self.BODY), []
+                t = threading.Thread(target=lambda: got.append(self.run_fetch(d, s)))
+                t.start()
+                t.join(0.5)
+                self.assertTrue(t.is_alive())   # (waiting, not fetching beside it)
+                self.assertEqual(s.asked, [])
+                open(p, "wb").write(self.BODY)  # the first's fetch done
+            t.join(10)
+            self.assertFalse(t.is_alive())
+            self.assertEqual((got, s.asked), ([p], []))  # found there and right: no request of its own
+
 
 class Layout(unittest.TestCase):
     def test_pack_from_user_files(self):
