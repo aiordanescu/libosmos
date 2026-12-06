@@ -10,6 +10,7 @@
 #include "osmos/run/fit.h"
 #include "osmos/run/probe.h"
 #include "osmos/q4x/weights.h"
+#include "osmos/recur/recur.h"
 
 /* a sequence's states kept behind its latest: a rollback's reach - a drafter's most drafts a round (OSMOS_MAX_BLOCK,
    the engine's), each a DeltaNet layer's S a slot */
@@ -56,6 +57,8 @@ typedef struct Q4xOptions
                             every step */
   uint32_t kv_tokens; /* total tokens in the shared GPU KV cache pool across all sequences (0: max_ctx) */
   bool no_draft_depth; /* the MTP head's drafts a round under the floors alone, not by their cost (Q4X_MTP_DEPTH) */
+  uint64_t kv_bytes;  /* or the pool's bytes at most (0: kv_tokens): its whole pages, a page every attention slot's */
+  RecurOptions recur; /* a recurrent-depth ("looped") adapter (osmos/recur/recur.h): its path and passes - {0}: none */
 } Q4xOptions;
 
 Q4xForward *q4x_forward_create(const Q4xWeights *w, const Q4xMtp *mtp, uint32_t max_ctx, uint32_t max_tokens,
@@ -138,6 +141,11 @@ q4x_forward_create, q4x_forward_create_with
   or more than Q4X_MAX_TAPS. taking them changes no bit of the step's logits. dflash: the drafter's buffers, its
   weights uploaded, each sequence its rings; its taps the step's (tap_layers then NULL, or the
   drafter's own); NULL with why for a drafter not of these weights (q4x_dflash_create's) or its codebooks not Q8_0.
+  recur: a looped adapter (osmos/recur/recur.h), made before the KV pool and the experts (which take what is left):
+  its schedule's visits in place of the layers, each core layer's pass p >= 1 its own state slot (DeltaNet state,
+  QSA ring, paged KV slabs under the sequence's page IDs), the module's bridges around the visits; refused by name
+  beside a DFlash2 drafter (its taps a layer's one visit) or the NPU. T = 1 or none: the stock forward, its slots its
+  layers. kv_bytes: kv_tokens from the pool's bytes, a page every attention slot's slabs.
 
 q4x_taps
   the last step's taps on the device, [token][n_taps][n_embd] F32 (the step's tokens in its order); NULL for a forward
