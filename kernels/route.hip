@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 
 #include "launch.h"
+#include "router.h"
 
 using namespace launches;
 
@@ -29,11 +30,10 @@ __device__ inline uint32_t field(const uint64_t* w, int v) {  // bucket v's coun
   return (uint32_t) ((w[(v - 1) / 4] >> (((v - 1) % 4) * 16)) & 0xffff);
 }
 
-__global__ __launch_bounds__(kRouteThreads) void route_kernel(const int32_t* idx, const float* wtok, uint32_t n,
-                                                              uint32_t k, uint32_t E, uint32_t chunk,
-                                                              const void* const* tab,
-                                                              int32_t* gidx, int32_t* sidx, float* wsel, int32_t* cnt,
-                                                              int32_t* xrow, const void** wptr, int32_t* fault) {
+__device__ inline __attribute__((always_inline)) void route_body(
+    const int32_t* idx, const float* wtok, uint32_t n, uint32_t k, uint32_t E, uint32_t chunk,
+    const void* const* tab, int32_t* gidx, int32_t* sidx, float* wsel, int32_t* cnt, int32_t* xrow,
+    const void** wptr, int32_t* fault) {
   constexpr int kWaves = kRouteThreads / 32;
   __shared__ int32_t count[ROUTE_MAX_EXPERTS], start[ROUTE_MAX_EXPERTS];
   __shared__ int32_t run[ROUTE_MAX_EXPERTS], group[kRouteThreads];
@@ -144,6 +144,54 @@ __global__ __launch_bounds__(kRouteThreads) void route_kernel(const int32_t* idx
   for (uint32_t i = (uint32_t) total + tid; i < nk; i += kRouteThreads) cnt[i] = 0;
 }
 
+__global__ __launch_bounds__(kRouteThreads) void route_kernel(const int32_t* idx, const float* wtok, uint32_t n,
+                                                              uint32_t k, uint32_t E, uint32_t chunk,
+                                                              const void* const* tab,
+                                                              int32_t* gidx, int32_t* sidx, float* wsel, int32_t* cnt,
+                                                              int32_t* xrow, const void** wptr, int32_t* fault) {
+  route_body(idx, wtok, n, k, E, chunk, tab, gidx, sidx, wsel, cnt, xrow, wptr, fault);
+}
+
+template <int Score, int R>
+__global__ __launch_bounds__(kRouteThreads) void route_scored_kernel(
+    const float* logits, const float* bias, uint32_t n, uint32_t k, uint32_t E, float scale, uint32_t chunk,
+    const void* const* tab, int32_t* idx, float* wtok, int32_t* gidx, int32_t* sidx, float* wsel, int32_t* cnt,
+    int32_t* xrow, const void** wptr, int32_t* fault) {
+  __shared__ int32_t idx_s[kRouteThreads];
+  __shared__ float wtok_s[kRouteThreads];
+  const uint32_t tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u, nk = n * k;
+  const bool use_lds = nk <= kRouteThreads;
+  for (uint32_t t = wave; t < n; t += kRouteThreads / 32u) {
+    router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr);
+    if (use_lds && !lane)
+      for (uint32_t s = 0; s < k; s++) wtok_s[t * k + s] = wtok[t * k + s];
+  }
+  if (!use_lds) __threadfence();
+  __syncthreads();
+  route_body(use_lds ? idx_s : idx, use_lds ? wtok_s : wtok, n, k, E, chunk, tab, gidx, sidx, wsel, cnt, xrow, wptr,
+             fault);
+}
+
+template <int Score>
+bool launch_route_scored(const float* logits, const float* bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,
+                         float scale, uint32_t chunk, const void* const* tab, int32_t* idx, float* wtok, int32_t* gidx,
+                         int32_t* sidx, float* wsel, int32_t* cnt, int32_t* xrow, const void** wptr, int32_t* fault,
+                         hipStream_t s) {
+  if (n_exp <= 128u)
+    route_scored_kernel<Score, 4><<<1, kRouteThreads, 0, s>>>(logits, bias, n_tok, k, n_exp, scale, chunk, tab, idx,
+                                                              wtok, gidx, sidx, wsel, cnt, xrow, wptr, fault);
+  else if (n_exp <= 256u)
+    route_scored_kernel<Score, 8><<<1, kRouteThreads, 0, s>>>(logits, bias, n_tok, k, n_exp, scale, chunk, tab, idx,
+                                                              wtok, gidx, sidx, wsel, cnt, xrow, wptr, fault);
+  else if (n_exp <= 512u)
+    route_scored_kernel<Score, 16><<<1, kRouteThreads, 0, s>>>(logits, bias, n_tok, k, n_exp, scale, chunk, tab, idx,
+                                                               wtok, gidx, sidx, wsel, cnt, xrow, wptr, fault);
+  else
+    route_scored_kernel<Score, 32><<<1, kRouteThreads, 0, s>>>(logits, bias, n_tok, k, n_exp, scale, chunk, tab, idx,
+                                                               wtok, gidx, sidx, wsel, cnt, xrow, wptr, fault);
+  return ok();
+}
+
 }  // namespace
 
 extern "C" bool route_tok(const int32_t* idx, const float* wtok, uint32_t n_tok, uint32_t k, uint32_t n_exp,
@@ -156,5 +204,23 @@ extern "C" bool route_tok(const int32_t* idx, const float* wtok, uint32_t n_tok,
   route_kernel<<<1, kRouteThreads, 0, st(stream)>>>(idx, wtok, n_tok, k, n_exp, chunk, tab, gidx, sidx, wsel, cnt, xrow,
                                                     wptr, fault);
   return ok();
+}
+
+extern "C" bool route_tok_scored(const float* logits, const float* bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,
+                                 float scale, OpsScore score, uint32_t chunk, const void* const* tab, int32_t* idx,
+                                 float* wtok, int32_t* gidx, int32_t* sidx, float* wsel, int32_t* cnt, int32_t* xrow,
+                                 const void** wptr, int32_t* fault, void* stream) {
+  if (!logits || !bias || !k || k > OPS_MAX_TOPK || k > ROUTE_MAX_K || !n_exp || n_exp > OPS_MAX_EXPERTS ||
+      n_exp > ROUTE_MAX_EXPERTS || k > n_exp || !chunk || chunk > ROUTE_MAX_CHUNK || !n_tok ||
+      (uint64_t) n_tok * k > 0xffffffffu || !tab || !idx || !wtok || !gidx || !sidx || !wsel || !cnt || !xrow ||
+      !wptr || !fault)
+    return false;
+  if (score == OPS_SCORE_SIGMOID)
+    return launch_route_scored<OPS_SCORE_SIGMOID>(logits, bias, n_tok, k, n_exp, scale, chunk, tab, idx, wtok, gidx,
+                                                  sidx, wsel, cnt, xrow, wptr, fault, st(stream));
+  if (score == OPS_SCORE_SQRT_SOFTPLUS)
+    return launch_route_scored<OPS_SCORE_SQRT_SOFTPLUS>(logits, bias, n_tok, k, n_exp, scale, chunk, tab, idx, wtok,
+                                                        gidx, sidx, wsel, cnt, xrow, wptr, fault, st(stream));
+  return false;
 }
 

@@ -76,9 +76,10 @@ struct Mc5Forward
   uint64_t moe_cap;
   int32_t *pin_idx;
   float *pin_w;
-  /* the read math's f16 inputs (the widest matrix input, MM_MAX_TOKENS rows), the experts' gathered slots, f16's
+  /* the read math's f16 inputs (the widest matrix input, x16_rows rows), the experts' gathered slots, f16's
      overflow and the router's fault (one buffer: fault = overflow + 1), read with one copy */
   void *x16, *xe16;
+  uint32_t x16_rows;
   int32_t *overflow, *fault, *pin_flags;
   OverflowFlag ovf;
   /* a step's buffers (max_tokens rows) */
@@ -157,6 +158,7 @@ bool mc5_mat_pair(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0
                   float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready);
 bool mc5_attn_x16(const Mc5Forward *f, int l);
 bool mc5_ffn_x16(const Mc5Forward *f, int l);
+bool mc5_moe_q8(const Mc5Forward *f, int l);
 /* a named step to the probe, the stream waited for: true without one */
 bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 /* layer l's blocks on the step's residual h, its input normed into xn before (the layer's attention norm) and the

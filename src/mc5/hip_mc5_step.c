@@ -22,7 +22,7 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
   const Mc5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   double t = f->pf.on > 1 ? mc5_now() : 0;
-  const bool x16_0 = read && n <= MM_MAX_TOKENS && g->n_layers > 0 && mc5_attn_x16(f, 0);
+  const bool x16_0 = n <= f->x16_rows && g->n_layers > 0 && mc5_attn_x16(f, 0);
   bool ok = ops_embed(f->w->embed->type, mc5_dev(f, f->w->embed), D, f->tok, n, 1, f->h, f->st) &&
             (x16_0 ? ops_rms_x16(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->x16,
                                  f->overflow, f->st)
@@ -68,9 +68,29 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
       }
   }
   t = f->pf.on > 1 ? mc5_now() : 0;
-  return ok && (!kept || (ops_rms(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, f->xf, D, f->st) &&
-                          mc5_seen(f, "head_x", -1, f->xf, (uint64_t)kept * D, false) &&
-                          mc5_mat(f, f->w->output, V, D, f->xf, kept, f->logits, read))) && mc5_part(f, 11, &t);
+  if (ok && kept)
+  {
+    const GgufTensor *ot = f->w->output;
+    const uint32_t v16 = V & ~15u, rem = V - v16;
+    const bool head_mm = v16 && (!rem || !(V % 8)) && mm_known(ot->type) && mm_fits(ot->type, v16, D);
+    const bool head_x16 = head_mm && kept <= f->x16_rows;
+    ok = (head_x16 ? ops_rms_x16(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, f->xf, D, f->x16,
+                                 f->overflow, f->st)
+                   : ops_rms(hk, D, D, mc5_fv(f, f->w->output_norm), g->rms_eps, kept, f->xf, D, f->st)) &&
+         mc5_seen(f, "head_x", -1, f->xf, (uint64_t)kept * D, false);
+    if (ok && head_mm)
+    {
+      const uint8_t *ow = mc5_dev(f, ot);
+      ok = (head_x16 ? mm_tokens_x16(ot->type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, f->x16, kept, f->st)
+                     : mm_tokens(ot->type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, f->xf, D, kept, f->x16,
+                                 f->overflow, false, f->st)) &&
+           (!rem || mv_strided(ot->type, ow + (uint64_t)v16 * (ot->bytes / V), rem, D, f->xf, D, kept, f->logits + v16,
+                               V, f->st));
+    }
+    else if (ok)
+      ok = mc5_mat(f, ot, V, D, f->xf, kept, f->logits, read);
+  }
+  return ok && mc5_part(f, 11, &t);
 }
 
 /* the step (mc5_step_runs); keep_from: rows below it not kept whatever the prompts say (mc5_step's: its last rows) */

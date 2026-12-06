@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "osmos/gpu/ops.h"
+
 /* a decode's expert tables on the GPU, any family's (route_tok below) */
 #define ROUTE_MAX_EXPERTS 1024
 #define ROUTE_MAX_K 64
@@ -18,6 +20,12 @@ static inline uint32_t route_tok_max_entries(uint32_t nk, uint32_t n_exp, uint32
 bool route_tok(const int32_t *idx, const float *wtok, uint32_t n_tok, uint32_t k, uint32_t n_exp, uint32_t chunk,
                const void *const *tab, int32_t *gidx, int32_t *sidx, float *wsel, int32_t *cnt, int32_t *xrow,
                const void **wptr, int32_t *fault, void *stream);
+/* ops_router_scored + route_tok in one launch: scores logits+bias per token (each wave a token: exact router.h bits),
+   writes idx/wtok, and builds the route_tok tables in the same block */
+bool route_tok_scored(const float *logits, const float *bias, uint32_t n_tok, uint32_t k, uint32_t n_exp, float scale,
+                      OpsScore score, uint32_t chunk, const void *const *tab, int32_t *idx, float *wtok, int32_t *gidx,
+                      int32_t *sidx, float *wsel, int32_t *cnt, int32_t *xrow, const void **wptr, int32_t *fault,
+                      void *stream);
 
 #endif
 

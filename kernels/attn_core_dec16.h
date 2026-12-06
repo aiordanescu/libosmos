@@ -79,8 +79,12 @@ struct DecOneBatch {
   DecOne t[N];
 };
 
+// --- 2-wave K/V split single-token kernel (plain decode & tail chunks of drafted verify):
+// Wave 0 holds qa[0..7] + o[0..3], loads+dequants K (cross-half packed-f16, 4 blocks pipelined) -> 8 QK WMMAs -> softmax
+// Wave 1 holds o[4..7] (zero qa pressure), software-pipelines V loads + packed-f16 dequant into shared vt (6 KB / 2 waves)
+// Both waves execute 4 PV WMMAs in parallel -> 0-ULP identical to 1-wave baseline, ~1.2-2.2x faster!
 template <uint32_t N>
-__global__ __launch_bounds__(32) void fa_dec16_one_kernel(DecOneBatch<N> b, uint32_t heads, uint32_t kv_heads,
+__global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, uint32_t heads, uint32_t kv_heads,
                                                           uint32_t page_shift, float scale, float* ml, float* po) {
   const DecOne& it = b.t[blockIdx.z];
   if (blockIdx.y >= it.n_ch) return;
@@ -88,89 +92,154 @@ __global__ __launch_bounds__(32) void fa_dec16_one_kernel(DecOneBatch<N> b, uint
   const uint32_t k0 = chunk_start(chunk), clen = chunk_len(chunk), len = it.pos + 1;
   if (k0 >= len) return;
   const uint32_t k1 = k0 + clen < len ? k0 + clen : len;
-  const uint32_t lane = threadIdx.x, hf = lane >> 4, hrow = lane & 15u;
+  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
+  const uint32_t lane = threadIdx.x & 31u, hf = lane >> 4, hrow = lane & 15u;
   const uint64_t row = (uint64_t) kv_heads * kHead / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
   const uint64_t kvh_off = (uint64_t) kvh * (kHead / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
   const uint8_t *kc_h = it.kc + kvh_off, *vc_h = it.vc + kvh_off;
   scale *= 1.4426950408889634f;  // log2(e)
 
   __shared__ __attribute__((aligned(32))) _Float16 vt[kHead * kKeyLds];
-  osmos_fa qa[kCols];
-  load_q16(it.q, kvh, hrow, qa);
+  __shared__ __attribute__((aligned(32))) uint32_t pb_s[kTile * 8];
+  __shared__ float alpha_s[kTile];
+  __shared__ uint32_t rescale_s;
 
-  // V loader mapping: 32 threads load 64 Q8_0 blocks (2 blocks/thread: 4 consecutive lanes read 136B of one key)
+  osmos_fa qa[kCols];
+  if (wave == 0) load_q16(it.q, kvh, hrow, qa);
+
+  // V loader mapping on wave 1: 32 lanes load 64 Q8_0 blocks (2 blocks/lane: 4 consecutive lanes read 136B of one key)
   const uint32_t vb = lane & 3u, vr0 = lane >> 2, vr1 = vr0 + 8u, vd0 = vb * Q4X_KV_BLOCK;
   const uint32_t voff0 = vr0 * (uint32_t) row + vb * Q4X_KV_BLOCK_BYTES;
   const uint32_t voff1 = vr1 * (uint32_t) row + vb * Q4X_KV_BLOCK_BYTES;
   const uint32_t kroff = hrow * (uint32_t) row;
+  const uint32_t k_qoff = 2u + hf * 16u;
 
   float m = -INFINITY, l = 0.0f;
-  f8 o[kCols] = {};
+  f8 o[4] = {};
   const bool one_page = !it.pages || (1u << page_shift) >= clen;
   const uint64_t p0_off = one_page ? phys_row16(k0, it.pages, page_shift) * row : 0ull;
-  for (uint32_t kb = k0; kb < k1; kb += kStep) {
-    const uint32_t rem = k1 - kb;
-    const uint64_t off = one_page ? p0_off + (uint64_t) (kb - k0) * row : phys_row16(kb, it.pages, page_shift) * row;
-    const uint8_t *bk = kc_h + off, *bv = vc_h + off;
+  auto off_of = [&](uint32_t kb) -> uint64_t {
+    return one_page ? p0_off + (uint64_t) (kb - k0) * row : phys_row16(kb, it.pages, page_shift) * row;
+  };
 
-    // issue V global loads up front so DRAM latency overlaps with K dequant + 8 QK WMMAs + softmax
-    _Float16 vs0 = (_Float16) 0.0f, vs1 = (_Float16) 0.0f;
-    uint64_t vq0[4] = {}, vq1[4] = {};
+  uint16_t pvs0 = 0, pvs1 = 0;
+  uint32_t pvq0[8] = {}, pvq1[8] = {};
+  auto fetch_v = [&](uint32_t kb) {
+    const uint32_t rem = k1 - kb;
+    const uint8_t* bv = vc_h + off_of(kb);
     if (rem >= kStep || vr0 < rem) {
-      vs0 = *(const _Float16*) (bv + voff0);
-      __builtin_memcpy(vq0, bv + voff0 + 2, 32);
+      pvs0 = *(const uint16_t*) (bv + voff0);
+      __builtin_memcpy(pvq0, bv + voff0 + 2, 32);
+    } else {
+      pvs0 = 0;
+#pragma unroll
+      for (int w = 0; w < 8; w++) pvq0[w] = 0;
     }
     if (rem >= kStep || vr1 < rem) {
-      vs1 = *(const _Float16*) (bv + voff1);
-      __builtin_memcpy(vq1, bv + voff1 + 2, 32);
+      pvs1 = *(const uint16_t*) (bv + voff1);
+      __builtin_memcpy(pvq1, bv + voff1 + 2, 32);
+    } else {
+      pvs1 = 0;
+#pragma unroll
+      for (int w = 0; w < 8; w++) pvq1[w] = 0;
     }
+  };
+  if (wave == 1) fetch_v(k0);
 
-    // K dequants directly into WMMA operand A registers (zero LDS traffic for K)
-    f8 s0 = {};
-    const bool k_ok = rem >= kStep || hrow < rem;
-#pragma unroll
-    for (int blk = 0; blk < kHead / Q4X_KV_BLOCK; blk++) {
-      osmos_fa ka0 = {}, ka1 = {};
+  for (uint32_t kb = k0; kb < k1; kb += kStep) {
+    const uint32_t rem = k1 - kb;
+    osmos_fb pb;
+    float alpha = 1.0f;
+    bool rescale = false;
+
+    if (wave == 0) {
+      const uint8_t* bk = kc_h + off_of(kb);
+      f8 s0 = {};
+      const bool k_ok = rem >= kStep || hrow < rem;
+      uint16_t ks[4] = {};
+      uint32_t kq[4][4] = {};
       if (k_ok) {
-        const uint8_t* p = bk + kroff + blk * Q4X_KV_BLOCK_BYTES;
-        const float sk = (float) *(const _Float16*) p;
-        uint64_t q0, q1, q2, q3;
-        __builtin_memcpy(&q0, p + 2, 8);
-        __builtin_memcpy(&q1, p + 10, 8);
-        __builtin_memcpy(&q2, p + 18, 8);
-        __builtin_memcpy(&q3, p + 26, 8);
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-          ka0[j] = (_Float16) (sk * (float) (int8_t) (q0 >> (8 * j)));
-          ka0[8 + j] = (_Float16) (sk * (float) (int8_t) (q1 >> (8 * j)));
-          ka1[j] = (_Float16) (sk * (float) (int8_t) (q2 >> (8 * j)));
-          ka1[8 + j] = (_Float16) (sk * (float) (int8_t) (q3 >> (8 * j)));
+        for (int blk = 0; blk < kHead / Q4X_KV_BLOCK; blk++) {
+          const uint8_t* p = bk + kroff + blk * Q4X_KV_BLOCK_BYTES;
+          ks[blk] = *(const uint16_t*) p;
+          __builtin_memcpy(kq[blk], p + k_qoff, 16);
         }
       }
-      s0 = osmos_mma(ka0, qa[2 * blk], s0);
-      s0 = osmos_mma(ka1, qa[2 * blk + 1], s0);
-    }
-
-    float alpha;
-    const osmos_fb pb = softmax_pack16(s0, rem, hf, scale, m, l, alpha);
-
-    // store V^T to LDS straight from VGPRs (compile-time w avoids private-memory spill of vq0/vq1)
-    const float fvs0 = (float) vs0, fvs1 = (float) vs1;
 #pragma unroll
-    for (int w = 0; w < 4; w++) {
-      const uint64_t q0 = vq0[w], q1 = vq1[w];
-      const uint32_t dbase = vd0 + (uint32_t) w * 8u;
+      for (int blk = 0; blk < kHead / Q4X_KV_BLOCK; blk++) {
+        attn_g16::u32x8 mine = {};
+        if (k_ok) {
+          const uint32_t d2 = osmos_f16_splat(ks[blk]);
 #pragma unroll
-      for (int j = 0; j < 8; j++) {
-        vt[(dbase + j) * kKeyLds + vr0] = (_Float16) (fvs0 * (float) (int8_t) (q0 >> (8 * j)));
-        vt[(dbase + j) * kKeyLds + vr1] = (_Float16) (fvs1 * (float) (int8_t) (q1 >> (8 * j)));
+          for (int w = 0; w < 4; w++) {
+            uint32_t lo, hi;
+            osmos_q8_dequant4_u32(kq[blk][w], d2, lo, hi);
+            mine[2 * w] = lo, mine[2 * w + 1] = hi;
+          }
+        }
+        attn_g16::u32x8 oth;
+#pragma unroll
+        for (int w = 0; w < 8; w++) oth[w] = osmos_other_half_u(mine[w]);
+        const osmos_fa ka0 = __builtin_bit_cast(osmos_fa, hf ? oth : mine);
+        const osmos_fa ka1 = __builtin_bit_cast(osmos_fa, hf ? mine : oth);
+        s0 = osmos_mma(ka0, qa[2 * blk], s0);
+        s0 = osmos_mma(ka1, qa[2 * blk + 1], s0);
       }
+      pb = softmax_pack16(s0, rem, hf, scale, m, l, alpha);
+      rescale = __any(alpha != 1.0f);
+      if (!hf) {
+        *(attn_g16::u32x8*) (pb_s + hrow * 8) = __builtin_bit_cast(attn_g16::u32x8, pb);
+        alpha_s[hrow] = alpha;
+        if (hrow == 0) rescale_s = rescale ? 1u : 0u;
+      }
+    } else {
+      const uint32_t d0 = osmos_f16_splat(pvs0), d1 = osmos_f16_splat(pvs1);
+      uint16_t* vtu = (uint16_t*) vt;
+#pragma unroll
+      for (int w = 0; w < 8; w++) {
+        uint32_t lo0, hi0, lo1, hi1;
+        osmos_q8_dequant4_u32(pvq0[w], d0, lo0, hi0);
+        osmos_q8_dequant4_u32(pvq1[w], d1, lo1, hi1);
+        const uint32_t db = vd0 + (uint32_t) w * 4u;
+        vtu[(db + 0) * kKeyLds + vr0] = (uint16_t) lo0;
+        vtu[(db + 1) * kKeyLds + vr0] = (uint16_t) (lo0 >> 16);
+        vtu[(db + 2) * kKeyLds + vr0] = (uint16_t) hi0;
+        vtu[(db + 3) * kKeyLds + vr0] = (uint16_t) (hi0 >> 16);
+        vtu[(db + 0) * kKeyLds + vr1] = (uint16_t) lo1;
+        vtu[(db + 1) * kKeyLds + vr1] = (uint16_t) (lo1 >> 16);
+        vtu[(db + 2) * kKeyLds + vr1] = (uint16_t) hi1;
+        vtu[(db + 3) * kKeyLds + vr1] = (uint16_t) (hi1 >> 16);
+      }
+      if (kb + kStep < k1) fetch_v(kb + kStep);
     }
-    osmos_wave_barrier();
-    pv_accum16(vt, pb, alpha, o);
-    osmos_wave_barrier();
+    __syncthreads();
+    if (wave == 1) {
+      pb = __builtin_bit_cast(osmos_fb, *(const attn_g16::u32x8*) (pb_s + hrow * 8));
+      alpha = alpha_s[hrow];
+      rescale = rescale_s != 0u;
+    }
+    const uint32_t c0 = wave * 4u;
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+      f8 x = o[c];
+      if (rescale) x = x * alpha;
+      o[c] = osmos_mma(osmos_load_a(vt + (c0 + c) * kTile * kKeyLds, kKeyLds), pb, x);
+    }
+    __syncthreads();
   }
-  store_partial16(ml, po, kv_heads, kvh, hrow, hf, it.chunk_base, it.nc, chunk, m, l, o);
+  const uint32_t cb = (uint32_t) osmos_readfirstlane((int) it.chunk_base);
+  const uint32_t nch = (uint32_t) osmos_readfirstlane((int) it.nc);
+  const uint64_t cslot = (uint64_t) cb * kv_heads + (uint64_t) kvh * nch + chunk;
+  if (wave == 0 && !hf) ((float2*) ml)[cslot * kTile + hrow] = make_float2(m, l);
+  float* base = po + cslot * (kHead * kTile) + wave * 4u * kTile * kTile;
+  const uint32_t voff = hf * kTile + hrow;
+#pragma unroll
+  for (int c = 0; c < 4; c++) {
+    float* bc = base + c * kTile * kTile;
+#pragma unroll
+    for (int j = 0; j < 8; j++) bc[voff + j * (2 * kTile)] = o[c][j];
+  }
 }
 
 // --- 8-wave multi-token group kernel (whole chunks of drafted verify: 1 KV read shared across nt = 2..8 tokens) ---
@@ -213,31 +282,46 @@ __global__ __launch_bounds__(256) void fa_dec16_grp_kernel(DecGrpBatch<N> b, uin
   const uint32_t k_qoff = k_boff + 2u + (kd & 31u), v_qoff = v_boff + 2u + (vd & 31u);
 
   struct Raw1 {
-    uint64_t kq, vq;
-    _Float16 ksc, vsc;
+    uint32_t kq0, kq1, vq0, vq1;
+    uint16_t ksc, vsc;
   };
   const bool one_page = !gr.pages || (1u << page_shift) >= clen;
   const uint64_t p0_off = one_page ? phys_row16(k0, gr.pages, page_shift) * row : 0ull;
   auto fetch = [&](Raw1& r, uint32_t kb) {
     const uint64_t off = one_page ? p0_off + (uint64_t) (kb - k0) * row : phys_row16(kb, gr.pages, page_shift) * row;
     const uint8_t *bk = kc_h + off, *bv = vc_h + off;
-    r.ksc = *(const _Float16*) (bk + k_boff);
-    __builtin_memcpy(&r.kq, bk + k_qoff, kLoad);
-    r.vsc = *(const _Float16*) (bv + v_boff);
-    __builtin_memcpy(&r.vq, bv + v_qoff, kLoad);
+    r.ksc = *(const uint16_t*) (bk + k_boff);
+    uint64_t kq, vq;
+    __builtin_memcpy(&kq, bk + k_qoff, kLoad);
+    r.kq0 = (uint32_t) kq, r.kq1 = (uint32_t) (kq >> 32);
+    r.vsc = *(const uint16_t*) (bv + v_boff);
+    __builtin_memcpy(&vq, bv + v_qoff, kLoad);
+    r.vq0 = (uint32_t) vq, r.vq1 = (uint32_t) (vq >> 32);
   };
 
   float m = -INFINITY, l = 0.0f;
   f8 o[kCols] = {};
   Raw1 raw;
   fetch(raw, k0);
+  uint16_t* vtu = (uint16_t*) vt;
   for (uint32_t kb = k0; kb < k1; kb += kStep) {
     __syncthreads();
-    const float sk = (float) raw.ksc, sv = (float) raw.vsc;
-#pragma unroll
-    for (int j = 0; j < kLoad; j++) {
-      ks[kr * kRowLds + kd + j] = (_Float16) (sk * (float) (int8_t) (raw.kq >> (8 * j)));
-      vt[(vd + j) * kKeyLds + vr] = (_Float16) (sv * (float) (int8_t) (raw.vq >> (8 * j)));
+    {
+      const uint32_t dk = osmos_f16_splat(raw.ksc), dv = osmos_f16_splat(raw.vsc);
+      uint32_t k0w, k1w, k2w, k3w, v0w, v1w, v2w, v3w;
+      osmos_q8_dequant4_u32(raw.kq0, dk, k0w, k1w);
+      osmos_q8_dequant4_u32(raw.kq1, dk, k2w, k3w);
+      *(uint4*) (ks + kr * kRowLds + kd) = make_uint4(k0w, k1w, k2w, k3w);
+      osmos_q8_dequant4_u32(raw.vq0, dv, v0w, v1w);
+      osmos_q8_dequant4_u32(raw.vq1, dv, v2w, v3w);
+      vtu[(vd + 0) * kKeyLds + vr] = (uint16_t) v0w;
+      vtu[(vd + 1) * kKeyLds + vr] = (uint16_t) (v0w >> 16);
+      vtu[(vd + 2) * kKeyLds + vr] = (uint16_t) v1w;
+      vtu[(vd + 3) * kKeyLds + vr] = (uint16_t) (v1w >> 16);
+      vtu[(vd + 4) * kKeyLds + vr] = (uint16_t) v2w;
+      vtu[(vd + 5) * kKeyLds + vr] = (uint16_t) (v2w >> 16);
+      vtu[(vd + 6) * kKeyLds + vr] = (uint16_t) v3w;
+      vtu[(vd + 7) * kKeyLds + vr] = (uint16_t) (v3w >> 16);
     }
     __syncthreads();
     if (kb + kStep < k1) fetch(raw, kb + kStep);
@@ -267,20 +351,74 @@ struct DecMergeBatch {
   DecMergeItem t[N];
 };
 
+// --- coalesced [tok][kvh][chunk][dim][hrow] split-K merge: 1 wave owns 1 dim x 16 heads (256 blocks at S=1 -> full GPU!)
+// hf=0 and hf=1 load/exp2f even & odd chunks in parallel (8 chunks/iter pipelined) and accumulate in exact c = 0..nc-1 order
 template <uint32_t N>
-__global__ __launch_bounds__(256) void fa_dec16_merge_kernel(DecMergeBatch<N> b, const float* ml, const float* po,
-                                                             uint32_t heads, uint32_t kv_heads, uint32_t gate_span) {
-  const uint32_t kvh = blockIdx.x >> 3, d0 = (blockIdx.x & 7u) * kTile, ti = blockIdx.y;
-  const uint32_t tid = threadIdx.x, di = tid >> 4, hrow = tid & 15u;
+__global__ __launch_bounds__(32) void fa_dec16_merge_kernel(DecMergeBatch<N> b, const float* ml, const float* po,
+                                                            uint32_t heads, uint32_t kv_heads, uint32_t gate_span) {
+  const uint32_t kvh = blockIdx.x >> 7, dim = blockIdx.x & 127u, ti = blockIdx.y;
+  const uint32_t lane = threadIdx.x, hf = lane >> 4, hrow = lane & 15u;
   const DecMergeItem& it = b.t[ti];
-  const float merged = merge_partial16(ml, po, kv_heads, kvh, d0, di, hrow, it.chunk_base, it.nc);
-  const uint32_t oh = kvh * kTile + di, od = d0 + hrow;
-  const uint64_t hi = (uint64_t) oh * kHead + od;
-  const float out_v = merged * sigmoid(it.gate[hi / gate_span]);
-  it.out[hi] = out_v;
-  if (it.x16) {
-    const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
-    x16_side(side, hi, out_v);
+  const uint32_t nc = it.nc;
+  const uint64_t cslot0 = (uint64_t) it.chunk_base * kv_heads + (uint64_t) kvh * nc;
+  const float2* ml_g = (const float2*) ml + cslot0 * kTile;
+  const float* po_g = po + cslot0 * (kHead * kTile) + (uint64_t) dim * kTile + hrow;
+  float val;
+  if (nc == 1) {
+    val = po_g[0] / ml_g[hrow].y;
+  } else {
+    float mx = -INFINITY;
+    for (uint32_t c = hf; c < nc; c += 2u) mx = fmaxf(mx, ml_g[(uint64_t) c * kTile + hrow].x);
+    mx = fmaxf(mx, osmos_other_half(mx));
+    float sum = 0.0f, acc = 0.0f;
+    uint32_t c = 0;
+    for (; c + 8u <= nc; c += 8u) {
+      const float2 p0 = ml_g[(uint64_t) (c + 0 + hf) * kTile + hrow];
+      const float2 p1 = ml_g[(uint64_t) (c + 2 + hf) * kTile + hrow];
+      const float2 p2 = ml_g[(uint64_t) (c + 4 + hf) * kTile + hrow];
+      const float2 p3 = ml_g[(uint64_t) (c + 6 + hf) * kTile + hrow];
+      const float v0 = po_g[(uint64_t) (c + 0 + hf) * (kHead * kTile)];
+      const float v1 = po_g[(uint64_t) (c + 2 + hf) * (kHead * kTile)];
+      const float v2 = po_g[(uint64_t) (c + 4 + hf) * (kHead * kTile)];
+      const float v3 = po_g[(uint64_t) (c + 6 + hf) * (kHead * kTile)];
+      const float w0 = osmos_exp2f(p0.x - mx), w1 = osmos_exp2f(p1.x - mx);
+      const float w2 = osmos_exp2f(p2.x - mx), w3 = osmos_exp2f(p3.x - mx);
+      const float s0 = p0.y * w0, s1 = p1.y * w1, s2 = p2.y * w2, s3 = p3.y * w3;
+      const float a0 = v0 * w0, a1 = v1 * w1, a2 = v2 * w2, a3 = v3 * w3;
+      const float s0o = osmos_other_half(s0), a0o = osmos_other_half(a0);
+      const float s1o = osmos_other_half(s1), a1o = osmos_other_half(a1);
+      const float s2o = osmos_other_half(s2), a2o = osmos_other_half(a2);
+      const float s3o = osmos_other_half(s3), a3o = osmos_other_half(a3);
+      sum += s0, sum += s0o, acc += a0, acc += a0o;
+      sum += s1, sum += s1o, acc += a1, acc += a1o;
+      sum += s2, sum += s2o, acc += a2, acc += a2o;
+      sum += s3, sum += s3o, acc += a3, acc += a3o;
+    }
+    for (; c + 2u <= nc; c += 2u) {
+      const float2 p0 = ml_g[(uint64_t) (c + hf) * kTile + hrow];
+      const float v0 = po_g[(uint64_t) (c + hf) * (kHead * kTile)];
+      const float w0 = osmos_exp2f(p0.x - mx);
+      const float s0 = p0.y * w0, a0 = v0 * w0;
+      const float s0o = osmos_other_half(s0), a0o = osmos_other_half(a0);
+      sum += s0, sum += s0o, acc += a0, acc += a0o;
+    }
+    if (c < nc && !hf) {
+      const float2 p = ml_g[(uint64_t) c * kTile + hrow];
+      const float w = osmos_exp2f(p.x - mx);
+      sum += p.y * w;
+      acc += po_g[(uint64_t) c * (kHead * kTile)] * w;
+    }
+    val = acc / sum;
+  }
+  if (!hf) {
+    const uint32_t oh = kvh * kTile + hrow;
+    const uint64_t hi = (uint64_t) oh * kHead + dim;
+    const float out_v = val * sigmoid(it.gate[hi / gate_span]);
+    it.out[hi] = out_v;
+    if (it.x16) {
+      const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
+      x16_side(side, hi, out_v);
+    }
   }
 }
 
@@ -289,7 +427,7 @@ inline bool launch_ones(const DecOne* items, uint32_t n, uint32_t max_ch, uint32
                         uint32_t psh, float scale, float* ml, float* po, hipStream_t stream) {
   DecOneBatch<N> b{};
   for (uint32_t i = 0; i < n; i++) b.t[i] = items[i];
-  fa_dec16_one_kernel<N><<<dim3(kv_heads, max_ch, n), 32, 0, stream>>>(b, heads, kv_heads, psh, scale, ml, po);
+  fa_dec16_one_kernel<N><<<dim3(kv_heads, max_ch, n), 64, 0, stream>>>(b, heads, kv_heads, psh, scale, ml, po);
   return ok();
 }
 
@@ -307,8 +445,7 @@ inline bool launch_merges(const DecMergeItem* items, uint32_t n, const float* ml
                           uint32_t kv_heads, uint32_t gate_span, hipStream_t stream) {
   DecMergeBatch<N> b{};
   for (uint32_t i = 0; i < n; i++) b.t[i] = items[i];
-  fa_dec16_merge_kernel<N><<<dim3(kv_heads * (kHead / kTile), n), 256, 0, stream>>>(b, ml, po, heads, kv_heads,
-                                                                                     gate_span);
+  fa_dec16_merge_kernel<N><<<dim3(kv_heads * kHead, n), 32, 0, stream>>>(b, ml, po, heads, kv_heads, gate_span);
   return ok();
 }
 

@@ -42,7 +42,8 @@ static bool h_after(void *c, char *err) { return q4x_overflow_ok((Q4xForward *)c
 
 static DfHost host(Q4xForward *f)
 {
-  return (DfHost){f, NULL, h_dev, h_mat, h_mat2, h_embed, h_head, h_seen, h_before, h_after, NULL};
+  return (DfHost){f, NULL, h_dev, h_mat, h_mat2, h_embed, h_head, h_seen, h_before, h_after, NULL, NULL, NULL, NULL,
+                  NULL};
 }
 
 static DfRings rings(const Q4xForward *f, Q4xSeq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }

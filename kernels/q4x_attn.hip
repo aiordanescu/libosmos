@@ -28,6 +28,19 @@ struct KvPutBatch {
   Q4xKvPutRun r[N];
 };
 
+template <uint32_t N>
+struct QkKvBatch {
+  Q4xQkKvRun r[N];
+};
+
+__device__ inline void q8_0_wave_store(float v, uint8_t* blk, uint32_t lane) {
+  float amax = fabsf(v);
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+  const float d = amax / 127.0f, id = d ? 1.0f / d : 0.0f;
+  blk[2 + lane] = (uint8_t) (int8_t) roundf(v * id);
+  if (lane == 0) *(_Float16*) blk = (_Float16) d;
+}
+
 // a block a (head, token, run): blockIdx.x < heads a q head, past them a KV head - a head H wide, a thread a dim. q's
 // row with its gate beside each head (Qwen's: [q h, gate h], the gate copied out) or plain (gate NULL: LFM3's, its gate
 // its own matrix). the norm, then the first rope.dim rotated in pairs (i, i + rope.dim / 2) for i < rope.pairs -
@@ -120,6 +133,92 @@ bool launch_qk_n(const Q4xQkRun* runs, uint32_t m, uint32_t heads, uint32_t kv_h
   return ok();
 }
 
+template <int H, uint32_t N>
+__global__ __launch_bounds__(H) void qk_kv_put_runs_kernel(QkKvBatch<N> b, uint32_t heads, uint32_t kv_heads,
+                                                           Q4xRope rope, const float* q_norm, const float* k_norm,
+                                                           float eps) {
+  __shared__ float lds[H], y[H];
+  const Q4xQkKvRun& run = b.r[blockIdx.z];
+  const uint32_t h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+  if (t >= run.n_tok) return;
+  const uint32_t bpr = kv_heads * (H / Q4X_KV_BLOCK);
+  const auto kv_blk = [&](void* dst, uint32_t g) -> uint8_t* {
+    uint64_t pt = t;
+    if (run.block_table) {
+      const uint32_t lp = (uint32_t) run.pos0 + t;
+      pt = (uint64_t) (uint32_t) run.block_table[lp / run.page_size] * run.page_size + (lp & (run.page_size - 1u));
+    }
+    const uint32_t bi = g * (H / Q4X_KV_BLOCK) + (d / Q4X_KV_BLOCK);
+    return (uint8_t*) dst + (pt * bpr + bi) * Q4X_KV_BLOCK_BYTES;
+  };
+  if (h >= heads + kv_heads) {
+    if (!run.v) return;
+    const uint32_t g = h - heads - kv_heads;
+    const float v = run.v[((uint64_t) t * kv_heads + g) * H + d];
+    q8_0_wave_store(v, kv_blk(run.vc, g), d & (Q4X_KV_BLOCK - 1u));
+    return;
+  }
+  const bool is_q = h < heads;
+  const uint32_t g = is_q ? h : h - heads;
+  float x;
+  if (is_q && run.gate) {
+    const float* row = run.qfull + (uint64_t) t * 2 * heads * H + 2ull * h * H;
+    x = row[d];
+    run.gate[((uint64_t) t * heads + h) * H + d] = row[H + d];
+  } else if (is_q) {
+    x = run.qfull[((uint64_t) t * heads + h) * H + d];
+  } else {
+    x = run.k[((uint64_t) t * kv_heads + g) * H + d];
+  }
+  const float* w = is_q ? q_norm : k_norm;
+  if (w) {
+    const float r = 1.0f / sqrtf(block_sum<H>(x * x, lds) / (float) H + eps);
+    y[d] = x * r * w[d];
+  } else {
+    y[d] = x;
+  }
+  __syncthreads();
+  float v = y[d];
+  const uint32_t half = rope.dim / 2;
+  if (d < rope.dim) {
+    const uint32_t i = d % half;
+    if (i < rope.pairs) {
+      float c, s;
+      rope_cs(rope, (float) (run.pos0 + (int32_t) t), i, &c, &s);
+      const float x0 = y[i], x1 = y[i + half];
+      v = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
+    } else {
+      v = y[d] * rope.mscale;
+    }
+  }
+  if (is_q) {
+    run.q[((uint64_t) t * heads + h) * H + d] = v;
+  } else {
+    if (run.k_out) run.k_out[((uint64_t) t * kv_heads + g) * H + d] = v;
+    q8_0_wave_store(v, kv_blk(run.kc, g), d & (Q4X_KV_BLOCK - 1u));
+  }
+}
+
+template <uint32_t N>
+bool launch_qk_kv_n(const Q4xQkKvRun* runs, uint32_t m, uint32_t heads, uint32_t kv_heads, uint32_t dim,
+                    const Q4xRope& rope, const float* q_norm, const float* k_norm, float eps, hipStream_t s) {
+  QkKvBatch<N> b{};
+  uint32_t max_tok = 0;
+  bool has_v = false;
+  for (uint32_t i = 0; i < m; i++) {
+    b.r[i] = runs[i];
+    if (b.r[i].n_tok > max_tok) max_tok = b.r[i].n_tok;
+    if (b.r[i].v) has_v = true;
+  }
+  const dim3 grid(heads + (has_v ? 2u * kv_heads : kv_heads), max_tok, m);
+  if (dim == kHead)
+    qk_kv_put_runs_kernel<kHead, N><<<grid, kHead, 0, s>>>(b, heads, kv_heads, rope, q_norm, k_norm, eps);
+  else
+    qk_kv_put_runs_kernel<Q4X_QK_HEAD_NARROW, N><<<grid, Q4X_QK_HEAD_NARROW, 0, s>>>(b, heads, kv_heads, rope, q_norm,
+                                                                                     k_norm, eps);
+  return ok();
+}
+
 template <uint32_t N>
 bool launch_kv_put_n(const Q4xKvPutRun* runs, uint32_t m, uint32_t bpr, hipStream_t s) {
   KvPutBatch<N> b{};
@@ -206,6 +305,31 @@ extern "C" bool q4x_kv_put_runs(const Q4xKvPutRun* runs, uint32_t n_runs, uint32
     const bool launched = m == 1   ? launch_kv_put_n<1>(runs + r0, m, bpr, s)
                           : m <= 8 ? launch_kv_put_n<8>(runs + r0, m, bpr, s)
                                    : launch_kv_put_n<Q4X_ATTN_RUNS_MAX>(runs + r0, m, bpr, s);
+    if (!launched) return false;
+  }
+  return true;
+}
+
+extern "C" bool q4x_qk_kv_put_runs(const Q4xQkKvRun* runs, uint32_t n_runs, uint32_t heads, uint32_t kv_heads,
+                                   uint32_t dim, const Q4xRope* rope, const float* q_norm, const float* k_norm,
+                                   float eps, void* stream) {
+  if (!runs || !n_runs || !rope || (q_norm == nullptr) != (k_norm == nullptr) || !kv_heads ||
+      (dim != kHead && dim != Q4X_QK_HEAD_NARROW) || !rope->dim || rope->dim > dim || rope->dim % 2 || !rope->pairs ||
+      rope->pairs > rope->dim / 2)
+    return false;
+  for (uint32_t r = 0; r < n_runs; r++)
+    if ((heads && (!runs[r].qfull || !runs[r].q)) || !runs[r].k || !runs[r].kc ||
+        (runs[r].v != nullptr) != (runs[r].vc != nullptr) || !runs[r].n_tok || runs[r].pos0 < 0 ||
+        (runs[r].block_table != nullptr) != (runs[r].page_size != 0) ||
+        (runs[r].page_size && (runs[r].page_size & (runs[r].page_size - 1u))))
+      return false;
+  const hipStream_t s = st(stream);
+  for (uint32_t r0 = 0; r0 < n_runs; r0 += Q4X_ATTN_RUNS_MAX) {
+    const uint32_t m = n_runs - r0 < Q4X_ATTN_RUNS_MAX ? n_runs - r0 : Q4X_ATTN_RUNS_MAX;
+    const bool launched =
+        m == 1   ? launch_qk_kv_n<1>(runs + r0, m, heads, kv_heads, dim, *rope, q_norm, k_norm, eps, s)
+        : m <= 8 ? launch_qk_kv_n<8>(runs + r0, m, heads, kv_heads, dim, *rope, q_norm, k_norm, eps, s)
+                 : launch_qk_kv_n<Q4X_ATTN_RUNS_MAX>(runs + r0, m, heads, kv_heads, dim, *rope, q_norm, k_norm, eps, s);
     if (!launched) return false;
   }
   return true;

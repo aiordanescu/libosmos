@@ -12,6 +12,7 @@
 
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/err.h"
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
@@ -70,8 +71,9 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
   ok = h && hipMemcpy(d->iota, h, iota * 4, hipMemcpyHostToDevice) == hipSuccess &&
        hipMemcpy(d->tok, d->pin_tok, B * 4, hipMemcpyHostToDevice) == hipSuccess;
   free(h);
+  const uint32_t ring_fmt = df_ring_f16(g) ? ATTN_ROWS_F16 : ATTN_ROWS_F32;
   const AttnCoreDesc ad = {.heads = (uint32_t)g->n_heads, .kv_heads = (uint32_t)g->n_kv_heads, .dk = (uint32_t)g->head_dim,
-                           .dv = (uint32_t)g->head_dim, .k_rows = ATTN_ROWS_F32, .v_rows = ATTN_ROWS_F32,
+                           .dv = (uint32_t)g->head_dim, .k_rows = ring_fmt, .v_rows = ring_fmt,
                            .window = (uint32_t)g->window, .scaling = 1.0f / sqrtf((float)Q4X_DF_HEAD),
                            .term = ATTN_TERM_NONE, .sink = ATTN_SINK_NONE, .gate = ATTN_GATE_NONE,
                            .block = ATTN_BLOCK_DRAFT, .slots = ring, .max_tokens = (uint32_t)B,
@@ -108,13 +110,33 @@ bool df_seed(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, c
              uint32_t n)
 {
   const Q4xDflashGeometry *g = &df->geo;
-  const uint32_t D = (uint32_t)g->n_embd, kv = kv_of(g), T = (uint32_t)g->n_taps * D;
+  const uint32_t D = (uint32_t)g->n_embd, kv = kv_of(g), kh = (uint32_t)g->n_kv_heads, T = (uint32_t)g->n_taps * D;
   const int32_t *pos = d->iota + from;
+  const bool f16 = df_ring_f16(g);
+  const bool th_x16 = h->x16 && h->overflow && h->mat_n && n <= MM_MAX_TOKENS;
   bool ok = h->mat(h->ctx, df->fc, D, T, taps, T, n, d->th, D) &&
-            ops_rms(d->th, D, D, f32(h, df->hidden_norm), g->eps, n, d->th, D, h->stream);
+            (th_x16 ? ops_rms_x16(d->th, D, D, f32(h, df->hidden_norm), g->eps, n, d->th, D, h->x16, h->overflow,
+                                  h->stream)
+                    : ops_rms(d->th, D, D, f32(h, df->hidden_norm), g->eps, n, d->th, D, h->stream));
   for (int l = 0; ok && l < g->n_layers; l++)
-    ok = keys(h, df, &df->layer[l], d, d->th, n, pos) && q4x_df_ring(r->k[l], r->ring, d->k, n, kv, from, h->stream) &&
-         q4x_df_ring(r->v[l], r->ring, d->v, n, kv, from, h->stream);
+  {
+    const Q4xDflashLayer *L = &df->layer[l];
+    if (f16)
+    {
+      const GgufTensor *ts[2] = {L->k, L->v};
+      const uint32_t rs[2] = {kv, kv};
+      float *const ys[2] = {d->k, d->v};
+      const Q4xDfRingRun rr = {r->k[l], r->v[l], r->ring, 0u, n, from};
+      ok = (th_x16 ? h->mat_n(h->ctx, ts, rs, ys, rs, 2, D, d->th, D, n, true)
+                   : mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->th, D, n)) &&
+           q4x_df_k_rms_rope_ring_f16(&rr, 1, d->k, d->v, kh, kv, f32(h, L->k_norm), g->eps, g->rope_base, h->stream);
+    }
+    else
+    {
+      ok = keys(h, df, L, d, d->th, n, pos) && q4x_df_ring(r->k[l], r->ring, d->k, n, kv, from, h->stream) &&
+           q4x_df_ring(r->v[l], r->ring, d->v, n, kv, from, h->stream);
+    }
+  }
   return ok;
 }
 
@@ -122,7 +144,7 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
                    const float *taps, const int32_t *from, const uint32_t *n)
 {
   const Q4xDflashGeometry *g = &df->geo;
-  const uint32_t D = (uint32_t)g->n_embd, kv = kv_of(g), T = (uint32_t)g->n_taps * D;
+  const uint32_t D = (uint32_t)g->n_embd, kv = kv_of(g), kh = (uint32_t)g->n_kv_heads, T = (uint32_t)g->n_taps * D;
   if (!lanes)
     return true;
   uint64_t total64 = 0;
@@ -132,18 +154,25 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
     return false;
   const uint32_t total = (uint32_t)total64;
   hipStream_t s = (hipStream_t)h->stream;
-  if (!gpu_event_wait(d->seed_ev, false))
-    return false;
-  for (uint32_t i = 0, at = 0; i < lanes; i++)
-    for (uint32_t j = 0; j < n[i]; j++)
-      d->pin_spos[at++] = from[i] + (int32_t)j;
-  bool ok = hipMemcpyAsync(d->spos, d->pin_spos, (uint64_t)total * 4, hipMemcpyHostToDevice, s) == hipSuccess &&
-            hipEventRecord((hipEvent_t)d->seed_ev, s) == hipSuccess &&
-            h->mat(h->ctx, df->fc, D, T, taps, T, total, d->th, D) &&
-            ops_rms(d->th, D, D, f32(h, df->hidden_norm), g->eps, total, d->th, D, s);
+  const bool f16 = df_ring_f16(g);
+  bool ok = true;
+  if (!f16)
+  {
+    if (!gpu_event_wait(d->seed_ev, false))
+      return false;
+    for (uint32_t i = 0, at = 0; i < lanes; i++)
+      for (uint32_t j = 0; j < n[i]; j++)
+        d->pin_spos[at++] = from[i] + (int32_t)j;
+    ok = hipMemcpyAsync(d->spos, d->pin_spos, (uint64_t)total * 4, hipMemcpyHostToDevice, s) == hipSuccess &&
+         hipEventRecord((hipEvent_t)d->seed_ev, s) == hipSuccess;
+  }
+  ok = ok && h->mat(h->ctx, df->fc, D, T, taps, T, total, d->th, D) &&
+       ops_rms(d->th, D, D, f32(h, df->hidden_norm), g->eps, total, d->th, D, s);
   for (int l = 0; ok && l < g->n_layers; l++)
   {
-    ok = keys(h, df, &df->layer[l], d, d->th, total, d->spos);
+    const Q4xDflashLayer *L = &df->layer[l];
+    ok = f16 ? mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->th, D, total)
+             : keys(h, df, L, d, d->th, total, d->spos);
     for (uint32_t i0 = 0, t0 = 0; ok && i0 < lanes; i0 += Q4X_DF_RING_RUNS)
     {
       Q4xDfRingRun rr[Q4X_DF_RING_RUNS];
@@ -154,7 +183,8 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
         rr[j] = (Q4xDfRingRun){r[i].k[l], r[i].v[l], r[i].ring, t0, n[i], from[i]};
         t0 += n[i];
       }
-      ok = q4x_df_ring_runs(rr, m, d->k, d->v, kv, s);
+      ok = f16 ? q4x_df_k_rms_rope_ring_f16(rr, m, d->k, d->v, kh, kv, f32(h, L->k_norm), g->eps, g->rope_base, s)
+               : q4x_df_ring_runs(rr, m, d->k, d->v, kv, s);
     }
   }
   return ok;
@@ -170,30 +200,48 @@ static bool conv(const DfHost *h, const Q4xDflash *df, DfBuf *d, const GgufTenso
                      d->dyn + (uint64_t)which * half, 2 * half, y, h->stream);
 }
 
-/* DSpark's layer (no convolutions): Qwen3's pre-norm block on the block's B tokens, the context's keys from ctx_from */
+/* DSpark's layer (no convolutions): Qwen3's pre-norm block on the block's B tokens, the context's keys from ctx_from.
+   d->x (and h->x16 when use_x16) already holds attn_norm(d->h); exits with next_w norm in next_dst (and h->x16). */
 static bool plain_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int l, uint32_t B,
-                        int32_t pos0, int32_t ctx_from)
+                        int32_t pos0, int32_t ctx_from, bool use_x16, const GgufTensor *next_w, float *next_dst)
 {
   const Q4xDflashGeometry *g = &df->geo;
   const Q4xDflashLayer *L = &df->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, q = (uint32_t)(g->n_heads * g->head_dim), ff = (uint32_t)g->ff;
-  const uint32_t H = (uint32_t)g->n_heads;
-  const int32_t *pos = d->iota + pos0;
+  const uint32_t H = (uint32_t)g->n_heads, kv = kv_of(g), kh = (uint32_t)g->n_kv_heads;
   void *s = h->stream;
-  return ops_rms(d->h, D, D, f32(h, L->attn_norm), g->eps, B, d->x, D, s) &&
-         h->mat(h->ctx, L->q, q, D, d->x, D, B, d->q, q) &&
-         ops_rms(d->q, Q4X_DF_HEAD, Q4X_DF_HEAD, f32(h, L->q_norm), g->eps, B * H, d->q, Q4X_DF_HEAD, s) &&
-         q4x_df_rope(d->q, B, H, q, pos, g->rope_base, s) && keys(h, df, L, d, d->x, B, pos) &&
+  const GgufTensor *qkv_t[3] = {L->q, L->k, L->v};
+  const uint32_t qkv_r[3] = {q, kv, kv};
+  float *const qkv_y[3] = {d->q, d->k, d->v};
+  const GgufTensor *gu_t[2] = {L->gate, L->up};
+  const uint32_t gu_r[2] = {ff, ff};
+  float *const gu_y[2] = {d->gate, d->up};
+  const Q4xX16 sw_side = {h->x16, h->overflow, ff, 0u};
+  const bool att_x16 = use_x16 && df_ring_f16(g);
+  return (h->mat_n ? h->mat_n(h->ctx, qkv_t, qkv_r, qkv_y, qkv_r, 3, D, d->x, D, B, use_x16)
+                   : h->mat(h->ctx, L->q, q, D, d->x, D, B, d->q, q) &&
+                         mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->x, D, B)) &&
+         q4x_df_qk_rms_rope(d->q, d->k, B, H, kh, q, kv, f32(h, L->q_norm), f32(h, L->k_norm), g->eps, NULL, pos0,
+                            g->rope_base, s) &&
          attn_core_run(d->attn,
                        &(AttnStep){.q = d->q, .n_tok = B, .pos0 = (uint32_t)pos0, .out = d->att,
+                                   .x16 = att_x16 ? h->x16 : NULL, .overflow = att_x16 ? h->overflow : NULL,
                                    .keys = {.k = r->k[l], .v = r->v[l], .key0 = (uint32_t)ctx_from, .own_k = d->k,
                                             .own_v = d->v}},
                        s) &&
-         h->mat(h->ctx, L->out, D, q, d->att, q, B, d->a, D) && ops_add(d->h, d->a, (uint64_t)B * D, s) &&
-         ops_rms(d->h, D, D, f32(h, L->ffn_norm), g->eps, B, d->x, D, s) &&
-         mat2(h, L->gate, ff, d->gate, ff, L->up, ff, d->up, ff, D, d->x, D, B) &&
-         q4x_swiglu(d->gate, d->up, (uint64_t)B * ff, d->gate, NULL, s) &&
-         h->mat(h->ctx, L->down, D, ff, d->gate, ff, B, d->a, D) && ops_add(d->h, d->a, (uint64_t)B * D, s);
+         (h->mat_n ? h->mat_n(h->ctx, &L->out, &D, &d->a, &D, 1, q, d->att, q, B, att_x16)
+                   : h->mat(h->ctx, L->out, D, q, d->att, q, B, d->a, D)) &&
+         (use_x16 ? ops_rms_add_rms_x16(d->h, d->a, NULL, f32(h, L->ffn_norm), g->eps, D, B, d->x, h->x16, h->overflow,
+                                        s)
+                  : ops_rms_add_rms(d->h, d->a, NULL, f32(h, L->ffn_norm), g->eps, D, B, d->x, s)) &&
+         (h->mat_n ? h->mat_n(h->ctx, gu_t, gu_r, gu_y, gu_r, 2, D, d->x, D, B, use_x16)
+                   : mat2(h, L->gate, ff, d->gate, ff, L->up, ff, d->up, ff, D, d->x, D, B)) &&
+         q4x_swiglu(d->gate, d->up, (uint64_t)B * ff, use_x16 ? NULL : d->gate, use_x16 ? &sw_side : NULL, s) &&
+         (h->mat_n ? h->mat_n(h->ctx, &L->down, &D, &d->a, &D, 1, ff, d->gate, ff, B, use_x16)
+                   : h->mat(h->ctx, L->down, D, ff, d->gate, ff, B, d->a, D)) &&
+         (use_x16 ? ops_rms_add_rms_x16(d->h, d->a, NULL, next_w ? f32(h, next_w) : NULL, g->eps, D, B, next_dst,
+                                        next_w ? h->x16 : NULL, h->overflow, s)
+                  : ops_rms_add_rms(d->h, d->a, NULL, next_w ? f32(h, next_w) : NULL, g->eps, D, B, next_dst, s));
 }
 
 /* a layer on the block's B tokens of d.h at positions pos0 .., the context's keys from ctx_from */
@@ -229,18 +277,19 @@ static bool block_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
 /* DSpark's heads on the block's output (d.h): its norm, the target's head at every place from the anchor's, the
    markov chain on the GPU (each pick the next place's prev, never the host's), the confidence head's two dots - then
    one wait, the picks and confidences read, cut by the floors */
-static int spark_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_t n, float conf_min, float cum_min,
-                       int32_t *drafts, float *conf, char *err)
+static int spark_heads(const DfHost *h, const Q4xDflash *df, DfBuf *d, uint32_t n, bool hn_ready, bool x16_ready,
+                       float conf_min, float cum_min, int32_t *drafts, float *conf, char *err)
 {
   const Q4xDflashGeometry *g = &df->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab, R = (uint32_t)g->sel_rank;
   const GgufTensor *w1 = df->sel_pred, *w2 = df->sel_succ, *cp = df->conf_proj;
   const uint64_t cp_value = cp->bytes / (uint64_t)(D + R); /* (a type of one value a block: the loader's check) */
   hipStream_t s = (hipStream_t)h->stream;
-  bool ok = ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, n, d->hn, D, s);
+  bool ok = hn_ready || ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, n, d->hn, D, s);
   if (ok && h->seen)
     h->seen(h->ctx, d->hn, (uint64_t)n * D);
-  ok = ok && h->head(h->ctx, d->hn, D, n, d->logits);
+  ok = ok && (h->head_ready ? h->head_ready(h->ctx, d->hn, D, n, d->logits, x16_ready)
+                            : h->head(h->ctx, d->hn, D, n, d->logits));
   const bool fused_mk = q4x_df_markov_takes(ty(h, w2), R, 1);
   for (uint32_t i = 0; ok && i < n; i++)
   {
@@ -287,13 +336,33 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
   const uint32_t K = (uint32_t)g->sel_top_k;
   hipStream_t s = (hipStream_t)h->stream;
   d->pin_tok[0] = y; /* (the pinned row free: the draft before synchronized at its end) */
+  const bool plain = !g->conv_group;
+  const bool use_x16 = plain && h->x16 && h->overflow && h->mat_n && B <= MM_MAX_TOKENS;
   bool ok = hipMemcpyAsync(d->tok, d->pin_tok, 4, hipMemcpyHostToDevice, s) == hipSuccess &&
             h->embed(h->ctx, d->tok, B, d->h);
+  if (ok && plain && g->n_layers > 0)
+    ok = use_x16 ? ops_rms_x16(d->h, D, D, f32(h, df->layer[0].attn_norm), g->eps, B, d->x, D, h->x16, h->overflow, s)
+                 : ops_rms(d->h, D, D, f32(h, df->layer[0].attn_norm), g->eps, B, d->x, D, s);
   for (int l = 0; ok && l < g->n_layers; l++)
-    ok = g->conv_group ? block_layer(h, df, d, r, l, B, pos0, ctx_from) : plain_layer(h, df, d, r, l, B, pos0, ctx_from);
+  {
+    if (plain)
+    {
+      const bool last = l + 1 == g->n_layers;
+      const GgufTensor *next_w = last ? (g->confidence ? df->output_norm : NULL) : df->layer[l + 1].attn_norm;
+      float *next_dst = last ? d->hn : d->x;
+      ok = plain_layer(h, df, d, r, l, B, pos0, ctx_from, use_x16, next_w, next_dst);
+    }
+    else
+    {
+      ok = block_layer(h, df, d, r, l, B, pos0, ctx_from);
+    }
+  }
   if (g->confidence)
-    return ok ? spark_heads(h, df, d, n, conf_min, cum_min, drafts, conf, err)
+  {
+    const bool hn_ready = plain && g->n_layers > 0;
+    return ok ? spark_heads(h, df, d, n, hn_ready, hn_ready && use_x16 && n == B, conf_min, cum_min, drafts, conf, err)
               : (osmos_fail(err, "a GPU call failed (a draft)"), -1);
+  }
   /* the block's places after the anchor: the norm, the head, the selector (only the n requested rows) */
   ok = ok && ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, B, d->hn, D, s);
   if (ok && h->seen)
@@ -343,19 +412,30 @@ int df_draft(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, i
 }
 
 /* DSpark's layer over several lanes' blocks (lane-major rows, B a lane's): every matrix, norm and rotation on all
-   rows at once (each row its own position: d.lpos), each lane's attention over its own rings */
+   rows at once (each row its own position: d.lpos), each lane's attention over its own rings. d->x (and h->x16 when
+   use_x16) already holds attn_norm(d->h); exits with next_w norm in next_dst (and h->x16). */
 static bool plain_layer_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, int l, uint32_t lanes,
-                              uint32_t B, const int32_t *pos0, const int32_t *ctx_from)
+                              uint32_t B, const int32_t *pos0, const int32_t *ctx_from, bool use_x16,
+                              const GgufTensor *next_w, float *next_dst)
 {
   const Q4xDflashGeometry *g = &df->geo;
   const Q4xDflashLayer *L = &df->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, q = (uint32_t)(g->n_heads * g->head_dim), ff = (uint32_t)g->ff;
-  const uint32_t H = (uint32_t)g->n_heads, kv = kv_of(g), N = lanes * B;
+  const uint32_t H = (uint32_t)g->n_heads, kv = kv_of(g), kh = (uint32_t)g->n_kv_heads, N = lanes * B;
   void *s = h->stream;
-  bool ok = ops_rms(d->h, D, D, f32(h, L->attn_norm), g->eps, N, d->x, D, s) &&
-            h->mat(h->ctx, L->q, q, D, d->x, D, N, d->q, q) &&
-            ops_rms(d->q, Q4X_DF_HEAD, Q4X_DF_HEAD, f32(h, L->q_norm), g->eps, N * H, d->q, Q4X_DF_HEAD, s) &&
-            q4x_df_rope(d->q, N, H, q, d->lpos, g->rope_base, s) && keys(h, df, L, d, d->x, N, d->lpos);
+  const GgufTensor *qkv_t[3] = {L->q, L->k, L->v};
+  const uint32_t qkv_r[3] = {q, kv, kv};
+  float *const qkv_y[3] = {d->q, d->k, d->v};
+  const GgufTensor *gu_t[2] = {L->gate, L->up};
+  const uint32_t gu_r[2] = {ff, ff};
+  float *const gu_y[2] = {d->gate, d->up};
+  const Q4xX16 sw_side = {h->x16, h->overflow, ff, 0u};
+  const bool att_x16 = use_x16 && df_ring_f16(g);
+  bool ok = (h->mat_n ? h->mat_n(h->ctx, qkv_t, qkv_r, qkv_y, qkv_r, 3, D, d->x, D, N, use_x16)
+                      : h->mat(h->ctx, L->q, q, D, d->x, D, N, d->q, q) &&
+                            mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->x, D, N)) &&
+            q4x_df_qk_rms_rope(d->q, d->k, N, H, kh, q, kv, f32(h, L->q_norm), f32(h, L->k_norm), g->eps, d->lpos, 0,
+                               g->rope_base, s);
   for (uint32_t i0 = 0; ok && i0 < lanes; i0 += 16)
   {
     AttnStep st[16];
@@ -365,16 +445,27 @@ static bool plain_layer_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, co
       const uint32_t i = i0 + j;
       st[j] = (AttnStep){.q = d->q + (uint64_t)i * B * q, .n_tok = B, .pos0 = (uint32_t)pos0[i],
                          .out = d->att + (uint64_t)i * B * q,
+                         .x16 = att_x16 ? h->x16 : NULL, .overflow = att_x16 ? h->overflow : NULL,
+                         .x16_row0 = att_x16 ? i * B : 0u,
                          .keys = {.k = r[i].k[l], .v = r[i].v[l], .key0 = (uint32_t)ctx_from[i],
                                   .own_k = d->k + (uint64_t)i * B * kv, .own_v = d->v + (uint64_t)i * B * kv}};
     }
     ok = attn_core_run_many(d->attn, st, m, s);
   }
-  return ok && h->mat(h->ctx, L->out, D, q, d->att, q, N, d->a, D) && ops_add(d->h, d->a, (uint64_t)N * D, s) &&
-         ops_rms(d->h, D, D, f32(h, L->ffn_norm), g->eps, N, d->x, D, s) &&
-         mat2(h, L->gate, ff, d->gate, ff, L->up, ff, d->up, ff, D, d->x, D, N) &&
-         q4x_swiglu(d->gate, d->up, (uint64_t)N * ff, d->gate, NULL, s) &&
-         h->mat(h->ctx, L->down, D, ff, d->gate, ff, N, d->a, D) && ops_add(d->h, d->a, (uint64_t)N * D, s);
+  return ok &&
+         (h->mat_n ? h->mat_n(h->ctx, &L->out, &D, &d->a, &D, 1, q, d->att, q, N, att_x16)
+                   : h->mat(h->ctx, L->out, D, q, d->att, q, N, d->a, D)) &&
+         (use_x16 ? ops_rms_add_rms_x16(d->h, d->a, NULL, f32(h, L->ffn_norm), g->eps, D, N, d->x, h->x16, h->overflow,
+                                        s)
+                  : ops_rms_add_rms(d->h, d->a, NULL, f32(h, L->ffn_norm), g->eps, D, N, d->x, s)) &&
+         (h->mat_n ? h->mat_n(h->ctx, gu_t, gu_r, gu_y, gu_r, 2, D, d->x, D, N, use_x16)
+                   : mat2(h, L->gate, ff, d->gate, ff, L->up, ff, d->up, ff, D, d->x, D, N)) &&
+         q4x_swiglu(d->gate, d->up, (uint64_t)N * ff, use_x16 ? NULL : d->gate, use_x16 ? &sw_side : NULL, s) &&
+         (h->mat_n ? h->mat_n(h->ctx, &L->down, &D, &d->a, &D, 1, ff, d->gate, ff, N, use_x16)
+                   : h->mat(h->ctx, L->down, D, ff, d->gate, ff, N, d->a, D)) &&
+         (use_x16 ? ops_rms_add_rms_x16(d->h, d->a, NULL, next_w ? f32(h, next_w) : NULL, g->eps, D, N, next_dst,
+                                        next_w ? h->x16 : NULL, h->overflow, s)
+                  : ops_rms_add_rms(d->h, d->a, NULL, next_w ? f32(h, next_w) : NULL, g->eps, D, N, next_dst, s));
 }
 
 bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings *r, uint32_t lanes, const int32_t *y,
@@ -400,20 +491,30 @@ bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRing
     for (uint32_t j = 0; j < B; j++)
       d->pin_tok[i * B + j] = j ? g->mask_token : y[i], d->pin_lpos[i * B + j] = pos0[i] + (int32_t)j;
   }
+  const bool use_x16 = h->x16 && h->overflow && h->mat_n && N <= MM_MAX_TOKENS;
   bool ok = hipMemcpyAsync(d->tok, d->pin_tok, N * 4, hipMemcpyHostToDevice, s) == hipSuccess &&
             hipMemcpyAsync(d->lpos, d->pin_lpos, N * 4, hipMemcpyHostToDevice, s) == hipSuccess &&
             hipMemcpyAsync(d->yl, d->pin_yl, lanes * 4, hipMemcpyHostToDevice, s) == hipSuccess &&
             h->embed(h->ctx, d->tok, N, d->h);
+  if (ok && g->n_layers > 0)
+    ok = use_x16 ? ops_rms_x16(d->h, D, D, f32(h, df->layer[0].attn_norm), g->eps, N, d->x, D, h->x16, h->overflow, s)
+                 : ops_rms(d->h, D, D, f32(h, df->layer[0].attn_norm), g->eps, N, d->x, D, s);
   for (int l = 0; ok && l < g->n_layers; l++)
-    ok = plain_layer_lanes(h, df, d, r, l, lanes, B, pos0, ctx_from);
+  {
+    const bool last = l + 1 == g->n_layers;
+    ok = plain_layer_lanes(h, df, d, r, l, lanes, B, pos0, ctx_from, use_x16,
+                           last ? df->output_norm : df->layer[l + 1].attn_norm, last ? d->hn : d->x);
+  }
   /* the heads: every row's norm and logits (lane-major), then the chain a place at a time over every lane - place
      i's prevs the lanes' anchors, then their picks at i - 1 (the picks place-major: d.path[i * lanes + lane]) */
   const GgufTensor *w1 = df->sel_pred, *w2 = df->sel_succ, *cp = df->conf_proj;
   const uint64_t cp_value = cp->bytes / (uint64_t)(D + R);
-  ok = ok && ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, N, d->hn, D, s);
+  const bool hn_ready = g->n_layers > 0;
+  ok = ok && (hn_ready || ops_rms(d->h, D, D, f32(h, df->output_norm), g->eps, N, d->hn, D, s));
   if (ok && h->seen)
     h->seen(h->ctx, d->hn, (uint64_t)N * D);
-  ok = ok && h->head(h->ctx, d->hn, D, N, d->logits);
+  ok = ok && (h->head_ready ? h->head_ready(h->ctx, d->hn, D, N, d->logits, hn_ready && use_x16)
+                            : h->head(h->ctx, d->hn, D, N, d->logits));
   const bool fused_mk = q4x_df_markov_takes(ty(h, w2), R, lanes);
   for (uint32_t i = 0; ok && i < most; i++)
   {
@@ -484,7 +585,8 @@ bool df_rings_alloc(GpuBufs *bufs, OsmosLedger *l, const Q4xDflashGeometry *dg, 
 {
   if (!dg)
     return true;
-  const uint64_t bytes = (uint64_t)ring_rows * (uint64_t)dg->n_kv_heads * (uint64_t)dg->head_dim * F;
+  const uint64_t elem = df_ring_f16(dg) ? 2u : F;
+  const uint64_t bytes = (uint64_t)ring_rows * (uint64_t)dg->n_kv_heads * (uint64_t)dg->head_dim * elem;
   for (int i = 0; i < dg->n_layers; i++)
   {
     const bool ok = bufs ? gpu_bufs_one(bufs, l, &dk[i], bytes) && gpu_bufs_one(bufs, l, &dv[i], bytes)

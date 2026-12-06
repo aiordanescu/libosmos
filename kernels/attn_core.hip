@@ -256,9 +256,17 @@ bool latent_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
                        log2_u32(d.page_size));
 }
 
+// DSpark's GQA-16 ring draft attention (F32 or F16 ring; does not overlap Qwen / Ink2 / osmos1.7b DFlash2, G == 4/6)
+bool is_df16(const AttnCoreDesc& d) {
+  return d.block == ATTN_BLOCK_DRAFT && (d.k_rows == ATTN_ROWS_F32 || d.k_rows == ATTN_ROWS_F16) &&
+         d.v_rows == d.k_rows && d.dk == Q4X_DF_HEAD && d.kv_heads &&
+         d.heads / d.kv_heads == (uint32_t) attn_df16::kTile && d.slots >= attn_df16::kStep && !d.page_size;
+}
+
 // a drafter's block desc (Inkling's MTP: an f16 ring or paged pool; Qwen's DFlash: an F32 ring): its refusal, or nullptr
 const char* draft_bad(const AttnCoreDesc& d) {
-  const bool mtp = d.k_rows == ATTN_ROWS_F16;
+  const bool df16 = is_df16(d);
+  const bool mtp = d.k_rows == ATTN_ROWS_F16 && !df16;
   const uint32_t G = d.kv_heads && !(d.heads % d.kv_heads) ? d.heads / d.kv_heads : 0;
   return d.dk != d.dv || d.dk != INK2_MTP_HEAD || d.dk != Q4X_DF_HEAD ? "dk / dv: a drafter's heads of 128"
          : !G ? "kv_heads: not a group of heads"
@@ -272,7 +280,7 @@ const char* draft_bad(const AttnCoreDesc& d) {
          : d.page_size && d.slots ? "page_size: not with a ring's slots"
          : !d.page_size && !d.slots ? "slots: the ring's rows"
          : !mtp && (!d.window || d.window < d.max_tokens) ? "window: DFlash's at least its block"
-         : !mtp && ((uint64_t) d.slots + d.max_tokens) * sizeof(float) + 1536 > 65536
+         : !mtp && !df16 && ((uint64_t) d.slots + d.max_tokens) * sizeof(float) + 1536 > 65536
                ? "slots: past the LDS DFlash's scores take"
          : d.term != ATTN_TERM_NONE ? "term: a drafter's none"
          : d.sink != ATTN_SINK_NONE ? "sink: a drafter's none"
@@ -282,24 +290,20 @@ const char* draft_bad(const AttnCoreDesc& d) {
                    : nullptr;
 }
 
-// DSpark's GQA-16 F32-ring draft attention (does not overlap Qwen / Ink2 / osmos1.7b DFlash2, which all have G == 4)
-bool is_df16(const AttnCoreDesc& d) {
-  return d.block == ATTN_BLOCK_DRAFT && d.k_rows == ATTN_ROWS_F32 && d.dk == Q4X_DF_HEAD && d.kv_heads &&
-         d.heads / d.kv_heads == (uint32_t) attn_df16::kTile && d.slots >= attn_df16::kStep;
-}
-
 // a drafter's step: its family's kernel as its caller had it - the context from keys.key0 to the block, then its own
 bool draft_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const AttnCoreDesc& d = c.d;
   const AttnKeys& k = s.keys;
-  if (!k.own_k || !k.own_v || !s.n_tok || s.n_tok > d.max_tokens || k.key0 > s.pos0 || k.lists || k.sel || s.x16 ||
-      s.pos0 > (uint32_t) INT32_MAX || (k.block_table != nullptr) != (d.page_size != 0))
+  const bool df16 = is_df16(d);
+  if (!k.own_k || !k.own_v || !s.n_tok || s.n_tok > d.max_tokens || k.key0 > s.pos0 || k.lists || k.sel ||
+      (s.x16 && (!df16 || !s.overflow)) || s.pos0 > (uint32_t) INT32_MAX ||
+      (k.block_table != nullptr) != (d.page_size != 0))
     return false;
+  if (df16) return attn_df16::run_many(d, &s, 1, c.part, c.scratch_bytes, stream);
   if (d.k_rows == ATTN_ROWS_F16)
     return attn_mtp::run(s.q, s.n_tok, (int32_t) s.pos0, k.own_k, k.own_v, (const uint16_t*) k.k, (const uint16_t*) k.v,
                          d.slots, (int32_t) k.key0, d.heads, d.kv_heads, d.window, c.part, s.out, stream, k.block_table,
                          log2_u32(d.page_size));
-  if (is_df16(d)) return attn_df16::run_many(d, &s, 1, c.part, c.scratch_bytes, stream);
   return attn_df::run(s.q, s.n_tok, (int32_t) s.pos0, k.own_k, k.own_v, (const float*) k.k, (const float*) k.v, d.slots,
                       (int32_t) k.key0, d.heads, d.kv_heads, d.window, s.out, stream);
 }
@@ -391,8 +395,8 @@ bool heads_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
 extern "C" uint64_t attn_core_scratch(const AttnCoreDesc* d) {
   if (!d) return 0;
   if (d->block == ATTN_BLOCK_DRAFT)  // the MTP's / DSpark's spans' partials; DFlash2's in its LDS
-    return d->k_rows == ATTN_ROWS_F16 ? attn_mtp::scratch_bytes(d->max_tokens, d->heads, d->kv_heads)
-                                      : is_df16(*d) ? attn_df16::scratch_bytes(d->max_tokens, d->heads, d->max_keys) : 0;
+    return is_df16(*d) ? attn_df16::scratch_bytes(d->max_tokens, d->heads, d->max_keys)
+                       : d->k_rows == ATTN_ROWS_F16 ? attn_mtp::scratch_bytes(d->max_tokens, d->heads, d->kv_heads) : 0;
   if (d->block == ATTN_BLOCK_HEADS && is_mla(*d)) return attn_hy4::scratch_floats(d->heads) * sizeof(float);
   if (d->block == ATTN_BLOCK_HEADS && is_latent(*d))
     return OPS_ATTN_SCRATCH(d->max_tokens, d->heads, (uint64_t) d->window + d->max_sel) * sizeof(float);
@@ -468,7 +472,8 @@ bool step_valid(const AttnCore& c, const AttnStep& s) {
   const AttnKeys& k = s.keys;
   if (d.block == ATTN_BLOCK_DRAFT)
     return k.own_k && k.own_v && s.n_tok && s.n_tok <= d.max_tokens && k.key0 <= s.pos0 && !k.lists && !k.sel &&
-           !s.x16 && s.pos0 <= (uint32_t) INT32_MAX && (k.block_table != nullptr) == (d.page_size != 0);
+           (!s.x16 || (is_df16(d) && s.overflow)) && s.pos0 <= (uint32_t) INT32_MAX &&
+           (k.block_table != nullptr) == (d.page_size != 0);
   if (d.block == ATTN_BLOCK_HEADS && is_mla(d))
     return s.pos && s.sink && k.k == k.v && !k.lists && (k.sel != nullptr) == (d.ratio != 0) &&
            (!k.sel || (k.npick && k.stride && (uint64_t) k.stride * d.ratio <= d.max_keys)) && !s.x16 && s.n_tok &&
@@ -527,9 +532,9 @@ extern "C" bool attn_core_run_many(const AttnCore* c, const AttnStep* steps, uin
   for (uint32_t i = 0; i < n_steps; i++)
     if (!step_valid(*c, steps[i])) return false;
   const AttnCoreDesc& d = c->d;
+  if (is_df16(d)) return attn_df16::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
   if (d.block == ATTN_BLOCK_DRAFT && d.k_rows == ATTN_ROWS_F16)
     return attn_mtp::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
-  if (is_df16(d)) return attn_df16::run_many(d, steps, n_steps, c->part, c->scratch_bytes, (hipStream_t) stream);
   if (d.block == ATTN_BLOCK_HEADS && is_mla(d)) {
     bool all_decode = true;
     const float* sinks = steps[0].sink;

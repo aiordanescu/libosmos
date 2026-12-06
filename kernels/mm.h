@@ -98,7 +98,7 @@ struct Silu {
 #endif
 template <quant::Type T>
 constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kIQ3_XXS || T == quant::kIQ4_NL ||
-                       T == quant::kIQ4_XS || T == quant::kFP8_128;
+                       T == quant::kIQ4_XS || T == quant::kFP8_128 || T == quant::kQ8_0;
 template <quant::Type T, int CPR, int CH>
 constexpr int run_chunks() {
   return !kRuns<T> ? 1 : CPR % RUN_MAX == 0 && CH % RUN_MAX == 0 ? RUN_MAX : CPR % 2 == 0 && CH % 2 == 0 ? 2 : 1;
@@ -321,6 +321,25 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
   f8 run[RM][RN], acc[RM][RN];
   const uint32_t slabs = cols / SL;
   const int nparts = slabs < (uint32_t) W ? (int) slabs : W;  // (slabs < W: waves nparts..W-1 add +0 in tile)
+  constexpr int NR = (T == quant::kQ8_0 && CPR % 4 == 0 && (BM * CPR / 4) % 256 == 0) ? 4 : 1;
+  constexpr int RUNS = BM * CPR / NR / 256;
+  auto decode_runs = [&](uint32_t k0, h8 (*out)[NR]) {
+#pragma unroll
+    for (int c = 0; c < RUNS; c++) {
+      const int u = threadIdx.x + 256 * c, r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
+      const uint32_t row = row0 + r < rows ? row0 + r : rows - 1;
+      int kk;
+      quant::decode_hn<T, NR>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk, out[c]);
+    }
+  };
+  auto put_runs = [&](_Float16* buf, h8 (*v)[NR]) {
+#pragma unroll
+    for (int c = 0; c < RUNS; c++) {
+      const int u = threadIdx.x + 256 * c, r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
+#pragma unroll
+      for (int x = 0; x < NR; x++) *(h8*) (buf + r * RL + (ck + x) * quant::kChunk) = v[c][x];
+    }
+  };
   auto decode = [&](uint32_t k0, h8* out) {
 #pragma unroll
     for (int c = 0; c < CH; c++) {
@@ -339,7 +358,11 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
   };
   for (int i = 0; i < RM; i++)
     for (int j = 0; j < RN; j++) acc[i][j] = f8{};
-  {
+  if constexpr (NR > 1) {
+    h8 v[RUNS][NR];
+    decode_runs(0, v);
+    put_runs(lds2[0], v);
+  } else {
     h8 v[CH];
     decode(0, v);
     put(lds2[0], v);
@@ -354,8 +377,12 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
     const int np = more_p ? p : p + 1;
     const uint32_t nsl = more_p ? sl + W : (uint32_t) np;
     const bool next = np < nparts;
-    h8 v[CH];
-    if (next) decode(nsl * SL, v);
+    h8 v_run[NR > 1 ? RUNS : 1][NR > 1 ? NR : 1];
+    h8 v_one[NR > 1 ? 1 : CH];
+    if (next) {
+      if constexpr (NR > 1) decode_runs(nsl * SL, v_run);
+      else decode(nsl * SL, v_one);
+    }
     const _Float16* lds = lds2[cur];
 #pragma unroll
     for (int g = 0; g < G; g++) {
@@ -377,7 +404,8 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
         }
     }
     if (!next) break;
-    put(lds2[cur ^ 1], v);  // the other buffer: read last before the barrier ending the slab before
+    if constexpr (NR > 1) put_runs(lds2[cur ^ 1], v_run);
+    else put(lds2[cur ^ 1], v_one);  // the other buffer: read last before the barrier ending the slab before
     __syncthreads();
     cur ^= 1, p = np, sl = nsl;
   }
@@ -502,7 +530,7 @@ constexpr int stage_slabs() {
   return S::kSlab >= kStageValues ? 1 : kStageValues / S::kSlab;
 }
 
-template <quant::Type T, class S, int RM, int RN, int WR, int WC>
+template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool ONE_BUF = false>
 __global__ __launch_bounds__(256) void group_gemm_kernel(const uint8_t* const* __restrict__ wt, const int32_t* __restrict__ cnt,
                                                           uint32_t rows, uint32_t cols, const _Float16* __restrict__ x16a,
                                                           const uint32_t* __restrict__ xoff, uint32_t xts,
@@ -513,7 +541,7 @@ __global__ __launch_bounds__(256) void group_gemm_kernel(const uint8_t* const* _
   constexpr int SP = stage_slabs<S>();
   constexpr int RL = SP * SL + kPad, CPR = SL / quant::kChunk, CH = BM * CPR / 256;  // a thread's chunks a slab
   static_assert((BM * CPR) % 256 == 0, "a slab's chunks whole");
-  __shared__ __attribute__((aligned(32))) _Float16 lds2[2][BM * RL];
+  __shared__ __attribute__((aligned(32))) _Float16 lds2[ONE_BUF ? 1 : 2][BM * RL];
   const uint32_t m = blockIdx.y, n = (uint32_t) cnt[m];
   const uint8_t* w = wt[m];
   const _Float16* x16 = x16a + (xoff ? xoff[m] : 0u);
@@ -607,7 +635,7 @@ __global__ __launch_bounds__(256) void group_gemm_kernel(const uint8_t* const* _
       if constexpr (NR > 1) decode_runs(np, nq, nns, v);
       else decode(np, nq, nns, v);
     }
-    const _Float16* lds = lds2[cur];
+    const _Float16* lds = lds2[ONE_BUF ? 0 : cur];
 #pragma unroll
     for (int i = 0; i < SP; i++)
       if (i < ns) {
@@ -633,10 +661,12 @@ __global__ __launch_bounds__(256) void group_gemm_kernel(const uint8_t* const* _
         }
     }
     if (!next) break;
-    if constexpr (NR > 1) put_runs(lds2[cur ^ 1], nns, v);  // the other buffer: read last before the barrier ending
-    else put(lds2[cur ^ 1], nns, v);                         // the stage before
+    if constexpr (ONE_BUF) __syncthreads();  // single-buffered: wait for WMMAs to finish reading lds2[0] before refill
+    if constexpr (NR > 1) put_runs(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, v);  // the other buffer: read last before the barrier ending
+    else put(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, v);                         // the stage before
     __syncthreads();
-    cur ^= 1, p = np, q = nq, ns = nns;
+    if constexpr (!ONE_BUF) cur ^= 1;
+    p = np, q = nq, ns = nns;
   }
   for (int j = 0; j < RN; j++)
     for (int i = 0; i < RM; i++) {
@@ -982,6 +1012,255 @@ __global__ __launch_bounds__(kWave* W) void group_tile_kernel(const uint8_t* con
     }
     __syncthreads();  // wave 0 done with the sums before the next tile's slabs
   }
+}
+#endif  // __HIP__
+
+#if defined(__HIP__)
+// Fused gate + up + SwiGLU directly from compact tiled x16 (via gidx) into tiled xe16:
+// eliminates mm_x16_rows, eg_g/eg_u DRAM round-trips, and ops_swiglu_x16_rows while keeping exact tile/group_gemm
+// K-partition sums and SwiGLU/f16 bits (0-ULP identical).
+template <quant::Type T, class S, int CT>
+__global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
+    const uint8_t* const* __restrict__ wgt, const uint8_t* const* __restrict__ wut, const int32_t* __restrict__ cnt,
+    uint32_t rows, uint32_t cols, const _Float16* __restrict__ x16, const uint32_t* __restrict__ xoff,
+    const int32_t* __restrict__ gidx, const float* __restrict__ scale, const uint32_t* __restrict__ yoff, float lim,
+    _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
+  constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves;
+  constexpr int kPartHalves2 = 2 * W * 8 * kWave * 2;
+  constexpr int kLds = (CT == 1 && kRegAShape<T, S>) ? kPartHalves2 : (S::kLdsHalves > kPartHalves2 ? S::kLdsHalves : kPartHalves2);
+  __shared__ __attribute__((aligned(32))) _Float16 lds_all[kLds];
+  const uint32_t m = blockIdx.y, n = (uint32_t) cnt[m], c0 = blockIdx.z * kTile * CT;
+  if (c0 >= n) return;
+  const uint32_t row0 = blockIdx.x * kTile;
+  const uint32_t slot0 = xoff[m] / cols, place0 = yoff[m] / rows;
+  const int32_t* gm = gidx + slot0;
+  const uint8_t *wg = wgt[m], *wu = wut[m];
+  const int lane = threadIdx.x % kWave, wave = threadIdx.x / kWave, half = lane / kTile, col = lane % kTile;
+  const int tiles = (int) ((n - c0 + kTile - 1) / kTile) < CT ? (int) ((n - c0 + kTile - 1) / kTile) : CT;
+  const _Float16* xb[CT];
+  for (int ct = 0; ct < CT; ct++) {
+    const uint32_t ti = c0 + ct * kTile + (uint32_t) col;
+    const int32_t r = ti < n ? gm[ti] : 0;
+    xb[ct] = x16 + x16_at((uint32_t) (r >= 0 ? r : 0), 0, cols);
+  }
+  f8 acc_g[CT] = {}, acc_u[CT] = {};
+  if constexpr (CT == 1 && kRegAShape<T, S>) {
+    for (uint32_t k0 = wave * SL; k0 < cols; k0 += W * SL) {
+      osmos_fb bx[G];
+      for (int g = 0; g < G; g++) bx[g] = *(const osmos_h16*) (xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
+      h16 ag[G], au[G];
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        const uint32_t k = k0 / quant::kChunk + 2 * g + half;
+        int kk;
+        const h8 mine = quant::decode_h<T>(quant::at<T>(wg, row0 + col, cols, k, &kk), kk),
+                 theirs = lane_other_half(mine);
+        for (int j = 0; j < quant::kChunk; j++)
+          ag[g][j] = half ? theirs[j] : mine[j], ag[g][quant::kChunk + j] = half ? mine[j] : theirs[j];
+      }
+      for (int g = 0; g < G; g++) acc_g[0] = osmos_mma(ag[g], bx[g], acc_g[0]);
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        const uint32_t k = k0 / quant::kChunk + 2 * g + half;
+        int kk;
+        const h8 mine = quant::decode_h<T>(quant::at<T>(wu, row0 + col, cols, k, &kk), kk),
+                 theirs = lane_other_half(mine);
+        for (int j = 0; j < quant::kChunk; j++)
+          au[g][j] = half ? theirs[j] : mine[j], au[g][quant::kChunk + j] = half ? mine[j] : theirs[j];
+      }
+      for (int g = 0; g < G; g++) acc_u[0] = osmos_mma(au[g], bx[g], acc_u[0]);
+    }
+  } else {
+    _Float16* lds = lds_all + wave * kTile * S::kRowLds;
+    constexpr int CPR = SL / quant::kChunk, NR = run_chunks<T, CPR, S::kLane>();
+    auto decode_slab = [&](const uint8_t* w, uint32_t k0, osmos_fa* a) {
+#pragma unroll
+      for (int i = 0; i < S::kLane / NR; i++) {
+        const int d = lane + kWave * i, r = d / (CPR / NR), c = (d % (CPR / NR)) * NR;
+        int kk;
+        h8 hv[NR];
+        quant::decode_hn<T, NR>(quant::at<T>(w, row0 + r, cols, k0 / quant::kChunk + c, &kk), kk, hv);
+        for (int u = 0; u < NR; u++) *(h8*) (lds + r * S::kRowLds + (c + u) * quant::kChunk) = hv[u];
+      }
+      osmos_wave_barrier();
+      for (int g = 0; g < G; g++) a[g] = osmos_load_a(lds + g * kTile, S::kRowLds);
+      osmos_wave_barrier();
+    };
+    for (uint32_t k0 = wave * SL; k0 < cols; k0 += W * SL) {
+      osmos_fa ag[G], au[G];
+      decode_slab(wg, k0, ag);
+      decode_slab(wu, k0, au);
+#pragma unroll
+      for (int ct = 0; ct < CT; ct++)
+        if (ct < tiles) {
+          osmos_fb bx[G];
+          for (int g = 0; g < G; g++) bx[g] = *(const osmos_h16*) (xb[ct] + (uint64_t) (k0 / kTile + g) * kFrag);
+          for (int g = 0; g < G; g++) acc_g[ct] = osmos_mma(ag[g], bx[g], acc_g[ct]);
+          for (int g = 0; g < G; g++) acc_u[ct] = osmos_mma(au[g], bx[g], acc_u[ct]);
+        }
+    }
+  }
+  float* part_g = (float*) lds_all;
+  float* part_u = part_g + W * 8 * kWave;
+  const uint32_t n16 = (n + kTile - 1) / kTile * kTile;
+  bool over = false;
+#pragma unroll
+  for (int ct = 0; ct < CT; ct++) {
+    if (CT > 1 && ct >= tiles) break;
+    __syncthreads();
+    for (int j = 0; j < 8; j++) {
+      part_g[(wave * 8 + j) * kWave + lane] = acc_g[ct][j];
+      part_u[(wave * 8 + j) * kWave + lane] = acc_u[ct][j];
+    }
+    __syncthreads();
+    for (int j = wave; j < 8; j += W) {
+      const uint32_t t = c0 + ct * kTile + osmos_acc_col(j);
+      const uint32_t r = row0 + osmos_acc_row(j);
+      if (t < n16) {
+        float val = 0.0f;
+        if (t < n) {
+          float sg = part_g[j * kWave + lane], su = part_u[j * kWave + lane];
+          for (int v = 1; v < W; v++) {
+            sg += part_g[(v * 8 + j) * kWave + lane];
+            su += part_u[(v * 8 + j) * kWave + lane];
+          }
+          const float g1 = fminf(sg, lim), u1 = fminf(fmaxf(su, -lim), lim);
+          const float vv = silu(g1) * u1;
+          val = scale ? vv * scale[place0 + t] : vv;
+          over |= !(fabsf(val) <= kF16Max);
+        }
+        xe16[x16_at(slot0 + t, r, rows)] = (_Float16) val;
+      }
+    }
+  }
+  if (over) atomicOr(overflow, 1);
+}
+
+// Prompt-sized fused gate + up + SwiGLU GEMM: holds both gate and up slabs in 32 KB XOR-swizzled LDS so each
+// activation fragment b[j] is loaded once from compact x16 via gidx for both WMMAs, then writes xe16 directly.
+template <quant::Type T, class S, int RM, int RN, int WR, int WC>
+__global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
+    const uint8_t* const* __restrict__ wgt, const uint8_t* const* __restrict__ wut, const int32_t* __restrict__ cnt,
+    uint32_t rows, uint32_t cols, const _Float16* __restrict__ x16a, const uint32_t* __restrict__ xoff,
+    const int32_t* __restrict__ gidx, const float* __restrict__ scale, const uint32_t* __restrict__ yoff, float lim,
+    _Float16* __restrict__ xe16, int32_t* __restrict__ overflow) {
+  static_assert(WR * WC * kWave == 256, "8 waves");
+  constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves, BM = kTile * RM * WR, BN = kTile * RN * WC;
+  constexpr int RL = SL, CPR = SL / quant::kChunk, NR = 4, RUNS = BM * CPR / NR / 256;
+  static_assert(SL == 128 && (BM * CPR / NR) % 256 == 0, "128-value swizzled slabs");
+  __shared__ __attribute__((aligned(32))) _Float16 lds2[2][BM * RL];
+  const uint32_t m = blockIdx.y, n = (uint32_t) cnt[m];
+  const uint32_t row0 = blockIdx.x * BM, c0 = blockIdx.z * BN;
+  if (row0 >= rows || c0 >= n) return;
+  const uint8_t *wg = wgt[m], *wu = wut[m];
+  const uint32_t slot0 = xoff[m] / cols, place0 = yoff[m] / rows;
+  const int32_t* gm = gidx + slot0;
+  const int wave = threadIdx.x / kWave, col = threadIdx.x & 15;
+  const int wr = wave / WC, wc = wave % WC;
+  const _Float16* xb[RN];
+  bool live[RN];
+  for (int j = 0; j < RN; j++) {
+    const uint32_t t0 = c0 + (wc * RN + j) * kTile;
+    live[j] = t0 < n;
+    const uint32_t ti = t0 + (uint32_t) col;
+    const int32_t r = ti < n ? gm[ti] : 0;
+    xb[j] = x16a + x16_at((uint32_t) (r >= 0 ? r : 0), 0, cols);
+  }
+  f8 run_g[RM][RN], acc_g[RM][RN], run_u[RM][RN], acc_u[RM][RN];
+  const uint32_t slabs = cols / SL;
+  const int nparts = slabs < (uint32_t) W ? (int) slabs : W;
+  auto decode_w = [&](const uint8_t* w, uint32_t k0, h8 (*out)[NR]) {
+#pragma unroll
+    for (int c = 0; c < RUNS; c++) {
+      const int u = threadIdx.x + 256 * c, r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
+      const uint32_t row = row0 + r < rows ? row0 + r : rows - 1;
+      int kk;
+      quant::decode_hn<T, NR>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk, out[c]);
+    }
+  };
+  auto put_w = [&](_Float16* buf, h8 (*v)[NR]) {
+#pragma unroll
+    for (int c = 0; c < RUNS; c++) {
+      const int u = threadIdx.x + 256 * c, r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
+#pragma unroll
+      for (int x = 0; x < NR; x++) {
+        const int g_tile = ((ck + x) >> 1) ^ (r & 7);
+        const int sub = (ck + x) & 1;
+        *(h8*) (buf + r * RL + g_tile * 16 + sub * 8) = v[c][x];
+      }
+    }
+  };
+  for (int i = 0; i < RM; i++)
+    for (int j = 0; j < RN; j++) acc_g[i][j] = f8{}, acc_u[i][j] = f8{};
+  int p = 0;
+  uint32_t sl = 0;
+  for (;;) {
+    const uint32_t k0 = sl * SL;
+    h8 vg[RUNS][NR], vu[RUNS][NR];
+    decode_w(wg, k0, vg);
+    decode_w(wu, k0, vu);
+    put_w(lds2[0], vg);
+    put_w(lds2[1], vu);
+    __syncthreads();
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+      osmos_fb b[RN];
+      osmos_fa ag[RM], au[RM];
+      for (int j = 0; j < RN; j++) b[j] = *(const osmos_h16*) (xb[j] + (uint64_t) (k0 / kTile + g) * kFrag);
+      for (int i = 0; i < RM; i++) {
+        const int lr = (wr * RM + i) * kTile + col;
+        const int gs = g ^ (lr & 7);
+        ag[i] = *(const osmos_h16*) (lds2[0] + lr * RL + gs * 16);
+        au[i] = *(const osmos_h16*) (lds2[1] + lr * RL + gs * 16);
+      }
+      for (int j = 0; j < RN; j++)
+        if (live[j]) {
+          for (int i = 0; i < RM; i++) acc_g[i][j] = osmos_mma(ag[i], b[j], acc_g[i][j]);
+          for (int i = 0; i < RM; i++) acc_u[i][j] = osmos_mma(au[i], b[j], acc_u[i][j]);
+        }
+    }
+    const bool more_p = sl + W < slabs;
+    const int np = more_p ? p : p + 1;
+    const uint32_t nsl = more_p ? sl + W : (uint32_t) np;
+    if (!more_p) {
+      for (int i = 0; i < RM; i++)
+        for (int j = 0; j < RN; j++) {
+          if (p == 0) run_g[i][j] = acc_g[i][j], run_u[i][j] = acc_u[i][j];
+          else
+            for (int e = 0; e < 8; e++) run_g[i][j][e] += acc_g[i][j][e], run_u[i][j][e] += acc_u[i][j][e];
+          acc_g[i][j] = f8{}, acc_u[i][j] = f8{};
+        }
+    }
+    if (np >= nparts) break;
+    __syncthreads();
+    p = np, sl = nsl;
+  }
+  const uint32_t n16 = (n + kTile - 1) / kTile * kTile;
+  bool over = false;
+  for (int j = 0; j < RN; j++) {
+    const uint32_t t = c0 + (wc * RN + j) * kTile + (uint32_t) col;
+    if (t >= n16) continue;
+    const float sc = (t < n && scale) ? scale[place0 + t] : 1.0f;
+    for (int i = 0; i < RM; i++) {
+      const uint32_t r0 = row0 + (wr * RM + i) * kTile;
+      if (r0 >= rows) continue;
+#pragma unroll
+      for (int e = 0; e < 8; e++) {
+        const uint32_t r = r0 + (uint32_t) osmos_acc_row(e);
+        float val = 0.0f;
+        if (t < n) {
+          const float gv = slabs < (uint32_t) W ? run_g[i][j][e] + 0.0f : run_g[i][j][e];
+          const float uv = slabs < (uint32_t) W ? run_u[i][j][e] + 0.0f : run_u[i][j][e];
+          const float g1 = fminf(gv, lim), u1 = fminf(fmaxf(uv, -lim), lim);
+          const float vv = silu(g1) * u1;
+          val = scale ? vv * sc : vv;
+          over |= !(fabsf(val) <= kF16Max);
+        }
+        xe16[x16_at(slot0 + t, r, rows)] = (_Float16) val;
+      }
+    }
+  }
+  if (over) atomicOr(overflow, 1);
 }
 #endif  // __HIP__
 

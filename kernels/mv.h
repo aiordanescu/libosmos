@@ -239,13 +239,33 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
       for (int t = 0; t < NW; t++) {
         const float4 a = xl[t][0][lane], b = xl[t][1][lane];
+        if constexpr (T == quant::kQ8_0) {
+          // j-outer q-inner interleaves R independent accumulator chains (enables RDNA3 VOPD dual-issue, 0-ULP exact)
 #pragma unroll
-        for (int q = 0; q < R; q++) {
-          const float* vv = v[q];
-          float m = acc[q][t];
-          m = fmaf(vv[0], a.x, m), m = fmaf(vv[1], a.y, m), m = fmaf(vv[2], a.z, m), m = fmaf(vv[3], a.w, m);
-          m = fmaf(vv[4], b.x, m), m = fmaf(vv[5], b.y, m), m = fmaf(vv[6], b.z, m), m = fmaf(vv[7], b.w, m);
-          acc[q][t] = m;
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][1], a.y, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][2], a.z, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][3], a.w, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][4], b.x, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][5], b.y, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][6], b.z, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][7], b.w, acc[q][t]);
+        } else {
+#pragma unroll
+          for (int q = 0; q < R; q++) {
+            const float* vv = v[q];
+            float m = acc[q][t];
+            m = fmaf(vv[0], a.x, m), m = fmaf(vv[1], a.y, m), m = fmaf(vv[2], a.z, m), m = fmaf(vv[3], a.w, m);
+            m = fmaf(vv[4], b.x, m), m = fmaf(vv[5], b.y, m), m = fmaf(vv[6], b.z, m), m = fmaf(vv[7], b.w, m);
+            acc[q][t] = m;
+          }
         }
       }
     }

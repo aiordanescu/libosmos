@@ -56,7 +56,7 @@ constexpr uint32_t kExperts = 64, kK = 8, kHot = 10, kMaxN = 32;
 // a step's tables (route_tok) and its experts (q8_experts, by_count or exact): each pick's output row (sidx's)
 static std::vector<float> run(const Shape& S, const void* const* tab, const std::vector<int32_t>& idx,
                               const std::vector<float>& w, const float* x, uint32_t n, bool by_count,
-                              uint32_t max_entries = 0) {
+                              uint32_t max_entries = 0, bool fuse_h = false) {
   const uint32_t nk = n * kK, chunk = q8_decode_chunk(n);
   int32_t *d_idx = dev<int32_t>(nk), *gidx = dev<int32_t>(nk), *sidx = dev<int32_t>(nk), *cnt = dev<int32_t>(nk),
           *xrow = dev<int32_t>(nk), *fault = dev<int32_t>(1);
@@ -70,7 +70,7 @@ static std::vector<float> run(const Shape& S, const void* const* tab, const std:
                        .wg = wptr, .wu = wptr + nk, .wd = wptr + 2 * nk, .cnt = cnt, .xrow = xrow, .xin = gidx,
                        .n = nk, .max_cnt = chunk, .max_entries = max_entries, .h_cnt = nullptr, .by_count = by_count,
                        .d = S.d, .ff = S.ff, .x = x, .x_rows = n, .xq = xq, .xqd = xqd, .scale = wsel, .win = nullptr,
-                       .lim = 7.0f, .h = h, .h_rows = nk, .hq = hq, .hqd = hqd, .y = y};
+                       .lim = 7.0f, .h = fuse_h ? nullptr : h, .h_rows = nk, .hq = hq, .hqd = hqd, .y = y};
   CHECK(route_tok(d_idx, d_w, n, kK, kExperts, chunk, tab, gidx, sidx, wsel, cnt, xrow, wptr, fault, nullptr));
   CHECK(q8_experts(&e, nullptr));
   if (by_count && max_entries == 0 && n == Q8_MAX_TOKENS) {
@@ -151,6 +151,10 @@ int main() {
         const std::vector<float> capped = run(S, tab, idx, w, x, n, true, cap);
         CHECK(std::memcmp(exact.data(), by.data(), exact.size() * 4) == 0);
         CHECK(std::memcmp(exact.data(), capped.data(), exact.size() * 4) == 0);
+        if (S.gate_up == QTYPE_Q8_0) {
+          const std::vector<float> fused = run(S, tab, idx, w, x, n, true, cap, true);
+          CHECK(std::memcmp(exact.data(), fused.data(), exact.size() * 4) == 0);
+        }
         if (n <= Q8_MAX_TOKENS || rep == 1)
           for (uint32_t t = 0; t < n; t++) {  // each token alone: no expert shared, the same row
             const std::vector<int32_t> it(idx.begin() + t * kK, idx.begin() + (t + 1) * kK);

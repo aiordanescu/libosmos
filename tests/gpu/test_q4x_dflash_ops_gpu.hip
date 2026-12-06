@@ -336,8 +336,8 @@ static void ring_runs() {
 
 static void markov_pick() {
   for (uint32_t type : {(uint32_t) QTYPE_Q8_0, (uint32_t) QTYPE_BF16}) {
-    for (uint32_t cols : {64u, 128u}) {
-      const uint32_t rows = cols == 128 ? 16384u : 7u;  // both large (>160 blocks) and tiny (<160 blocks)
+    for (uint32_t cols : {64u, 128u, 192u, 256u}) {
+      const uint32_t rows = cols >= 128 ? 16384u : 7u;  // both large (>160 blocks) and tiny (<160 blocks)
       const uint32_t stride = rows * 3 + 17;            // strided logits like B * V
       const QTypeInfo* qi = qtype_info(type);
       const uint64_t rb = (uint64_t) (cols / qi->values) * qi->bytes;
@@ -392,11 +392,76 @@ static void markov_pick() {
     }
   }
   CHECK(!q4x_df_markov_takes(QTYPE_F32, 128, 1));
-  CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 160, 1));
+  CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 288, 1));
   CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 48, 1));
   CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 128, 0));
   CHECK(!q4x_df_markov_takes(QTYPE_Q8_0, 128, Q4X_DF_MARKOV_MAX_TOK + 1));
-  std::printf("  markov_pick: Q8_0 & BF16 (cols 64/128, rows 7/16384, nt 1..8, tie/NaN/-inf) match mv+add+argmax bit for bit\n");
+  std::printf("  markov_pick: Q8_0 & BF16 (cols 64/128/192/256, rows 7/16384, nt 1..8, tie/NaN/-inf) match mv+add+argmax bit for bit\n");
+}
+
+static void fused_qk_and_seed() {
+  const uint32_t nt = 14, hq = 32, hk = 2, hd = Q4X_DF_HEAD, qs = hq * hd, ks = hk * hd;
+  const float eps = 1e-6f, base = 5000000.0f;
+  std::vector<float> hq0 = rand_vec((size_t) nt * qs), hk0 = rand_vec((size_t) nt * ks);
+  std::vector<float> hv0 = rand_vec((size_t) nt * ks);
+  std::vector<float> hwq = rand_vec(hd), hwk = rand_vec(hd);
+  std::vector<int32_t> hpos(nt);
+  for (uint32_t i = 0; i < nt; i++) hpos[i] = 100 + (int32_t) (i * 3);
+  float *dq_ref = dev_of(hq0), *dk_ref = dev_of(hk0), *dq_got = dev_of(hq0), *dk_got = dev_of(hk0);
+  float *dwq = dev_of(hwq), *dwk = dev_of(hwk), *dv = dev_of(hv0);
+  int32_t* dpos = dev_of(hpos);
+  CHECK(ops_rms(dq_ref, hd, hd, dwq, eps, nt * hq, dq_ref, hd, nullptr) &&
+        q4x_df_rope(dq_ref, nt, hq, qs, dpos, base, nullptr) &&
+        ops_rms(dk_ref, hd, hd, dwk, eps, nt * hk, dk_ref, hd, nullptr) &&
+        q4x_df_rope(dk_ref, nt, hk, ks, dpos, base, nullptr));
+  CHECK(q4x_df_qk_rms_rope(dq_got, dk_got, nt, hq, hk, qs, ks, dwq, dwk, eps, dpos, 0, base, nullptr));
+  CHECK(host_of(dq_ref, (size_t) nt * qs) == host_of(dq_got, (size_t) nt * qs));
+  CHECK(host_of(dk_ref, (size_t) nt * ks) == host_of(dk_got, (size_t) nt * ks));
+
+  // fused k_rms_rope_ring_f16 vs ops_rms + q4x_df_rope + q4x_df_ring + (_Float16) cast across 2 lanes (incl. wrap)
+  const uint32_t ring = 10, n0 = 4, n1 = 10;
+  const int32_t p0 = 7, p1 = 15;
+  std::vector<int32_t> spos(nt);
+  for (uint32_t i = 0; i < n0; i++) spos[i] = p0 + (int32_t) i;
+  for (uint32_t i = 0; i < n1; i++) spos[n0 + i] = p1 + (int32_t) i;
+  int32_t* dspos = dev_of(spos);
+  float *dk_s = dev_of(hk0), *rk0, *rv0, *rk1, *rv1;
+  uint16_t *rk0_f16, *rv0_f16, *rk1_f16, *rv1_f16;
+  CHECK(hipMalloc(&rk0, (size_t) ring * ks * 4) == hipSuccess && hipMalloc(&rv0, (size_t) ring * ks * 4) == hipSuccess &&
+        hipMalloc(&rk1, (size_t) ring * ks * 4) == hipSuccess && hipMalloc(&rv1, (size_t) ring * ks * 4) == hipSuccess &&
+        hipMalloc(&rk0_f16, (size_t) ring * ks * 2) == hipSuccess &&
+        hipMalloc(&rv0_f16, (size_t) ring * ks * 2) == hipSuccess &&
+        hipMalloc(&rk1_f16, (size_t) ring * ks * 2) == hipSuccess &&
+        hipMalloc(&rv1_f16, (size_t) ring * ks * 2) == hipSuccess);
+  CHECK(hipMemset(rk0, 0, (size_t) ring * ks * 4) == hipSuccess && hipMemset(rv0, 0, (size_t) ring * ks * 4) == hipSuccess &&
+        hipMemset(rk1, 0, (size_t) ring * ks * 4) == hipSuccess && hipMemset(rv1, 0, (size_t) ring * ks * 4) == hipSuccess &&
+        hipMemset(rk0_f16, 0, (size_t) ring * ks * 2) == hipSuccess &&
+        hipMemset(rv0_f16, 0, (size_t) ring * ks * 2) == hipSuccess &&
+        hipMemset(rk1_f16, 0, (size_t) ring * ks * 2) == hipSuccess &&
+        hipMemset(rv1_f16, 0, (size_t) ring * ks * 2) == hipSuccess);
+  CHECK(ops_rms(dk_s, hd, hd, dwk, eps, nt * hk, dk_s, hd, nullptr) &&
+        q4x_df_rope(dk_s, nt, hk, ks, dspos, base, nullptr));
+  Q4xDfRingRun rref[2] = {{rk0, rv0, ring, 0, n0, p0}, {rk1, rv1, ring, n0, n1, p1}};
+  Q4xDfRingRun rgot[2] = {{(float*) rk0_f16, (float*) rv0_f16, ring, 0, n0, p0},
+                          {(float*) rk1_f16, (float*) rv1_f16, ring, n0, n1, p1}};
+  CHECK(q4x_df_ring_runs(rref, 2, dk_s, dv, ks, nullptr));
+  float* dk_raw = dev_of(hk0);
+  CHECK(q4x_df_k_rms_rope_ring_f16(rgot, 2, dk_raw, dv, hk, ks, dwk, eps, base, nullptr));
+  auto chk_f16 = [&](const float* dref, const uint16_t* dgot) {
+    const std::vector<float> a = host_of(dref, (size_t) ring * ks);
+    const std::vector<uint16_t> b = host_of(dgot, (size_t) ring * ks);
+    for (size_t i = 0; i < a.size(); i++) {
+      _Float16 h = (_Float16) a[i];
+      uint16_t u;
+      std::memcpy(&u, &h, 2);
+      CHECK(u == b[i]);
+    }
+  };
+  chk_f16(rk0, rk0_f16), chk_f16(rv0, rv0_f16), chk_f16(rk1, rk1_f16), chk_f16(rv1, rv1_f16);
+  hipFree(dq_ref), hipFree(dk_ref), hipFree(dq_got), hipFree(dk_got), hipFree(dwq), hipFree(dwk), hipFree(dv),
+      hipFree(dpos), hipFree(dspos), hipFree(dk_s), hipFree(dk_raw), hipFree(rk0), hipFree(rv0), hipFree(rk1),
+      hipFree(rv1), hipFree(rk0_f16), hipFree(rv0_f16), hipFree(rk1_f16), hipFree(rv1_f16);
+  std::printf("  fused_qk_and_seed: qk_rms_rope & k_rms_rope_ring_f16 match unfused bit for bit\n");
 }
 
 int main() {
@@ -412,6 +477,7 @@ int main() {
   softcap();
   select();
   markov_pick();
+  fused_qk_and_seed();
   std::printf("[test_q4x_dflash_ops_gpu] ok\n");
   return 0;
 }

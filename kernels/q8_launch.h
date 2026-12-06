@@ -13,7 +13,8 @@
 
 namespace q8 {
 
-// a fused gate + up's tables and its activation (q8.h's activate)
+// a fused gate + up's tables and its activation (q8.h's activate); when hq/hqd are non-NULL (Q8_0, L=16, rows%32==0),
+// gate_up also rounds each 32-row block directly into hq/hqd in LDS (and skips writing h when h == nullptr)
 struct GateUp {
   const void* const *wg, *const *wu;
   const int32_t *cnt, *xrow, *xin;
@@ -24,6 +25,8 @@ struct GateUp {
   ActArgs args;
   float* h;
   uint32_t hs;
+  int8_t* hq;
+  float* hqd;
 };
 
 // the matvec: at most Q8_MAX_TOKENS rows an entry - a launch at max_cnt, or exact (a table in any order; by_count: by

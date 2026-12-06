@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -108,6 +109,81 @@ int main() {
   CHECK(hipFree(w) == hipSuccess && hipFree(dx) == hipSuccess && hipFree(o) == hipSuccess);
   run(8192 - (int32_t) kTok);
   run((int32_t) kNative - (int32_t) kTok);
+
+  // q4x_qk_kv_put_runs: multi-run paged rope + Q8_0 KV write bit-exact against per-run q4x_qk + q4x_kv_put_runs
+  {
+    std::mt19937 rng(9911);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const uint32_t page_size = 128u, n_pages = 32u, n_runs = 5u;
+    const uint32_t lens[n_runs] = {1u, 6u, 3u, 17u, 5u};
+    const int32_t pos0s[n_runs] = {0, 125, 254, 510, 1023};  // crosses page boundaries
+    uint32_t total_tok = 0;
+    for (uint32_t r = 0; r < n_runs; r++) total_tok += lens[r];
+    std::vector<float> hq((size_t) total_tok * kHeads * kDim), hk((size_t) total_tok * kKv * kDim),
+        hv((size_t) total_tok * kKv * kDim);
+    for (auto& v : hq) v = 2.0f * nd(rng);
+    for (auto& v : hk) v = 2.0f * nd(rng);
+    for (auto& v : hv) v = 2.0f * nd(rng);
+    // Disjoint physical pages per run so each run's writes never alias
+    std::vector<int32_t> h_pages[n_runs];
+    int32_t* d_pages[n_runs];
+    uint32_t next_p = 0;
+    for (uint32_t r = 0; r < n_runs; r++) {
+      const uint32_t max_pg = (uint32_t) (pos0s[r] + (int32_t) lens[r] - 1) / page_size + 1u;
+      h_pages[r].assign(max_pg, 0);
+      for (uint32_t p = 0; p < max_pg; p++) h_pages[r][p] = (int32_t) ((next_p++) % n_pages);
+      d_pages[r] = dev(h_pages[r]);
+    }
+    const uint64_t row_b = q4x_kv_row_bytes(kKv * kDim), cache_b = (uint64_t) n_pages * page_size * row_b;
+    float *dq = dev(hq), *dk = dev(hk), *dv = dev(hv);
+    float *oq0 = nullptr, *oq1 = nullptr, *ok0 = nullptr;
+    uint8_t *kc0 = nullptr, *vc0 = nullptr, *kc1 = nullptr, *vc1 = nullptr;
+    CHECK(hipMalloc(&oq0, hq.size() * 4) == hipSuccess && hipMalloc(&oq1, hq.size() * 4) == hipSuccess &&
+          hipMalloc(&ok0, hk.size() * 4) == hipSuccess);
+    CHECK(hipMalloc(&kc0, cache_b) == hipSuccess && hipMalloc(&vc0, cache_b) == hipSuccess &&
+          hipMalloc(&kc1, cache_b) == hipSuccess && hipMalloc(&vc1, cache_b) == hipSuccess);
+    CHECK(hipMemset(kc0, 0x3C, cache_b) == hipSuccess && hipMemset(vc0, 0x3C, cache_b) == hipSuccess &&
+          hipMemset(kc1, 0x3C, cache_b) == hipSuccess && hipMemset(vc1, 0x3C, cache_b) == hipSuccess);
+    Q4xQkKvRun qkr[n_runs];
+    Q4xKvPutRun kvr[n_runs];
+    uint32_t off = 0;
+    for (uint32_t r = 0; r < n_runs; r++) {
+      CHECK(q4x_qk(dq + (size_t) off * kHeads * kDim, dk + (size_t) off * kKv * kDim, lens[r], kHeads, kKv, kDim, &rope,
+                   nullptr, nullptr, 0.0f, pos0s[r], oq0 + (size_t) off * kHeads * kDim, nullptr,
+                   ok0 + (size_t) off * kKv * kDim, nullptr));
+      kvr[r] = {ok0 + (size_t) off * kKv * kDim, dv + (size_t) off * kKv * kDim, kc0, vc0, lens[r], pos0s[r],
+                d_pages[r], page_size};
+      qkr[r] = {dq + (size_t) off * kHeads * kDim,
+                dk + (size_t) off * kKv * kDim,
+                dv + (size_t) off * kKv * kDim,
+                oq1 + (size_t) off * kHeads * kDim,
+                nullptr,
+                nullptr,
+                kc1,
+                vc1,
+                lens[r],
+                pos0s[r],
+                d_pages[r],
+                page_size};
+      off += lens[r];
+    }
+    CHECK(q4x_kv_put_runs(kvr, n_runs, kKv * kDim, nullptr));
+    CHECK(q4x_qk_kv_put_runs(qkr, n_runs, kHeads, kKv, kDim, &rope, nullptr, nullptr, 0.0f, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    const std::vector<float> gq0 = host(oq0, hq.size()), gq1 = host(oq1, hq.size());
+    CHECK(std::memcmp(gq0.data(), gq1.data(), hq.size() * 4) == 0);
+    std::vector<uint8_t> hk0(cache_b), hk1(cache_b), hv0(cache_b), hv1(cache_b);
+    CHECK(hipMemcpy(hk0.data(), kc0, cache_b, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hk1.data(), kc1, cache_b, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hv0.data(), vc0, cache_b, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(hv1.data(), vc1, cache_b, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::memcmp(hk0.data(), hk1.data(), cache_b) == 0 && std::memcmp(hv0.data(), hv1.data(), cache_b) == 0);
+    std::printf("  q4x_qk_kv_put_runs (%u runs, paged): q, kc, vc bit for bit q4x_qk + q4x_kv_put_runs\n", n_runs);
+    for (uint32_t r = 0; r < n_runs; r++) CHECK(hipFree(d_pages[r]) == hipSuccess);
+    for (void* ptr : {(void*) dq, (void*) dk, (void*) dv, (void*) oq0, (void*) oq1, (void*) ok0, (void*) kc0,
+                      (void*) vc0, (void*) kc1, (void*) vc1})
+      CHECK(hipFree(ptr) == hipSuccess);
+  }
   std::printf("[test_mc5_qk_gpu] ok\n");
   return 0;
 }

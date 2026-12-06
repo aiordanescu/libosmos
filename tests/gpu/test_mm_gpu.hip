@@ -673,6 +673,128 @@ static void batch_case() {
   }
 }
 
+// mm_group_swiglu (Q8_0 fused gate+up+SwiGLU+x16): bit-exact against mm_x16_rows + mm_group(gate) + mm_group(up) +
+// ops_swiglu_x16_rows across CT=1,2,4 and group_gemm_swiglu (>64), with and without scale, finite lim & INFINITY,
+// zeroed pad rows, and overflow detection.
+static void group_swiglu_case() {
+  constexpr uint32_t type = 8u, rows = 768u, cols = 2048u, nmat = 3u, n_x = 96u, max_nt = 160u;
+  CHECK(mm_group_swiglu_ok(type, rows, cols));
+  CHECK(!mm_group_swiglu_ok(type, rows + 8u, cols));  // non-tile rows refused
+  const uint64_t bpr = (uint64_t) (cols / 32u) * 34u, mat_b = (uint64_t) rows * bpr;
+  std::vector<uint8_t> wh(2u * nmat * mat_b);
+  for (size_t i = 0; i < wh.size(); i++) wh[i] = (uint8_t) (i * 53u + 11u);
+  for (uint64_t m = 0; m < 2u * nmat; m++)
+    for (uint64_t r = 0; r < rows; r++)
+      for (uint64_t b = 0; b < cols / 32u; b++) {
+        uint8_t* p = wh.data() + m * mat_b + r * bpr + b * 34u;
+        uint16_t h = (uint16_t) (((r + b + m) & 1u ? 0x8000u : 0u) | (0x1800u + ((r * 13u + b * 7u + m) & 0x03FFu)));
+        std::memcpy(p, &h, 2);  // small finite f16 scales
+      }
+  std::vector<float> xh((size_t) n_x * cols);
+  for (float& v : xh) v = uniform();
+  uint8_t* wd = nullptr;
+  float *xd = nullptr, *eg = nullptr, *eu = nullptr, *dsc = nullptr;
+  void *x16 = nullptr, *xe_in = nullptr, *xe_ref = nullptr, *xe_got = nullptr;
+  int32_t *ovf0 = nullptr, *ovf1 = nullptr, *dcnt = nullptr, *dgidx = nullptr, *dhidx = nullptr;
+  uint32_t *dxo = nullptr, *dyo = nullptr;
+  const void **dwg = nullptr, **dwu = nullptr;
+  const uint32_t max_slots = nmat * ((max_nt + MM_TILE - 1u) / MM_TILE * MM_TILE);
+  CHECK(hipMalloc(&wd, wh.size()) == hipSuccess && hipMemcpy(wd, wh.data(), wh.size(), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&xd, xh.size() * 4) == hipSuccess && hipMemcpy(xd, xh.data(), xh.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&x16, (size_t) n_x * cols * 2) == hipSuccess);
+  CHECK(hipMalloc(&xe_in, (size_t) max_slots * cols * 2) == hipSuccess);
+  CHECK(hipMalloc(&eg, (size_t) nmat * max_nt * rows * 4) == hipSuccess &&
+        hipMalloc(&eu, (size_t) nmat * max_nt * rows * 4) == hipSuccess);
+  CHECK(hipMalloc(&xe_ref, (size_t) max_slots * rows * 2) == hipSuccess &&
+        hipMalloc(&xe_got, (size_t) max_slots * rows * 2) == hipSuccess);
+  CHECK(hipMalloc(&dsc, (size_t) nmat * max_nt * 4) == hipSuccess);
+  CHECK(hipMalloc(&ovf0, 4) == hipSuccess && hipMalloc(&ovf1, 4) == hipSuccess);
+  CHECK(hipMalloc(&dwg, nmat * sizeof(void*)) == hipSuccess && hipMalloc(&dwu, nmat * sizeof(void*)) == hipSuccess);
+  CHECK(hipMalloc(&dcnt, nmat * 4) == hipSuccess && hipMalloc(&dxo, nmat * 4) == hipSuccess &&
+        hipMalloc(&dyo, nmat * 4) == hipSuccess);
+  CHECK(hipMalloc(&dgidx, max_slots * 4) == hipSuccess && hipMalloc(&dhidx, max_slots * 4) == hipSuccess);
+  std::vector<const void*> hwg(nmat), hwu(nmat);
+  for (uint32_t m = 0; m < nmat; m++) hwg[m] = wd + m * mat_b, hwu[m] = wd + (nmat + m) * mat_b;
+  CHECK(hipMemcpy(dwg, hwg.data(), nmat * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dwu, hwu.data(), nmat * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemset(ovf0, 0, 4) == hipSuccess && mm_x16_whole(xd, cols, n_x, cols, x16, ovf0, nullptr));
+  for (uint32_t nt : {1u, 5u, 16u, 23u, 32u, 49u, 64u, 65u, 100u, 128u, 160u}) {
+    const uint32_t nt16 = (nt + MM_TILE - 1u) / MM_TILE * MM_TILE;
+    const uint32_t slots = nmat * nt16, picks = nmat * nt;
+    std::vector<int32_t> hcnt(nmat), hgidx(slots, -1), hhidx(slots, -1);
+    std::vector<uint32_t> hxo(nmat), hyo(nmat);
+    std::vector<float> hsc(picks);
+    uint32_t p = 0;
+    for (uint32_t m = 0; m < nmat; m++) {
+      // Vary counts slightly across experts (including 0 on m==1 when nt==5 to test empty entry)
+      const uint32_t c = (nt == 5u && m == 1u) ? 0u : (m == 2u && nt > 2u ? nt - 1u : nt);
+      hcnt[m] = (int32_t) c;
+      hxo[m] = m * nt16 * cols, hyo[m] = p * rows;
+      for (uint32_t t = 0; t < c; t++) {
+        hgidx[m * nt16 + t] = (int32_t) ((m * 17u + t * 7u) % n_x);
+        hhidx[m * nt16 + t] = (int32_t) (p + t);
+        hsc[p + t] = 0.25f + 0.5f * (float) ((p + t) % 5u);
+      }
+      p += c;
+    }
+    CHECK(hipMemcpy(dcnt, hcnt.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dxo, hxo.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dyo, hyo.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dgidx, hgidx.data(), slots * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dhidx, hhidx.data(), slots * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dsc, hsc.data(), picks * 4, hipMemcpyHostToDevice) == hipSuccess);
+    for (int mode = 0; mode < 2; mode++) {
+      const float* sc = mode == 0 ? dsc : nullptr;
+      const float lim = mode == 0 ? INFINITY : 1.5f;
+      CHECK(hipMemset(ovf0, 0, 4) == hipSuccess && hipMemset(ovf1, 0, 4) == hipSuccess);
+      CHECK(hipMemset(xe_ref, 0xA5, (size_t) slots * rows * 2) == hipSuccess &&
+            hipMemset(xe_got, 0x5A, (size_t) slots * rows * 2) == hipSuccess);
+      CHECK(mm_x16_rows(xd, cols, dgidx, slots, cols, xe_in, ovf0, nullptr) &&
+            mm_group(type, dwg, dcnt, nmat, nt, rows, cols, xe_in, dxo, cols, eg, dyo, rows, nullptr) &&
+            mm_group(type, dwu, dcnt, nmat, nt, rows, cols, xe_in, dxo, cols, eu, dyo, rows, nullptr) &&
+            ops_swiglu_x16_rows(eg, eu, rows, lim, sc, dhidx, slots, xe_ref, ovf0, nullptr));
+      CHECK(mm_group_swiglu(type, dwg, dwu, dcnt, nmat, nt, rows, cols, x16, dxo, dgidx, sc, dyo, lim, xe_got, ovf1,
+                            nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      int32_t f0 = -1, f1 = -1;
+      CHECK(hipMemcpy(&f0, ovf0, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(&f1, ovf1, 4, hipMemcpyDeviceToHost) == hipSuccess && f0 == 0 && f1 == 0);
+      std::vector<uint16_t> r16((size_t) slots * rows), g16((size_t) slots * rows);
+      CHECK(hipMemcpy(r16.data(), xe_ref, r16.size() * 2, hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(g16.data(), xe_got, g16.size() * 2, hipMemcpyDeviceToHost) == hipSuccess);
+      for (uint32_t m = 0; m < nmat; m++) {
+        if (!hcnt[m]) continue;  // empty expert's slots untouched (same as mm_group)
+        const uint32_t mt16 = ((uint32_t) hcnt[m] + MM_TILE - 1u) / MM_TILE * MM_TILE;
+        const size_t off = (size_t) m * nt16 * rows, len = (size_t) mt16 * rows;
+        CHECK(std::memcmp(r16.data() + off, g16.data() + off, len * 2) == 0);
+      }
+    }
+  }
+  // Overflow detection: huge scale pushes SwiGLU output past f16 max -> overflow must be set on both CT and gemm paths
+  for (uint32_t nt : {4u, 80u}) {
+    const uint32_t nt16 = (nt + MM_TILE - 1u) / MM_TILE * MM_TILE;
+    const int32_t hc = (int32_t) nt;
+    const uint32_t zero = 0u;
+    std::vector<int32_t> hg(nt16, 0);
+    std::vector<float> hbig(nt, 1e9f);
+    CHECK(hipMemcpy(dcnt, &hc, 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dxo, &zero, 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dyo, &zero, 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dgidx, hg.data(), nt16 * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemcpy(dsc, hbig.data(), nt * 4, hipMemcpyHostToDevice) == hipSuccess &&
+          hipMemset(ovf1, 0, 4) == hipSuccess);
+    CHECK(mm_group_swiglu(type, dwg, dwu, dcnt, 1u, nt, rows, cols, x16, dxo, dgidx, dsc, dyo, INFINITY, xe_got, ovf1,
+                          nullptr));
+    int32_t f1 = 0;
+    CHECK(hipMemcpy(&f1, ovf1, 4, hipMemcpyDeviceToHost) == hipSuccess && f1 == 1);
+  }
+  for (void* p : {(void*) wd, (void*) xd, (void*) eg, (void*) eu, (void*) dsc, (void*) x16, (void*) xe_in,
+                  (void*) xe_ref, (void*) xe_got, (void*) ovf0, (void*) ovf1, (void*) dcnt, (void*) dgidx,
+                  (void*) dhidx, (void*) dxo, (void*) dyo, (void*) dwg, (void*) dwu})
+    CHECK(hipFree(p) == hipSuccess);
+  std::printf("  mm_group_swiglu Q8_0 %ux%u: bit-exact (including pad rows & overflow) at 1..160 tokens\n", rows, cols);
+}
+
 int main() {
   std::printf("[test_mm_gpu] start\n");
   char path[512];
@@ -942,6 +1064,7 @@ int main() {
   attn_x16();
   bf16_case();
   batch_case();
+  group_swiglu_case();
   char err[OSMOS_ERR] = "";
   Gguf* g = gguf_create(path, err);
   CHECK(g);

@@ -159,6 +159,10 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
   f->moe_cap = (3 * nk + 2 * scap + 5 * ecap + 3 * E) * 4 + 3 * ecap * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
   const AttnCoreDesc ad = attn_desc(f);
   const uint64_t scratch = attn_core_scratch(&ad);
+  const uint64_t n16 = (n + MM_TILE - 1) / MM_TILE * MM_TILE;
+  const uint64_t x16_rows = n16 <= MM_MAX_TOKENS ? (uint64_t)MM_MAX_TOKENS
+                                                 : (n16 < MM_X16_ROWS_MAX ? n16 : (uint64_t)MM_X16_ROWS_MAX);
+  f->x16_rows = (uint32_t)x16_rows;
   /* (xg and eg_h a chunk's rows past the last: the matvec path's mv_group_tok reads an entry's MV_MAX_TOKENS rows) */
   const GpuWant want[] = {
       {&f->tok, n * 4}, {&f->h, n * D * F}, {&f->xn, n * D * F}, {&f->y, n * D * F}, {&f->q, n * q * F},
@@ -171,7 +175,7 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
       {&f->hqd, (nk + MV_MAX_TOKENS) * (ffe / 32) * F}, {&f->idx, nk * 4}, {&f->gidx, nk * 4}, {&f->sidx, nk * 4},
       {&f->cnt, nk * 4}, {&f->xrow, nk * 4}, {&f->wptr, 3 * nk * sizeof(void *)}, {&f->hk, lr * D * F},
       {&f->xf, lr * D * F}, {&f->logits, lr * V * F}, {&f->ids, lr * 4}, {&f->argmax, ops_argmax_scratch((uint32_t)lr)},
-      {&f->attn_scratch, scratch}, {&f->x16, (uint64_t)MM_MAX_TOKENS * wide * 2},
+      {&f->attn_scratch, scratch}, {&f->x16, x16_rows * wide * 2},
       {&f->xe16, scap * (D > ffe ? D : ffe) * 2}, {&f->overflow, 8}, {&f->moe_dev, f->moe_cap},
   };
   bool ok = q4x_rope((uint32_t)g->head_dim, (uint32_t)g->rope_dim / 2, g->rope_base, g->native_ctx,

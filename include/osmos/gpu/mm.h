@@ -64,6 +64,11 @@ bool mm_group(uint32_t type, const void *const *w, const int32_t *cnt, uint32_t 
 bool mm_group_pair(uint32_t type, const void *const *w0, const void *const *w1, const int32_t *cnt, uint32_t n_mat,
                    uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff, uint32_t xts,
                    float *y0, float *y1, const uint32_t *yoff, uint32_t ys, void *stream);
+bool mm_group_swiglu_ok(uint32_t type, uint32_t rows, uint32_t cols);
+bool mm_group_swiglu(uint32_t type, const void *const *wg, const void *const *wu, const int32_t *cnt, uint32_t n_mat,
+                     uint32_t max_cnt, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xoff,
+                     const int32_t *gidx, const float *scale, const uint32_t *yoff, float lim, void *xe16,
+                     int32_t *overflow, void *stream);
 /* one role's experts (entries sorted by ascending h_cnt): one mm_group launch per run of equal mm_col_tiles */
 static inline bool mm_group_runs(uint32_t type, const void *const *w, const int32_t *h_cnt, const int32_t *cnt,
                                  uint32_t ne, uint32_t rows, uint32_t cols, const void *x16, const uint32_t *xo,
@@ -110,6 +115,25 @@ static inline bool mm_group_tile_runs_pair(uint32_t type, const void *const *p0,
       const uint32_t at = first[r];
       ok = mm_group_pair(type, p0 + at, p1 + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
                          xo ? xo + at : NULL, cols, y0, y1, yo + at, rows, stream);
+    }
+  return ok;
+}
+
+/* fused gate + up + SwiGLU over fixed tile runs from compact x16 (via gidx) directly into tiled xe16 */
+static inline bool mm_group_tile_runs_swiglu(uint32_t type, const void *const *pg, const void *const *pu,
+                                             const int32_t *cnt, const uint32_t *first, const uint32_t *count,
+                                             uint32_t n_runs, uint32_t limit, uint32_t rows, uint32_t cols,
+                                             const void *x16, const uint32_t *xo, const int32_t *gidx,
+                                             const float *scale, const uint32_t *yo, float lim, void *xe16,
+                                             int32_t *overflow, void *stream)
+{
+  bool ok = true;
+  for (uint32_t r = 0; ok && r < n_runs; r++)
+    if (count[r] && (r == 0 || limit > (uint32_t)MM_TILE << (r - 1)))
+    {
+      const uint32_t at = first[r];
+      ok = mm_group_swiglu(type, pg + at, pu + at, cnt + at, count[r], (uint32_t)MM_TILE << r, rows, cols, x16,
+                           xo + at, gidx, scale, yo + at, lim, xe16, overflow, stream);
     }
   return ok;
 }

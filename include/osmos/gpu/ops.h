@@ -30,6 +30,9 @@ bool ops_rms_add_rms(float *h, float *y, const float *w_post, const float *w_nex
    (rows past `rows` to a whole tile zeroed; *overflow set past f16) when w_next and x16 are non-NULL */
 bool ops_rms_add_rms_x16(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
                          uint32_t rows, float *xn, void *x16, int32_t *overflow, void *stream);
+/* ops_rms_add_rms, writing beside xn the int8 blocks q8_round(xn) would make (lane.h's contract, dim % 32 == 0) */
+bool ops_rms_add_rms_q8(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
+                        uint32_t rows, float *xn, int8_t *xq, float *xqd, void *stream);
 bool ops_rms_x16(const float *x, uint32_t n, uint32_t x_stride, const float *w, float eps, uint32_t rows, float *y,
                  uint32_t y_stride, void *x16, int32_t *overflow, void *stream);
 /* Inkling's loop control then a norm in one launch: row t's values out = x - tanh(forget) x + tanh(gain) m

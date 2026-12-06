@@ -115,7 +115,8 @@ static bool h_after_sync(void *c, char *err)
 
 static DfHost make_host(DfCtx *ctx)
 {
-  return (DfHost){ctx, ctx->f->st, h_dev, h_mat, h_mat2, h_embed, h_head, NULL, h_before_sync, h_after_sync, NULL};
+  return (DfHost){ctx, ctx->f->st, h_dev, h_mat, h_mat2, h_embed, h_head, NULL, h_before_sync, h_after_sync, NULL,
+                  NULL, NULL, NULL, NULL};
 }
 
 static DfRings make_rings(const Ink2Forward *f, Ink2Seq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }
