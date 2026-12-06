@@ -82,7 +82,7 @@ __global__ void repack_q5k_kernel(const uint8_t* __restrict__ src, uint64_t item
   }
 }
 
-// row r rotated left by (r & 15) * 16 chunks ((r & 15) * 128 BF16 values = (r & 15) * 256 bytes) mod cpr; staging
+// row r rotated right by (r & 15) * 16 chunks ((r & 15) * 128 BF16 values = (r & 15) * 256 bytes) mod cpr; staging
 // each row in dynamic LDS makes src == dst in-place repack race-free with zero extra GPU memory
 __global__ void repack_bf16r_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, uint32_t rows,
                                     uint32_t cpr) {

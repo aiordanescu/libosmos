@@ -52,8 +52,11 @@ quant_repack_q5k
 
 quant_repack_bf16r
   a BF16 matrix (rows of cols, row-major) at `src` into QUANT_BF16R at `dst` (may equal `src` for in-place repack),
-  queued on `stream`: row r rotated left by (r & 15) * 128 values (256 B) modulo cols so a 16-row tile's rows spread
+  queued on `stream`: row r rotated right by (r & 15) * 128 values (256 B) modulo cols so a 16-row tile's rows spread
   evenly across all 16 memory channels instead of camping on one at power-of-2 row strides (4/8/16 KB). same byte
-  size, same values, so mm_* gives QUANT_BF16R the exact bits of BF16. false, nothing queued, for rows not a multiple
-  of 16 or cols not a power of 2 in [2048, 16384]. QUANT_BF16R is not a quant_dequant type.
+  size, same values; mm_* gives QUANT_BF16R BF16's bits where both take one shape (4,096 and 8,192 columns), not at
+  2,048 (BF16 its 4-wave shape, QUANT_BF16R the tuned 8-wave one and the gemm: another K split) - its own bits at every
+  token count either way. a row's rotation counted from the matrix's first row: a slice of one read as QUANT_BF16R
+  must start at a row multiple of 16. false, nothing queued, for rows not a multiple of 16 or cols not a power of 2 in
+  [2048, 16384]. QUANT_BF16R is not a quant_dequant type.
 */

@@ -262,5 +262,5 @@ mm_group
   bits - but for Q6_K under 2,048 columns (mm_run's short shape, 64-value slabs; mm_group's its tuned 128: another K
   split, other bits). a token's bits its own either way.
   false for cols not a multiple of 128 (mm_fits takes some: Q8_0 at 320, Q6_K at 1,344 - mm_run then, not this).
-  `w`, `cnt`, `xoff`, `yoff` on the device.
+  `w`, `cnt`, `xoff`, `yoff` on the device; `xoff` NULL: every matrix's x16 from x16 itself (offsets 0).
 */

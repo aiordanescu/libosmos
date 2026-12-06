@@ -212,6 +212,9 @@ static void shape(const Gguf* g, const Shape& s) {
         CHECK(hipMemcpy(dc, &n, 4, hipMemcpyHostToDevice) == hipSuccess && hipMemset(yg, 0xff, (size_t) 128 * rows * 4) == hipSuccess);
         CHECK(mm_group(t->type, dw, dc, 1, (uint32_t) n, rows, cols, x16b, dx, cols, yg, dy, rows, nullptr));
         CHECK(host_of(yg, (size_t) n * rows) == std::vector<float>(yr.begin(), yr.begin() + (size_t) n * rows));
+        CHECK(hipMemset(yg, 0xff, (size_t) 128 * rows * 4) == hipSuccess);  // xoff NULL: x16 from 0, the same bits
+        CHECK(mm_group(t->type, dw, dc, 1, (uint32_t) n, rows, cols, x16b, nullptr, cols, yg, dy, rows, nullptr));
+        CHECK(host_of(yg, (size_t) n * rows) == std::vector<float>(yr.begin(), yr.begin() + (size_t) n * rows));
       }
       {  // an entry of no tokens (a caller's table: NULL weights) beside the matrix: never read, the matrix's bits
         const void** dw2;
@@ -237,7 +240,7 @@ static void shape(const Gguf* g, const Shape& s) {
       }
       CHECK(hipFree(dw) == hipSuccess && hipFree(dc) == hipSuccess && hipFree(dx) == hipSuccess &&
             hipFree(dy) == hipSuccess && hipFree(yg) == hipSuccess);
-      std::printf("  %s: mm_group at 1 / 2 / 5 / 16 / 24 / 37 / 64 / 100 / 128 tokens, mm_run's bits; an empty NULL "
+      std::printf("  %s: mm_group at 1 / 2 / 5 / 16 / 24 / 37 / 64 / 100 / 128 tokens (xoff NULL too), mm_run's bits; an empty NULL "
                   "entry beside it never read\n", s.tensor);
     }
     CHECK(hipFree(xb) == hipSuccess && hipFree(yb) == hipSuccess && hipFree(x16b) == hipSuccess);
@@ -853,6 +856,16 @@ int main() {
             CHECK(std::memcmp(got.data(), want.data(), got.size() * 4) == 0);
           }
         }
+        // xoff == NULL past one tile (group_rm, group_gemm past 64): every matrix reads x16 from 0, the bits of
+        // explicit zero offsets
+        const std::vector<uint32_t> zeros(nmat, 0u);
+        CHECK(hipMemcpy(dxo, zeros.data(), nmat * 4, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(mm_group(kc.type, dw, dcnt, nmat, nt, kc.rows, kc.cols, x16g, dxo, kc.cols, yg, dyo, kc.rows, nullptr));
+        const std::vector<float> want0 = host_of(yg, (size_t) nmat * nt * kc.rows);
+        CHECK(hipMemset(yg, 0xff, (size_t) nmat * nt * kc.rows * 4) == hipSuccess);
+        CHECK(mm_group(kc.type, dw, dcnt, nmat, nt, kc.rows, kc.cols, x16g, nullptr, kc.cols, yg, dyo, kc.rows, nullptr));
+        const std::vector<float> got0 = host_of(yg, (size_t) nmat * nt * kc.rows);
+        CHECK(std::memcmp(got0.data(), want0.data(), got0.size() * 4) == 0);
       }
       if (kc.type == 60u) {
         // FP8_128: xoff == NULL (shared single-token x16) + mm_group_pair (Short W=4 at 512, Tuned W=8 at 2048)
@@ -923,7 +936,7 @@ int main() {
             hipFree(yr) == hipSuccess && hipFree(x16g) == hipSuccess && hipFree(x16r) == hipSuccess &&
             hipFree(ovf) == hipSuccess && hipFree(dw) == hipSuccess && hipFree(dcnt) == hipSuccess &&
             hipFree(dxo) == hipSuccess && hipFree(dyo) == hipSuccess);
-      std::printf("  mm_group %s %ux%u: bit-exact at 17..160 tokens\n", kc.name, kc.rows, kc.cols);
+      std::printf("  mm_group %s %ux%u: bit-exact at 17..160 tokens (xoff NULL too)\n", kc.name, kc.rows, kc.cols);
     }
   }
   attn_x16();

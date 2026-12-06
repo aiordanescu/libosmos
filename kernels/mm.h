@@ -486,7 +486,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_rm_kernel(const uint8_
   __shared__ __attribute__((aligned(32))) _Float16 lds[RmLds<S, RM>::kHalves];
   const uint32_t m = blockIdx.y, c0 = blockIdx.z * kTile * CT;
   if (c0 >= (uint32_t) cnt[m]) return;  // a block past its matrix's tokens: nothing
-  tile_rm<T, S, CT, RM, PIPE>(w[m], blockIdx.x * kTile * RM, cols, x16 + xoff[m], xts, c0, (uint32_t) cnt[m], y + yoff[m],
+  tile_rm<T, S, CT, RM, PIPE>(w[m], blockIdx.x * kTile * RM, cols, x16 + (xoff ? xoff[m] : 0u), xts, c0, (uint32_t) cnt[m], y + yoff[m],
                         ys, lds);
 }
 
@@ -516,7 +516,7 @@ __global__ __launch_bounds__(256) void group_gemm_kernel(const uint8_t* const* _
   __shared__ __attribute__((aligned(32))) _Float16 lds2[2][BM * RL];
   const uint32_t m = blockIdx.y, n = (uint32_t) cnt[m];
   const uint8_t* w = wt[m];
-  const _Float16* x16 = x16a + xoff[m];
+  const _Float16* x16 = x16a + (xoff ? xoff[m] : 0u);
   float* y = ya + yoff[m];
   const uint32_t row0 = blockIdx.x * BM, c0 = blockIdx.z * BN;
   if (row0 >= rows || c0 >= n) return;  // the whole block: past the matrix's rows or its tokens

@@ -82,12 +82,17 @@ static bool repack_one_bf16r(Q4xForward *f, const GgufTensor *t)
   return true;
 }
 
+/* a fused matrix sliced at a row not a multiple of MM_TILE stays BF16 (a slice's rotation counted from its own first
+   row: quant.h) - Qwen4's [beta (vh); alpha (vh)] at vh, [qkv (ch); gate (in)] at ch */
 static bool repack_layer_bf16r(Q4xForward *f, const Q4xLayer *L)
 {
+  const Q4xGeometry *g = &f->w->geo;
+  const uint64_t vh = (uint64_t)g->ssm_v_heads, ch = 2u * (uint64_t)g->ssm_groups * g->ssm_state + g->ssm_inner;
+  const bool ab = L->alpha != L->beta || vh % MM_TILE == 0, qg = L->gate != L->qkv || ch % MM_TILE == 0;
   const GgufTensor *const ts[] = {
       L->hc_attn_down != L->hc_attn_inject ? L->hc_attn_down : NULL,
       L->hc_ffn_down != L->hc_ffn_inject ? L->hc_ffn_down : NULL,
-      L->qkv, L->gate, L->alpha, L->beta, L->ssm_out,
+      qg ? L->qkv : NULL, qg ? L->gate : NULL, ab ? L->alpha : NULL, ab ? L->beta : NULL, L->ssm_out,
       L->q, L->k, L->v, L->out, L->ix_k, L->ix_q,
       L->router, L->sh_gate, L->sh_up, L->sh_down,
       L->ple_key, L->ple_value,
@@ -98,8 +103,9 @@ static bool repack_layer_bf16r(Q4xForward *f, const Q4xLayer *L)
   return true;
 }
 
-/* repack power-of-2-wide resident BF16 mm matrices in place to QUANT_BF16R (0 extra VRAM, 0-ULP identical): eliminates
-   4/8/16 KB DRAM-channel camping on dense layers while leaving lookup tables and mv-only tensors untouched */
+/* repack power-of-2-wide resident BF16 mm matrices in place to QUANT_BF16R (0 extra VRAM; BF16's bits at 4,096+
+   columns, its own at 2,048: quant.h): eliminates 4/8/16 KB DRAM-channel camping on dense layers while leaving lookup
+   tables and mv-only tensors untouched */
 bool q4x_repack_bf16r(Q4xForward *f, char *err)
 {
   if (!f->bf16_mm)
