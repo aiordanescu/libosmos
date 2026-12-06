@@ -11,6 +11,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/recur_ops.h"
 #include "osmos/model/fnv.h"
+#include "osmos/recur/fold.h"
 #include "osmos/model/tensor.h"
 #include "osmos/recur/recur.h"
 #include "osmos/err.h"
@@ -25,12 +26,15 @@ struct Recur
 {
   RecurSchedule sch;
   GpuBufs bufs;
+  RecurFormat format;
   int T, trained;
   uint32_t hc, d, aux, subs, entry_rank;
+  uint32_t cd_width; /* LoopCD's RMS row: d (a stream's: R5-A, per_stream) or hc d (a token's: alesha-v3's global) */
   float omega;
   RecurLoraDev lora[RECUR_LAYERS_MAX][RECUR_SITES_MAX]; /* a NULL: the site not adapted on the layer */
   EntryDev entry[RECUR_SLOTS_MAX];
   float **anchor, **anchor_aux, **ref_h; /* a sub-batch's own: the prelude's end (h, aux), LoopCD's reference */
+  float **exit;                          /* a sub-batch's own: the core's exit of the pass before (a mixer's source) */
   float *scratch;                        /* the entry's (recur_entry_r5a_scratch of a sub-batch's rows) */
   float *mid;                            /* a site's x a (a step's every row: the shared expert's run them all) */
   uint64_t identity;
@@ -88,6 +92,46 @@ static bool put_entry(Recur *r, const RecurBridge *br, int q, char *err)
   return true;
 }
 
+/* a gated or depth-attention bridge on every pass of T: its gates zero on each (the references' short circuit: the
+   entry the anchor itself, a mixer nothing) - the bridges this build runs of those kinds */
+static bool zero_bridge(const RecurSpec *s, int b, int T, char *err)
+{
+  const uint64_t D = (uint64_t)s->hc * s->d;
+  for (int p = 1; p < T; p++)
+  {
+    RecurPassHost h;
+    if (!recur_fold_pass(s, b, T, p, &h, err))
+      return false;
+    bool zero = true;
+    for (uint64_t i = 0; i < D && zero; i++)
+      zero = h.g1[i] == 0.0f && h.g2[i] == 0.0f;
+    recur_pass_host_free(&h);
+    const RecurBridgeKind k = s->bridge[b].kind;
+    if (!zero)
+      return osmos_fail(err, "recur: %s's %s at layer %d: not run by this build (only its gates all zero are)",
+                        s->format == RECUR_FMT_V3 ? "alesha-v3" : "Loop4-HC",
+                        k == RECUR_ENTRY_GATED || k == RECUR_ENTRY_HIST ? "entry" : "mixer", s->bridge[b].layer);
+  }
+  return true;
+}
+
+/* an alesha-v3 LoRA on every pass it runs: all zero (skipped, as every one of Titus's) - the ones this build runs */
+static bool zero_lora(const RecurSpec *s, const RecurModel *m, int i, int T, char *err)
+{
+  for (int p = s->lora[i].coda ? 0 : 1; p < (s->lora[i].coda ? 1 : T); p++)
+  {
+    RecurLoraHost h;
+    bool zero = false;
+    if (!recur_fold_lora(s, i, m, s->lora[i].coda ? 0 : T, p, &h, &zero, err))
+      return false;
+    recur_lora_host_free(&h);
+    if (!zero)
+      return osmos_fail(err, "recur: alesha-v3's LoRA on layer %d (%s): not run by this build (only all-zero ones are)",
+                        s->lora[i].layer, m->site[s->lora[i].site].name);
+  }
+  return true;
+}
+
 /* the format's tag, T, LoopCD's reference and omega, the trained passes, the adapter's files: #93's hash, in its order */
 static uint64_t identity(const RecurSpec *s, const RecurOptions *o)
 {
@@ -107,35 +151,47 @@ static uint64_t identity(const RecurSpec *s, const RecurOptions *o)
 static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurOptions *o, const RecurBuild *b,
                  char *err)
 {
-  r->T = (int)o->passes, r->trained = s->trained, r->hc = m->hc, r->d = m->d, r->aux = b->aux, r->subs = b->subs;
-  r->omega = o->cd;
+  r->format = s->format, r->T = (int)o->passes, r->trained = s->trained, r->hc = m->hc, r->d = m->d;
+  r->aux = b->aux, r->subs = b->subs, r->omega = o->cd;
+  r->cd_width = s->format != RECUR_FMT_R5A && s->cd.rms == RECUR_CD_RMS_GLOBAL ? m->hc * m->d : m->d;
   if (!recur_schedule(s, m->n_layers, o->passes, o->cd, o->cd_first, &r->sch, err))
     return false;
   uint64_t widest = 0; /* a LoRA's groups x rank at most: the middle product's row */
+  bool exits = false;
   for (int i = 0; i < s->n_lora; i++)
   {
-    if (!put_lora(r, m, &s->lora[i], err))
+    if (s->format == RECUR_FMT_R5A ? !put_lora(r, m, &s->lora[i], err) : !zero_lora(s, m, i, (int)o->passes, err))
       return false;
-    widest = (uint64_t)s->lora[i].groups * s->lora[i].rank > widest ? (uint64_t)s->lora[i].groups * s->lora[i].rank
-                                                                     : widest;
+    if (s->format == RECUR_FMT_R5A)
+      widest = (uint64_t)s->lora[i].groups * s->lora[i].rank > widest ? (uint64_t)s->lora[i].groups * s->lora[i].rank
+                                                                       : widest;
   }
-  for (int i = 0; i < s->n_bridges; i++) /* (R5-A's entry: the one kind the schedule lets through) */
+  for (int i = 0; i < s->n_bridges; i++)
   {
+    if (s->bridge[i].kind != RECUR_ENTRY_R5A) /* the gated and depth-attention kinds: their gates zero */
+    {
+      if (!zero_bridge(s, i, (int)o->passes, err))
+        return false;
+      continue;
+    }
     r->entry_rank = s->bridge[i].rank;
     for (int q = 0; q < s->bridge[i].n_slots; q++)
       if (!put_entry(r, &s->bridge[i], q, err))
         return false;
   }
+  for (int v = 0; v < r->sch.n_visits; v++)
+    exits = exits || (r->sch.v[v].out & RECUR_OUT_EXIT);
   const uint64_t B = b->rows, hc = m->hc, D = m->d, F = sizeof(float);
   r->anchor = calloc(b->subs, sizeof *r->anchor), r->anchor_aux = calloc(b->subs, sizeof *r->anchor_aux);
-  r->ref_h = calloc(b->subs, sizeof *r->ref_h);
-  if (!r->anchor || !r->anchor_aux || !r->ref_h)
+  r->ref_h = calloc(b->subs, sizeof *r->ref_h), r->exit = calloc(b->subs, sizeof *r->exit);
+  if (!r->anchor || !r->anchor_aux || !r->ref_h || !r->exit)
     return osmos_fail(err, "out of memory");
-  bool ok = alloc(r, &r->scratch, recur_entry_r5a_scratch(B * hc, r->entry_rank) * F) &&
-            alloc(r, &r->mid, (uint64_t)b->max_tokens * widest * F);
+  bool ok = (!r->entry_rank || alloc(r, &r->scratch, recur_entry_r5a_scratch(B * hc, r->entry_rank) * F)) &&
+            (!widest || alloc(r, &r->mid, (uint64_t)b->max_tokens * widest * F));
   for (uint32_t k = 0; ok && k < b->subs; k++)
     ok = alloc(r, &r->anchor[k], B * hc * D * F) && (!b->aux || alloc(r, &r->anchor_aux[k], B * b->aux * F)) &&
-         (o->cd == 0.0f || alloc(r, &r->ref_h[k], B * hc * D * F));
+         (o->cd == 0.0f || alloc(r, &r->ref_h[k], B * hc * D * F)) &&
+         (!exits || alloc(r, &r->exit[k], B * hc * D * F));
   r->identity = identity(s, o);
   return ok || osmos_fail(err, "recur: GPU memory refused (the anchors)");
 }
@@ -180,7 +236,7 @@ void recur_destroy(Recur *r)
   if (!r)
     return;
   gpu_bufs_free(&r->bufs);
-  free(r->anchor), free(r->anchor_aux), free(r->ref_h);
+  free(r->anchor), free(r->anchor_aux), free(r->ref_h), free(r->exit);
   free(r);
 }
 
@@ -195,7 +251,9 @@ bool recur_in(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRow
   const uint64_t n = x->n, hc = r->hc, D = r->d, F = sizeof(float);
   const uint32_t sub = x->sub;
   bool ok = true;
-  if (v->in & RECUR_IN_ENTRY) /* the pass's slot (the last trained past them), the anchor's aux */
+  if ((v->in & RECUR_IN_ENTRY) && r->format != RECUR_FMT_R5A) /* a zero-gated entry: the anchor itself */
+    ok = copy(x->h, r->anchor[sub], n * hc * D * F);
+  else if (v->in & RECUR_IN_ENTRY) /* the pass's slot (the last trained past them), the anchor's aux */
   {
     const EntryDev *e = &r->entry[(v->pass < r->trained ? v->pass : r->trained - 1) - 1];
     ok = (e->zero ? copy(x->h, r->anchor[sub], n * hc * D * F)
@@ -203,16 +261,18 @@ bool recur_in(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRow
                                     x->n, r->scratch, x->h, NULL)) &&
          (!r->aux || copy(x->aux, r->anchor_aux[sub], n * r->aux * F));
   }
+  /* (a mixer: zero-gated, nothing - RECUR_IN_MIXER's) */
   if (v->in & RECUR_IN_CD) /* LoopCD-Hidden: the last pass's exit against its reference, before the coda */
-    ok = ok && recur_cd(x->h, r->ref_h[sub], r->omega, n * hc, r->d, x->h, NULL);
+    ok = ok && recur_cd(x->h, r->ref_h[sub], r->omega, n * hc * D / r->cd_width, r->cd_width, x->h, NULL);
   return ok || osmos_fail(err, "a GPU call failed (the recur module's entry)");
 }
 
 bool recur_out(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRows *x, char err[OSMOS_ERR])
 {
-  (void)k;
   if (!r || !x->n || !v->out)
     return true;
+  if (k && k->flush && !k->flush(k->fam, err)) /* (h read whole) */
+    return false;
   const uint64_t n = x->n, hc = r->hc, D = r->d, F = sizeof(float);
   bool ok = true;
   if (v->out & RECUR_OUT_ANCHOR) /* the prelude's streams, and the family's state beside them */
@@ -220,6 +280,9 @@ bool recur_out(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRo
          (!r->aux || copy(r->anchor_aux[x->sub], x->aux, n * r->aux * F));
   if (v->out & RECUR_OUT_CD_REF) /* LoopCD's reference: the pass before the last's exit, or the first's */
     ok = ok && copy(r->ref_h[x->sub], x->h, n * hc * D * F);
+  if (v->out & RECUR_OUT_EXIT) /* the pass's core exit: the next pass's mixers' source */
+    ok = ok && copy(r->exit[x->sub], x->h, n * hc * D * F);
+  /* (a mixer after its layer: zero-gated, nothing - RECUR_OUT_MIXER's) */
   return ok || osmos_fail(err, "a GPU call failed (the recur module's anchor)");
 }
 
