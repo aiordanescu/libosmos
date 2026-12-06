@@ -1,0 +1,103 @@
+#ifndef OSMOS_RECUR_RECUR_H
+#define OSMOS_RECUR_RECUR_H
+
+#include "osmos/err.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "osmos/mem/ledger.h"
+#include "osmos/recur/schedule.h"
+#include "osmos/recur/spec.h"
+
+/* the adapter as a build asks for it (OsmosOptions' recur_*): its path (NULL: none), the core's passes T (1: the stock
+   model, the adapter checked), LoopCD-Hidden's omega (0: off) and its reference */
+typedef struct RecurOptions
+{
+  const char *path;
+  uint32_t passes;
+  float cd;
+  bool cd_first;
+} RecurOptions;
+
+/* what the family's build holds the module's step buffers for */
+typedef struct RecurBuild
+{
+  uint32_t rows;       /* a sub-batch's rows at most (the anchors' and the entry's) */
+  uint32_t subs;       /* sub-batches a step runs each layer over (each its own anchor) */
+  uint32_t max_tokens; /* a step's rows at most (a LoRA's middle product: the shared expert runs them all) */
+  uint32_t aux;        /* floats a row of the family's state beside h that the anchor carries (DeepSeek: f_pre's hc) */
+  OsmosLedger *ledger;
+} RecurBuild;
+
+/* the run side's hooks, filled by the family (NULL: nothing to do) */
+typedef struct RecurHooks
+{
+  void *fam;
+  /* h made whole before a bridge reads it (Qwen: the pending MoE output combined; DeepSeek: none, its fusion is off
+     at edges) */
+  bool (*flush)(void *fam, char err[OSMOS_ERR]);
+} RecurHooks;
+
+/* the running sub-batch's rows: its streams h ([n][hc][d] F32) and the family's aux ([n][aux]), its index; with
+   Prompt-Split each row's flag (1: a prompt row, its bridges off; NULL: none) */
+typedef struct RecurRows
+{
+  float *h, *aux;
+  uint32_t n, sub;
+  const uint8_t *prompt_row;
+} RecurRows;
+
+/* a projection's input: F32 rows (x, row t at x + t xs) or - x NULL - mm.h's tiled f16 x16 */
+typedef struct RecurX
+{
+  const float *x;
+  uint32_t xs;
+  const void *x16;
+} RecurX;
+
+typedef struct Recur Recur;
+
+bool recur_make(const RecurOptions *o, const RecurModel *m, const RecurBuild *b, Recur **out, char err[OSMOS_ERR]);
+void recur_destroy(Recur *r);
+const RecurSchedule *recur_schedule_of(const Recur *r);
+bool recur_in(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRows *x, char err[OSMOS_ERR]);
+bool recur_out(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRows *x, char err[OSMOS_ERR]);
+bool recur_lora_on(const Recur *r, const RecurVisit *v, uint32_t site);
+bool recur_lora(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y,
+                uint32_t ys);
+uint64_t recur_identity(const Recur *r, uint64_t h);
+uint64_t recur_device_bytes(const Recur *r);
+
+#endif
+
+/*
+recur_make
+  o's adapter read (recur_spec_open, against m), checked, and - at T >= 2 - put on the GPU (F32, through b's ledger:
+  before the family's experts, which take what is left) with its step buffers and schedule: *out the module. no
+  adapter (o->path NULL, passes 0), or T = 1 (the adapter read and checked, then dropped): *out NULL, true - the family
+  runs its stock forward, nothing of the module's launched. false with why for passes without a path, T past
+  RECUR_PASSES_MAX, omega not finite, an adapter refused, or GPU memory refused.
+
+recur_destroy
+  the module and its GPU memory (the ledger's back). NULL is nothing to do.
+
+recur_schedule_of
+  the visits the family's forward iterates in place of its layers (osmos/recur/schedule.h).
+
+recur_in, recur_out
+  the running sub-batch around a visit: in before its layer's input (the entry bridge, a mixer, LoopCD), out after its
+  layer's output (the anchor and aux kept, LoopCD's reference, a pass's exit) - nothing for a visit with no flag of its
+  side. k's flush first where a bridge reads h. queued on the default stream; false with why for a GPU call refused.
+
+recur_lora_on, recur_lora
+  whether visit v adapts the site (a LoRA of v's layer, v.lora); y (row t at y + t ys) += the site's delta for x's n
+  rows - nothing for a site not adapted at v. a family's fused path past a site steps aside where recur_lora_on.
+
+recur_identity
+  h folded with the adapter's identity: its format's tag, T, LoopCD's reference and omega, the trained passes, its
+  files' bytes - a looped build's saved states are not the stock build's, nor another adapter's or T's. a family
+  folds it into its own only when it has a module (no adapter, T = 1: its identity unchanged).
+
+recur_device_bytes
+  the GPU memory the module holds (adapter and step buffers): the sizing's count.
+*/
