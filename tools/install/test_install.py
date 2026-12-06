@@ -668,16 +668,18 @@ def read_tensors(path):
 PATCH_KV = {"general.abliterated_by": "Huihui.ai", "general.encrypt_type": "xor"}  # the real patch's (no architecture)
 
 
-class Loop(unittest.TestCase):
-    """DeepSeek's R5-A loop adapter, opt-in (--loop): its checkpoint's six files fetched at the pinned commit, laid out as
-    the checkpoint's own tree under <pack>/loop/, osmos.json's loop object naming it with the checkpoint's passes and omega"""
+class Recur(unittest.TestCase):
+    """a pack's looped adapter, opt-in (--recur; DeepSeek's R5-A): its checkpoint's six files fetched at the pinned commit,
+    laid out as the checkpoint's own tree under <pack>/recur/, osmos.json's recur object naming it with the checkpoint's
+    passes and omega"""
 
     NAMES = ["loop.json", "entry.safetensors", "core/adapter_config.json", "core/adapter.safetensors",
              "coda/adapter_config.json", "coda/adapter.safetensors"]
 
     def test_real(self):
         m = manifest.load(REAL)
-        r5a = m["loops"]["r5a"]
+        r5a = m["recur"]["r5a"]
+        self.assertEqual(r5a["format"], "r5a")
         self.assertEqual((r5a["default"], sorted(r5a["checkpoints"])),
                          ("v41-000060", ["r5a-000250", "r5a-000300", "v41-000060"]))
         r5a_rev, v41_rev = "fd4a69459657a8198257ce1c171ab2e52b606562", "832ac223f41c95ecef5dd46530cb4558cb9f662e"
@@ -690,11 +692,11 @@ class Loop(unittest.TestCase):
             self.assertEqual({m["files"][f]["repo"] for f in c["files"]}, {"sliderforthewin/Looped-DeepSeek-V4.1-Flash"})
             self.assertEqual({m["files"][f]["revision"] for f in c["files"]}, {rev}, ck)
             self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
-        self.assertEqual(m["packs"]["osmos-evo-1017"]["loop"], "r5a")
-        self.assertEqual(osmos_install.needed(m, ["ud-iq1_s"], False, loop=None), osmos_install.needed(m, ["ud-iq1_s"], False))
-        ids = osmos_install.needed(m, ["osmos-evo-1017"], False, loop={})
+        self.assertEqual(m["packs"]["osmos-evo-1017"]["recur"], "r5a")
+        self.assertEqual(osmos_install.needed(m, ["ud-iq1_s"], False, recur=None), osmos_install.needed(m, ["ud-iq1_s"], False))
+        ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={})
         self.assertEqual(ids[-6:], r5a["checkpoints"]["v41-000060"]["files"])  # (the default: v41-000060, omega 0)
-        ids = osmos_install.needed(m, ["osmos-evo-1017"], False, loop={"checkpoint": "r5a-000300"})
+        ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={"checkpoint": "r5a-000300"})
         self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000300"]["files"])  # (the one before it, on request)
 
     def fixture(self, d):
@@ -713,9 +715,9 @@ class Loop(unittest.TestCase):
                 ids.append(fid)
             cks[ck] = {"root": f"checkpoints/{ck}/", "passes": passes, "cd": cd, "files": ids}
         m = {"version": 1, "rig": RIG_PIN, "files": files,
-             "loops": {"r": {"title": "t", "since": "999.0.0", "default": "c250", "checkpoints": cks}},
+             "recur": {"r": {"title": "t", "format": "r5a", "since": "999.0.0", "default": "c250", "checkpoints": cks}},
              "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [], "overlay": None,
-                             "loop": "r", "rig": ROW, "settings": {"max_context": 4096}},
+                             "recur": "r", "rig": ROW, "settings": {"max_context": 4096}},
                        "q": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [], "overlay": None,
                              "rig": dict(ROW, id="q"), "settings": {"max_context": 4096}}}}
         return have, models, manifest.check(m)
@@ -723,59 +725,60 @@ class Loop(unittest.TestCase):
     def test_laid_out(self):
         with tempfile.TemporaryDirectory() as d:
             have, models, m = self.fixture(d)
-            out = layout.lay(m, "p", models, [have], False, False, None)   # (no --loop: none)
-            self.assertNotIn("loop", layout.read_config(out))
-            self.assertFalse(os.path.exists(os.path.join(models, "p", "loop")))
-            out = layout.lay(m, "p", models, [have], False, False, None, loop={})
+            out = layout.lay(m, "p", models, [have], False, False, None)   # (no --recur: none)
+            self.assertNotIn("recur", layout.read_config(out))
+            self.assertFalse(os.path.exists(os.path.join(models, "p", "recur")))
+            out = layout.lay(m, "p", models, [have], False, False, None, recur={})
             cfg, pack = layout.read_config(out), os.path.join(models, "p")
-            self.assertEqual(cfg["loop"], {"dir": os.path.join(pack, "loop"), "passes": 2, "cd": 0.3})
+            self.assertEqual(cfg["recur"], {"path": os.path.join(pack, "recur"), "passes": 2, "cd": 0.3})
             for n in self.NAMES:
-                self.assertEqual(open(os.path.join(pack, "loop", n), "rb").read(), b"c250" + n.encode(), n)
+                self.assertEqual(open(os.path.join(pack, "recur", n), "rb").read(), b"c250" + n.encode(), n)
             out = layout.lay(m, "p", models, [have], False, False, None,   # (the full-precision checkpoint, T 3)
-                             loop={"checkpoint": "c300", "passes": 3})
-            self.assertEqual(layout.read_config(out)["loop"], {"dir": os.path.join(pack, "loop"), "passes": 3, "cd": 0})
-            self.assertEqual(open(os.path.join(pack, "loop", "loop.json"), "rb").read(), b"c300loop.json")
-            out = layout.lay(m, "p", models, [have], False, False, None, loop={"cd": 0.5})
-            self.assertEqual(layout.read_config(out)["loop"]["cd"], 0.5)
-            with self.assertRaisesRegex(layout.LayoutError, "no loop"):
-                layout.lay(m, "q", models, [have], False, False, None, loop={})
+                             recur={"checkpoint": "c300", "passes": 3})
+            self.assertEqual(layout.read_config(out)["recur"], {"path": os.path.join(pack, "recur"), "passes": 3, "cd": 0})
+            self.assertEqual(open(os.path.join(pack, "recur", "loop.json"), "rb").read(), b"c300loop.json")
+            out = layout.lay(m, "p", models, [have], False, False, None, recur={"cd": 0.5})
+            self.assertEqual(layout.read_config(out)["recur"]["cd"], 0.5)
+            with self.assertRaisesRegex(layout.LayoutError, "no recur"):
+                layout.lay(m, "q", models, [have], False, False, None, recur={})
             with self.assertRaisesRegex(layout.LayoutError, "c9"):
-                layout.lay(m, "p", models, [have], False, False, None, loop={"checkpoint": "c9"})
+                layout.lay(m, "p", models, [have], False, False, None, recur={"checkpoint": "c9"})
             with self.assertRaisesRegex(layout.LayoutError, "passes"):
-                layout.lay(m, "p", models, [have], False, False, None, loop={"passes": 9})
+                layout.lay(m, "p", models, [have], False, False, None, recur={"passes": 9})
 
     def test_asked(self):
         with tempfile.TemporaryDirectory() as d:
             _, _, m = self.fixture(d)
-            ask = lambda *argv: osmos_install.loop_ask(m, osmos_install.parser().parse_args(list(argv)))  # noqa: E731
+            ask = lambda *argv: osmos_install.recur_ask(m, osmos_install.parser().parse_args(list(argv)))  # noqa: E731
             self.assertIsNone(ask("p"))
-            self.assertEqual(ask("p", "--loop"), {"checkpoint": None, "passes": None, "cd": None})
-            self.assertEqual(ask("p", "--loop", "c300", "--loop-passes", "3", "--loop-cd", "0.25"),
+            self.assertEqual(ask("p", "--recur"), {"checkpoint": None, "passes": None, "cd": None})
+            self.assertEqual(ask("p", "--recur", "c300", "--recur-passes", "3", "--recur-cd", "0.25"),
                              {"checkpoint": "c300", "passes": 3, "cd": 0.25})
-            for argv, why in ((("p", "--loop-passes", "2"), "nothing without"), (("p", "--loop-cd", "0.3"), "nothing without"),
-                              (("q", "--loop"), "no loop"), (("p", "--loop", "c9"), "c9"),
-                              (("p", "--loop", "--rig"), "999.0.0")):  # (a release past this checkout's)
+            for argv, why in ((("p", "--recur-passes", "2"), "nothing without"), (("p", "--recur-cd", "0.3"), "nothing without"),
+                              (("q", "--recur"), "no recur"), (("p", "--recur", "c9"), "c9"),
+                              (("p", "--recur", "--rig"), "999.0.0")):  # (a release past this checkout's)
                 with self.assertRaisesRegex(SystemExit, why, msg=argv):
                     ask(*argv)
-            self.assertIsNotNone(ask("p", "--loop", "--rig", "--rig-dev"))
+            self.assertIsNotNone(ask("p", "--recur", "--rig", "--rig-dev"))
             for bad in ("0", "9", "x"):
                 with self.assertRaises(argparse.ArgumentTypeError):
-                    osmos_install.loop_passes(bad)
+                    osmos_install.recur_passes(bad)
             for bad in ("nan", "inf", "x"):
                 with self.assertRaises(argparse.ArgumentTypeError):
-                    osmos_install.loop_cd(bad)
+                    osmos_install.recur_cd(bad)
 
     def test_manifest_checks(self):
         with tempfile.TemporaryDirectory() as d:
             _, _, m = self.fixture(d)
-            for edit, why in ((lambda x: x["packs"]["p"].update(loop="nope"), "not a loop"),
-                              (lambda x: x["loops"]["r"].update(default="nope"), "default"),
-                              (lambda x: x["loops"]["r"].update(since="soon"), "since"),
-                              (lambda x: x["loops"]["r"]["checkpoints"]["c250"].update(passes=9), "passes"),
-                              (lambda x: x["loops"]["r"]["checkpoints"]["c250"].update(cd="0.3"), "cd"),
-                              (lambda x: x["loops"]["r"]["checkpoints"]["c250"].update(root="other/"), "not under"),
-                              (lambda x: x["loops"]["r"]["checkpoints"]["c250"].update(files=["nope"]), "published file"),
-                              (lambda x: x["loops"]["r"]["checkpoints"]["c250"]["files"].pop(0), "no loop.json")):
+            for edit, why in ((lambda x: x["packs"]["p"].update(recur="nope"), "not an adapter"),
+                              (lambda x: x["recur"]["r"].update(default="nope"), "default"),
+                              (lambda x: x["recur"]["r"].update(format="v3"), "format"),
+                              (lambda x: x["recur"]["r"].update(since="soon"), "since"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(passes=9), "passes"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(cd="0.3"), "cd"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(root="other/"), "not under"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(files=["nope"]), "published file"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"]["files"].pop(0), "no loop.json")):
                 bad = json.loads(json.dumps(m))
                 edit(bad)
                 with self.assertRaisesRegex(manifest.ManifestError, why):
