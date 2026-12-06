@@ -193,6 +193,31 @@ int main(void)
     rename_key(gone, optional[i]);
   }
 
+  /* DeepSeek-V4.1's 192 experts (ISTA's GGUFs omit both optional keys): read, 192 experts of 6 used, the compressed
+     vocabulary 0 (the map's), no DSpark target; more used than there are refused */
+  GgufKv *experts = kv(A "expert_count");
+  const uint64_t experts_was = experts->v.u;
+  experts->v.u = 192;
+  char gone_e[160], gone_d[160];
+  snprintf(gone_e, sizeof gone_e, "x.%s", A "engram.compressed_vocab_size");
+  snprintf(gone_d, sizeof gone_d, "x.%s", A "dspark.target_layers");
+  rename_key(A "engram.compressed_vocab_size", gone_e);
+  rename_key(A "dspark.target_layers", gone_d);
+  Geometry g192;
+  char why192[OSMOS_ERR];
+  const bool ok192 = read(&g192, why192);
+  bool geo192 = ok192 && g192.n_experts == 192 && g192.n_used == 6 && g192.engram_vocab == 0;
+  for (int l = 0; ok192 && l < g192.n_layers; l++)
+    geo192 = geo192 && !g192.dspark_target[l];
+  check(geo192, ok192 ? "192 experts, no ISTA keys: the geometry" : why192);
+  if (geo192)
+    printf("    192 experts, no ISTA keys -> n_experts 192, 6 used, the compressed vocabulary 0, no DSpark target\n");
+  rename_key(gone_e, A "engram.compressed_vocab_size");
+  rename_key(gone_d, A "dspark.target_layers");
+  experts->v.u = 4; /* fewer experts than the 6 used */
+  refused("more experts used than there are", "expert_used_count");
+  experts->v.u = experts_was;
+
   /* the scoring function where present: sqrtsoftplus only; the gating function 4 only */
   GgufKv *gate = kv(A "expert_gating_func");
   gate->v.u = 2;

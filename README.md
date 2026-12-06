@@ -54,7 +54,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | **Ultra-fast tiny helper** | `osmos1.7b` (LFM3-1.7B) | 1.9 GB · 256K | `python3 tools/install/osmos_install.py osmos1.7b --serve` |
 
 <details>
-<summary>All 17 packs, overlays, and installer flags</summary>
+<summary>All 19 packs, overlays, and installer flags</summary>
 
 | Pack | Files | Context | Pick it for |
 | --- | --- | --- | --- |
@@ -72,11 +72,13 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | `inkling-2-mini-liberated-s` | 12.15 GB (14.1 GiB resident) + 0.4 GB drafter | 1M | liberated Inkling-2-Mini (`s3bo2a10`) `Q2_0-hybrid`: faster & leaner |
 | `minicpm5` | 16.0 GB (Q8\_0, all resident) + 0.86 GB DSpark | 512K | OpenBMB MiniCPM5-15B-A2.5B (`Q8_0` + DSpark): a fast multi-stream agent model |
 | `osmos1.7b` | 1.85 GB + 0.8 MB LSA maps | 256K | small fast agent model (LFM3-1.7B, sparse long context) |
+| `gsq-rco-coder` | 72.1 GB (192 experts, all resident) + 110.6 GB IQ4_NL Engram | 1M | ISTA-DASLab DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder |
+| `gsq-rco-coder-uncensored` | 72.1 GB (192 experts, all resident) + 110.6 GB IQ4_NL Engram | 1M | Abiray Uncensored DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder (shares IQ4_NL Engram) |
 
 Useful installer flags:
 - `--have <dir>`: reuse local GGUFs you already downloaded (matched by SHA-256).
 - `--abliterated` / `--liberated`: overlay liberation or abliteration weights without modifying stock shards (Qwen4-35B-A3B-FP8 `kl2` 1.61 GiB BF16 overlay; DeepSeek & Qwen3.8 huihui-ai overlays).
-- `--npu`: enable optional XDNA 2 NPU prompt acceleration beside the GPU (`osmos-evo-1017`, `qwen38-ud-iq3_xxs`, `osmos1.7b`).
+- `--npu`: enable optional XDNA 2 NPU prompt acceleration beside the GPU (`osmos-evo-1017`, `qwen38-ud-iq3_xxs`, `osmos1.7b`, `gsq-rco-coder`, `gsq-rco-coder-uncensored`).
 - `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: install and wire a recurrent-depth ("looped") adapter (`v0.27.0`: DeepSeek-V4.1 R5-A, Qwen4-35B-A3B `titus`/`xupremix`/`loop4hc`, Qwen3.8 `titus`/`alesha`) alongside compatible drafters (DSpark / MTP).
 - `--vision`: install and wire the pack's pinned BF16 vision projector (`v0.28.0`: Qwen4-35B-A3B and Qwen3.8-Flash-Next) for native GPU multimodal `image_url` input.
 - `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) under `~/.local/share/osmos/<version>` (manage upgrades with `--upgrade`, `--rollback`, `--versions`, `--prune`).

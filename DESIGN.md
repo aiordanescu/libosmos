@@ -9696,3 +9696,37 @@ cap) and matches `mm_tokens_x16` + `vit_residual`/`vit_bias_act` bit-for-bit in 
 | `uhd_3840x2160.png` | 1M / 1,008 | `58.4 → 21.79 ms` | `514.4 → 353.9 ms` | `1.45× / 1.52×` |
 | `uhd_3840x2160.png` | 4M / 4,080 | `82.6 → 24.97 ms` | `4,183.6 → 3,036.1 ms` | `1.38× / 1.39×` |
 | `sq_2048x2048.png` | 4M / 4,096 | `15.8 → 9.34 ms` | `4,100.5 → 3,078.3 ms` | `1.33× / 1.33×` |
+
+### DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder (gsq-rco-coder, gsq-rco-coder-uncensored)
+
+Two installer packs for the DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder backbone at native **1M**
+(`1,048,576`) context: `gsq-rco-coder` (ISTA-DASLab) and `gsq-rco-coder-uncensored` (Abiray Uncensored,
+sharing the same IQ4_NL Engram).
+
+**geometry: 192 routed experts, all resident, `picks: null`.**
+- 192 routed experts with 6 active per token, `round_tokens = (192 - 1) / 6 = 31`.
+- the 72.1 GB backbone (5 shards) fits all-resident inside the ~113 GiB TTM budget, so both pack
+  manifests carry `picks: null` and omit ISTA keys.
+
+**shared Engram (`engram-iq4_nl`, stamp `[6, 6]`).**
+- one 110,595,290,816-byte (~110.6 GB) Engram file serves both packs;
+  `per_layer_token_embd.weight` is stored `IQ4_NL`.
+- `gsq-rco-coder-uncensored` reuses the Engram via a zero-copy symlink to shard 6 instead of a second
+  download; Engram-sized (>50 GB) downloads go through the resumable-HTTPS path.
+
+**quant mix: 1,043 tensors, zero engine/kernel changes.**
+- the verified mix across all 1,043 tensors is `F32` / `Q8_0` / `Q5_K` / `IQ2_XXS` / `IQ2_XS` / `IQ1_M` /
+  `BF16` / `IQ4_NL`, decoded on existing paths with zero engine/kernel changes.
+
+**Strix Halo 128 GB runtime measurements (Phase B, LXC 106 `kyojin`, ROCm 7.13 `gfx1151`, `ttm.pages_limit=28672000` / 109.375 GiB, no `/sys/firmware/acpi/platform_profile`):**
+- **minimum streamed-start (`gpu_gib: 23`):** `21.37 GiB` at `0.00 GiB` expert budget (`93.25 GiB` left free) + `0.87 GiB` 1M KV pool (`2,048` pages) = `22.24 GiB`; full auto-sized residency `77.59 GiB` (`42.01 GiB` left free).
+- **`osmos-api` smoke (`temperature=0`, `max_tokens=256`, prompt `41` tok):**
+  - `gsq-rco-coder`: ready in `29 s`, `25.7 tok/s` (`145` tok, coherent C Fibonacci).
+  - `gsq-rco-coder-uncensored`: ready in `24 s`, `44.2 tok/s` (`256` tok, coherent C Fibonacci reasoning).
+- **`decode_bench.py` (`--prompt-len 512 --decode 64 --streams 1,4 --modes plain,drafted`, `calib16k.txt` from `DESIGN.md`, `0` hash diffs across all streams and modes):**
+  - `gsq-rco-coder`: plain `20.6` (`S=1`) / `49.9` (`S=4`, `2.43x`) tok/s; drafted (`dspark-iq2xs`) `29.6` (`S=1`, `36/84` = `42.9%` acc) / `54.4` (`S=4`, `1.83x`, `98/118` = `83.1%` acc) tok/s.
+  - `gsq-rco-coder-uncensored`: plain `20.7` (`S=1`) / `50.3` (`S=4`, `2.43x`) tok/s; drafted (`dspark-iq2xs`) `31.1` (`S=1`, `35/74` = `47.3%` acc) / `54.8` (`S=4`, `1.77x`, `101/129` = `78.3%` acc) tok/s.
+  - `dspark-iq2xs` improves both single-stream (`+44%` to `+50%`) and 4-stream decode on 192 experts, so `"drafter": ["drafter-bin", "drafter-json"]` is retained on both packs.
+- **exact commands:**
+  - `./bin/osmos-api --config /root/Models/osmos/gsq-rco-coder/osmos.json --port 8091` (and `gsq-rco-coder-uncensored`)
+  - `python3 tools/serve/decode_bench.py --model <pack>/<first-shard>.gguf --dspark <pack>/dspark --prompts /root/bench/osmos-prompts --streams 1,4 --modes plain,drafted --prompt-len 512 --decode 64`
