@@ -83,6 +83,14 @@ void api_metrics(Api *a, Http *h)
   }
   prom_u64(&b, "osmos_loop_stuck_total", "Total requests flagged stuck by osmos-api loop detection.", "counter",
            a->model, m.loop_stuck);
+  if (a->recur[0]) /* the looped adapter it runs (the recur module), its passes: 1 a server */
+  {
+    char tail[64];
+    json_puts(&b, "# HELP osmos_recur_info The recurrent-depth adapter this server runs and its passes.\n"
+                  "# TYPE osmos_recur_info gauge\nosmos_recur_info{model_name=");
+    prom_label(&b, a->model), json_puts(&b, ",adapter="), prom_label(&b, a->recur);
+    snprintf(tail, sizeof tail, ",passes=\"%u\"} 1\n", a->recur_passes), json_puts(&b, tail);
+  }
   if (b.oom)
     http_error(h, 500, "out of memory");
   else

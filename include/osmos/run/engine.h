@@ -65,14 +65,14 @@ typedef struct OsmosOptions
                    measured slower): each family's f16 / F32 path at every step. OSMOS_Q8=0 the engine-wide switch */
   uint32_t kv_tokens; /* total tokens in the shared GPU KV cache pool across all sequences (0: max_ctx; osmos-serve's auto: max(max_ctx, lanes * KV_PAGE_TOKENS)) */
   uint64_t kv_bytes;  /* optional shared GPU KV pool cap in bytes (0: unset; mutually exclusive with kv_tokens) */
-  /* DeepSeek-V4.1-Flash-1017's R5-A recurrent-depth loop (osmos-serve's --loop, --loop-passes, --loop-cd,
-     --loop-cd-ref; the others refuse it): the adapter's directory (NULL: none), the core's passes T (1: the stock
-     model, the adapter checked), LoopCD-Hidden's omega (0: off) and its reference (false: the pass before the last,
-     true: the first) */
-  const char *loop;
-  uint32_t loop_passes;
-  float loop_cd;
-  bool loop_cd_first;
+  /* a recurrent-depth ("looped") adapter (osmos/recur/recur.h; osmos-serve's --recur, --recur-passes, --recur-cd,
+     --recur-cd-ref): its path (NULL: none), the core's passes T (1: the stock model, the adapter checked),
+     LoopCD-Hidden's omega (0: off) and its reference (false: the pass before the last, true: the first). DeepSeek-V4.1
+     takes it (R5-A); the other families refuse it */
+  const char *recur;
+  uint32_t recur_passes;
+  float recur_cd;
+  bool recur_cd_first;
 } OsmosOptions;
 
 /* the NPU's default shares: each model's best measured */
