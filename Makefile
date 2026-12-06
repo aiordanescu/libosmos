@@ -83,6 +83,14 @@ $(OBJ_DIR)/cpu/%.o: override CFLAGS += -ffp-contract=off -mavx2 -mfma -mf16c -I$
 # test_cpu_q8's and test_cpu_lane's replays of lane.h's contract: their products each rounded, as the kernels'
 $(BIN_DIR)/test_cpu_q8: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
 $(BIN_DIR)/test_cpu_lane: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
+# the loop's CPU reference (src/recur/ref*.c): the bridge kernels' sums repeated bit for bit - no contraction but the
+# fmaf it writes, the kernels' shared headers (recur_math.h, lane.h). RECUR_BREAK=1 builds the loop's kernels and its
+# reference deliberately wrong (RECUR_BREAK_FOR_TEST): their parity tests must fail (into another OBJ_DIR/BIN_DIR/LIB_DIR)
+ifeq ($(RECUR_BREAK),1)
+RECUR_DEFS := -DRECUR_BREAK_FOR_TEST
+endif
+$(OBJ_DIR)/recur/%.o: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR) $(RECUR_DEFS)
+$(OBJ_DIR)/kernels/recur_%.o: KERNEL_DEFS := $(RECUR_DEFS)
 # test_qtype: the lane contract's ids (lane.h)
 $(BIN_DIR)/test_qtype: override CFLAGS += -I$(KERNEL_DIR)
 
@@ -91,7 +99,7 @@ $(HIP_OBJS): CFLAGS += -I$(ROCM)/include -D__HIP_PLATFORM_AMD__ -Isrc/run -I$(KE
 
 $(OBJ_DIR)/kernels/%.o: $(KERNEL_DIR)/%.hip
 	@mkdir -p $(dir $@)
-	$(HIPCC) -O2 -ffp-contract=off -Wall -Werror $(DEPFLAGS) -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) -c $< -o $@
+	$(HIPCC) -O2 -ffp-contract=off -Wall -Werror $(DEPFLAGS) $(KERNEL_DEFS) -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) -c $< -o $@
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 	@mkdir -p $(dir $@)
