@@ -6,7 +6,7 @@
                      [--stream-ngram] [--kv-q8] [--no-int8] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text>]
                      [--profile] [--rope-stages <from:factor,...>] [--npu <dir> [--npu-share S]] [--stats]
                      [--no-fit-hint] [--draft-max N] [--keep N]
-                     [--loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]]
+                     [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]]
                      [--no-slots | --slot-cap N --slot-dir <dir> --slot-gb GB --slot-min N --slot-ram-gb GB
                       --slot-days D] [--serve]
      osmos-serve --version
@@ -38,11 +38,11 @@
    malformed, or another family's, refused).
    --draft-max: a lane's most drafts a round (0, the default: its drafter's block) - the verify's rows a lane; the
    drafter's block drafted whole either way, the answer's bits the same.
-   --loop, --loop-passes: DeepSeek-V4.1-Flash-1017's R5-A recurrent-depth adapter (a Looped-DeepSeek-V4.1-Flash
-   directory, or one of its checkpoints/) and the core's passes T (1 .. 8; 1: the stock model's bits, the adapter
-   checked) - together; --loop-cd: LoopCD-Hidden's omega (0, the default: off), --loop-cd-ref its reference, prev
-   (s_{T-2}, the default) or first (s_0). OsmosOptions' loop: DeepSeek's alone, the others refuse it (DESIGN.md,
-   "the R5-A loop").
+   --recur, --recur-passes: a recurrent-depth ("looped") adapter (the recur module: an R5-A directory such as a
+   Looped-DeepSeek-V4.1-Flash checkpoint) and the core's passes T (1 .. 8; 1: the stock model's bits, the adapter
+   checked) - together; --recur-cd: LoopCD-Hidden's omega (0, the default: off), --recur-cd-ref its reference, prev
+   (s_{T-2}, the default) or first (s_0). OsmosOptions' recur: DeepSeek-V4.1's family takes it, the others refuse it
+   (DESIGN.md, "the recur module").
    --budget: GiB of experts and dense weights in GPU memory, or auto (the default): sized to this GPU (build.c).
    --fill: GiB of the system's RAM kept free - 8 by default (FIT_RAM_FREE: room for an editor, a browser, language
    servers and the agent harness beside the model), 0 or more: auto's sizing fills past it, and saved conversations'
@@ -84,7 +84,7 @@ static const char kUsage[] =
     "       [--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8]\n"
     "       [--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text|#id>]\n"
     "       [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F]\n"
-    "       [--keep N] [--loop <dir> --loop-passes T [--loop-cd omega] [--loop-cd-ref prev|first]]\n"
+    "       [--keep N] [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]]\n"
     "       [--no-slots | --slot-dir <dir> --slot-cap N --slot-gb GB --slot-ram-gb GB --slot-min N --slot-days D]\n"
     "       [--stats] [--serve] [--version] [--help]\n";
 
@@ -248,12 +248,12 @@ static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOption
                            (uint64_t)o->stream_ngram, (uint64_t)o->kv_q8, (uint64_t)o->profile, (uint64_t)o->no_int8,
                            o->keep};
   h = hint_mix(h, nums, sizeof nums);
-  if (o->loop) /* the loop's adapter is GPU memory beside the build's (no loop: the hint's name as before) */
+  if (o->recur) /* a looped adapter is GPU memory beside the build's (none: the hint's name as before) */
   {
     uint32_t cd_bits = 0;
-    memcpy(&cd_bits, &o->loop_cd, sizeof cd_bits);
-    const uint64_t loop_nums[] = {o->loop_passes, cd_bits, (uint64_t)o->loop_cd_first};
-    h = hint_mix(hint_str(h, o->loop), loop_nums, sizeof loop_nums);
+    memcpy(&cd_bits, &o->recur_cd, sizeof cd_bits);
+    const uint64_t recur_nums[] = {o->recur_passes, cd_bits, (uint64_t)o->recur_cd_first};
+    h = hint_mix(hint_str(h, o->recur), recur_nums, sizeof recur_nums);
   }
   const char *slash = strrchr(files->model, '/');
   snprintf(sv->fit_hint, sizeof sv->fit_hint, "%.*s/.osmos-fit-%016llx", slash ? (int)(slash - files->model) : 1,
@@ -270,7 +270,7 @@ int main(int argc, char **argv)
   const char *kv_tok_arg = NULL, *kv_gb_arg = NULL, *eos_arg = NULL, *answer_after = NULL;
   const char *npu_arg = NULL, *share_arg = NULL, *rope_stages = NULL;
   const char *draft_max_arg = NULL, *draft_cum_arg = NULL;
-  const char *loop = NULL, *loop_passes_arg = NULL, *loop_cd_arg = NULL, *cd_ref = NULL;
+  const char *recur = NULL, *recur_passes_arg = NULL, *recur_cd_arg = NULL, *cd_ref = NULL;
   const char *slot_dir = NULL, *slot_cap_arg = NULL, *slot_gb_arg = NULL, *slot_ram_arg = NULL, *slot_min_arg = NULL,
              *slot_days_arg = NULL, *keep_arg = NULL;
   for (int i = 1; i < argc; i++)
@@ -304,8 +304,8 @@ int main(int argc, char **argv)
              !strcmp(a, "--kv-tokens") || !strcmp(a, "--kv-gb") || !strcmp(a, "--eos") ||
              !strcmp(a, "--answer-after") || !strcmp(a, "--npu") || !strcmp(a, "--npu-share") ||
              !strcmp(a, "--rope-stages") || !strcmp(a, "--draft-max") || !strcmp(a, "--draft-cum") ||
-             !strcmp(a, "--loop") || !strcmp(a, "--loop-passes") || !strcmp(a, "--loop-cd") ||
-             !strcmp(a, "--loop-cd-ref") ||
+             !strcmp(a, "--recur") || !strcmp(a, "--recur-passes") || !strcmp(a, "--recur-cd") ||
+             !strcmp(a, "--recur-cd-ref") ||
              !strcmp(a, "--slot-dir") || !strcmp(a, "--slot-cap") || !strcmp(a, "--slot-gb") ||
              !strcmp(a, "--slot-ram-gb") || !strcmp(a, "--slot-min") || !strcmp(a, "--slot-days") ||
              !strcmp(a, "--keep"))
@@ -337,10 +337,10 @@ int main(int argc, char **argv)
       else if (!strcmp(a, "--rope-stages")) rope_stages = v;
       else if (!strcmp(a, "--draft-max")) draft_max_arg = v;
       else if (!strcmp(a, "--draft-cum")) draft_cum_arg = v;
-      else if (!strcmp(a, "--loop")) loop = v;
-      else if (!strcmp(a, "--loop-passes")) loop_passes_arg = v;
-      else if (!strcmp(a, "--loop-cd")) loop_cd_arg = v;
-      else if (!strcmp(a, "--loop-cd-ref")) cd_ref = v;
+      else if (!strcmp(a, "--recur")) recur = v;
+      else if (!strcmp(a, "--recur-passes")) recur_passes_arg = v;
+      else if (!strcmp(a, "--recur-cd")) recur_cd_arg = v;
+      else if (!strcmp(a, "--recur-cd-ref")) cd_ref = v;
       else if (!strcmp(a, "--slot-dir")) slot_dir = v;
       else if (!strcmp(a, "--slot-cap")) slot_cap_arg = v;
       else if (!strcmp(a, "--slot-gb")) slot_gb_arg = v;
@@ -383,19 +383,19 @@ int main(int argc, char **argv)
     return die("--keep takes a whole count of experts a layer, 1 or more");
   if (keep && !picks)
     return die("--keep needs --picks: the experts ranked by their picks (a pack's osmos-picks.bin)");
-  /* the R5-A loop: its directory and passes together, LoopCD's knobs only with them (their ranges the engine's) */
-  uint32_t loop_passes = 0;
-  double loop_cd = 0;
-  if (!parse_u32(loop_passes_arg, 0, 1, UINT32_MAX, &loop_passes))
-    return die("--loop-passes takes a whole count of the core's passes, 1 or more");
-  if (!parse_num(loop_cd_arg, 0, -FLT_MAX, FLT_MAX, &loop_cd))
-    return die("--loop-cd takes LoopCD-Hidden's omega, a number (0: off)");
-  if (!loop != !loop_passes)
-    return die("--loop and --loop-passes go together: the adapter's directory and the core's passes");
-  if (!loop && (loop_cd_arg || cd_ref))
-    return die("--loop-cd and --loop-cd-ref are nothing without --loop");
+  /* a looped adapter: its path and passes together, LoopCD's knobs only with them (their ranges the engine's) */
+  uint32_t recur_passes = 0;
+  double recur_cd = 0;
+  if (!parse_u32(recur_passes_arg, 0, 1, UINT32_MAX, &recur_passes))
+    return die("--recur-passes takes a whole count of the core's passes, 1 or more");
+  if (!parse_num(recur_cd_arg, 0, -FLT_MAX, FLT_MAX, &recur_cd))
+    return die("--recur-cd takes LoopCD-Hidden's omega, a number (0: off)");
+  if (!recur != !recur_passes)
+    return die("--recur and --recur-passes go together: the adapter's path and the core's passes");
+  if (!recur && (recur_cd_arg || cd_ref))
+    return die("--recur-cd and --recur-cd-ref are nothing without --recur");
   if (cd_ref && strcmp(cd_ref, "prev") && strcmp(cd_ref, "first"))
-    return die("--loop-cd-ref takes prev or first");
+    return die("--recur-cd-ref takes prev or first");
   sv.draft_max = (uint32_t)draft_max;
   sv.draft_cum = (float)draft_cum;
   double budget = 0; /* 0: sized to this GPU (build.c) */
@@ -476,10 +476,10 @@ int main(int argc, char **argv)
                           .kv_tokens = kv_gb > 0 ? 0u : (kv_tok ? kv_tok : auto_kv),
                           .kv_bytes = kv_gb > 0 ? (uint64_t)(kv_gb * (double)(1ull << 30)) : 0u,
                           .keep = keep == fx.experts ? 0u : keep,
-                          .loop = loop,
-                          .loop_passes = loop_passes,
-                          .loop_cd = (float)loop_cd,
-                          .loop_cd_first = cd_ref && !strcmp(cd_ref, "first")};
+                          .recur = recur,
+                          .recur_passes = recur_passes,
+                          .recur_cd = (float)recur_cd,
+                          .recur_cd_first = cd_ref && !strcmp(cd_ref, "first")};
   if (!no_fit_hint)
     fit_hint_path(&sv, &files, &o, lanes);
   conv = calloc((size_t)lanes, sizeof *conv);

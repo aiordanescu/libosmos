@@ -42,7 +42,7 @@ enum
   OSMOS_TAKES_PROFILE = 1u << 7,
   OSMOS_TAKES_ROPE_STAGES = 1u << 8,
   OSMOS_TAKES_KEEP = 1u << 9,
-  OSMOS_TAKES_LOOP = 1u << 10,
+  OSMOS_TAKES_RECUR = 1u << 10,
 };
 
 typedef struct OsmosFamily

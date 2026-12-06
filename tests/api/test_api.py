@@ -1469,26 +1469,37 @@ class Npu(Served, unittest.TestCase):
         self.refused({"npu_share": 0.15}, "npu_share")
 
 
-class Loop(Served, unittest.TestCase):
-    """osmos.json's loop (DeepSeek-V4.1's R5-A adapter): osmos-serve's --loop, --loop-passes, --loop-cd and
-    --loop-cd-ref; dir and passes needed, cd a number (0: not passed), cd_ref prev or first, another key refused"""
-    settings = {"loop": {"dir": "/models/looped-dsv41/checkpoints/r5a-000250", "passes": 2, "cd": 0.3,
-                         "cd_ref": "first"}}
+class Recur(Served, unittest.TestCase):
+    """osmos.json's recur (a looped adapter, the recur module): osmos-serve's --recur, --recur-passes, --recur-cd and
+    --recur-cd-ref; path and passes needed, cd a number (0: not passed), cd_ref prev or first, another key refused;
+    GET /v1/models says the adapter and its passes, /metrics osmos_recur_info"""
+    settings = {"recur": {"path": "/models/looped-dsv41/checkpoints/v41-000060/", "passes": 2, "cd": 0.3,
+                          "cd_ref": "first"}}
 
     def test_0_passed_on(self):
         self.ready()
         argv = self.log()[0].split()
-        self.assertEqual(argv[argv.index("--loop") + 1], "/models/looped-dsv41/checkpoints/r5a-000250")
-        self.assertEqual(argv[argv.index("--loop-passes") + 1], "2")
-        self.assertEqual(float(argv[argv.index("--loop-cd") + 1]), 0.3)
-        self.assertEqual(argv[argv.index("--loop-cd-ref") + 1], "first")
+        self.assertEqual(argv[argv.index("--recur") + 1], "/models/looped-dsv41/checkpoints/v41-000060/")
+        self.assertEqual(argv[argv.index("--recur-passes") + 1], "2")
+        self.assertEqual(float(argv[argv.index("--recur-cd") + 1]), 0.3)
+        self.assertEqual(argv[argv.index("--recur-cd-ref") + 1], "first")
+        self.assertNotIn("--loop", argv)
 
     def test_1_refused(self):
-        for bad in ({"passes": 2}, {"dir": "/x"}, {"dir": "/x", "passes": 0}, {"dir": "/x", "passes": "2"},
-                    {"dir": "/x", "passes": 2, "cd": "0.3"}, {"dir": "/x", "passes": 2, "cd_ref": "last"},
-                    {"dir": "/x", "passes": 2, "depth": 3}):
-            Npu.refused(self, {"loop": bad}, "loop")
-        Npu.refused(self, {"loop": "/x"}, "loop")
+        for bad in ({"passes": 2}, {"path": "/x"}, {"path": "/x", "passes": 0}, {"path": "/x", "passes": "2"},
+                    {"path": "/x", "passes": 2, "cd": "0.3"}, {"path": "/x", "passes": 2, "cd_ref": "last"},
+                    {"path": "/x", "passes": 2, "depth": 3}, {"dir": "/x", "passes": 2}):
+            Npu.refused(self, {"recur": bad}, "recur")
+        Npu.refused(self, {"recur": "/x"}, "recur")
+        Npu.refused(self, {"loop": {"dir": "/x", "passes": 2}}, "loop")  # (#93's name, never released: unknown)
+
+    def test_2_models_and_metrics(self):
+        self.ready()
+        osmos = json.loads(self.get("/v1/models")[1])["data"][0]["osmos"]
+        self.assertEqual(osmos["recur"], {"adapter": "v41-000060", "passes": 2})
+        body = self.get("/metrics")[1].decode()
+        self.assertIn('osmos_recur_info{model_name="osmos-test",adapter="v41-000060",passes="2"} 1', body)
+        self.assertIn("# TYPE osmos_recur_info gauge", body)
 
 
 class FillZero(Fill):

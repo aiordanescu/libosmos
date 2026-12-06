@@ -70,14 +70,14 @@ typedef struct OsmosOptions
   uint64_t kv_bytes;  /* optional shared GPU KV pool cap in bytes (0: unset; mutually exclusive with kv_tokens) */
   uint32_t keep;      /* a pruned build (below: "keep"): each layer's keep most-picked experts, the router's alone and
                          the only ones read; 0 every expert (osmos-serve's --keep, osmos.json's keep) */
-  /* DeepSeek-V4.1-Flash-1017's R5-A recurrent-depth loop (osmos-serve's --loop, --loop-passes, --loop-cd,
-     --loop-cd-ref; the others refuse it): the adapter's directory (NULL: none), the core's passes T (1: the stock
-     model, the adapter checked), LoopCD-Hidden's omega (0: off) and its reference (false: the pass before the last,
-     true: the first) */
-  const char *loop;
-  uint32_t loop_passes;
-  float loop_cd;
-  bool loop_cd_first;
+  /* a recurrent-depth ("looped") adapter (osmos/recur/recur.h; osmos-serve's --recur, --recur-passes, --recur-cd,
+     --recur-cd-ref): its path (NULL: none), the core's passes T (1: the stock model, the adapter checked),
+     LoopCD-Hidden's omega (0: off) and its reference (false: the pass before the last, true: the first). DeepSeek-V4.1
+     takes it (R5-A); the other families refuse it */
+  const char *recur;
+  uint32_t recur_passes;
+  float recur_cd;
+  bool recur_cd_first;
 } OsmosOptions;
 
 /*

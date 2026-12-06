@@ -142,7 +142,7 @@ std::string long_text() {  // ~6K tokens: numbered sections, then a question ove
 // the adapter's options (the build's names for them)
 void set_adapter(OsmosOptions& o, const Cfg& g, const char* dir) {
   if (!g.passes) return;
-  o.loop = dir, o.loop_passes = g.passes, o.loop_cd = g.cd, o.loop_cd_first = g.first;
+  o.recur = dir, o.recur_passes = g.passes, o.recur_cd = g.cd, o.recur_cd_first = g.first;
 }
 
 }  // namespace

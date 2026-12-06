@@ -385,6 +385,17 @@ int main(int argc, char **argv)
   }
   snprintf(api.model, sizeof api.model, "osmos-%s", c.pack);
   snprintf(api.pack, sizeof api.pack, "%s", c.pack);
+  if (c.recur[0]) /* (the adapter's name: its path's last part, a trailing slash aside) */
+  {
+    size_t n = strlen(c.recur);
+    while (n > 1 && c.recur[n - 1] == '/')
+      n--;
+    size_t at = n;
+    while (at && c.recur[at - 1] != '/')
+      at--;
+    snprintf(api.recur, sizeof api.recur, "%.*s", (int)(n - at), c.recur + at);
+    api.recur_passes = c.recur_passes;
+  }
   api_models_read(&api, c.model, c.engram, c.overlay);
   osmos_clear(err);
   Gguf *g = gguf_header(c.model, err); /* the tokenizer and the family alone: osmos-serve opens the model */

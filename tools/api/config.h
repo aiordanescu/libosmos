@@ -41,12 +41,12 @@ typedef struct Config
   char slot_dir[PATH_MAX];
   double slot_cap, slot_gb, slot_ram_gb, slot_min, slot_days;
   bool stats; /* osmos-serve's --stats (the engine's counters at its end: a bench's) */
-  /* osmos-serve's --loop, --loop-passes, --loop-cd, --loop-cd-ref (the loop object: DeepSeek-V4.1's R5-A adapter):
-     loop "" none */
-  char loop[PATH_MAX];
-  unsigned loop_passes;
-  double loop_cd;
-  bool loop_cd_first;
+  /* osmos-serve's --recur, --recur-passes, --recur-cd, --recur-cd-ref (the recur object: a looped adapter): recur ""
+     none */
+  char recur[PATH_MAX];
+  unsigned recur_passes;
+  double recur_cd;
+  bool recur_cd_first;
   char num[16][32]; /* config_argv's numbers as text */
   char eng[PATH_MAX];
 } Config;
