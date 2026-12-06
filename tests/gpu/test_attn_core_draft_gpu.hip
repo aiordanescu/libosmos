@@ -187,6 +187,68 @@ static void paged() {
   }
 }
 
+// DSpark's GQA-16 f16 ring (attn_df16) over many lanes with the f16 side output: a block of 9 over 13 lanes is 117
+// queries, the x16 padded to 128 rows - the merges' batch (64) fills on a pad row, so the last launch holds pads alone
+// (0.25.2 launched its parts with an empty grid there: refused). each lane's out the bits of its own run, the pads 0
+static void df16_x16_pads() {
+  const uint32_t H = 32, KH = 2, B = 9, lanes = 13, ring = 4096, row = KH * kD, qc = H * kD;
+  const uint32_t rows16 = (lanes * B + 15) / 16 * 16;
+  AttnCoreDesc d{};
+  d.heads = H, d.kv_heads = KH, d.dk = d.dv = kD, d.k_rows = d.v_rows = ATTN_ROWS_F16;
+  d.window = ring, d.slots = ring, d.scaling = 1.0f / std::sqrt((float) kD), d.term = ATTN_TERM_NONE;
+  d.sink = ATTN_SINK_NONE, d.gate = ATTN_GATE_NONE, d.block = ATTN_BLOCK_DRAFT, d.max_tokens = B;
+  d.max_keys = ring + B;
+  const std::vector<float> kr = rnd((size_t) ring * row, 1.0f), vr = rnd((size_t) ring * row, 1.0f);
+  std::vector<_Float16> k16(kr.size()), v16(vr.size());
+  for (size_t i = 0; i < kr.size(); i++) k16[i] = (_Float16) kr[i], v16[i] = (_Float16) vr[i];
+  uint16_t *dkr = dev<uint16_t>(k16.size()), *dvr = dev<uint16_t>(v16.size());
+  HIP_OK(hipMemcpy(dkr, k16.data(), k16.size() * 2, hipMemcpyHostToDevice));
+  HIP_OK(hipMemcpy(dvr, v16.data(), v16.size() * 2, hipMemcpyHostToDevice));
+  const uint64_t sb = attn_core_scratch(&d);
+  void* scratch = dev<uint8_t>(sb);
+  char err[OSMOS_ERR] = "";
+  AttnCore* core = attn_core_create(&d, scratch, sb, err);
+  check(core != nullptr, std::string("DSpark f16 ring core: ") + err);
+  const size_t ob = (size_t) B * qc * 4, xb = (size_t) rows16 * qc * 2;
+  _Float16* x16 = dev<_Float16>((size_t) rows16 * qc);
+  int32_t* ovf = dev<int32_t>(1);
+  HIP_OK(hipMemset(x16, 0x7f, xb));
+  HIP_OK(hipMemset(ovf, 0, 4));
+  std::vector<AttnStep> st(lanes);
+  std::vector<float*> outs(lanes), refs(lanes);
+  std::vector<void*> owned;
+  for (uint32_t s = 0; s < lanes; s++) {
+    float *q = up(rnd((size_t) B * qc, 1.0f)), *kb = up(rnd((size_t) B * row, 1.0f)), *vb = up(rnd((size_t) B * row, 1.0f));
+    outs[s] = dev<float>((size_t) B * qc), refs[s] = dev<float>((size_t) B * qc);
+    owned.insert(owned.end(), {(void*) q, (void*) kb, (void*) vb, (void*) outs[s], (void*) refs[s]});
+    AttnStep& a = st[s];
+    a = AttnStep{};
+    a.q = q, a.n_tok = B, a.pos0 = 200 + 3 * s, a.out = refs[s];
+    a.keys.k = dkr, a.keys.v = dvr, a.keys.key0 = a.pos0 - 150, a.keys.own_k = kb, a.keys.own_v = vb;
+  }
+  bool ok_ref = core != nullptr;
+  for (uint32_t s = 0; ok_ref && s < lanes; s++) ok_ref = attn_core_run(core, &st[s], nullptr);
+  for (uint32_t s = 0; s < lanes; s++) {
+    st[s].out = outs[s], st[s].x16 = x16, st[s].overflow = ovf, st[s].x16_row0 = s * B;
+    HIP_OK(hipMemset(outs[s], 0x7f, ob));
+  }
+  const bool ok = core && attn_core_run_many(core, st.data(), lanes, nullptr);
+  HIP_OK(hipDeviceSynchronize());
+  check(ok_ref && ok, "DSpark f16 ring: 13 lanes of 9 with x16 (the last merge launch pads alone) runs");
+  bool eq = ok_ref && ok;
+  for (uint32_t s = 0; eq && s < lanes; s++) eq = same(down(refs[s], ob), down(outs[s], ob));
+  check(eq, "DSpark f16 ring: each lane's out its own run's bits among 13");
+  // the pad rows' values are zero wherever mm_x16 tiles them: every f16 of rows past 117 in the tiled layout - check
+  // the whole buffer holds no 0x7f7f filler (every row 0 .. 127 written)
+  const std::vector<uint8_t> xh = down(x16, xb);
+  bool filled = ok;
+  for (size_t i = 0; filled && i + 1 < xh.size(); i += 2) filled = !(xh[i] == 0x7f && xh[i + 1] == 0x7f);
+  check(filled, "DSpark f16 ring: the x16's 128 rows all written (11 pad rows)");
+  attn_core_destroy(core);
+  for (void* p : owned) (void) hipFree(p);
+  for (void* p : {(void*) dkr, (void*) dvr, scratch, (void*) x16, (void*) ovf}) (void) hipFree(p);
+}
+
 int main() {
   // the MTP's (its test's): every context position in one span and past many, a local layer's window over a wrapping ring
   for (const Case& c : {Case{700, 0, 1024, 0}, Case{20000, 37, 20480, 0}, Case{3000, 1960, 1040, 1031}}) {
@@ -202,6 +264,7 @@ int main() {
   }
   refusals();
   paged();
+  df16_x16_pads();
   std::printf("attn_core draft: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

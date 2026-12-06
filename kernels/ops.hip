@@ -1235,9 +1235,11 @@ extern "C" bool ops_embed(uint32_t type, const void* table, uint32_t dim, const 
 // rms_kernel's sums on the new h into xn. a thread's values (i = its index + kThreads j) held in registers between the
 // halves: each read once, each written once
 constexpr uint32_t kRmsAddRegs = 24;  // a row's values a thread at most: 6,144 wide
-template <bool X16>
+static_assert(kRmsAddRegs * kThreads == OPS_RMS_ADD_MAX_DIM, "ops.h's widest row the kernel's");
+template <bool X16, bool Q8 = false>
 __global__ void rms_add_rms_kernel(float* h, float* y, const float* w_post, const float* w_next, float eps, uint32_t n,
-                                   uint32_t rows, float* xn, _Float16* x16, int32_t* overflow) {
+                                   uint32_t rows, float* xn, _Float16* x16, int32_t* overflow, int8_t* xq,
+                                   float* xqd) {
   if constexpr (X16) {
     if (blockIdx.x >= rows) {
       for (uint32_t i = threadIdx.x; i < n; i += kThreads) mm::x16_put(x16, blockIdx.x, i, n, 0.0f, overflow);
@@ -1277,6 +1279,14 @@ __global__ void rms_add_rms_kernel(float* h, float* y, const float* w_post, cons
       const float nv = (hv[j] * r2) * w_next[i];
       if (xr) xr[i] = nv;
       if constexpr (X16) mm::x16_put(x16, blockIdx.x, i, n, nv, overflow);
+      if constexpr (Q8) {
+        // n % 32 == 0 and kThreads == 256 (8 waves of 32): every wave holds one contiguous 32-value q8_round block
+        float a = fabsf(nv);
+        for (int o = LANE_Q8_VALUES / 2; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor(a, o, LANE_Q8_VALUES));
+        xq[(uint64_t) blockIdx.x * n + i] = (int8_t) lane_q8_round(nv, lane_q8_inv(a));
+        if ((threadIdx.x & (LANE_Q8_VALUES - 1)) == 0)
+          xqd[(uint64_t) blockIdx.x * (n / LANE_Q8_VALUES) + (i / LANE_Q8_VALUES)] = lane_q8_scale(a);
+      }
     }
   }
 }
@@ -1284,8 +1294,8 @@ __global__ void rms_add_rms_kernel(float* h, float* y, const float* w_post, cons
 extern "C" bool ops_rms_add_rms(float* h, float* y, const float* w_post, const float* w_next, float eps, uint32_t dim,
                                 uint32_t rows, float* xn, void* stream) {
   if (!h || !y || (w_next && !xn) || !dim || !rows || dim > kRmsAddRegs * kThreads) return false;
-  rms_add_rms_kernel<false><<<rows, kThreads, 0, st(stream)>>>(h, y, w_post, w_next, eps, dim, rows, xn, nullptr,
-                                                               nullptr);
+  rms_add_rms_kernel<false, false><<<rows, kThreads, 0, st(stream)>>>(h, y, w_post, w_next, eps, dim, rows, xn, nullptr,
+                                                                      nullptr, nullptr, nullptr);
   return ok();
 }
 
@@ -1296,8 +1306,18 @@ extern "C" bool ops_rms_add_rms_x16(float* h, float* y, const float* w_post, con
   if (!x16) return ops_rms_add_rms(h, y, w_post, w_next, eps, dim, rows, xn, stream);
   if (!w_next || !overflow || dim % mm::kTile || rows > MM_X16_ROWS_MAX) return false;
   const uint32_t trows = (rows + mm::kTile - 1) / mm::kTile * mm::kTile;
-  rms_add_rms_kernel<true><<<trows, kThreads, 0, st(stream)>>>(h, y, w_post, w_next, eps, dim, rows, xn,
-                                                               (_Float16*) x16, overflow);
+  rms_add_rms_kernel<true, false><<<trows, kThreads, 0, st(stream)>>>(h, y, w_post, w_next, eps, dim, rows, xn,
+                                                                      (_Float16*) x16, overflow, nullptr, nullptr);
+  return ok();
+}
+
+extern "C" bool ops_rms_add_rms_q8(float* h, float* y, const float* w_post, const float* w_next, float eps,
+                                   uint32_t dim, uint32_t rows, float* xn, int8_t* xq, float* xqd, void* stream) {
+  if (!h || !y || !dim || !rows || dim > kRmsAddRegs * kThreads) return false;
+  if (!xq || !xqd) return ops_rms_add_rms(h, y, w_post, w_next, eps, dim, rows, xn, stream);
+  if (!w_next || dim % LANE_Q8_VALUES) return false;
+  rms_add_rms_kernel<false, true><<<rows, kThreads, 0, st(stream)>>>(h, y, w_post, w_next, eps, dim, rows, xn, nullptr,
+                                                                     nullptr, xq, xqd);
   return ok();
 }
 

@@ -64,6 +64,11 @@ typedef struct DfHost
   bool (*after_sync)(void *ctx, char *err);               /* checked after it (an overflow's), or NULL */
   uint32_t (*type)(void *ctx, const GgufTensor *t);       /* a drafter tensor's type as held (a copy's: MiniCPM5's
                                                              Q8_0), or NULL: the file's */
+  void *x16;                                              /* caller's shared f16 activation buffer (mm), or NULL */
+  int32_t *overflow;                                      /* caller's f16 overflow flag paired with x16, or NULL */
+  bool (*mat_n)(void *ctx, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
+                uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready);
+  bool (*head_ready)(void *ctx, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready);
 } DfHost;
 
 /* a sequence's drafter rings: each layer's keys and values (ring rows, position p at p % ring) */
@@ -98,6 +103,13 @@ bool df_rings_alloc(GpuBufs *bufs, OsmosLedger *l, const Q4xDflashGeometry *dg, 
 void df_rings_free(OsmosLedger *l, float **dk, float **dv);
 bool df_seed_bounds_ok(uint64_t step_id, uint64_t f_steps, uint32_t step_n, int32_t step_pos0, int32_t pos,
                        int32_t from, int32_t to, char *err);
+
+/* DSpark GQA-16 HD=128 rings store f16 directly (fa_df16 casts every ring element to f16 on load: 0-ULP identical) */
+static inline bool df_ring_f16(const Q4xDflashGeometry *g)
+{
+  return g && g->confidence && !g->conv_group && g->head_dim == 128 && g->n_kv_heads > 0 &&
+         g->n_heads / g->n_kv_heads == 16;
+}
 
 static inline uint32_t df_ring_size(uint32_t window, uint32_t margin, uint32_t max_ctx)
 {

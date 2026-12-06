@@ -70,7 +70,46 @@ static bool h_embed(void *c, const int32_t *tok, uint32_t n, float *h)
   return ops_embed(f->w->embed->type, mc5_dev(f, f->w->embed), (uint32_t)f->w->geo.n_embd, tok, n, 1, h, f->st);
 }
 
-static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logits)
+static bool h_mat_n(void *c, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
+                    uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready)
+{
+  Mc5Forward *f = ((Mc5DfCtx *)c)->f;
+  if (k == 1)
+  {
+    const uint32_t type = h_type(c, t[0]);
+    if (df_mm_takes(c, type, rows[0], cols))
+      return mm_tokens(type, ddev(f, t[0]), rows[0], y[0], ys[0], NULL, 0, NULL, 0, cols, x, xs, n, f->x16,
+                       f->df_overflow, ready, f->st);
+    return mv_strided(type, ddev(f, t[0]), rows[0], cols, x, xs, n, y[0], ys[0], f->st);
+  }
+  if (k == 2)
+  {
+    const uint32_t type = h_type(c, t[0]);
+    if (h_type(c, t[1]) == type && df_mm_takes(c, type, rows[0], cols) && df_mm_takes(c, type, rows[1], cols))
+      return mm_tokens(type, ddev(f, t[0]), rows[0], y[0], ys[0], ddev(f, t[1]), rows[1], y[1], ys[1], cols, x, xs, n,
+                       f->x16, f->df_overflow, ready, f->st);
+    return h_mat(c, t[0], rows[0], cols, x, xs, n, y[0], ys[0]) &&
+           h_mat(c, t[1], rows[1], cols, x, xs, n, y[1], ys[1]);
+  }
+  const uint32_t type = h_type(c, t[0]);
+  bool all_mm = k <= MM_BATCH_MAX && n <= MM_MAX_TOKENS && df_mm_takes(c, type, rows[0], cols);
+  for (uint32_t i = 1; all_mm && i < k; i++)
+    all_mm = h_type(c, t[i]) == type && df_mm_takes(c, type, rows[i], cols);
+  if (all_mm)
+  {
+    MmPart parts[MM_BATCH_MAX];
+    for (uint32_t i = 0; i < k; i++)
+      parts[i] = (MmPart){ddev(f, t[i]), rows[i], f->x16, y[i], ys[i]};
+    return (ready || mm_x16(x, xs, n, cols, f->x16, f->df_overflow, f->st)) &&
+           mm_batch(type, cols, parts, k, n, f->st);
+  }
+  for (uint32_t i = 0; i < k; i++)
+    if (!h_mat(c, t[i], rows[i], cols, x, xs, n, y[i], ys[i]))
+      return false;
+  return true;
+}
+
+static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready)
 {
   Mc5Forward *f = ((Mc5DfCtx *)c)->f;
   const GgufTensor *t = f->w->output;
@@ -79,11 +118,16 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
   if (v16 && (!rem || !(V % 8)) && df_mm_takes(c, t->type, v16, D))
   {
     const uint8_t *w = mc5_dev(f, t);
-    if (!mm_tokens(t->type, w, v16, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->x16, f->df_overflow, false, f->st))
+    if (!mm_tokens(t->type, w, v16, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->x16, f->df_overflow, ready, f->st))
       return false;
     return !rem || mv_strided(t->type, w + (uint64_t)v16 * (t->bytes / V), rem, D, x, xs, n, logits + v16, V, f->st);
   }
   return mv_strided(t->type, mc5_dev(f, t), V, D, x, xs, n, logits, V, f->st);
+}
+
+static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logits)
+{
+  return h_head_ready(c, x, xs, n, logits, false);
 }
 
 static bool h_before_sync(void *c)
@@ -106,7 +150,25 @@ static bool h_after_sync(void *c, char *err)
 
 static DfHost host(Mc5DfCtx *ctx)
 {
-  return (DfHost){ctx, ctx->f->st, h_dev, h_mat, h_mat2, h_embed, h_head, NULL, h_before_sync, h_after_sync, h_type};
+  Mc5Forward *f = ctx->f;
+  const Q4xDflashGeometry *g = &f->df->geo;
+  const uint32_t D = (uint32_t)g->n_embd, q = (uint32_t)(g->n_heads * g->head_dim), ff = (uint32_t)g->ff;
+  const uint32_t kv = (uint32_t)(g->n_kv_heads * g->head_dim);
+  bool all_mm = ctx->mm && g->n_layers > 0;
+  for (int l = 0; all_mm && l < g->n_layers; l++)
+  {
+    const Q4xDflashLayer *L = &f->df->layer[l];
+    all_mm = df_mm_takes(ctx, h_type(ctx, L->q), q, D) && df_mm_takes(ctx, h_type(ctx, L->k), kv, D) &&
+             df_mm_takes(ctx, h_type(ctx, L->v), kv, D) && df_mm_takes(ctx, h_type(ctx, L->out), D, q) &&
+             df_mm_takes(ctx, h_type(ctx, L->gate), ff, D) && df_mm_takes(ctx, h_type(ctx, L->up), ff, D) &&
+             df_mm_takes(ctx, h_type(ctx, L->down), D, ff);
+  }
+  return (DfHost){ctx,          f->st,          h_dev,
+                  h_mat,        h_mat2,         h_embed,
+                  h_head,       NULL,           h_before_sync,
+                  h_after_sync, h_type,         all_mm ? f->x16 : NULL,
+                  all_mm ? f->df_overflow : NULL, all_mm ? h_mat_n : NULL,
+                  all_mm ? h_head_ready : NULL};
 }
 
 /* the drafter's BF16 matrices and markov rows as Q8_0 (ggml's quantize_row_q8_0, q4x_kv_put's): each decoded to F32
@@ -197,7 +259,7 @@ bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char er
   /* a prompt's rows (past MV_MAX_TOKENS) on the matrix cores, their f16 checked here (past its range: the rows again on
      the matvec, F32); a round's few on the matvec, nothing to check (no context row past f16 unchecked in the rings) */
   Mc5DfCtx ctx = {f, n > MV_MAX_TOKENS, false};
-  const DfHost h = host(&ctx);
+  DfHost h = host(&ctx);
   const DfRings r = rings(f, s);
   if (!df_seed(&h, f->df, &f->d, &r, taps, from, n))
   {
@@ -218,6 +280,7 @@ bool mc5_dspark_seed(Mc5Forward *f, Mc5Seq *s, int32_t from, int32_t to, char er
     if (*f->df_pin_overflow)
     {
       ctx.mm = false;
+      h = host(&ctx); /* no x16 side: the rows again on F32 alone (nothing sets the flag none reads) */
       if (!overflow_reset(&f->df_ovf, err))
         return false;
       if (!df_seed(&h, f->df, &f->d, &r, taps, from, n))

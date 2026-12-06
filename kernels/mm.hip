@@ -231,6 +231,14 @@ bool group_gemm(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32
                 uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y, const uint32_t* yoff,
                 uint32_t ys, hipStream_t s) {
   constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
+  if constexpr (T == quant::kQ8_0 && S::kSlab == 128) {
+    if (cols <= 1024) {
+      mm::group_gemm_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, true>
+          <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>((const uint8_t* const*) w, cnt, rows, cols,
+                                                                          (const _Float16*) x16, xoff, xts, y, yoff, ys);
+      return hipGetLastError() == hipSuccess;
+    }
+  }
   mm::group_gemm_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc>
       <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>((const uint8_t* const*) w, cnt, rows, cols,
                                                                       (const _Float16*) x16, xoff, xts, y, yoff, ys);
@@ -973,4 +981,60 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
   }
   return mm_group(type, w0, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y0, yoff, ys, stream) &&
          mm_group(type, w1, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y1, yoff, ys, stream);
+}
+
+extern "C" bool mm_group_swiglu_ok(uint32_t type, uint32_t rows, uint32_t cols) {
+#if defined(__HIP__)
+  using S = typename Tuned<quant::kQ8_0>::S;
+  constexpr uint32_t gemm_rows = mm::kTile * kGroupGemmRm * kGroupGemmWr;
+  return type == quant::kQ8_0 && rows && !(rows % gemm_rows) && cols && !(cols % S::kSlab);
+#else
+  (void) type; (void) rows; (void) cols;
+  return false;
+#endif
+}
+
+extern "C" bool mm_group_swiglu(uint32_t type, const void* const* wg, const void* const* wu, const int32_t* cnt,
+                                uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16,
+                                const uint32_t* xoff, const int32_t* gidx, const float* scale, const uint32_t* yoff,
+                                float lim, void* xe16, int32_t* overflow, void* stream) {
+#if defined(__HIP__)
+  if (!mm_group_swiglu_ok(type, rows, cols) || !wg || !wu || !cnt || !n_mat || n_mat > MM_MAX_GROUP || !max_cnt ||
+      max_cnt > MM_MAX_TOKENS || !x16 || !xoff || !gidx || !yoff || !xe16 || !overflow)
+    return false;
+  using S = typename Tuned<quant::kQ8_0>::S;
+  const hipStream_t s = (hipStream_t) stream;
+  if (max_cnt > 4 * mm::kTile) {
+    constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
+    mm::group_gemm_swiglu_kernel<quant::kQ8_0, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc>
+        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+            (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+            scale, yoff, lim, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  }
+  const uint32_t ct = col_tiles<quant::kQ8_0>(max_cnt);
+  const uint32_t z = (max_cnt + mm::kTile * ct - 1) / (mm::kTile * ct);
+  switch (ct) {
+    case 1:
+      mm::group_swiglu_kernel<quant::kQ8_0, S, 1><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
+          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+          scale, yoff, lim, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    case 2:
+      mm::group_swiglu_kernel<quant::kQ8_0, S, 2><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
+          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+          scale, yoff, lim, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    default:
+      mm::group_swiglu_kernel<quant::kQ8_0, S, 4><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
+          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
+          scale, yoff, lim, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+  }
+#else
+  (void) type; (void) wg; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;
+  (void) x16; (void) xoff; (void) gidx; (void) scale; (void) yoff; (void) lim; (void) xe16; (void) overflow;
+  (void) stream;
+  return false;
+#endif
 }

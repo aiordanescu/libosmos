@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #if defined(__HIP__)
+#include <hip/hip_fp16.h>
 
 #define osmos_waves_per_eu(...) __attribute__((amdgpu_waves_per_eu(__VA_ARGS__)))
 #define osmos_sleep(n) __builtin_amdgcn_s_sleep(n)
@@ -90,6 +91,25 @@ __device__ inline float osmos_row_max(float v) {  // over the lanes holding the 
 __device__ inline float osmos_row_sum(float v) {
   v += osmos_xor16<1>(v), v += osmos_xor16<2>(v), v += osmos_xor16<4>(v), v += osmos_xor16<8>(v);
   return v;
+}
+__device__ inline uint32_t osmos_xor1_u32(uint32_t v) {
+  return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0x161, 0xf, 0xf, false);
+}
+__device__ inline float osmos_shfl_xor_f(float v, int mask) { return __shfl_xor(v, mask, 32); }
+__device__ inline float osmos_shfl_f(float v, int lane) { return __shfl(v, lane, 32); }
+// Q8_0 packed-f16 dequant: 4 int8 codes (u32) x f16 scale (bits in u16) -> 2 packed f16 pairs (lo, hi).
+// Hardware-verified 0-ULP exact with (_Float16)((float)scale * (float)(int8_t)q) across all 2^24 (f16, int8) pairs on gfx1151.
+__device__ inline uint32_t osmos_f16_splat(uint16_t scale_bits) {
+  return __builtin_bit_cast(uint32_t, __half2half2(__builtin_bit_cast(__half, scale_bits)));
+}
+__device__ inline void osmos_q8_dequant4_u32(uint32_t q4, uint32_t d2_bits, uint32_t& lo, uint32_t& hi) {
+  const __half2 d2 = __builtin_bit_cast(__half2, d2_bits);
+  const __half2 bias = __halves2half2(__float2half(-1152.0f), __float2half(-1152.0f));
+  const uint32_t ux = q4 ^ 0x80808080u;
+  const uint32_t h0 = __builtin_amdgcn_perm(0x64006400u, ux, 0x05010500u);
+  const uint32_t h1 = __builtin_amdgcn_perm(0x64006400u, ux, 0x05030502u);
+  lo = __builtin_bit_cast(uint32_t, __hmul2(__hadd2(__builtin_bit_cast(__half2, h0), bias), d2));
+  hi = __builtin_bit_cast(uint32_t, __hmul2(__hadd2(__builtin_bit_cast(__half2, h1), bias), d2));
 }
 
 #else  // CUDA
@@ -218,6 +238,20 @@ __device__ inline float osmos_row_max(float v) {
 __device__ inline float osmos_row_sum(float v) {
   for (int o = 1; o < 4; o <<= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
   return v;
+}
+__device__ inline uint32_t osmos_xor1_u32(uint32_t v) { return __shfl_xor_sync(0xFFFFFFFFu, v, 1); }
+__device__ inline float osmos_shfl_xor_f(float v, int mask) { return __shfl_xor_sync(0xFFFFFFFFu, v, mask); }
+__device__ inline float osmos_shfl_f(float v, int lane) { return __shfl_sync(0xFFFFFFFFu, v, lane); }
+__device__ inline uint32_t osmos_f16_splat(uint16_t scale_bits) {
+  return (uint32_t) scale_bits | ((uint32_t) scale_bits << 16);
+}
+__device__ inline void osmos_q8_dequant4_u32(uint32_t q4, uint32_t d2_bits, uint32_t& lo, uint32_t& hi) {
+  typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+  const float d = (float) __builtin_bit_cast(_Float16, (uint16_t) d2_bits);
+  lo = __builtin_bit_cast(uint32_t, h2{(_Float16) (d * (float) (int8_t) (q4 >> 0)),
+                                       (_Float16) (d * (float) (int8_t) (q4 >> 8))});
+  hi = __builtin_bit_cast(uint32_t, h2{(_Float16) (d * (float) (int8_t) (q4 >> 16)),
+                                       (_Float16) (d * (float) (int8_t) (q4 >> 24))});
 }
 
 #endif

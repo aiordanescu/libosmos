@@ -158,6 +158,21 @@ typedef struct Q4xKvPutRun
   uint32_t page_size;         /* tokens per physical page (power of 2; 0 iff block_table == NULL) */
 } Q4xKvPutRun;
 
+/* fused q4x_qk_runs + q4x_kv_put_runs: rotates q/k and quantizes k (and v when non-NULL) straight into paged Q8_0
+   kc/vc by wave reduction (0-ULP identical to separate launches; k_out may be NULL to skip writing F32 rotated k) */
+typedef struct Q4xQkKvRun
+{
+  const float *qfull, *k, *v;
+  float *q, *gate, *k_out;
+  void *kc, *vc;
+  uint32_t n_tok;
+  int32_t pos0;
+  const int32_t *block_table;
+  uint32_t page_size;
+} Q4xQkKvRun;
+bool q4x_qk_kv_put_runs(const Q4xQkKvRun *runs, uint32_t n_runs, uint32_t heads, uint32_t kv_heads, uint32_t dim,
+                        const Q4xRope *rope, const float *q_norm, const float *k_norm, float eps, void *stream);
+
 bool q4x_kv_put(const float *k, const float *v, uint32_t n_tok, uint32_t values, void *kc, void *vc, void *stream);
 bool q4x_kv_put_runs(const Q4xKvPutRun *runs, uint32_t n_runs, uint32_t values, void *stream);
 /* QSA's picks (q4x_ix_pick): a token's blocks of `ratio` keys, `blocks` at most - sel[t][i] ascending, npick[t] of
@@ -290,7 +305,12 @@ typedef struct Q4xDfRingRun
 } Q4xDfRingRun;
 bool q4x_df_ring_runs(const Q4xDfRingRun *runs, uint32_t n_runs, const float *k, const float *v, uint32_t row,
                       void *stream);
-#define Q4X_DF_MARKOV_MAX_COLS 128
+bool q4x_df_qk_rms_rope(float *q, float *k, uint32_t n_tok, uint32_t hq, uint32_t hk, uint32_t q_stride,
+                        uint32_t k_stride, const float *wq, const float *wk, float eps, const int32_t *pos,
+                        int32_t pos0, float base, void *stream);
+bool q4x_df_k_rms_rope_ring_f16(const Q4xDfRingRun *runs, uint32_t n_runs, const float *k, const float *v,
+                                uint32_t hk, uint32_t kv_stride, const float *wk, float eps, float base, void *stream);
+#define Q4X_DF_MARKOV_MAX_COLS 256
 #define Q4X_DF_MARKOV_MAX_TOK 8
 uint64_t q4x_df_markov_scratch(uint32_t n_tok);
 bool q4x_df_markov_takes(uint32_t type, uint32_t cols, uint32_t n_tok);

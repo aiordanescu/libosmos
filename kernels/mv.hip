@@ -50,10 +50,24 @@ struct Wide {
   int r, nw;
 };
 constexpr Wide kWide12 = {3, 12}, kWide16 = {3, 16};
+// Q8_0 multi-token wide tiles tuned on gfx1151: {4,16}, {5,20}, {3,24} minimize DRAM weight passes & maximize FMA/LDS
+constexpr Wide kWideQ8_16 = {4, 16}, kWideQ8_20 = {5, 20}, kWideQ8_24 = {3, 24};
 // F32's own; and at most kNarrow.r rows (the mixers' inject, the shared expert's gate) mv.h's narrow tile, a wave all
 // the rows of its own tokens. a tile's sums are its rows' and tokens' own: any of them the same bits
 constexpr Wide kWideF32 = {3, 12}, kNarrow = {4, 1};
 constexpr bool use_wide16(uint32_t n_tok) { return (n_tok + 15) / 16 < (n_tok + 11) / 12; }
+constexpr int pick_q8_wide(uint32_t n_tok) {
+  if (n_tok <= 12) return 12;
+  if (n_tok <= 16) return 16;
+  if (n_tok <= 20) return 20;
+  if (n_tok <= 24) return 24;
+  if (n_tok <= 32) return 16;
+  if (n_tok <= 40) return 20;
+  if (n_tok <= 48) return 24;
+  if (n_tok <= 60) return 20;
+  if (n_tok <= 64) return 16;
+  return (n_tok + 19) / 20 < (n_tok + 15) / 16 ? 20 : 16;
+}
 
 constexpr uint64_t kQ8Wide = 8u << 20;  // a Q8_0 matrix's values from which a token's matvec takes 4 chunks in flight
 
@@ -77,16 +91,21 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   // same bits (a lane's chunks summed in the same order)
   if constexpr (T == quant::kBF16 && NT == 1)
     if (cols == 2048) return mv::launch<T, NT, 1, 8>(w, rows, cols, x, xs, y, ys, s);
-  // a large Q8_0 matrix, one token: 4 chunks in flight a lane (under kQ8Wide: 1). the same bits (a lane's chunks
-  // summed in the same order)
+  // a large Q8_0 matrix, one token: 8 chunks in flight on wide rows (cols >= 4096, rows < cols: attn_out, ffn_down ->
+  // 162 -> 210 GB/s on gfx1151), else 4 chunks in flight (under kQ8Wide: 1). the same bits
   if constexpr (T == quant::kQ8_0 && NT == 1)
-    if ((uint64_t) rows * cols >= kQ8Wide) return mv::launch<T, NT, 1, 4>(w, rows, cols, x, xs, y, ys, s);
-  // a verify's few tokens on a large Q8_0 matrix: tall 1 row 2 in flight to 4 tokens, tune's past them; wide 4 rows 1
-  // to 4 tokens, 1 and 1 at 5, 2 and 2 at 6. the same bits
+    if ((uint64_t) rows * cols >= kQ8Wide) {
+      if (cols >= 4096 && rows < cols) return mv::launch<T, NT, 1, 8>(w, rows, cols, x, xs, y, ys, s);
+      return mv::launch<T, NT, 1, 4>(w, rows, cols, x, xs, y, ys, s);
+    }
+  // a verify's few tokens on a large Q8_0 matrix: tall 1 row 2 in flight to 4 tokens (and at NT=8 for rows <= 16384),
+  // tune's past them; wide 4 rows 1 to 4 tokens, 1 and 1 at 5, 2 and 2 at 6. the same bits
   if constexpr (T == quant::kQ8_0 && NT > 1)
     if ((uint64_t) rows * cols >= kQ8Wide) {
       if (rows >= cols) {
         if constexpr (NT <= 4) return mv::launch<T, NT, 1, 2>(w, rows, cols, x, xs, y, ys, s);
+        if constexpr (NT == 8)
+          if (rows <= 16384) return mv::launch<T, NT, 1, 2>(w, rows, cols, x, xs, y, ys, s);
       } else if constexpr (NT <= 4) return mv::launch<T, NT, 4, 1>(w, rows, cols, x, xs, y, ys, s);
       else if constexpr (NT == 5) return mv::launch<T, NT, 1, 1>(w, rows, cols, x, xs, y, ys, s);
       else if constexpr (NT == 6) return mv::launch<T, NT, 2, 2>(w, rows, cols, x, xs, y, ys, s);
@@ -104,6 +123,14 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
       if (rows <= (uint32_t) kNarrow.r) return mv::narrow_launch<T, kNarrow.r, kNarrow.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
     if constexpr (T == quant::kF32)
       return mv::wide_launch<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+    if constexpr (T == quant::kQ8_0) {
+      switch (pick_q8_wide(n_tok)) {
+        case 24: return mv::wide_launch<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+        case 20: return mv::wide_launch<T, kWideQ8_20.r, kWideQ8_20.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+        case 16: return mv::wide_launch<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+        default: return mv::wide_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
+      }
+    }
     if (use_wide16(n_tok)) return mv::wide_launch<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
     return mv::wide_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, y, ys, s);
   }
@@ -130,11 +157,16 @@ bool launch_joint(const void* w, uint32_t rows, uint32_t cols, const float* x, u
   if constexpr (T == quant::kBF16 && NT == 1)
     if (cols == 2048) return mv::joint_launch<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
   if constexpr (T == quant::kQ8_0 && NT == 1)
-    if ((uint64_t) rows * cols >= kQ8Wide) return mv::joint_launch<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
+    if ((uint64_t) rows * cols >= kQ8Wide) {
+      if (cols >= 4096 && rows < cols) return mv::joint_launch<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+      return mv::joint_launch<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
+    }
   if constexpr (T == quant::kQ8_0 && NT > 1)
     if ((uint64_t) rows * cols >= kQ8Wide) {
       if (rows >= cols) {
         if constexpr (NT <= 4) return mv::joint_launch<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+        if constexpr (NT == 8)
+          if (rows <= 16384) return mv::joint_launch<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
       } else if constexpr (NT <= 4) return mv::joint_launch<T, NT, 4, 1>(w, rows, cols, x, xs, out, s);
       else if constexpr (NT == 5) return mv::joint_launch<T, NT, 1, 1>(w, rows, cols, x, xs, out, s);
       else if constexpr (NT == 6) return mv::joint_launch<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
@@ -150,6 +182,14 @@ bool by_tokens_joint(const void* w, uint32_t rows, uint32_t cols, const float* x
   if (n_tok > MV_MAX_TOKENS) {
     if constexpr (T == quant::kF32)
       return mv::wide_joint_launch<T, kWideF32.r, kWideF32.nw>(w, rows, cols, x, xs, n_tok, out, s);
+    if constexpr (T == quant::kQ8_0) {
+      switch (pick_q8_wide(n_tok)) {
+        case 24: return mv::wide_joint_launch<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        case 20: return mv::wide_joint_launch<T, kWideQ8_20.r, kWideQ8_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        case 16: return mv::wide_joint_launch<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        default: return mv::wide_joint_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      }
+    }
     if (use_wide16(n_tok)) return mv::wide_joint_launch<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, out, s);
     return mv::wide_joint_launch<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
   }

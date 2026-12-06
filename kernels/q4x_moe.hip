@@ -314,9 +314,15 @@ __global__ __launch_bounds__(kThreads) void place_kernel(const int32_t* ids, uin
   }
 }
 
-__global__ void swiglu_kernel(const float* g, const float* u, uint64_t n, float* y, Q4xX16 side) {
+__global__ void swiglu_kernel(const float* g, const float* u, uint64_t n, uint64_t total, float* y, Q4xX16 side) {
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
-  if (i < n) y[i] = silu(g[i]) * u[i], x16_side(side, i, y[i]);
+  if (i < n) {
+    const float v = silu(g[i]) * u[i];
+    if (y) y[i] = v;
+    x16_side(side, i, v);
+  } else if (i < total) {
+    x16_side(side, i, 0.0f);
+  }
 }
 
 __global__ void moe_sum_kernel(const float* y, const int32_t* where, const float* w, uint32_t n_tok, uint32_t k,
@@ -437,8 +443,13 @@ extern "C" bool q4x_swiglu_rows(const float* g, const float* u, uint32_t ff, con
 }
 
 extern "C" bool q4x_swiglu(const float* g, const float* u, uint64_t n, float* y, const Q4xX16* side, void* stream) {
-  if (!g || !u || !y || !n) return false;
-  swiglu_kernel<<<grid(n), kThreads, 0, st(stream)>>>(g, u, n, y, side_of(side));
+  if (!g || !u || !n || (!y && (!side || !side->x16))) return false;
+  uint64_t total = n;
+  if (side && side->x16 && !side->row0 && side->cols && !(n % side->cols)) {
+    const uint64_t rows = n / side->cols;
+    total = (rows + mm::kTile - 1) / mm::kTile * mm::kTile * side->cols;
+  }
+  swiglu_kernel<<<grid(total), kThreads, 0, st(stream)>>>(g, u, n, total, y, side_of(side));
   return ok();
 }
 

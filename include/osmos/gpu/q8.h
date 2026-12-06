@@ -52,13 +52,17 @@ typedef struct Q8Experts
   const float *sg, *su; /* Q8_ACT_INK2's: each output row's gate and up tensor scales */
   float gcap, ucap;     /* its soft caps */
   float *ga, *up;          /* gate and up's sums when their types differ (h_rows x ff each); else unused */
-  float *h;                /* the activations: h_rows rows of ff, each rounded into hq / hqd for down */
+  float *h;                /* the activations: h_rows rows of ff, each rounded into hq / hqd for down; NULL when
+                              q8_experts_round_fused (the gate / up kernel rounds them into hq / hqd itself) */
   uint32_t h_rows;
   int8_t *hq;
   float *hqd;
   float *y; /* down's rows: entry row r's at y + r * d */
 } Q8Experts;
 bool q8_experts(const Q8Experts *e, void *stream);
+/* whether q8_experts rounds the activations into hq / hqd in its gate / up kernel (h may be NULL): gate and up both
+   Q8_0, an input row of 16 lanes (d short of lane.h's LANE_Q8_LONG_COLS), ff whole Q8_0 blocks */
+bool q8_experts_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, uint32_t ff);
 
 #endif
 

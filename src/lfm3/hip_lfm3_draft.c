@@ -39,7 +39,10 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
   return mv_strided(f->head_type, f->head, V, (uint32_t)f->w->geo.n_embd, x, xs, n, logits, V, f->st);
 }
 
-static DfHost host(Lfm3Forward *f) { return (DfHost){f, f->st, h_dev, h_mat, NULL, h_embed, h_head, NULL, NULL, NULL, NULL}; }
+static DfHost host(Lfm3Forward *f)
+{
+  return (DfHost){f, f->st, h_dev, h_mat, NULL, h_embed, h_head, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+}
 
 static DfRings rings(const Lfm3Forward *f, Lfm3Seq *s) { return (DfRings){s->dk, s->dv, f->df_ring}; }
 

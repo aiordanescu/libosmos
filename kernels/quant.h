@@ -519,6 +519,19 @@ template <> __device__ inline h8 decode_h<kFP8_128>(const uint8_t* b, int k) {
   return fp8_128_chunk_h(b, k, du, exp_d, __uint_as_float(du + (8u << 23)));
 }
 
+// Q8_0 as f16, decode<kQ8_0>'s bits with packed f16 dequant (0-ULP exact across all 2^24 (f16, int8) pairs)
+template <> __device__ inline h8 decode_h<kQ8_0>(const uint8_t* b, int k) {
+  const uint32_t d2 = osmos_f16_splat((uint16_t) ld16(b));
+  uint64_t q;
+  __builtin_memcpy(&q, b + 2 + k * kChunk, sizeof q);
+  u4 out;
+  uint32_t lo0, hi0, lo1, hi1;
+  osmos_q8_dequant4_u32((uint32_t) q, d2, lo0, hi0);
+  osmos_q8_dequant4_u32((uint32_t) (q >> 32), d2, lo1, hi1);
+  out[0] = lo0, out[1] = hi0, out[2] = lo1, out[3] = hi1;
+  return __builtin_bit_cast(h8, out);
+}
+
 // BF16 as f16, decode<kBF16>'s bits with one 128-bit coalesced vector load instead of 8 scalar 16-bit loads
 template <> __device__ inline h8 decode_h<kBF16>(const uint8_t* b, int k) {
   const uint4 w = *(const uint4*) (b + 16 * k);
@@ -801,6 +814,20 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
     const float d256 = __uint_as_float(du + (8u << 23));
 #pragma unroll
     for (int i = 0; i < N; i++) out[i] = fp8_128_chunk_h(b, k + i, du, exp_d, d256);
+  } else if constexpr (T == kQ8_0 && N > 1) {  // a 32-value block's f16 scale loaded once for N chunks
+    static_assert(N == 2 || N == 4, "a run within one block");
+    const uint32_t d2 = osmos_f16_splat((uint16_t) ld16(b));
+    uint32_t qw[2 * N];
+    __builtin_memcpy(qw, b + 2 + k * kChunk, sizeof qw);
+#pragma unroll
+    for (int i = 0; i < N; i++) {
+      u4 o;
+      uint32_t lo0, hi0, lo1, hi1;
+      osmos_q8_dequant4_u32(qw[2 * i], d2, lo0, hi0);
+      osmos_q8_dequant4_u32(qw[2 * i + 1], d2, lo1, hi1);
+      o[0] = lo0, o[1] = hi0, o[2] = lo1, o[3] = hi1;
+      out[i] = __builtin_bit_cast(h8, o);
+    }
   } else {
     #pragma unroll
     for (int i = 0; i < N; i++) out[i] = decode_h<T>(b, k + i);

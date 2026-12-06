@@ -8,13 +8,18 @@ extern "C" {
 #include "osmos/gpu/q8.h"
 }
 
+extern "C" bool q8_experts_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, uint32_t ff) {
+  return gate_type == up_type && gate_type == quant::kQ8_0 && LANE_Q8_LANES(d) == 16 && ff && !(ff % LANE_Q8_VALUES);
+}
+
 extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
   const hipStream_t s = (hipStream_t) stream;
   if (!e || !e->n || !e->max_cnt || e->max_cnt > Q8_MAX_TOKENS) return false;
   const bool fused = e->gate_type == e->up_type;
+  const bool fuse_round = q8_experts_round_fused(e->gate_type, e->up_type, e->d, e->ff);
   const int act = e->act == Q8_ACT_INK2 ? q8::kActInk2 : q8::kActLane;
-  if (!q8_takes(e->gate_type) || !q8_takes(e->up_type) || !q8_takes(e->down_type) || !e->h || !e->hq || !e->hqd ||
-      !e->h_rows || !e->y || (e->act != Q8_ACT_LANE && e->act != Q8_ACT_INK2) ||
+  if (!q8_takes(e->gate_type) || !q8_takes(e->up_type) || !q8_takes(e->down_type) || (!e->h && !fuse_round) ||
+      !e->hq || !e->hqd || !e->h_rows || !e->y || (e->act != Q8_ACT_LANE && e->act != Q8_ACT_INK2) ||
       (!fused && (act != q8::kActLane || !e->ga || !e->up || !e->scale || e->win)))
     return false;
   const q8::ActArgs args = {e->scale, e->win, e->lim, e->sg, e->su, e->gcap, e->ucap};
@@ -31,8 +36,10 @@ extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
   };
   if (fused)
     ok = ok && each([&](uint32_t a, uint32_t n, uint32_t c, bool exact) {
-           const q8::GateUp g = {e->wg + a, e->wu + a, e->cnt + a, e->xrow + a, e->xin, n, e->ff, e->d,
-                                 e->xq,     e->xqd,    act,         args,         e->h,   e->ff};
+           const q8::GateUp g = {e->wg + a, e->wu + a, e->cnt + a, e->xrow + a, e->xin,
+                                 n,         e->ff,     e->d,       e->xq,       e->xqd,
+                                 act,       args,      e->h,       e->ff,
+                                 fuse_round ? e->hq : nullptr,     fuse_round ? e->hqd : nullptr};
            return q8::gate_up(e->gate_type, g, c, exact, e->by_count, exact ? e->max_entries : 0u, s);
          });
   else
@@ -45,9 +52,10 @@ extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
                             e->xqd, e->up, e->ff, exact, e->by_count, cap, s);
          }) &&
          ops_swiglu_lane(e->ga, e->up, e->ff, e->lim, e->scale, e->h_rows, e->h, stream);
-  ok = ok && (fused && e->h_cnt
-                  ? q8::round_entries(e->h, e->xrow, e->cnt, e->n, e->max_cnt, e->ff, e->ff, e->hq, e->hqd, s)
-                  : q8_round(e->h, e->h_rows, e->ff, e->ff, e->hq, e->hqd, stream));
+  if (!fuse_round)
+    ok = ok && (fused && e->h_cnt
+                    ? q8::round_entries(e->h, e->xrow, e->cnt, e->n, e->max_cnt, e->ff, e->ff, e->hq, e->hqd, s)
+                    : q8_round(e->h, e->h_rows, e->ff, e->ff, e->hq, e->hqd, stream));
   return ok && each([&](uint32_t a, uint32_t n, uint32_t c, bool exact) {
            return q8::group(e->down_type, e->wd + a, e->cnt + a, e->xrow + a, NULL, n, c, e->d, e->ff, e->hq, e->hqd,
                             e->y, e->d, exact, e->by_count, exact ? e->max_entries : 0u, s);

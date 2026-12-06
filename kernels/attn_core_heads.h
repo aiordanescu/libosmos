@@ -675,21 +675,38 @@ __global__ __launch_bounds__(W * 32) void fa_span_kernel(const float* q, const u
 // lane a query row (lane % 16), its step's 32 keys 8 a tile its own and 8 its other half's (key 2 j + lane / 16). the
 // row's max and sum its registers' and one exchange with its other half (permlanex16), P^T the next WMMA's B operand
 // from registers (no LDS, no wave barrier), the running max, sum and O's rescale a scalar a lane. scores in log2
-// units (exp2; m written back in e's). V's keys past a position zeroed per pass as fa_span_kernel's
+// units (exp2; m written back in e's). V's keys past a position zeroed per pass as fa_span_kernel's.
+// Double-buffered LDS (37.9 KB -> 2 blocks/WGP = 8 waves/SIMD, 1 barrier/step), packed-f16 Q8_0 dequant with
+// bank-conflict-free 32-bit V stores, coalesced LDS-transposed epilogue; SINGLE_SPAN fuses the merge straight into out
+// and optional side.x16 when all tokens fit in span 0 (0-ULP identical to span_merge).
 __device__ inline float span_other_half(float v) { return osmos_other_half(v); }
 __device__ inline uint32_t span_other_half_u(uint32_t v) { return osmos_other_half_u(v); }
-template <int HD, int W>
-__global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
-    const float* q, const uint8_t* kc, const uint8_t* vc, uint32_t n_tok, uint32_t heads, uint32_t kv_heads,
-    uint32_t pos0, uint32_t tt, const int32_t* pages, uint32_t page_shift, float scale, float* ml, float* po) {
+struct SpanRaw1 {
+  uint64_t kq, vq;
+  uint16_t ksc, vsc;
+};
+template <int HD, int W, bool SINGLE_SPAN = false>
+__global__ __launch_bounds__(W * 32) osmos_waves_per_eu(8, 8) void fa_span_t_kernel(
+    const float* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc, uint32_t n_tok,
+    uint32_t heads, uint32_t kv_heads, uint32_t pos0, uint32_t tt, const int32_t* __restrict__ pages,
+    uint32_t page_shift, float scale, float* __restrict__ ml, float* __restrict__ po,
+    const float* __restrict__ gate, uint32_t gate_span, float* __restrict__ out, Q4xX16 side) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kCols = HD / kTile;
   constexpr uint32_t G = kTile;  // fa_span_t_kernel's launch: G == 16, W == 16 (one wave a token's 16 heads)
   constexpr uint32_t kSpanFetch = W * 16;
   static_assert(kSpanItems<HD, W> == 1 && kSpanItems<HD, W> * kSpanFetch * kLoad == kTile * HD,
                 "a thread one K item and one V item a 32-key step");
   scale *= 1.4426950408889634f;  // log2(e)
-  __shared__ __attribute__((aligned(32))) _Float16 ks[kSpanKeys * kRowLds], vt[kHead * kSpanKeyLds];
-  const uint32_t t0 = blockIdx.x * tt, kvh = blockIdx.y, sp = blockIdx.z;
+  __shared__ __attribute__((aligned(32))) union {
+    struct {
+      _Float16 ks[2][kSpanKeys * kRowLds];
+      _Float16 vt[2][kHead * kSpanKeyLds];
+    } kv;
+    float epi[W][kTile][kTile];
+  } smem;
+  // Longest causal blocks first in SINGLE_SPAN (LPT scheduling reduces wave-tail imbalance; 0-ULP identical)
+  const uint32_t bx = SINGLE_SPAN ? (gridDim.x - 1u - blockIdx.x) : blockIdx.x;
+  const uint32_t t0 = bx * tt, kvh = blockIdx.y, sp = SINGLE_SPAN ? 0u : blockIdx.z;
   // readfirstlane tells LLVM DivergenceAnalysis that wave (and lim) are 100% wave-uniform SGPRs
   const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
   const uint32_t lane = threadIdx.x & 31u, hf = lane >> 4, hrow = lane & 15u;
@@ -713,7 +730,7 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
   }
   const uint64_t kvh_off = (uint64_t) kvh * (HD / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
   const uint8_t *kc_h = kc + kvh_off, *vc_h = vc + kvh_off;
-  auto fetch_t = [&](SpanRaw<HD, W>& w, uint32_t kb) {
+  auto fetch_t = [&](SpanRaw1& w, uint32_t kb) {
     const uint32_t ftid = threadIdx.x & (kSpanFetch - 1u), fhalf = threadIdx.x >> 8;
     const uint32_t kr_rel = fhalf * kTile + (ftid >> 4), kd = (ftid & 15u) * kLoad;
     const uint32_t vr_rel = fhalf * kTile + (ftid & 15u), vd = (ftid >> 4) * kLoad;
@@ -729,34 +746,65 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
     const uint8_t *bk = kc_h + off, *bv = vc_h + off;
     const uint32_t rem = k1 - kb;
     if (rem >= kSpanKeys) {
-      w.ksc[0] = *(const _Float16*) (bk + k_boff);
-      __builtin_memcpy(&w.kq[0], bk + k_boff + 2u + (kd & 31u), kLoad);
-      w.vsc[0] = *(const _Float16*) (bv + v_boff);
-      __builtin_memcpy(&w.vq[0], bv + v_boff + 2u + (vd & 31u), kLoad);
+      w.ksc = *(const uint16_t*) (bk + k_boff);
+      __builtin_memcpy(&w.kq, bk + k_boff + 2u + (kd & 31u), kLoad);
+      w.vsc = *(const uint16_t*) (bv + v_boff);
+      __builtin_memcpy(&w.vq, bv + v_boff + 2u + (vd & 31u), kLoad);
     } else {
       if (kr_rel < rem) {
-        w.ksc[0] = *(const _Float16*) (bk + k_boff);
-        __builtin_memcpy(&w.kq[0], bk + k_boff + 2u + (kd & 31u), kLoad);
+        w.ksc = *(const uint16_t*) (bk + k_boff);
+        __builtin_memcpy(&w.kq, bk + k_boff + 2u + (kd & 31u), kLoad);
       } else {
-        w.ksc[0] = (_Float16) 0.0f, w.kq[0] = 0;
+        w.ksc = 0, w.kq = 0;
       }
       if (vr_rel < rem) {
-        w.vsc[0] = *(const _Float16*) (bv + v_boff);
-        __builtin_memcpy(&w.vq[0], bv + v_boff + 2u + (vd & 31u), kLoad);
+        w.vsc = *(const uint16_t*) (bv + v_boff);
+        __builtin_memcpy(&w.vq, bv + v_boff + 2u + (vd & 31u), kLoad);
       } else {
-        w.vsc[0] = (_Float16) 0.0f, w.vq[0] = 0;
+        w.vsc = 0, w.vq = 0;
       }
     }
   };
+  auto store_t = [&](const SpanRaw1& w, _Float16* ks, _Float16* vt) {
+    const uint32_t tid = threadIdx.x & (kSpanFetch - 1u), h = (threadIdx.x >> 8) * kTile;
+    const uint32_t kr = h + (tid >> 4), kd = (tid & 15u) * kLoad;
+    const uint32_t vr = h + (tid & 15u), vd = (tid >> 4) * kLoad;
+    const uint32_t dk = osmos_f16_splat(w.ksc), dv = osmos_f16_splat(w.vsc);
+    uint32_t k0w, k1w, k2w, k3w;
+    osmos_q8_dequant4_u32((uint32_t) w.kq, dk, k0w, k1w);
+    osmos_q8_dequant4_u32((uint32_t) (w.kq >> 32), dk, k2w, k3w);
+    *(uint4*) (ks + kr * kRowLds + kd) = make_uint4(k0w, k1w, k2w, k3w);
+    uint32_t v0, v1, v2, v3;
+    osmos_q8_dequant4_u32((uint32_t) w.vq, dv, v0, v1);
+    osmos_q8_dequant4_u32((uint32_t) (w.vq >> 32), dv, v2, v3);
+    const uint32_t odd = tid & 1u;
+    const uint32_t sel = odd ? 0x07060302u : 0x05040100u;
+    auto pair_v = [&](uint32_t v) -> uint32_t {
+      const uint32_t oth = osmos_xor1_u32(v);
+      return odd ? osmos_perm(v, oth, sel) : osmos_perm(oth, v, sel);
+    };
+    const uint32_t p0 = pair_v(v0), p1 = pair_v(v1), p2 = pair_v(v2), p3 = pair_v(v3);
+    uint16_t* vp = (uint16_t*) vt + (vd + odd) * kSpanKeyLds + (vr & ~1u);
+    *(uint32_t*) (vp + 0 * kSpanKeyLds) = p0;
+    *(uint32_t*) (vp + 2 * kSpanKeyLds) = p1;
+    *(uint32_t*) (vp + 4 * kSpanKeyLds) = p2;
+    *(uint32_t*) (vp + 6 * kSpanKeyLds) = p3;
+  };
   float m = -INFINITY, l = 0.0f;
-  SpanRaw<HD, W> raw;
-  fetch_t(raw, k0);
   f8 o[kCols] = {};
+  int cur = 0;
+  SpanRaw1 raw;
+  {
+    SpanRaw1 r0;
+    fetch_t(r0, k0);
+    store_t(r0, smem.kv.ks[0], smem.kv.vt[0]);
+    __syncthreads();
+    if (k0 + kSpanKeys < k1) fetch_t(raw, k0 + kSpanKeys);
+  }
   for (uint32_t kb = k0; kb < k1; kb += kSpanKeys) {
-    __syncthreads();
-    span_store<HD, W>(raw, ks, vt);
-    __syncthreads();
-    if (kb + kSpanKeys < k1) fetch_t(raw, kb + kSpanKeys);
+    const bool has_nxt = kb + kSpanKeys < k1;
+    const _Float16* ks = smem.kv.ks[cur];
+    _Float16* vt = smem.kv.vt[cur];
     const uint32_t last = kb + kSpanKeys - 1;
     // a wave owns one token (one lim), so its scores, softmax and pb[0..1] depend only on K and its causal mask -
     // computed once before any diagonal V-zeroing pass so s0/s1/mx die before PV WMMAs
@@ -786,6 +834,7 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
       mx = fmaxf(mx, span_other_half(mx));
       const float mn = fmaxf(m, mx * scale);
       const bool none = mn == -INFINITY;
+      const bool all_ok = __all(!none);
       alpha = none ? 1.0f : osmos_exp2f(m - mn);
       const float neg_mn = -mn;
       float sum = 0.0f;
@@ -794,7 +843,7 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
       auto pack_p = [&](const f8& sv) -> osmos_fb {
         u32x8 pw;
         uint32_t own[4];
-        if (__all(!none)) {
+        if (all_ok) {
 #pragma unroll
           for (int j = 0; j < 8; j += 2) {
             const float a = osmos_exp2f(fmaf(sv[j], scale, neg_mn));
@@ -837,26 +886,84 @@ __global__ __launch_bounds__(W * 32) void fa_span_t_kernel(
         __syncthreads();
       }
       if (pass0 ? (lim >= (int32_t) last) : (lim == p)) {
-        const bool rescale = __any(alpha != 1.0f);
+        // Hoist wave-uniform rescale branch with scalar element loop to prevent LLVM if-conversion & 8-VGPR splat
+        if (osmos_readfirstlane((int) __any(alpha != 1.0f))) {
 #pragma unroll
-        for (int c = 0; c < kCols; c++) {
-          f8 x = o[c];
-          if (rescale) x = x * alpha;
-          const _Float16* vb = vt + c * kTile * kSpanKeyLds;
-          x = osmos_mma(osmos_load_a(vb, kSpanKeyLds), pb0, x);
-          o[c] = osmos_mma(osmos_load_a(vb + kTile, kSpanKeyLds), pb1, x);
+          for (int c = 0; c < kCols; c++) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) o[c][j] = o[c][j] * alpha;
+          }
         }
+        // Split PV into two independent passes (pb0 across all c, then pb1) to avoid back-to-back WMMA RAW stalls
+#pragma unroll
+        for (int c = 0; c < kCols; c++)
+          o[c] = osmos_mma(osmos_load_a(vt + c * kTile * kSpanKeyLds, kSpanKeyLds), pb0, o[c]);
+#pragma unroll
+        for (int c = 0; c < kCols; c++)
+          o[c] = osmos_mma(osmos_load_a(vt + c * kTile * kSpanKeyLds + kTile, kSpanKeyLds), pb1, o[c]);
       }
       if (!diag) break;
     }
+    if (has_nxt) {
+      store_t(raw, smem.kv.ks[cur ^ 1], smem.kv.vt[cur ^ 1]);
+      __syncthreads();
+      cur ^= 1;
+      if (kb + 2 * kSpanKeys < k1) fetch_t(raw, kb + 2 * kSpanKeys);
+    }
   }
+  __syncthreads();  // all waves done reading ks/vt before reusing smem.epi
   if (wave >= nt) return;
-  const uint64_t base = ((uint64_t) sp * kv_heads + kvh) * n_tok * G, R = (uint64_t) (t0 + wave) * G + hrow;
-  if (!hf) ml[(base + R) * 2] = m * 0.6931471805599453f, ml[(base + R) * 2 + 1] = l;
+  const uint32_t out_h0 = lane >> 2, out_f4 = lane & 3u;
+  if constexpr (SINGLE_SPAN) {
+    const uint32_t tok = t0 + wave;
 #pragma unroll
-  for (int c = 0; c < kCols; c++)
+    for (int c = 0; c < kCols; c++) {
 #pragma unroll
-    for (int j = 0; j < 8; j++) po[(base + R) * kHead + c * kTile + 2 * j + hf] = o[c][j];
+      for (int j = 0; j < 8; j++) smem.epi[wave][hrow][2 * j + hf] = o[c][j] / l;
+      osmos_wave_barrier();
+#pragma unroll
+      for (int hh = 0; hh < 2; hh++) {
+        const uint32_t h = kvh * G + out_h0 + hh * 8;
+        const uint64_t th = (uint64_t) tok * heads + h;
+        const uint64_t i0 = th * kHead + c * kTile + out_f4 * 4;
+        const float4 ov0 = *(const float4*) &smem.epi[wave][out_h0 + hh * 8][out_f4 * 4];
+        float4 gv;
+        if (gate_span == 1) {
+          gv = *(const float4*) (gate + i0);
+        } else {
+          const float gs = gate[th];
+          gv = {gs, gs, gs, gs};
+        }
+        const float4 ov = {ov0.x * sigmoid(gv.x), ov0.y * sigmoid(gv.y), ov0.z * sigmoid(gv.z), ov0.w * sigmoid(gv.w)};
+        *(float4*) (out + i0) = ov;
+        if (side.x16) {
+          const uint32_t row_s = side.row0 + tok, col_s = h * kHead + c * kTile + out_f4 * 4;
+          const int bad = (int) !(fabsf(ov.x) <= mm::kF16Max) | (int) !(fabsf(ov.y) <= mm::kF16Max) |
+                          (int) !(fabsf(ov.z) <= mm::kF16Max) | (int) !(fabsf(ov.w) <= mm::kF16Max);
+          if (bad) atomicOr(side.overflow, 1);
+          __attribute__((aligned(8))) _Float16 h4[4] = {(_Float16) ov.x, (_Float16) ov.y, (_Float16) ov.z,
+                                                        (_Float16) ov.w};
+          *(uint2*) ((_Float16*) side.x16 + mm::x16_at(row_s, col_s, side.cols)) = *(const uint2*) h4;
+        }
+      }
+      osmos_wave_barrier();
+    }
+  } else {
+    const uint64_t base = ((uint64_t) sp * kv_heads + kvh) * n_tok * G;
+    const uint64_t r0 = (uint64_t) (t0 + wave) * G;
+    if (!hf) ml[(base + r0 + hrow) * 2] = m * 0.6931471805599453f, ml[(base + r0 + hrow) * 2 + 1] = l;
+#pragma unroll
+    for (int c = 0; c < kCols; c++) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) smem.epi[wave][hrow][2 * j + hf] = o[c][j];
+      osmos_wave_barrier();
+      *(float4*) (po + (base + r0 + out_h0) * kHead + c * kTile + out_f4 * 4) =
+          *(const float4*) &smem.epi[wave][out_h0][out_f4 * 4];
+      *(float4*) (po + (base + r0 + out_h0 + 8) * kHead + c * kTile + out_f4 * 4) =
+          *(const float4*) &smem.epi[wave][out_h0 + 8][out_f4 * 4];
+      osmos_wave_barrier();
+    }
+  }
 }
 
 // a (token, head)'s spans merged in order (fa_merge_kernel's, by span)
@@ -878,6 +985,117 @@ __global__ __launch_bounds__(HD) void span_merge_kernel(const float* ml, const f
   const uint64_t i = ((uint64_t) t * heads + h) * HD + d;
   out[i] = acc / sum * sigmoid(gate[i / gate_span]);
   x16_side(side, i + (uint64_t) t0 * heads * HD, out[i]);
+}
+
+// Zero-division multi-wave float4 span_merge for HD == 128 (3D grid: (G/W, kv_heads, n_tok); 1 wave = 1 head, 4
+// floats/lane -> zero LDS, zero barriers, 4-way pipelined float4 po reads, ~98% DRAM peak, 0-ULP identical).
+template <int W>
+__global__ __launch_bounds__(W * 32) void span_merge_wide_kernel(
+    const float* __restrict__ ml, const float* __restrict__ po, const float* __restrict__ gate, uint32_t n_tok,
+    uint32_t heads, uint32_t kv_heads, uint32_t G, uint32_t pos0, uint32_t t0, uint32_t gate_span,
+    float* __restrict__ out, Q4xX16 side) {
+  constexpr int HD = Q4X_QK_HEAD_NARROW;
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  const uint32_t g = blockIdx.x * W + wave;
+  if (g >= G) return;
+  const uint32_t kvh = blockIdx.y, t = blockIdx.z;
+  const uint32_t h = kvh * G + g;
+  const uint32_t rows = n_tok * G, R = t * G + g, last = (pos0 + t) / span_len(G);
+  const uint64_t stride = (uint64_t) kv_heads * rows;
+  const uint64_t base = (uint64_t) kvh * rows + R;
+  float mx = -INFINITY;
+  for (uint32_t c = lane; c <= last; c += 32) mx = fmaxf(mx, ml[(base + (uint64_t) c * stride) * 2]);
+  for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, osmos_shfl_xor_f(mx, off));
+  float sum = 0.0f;
+  float4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+  const float4* po4 = (const float4*) (po + base * HD) + lane;
+  const uint64_t po4_stride = stride * (HD / 4);
+  for (uint32_t c0 = 0; c0 <= last; c0 += 32) {
+    const uint32_t cnt = (last - c0 + 1) < 32 ? (last - c0 + 1) : 32;
+    float my_w = 0.0f, my_l = 0.0f;
+    if (lane < cnt) {
+      const uint64_t at = base + (uint64_t) (c0 + lane) * stride;
+      my_w = expf(ml[at * 2] - mx);
+      my_l = ml[at * 2 + 1];
+    }
+    uint32_t k = 0;
+    for (; k + 4 <= cnt; k += 4) {
+      const float w0 = osmos_shfl_f(my_w, (int) (k + 0)), w1 = osmos_shfl_f(my_w, (int) (k + 1));
+      const float w2 = osmos_shfl_f(my_w, (int) (k + 2)), w3 = osmos_shfl_f(my_w, (int) (k + 3));
+      const float l0 = osmos_shfl_f(my_l, (int) (k + 0)), l1 = osmos_shfl_f(my_l, (int) (k + 1));
+      const float l2 = osmos_shfl_f(my_l, (int) (k + 2)), l3 = osmos_shfl_f(my_l, (int) (k + 3));
+      const float4 p0 = po4[(uint64_t) (c0 + k + 0) * po4_stride];
+      const float4 p1 = po4[(uint64_t) (c0 + k + 1) * po4_stride];
+      const float4 p2 = po4[(uint64_t) (c0 + k + 2) * po4_stride];
+      const float4 p3 = po4[(uint64_t) (c0 + k + 3) * po4_stride];
+      sum += l0 * w0;
+      sum += l1 * w1;
+      sum += l2 * w2;
+      sum += l3 * w3;
+      acc.x += p0.x * w0;
+      acc.y += p0.y * w0;
+      acc.z += p0.z * w0;
+      acc.w += p0.w * w0;
+      acc.x += p1.x * w1;
+      acc.y += p1.y * w1;
+      acc.z += p1.z * w1;
+      acc.w += p1.w * w1;
+      acc.x += p2.x * w2;
+      acc.y += p2.y * w2;
+      acc.z += p2.z * w2;
+      acc.w += p2.w * w2;
+      acc.x += p3.x * w3;
+      acc.y += p3.y * w3;
+      acc.z += p3.z * w3;
+      acc.w += p3.w * w3;
+    }
+    if (k + 2 <= cnt) {
+      const float w0 = osmos_shfl_f(my_w, (int) (k + 0)), w1 = osmos_shfl_f(my_w, (int) (k + 1));
+      const float l0 = osmos_shfl_f(my_l, (int) (k + 0)), l1 = osmos_shfl_f(my_l, (int) (k + 1));
+      const float4 p0 = po4[(uint64_t) (c0 + k + 0) * po4_stride];
+      const float4 p1 = po4[(uint64_t) (c0 + k + 1) * po4_stride];
+      sum += l0 * w0;
+      sum += l1 * w1;
+      acc.x += p0.x * w0;
+      acc.y += p0.y * w0;
+      acc.z += p0.z * w0;
+      acc.w += p0.w * w0;
+      acc.x += p1.x * w1;
+      acc.y += p1.y * w1;
+      acc.z += p1.z * w1;
+      acc.w += p1.w * w1;
+      k += 2;
+    }
+    if (k < cnt) {
+      const float wk = osmos_shfl_f(my_w, (int) k), lk = osmos_shfl_f(my_l, (int) k);
+      const float4 pk = po4[(uint64_t) (c0 + k) * po4_stride];
+      sum += lk * wk;
+      acc.x += pk.x * wk;
+      acc.y += pk.y * wk;
+      acc.z += pk.z * wk;
+      acc.w += pk.w * wk;
+    }
+  }
+  const uint64_t th = (uint64_t) t * heads + h;
+  const uint64_t i0 = th * HD + lane * 4;
+  float4 gv;
+  if (gate_span == 1) {
+    gv = *(const float4*) (gate + i0);
+  } else {
+    const float gs = gate[th];
+    gv = {gs, gs, gs, gs};
+  }
+  const float4 ov = {acc.x / sum * sigmoid(gv.x), acc.y / sum * sigmoid(gv.y), acc.z / sum * sigmoid(gv.z),
+                     acc.w / sum * sigmoid(gv.w)};
+  *(float4*) (out + i0) = ov;
+  if (side.x16) {
+    const uint32_t row_s = side.row0 + t0 + t, col_s = h * HD + lane * 4;
+    const int bad = (int) !(fabsf(ov.x) <= mm::kF16Max) | (int) !(fabsf(ov.y) <= mm::kF16Max) |
+                    (int) !(fabsf(ov.z) <= mm::kF16Max) | (int) !(fabsf(ov.w) <= mm::kF16Max);
+    if (bad) atomicOr(side.overflow, 1);
+    __attribute__((aligned(8))) _Float16 h4[4] = {(_Float16) ov.x, (_Float16) ov.y, (_Float16) ov.z, (_Float16) ov.w};
+    *(uint2*) ((_Float16*) side.x16 + mm::x16_at(row_s, col_s, side.cols)) = *(const uint2*) h4;
+  }
 }
 
 // a prompt's sparse reads (q4x_attn_lists): a block one wave, a token's KV head, its list's entries 16 a tile in order
@@ -1042,6 +1260,15 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
     // the scratch's pairs (chunk_floats' for a context at least this step's end): a piece's tokens x its spans
     // (scratch_floats': a piece of at least a group at the step's end)
     const uint64_t end = (uint64_t) pos0 + n_tok, pairs = span_pairs(heads, kv_heads, end), spans = (end - 1) / span_len(G) + 1;
+    const bool x16_ok = !side || !side->x16 || (((uintptr_t) side->x16 % 8u == 0u) && side->cols == heads * HD);
+    const bool wide_ok = ((uintptr_t) out % 16u == 0u) &&
+                         (sh.gate_span == HD || (sh.gate_span == 1u && (uintptr_t) gate % 16u == 0u)) && x16_ok;
+    if (W == kSpanWavesWide && spans == 1 && wide_ok) {
+      fa_span_t_kernel<HD, kSpanWavesWide, true><<<dim3((n_tok + tt - 1) / tt, kv_heads, 1), W * 32, 0, st(stream)>>>(
+          q, (const uint8_t*) kc, (const uint8_t*) vc, n_tok, heads, kv_heads, pos0, tt, pages, page_shift, scale,
+          nullptr, nullptr, gate, sh.gate_span, out, side_of(side));
+      return ok();
+    }
     uint32_t piece = (uint32_t) (pairs / spans / tt * tt);
     piece = piece > kSpanStepTokens ? kSpanStepTokens : piece;
     for (uint32_t t0 = 0; t0 < n_tok; t0 += piece) {
@@ -1049,16 +1276,25 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
       float *ml = scratch, *po = scratch + (uint64_t) 2 * ps * kv_heads * n * G;
       const uint64_t at = (uint64_t) t0 * heads * HD;
       if (W == kSpanWavesWide)
-        fa_span_t_kernel<HD, kSpanWavesWide><<<dim3((n + tt - 1) / tt, kv_heads, ps), W * 32, 0, st(stream)>>>(
+        fa_span_t_kernel<HD, kSpanWavesWide, false><<<dim3((n + tt - 1) / tt, kv_heads, ps), W * 32, 0, st(stream)>>>(
             q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
-            po);
+            po, nullptr, 1, nullptr, Q4xX16{nullptr, nullptr, 1, 0});
       else
         fa_span_kernel<HD, kSpanWaves><<<dim3((n + tt - 1) / tt, kv_heads, ps), W * 32, 0, st(stream)>>>(
             q + at, (const uint8_t*) kc, (const uint8_t*) vc, n, heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
             po);
       if (!ok()) return false;
-      span_merge_kernel<HD><<<n * heads, HD, 0, st(stream)>>>(ml, po, gate + at / sh.gate_span, n, heads, kv_heads,
-                                                              p0, t0, sh.gate_span, out + at, side_of(side));
+      if (wide_ok && (uintptr_t) po % 16u == 0u) {
+        if (G >= 8)
+          span_merge_wide_kernel<8><<<dim3((G + 7) / 8, kv_heads, n), 8 * 32, 0, st(stream)>>>(
+              ml, po, gate + at / sh.gate_span, n, heads, kv_heads, G, p0, t0, sh.gate_span, out + at, side_of(side));
+        else
+          span_merge_wide_kernel<4><<<dim3((G + 3) / 4, kv_heads, n), 4 * 32, 0, st(stream)>>>(
+              ml, po, gate + at / sh.gate_span, n, heads, kv_heads, G, p0, t0, sh.gate_span, out + at, side_of(side));
+      } else {
+        span_merge_kernel<HD><<<n * heads, HD, 0, st(stream)>>>(ml, po, gate + at / sh.gate_span, n, heads, kv_heads,
+                                                                p0, t0, sh.gate_span, out + at, side_of(side));
+      }
       if (!ok()) return false;
     }
     return true;

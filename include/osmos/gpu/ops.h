@@ -23,13 +23,17 @@ bool ops_rms_ptrs(const float *const *xs, uint32_t rows, uint32_t n, const float
                   uint32_t y_stride, void *stream);
 /* a block's post-norm into the residual and the next norm, one launch: y's rows normed (w_post), added to h's, then
    h's normed (w_next) into xn - ops_rms, ops_add and ops_rms in turn, their bits; w_next NULL: no next norm (xn
-   untouched); w_post NULL: no post-norm, y added as it is (MiniCPM5's: pre-norm blocks alone). y, h and xn dim floats a row (6,144 at most), rows apart; y overwritten with its normed rows */
+   untouched); w_post NULL: no post-norm, y added as it is (MiniCPM5's: pre-norm blocks alone). y, h and xn dim floats a row (OPS_RMS_ADD_MAX_DIM at most), rows apart; y overwritten with its normed rows */
+#define OPS_RMS_ADD_MAX_DIM 6144 /* ops_rms_add_rms's widest row: 24 values a thread of 256 (held in registers) */
 bool ops_rms_add_rms(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim, uint32_t rows,
                      float *xn, void *stream);
 /* ops_rms_add_rms, writing beside (or instead of, when xn is NULL) xn the tiled f16 mm_x16_whole would make of it
    (rows past `rows` to a whole tile zeroed; *overflow set past f16) when w_next and x16 are non-NULL */
 bool ops_rms_add_rms_x16(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
                          uint32_t rows, float *xn, void *x16, int32_t *overflow, void *stream);
+/* ops_rms_add_rms, writing beside xn the int8 blocks q8_round(xn) would make (lane.h's contract, dim % 32 == 0) */
+bool ops_rms_add_rms_q8(float *h, float *y, const float *w_post, const float *w_next, float eps, uint32_t dim,
+                        uint32_t rows, float *xn, int8_t *xq, float *xqd, void *stream);
 bool ops_rms_x16(const float *x, uint32_t n, uint32_t x_stride, const float *w, float eps, uint32_t rows, float *y,
                  uint32_t y_stride, void *x16, int32_t *overflow, void *stream);
 /* Inkling's loop control then a norm in one launch: row t's values out = x - tanh(forget) x + tanh(gain) m

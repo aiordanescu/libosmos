@@ -22,6 +22,9 @@
 #define MC5_EXPERT_READERS 12
 #define MC5_PARTS 12 /* MC5_PROFILE's parts (hip_mc5_make.c names them) */
 #define MC5_JOINT_MAX 4 /* a joint's members at most (q, gate, k, v) */
+/* a decode / verify step's tokens up to which its attention writes the output projection's f16 rows itself (fa_dec16's
+   side output) - past it they are rounded from att: 0.25.2's bound, a speed choice (the same f16 either way) */
+#define MC5_ATT_X16_DECODE 32
 
 /* matrices on one input, for a decode: each type's members one matrix (their rows concatenated at load: a row's sums
    its own, the same bits) and one launch (mv_joint), each member's output its own buffer */
@@ -43,7 +46,9 @@ struct Mc5Forward
   const Mc5Weights *w;
   uint32_t max_tokens, max_ctx, logit_rows;
   void **dev;     /* the model's dense tensors on the GPU, by index in its table (the routed experts the membrane's) */
-  Mc5Joint j_attn[MC5_MAX_LAYERS], j_ffn[MC5_MAX_LAYERS]; /* q, gate, k, v; the shared (or dense) gate and up */
+  Mc5Joint j_attn[MC5_MAX_LAYERS], j_ffn[MC5_MAX_LAYERS]; /* q, gate, k, v; the shared (or dense) gate and up -
+                                                           j_attn's runs unread since 0.25.2 (mm_batch / mat_pair
+                                                           take its members), its buffer their layout still */
   void **joints;  /* their concatenated buffers (the record's), n_joints of them */
   uint32_t n_joints;
   bool *in_joint; /* a tensor's device bytes inside a joint (not freed alone) */
@@ -76,9 +81,10 @@ struct Mc5Forward
   uint64_t moe_cap;
   int32_t *pin_idx;
   float *pin_w;
-  /* the read math's f16 inputs (the widest matrix input, MM_MAX_TOKENS rows), the experts' gathered slots, f16's
+  /* the read math's f16 inputs (the widest matrix input, x16_rows rows), the experts' gathered slots, f16's
      overflow and the router's fault (one buffer: fault = overflow + 1), read with one copy */
   void *x16, *xe16;
+  uint32_t x16_rows;
   int32_t *overflow, *fault, *pin_flags;
   OverflowFlag ovf;
   /* a step's buffers (max_tokens rows) */
@@ -148,15 +154,16 @@ typedef struct Mc5Run
 
 bool mc5_alloc(GpuBufs *b, void *p, uint64_t bytes);
 bool mc5_pinned(GpuBufs *b, void *p, uint64_t bytes);
-/* y = W x for n tokens: a decode's the matvec, a read's the matrix cores where mm takes the type and shape */
-bool mc5_mat(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
-             bool read);
+/* y = W x for n tokens, a decode's and a read's alike: the matrix cores where mm takes the type and shape (x's f16
+   already in f->x16 when ready), else the matvec */
+bool mc5_mat(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y);
 bool mc5_mat_ready(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
-                   float *y, bool read, bool ready);
+                   float *y, bool ready);
 bool mc5_mat_pair(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
-                  float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready);
+                  float *y1, const float *x, uint32_t cols, uint32_t n, bool *ready);
 bool mc5_attn_x16(const Mc5Forward *f, int l);
 bool mc5_ffn_x16(const Mc5Forward *f, int l);
+bool mc5_moe_q8(const Mc5Forward *f, int l);
 /* a named step to the probe, the stream waited for: true without one */
 bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 /* layer l's blocks on the step's residual h, its input normed into xn before (the layer's attention norm) and the
@@ -169,7 +176,6 @@ uint64_t mc5_read_slots(uint64_t n, const Mc5Geometry *g);
 bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err);
 /* every layer's joints made (hip_mc5_layer.c); a joint's launches over n tokens of x, member m's output into dsts[m] */
 bool mc5_joints_make(Mc5Forward *f);
-bool mc5_joint(Mc5Forward *f, const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts);
 bool mc5_joint_on(const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts, void *st);
 /* the drafter made (hip_mc5_draft.c): its taps checked against these layers, its file uploaded, its buffers */
 bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, uint32_t window, bool q8, char *err);
