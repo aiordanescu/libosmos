@@ -16,6 +16,7 @@
 #include "osmos/recur/recur.h"
 #include "osmos/err.h"
 #include "recur_gated.h"
+#include "recur_hist.h"
 
 typedef struct EntryDev
 {
@@ -44,6 +45,7 @@ struct Recur
   int n_gated, entry_at;
   int16_t mixer_at[RECUR_LAYERS_MAX];
   float *bscratch;                       /* their launches' (recur_gated_scratch) */
+  RecurHist *hist;                       /* the depth-attention bridges and their history (Loop4-HC), or NULL */
   uint64_t identity;
 };
 
@@ -96,29 +98,6 @@ static bool put_entry(Recur *r, const RecurBridge *br, int q, char *err)
       !put_f32(&p[RECUR_R5A_A], d->a, 2 * D * rk, NULL, err) || !put_f32(&p[RECUR_R5A_B], d->b, rk * D, NULL, err))
     return false;
   d->zero = zs && zm;
-  return true;
-}
-
-/* a depth-attention bridge on every pass of T: its gates zero on each (the references' short circuit: the entry the
-   anchor itself, a mixer nothing) - the Loop4-HC bridges this build runs */
-static bool zero_bridge(const RecurSpec *s, int b, int T, char *err)
-{
-  const uint64_t D = (uint64_t)s->hc * s->d;
-  for (int p = 1; p < T; p++)
-  {
-    RecurPassHost h;
-    if (!recur_fold_pass(s, b, T, p, &h, err))
-      return false;
-    bool zero = true;
-    for (uint64_t i = 0; i < D && zero; i++)
-      zero = h.g1[i] == 0.0f && h.g2[i] == 0.0f;
-    recur_pass_host_free(&h);
-    const RecurBridgeKind k = s->bridge[b].kind;
-    if (!zero)
-      return osmos_fail(err, "recur: %s's %s at layer %d: not run by this build (only its gates all zero are)",
-                        s->format == RECUR_FMT_V3 ? "alesha-v3" : "Loop4-HC",
-                        k == RECUR_ENTRY_GATED || k == RECUR_ENTRY_HIST ? "entry" : "mixer", s->bridge[b].layer);
-  }
   return true;
 }
 
@@ -191,18 +170,16 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
       r->n_gated++;
       continue;
     }
-    if (k != RECUR_ENTRY_R5A) /* Loop4-HC's: their gates zero */
-    {
-      if (!zero_bridge(s, i, (int)o->passes, err))
-        return false;
+    if (k == RECUR_ENTRY_HIST || k == RECUR_MIXER_HIST) /* (Loop4-HC's depth-attention bridges: recur_hist_make's) */
       continue;
-    }
     r->entry_rank = s->bridge[i].rank;
     for (int q = 0; q < s->bridge[i].n_slots; q++)
       if (!put_entry(r, &s->bridge[i], q, err))
         return false;
   }
-  for (int v = 0; v < r->sch.n_visits; v++)
+  if (!recur_hist_make(s, o->passes, o->prompt_split, b, &r->bufs, &r->hist, err))
+    return false;
+  for (int v = 0; v < r->sch.n_visits && !r->hist; v++) /* (Loop4-HC's exits: its history's) */
     exits = exits || (r->sch.v[v].out & RECUR_OUT_EXIT);
   const uint64_t B = b->rows, hc = m->hc, D = m->d, F = sizeof(float);
   r->anchor = calloc(b->subs, sizeof *r->anchor), r->anchor_aux = calloc(b->subs, sizeof *r->anchor_aux);
@@ -266,7 +243,8 @@ void recur_destroy(Recur *r)
 {
   if (!r)
     return;
-  gpu_bufs_free(&r->bufs);
+  gpu_bufs_free(&r->bufs); /* (before the pointers it writes NULL to: the history's among them) */
+  recur_hist_destroy(r->hist);
   free(r->anchor), free(r->anchor_aux), free(r->ref_h), free(r->exit), free(r->gated), free(r->v3);
   free(r);
 }
@@ -284,8 +262,12 @@ bool recur_in(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRow
   bool ok = true;
   if ((v->in & RECUR_IN_ENTRY) && r->entry_at >= 0) /* alesha-v3's: the last pass's exit and the anchor */
     ok = recur_gated_entry(&r->gated[r->entry_at], v->pass, r->anchor[sub], x->h, x->n, r->bscratch);
-  else if ((v->in & RECUR_IN_ENTRY) && r->format != RECUR_FMT_R5A) /* Loop4-HC's, zero-gated: the anchor itself */
-    ok = copy(x->h, r->anchor[sub], n * hc * D * F);
+  else if ((v->in & RECUR_IN_ENTRY) && r->hist) /* Loop4-HC's: the depth attention over the anchor and the exits */
+  {
+    if (!recur_hist_entry(r->hist, r->anchor[sub], v->pass, x, err))
+      return false;
+    ok = !r->aux || copy(x->aux, r->anchor_aux[sub], n * r->aux * F);
+  }
   else if (v->in & RECUR_IN_ENTRY) /* the pass's slot (the last trained past them), the anchor's aux */
   {
     const EntryDev *e = &r->entry[(v->pass < r->trained ? v->pass : r->trained - 1) - 1];
@@ -298,7 +280,9 @@ bool recur_in(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRow
     ok = ok && recur_gated_mixer(&r->gated[r->mixer_at[v->layer]], v->pass, x->h, r->exit[sub], x->n, r->bscratch);
   if (v->in & RECUR_IN_CD) /* LoopCD-Hidden: the last pass's exit against its reference, before the coda */
     ok = ok && recur_cd(x->h, r->ref_h[sub], r->omega, n * hc * D / r->cd_width, r->cd_width, x->h, NULL);
-  return ok || osmos_fail(err, "a GPU call failed (the recur module's entry)");
+  if (!ok)
+    return osmos_fail(err, "a GPU call failed (the recur module's entry)");
+  return !(v->in & RECUR_IN_SPLIT) || recur_hist_split(r->hist, x, err); /* (after LoopCD: the prompt rows' exit 0) */
 }
 
 bool recur_out(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRows *x, char err[OSMOS_ERR])
@@ -312,11 +296,14 @@ bool recur_out(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRo
   if (v->out & RECUR_OUT_ANCHOR) /* the prelude's streams, and the family's state beside them */
     ok = copy(r->anchor[x->sub], x->h, n * hc * D * F) &&
          (!r->aux || copy(r->anchor_aux[x->sub], x->aux, n * r->aux * F));
+  if (!ok)
+    return osmos_fail(err, "a GPU call failed (the recur module's anchor)");
+  if (!recur_hist_out(r->hist, v, x, err)) /* a mixer after the layer, then its output kept (before LoopCD's ref) */
+    return false;
   if (v->out & RECUR_OUT_CD_REF) /* LoopCD's reference: the pass before the last's exit, or the first's */
     ok = ok && copy(r->ref_h[x->sub], x->h, n * hc * D * F);
-  if (v->out & RECUR_OUT_EXIT) /* the pass's core exit: the next pass's mixers' source */
+  if ((v->out & RECUR_OUT_EXIT) && !r->hist) /* the core's exit: the next pass's mixers' (Loop4-HC's: its history) */
     ok = ok && copy(r->exit[x->sub], x->h, n * hc * D * F);
-  /* (a mixer after its layer: zero-gated, nothing - RECUR_OUT_MIXER's) */
   return ok || osmos_fail(err, "a GPU call failed (the recur module's anchor)");
 }
 
