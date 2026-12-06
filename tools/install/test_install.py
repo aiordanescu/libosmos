@@ -213,19 +213,18 @@ class Manifest(unittest.TestCase):
         for pid, rid, alias in (("gsq-rco-coder", "deepseek-1017-coder", "ds-coder"),
                                 ("gsq-rco-coder-uncensored", "deepseek-1017-coder-uncensored",
                                  "ds-coder-uncensored")):
-            g = m["packs"][pid]  # GSQ-RCO Coder: 5 shards, the IQ4_NL Engram 6 of 6
+            g = m["packs"][pid]  # GSQ-RCO Coder: 5 shards, every DeepSeek pack's MXFP8 Engram 6 of 6 (as ud-iq2_xxs)
             self.assertEqual(len(g["shards"]), 5)
-            self.assertEqual(g["table"], {"file": "engram-iq4_nl", "slot": [6, 6]})
+            self.assertEqual(g["table"], {"file": "engram-mxfp8", "slot": [6, 6]})
             self.assertEqual((g["picks"], g["overlay"]), (None, None))
             self.assertEqual((g["drafter"], g["npu"]), (["drafter-bin", "drafter-json"], "npu-ds"))
             self.assertEqual((g["rig"]["id"], g["rig"]["efforts"], g["rig"]["effort"], g["rig"]["aliases"]),
                              (rid, ["low", "high", "max"], "max", [alias]))
             self.assertEqual(g["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,
                                              "temperature": 1.0, "top_p": 1.0})
-        self.assertTrue(m["files"]["engram-iq4_nl"]["bytes"] > 50 * 10 ** 9)
-        self.assertEqual(m["files"]["engram-iq4_nl"]["stamp"], [6, 6])
-        self.assertEqual(osmos_install.needed(m, ["gsq-rco-coder", "gsq-rco-coder-uncensored"],
-                                              False).count("engram-iq4_nl"), 1)  # the shared Engram: fetched once
+        self.assertNotIn("engram-iq4_nl", m["files"])  # one Engram for every DeepSeek pack: none of its own
+        self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017", "gsq-rco-coder", "gsq-rco-coder-uncensored"],
+                                              False).count("engram-mxfp8"), 1)  # fetched once for them all
         q = m["packs"]["qwen38-ud-iq3_xxs"]
         self.assertEqual(q["drafter_kind"], "mtp")                            # its MTP head: one GGUF
         self.assertEqual((q["table"], q["picks"]), (None, None))                 # resident: no table, no picks
