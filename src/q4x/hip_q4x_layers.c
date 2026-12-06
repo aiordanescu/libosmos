@@ -8,21 +8,23 @@
 #include "osmos/err.h"
 
 
-#define TY(t) ((t)->type)
-static bool mm_takes(const GgufTensor *t, uint32_t rows, uint32_t cols, uint32_t xs, uint32_t ys)
+#define TY(t) q4x_type(f, (t))
+bool q4x_mm_takes(const Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, uint32_t xs, uint32_t ys)
 {
-  return mm_known(TY(t)) && mm_fits(TY(t), rows, cols) && xs >= cols && ys >= rows;
+  const bool ok_t = mm_known(TY(t)) || (f->bf16_mm && TY(t) == QTYPE_BF16);
+  return ok_t && mm_fits(TY(t), rows, cols) && xs >= cols && ys >= rows;
 }
 
 /* a small step's work beside the main stream's on s2 (the shared expert's way): only a matvec's - an mm converts its
    input into b.x16, which the main stream's matmuls read meanwhile. `ts` the work's weights (rows, cols each): every
    one the matvec's, else none goes to s2 */
-static bool beside(const GgufTensor *const *ts, const uint32_t *rows, const uint32_t *cols, int nt, uint32_t n)
+static bool beside(const Q4xForward *f, const GgufTensor *const *ts, const uint32_t *rows, const uint32_t *cols,
+                   int nt, uint32_t n)
 {
   if (n > Q4X_SIDE_STEP)
     return false;
   for (int i = 0; i < nt; i++)
-    if (mm_takes(ts[i], rows[i], cols[i], cols[i], rows[i]))
+    if (q4x_mm_takes(f, ts[i], rows[i], cols[i], cols[i], rows[i]))
       return false;
   return true;
 }
@@ -47,7 +49,7 @@ static bool mat_at(Q4xForward *f, const GgufTensor *t, uint64_t row0, uint32_t r
                    uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready)
 {
   const void *w = dev_at(f, t, row0);
-  if (!mm_takes(t, rows, cols, xs, ys))
+  if (!q4x_mm_takes(f, t, rows, cols, xs, ys))
     return mv_strided(TY(t), w, rows, cols, x, xs, n, y, ys, f->st);
   return mm_tokens(TY(t), w, rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->b.x16, f->b.overflow, ready, f->st);
 }
@@ -56,9 +58,9 @@ static bool mat2_at(Q4xForward *f, const GgufTensor *t0, uint64_t row0, uint32_t
                     const GgufTensor *t1, uint64_t row1, uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols,
                     const float *x, uint32_t xs, uint32_t n, bool ready)
 {
-  if (!mm_takes(t0, rows0, cols, xs, ys0) || !mm_takes(t1, rows1, cols, xs, ys1) || TY(t0) != TY(t1))
+  if (!q4x_mm_takes(f, t0, rows0, cols, xs, ys0) || !q4x_mm_takes(f, t1, rows1, cols, xs, ys1) || TY(t0) != TY(t1))
     return mat_at(f, t0, row0, rows0, cols, x, xs, n, y0, ys0, ready) &&
-           mat_at(f, t1, row1, rows1, cols, x, xs, n, y1, ys1, ready || mm_takes(t0, rows0, cols, xs, ys0));
+           mat_at(f, t1, row1, rows1, cols, x, xs, n, y1, ys1, ready || q4x_mm_takes(f, t0, rows0, cols, xs, ys0));
   return mm_tokens(TY(t0), dev_at(f, t0, row0), rows0, y0, ys0, dev_at(f, t1, row1), rows1, y1, ys1, cols, x, xs, n,
                    f->b.x16, f->b.overflow, ready, f->st);
 }
@@ -118,7 +120,7 @@ bool q4x_inj_wait(Q4xForward *f)
 static bool inject_of(Q4xForward *f, const GgufTensor *inject, uint64_t row0, uint32_t n, uint32_t hc, uint32_t hd)
 {
   Q4xBuf *b = &f->b;
-  if (!beside(&inject, &hc, &hd, 1, n))
+  if (!beside(f, &inject, &hc, &hd, 1, n))
     return mat_at(f, inject, row0, hc, hd, b->xn, hd, n, b->inj, hc, false);
   const bool ok = to_side(f) && mat_at(f, inject, row0, hc, hd, b->xn, hd, n, b->inj, hc, false);
   f->st = NULL;
@@ -135,12 +137,12 @@ static bool up_mean(Q4xForward *f, const GgufTensor *up, uint32_t n, uint32_t hc
   const uint32_t hd = hc * D;
   Q4xX16 sd;
   const Q4xX16 *ms = q4x_side(f, n, D, &sd);
-  if (x16 && mm_takes(up, hd, r, r, hd) &&
+  if (x16 && q4x_mm_takes(f, up, hd, r, r, hd) &&
       mm_run_gated_mean(TY(up), q4x_dev(f, up), hc, D, r, x16, n, b->xn, b->mixed, ms ? ms->x16 : NULL,
                         ms ? ms->row0 : 0, b->overflow, f->st))
     return true;
-  return (x16 && mm_takes(up, hd, r, r, hd) ? mm_run(TY(up), q4x_dev(f, up), hd, r, x16, n, b->gate, hd, f->st)
-                                             : q4x_mat(f, up, hd, r, b->lo, r, n, b->gate, hd, false)) &&
+  return (x16 && q4x_mm_takes(f, up, hd, r, r, hd) ? mm_run(TY(up), q4x_dev(f, up), hd, r, x16, n, b->gate, hd, f->st)
+                                                   : q4x_mat(f, up, hd, r, b->lo, r, n, b->gate, hd, false)) &&
          q4x_hc_gated_mean(b->xn, b->gate, n, hc, D, b->mixed, ms, NULL);
 }
 
@@ -154,7 +156,7 @@ static bool down_up(Q4xForward *f, const GgufTensor *down, const GgufTensor *up,
   Q4xBuf *b = &f->b;
   const uint32_t hd = hc * D;
   const float scale = 1.0f / (float)hc;
-  if (ready && n <= MM_SILU_MAX_TOKENS && mm_takes(down, r, hd, hd, r) && mm_takes(up, hd, r, r, hd) &&
+  if (ready && n <= MM_SILU_MAX_TOKENS && q4x_mm_takes(f, down, r, hd, hd, r) && q4x_mm_takes(f, up, hd, r, r, hd) &&
       mm_run_silu(TY(down), q4x_dev(f, down), r, hd, b->x16, n, b->lo, r, scale, b->x16b, b->overflow, f->st))
     return up_mean(f, up, n, hc, D, r, b->x16b);
   const Q4xX16 sx = {b->xe16, b->overflow, r, 0}; /* the silu's f16 for up_mean: b.x16 the mixer's input meanwhile */
@@ -174,11 +176,12 @@ bool q4x_mix(Q4xForward *f, const GgufTensor *norm, const GgufTensor *down, cons
   const bool ready = n <= MM_MAX_TOKENS;
   if (!q4x_inj_wait(f)) /* the last inject done: b.inj read here, b.xn written */
     return false;
-  /* a prompt's step: the norm and its inject one launch (q4x_hc_norm_inject_t: xn not read back, mv's bits) where the
-     inject is F32 or Q8_0. a small step keeps the two, the inject beside on s2 (fused, a block a token would be the one
-     block: slower) */
+  /* a prompt's step (past Q4X_SIDE_STEP, where s2 stops and n blocks saturate all CUs): the norm and its inject one
+     launch (q4x_hc_norm_inject_t: xn not read back, mv's bits) where the inject is F32, BF16 or Q8_0. smaller steps
+     keep the two (4*n parallel blocks for the norm, inject overlapped on s2) */
   const uint64_t inj_row0 = inject && inject == down ? r : 0; /* fused hc_*_down_inject: [down (r); inject (hc)] */
-  if (n > MM_TILE && inject && (TY(inject) == QTYPE_F32 || TY(inject) == QTYPE_Q8_0) && inject->dims[0] == hd &&
+  if (n > Q4X_SIDE_STEP && inject &&
+      (TY(inject) == QTYPE_F32 || TY(inject) == QTYPE_Q8_0 || TY(inject) == QTYPE_BF16) && inject->dims[0] == hd &&
       inject->dims[1] >= inj_row0 + hc &&
       q4x_hc_norm_inject_t(b->h, b->out, b->inj, n, hc, D, 1.0f / (float)hc, q4x_fv(f, norm), g->rms_eps, b->xn,
                            q4x_side(f, n, hd, &sd), TY(inject), dev_at(f, inject, inj_row0), b->inj, combine, NULL))
@@ -204,38 +207,93 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
   const uint64_t gate_row0 = L->gate == L->qkv ? ch : 0;    /* fused attn_qkv_gate: [qkv (ch); gate (in)] */
   const GgufTensor *gt[2] = {L->alpha, L->beta};
   const uint32_t gr[2] = {vh, vh}, gc[2] = {D, D};
-  const bool side_gates = beside(gt, gr, gc, 2, n);
-  bool ok = !side_gates || to_side(f);
-  ok = ok &&
-       mat2_at(f, L->alpha, alpha_row0, vh, b->al, vh, L->beta, 0, vh, b->be, vh, D, b->mixed, D, n,
-               !side_gates && ready) &&
-       q4x_ssm_gates(b->al, b->be, q4x_fv(f, L->dt), q4x_fv(f, L->a), n, vh, b->g, b->b, f->st);
-  f->st = NULL;
-  ok = ok && (!side_gates || hipEventRecord(f->e_gates, f->s2) == hipSuccess) &&
-       mat2_at(f, L->qkv, 0, ch, b->qkv, ch, L->gate, gate_row0, in, b->z, in, D, b->mixed, D, n, ready);
+  const bool side_gates = beside(f, gt, gr, gc, 2, n);
   const uint32_t kh = (uint32_t)g->ssm_groups, dim = (uint32_t)g->ssm_state;
-  Q4xConvRun cr[Q4X_MAX_RUNS];
-  Q4xDeltaRun dr[Q4X_MAX_RUNS];
+  uint32_t max_tok = 0;
   for (uint32_t i = 0; i < runs; i++)
+    if (r[i].n > max_tok)
+      max_tok = r[i].n;
+  const bool fused_prep = (uint32_t)g->ssm_conv == 4 && dim == Q4X_SSM_STATE && max_tok > 0 && max_tok <= 8;
+  const bool prep_gates = fused_prep && !side_gates;
+  bool ok = true;
+  if (!side_gates && ready && n <= MM_BATCH_TOKENS &&
+      TY(L->qkv) == TY(L->gate) && TY(L->qkv) == TY(L->beta) && TY(L->qkv) == TY(L->alpha) &&
+      q4x_mm_takes(f, L->qkv, ch, D, D, ch) && q4x_mm_takes(f, L->gate, in, D, D, in) &&
+      q4x_mm_takes(f, L->beta, vh, D, D, vh) && q4x_mm_takes(f, L->alpha, vh, D, D, vh))
   {
-    const Q4xSeq *s = r[i].s;
-    const uint64_t t0 = r[i].t0;
-    cr[i] = (Q4xConvRun){b->qkv + t0 * ch, s->conv[l], b->cv + t0 * ch, r[i].n, s->cur};
-    dr[i] = (Q4xDeltaRun){b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, b->qkn + t0 * 2 * kh * dim, s->ssm[l],
-                          b->ro + t0 * in, r[i].n, s->cur};
+    const MmPart parts[4] = {
+        {dev_at(f, L->qkv, 0), ch, b->x16, b->qkv, ch},
+        {dev_at(f, L->gate, gate_row0), in, b->x16, b->z, in},
+        {dev_at(f, L->beta, 0), vh, b->x16, b->be, vh},
+        {dev_at(f, L->alpha, alpha_row0), vh, b->x16, b->al, vh},
+    };
+    ok = mm_batch(TY(L->qkv), D, parts, 4, n, NULL) &&
+         (prep_gates || q4x_ssm_gates(b->al, b->be, q4x_fv(f, L->dt), q4x_fv(f, L->a), n, vh, b->g, b->b, NULL));
   }
-  ok = ok && q4x_conv_runs(cr, runs, ch, (uint32_t)g->ssm_conv, 1, q4x_fv(f, L->conv), Q4X_SLOTS, NULL) &&
-       (!side_gates || hipStreamWaitEvent(NULL, f->e_gates, 0) == hipSuccess) && /* the gates done */
-       q4x_delta_runs(dr, runs, kh, vh, dim, g->rms_eps, Q4X_SLOTS, NULL);
+  else
+  {
+    ok = !side_gates || to_side(f);
+    ok = ok &&
+         mat2_at(f, L->alpha, alpha_row0, vh, b->al, vh, L->beta, 0, vh, b->be, vh, D, b->mixed, D, n,
+                 !side_gates && ready) &&
+         (prep_gates || q4x_ssm_gates(b->al, b->be, q4x_fv(f, L->dt), q4x_fv(f, L->a), n, vh, b->g, b->b, f->st));
+    f->st = NULL;
+    ok = ok && (!side_gates || hipEventRecord(f->e_gates, f->s2) == hipSuccess) &&
+         mat2_at(f, L->qkv, 0, ch, b->qkv, ch, L->gate, gate_row0, in, b->z, in, D, b->mixed, D, n, ready);
+  }
+  const bool fuse_norm = dim == Q4X_SSM_STATE && (runs >= 4 || max_tok <= 8);
+  if (fused_prep)
+  {
+    Q4xSsmPrepRun pr[Q4X_MAX_RUNS];
+    Q4xDeltaNormRun dr[Q4X_MAX_RUNS];
+    for (uint32_t i = 0; i < runs; i++)
+    {
+      const Q4xSeq *s = r[i].s;
+      const uint64_t t0 = r[i].t0;
+      pr[i] = (Q4xSsmPrepRun){b->qkv + t0 * ch, prep_gates ? b->al + t0 * vh : NULL,
+                              prep_gates ? b->be + t0 * vh : NULL, s->conv[l], b->cv + t0 * ch,
+                              b->qkn + t0 * 2 * kh * dim, prep_gates ? b->g + t0 * vh : NULL,
+                              prep_gates ? b->b + t0 * vh : NULL, r[i].n, s->cur};
+      dr[i] = (Q4xDeltaNormRun){b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, fuse_norm ? b->z + t0 * in : NULL,
+                                b->qkn + t0 * 2 * kh * dim, s->ssm[l], (fuse_norm ? b->fo : b->ro) + t0 * in, r[i].n,
+                                s->cur, (uint32_t)t0};
+    }
+    ok = ok &&
+         q4x_ssm_prep_runs(pr, runs, kh, vh, dim, (uint32_t)g->ssm_conv, q4x_fv(f, L->conv),
+                           prep_gates ? q4x_fv(f, L->dt) : NULL, prep_gates ? q4x_fv(f, L->a) : NULL, g->rms_eps,
+                           Q4X_SLOTS, NULL) &&
+         (!side_gates || hipStreamWaitEvent(NULL, f->e_gates, 0) == hipSuccess) && /* the gates done */
+         q4x_delta_fused_runs(dr, runs, kh, vh, dim, g->rms_eps, Q4X_SLOTS, true,
+                              fuse_norm ? q4x_fv(f, L->ssm_norm) : NULL, fuse_norm ? q4x_side(f, n, in, &sd) : NULL,
+                              NULL);
+  }
+  else
+  {
+    Q4xConvRun cr[Q4X_MAX_RUNS];
+    Q4xDeltaRun dr[Q4X_MAX_RUNS];
+    for (uint32_t i = 0; i < runs; i++)
+    {
+      const Q4xSeq *s = r[i].s;
+      const uint64_t t0 = r[i].t0;
+      cr[i] = (Q4xConvRun){b->qkv + t0 * ch, s->conv[l], b->cv + t0 * ch, r[i].n, s->cur};
+      dr[i] = (Q4xDeltaRun){b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, b->qkn + t0 * 2 * kh * dim, s->ssm[l],
+                            b->ro + t0 * in, r[i].n, s->cur};
+    }
+    ok = ok && q4x_conv_runs(cr, runs, ch, (uint32_t)g->ssm_conv, 1, q4x_fv(f, L->conv), Q4X_SLOTS, NULL) &&
+         (!side_gates || hipStreamWaitEvent(NULL, f->e_gates, 0) == hipSuccess) && /* the gates done */
+         q4x_delta_runs(dr, runs, kh, vh, dim, g->rms_eps, Q4X_SLOTS, NULL);
+  }
   return ok &&
-         q4x_gated_norm(b->ro, q4x_fv(f, L->ssm_norm), b->z, n, vh, (uint32_t)g->ssm_state, g->rms_eps, b->fo,
-                        q4x_side(f, n, in, &sd), NULL) &&
+         ((fused_prep && fuse_norm) ||
+          q4x_gated_norm(b->ro, q4x_fv(f, L->ssm_norm), b->z, n, vh, (uint32_t)g->ssm_state, g->rms_eps, b->fo,
+                         q4x_side(f, n, in, &sd), NULL)) &&
          q4x_mat(f, L->ssm_out, D, in, b->fo, in, n, b->out, D, ready);
 }
 
 /* QSA's keys: the step's raw indexer keys (b.ikr, from b.mixed), each run's blocks it completes pooled into its own
-   (q4x_ix_pool_runs), its ring then its last raw keys */
-static bool runs_ix_keys(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n)
+   (q4x_ix_pool_runs), its ring then its last raw keys. proj_done: b.ikr already computed in mm_batch */
+static bool runs_ix_keys(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n, bool ready,
+                         bool proj_done)
 {
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
@@ -245,14 +303,14 @@ static bool runs_ix_keys(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
     pr[i] = (Q4xIxPoolRun){.raw = b->ikr + (uint64_t)c[i].t0 * Q4X_IX_DIM, .ring = c[i].ixr, .pooled = c[i].ixk,
                            .n_tok = c[i].n, .pos0 = c[i].pos, .block_table = c[i].block_table,
                            .page_size = KV_PAGE_TOKENS};
-  return mat(f, L->ix_k, Q4X_IX_DIM, D, b->mixed, D, n, b->ikr, Q4X_IX_DIM) &&
+  return (proj_done || q4x_mat(f, L->ix_k, Q4X_IX_DIM, D, b->mixed, D, n, b->ikr, Q4X_IX_DIM, ready)) &&
          q4x_ix_pool_runs(pr, runs, ratio, Q4X_IX_RING(ratio), &f->rope, q4x_fv(f, L->ix_k_norm), g->rms_eps, f->st);
 }
 
 /* QSA's picks: the step's indexer queries (b.iqr, from `mixed`), each run's normed and roped at its positions
    (b.iq), its tokens' blocks picked from its pooled keys (b.sel, b.npick at its rows) */
 static bool runs_ix_pick(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n,
-                         const float *mixed)
+                         const float *mixed, bool ready, bool proj_done)
 {
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
@@ -268,7 +326,7 @@ static bool runs_ix_pick(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
                             .npick = b->npick + t0, .n_tok = c[i].n, .pos0 = c[i].pos,
                             .block_table = c[i].block_table, .page_size = KV_PAGE_TOKENS};
   }
-  return mat(f, L->ix_q, ixq, D, mixed, D, n, b->iqr, ixq) &&
+  return (proj_done || q4x_mat(f, L->ix_q, ixq, D, mixed, D, n, b->iqr, ixq, ready)) &&
          q4x_ix_q_runs(qr, runs, heads, &f->rope, q4x_fv(f, L->ix_q_norm), g->rms_eps, f->st) &&
          q4x_ix_pick_runs(pkr, runs, heads, ratio, blocks, b->ixs, q4x_ix_scratch(f->max_ctx, ratio), f->st);
 }
@@ -335,15 +393,43 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
   const uint32_t ixq = (uint32_t)g->ix_heads * Q4X_IX_DIM;
   const GgufTensor *it[2] = {L->ix_k, L->ix_q};
   const uint32_t ir[2] = {Q4X_IX_DIM, ixq}, ic[2] = {D, D};
-  const bool side_ix = beside(it, ir, ic, any_sparse ? 2 : 1, n);
-  bool ok = !side_ix || (to_side(f) && runs_ix_keys(f, L, c, runs, n) &&
-                         (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed)));
+  const bool side_ix = beside(f, it, ir, ic, any_sparse ? 2 : 1, n);
+  bool ok = !side_ix || (to_side(f) && runs_ix_keys(f, L, c, runs, n, false, false) &&
+                         (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed, false, false)));
   f->st = NULL;
-  ok = ok && (!side_ix || hipEventRecord(f->e_ix, f->s2) == hipSuccess) &&
-       q4x_mat(f, L->q, 2 * q, D, b->mixed, D, n, b->qf, 2 * q, ready) &&
-       q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n, ready) && runs_kv(f, L, c, runs, heads) &&
-       (side_ix || (runs_ix_keys(f, L, c, runs, n) &&
-                    (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed)))) &&
+  ok = ok && (!side_ix || hipEventRecord(f->e_ix, f->s2) == hipSuccess);
+  bool ixk_batched = false, ixq_batched = false;
+  if (ok && ready && n <= MM_BATCH_TOKENS && TY(L->q) == TY(L->k) && TY(L->q) == TY(L->v) &&
+      q4x_mm_takes(f, L->q, 2 * q, D, D, 2 * q) && q4x_mm_takes(f, L->k, kv, D, D, kv) &&
+      q4x_mm_takes(f, L->v, kv, D, D, kv))
+  {
+    MmPart parts[5] = {
+        {q4x_dev(f, L->q), 2 * q, b->x16, b->qf, 2 * q},
+        {q4x_dev(f, L->k), kv, b->x16, b->kr, kv},
+        {q4x_dev(f, L->v), kv, b->x16, b->vr, kv},
+    };
+    uint32_t np = 3;
+    if (!side_ix && TY(L->ix_k) == TY(L->q) && q4x_mm_takes(f, L->ix_k, Q4X_IX_DIM, D, D, Q4X_IX_DIM))
+    {
+      parts[np++] = (MmPart){q4x_dev(f, L->ix_k), Q4X_IX_DIM, b->x16, b->ikr, Q4X_IX_DIM};
+      ixk_batched = true;
+    }
+    if (!side_ix && any_sparse && !split_dense && TY(L->ix_q) == TY(L->q) && q4x_mm_takes(f, L->ix_q, ixq, D, D, ixq))
+    {
+      parts[np++] = (MmPart){q4x_dev(f, L->ix_q), ixq, b->x16, b->iqr, ixq};
+      ixq_batched = true;
+    }
+    ok = mm_batch(TY(L->q), D, parts, np, n, NULL);
+  }
+  else
+  {
+    ok = ok && q4x_mat(f, L->q, 2 * q, D, b->mixed, D, n, b->qf, 2 * q, ready) &&
+         q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n, ready);
+  }
+  ok = ok && runs_kv(f, L, c, runs, heads) &&
+       (side_ix || (runs_ix_keys(f, L, c, runs, n, ready, ixk_batched) &&
+                    (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed, ready && !split_dense,
+                                                 ixq_batched)))) &&
        (!side_ix || hipStreamWaitEvent(NULL, f->e_ix, 0) == hipSuccess); /* the picks done */
   if (split_dense)
   {
@@ -401,7 +487,7 @@ bool q4x_attention_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint3
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
   const uint32_t D = (uint32_t)g->n_embd, kvh = (uint32_t)g->n_kv_heads, hd = (uint32_t)g->head_dim, kv = kvh * hd;
-  return q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n,
-                  n <= MM_MAX_TOKENS) && /* b.x16 the mixer's mixed (q4x_mix) */
-         runs_kv(f, L, c, runs, 0) && runs_ix_keys(f, L, c, runs, n);
+  const bool ready = n <= MM_MAX_TOKENS;
+  return q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n, ready) && /* b.x16: mixed */
+         runs_kv(f, L, c, runs, 0) && runs_ix_keys(f, L, c, runs, n, ready, false);
 }

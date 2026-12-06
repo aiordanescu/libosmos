@@ -20,14 +20,16 @@ namespace quant {
 enum Type : uint32_t {
   kF32 = QTYPE_F32, kQ8_0 = QTYPE_Q8_0, kQ5_K = QTYPE_Q5_K, kQ6_K = QTYPE_Q6_K, kIQ2_XXS = QTYPE_IQ2_XXS,
   kIQ2_XS = QTYPE_IQ2_XS, kIQ1_S = QTYPE_IQ1_S, kIQ4_NL = QTYPE_IQ4_NL, kIQ2_S = QTYPE_IQ2_S, kIQ1_M = QTYPE_IQ1_M,
-  kBF16 = QTYPE_BF16, kMXFP4 = QTYPE_MXFP4, kMXFP8 = QTYPE_MXFP8, kIQ3_XXS = QTYPE_IQ3_XXS, kIQ4_XS = QTYPE_IQ4_XS,
-  kQ4_0 = QTYPE_Q4_0, kQ2_0 = QTYPE_Q2_0, kQ2_K = QTYPE_Q2_K, kQ4_K = QTYPE_Q4_K, kQ3_K = QTYPE_Q3_K, kQ5_1 = QTYPE_Q5_1, kNVFP4 = QTYPE_NVFP4,
-  kF8_E4M3 = QTYPE_F8_E4M3,
+  kBF16 = QTYPE_BF16, kMXFP4 = QTYPE_MXFP4, kMXFP8 = QTYPE_MXFP8, kFP8_128 = QTYPE_FP8_128, kIQ3_XXS = QTYPE_IQ3_XXS,
+  kIQ4_XS = QTYPE_IQ4_XS, kQ4_0 = QTYPE_Q4_0, kQ2_0 = QTYPE_Q2_0, kQ2_K = QTYPE_Q2_K, kQ4_K = QTYPE_Q4_K,
+  kQ3_K = QTYPE_Q3_K, kQ5_1 = QTYPE_Q5_1, kNVFP4 = QTYPE_NVFP4, kF8_E4M3 = QTYPE_F8_E4M3,
   kQ5_KR = 0x100 | kQ5_K,  // Q5_K repacked a 16-row tile at a time (below; not a GGUF's: the forward's, at load)
+  kBF16R = 0x100 | kBF16,  // BF16 row-rotated (row r left by (r & 15) * 128 vals): mm's, breaks 4/8/16 KB channel camping
 };
 
 constexpr int kChunk = 8;
 constexpr int kQK = 256;  // a K-quant's or an IQ type's values a block
+constexpr int kQ128 = 128;  // FP8_128's values a block
 constexpr int kQ32 = 32;  // Q8_0's, IQ4_NL's and Q4_0's
 constexpr int kQ64 = 64;  // Q2_0's and NVFP4's
 constexpr float kIq1Delta = 0.125f;
@@ -36,18 +38,20 @@ template <Type T> struct Block;
 #define QUANT_BLOCK(name) \
   template <> struct Block<k##name> { static constexpr int values = QTYPE_##name##_VALUES, bytes = QTYPE_##name##_BYTES; };
 QUANT_BLOCK(Q8_0) QUANT_BLOCK(Q5_K) QUANT_BLOCK(Q6_K) QUANT_BLOCK(IQ2_XXS) QUANT_BLOCK(IQ2_XS) QUANT_BLOCK(IQ4_NL)
-QUANT_BLOCK(IQ1_M) QUANT_BLOCK(MXFP4) QUANT_BLOCK(MXFP8) QUANT_BLOCK(IQ1_S) QUANT_BLOCK(IQ2_S) QUANT_BLOCK(IQ3_XXS)
-QUANT_BLOCK(IQ4_XS) QUANT_BLOCK(Q4_0) QUANT_BLOCK(Q2_0) QUANT_BLOCK(Q2_K) QUANT_BLOCK(Q3_K) QUANT_BLOCK(Q4_K) QUANT_BLOCK(Q5_1) QUANT_BLOCK(NVFP4)
+QUANT_BLOCK(IQ1_M) QUANT_BLOCK(MXFP4) QUANT_BLOCK(MXFP8) QUANT_BLOCK(FP8_128) QUANT_BLOCK(IQ1_S) QUANT_BLOCK(IQ2_S)
+QUANT_BLOCK(IQ3_XXS) QUANT_BLOCK(IQ4_XS) QUANT_BLOCK(Q4_0) QUANT_BLOCK(Q2_0) QUANT_BLOCK(Q2_K) QUANT_BLOCK(Q3_K)
+QUANT_BLOCK(Q4_K) QUANT_BLOCK(Q5_1) QUANT_BLOCK(NVFP4)
 #undef QUANT_BLOCK
 template <> struct Block<kQ5_KR> { static constexpr int values = kQK, bytes = 180; };  // a row's share of a tile's
 // no block: a chunk of the table's one-value "blocks"
 template <> struct Block<kF32> { static constexpr int values = kChunk, bytes = QTYPE_F32_BYTES * kChunk; };
 template <> struct Block<kBF16> { static constexpr int values = kChunk, bytes = QTYPE_BF16_BYTES * kChunk; };
+template <> struct Block<kBF16R> { static constexpr int values = kChunk, bytes = QTYPE_BF16_BYTES * kChunk; };
 template <> struct Block<kF8_E4M3> { static constexpr int values = kChunk, bytes = QTYPE_F8_E4M3_BYTES * kChunk; };
 static_assert(QTYPE_F32_VALUES == 1 && QTYPE_BF16_VALUES == 1 && QTYPE_F8_E4M3_VALUES == 1,
               "F32, BF16 and F8_E4M3 decode a value at a time");
 static_assert(Block<kQ8_0>::values == kQ32 && Block<kIQ4_NL>::values == kQ32 && Block<kMXFP4>::values == kQ32 &&
-                  Block<kMXFP8>::values == kQ32 &&
+                  Block<kMXFP8>::values == kQ32 && Block<kFP8_128>::values == kQ128 &&
                   Block<kQ5_K>::values == kQK && Block<kQ6_K>::values == kQK && Block<kIQ1_M>::values == kQK &&
                   Block<kIQ2_XXS>::values == kQK && Block<kIQ2_XS>::values == kQK && Block<kIQ1_S>::values == kQK &&
                   Block<kIQ2_S>::values == kQK && Block<kIQ3_XXS>::values == kQK &&
@@ -157,6 +161,12 @@ __device__ inline const uint8_t* chunk_at(const uint8_t* base, uint32_t row, uin
 
 template <Type T>
 __device__ inline const uint8_t* at(const uint8_t* w, uint32_t row, uint32_t cols, uint32_t c, int* k) {
+  if constexpr (T == kBF16R) {
+    *k = 0;
+    const uint32_t cpr = cols / kChunk;
+    const uint32_t c_rot = (c + ((row & 15u) << 4)) & (cpr - 1u);
+    return w + ((uint64_t) row * cpr + c_rot) * Block<kBF16R>::bytes;
+  }
   return chunk_at<T>(row_base<T>(w, row, cols), row, c, k);
 }
 
@@ -316,6 +326,16 @@ template <> __device__ inline void decode<kMXFP8>(const uint8_t* b, int k, float
   for (int j = 0; j < kChunk; j++) v[j] = mul(d, rnd::e4m3_value(b[1 + k * kChunk + j]));
 }
 
+// FP8_128 (id 60): 128 values, 4-byte F32 scale then 128 E4M3FN codes (132 bytes, 4-byte aligned): lossless 1x128
+// block-scaled FP8 matching PyTorch float8_e4m3fn * float32 weight_scale_inv
+template <> __device__ inline void decode<kFP8_128>(const uint8_t* b, int k, float* v) {
+  const float d = __uint_as_float(*(const uint32_t*) b);
+  const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
+  const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
+  for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((uint8_t) (q0 >> (8 * j))));
+  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((uint8_t) (q1 >> (8 * j))));
+}
+
 // (d * (2s + 1)) * (grid + delta); d an f16 in the top nibbles of the four scale words, a 3-bit s each 16 values
 // IQ2_XS's sums with a grid of 1024 and the signs stored: d, qs (32 index bytes), signs (32), qh (2 high index bits
 // for each 8), scales (a nibble for each 16)
@@ -362,6 +382,7 @@ template <> __device__ inline void decode<kF8_E4M3>(const uint8_t* b, int k, flo
 template <> __device__ inline void decode<kBF16>(const uint8_t* b, int k, float* v) {
   for (int j = 0; j < kChunk; j++) v[j] = __uint_as_float(ld16(b + 2 * (k * kChunk + j)) << 16);
 }
+template <> __device__ inline void decode<kBF16R>(const uint8_t* b, int k, float* v) { decode<kBF16>(b, k, v); }
 
 template <> __device__ inline void decode<kF32>(const uint8_t* b, int k, float* v) {
   for (int j = 0; j < kChunk; j++) v[j] = __uint_as_float(ld32(b + 4 * (k * kChunk + j)));
@@ -453,6 +474,68 @@ template <> __device__ inline h8 decode_h<kMXFP8>(const uint8_t* b, int k) {
   }
   return __builtin_bit_cast(h8, out);
 }
+
+// FP8_128 as f16, decode<kFP8_128>'s bits with branchless E4M3 -> f16*2^-8 -> F32 conversion: every finite E4M3 code
+// (normal or subnormal) shifted 7 into an f16 is exact value * 2^-8; multiplying by d * 2^8 (exponent + 8, exact for
+// normal d with exponent in [-111, +111]) produces the exact F32 product d * e4m3_value(c) bit-for-bit, then rounds
+// once to f16. NaN codes (0x7F, 0xFF) or extreme/subnormal/Inf/NaN scales fall back to generic decode<kFP8_128>
+__device__ inline h8 fp8_128_chunk_h(const uint8_t* b, int k, uint32_t du, uint32_t exp_d, float d256) {
+  const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
+  const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
+  const uint32_t nan = (((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
+  if (nan || exp_d < 16u || exp_d > 238u) {
+    float v[kChunk];
+    decode<kFP8_128>(b, k, v);
+    h8 h;
+    for (int j = 0; j < kChunk; j++) {
+      osmos_keep(v[j]);
+      h[j] = (_Float16) v[j];
+    }
+    return h;
+  }
+  (void) du;
+  h8 out;
+#pragma unroll
+  for (int w = 0; w < 2; w++) {
+    const uint32_t q = w ? q1 : q0;
+#pragma unroll
+    for (int p = 0; p < 2; p++) {
+      const uint32_t u = osmos_perm(0, q, p ? 0x0C030C02u : 0x0C010C00u);
+      const uint32_t hp = ((u << 8) & 0x80008000u) | ((u << 7) & 0x3F803F80u);
+      float x0 = mul(d256, __half2float(__ushort_as_half((unsigned short) (hp & 0xFFFFu))));
+      float x1 = mul(d256, __half2float(__ushort_as_half((unsigned short) (hp >> 16))));
+      osmos_keep(x0);
+      osmos_keep(x1);
+      out[4 * w + 2 * p] = (_Float16) x0;
+      out[4 * w + 2 * p + 1] = (_Float16) x1;
+    }
+  }
+  return out;
+}
+
+template <> __device__ inline h8 decode_h<kFP8_128>(const uint8_t* b, int k) {
+  const uint32_t du = *(const uint32_t*) b;
+  const uint32_t exp_d = (du >> 23) & 0xFFu;
+  return fp8_128_chunk_h(b, k, du, exp_d, __uint_as_float(du + (8u << 23)));
+}
+
+// BF16 as f16, decode<kBF16>'s bits with one 128-bit coalesced vector load instead of 8 scalar 16-bit loads
+template <> __device__ inline h8 decode_h<kBF16>(const uint8_t* b, int k) {
+  const uint4 w = *(const uint4*) (b + 16 * k);
+  const uint32_t u[4] = {w.x, w.y, w.z, w.w};
+  h8 h;
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    float f0 = __uint_as_float((u[i] & 0xFFFFu) << 16);
+    float f1 = __uint_as_float(u[i] & 0xFFFF0000u);
+    osmos_keep(f0);
+    osmos_keep(f1);
+    h[2 * i] = (_Float16) f0;
+    h[2 * i + 1] = (_Float16) f1;
+  }
+  return h;
+}
+template <> __device__ inline h8 decode_h<kBF16R>(const uint8_t* b, int k) { return decode_h<kBF16>(b, k); }
 
 // Q5_K as f16, decode<kQ5_K>'s bits with fewer operations: (d sc) q exact in F32 (11-bit f16 x 6-bit scale x 5-bit
 // code = 22 bits <= 24), so one fma rounds identically to mul + fsub; branchless scale unpack matching decode_h<kQ4_K>
@@ -711,6 +794,13 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
       out[i] = scaled_bytes_h(iq4nl_bytes((w[2 * (i % 2)] >> sh) & 0x0F0F0F0Fu),
                               iq4nl_bytes((w[2 * (i % 2) + 1] >> sh) & 0x0F0F0F0Fu), dl);
     }
+  } else if constexpr (T == kFP8_128 && N > 1) {  // a 128-value block's F32 scale loaded once for N chunks
+    static_assert(N == 2 || N == 4, "a run within one block");
+    const uint32_t du = *(const uint32_t*) b;
+    const uint32_t exp_d = (du >> 23) & 0xFFu;
+    const float d256 = __uint_as_float(du + (8u << 23));
+#pragma unroll
+    for (int i = 0; i < N; i++) out[i] = fp8_128_chunk_h(b, k + i, du, exp_d, d256);
   } else {
     #pragma unroll
     for (int i = 0; i < N; i++) out[i] = decode_h<T>(b, k + i);

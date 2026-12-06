@@ -59,16 +59,39 @@ typedef struct Q4xDeltaRun
   uint32_t cur;
 } Q4xDeltaRun;
 
+typedef struct Q4xSsmPrepRun
+{
+  const float *x, *alpha, *beta; /* alpha/beta NULL when dt/a NULL (gates skipped) */
+  float *ring, *y, *qk, *g, *b;  /* y: V-head channels [2*k_heads*dim .. ch) written; Q/K go straight to qk */
+  uint32_t n_tok;
+  uint32_t cur;
+} Q4xSsmPrepRun;
+
+typedef struct Q4xDeltaNormRun
+{
+  const float *qkv, *g, *b, *z; /* z NULL when norm_w NULL (no fused gated_norm) */
+  float *qk, *ring, *out;       /* out: gated_norm output when norm_w != NULL, else raw delta output */
+  uint32_t n_tok;
+  uint32_t cur;
+  uint32_t row0; /* token offset into side->x16 when norm_w != NULL and side != NULL */
+} Q4xDeltaNormRun;
+
 bool q4x_conv(const float *x, uint32_t n_tok, uint32_t ch, uint32_t taps, uint32_t dilation, const float *w,
               float *ring, uint32_t slots, uint32_t cur, float *y, void *stream);
 bool q4x_conv_runs(const Q4xConvRun *runs, uint32_t n_runs, uint32_t ch, uint32_t taps, uint32_t dilation,
                    const float *w, uint32_t slots, void *stream);
 bool q4x_ssm_gates(const float *alpha, const float *beta, const float *dt, const float *a, uint32_t n_tok,
                    uint32_t heads, float *g, float *b, void *stream);
+bool q4x_ssm_prep_runs(const Q4xSsmPrepRun *runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads, uint32_t dim,
+                       uint32_t taps, const float *conv_w, const float *dt, const float *a, float eps, uint32_t slots,
+                       void *stream);
 bool q4x_delta(const float *qkv, const float *g, const float *b, uint32_t n_tok, uint32_t k_heads, uint32_t v_heads,
                uint32_t dim, float eps, float *qk, float *ring, uint32_t slots, uint32_t cur, float *out, void *stream);
 bool q4x_delta_runs(const Q4xDeltaRun *runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads, uint32_t dim,
                     float eps, uint32_t slots, void *stream);
+bool q4x_delta_fused_runs(const Q4xDeltaNormRun *runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads,
+                          uint32_t dim, float eps, uint32_t slots, bool skip_qk, const float *norm_w,
+                          const Q4xX16 *side, void *stream);
 bool q4x_gated_norm(const float *x, const float *w, const float *z, uint32_t n_tok, uint32_t heads, uint32_t dim,
                     float eps, float *y, const Q4xX16 *side, void *stream);
 
@@ -156,8 +179,9 @@ typedef struct Q4xPick
 #define Q4X_CONV_TAPS_MAX 8 /* a conv's taps (and dilation) at most: q4x_ssm's (ssm.conv_kernel, ple.conv_kernel) */
 #define Q4X_FF_TILE 16      /* an expert's width in whole tiles of: q4x_moe's (mm's MM_TILE) */
 /* the types q4x_rows decodes a row of (the n-gram table's and token_embd's) */
-#define Q4X_ROWS_TYPES \
-  ((1u << 7) | (1u << 8) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 20) | (1u << 30)) /* Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16 */
+#define Q4X_ROWS_TYPES                                                                                                 \
+  ((1ull << 7) | (1ull << 8) | (1ull << 12) | (1ull << 13) | (1ull << 14) | (1ull << 20) | (1ull << 30) |              \
+   (1ull << 60)) /* Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16, FP8_128 */
 #define Q4X_IX_RUNS_MAX 16 /* q4x_ix_*_runs' most runs in one launch (chunked past it) */
 
 typedef struct Q4xIxQRun
@@ -205,6 +229,10 @@ bool q4x_ix_pick_runs(const Q4xIxPickRun *runs, uint32_t n_runs, uint32_t heads,
 
 bool q4x_route(const float *logits, uint32_t n_tok, uint32_t n_exp, uint32_t k, int32_t *ids, float *w,
                int32_t *rows, void *stream);
+bool q4x_route_tok(const float *logits, uint32_t n_tok, uint32_t n_exp, uint32_t k, uint32_t chunk,
+                   const void *const *tab, int32_t *ids, float *w, int32_t *rows, int32_t *gidx, int32_t *sidx,
+                   float *wsel, int32_t *cnt, int32_t *xrow, const void **wptr, const float *x, uint32_t x_cols,
+                   int8_t *xq, float *xqd, void *stream);
 #define Q4X_GROUP_TENSORS 3 /* an MoE's expert tensors: gate, up, down */
 typedef struct Q4xExpertTiles
 {

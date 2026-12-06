@@ -88,6 +88,7 @@ extern "C" bool q4x_rows(uint32_t type, const void* table, uint64_t row_bytes, u
     case quant::kQ6_K: return rows_launch<quant::kQ6_K>(table, row_bytes, row_values, rows, n, out, st(stream));
     case quant::kIQ4_NL: return rows_launch<quant::kIQ4_NL>(table, row_bytes, row_values, rows, n, out, st(stream));
     case quant::kBF16: return rows_launch<quant::kBF16>(table, row_bytes, row_values, rows, n, out, st(stream));
+    case quant::kFP8_128: return rows_launch<quant::kFP8_128>(table, row_bytes, row_values, rows, n, out, st(stream));
     default: return false;
   }
 }

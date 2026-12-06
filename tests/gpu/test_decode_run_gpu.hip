@@ -89,6 +89,15 @@ static void check(const char* name, std::initializer_list<int> f16_at) {
     }
     if (T == quant::kQ4_K && i % 13 == 0)
       for (int o = 4; o < 16; o++) b[o] = 0xFF;  // every scale and min 63
+    if (T == quant::kFP8_128) {
+      uint32_t f = (uint32_t) b[0] | (uint32_t) b[1] << 8 | (uint32_t) b[2] << 16 | (uint32_t) b[3] << 24;
+      if (((f >> 23) & 0xFFu) == 0xFFu) f &= ~(1u << 23);  // finite F32 scale (NaN * NaN payload is unordered)
+      if (i % 7 == 0) f &= 0x807FFFFFu;                    // subnormal (or zero)
+      if (i % 11 == 0) f = (f & 0x80000000u) | 0x7F7FFFFFu;  // FLT_MAX
+      if (i % 13 == 0) f = (f & 0x807FFFFFu) | ((uint32_t) (i % 26 == 0 ? 15u : 16u) << 23);    // low threshold
+      if (i % 17 == 0) f = (f & 0x807FFFFFu) | ((uint32_t) (i % 34 == 0 ? 238u : 239u) << 23);  // high threshold
+      b[0] = (uint8_t) f, b[1] = (uint8_t) (f >> 8), b[2] = (uint8_t) (f >> 16), b[3] = (uint8_t) (f >> 24);
+    }
   }
   uint8_t* d;
   unsigned long long* bad;
@@ -115,6 +124,8 @@ int main() {
   check<quant::kIQ4_XS>("IQ4_XS", {0});
   check<quant::kIQ3_XXS>("IQ3_XXS", {0});
   check<quant::kMXFP8>("MXFP8", {});  // every byte random: each E8M0 scale, each E4M3 code (NaN's among them)
+  check<quant::kFP8_128>("FP8_128", {});  // random F32 scales + random E4M3 codes (NaNs, subnormals, extremes)
+  check<quant::kBF16>("BF16", {});        // random BF16 words (subnormals, extremes, Inf, NaN)
   check<quant::kNVFP4>("NVFP4", {});
   std::printf("[test_decode_run_gpu] ok\n");
   return 0;

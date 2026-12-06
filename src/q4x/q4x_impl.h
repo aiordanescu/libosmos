@@ -127,6 +127,8 @@ struct Q4xForward
   int32_t tap_layer[Q4X_MAX_TAPS]; /* Q4xOptions' tap_layers, ascending; n_taps of them */
   uint32_t n_taps;
   bool stream_ngram;
+  bool bf16_mm; /* route BF16 dense matrices through mm (WMMA) when the model's dense weights are BF16 */
+  uint8_t *bf16r_m, *bf16r_ov, *bf16r_mtp; /* 1 per tensor repacked in place to QUANT_BF16R (q4x_type) */
   bool no_int8; /* the experts' int8 decode off (Q4xOptions') */
   bool reading; /* the steps a prompt's read (q4x_forward_reading): the matrix cores at any size, never int8 */
   int ple_fd;
@@ -250,6 +252,8 @@ bool q4x_mat2(Q4xForward *f, const GgufTensor *t0, uint32_t rows0, float *y0, ui
 bool q4x_overflow_read(Q4xForward *f);
 bool q4x_overflow_ok(Q4xForward *f, char *err);
 const void *q4x_dev(const Q4xForward *f, const GgufTensor *t);
+uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t);
+bool q4x_repack_bf16r(Q4xForward *f, char *err);
 /* the NPU's (hip_q4x_npu.c): a layer's share of n tokens' picks taken from its tables and packed (0: none); its gate and
    up, then its down, once the GPU's of each are queued */
 int q4x_npu_take(Q4xForward *f, const Q4xLayer *L, uint32_t n, const Q4xExpertBounds *bd, const Q4xExpertTiles *et,
@@ -308,4 +312,5 @@ bool q4x_upload_mtp(OsmosLedger *l, const Gguf *g, void ***dev, char *err);
 
 /* hip_q4x_layers.c's, for hip_q4x_moe.c */
 const float *q4x_fv(const Q4xForward *f, const GgufTensor *t);
+bool q4x_mm_takes(const Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, uint32_t xs, uint32_t ys);
 const Q4xX16 *q4x_side(Q4xForward *f, uint32_t n, uint32_t cols, Q4xX16 *s);

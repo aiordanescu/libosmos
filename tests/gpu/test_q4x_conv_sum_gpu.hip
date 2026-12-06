@@ -174,6 +174,84 @@ static void conv_ring(uint32_t ch) {
   std::printf("  conv_ring: 4 taps, slots=10, cur={0,7,9}, n={1,2,3,5,17} single & batched: bit-exact\n");
 }
 
+// verify q4x_ssm_prep_runs (fused conv + ring + qk_norm + gates) bit-exact vs q4x_conv_runs + q4x_ssm_gates + q4x_delta_runs's qk_norm
+static void ssm_prep(uint32_t n_runs, const uint32_t* n_toks, uint32_t kh, uint32_t vh, uint32_t slots, bool with_gates) {
+  constexpr uint32_t kTaps = 4, kHist = kTaps - 1, kDim = Q4X_SSM_STATE;
+  const uint32_t ch = (2 * kh + vh) * kDim, qk_ch = 2 * kh * kDim;
+  uint32_t tot_tok = 0;
+  for (uint32_t r = 0; r < n_runs; r++) tot_tok += n_toks[r];
+  std::vector<float> x((size_t) tot_tok * ch), w((size_t) ch * kTaps), dt(vh), a(vh);
+  std::vector<float> alpha((size_t) tot_tok * vh), beta((size_t) tot_tok * vh);
+  for (float& v : x) v = 4.0f * uniform();
+  for (float& v : w) v = uniform();
+  for (float& v : dt) v = uniform();
+  for (float& v : a) v = -0.5f - std::fabs(uniform());
+  for (float& v : alpha) v = 3.0f * uniform();
+  for (float& v : beta) v = 3.0f * uniform();
+  float *dx = dev(x), *dw = dev(w), *ddt = dev(dt), *da = dev(a), *dal = dev(alpha), *dbe = dev(beta);
+  float *y_ref = nullptr, *y_got = nullptr, *qk_ref = nullptr, *qk_got = nullptr;
+  float *g_ref = nullptr, *g_got = nullptr, *b_ref = nullptr, *b_got = nullptr;
+  float *dummy_ssm = nullptr, *dummy_out = nullptr;
+  CHECK(hipMalloc(&y_ref, x.size() * 4) == hipSuccess && hipMalloc(&y_got, x.size() * 4) == hipSuccess);
+  CHECK(hipMalloc(&qk_ref, (size_t) tot_tok * qk_ch * 4) == hipSuccess &&
+        hipMalloc(&qk_got, (size_t) tot_tok * qk_ch * 4) == hipSuccess);
+  CHECK(hipMalloc(&g_ref, (size_t) tot_tok * vh * 4) == hipSuccess &&
+        hipMalloc(&g_got, (size_t) tot_tok * vh * 4) == hipSuccess);
+  CHECK(hipMalloc(&b_ref, (size_t) tot_tok * vh * 4) == hipSuccess &&
+        hipMalloc(&b_got, (size_t) tot_tok * vh * 4) == hipSuccess);
+  CHECK(hipMalloc(&dummy_ssm, (size_t) slots * vh * kDim * kDim * 4) == hipSuccess &&
+        hipMemset(dummy_ssm, 0, (size_t) slots * vh * kDim * kDim * 4) == hipSuccess);
+  CHECK(hipMalloc(&dummy_out, (size_t) tot_tok * vh * kDim * 4) == hipSuccess);
+  CHECK(hipMemset(y_got, 0x5A, x.size() * 4) == hipSuccess);
+
+  std::vector<float*> ring_ref(n_runs), ring_got(n_runs);
+  std::vector<Q4xConvRun> cr(n_runs);
+  std::vector<Q4xDeltaRun> dr(n_runs);
+  std::vector<Q4xSsmPrepRun> pr(n_runs);
+  uint32_t t0 = 0;
+  for (uint32_t r = 0; r < n_runs; r++) {
+    std::vector<float> h((size_t) slots * kHist * ch);
+    for (float& v : h) v = 4.0f * uniform();
+    ring_ref[r] = dev(h);
+    ring_got[r] = dev(h);
+    const uint32_t cur = (r * 3 + 1) % slots;
+    cr[r] = {dx + (size_t) t0 * ch, ring_ref[r], y_ref + (size_t) t0 * ch, n_toks[r], cur};
+    dr[r] = {y_ref + (size_t) t0 * ch, g_ref + (size_t) t0 * vh, b_ref + (size_t) t0 * vh,
+             qk_ref + (size_t) t0 * qk_ch, dummy_ssm, dummy_out + (size_t) t0 * vh * kDim, n_toks[r], cur};
+    pr[r] = {dx + (size_t) t0 * ch, with_gates ? dal + (size_t) t0 * vh : nullptr,
+             with_gates ? dbe + (size_t) t0 * vh : nullptr, ring_got[r], y_got + (size_t) t0 * ch,
+             qk_got + (size_t) t0 * qk_ch, with_gates ? g_got + (size_t) t0 * vh : nullptr,
+             with_gates ? b_got + (size_t) t0 * vh : nullptr, n_toks[r], cur};
+    t0 += n_toks[r];
+  }
+  const float eps = 1e-6f;
+  if (with_gates) CHECK(q4x_ssm_gates(dal, dbe, ddt, da, tot_tok, vh, g_ref, b_ref, nullptr));
+  CHECK(q4x_conv_runs(cr.data(), n_runs, ch, kTaps, 1, dw, slots, nullptr));
+  CHECK(q4x_delta_runs(dr.data(), n_runs, kh, vh, kDim, eps, slots, nullptr));
+  CHECK(q4x_ssm_prep_runs(pr.data(), n_runs, kh, vh, kDim, kTaps, dw, with_gates ? ddt : nullptr,
+                          with_gates ? da : nullptr, eps, slots, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+
+  CHECK(differ(qk_got, qk_ref, (size_t) tot_tok * qk_ch) == 0);
+  if (with_gates) {
+    CHECK(differ(g_got, g_ref, (size_t) tot_tok * vh) == 0);
+    CHECK(differ(b_got, b_ref, (size_t) tot_tok * vh) == 0);
+  }
+  // V-head channels of y must match bit-for-bit for every token
+  std::vector<uint32_t> hy_ref(x.size()), hy_got(x.size());
+  CHECK(hipMemcpy(hy_ref.data(), y_ref, x.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(hy_got.data(), y_got, x.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  for (uint32_t t = 0; t < tot_tok; t++)
+    for (uint32_t c = qk_ch; c < ch; c++)
+      CHECK(hy_got[(size_t) t * ch + c] == hy_ref[(size_t) t * ch + c]);
+  for (uint32_t r = 0; r < n_runs; r++) {
+    CHECK(differ(ring_got[r], ring_ref[r], (size_t) slots * kHist * ch) == 0);
+    CHECK(hipFree(ring_ref[r]) == hipSuccess && hipFree(ring_got[r]) == hipSuccess);
+  }
+  for (float* p : {dx, dw, ddt, da, dal, dbe, y_ref, y_got, qk_ref, qk_got, g_ref, g_got, b_ref, b_got, dummy_ssm, dummy_out})
+    CHECK(hipFree(p) == hipSuccess);
+}
+
 int main() {
   std::printf("[test_q4x_conv_sum_gpu] start\n");
   int ndev = 0;
@@ -184,6 +262,19 @@ int main() {
   for (uint32_t n : {1u, 3u, 8u, 37u, 2048u}) conv(n, 10240);  // Qwen3.8's DeltaNet channels
   conv(5, 300);                                                // channels past a block's, not 256s
   conv_ring(300);
+  {
+    const uint32_t t1[] = {1};
+    const uint32_t t4[] = {4};
+    const uint32_t t8_1[] = {1, 1, 1, 1, 1, 1, 1, 1};
+    const uint32_t t8_mix[] = {1, 2, 4, 8, 3, 5, 1, 4};
+    ssm_prep(1, t1, 16, 32, 10, true);
+    ssm_prep(1, t1, 16, 32, 1, true);
+    ssm_prep(1, t4, 16, 32, 10, true);
+    ssm_prep(8, t8_1, 16, 32, 10, true);
+    ssm_prep(8, t8_mix, 16, 32, 10, true);
+    ssm_prep(8, t8_mix, 16, 48, 4, false);
+    std::printf("  ssm_prep: fused conv + ring + qk_norm + gates (1..8 runs, 1..8 tok, slots=1..10): bit-exact\n");
+  }
   for (uint32_t n : {1u, 7u, 512u}) moe_sum(n, 10, 2560, 0);  // Qwen3.8's experts
   moe_sum(9, 3, 2560, 1);                                      // a misaligned row: the fallback
   moe_sum(9, 3, 2562, 0);                                      // a width not a multiple of 4: the fallback

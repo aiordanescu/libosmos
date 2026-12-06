@@ -35,6 +35,7 @@ void q4x_forward_destroy(Q4xForward *f)
   free(f->exp_fds);
   free(f->h_ex), free(f->h_by), free(f->h_row), free(f->h_run), free(f->h_est), free(f->h_gidx);
   free(f->h_hidx), free(f->h_cnt), free(f->h_ent), free(f->moe_build);
+  free(f->bf16r_m), free(f->bf16r_ov), free(f->bf16r_mtp);
   q4x_free_table(f, f->w->model, f->dev);
   if (f->w->table && f->tab_dev)
     q4x_free_table(f, f->w->table, f->tab_dev);
@@ -95,6 +96,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
   f->w = w, f->mtp = mtp, f->max_ctx = max_ctx, f->max_tokens = max_tokens, f->stream_ngram = o->stream_ngram;
+  f->bf16_mm = w->output->type == QTYPE_BF16;
   f->no_int8 = o->no_int8;
   f->ledger = o->ledger;
   const Q4xDflash *df = o->dflash;
@@ -171,7 +173,8 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
       (f->stream_ngram && !q4x_ple_stream(f, err)) ||
       (mtp && ((mtp->model != w->model && !q4x_upload_mtp(f->ledger, mtp->model, &f->mtp_dev, err)) ||
                !q4x_mtp_buffers(f, err))) ||
-      (f->df && (!q4x_upload(f->ledger, NULL, f->df->model, NULL, NULL, &f->df_dev, err) || !q4x_df_buffers(f, err))))
+      (f->df && (!q4x_upload(f->ledger, NULL, f->df->model, NULL, NULL, &f->df_dev, err) || !q4x_df_buffers(f, err))) ||
+      !q4x_repack_bf16r(f, err))
     return q4x_forward_destroy(f), NULL;
   /* the fixed part, counted (experts_plan's): the tables read, the records' buffers (incl. kv_pool) - not the GPU's
      free memory before and after, which anything else moves */

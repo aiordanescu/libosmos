@@ -145,7 +145,21 @@ void q4x_forward_reading(Q4xForward *f, bool on)
     f->reading = on;
 }
 
-bool q4x_forward_int8(const Q4xForward *f) { return f && !f->no_int8 && q8_enabled(); }
+bool q4x_forward_int8(const Q4xForward *f)
+{
+  if (!f || f->no_int8 || !q8_enabled())
+    return false;
+  const Q4xGeometry *g = &f->w->geo;
+  if (g->n_embd % 32 != 0 || g->ff_exp % 32 != 0)
+    return false;
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const Q4xLayer *L = &f->w->layer[l];
+    if (TY(L->exp_gate) == TY(L->exp_up) && q8_takes(TY(L->exp_gate)) && q8_takes(TY(L->exp_down)))
+      return true;
+  }
+  return false;
+}
 
 bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
 {
@@ -174,7 +188,9 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
     else if (!streamed)
       et.base[i] = q4x_dev(f, t[i]), et.bytes[i] = t[i]->bytes / E;
   }
-  if (!mat(f, L->router, E, D, b->mixed, D, n, b->rl, E) || !q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL))
+  /* router: when q4x_moe_shared ran on s2 using b.x16b for swiglu, b.x16 still holds b.mixed's f16 (read-only on
+     both streams); otherwise b.x16 was overwritten by q4x_moe_shared so mm converts from b.mixed */
+  if (!q4x_mat(f, L->router, E, D, b->mixed, D, n, b->rl, E, f->moe_side && n <= MM_MAX_TOKENS))
     return false;
   /* a decode's or a verify's experts on int8 (q8_experts): every expert in memory route_tok's tables (each expert's
      picks one entry; its fault - a pick out of range or twice, q4x_route's never - b.overflow's: the step refused),
@@ -192,15 +208,24 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
                      .x = b->mixed, .x_rows = n, .xq = b->q_x, .xqd = b->q_xd, .lim = INFINITY, .ga = b->ga,
                      .up = b->up, .h = b->ga, .h_rows = e, .hq = b->q_h, .hqd = b->q_hd, .y = b->y};
     const int32_t *sidx = b->q_sidx;
-    const bool tables = tab ? route_tok(b->ids, b->w, n, k, E, chunk, et.tab[0], b->q_gidx, b->q_sidx, b->q_wsel,
-                                        b->q_cnt, b->q_xrow, b->q_wptr, b->overflow, NULL)
-                            : host_q8(f, (int)(L - f->w->layer), chunk, e, &q8n, &sidx);
+    const bool fused_rt = tab && E <= 256 && k <= 32 && e <= 1024 && chunk <= ROUTE_MAX_CHUNK;
+    if (fused_rt)
+      q8n.x = NULL; /* b->mixed quantized in parallel with routing on idle CUs inside q4x_route_tok */
+    const bool tables =
+        fused_rt ? q4x_route_tok(b->rl, n, E, k, chunk, et.tab[0], b->ids, b->w, b->rows, b->q_gidx, b->q_sidx,
+                                 b->q_wsel, b->q_cnt, b->q_xrow, b->q_wptr, b->mixed, D, b->q_x, b->q_xd, NULL)
+                 : (q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL) &&
+                    (tab ? route_tok(b->ids, b->w, n, k, E, chunk, et.tab[0], b->q_gidx, b->q_sidx, b->q_wsel,
+                                     b->q_cnt, b->q_xrow, b->q_wptr, b->overflow, NULL)
+                         : host_q8(f, (int)(L - f->w->layer), chunk, e, &q8n, &sidx)));
     const bool wait_sh = f->moe_side;
     f->moe_side = false;
     return tables && q8_experts(&q8n, NULL) &&
            (!wait_sh || hipStreamWaitEvent(NULL, f->e_out, 0) == hipSuccess) && /* the shared expert's done */
            q4x_moe_sum(b->y, sidx, b->w, n, k, D, b->sh, b->sl, b->out, NULL);
   }
+  if (!q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL))
+    return false;
   /* each expert read once for up to 128 of the step's tokens that picked it (q4x_expert_tiles, mm_group) */
   if ((streamed ? !host_tiles(f, (int)(L - f->w->layer), e, &bd, &et, D, ff)
                 : !q4x_expert_tiles(b->ids, e, k, E, D, ff, &et, NULL)))
@@ -214,9 +239,19 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const bool npu = npu_res > 0;
   const bool wait_sh = f->moe_side;
   f->moe_side = false;
-  return mm_x16_rows(b->mixed, D, et.gidx, bd.slots, D, b->xe16, b->overflow, NULL) &&
-         experts(t[0], et.ptr[0], et.cnt, b, &bd, n, ff, D, et.xg, b->ga, et.yg) &&
-         experts(t[1], et.ptr[1], et.cnt, b, &bd, n, ff, D, et.xg, b->up, et.yg) &&
+  /* At n == 1 with moe_side active, b->x16 already holds b->mixed's exact f16 bits (written by q4x_mix and read-only
+     on s2), so all k experts read b->x16 at offset 0 directly without running mm_x16_rows */
+  const bool reuse_x16 = n == 1 && wait_sh && !npu;
+  const void *gx16 = reuse_x16 ? b->x16 : b->xe16;
+  const uint32_t *gxo = reuse_x16 ? NULL : et.xg;
+  const bool pair_gu = !npu && TY(t[0]) == TY(t[1]);
+  return (reuse_x16 || mm_x16_rows(b->mixed, D, et.gidx, bd.slots, D, b->xe16, b->overflow, NULL)) &&
+         (pair_gu ? mm_group_tile_runs_pair(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS,
+                                            n, ff, D, gx16, gxo, b->ga, b->up, et.yg, NULL)
+                  : (mm_group_tile_runs(TY(t[0]), et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, ff, D, gx16,
+                                        gxo, b->ga, et.yg, NULL) &&
+                     mm_group_tile_runs(TY(t[1]), et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, ff, D, gx16,
+                                        gxo, b->up, et.yg, NULL))) &&
          (!npu || q4x_npu_gate_up(f, L, D, ff)) &&
          q4x_swiglu_rows(b->ga, b->up, ff, et.hidx, bd.slots, b->xe16, b->overflow, NULL) &&
          (!npu || q4x_npu_pack_down(f, ff)) &&
@@ -235,11 +270,10 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const uint32_t D = (uint32_t)g->n_embd, sff = (uint32_t)g->ff_shexp;
   Q4xX16 sd;
   /* a small step's (decode, a draft's verify): the shared expert on the second stream, beside the routed experts -
-     both latency-bound at a few tokens, together nearer the memory's bandwidth. it reads the mixer's outputs alone
-     (b.mixed, b.x16) and writes b.sh, b.sl and its own f16 into b.x16; skip s2 if L->router would also use b.x16
-     via mm_tokens on the main stream */
-  const bool router_uses_x16 = mm_known(TY(L->router)) && mm_fits(TY(L->router), (uint32_t)g->n_experts, D);
-  const bool side_stream = n <= Q4X_SIDE_STEP && !router_uses_x16;
+     both latency-bound at a few tokens, together nearer the memory's bandwidth. it reads b.mixed and b.x16 read-only
+     and writes its swiglu f16 into b.x16b (sized to MM_SILU_MAX_TOKENS * max(hc_rank, sff)), so L->router on the main
+     stream may also read b.x16 safely without a race */
+  const bool side_stream = n <= Q4X_SIDE_STEP && n <= MM_SILU_MAX_TOKENS;
   f->moe_side = false;
   if (side_stream && (hipEventRecord(f->e_in, NULL) != hipSuccess || hipStreamWaitEvent(f->s2, f->e_in, 0) != hipSuccess))
     return false;
@@ -250,10 +284,15 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
     f->st = NULL;
     return false;
   }
+  const bool sh_down_mm = q4x_mm_takes(f, L->sh_down, D, sff, sff, D);
+  const Q4xX16 side_b = {b->x16b, b->overflow, sff, 0};
+  const Q4xX16 *sw_side = side_stream ? (sh_down_mm ? &side_b : NULL) : q4x_side(f, n, sff, &sd);
   const bool ok = q4x_mat2(f, L->sh_gate, sff, b->shg, sff, L->sh_up, sff, b->shu, sff, D, b->mixed, D, n,
                            n <= MM_MAX_TOKENS) &&
-                  q4x_swiglu(b->shg, b->shu, (uint64_t)n * sff, b->shg, q4x_side(f, n, sff, &sd), f->st) &&
-                  q4x_mat(f, L->sh_down, D, sff, b->shg, sff, n, b->sh, D, n <= MM_MAX_TOKENS) &&
+                  q4x_swiglu(b->shg, b->shu, (uint64_t)n * sff, b->shg, sw_side, f->st) &&
+                  (side_stream && sh_down_mm
+                       ? mm_run(q4x_type(f, L->sh_down), q4x_dev(f, L->sh_down), D, sff, b->x16b, n, b->sh, D, f->st)
+                       : q4x_mat(f, L->sh_down, D, sff, b->shg, sff, n, b->sh, D, n <= MM_MAX_TOKENS)) &&
                   mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1);
   f->st = NULL;
   if (ok && side_stream)

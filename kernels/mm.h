@@ -98,7 +98,7 @@ struct Silu {
 #endif
 template <quant::Type T>
 constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kIQ3_XXS || T == quant::kIQ4_NL ||
-                       T == quant::kIQ4_XS;
+                       T == quant::kIQ4_XS || T == quant::kFP8_128;
 template <quant::Type T, int CPR, int CH>
 constexpr int run_chunks() {
   return !kRuns<T> ? 1 : CPR % RUN_MAX == 0 && CH % RUN_MAX == 0 ? RUN_MAX : CPR % 2 == 0 && CH % 2 == 0 ? 2 : 1;
@@ -218,28 +218,40 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       }
     }
     osmos_wave_barrier();  // the wave's LDS in order: its writes, then its reads
-    osmos_fa a[G];
-    for (int g = 0; g < G; g++) a[g] = osmos_load_a(lds + g * kTile, S::kRowLds);
-    osmos_wave_barrier();
-    if (kPipe<G, CT> && tiles == CT) {  // every tile real: the next tile's x loaded under this one's WMMAs
-      osmos_fb bc[G], bn[G];
-      for (int g = 0; g < G; g++) bc[g] = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
+    if constexpr (CT == 1 && (T == quant::kBF16R || T == quant::kFP8_128)) {
+      // Stream one 16x16 fragment at a time at CT==1: cuts ~100 VGPRs (a[G]+bx[G]) for higher wave occupancy while
+      // running the exact same osmos_mma chain in g = 0..G-1 order (0-ULP identical)
 #pragma unroll
-      for (int ct = 0; ct < CT; ct++) {
-        if (ct + 1 < CT)
-          for (int g = 0; g < G; g++) bn[g] = osmos_load_b(xb[ct + 1] + (uint64_t) (k0 / kTile + g) * kFrag);
-        for (int g = 0; g < G; g++) acc[ct] = osmos_mma(a[g], bc[g], acc[ct]);
-        if (ct + 1 < CT)
-          for (int g = 0; g < G; g++) bc[g] = bn[g];
+      for (int g = 0; g < G; g++) {
+        const osmos_fa ag = osmos_load_a(lds + g * kTile, S::kRowLds);
+        const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
+        acc[0] = osmos_mma(ag, bg, acc[0]);
       }
-    } else
+      osmos_wave_barrier();
+    } else {
+      osmos_fa a[G];
+      for (int g = 0; g < G; g++) a[g] = osmos_load_a(lds + g * kTile, S::kRowLds);
+      osmos_wave_barrier();
+      if (kPipe<G, CT> && tiles == CT) {  // every tile real: the next tile's x loaded under this one's WMMAs
+        osmos_fb bc[G], bn[G];
+        for (int g = 0; g < G; g++) bc[g] = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
 #pragma unroll
-      for (int ct = 0; ct < CT; ct++)
-        if (CT == 1 || ct < tiles) {  // the whole wave: past the tokens, nothing
-          osmos_fb bx[G];
-          for (int g = 0; g < G; g++) bx[g] = osmos_load_b(xb[ct] + (uint64_t) (k0 / kTile + g) * kFrag);
-          for (int g = 0; g < G; g++) acc[ct] = osmos_mma(a[g], bx[g], acc[ct]);
+        for (int ct = 0; ct < CT; ct++) {
+          if (ct + 1 < CT)
+            for (int g = 0; g < G; g++) bn[g] = osmos_load_b(xb[ct + 1] + (uint64_t) (k0 / kTile + g) * kFrag);
+          for (int g = 0; g < G; g++) acc[ct] = osmos_mma(a[g], bc[g], acc[ct]);
+          if (ct + 1 < CT)
+            for (int g = 0; g < G; g++) bc[g] = bn[g];
         }
+      } else
+#pragma unroll
+        for (int ct = 0; ct < CT; ct++)
+          if (CT == 1 || ct < tiles) {  // the whole wave: past the tokens, nothing
+            osmos_fb bx[G];
+            for (int g = 0; g < G; g++) bx[g] = osmos_load_b(xb[ct] + (uint64_t) (k0 / kTile + g) * kFrag);
+            for (int g = 0; g < G; g++) acc[ct] = osmos_mma(a[g], bx[g], acc[ct]);
+          }
+    }
   }
   float* part = (float*) lds_all;
 #pragma unroll
@@ -660,13 +672,15 @@ struct Parts {
   const uint8_t* w[kBatch];
   const _Float16* x16[kBatch];
   float* y[kBatch];
-  uint32_t rows[kBatch], ys[kBatch];
+  uint32_t rows[kBatch], ys[kBatch], tile_end[kBatch];
 };
 template <quant::Type T, class S, int CT>
-__global__ __launch_bounds__(kWave* S::kWaves) void batch_kernel(Parts p, uint32_t cols, uint32_t n) {
+__global__ __launch_bounds__(kWave* S::kWaves) void batch_kernel(Parts p, uint32_t count, uint32_t cols, uint32_t n) {
   __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
-  const uint32_t b = blockIdx.y, row0 = blockIdx.x * kTile;
-  if (row0 >= p.rows[b]) return;  // the whole block
+  const uint32_t ti = blockIdx.x;
+  uint32_t b = 0;
+  while (b + 1 < count && ti >= p.tile_end[b]) b++;
+  const uint32_t row0 = (ti - (b ? p.tile_end[b - 1] : 0)) * kTile;
   tile<T, S, CT>(p.w[b], row0, cols, p.x16[b], cols, blockIdx.z * kTile * CT, n, p.y[b], p.ys[b], lds, Silu{},
                  StoreY{});
 }
@@ -854,7 +868,23 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_kernel(const uint8_t* 
   __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
   const uint32_t m = blockIdx.y, c0 = blockIdx.z * kTile * CT;
   if (c0 >= (uint32_t) cnt[m]) return;  // the whole block
-  tile<T, S, CT>(w[m], blockIdx.x * kTile, cols, x16 + xoff[m], xts, c0, (uint32_t) cnt[m], y + yoff[m], ys, lds);
+  tile<T, S, CT>(w[m], blockIdx.x * kTile, cols, x16 + (xoff ? xoff[m] : 0u), xts, c0, (uint32_t) cnt[m], y + yoff[m],
+                 ys, lds);
+}
+
+// two same-shape expert roles (gate and up) over the same x16 in one launch (grid.y = 2 * n_mat): doubles active blocks
+// at small batch counts and halves launch overhead with identical tiles and 0-ULP identical sums
+template <quant::Type T, class S, int CT>
+__global__ __launch_bounds__(kWave* S::kWaves) void group_pair_kernel(
+    const uint8_t* const* __restrict__ w0, const uint8_t* const* __restrict__ w1, const int32_t* __restrict__ cnt,
+    uint32_t n_mat, uint32_t cols, const _Float16* __restrict__ x16, const uint32_t* __restrict__ xoff, uint32_t xts,
+    float* __restrict__ y0, float* __restrict__ y1, const uint32_t* __restrict__ yoff, uint32_t ys) {
+  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  const bool second = blockIdx.y >= n_mat;
+  const uint32_t m = second ? blockIdx.y - n_mat : blockIdx.y, c0 = blockIdx.z * kTile * CT;
+  if (c0 >= (uint32_t) cnt[m]) return;
+  tile<T, S, CT>((second ? w1 : w0)[m], blockIdx.x * kTile, cols, x16 + (xoff ? xoff[m] : 0u), xts, c0,
+                 (uint32_t) cnt[m], (second ? y1 : y0) + yoff[m], ys, lds);
 }
 
 // group_kernel's one column tile (1 .. 16 tokens a matrix) for the codebook types at 128-value slabs (kOneTile):
@@ -915,7 +945,7 @@ __global__ __launch_bounds__(kWave* W) void group_tile_kernel(const uint8_t* con
     if (!n) continue;  // an entry of no tokens: its weights never read (a caller's table may hold none: NULL)
     const __amdgpu_buffer_rsrc_t rs =
         __builtin_amdgcn_make_buffer_rsrc((void*) (w[m] + (uint64_t) row0 * rb), 0, (int) (kTile * rb), kBufWord3);
-    const _Float16* xb = x16 + xoff[m] + x16_at(col, 0, xts);
+    const _Float16* xb = x16 + (xoff ? xoff[m] : 0u) + x16_at(col, 0, xts);
     const bool live = (uint32_t) col < n;
     f8 acc = {};
     for (uint32_t k0 = wave * SL; k0 < cols; k0 += W * SL) {

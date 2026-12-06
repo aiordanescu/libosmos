@@ -11,7 +11,7 @@
 #include "osmos/err.h"
 
 /* a role's types: a mask of the table's ids (qtype.h), or any type its path reads */
-#define TY(name) (1u << QTYPE_##name)
+#define TY(name) (1ull << QTYPE_##name)
 #define MAT QTYPE_MV        /* a matrix a token reads: the matvec */
 #define EXPERTS QTYPE_MV_TOK /* the experts, by their tokens */
 #define EMBED QTYPE_EMBED   /* a token's row */
@@ -34,7 +34,7 @@ typedef struct Role
   size_t field;
   When when;
   uint32_t path;
-  uint32_t types;
+  uint64_t types;
   Dim dims[GGUF_MAX_DIMS];
 } Role;
 

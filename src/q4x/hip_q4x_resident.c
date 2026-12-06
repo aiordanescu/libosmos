@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/quant.h"
 #include "osmos/mem/arena.h"
 #include "osmos/mem/host_slots.h"
 #include "osmos/mem/experts.h"
@@ -38,6 +39,85 @@ const void *q4x_dev(const Q4xForward *f, const GgufTensor *t)
   if (d && t >= d->tensors && t < d->tensors + d->n_tensors)
     return f->df_dev[t - d->tensors];
   return f->mtp_dev[t - f->mtp->model->tensors];
+}
+
+/* the type the GPU reads a resident tensor as (QUANT_BF16R if repacked in place at load, else its file's type) */
+uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t)
+{
+  if (!f || !t || !f->bf16_mm)
+    return t ? t->type : 0;
+  const Gguf *m = f->w->model, *o = f->w->overlay;
+  if (f->bf16r_m && t >= m->tensors && t < m->tensors + m->n_tensors)
+    return f->bf16r_m[t - m->tensors] ? QUANT_BF16R : t->type;
+  if (f->bf16r_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
+    return f->bf16r_ov[t - o->tensors] ? QUANT_BF16R : t->type;
+  if (f->bf16r_mtp && f->mtp && f->mtp->model != m &&
+      t >= f->mtp->model->tensors && t < f->mtp->model->tensors + f->mtp->model->n_tensors)
+    return f->bf16r_mtp[t - f->mtp->model->tensors] ? QUANT_BF16R : t->type;
+  return t->type;
+}
+
+static bool repack_one_bf16r(Q4xForward *f, const GgufTensor *t)
+{
+  if (!t || t->type != QTYPE_BF16 || t->n_dims != 2)
+    return true;
+  const uint64_t cols = t->dims[0], rows = t->dims[1];
+  if (!rows || rows % MM_TILE || cols < 2048 || cols > 16384 || (cols & (cols - 1)))
+    return true;
+  uint8_t *flag = NULL;
+  const Gguf *m = f->w->model, *o = f->w->overlay;
+  if (f->bf16r_m && t >= m->tensors && t < m->tensors + m->n_tensors)
+    flag = &f->bf16r_m[t - m->tensors];
+  else if (f->bf16r_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
+    flag = &f->bf16r_ov[t - o->tensors];
+  else if (f->bf16r_mtp && f->mtp && f->mtp->model != m &&
+           t >= f->mtp->model->tensors && t < f->mtp->model->tensors + f->mtp->model->n_tensors)
+    flag = &f->bf16r_mtp[t - f->mtp->model->tensors];
+  if (!flag || *flag)
+    return true;
+  void *dev = (void *)q4x_dev(f, t);
+  if (!dev || !quant_repack_bf16r(dev, (uint32_t)rows, (uint32_t)cols, dev, NULL))
+    return false;
+  *flag = 1;
+  return true;
+}
+
+static bool repack_layer_bf16r(Q4xForward *f, const Q4xLayer *L)
+{
+  const GgufTensor *const ts[] = {
+      L->hc_attn_down != L->hc_attn_inject ? L->hc_attn_down : NULL,
+      L->hc_ffn_down != L->hc_ffn_inject ? L->hc_ffn_down : NULL,
+      L->qkv, L->gate, L->alpha, L->beta, L->ssm_out,
+      L->q, L->k, L->v, L->out, L->ix_k, L->ix_q,
+      L->router, L->sh_gate, L->sh_up, L->sh_down,
+      L->ple_key, L->ple_value,
+  };
+  for (size_t i = 0; i < sizeof ts / sizeof *ts; i++)
+    if (!repack_one_bf16r(f, ts[i]))
+      return false;
+  return true;
+}
+
+/* repack power-of-2-wide resident BF16 mm matrices in place to QUANT_BF16R (0 extra VRAM, 0-ULP identical): eliminates
+   4/8/16 KB DRAM-channel camping on dense layers while leaving lookup tables and mv-only tensors untouched */
+bool q4x_repack_bf16r(Q4xForward *f, char *err)
+{
+  if (!f->bf16_mm)
+    return true;
+  const Q4xWeights *w = f->w;
+  if (!(f->bf16r_m = calloc(w->model->n_tensors, 1)) ||
+      (w->overlay && !(f->bf16r_ov = calloc(w->overlay->n_tensors, 1))) ||
+      (f->mtp && f->mtp->model != w->model && !(f->bf16r_mtp = calloc(f->mtp->model->n_tensors, 1))))
+    return osmos_fail(err, "out of memory (bf16r table)");
+  bool ok = (w->output == w->embed || repack_one_bf16r(f, w->output)) && repack_one_bf16r(f, w->out_hc_down);
+  for (int l = 0; ok && l < w->geo.n_layers; l++)
+    ok = repack_layer_bf16r(f, &w->layer[l]);
+  if (ok && f->mtp)
+    ok = repack_one_bf16r(f, f->mtp->eh_proj) && repack_one_bf16r(f, f->mtp->head_down) &&
+         repack_layer_bf16r(f, &f->mtp->layer);
+  if (!ok || hipDeviceSynchronize() != hipSuccess)
+    return osmos_fail(err, "a GPU call failed (bf16r repack)");
+  return true;
 }
 
 void q4x_seen(const Q4xForward *f, const char *step, int layer, float *dev, uint64_t n)
@@ -469,7 +549,7 @@ bool q4x_buffers(Q4xForward *f, char *err)
       {&b->q_wsel, dk * F, 0},         {&b->q_wptr, 3 * dk * sizeof(void *), 0},
       {&b->q_x, n * D, 0},             {&b->q_xd, n * (D / 32) * F, 0},
       {&b->q_h, dk * ff, 0},           {&b->q_hd, dk * (ff / 32) * F, 0},
-      {&b->x16b, (uint64_t)MM_SILU_MAX_TOKENS * g->hc_rank * 2, 0},
+      {&b->x16b, (uint64_t)MM_SILU_MAX_TOKENS * (sff > (uint64_t)g->hc_rank ? sff : (uint64_t)g->hc_rank) * 2, 0},
       {&b->ptr, Q4X_GROUP_TENSORS * entries * sizeof(void *), 0},  {&b->emb, n * D * F, 1},    {&b->key, n * hd * F, 1},        {&b->val, n * D * F, 1},
       {&b->kn, n * hd * F, 1},         {&b->qn, n * hd * F, 1},         {&b->pg, n * g->hc * F, 1},      {&b->gated, n * hd * F, 1},
       {&b->nrm, n * hd * F, 1},        {&b->conv, n * hd * F, 1},
