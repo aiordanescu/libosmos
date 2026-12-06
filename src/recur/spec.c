@@ -9,6 +9,11 @@
 #define RECUR_RULES "a directory holding loop.json (R5-A), or a .safetensors checkpoint whose .json beside it says " \
                     "\"version\": 3 (alesha-v3) or \"version\": \"loop4-hc-...\" (Loop4-HC)"
 
+bool recur_site_on(const RecurModel *m, uint32_t k, int l)
+{
+  return m && k < m->n_sites && l >= 0 && l < m->n_layers && (!m->site[k].kinds || (m->site[k].kinds & m->kind[l]));
+}
+
 int recur_site_of(const RecurModel *m, const char *name)
 {
   for (uint32_t i = 0; m && i < m->n_sites; i++)
@@ -28,30 +33,41 @@ bool recur_core_fits(const RecurSpec *s, const RecurModel *m, const char *file, 
   return true;
 }
 
-/* a checkpoint file's sidecar format (alesha-v3, Loop4-HC): named, not read by this build */
-static bool sidecar(const char *path, char *err)
+/* a checkpoint file's format by its sidecar's "version" (alesha-v3, Loop4-HC): RECUR_FMT_*, or -1 (why in err) */
+static int sidecar_format(const char *path, char *err)
 {
   const size_t n = strlen(path), ext = strlen(".safetensors");
   if (n >= RECUR_PATH_MAX)
     return osmos_fail(err, "%s: a path past %d bytes", path, RECUR_PATH_MAX - 1);
   if (n <= ext || strcmp(path + n - ext, ".safetensors"))
-    return osmos_fail(err, "%s: not an adapter this build knows (%s)", path, RECUR_RULES);
+    return osmos_fail(err, "%s: not an adapter this build knows (%s)", path, RECUR_RULES), -1;
   char dir[RECUR_PATH_MAX], name[RECUR_PATH_MAX];
   const char *slash = strrchr(path, '/');
   snprintf(dir, sizeof dir, "%.*s", slash ? (int)(slash - path) : 1, slash ? path : ".");
   snprintf(name, sizeof name, "%.*s.json", (int)(n - ext - (slash ? (size_t)(slash + 1 - path) : 0)),
            slash ? slash + 1 : path);
-  Json *j = recur_read_json(dir, name, err);
+  Json *j = recur_read_json(dir[0] ? dir : "/", name, err);
   if (!j)
-    return false;
+    return -1;
   const Json *v = json_get(j, "version");
   const bool v3 = v && v->type == JSON_INT && !strcmp(v->s, "3");
   const bool hc = v && v->type == JSON_STRING && !strncmp(v->s, "loop4-hc", 8);
   json_free(j);
   if (v3 || hc)
-    return osmos_fail(err, "%s: %s - not a format this build reads (R5-A's alone)", path,
-                      v3 ? "alesha-v3 (version 3)" : "Loop4-HC");
-  return osmos_fail(err, "%s/%s: version: not one this build knows (%s)", dir, name, RECUR_RULES);
+    return v3 ? RECUR_FMT_V3 : RECUR_FMT_L4HC;
+  return osmos_fail(err, "%s/%s: version: not one this build knows (%s)", dir, name, RECUR_RULES), -1;
+}
+
+/* the checks every format shares, past its loader */
+static bool shared(const RecurSpec *s, const RecurModel *m, char *err)
+{
+  if (!recur_core_fits(s, m, s->format == RECUR_FMT_R5A ? "loop.json" : s->ident[1], err))
+    return false;
+  if (s->hc != m->hc || s->d != m->d)
+    return osmos_fail(err, "%s: streams %u of %u, the model's %u of %u", s->dir, s->hc, s->d, m->hc, m->d);
+  if (s->trained < 2 || s->trained > RECUR_PASSES_MAX)
+    return osmos_fail(err, "%s: trained for %d passes (2 .. %d)", s->dir, s->trained, RECUR_PASSES_MAX);
+  return true;
 }
 
 RecurSpec *recur_spec_open(const char *path, const RecurModel *m, char err[OSMOS_ERR])
@@ -62,7 +78,20 @@ RecurSpec *recur_spec_open(const char *path, const RecurModel *m, char err[OSMOS
   if (stat(path, &st))
     return osmos_fail(err, "%s: not there", path), NULL;
   if (!S_ISDIR(st.st_mode))
-    return sidecar(path, err), NULL;
+  {
+    const int f = sidecar_format(path, err);
+    if (f >= 0 && strcmp(m->arch, "qwen4exp")) /* (both formats' adapters are Qwen4's and Qwen3.8-Flash-Next's) */
+      return osmos_fail(err, "%s: %s - an adapter for qwen4exp models, not %s", path,
+                        f == RECUR_FMT_V3 ? "alesha-v3 (version 3)" : "Loop4-HC", m->arch), NULL;
+    RecurSpec *s = f < 0 ? NULL : calloc(1, sizeof *s);
+    if (f >= 0 && !s)
+      osmos_fail(err, "out of memory");
+    if (!s)
+      return NULL;
+    if (!(f == RECUR_FMT_V3 ? recur_v3_read(s, m, path, err) : recur_l4hc_read(s, m, path, err)) || !shared(s, m, err))
+      return recur_spec_close(s), NULL;
+    return s;
+  }
   char loop[RECUR_PATH_MAX];
   if (!recur_join(loop, path, "loop.json", err))
     return NULL;
