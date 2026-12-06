@@ -78,7 +78,10 @@ recur_make
   before the family's experts, which take what is left) with its step buffers and schedule: *out the module. no
   adapter (o->path NULL, passes 0), or T = 1 (the adapter read and checked, then dropped): *out NULL, true - the family
   runs its stock forward, nothing of the module's launched. false with why for passes without a path, T past
-  RECUR_PASSES_MAX, omega not finite, an adapter refused, or GPU memory refused.
+  RECUR_PASSES_MAX, omega not finite, an adapter refused, or GPU memory refused. alesha-v3's and Loop4-HC's bridges
+  run where their gates are zero on every pass (the references' short circuit: the entry the anchor, a mixer nothing),
+  their LoRAs where all zero (skipped) - others refused by name, not run by this build yet. LoopCD's RMS: a stream's
+  row (R5-A, per_stream) or a token's hc streams (alesha-v3's global).
 
 recur_destroy
   the module and its GPU memory (the ledger's back). NULL is nothing to do.
@@ -88,8 +91,9 @@ recur_schedule_of
 
 recur_in, recur_out
   the running sub-batch around a visit: in before its layer's input (the entry bridge, a mixer, LoopCD), out after its
-  layer's output (the anchor and aux kept, LoopCD's reference, a pass's exit) - nothing for a visit with no flag of its
-  side. k's flush first where a bridge reads h. queued on the default stream; false with why for a GPU call refused.
+  layer's output (the anchor and aux kept, LoopCD's reference, a pass's exit, a mixer after its layer) - nothing for a
+  visit with no flag of its side. k's flush first (h made whole) wherever a side has a flag. queued on the default
+  stream; false with why for a GPU call refused.
 
 recur_lora_on, recur_lora_at, recur_lora
   whether visit v adapts the site (a LoRA of v's layer, v.lora); y (row t at y + t ys) += the site's delta for x's n

@@ -172,7 +172,8 @@ static bool lora(RecurSpec *a, const GgufTensor *const leaf[LEAVES], const Recur
     return osmos_fail(err, "%s: %s: not a site of this model (%s)", any->name, kSitePath[site][1], m->arch);
   if (!recur_site_on(m, (uint32_t)k, l))
     return osmos_fail(err, "%s: layer %d is %s: no %s there", any->name, l,
-                      m->kind[l] & RECUR_KIND_RECURRENT ? "a Gated DeltaNet" : "an attention layer", kSitePath[site][1]);
+                      m->kind[l] & RECUR_KIND_RECURRENT ? "a Gated DeltaNet" : "an attention layer",
+                      kSitePath[site][1]);
   const uint32_t in = m->site[k].in, out = m->site[k].out;
   for (int f = 0; f < (core ? LEAVES : 2); f++)
     if (!leaf[f])

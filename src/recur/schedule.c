@@ -37,10 +37,22 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
       s->core_end > n_layers)
     return osmos_fail(err, "recur: core [%d, %d) not inside %d layers past the first", s->core_start, s->core_end,
                       n_layers);
-  for (int b = 0; b < s->n_bridges; b++)
-    if (s->bridge[b].kind != RECUR_ENTRY_R5A)
-      return osmos_fail(err, "recur: bridge kind %d: not one this build runs", (int)s->bridge[b].kind);
   const int start = s->core_start, end = s->core_end, core = end - start, t = (int)T;
+  bool entry = false, exits = false, before[RECUR_LAYERS_MAX] = {false}, after[RECUR_LAYERS_MAX] = {false};
+  for (int b = 0; b < s->n_bridges; b++) /* each bridge where it runs: an entry at the core's start, a mixer inside */
+  {
+    const RecurBridge *x = &s->bridge[b];
+    const bool is_entry = x->kind == RECUR_ENTRY_R5A || x->kind == RECUR_ENTRY_GATED || x->kind == RECUR_ENTRY_HIST;
+    const bool is_mixer = x->kind == RECUR_MIXER_GATED || x->kind == RECUR_MIXER_HIST;
+    if ((!is_entry && !is_mixer) || (is_entry && (x->layer != start || x->after)) ||
+        (is_mixer && (x->layer < start || x->layer >= end || x->after != (x->kind == RECUR_MIXER_HIST))))
+      return osmos_fail(err, "recur: bridge kind %d at layer %d%s: not one this build runs", (int)x->kind, x->layer,
+                        x->after ? " (after)" : "");
+    entry = entry || is_entry;
+    if (is_mixer)
+      (x->after ? after : before)[x->layer] = true;
+    exits = exits || is_mixer || x->kind == RECUR_ENTRY_HIST; /* (their sources: an earlier pass's exit) */
+  }
   const int cd_pass = cd_first ? 0 : t - 2;
   memset(out, 0, sizeof *out);
   out->n_layers = n_layers, out->T = t, out->core_start = start, out->core_end = end;
@@ -56,8 +68,14 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
     v->core_step = (int16_t)(in_core ? l - start : -1);
     v->lora = (in_core && p > 0) || l >= end;
     v->edge = l == end - 1;
-    if (l == start && p > 0 && s->n_bridges)
+    if (l == start && p > 0 && entry)
       v->in |= RECUR_IN_ENTRY;
+    if (in_core && p > 0 && before[l])
+      v->in |= RECUR_IN_MIXER;
+    if (in_core && p > 0 && after[l])
+      v->out |= RECUR_OUT_MIXER;
+    if (l == end - 1 && p < t - 1 && exits)
+      v->out |= RECUR_OUT_EXIT;
     if (l == end && omega != 0.0f)
       v->in |= RECUR_IN_CD;
     if (l == start - 1)

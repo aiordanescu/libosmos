@@ -103,9 +103,9 @@ typedef struct RecurLora
   bool coda;      /* past the core (runs on the coda's one visit when T > 1), else the core's (passes >= 1) */
   uint32_t rank, groups;
   float scale;    /* alpha / rank */
-  RecurTensor a[RECUR_GROUPS_MAX], b[RECUR_GROUPS_MAX]; /* R5-A's as above; alesha-v3's as torch stores them: a [rank][in],
-                                                           b [out][rank] (the fold transposes) */
-  RecurTensor pass_gate, rem_gate; /* alesha-v3's per-pass scales of b ([rows][rank], folded at upload); none for R5-A */
+  /* R5-A's as above; alesha-v3's as torch stores them, a [rank][in] and b [out][rank] (the fold transposes) */
+  RecurTensor a[RECUR_GROUPS_MAX], b[RECUR_GROUPS_MAX];
+  RecurTensor pass_gate, rem_gate; /* alesha-v3's per-pass scales of b ([rows][rank], folded at upload); R5-A none */
 } RecurLora;
 
 /* LoopCD-Hidden as the adapter ships it (the build's options choose omega and the reference) */
@@ -175,7 +175,10 @@ int recur_site_of(const RecurModel *m, const char *name);
 /* whether site k is on layer l */
 bool recur_site_on(const RecurModel *m, uint32_t k, int l);
 /* the pass-gate row a bridge or LoRA reads for pass index idx ((p - 1) or (T - 1 - p)): clamped to 0 .. slot_cap */
-static inline int recur_slot(const RecurSpec *s, int idx) { return idx < 0 ? 0 : idx > s->slot_cap ? s->slot_cap : idx; }
+static inline int recur_slot(const RecurSpec *s, int idx)
+{
+  return idx < 0 ? 0 : idx > s->slot_cap ? s->slot_cap : idx;
+}
 
 #endif
 

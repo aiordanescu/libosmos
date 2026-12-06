@@ -59,8 +59,11 @@ recur_schedule
   formula: osmos/ink2/weights.h). flags for R5-A: the anchor saved after layer core_start - 1; the entry before the
   core on passes >= 1; with omega, LoopCD's reference saved after the core's last layer on pass 0 (cd_first) or T - 2,
   and LoopCD before the coda's first layer; LoRAs on the core's passes >= 1 and every coda visit; edge at every pass's
-  last core layer. false (nothing written) for T outside 2 .. RECUR_PASSES_MAX, n_layers outside 1 ..
-  RECUR_LAYERS_MAX or a core not inside it, or a bridge kind this build does not run.
+  last core layer. the gated and depth-attention kinds likewise: their entry before the core on passes >= 1, a mixer
+  before its layer (alesha-v3's) or after it (Loop4-HC's) on passes >= 1, and - where a bridge reads an earlier pass's
+  exit (a mixer, Loop4-HC's entry) - the core's exit kept after its last layer on passes 0 .. T - 2. false (nothing
+  written) for T outside 2 .. RECUR_PASSES_MAX, n_layers outside 1 .. RECUR_LAYERS_MAX or a core not inside it, or a
+  bridge of a kind this build does not run or not where its kind runs.
 
 recur_schedule_stock
   n_layers visits, each its own layer and slot - what a family runs without an adapter or at T = 1 (no family builds
