@@ -2,8 +2,8 @@
 // through its ledger - what the library's own code holds from HIP and HSA (alloc_count.h: the linker's --wrap) the
 // ledger's count, byte for byte, after osmos_create, with sequences, after a step and a drafted round, after a
 // sequence's destroy; and after osmos_destroy and osmos_close nothing held at all. every family's pack (a name: that
-// pack alone), and DeepSeek's with a looped adapter at T = 2 (the recur module's buffers its own record's); 77 if none
-// here.
+// pack alone), and DeepSeek's and Qwen4's with a looped adapter at T = 2 (the recur module's buffers its own record's);
+// 77 if none here.
 #include <hip/hip_runtime.h>
 
 #include <cstdio>
@@ -51,6 +51,10 @@ static const Pack kPacks[] = {
      false},
     {"osmos-evo-recur", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf", nullptr,
      nullptr, false, false, "/Models/looped-dsv41/checkpoints/v41-000060"},
+    // Qwen4-35B-A3B (UD-IQ4_XS, the q4x family) stock and with Jason Titus's alesha-v3 adapter (its bridges on the GPU)
+    {"qwen4-iq4xs", "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", nullptr, nullptr, false},
+    {"qwen4-iq4xs-recur", "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", nullptr, nullptr,
+     false, false, "/osmos-recur-adapters/titus/ckpt_best_alesha_v3.safetensors"},
     {"coder27", "/Models/coder390-halo/models/osmos-vibes-nvfp4.gguf", nullptr, nullptr,
      false},  // (the 27B: no pack ships it, the engine still builds it)
 };
@@ -76,7 +80,7 @@ static void same(const char* pack, const char* when, const Osmos* e, uint64_t ou
 static bool one(const Pack& p) {
   const std::string model = home(p.model), lsa = home(p.lsa), drafter = home(p.drafter), recur = home(p.recur);
   if (access(model.c_str(), R_OK) || (p.need_drafter && (!p.drafter || access(drafter.c_str(), R_OK))) ||
-      (p.recur && access((recur + "/loop.json").c_str(), R_OK)))
+      (p.recur && access(recur.c_str(), R_OK)))
     return std::printf("  %s: no pack, skipped\n", p.name), false;
   const uint64_t before = alloc_count::held();
   char err[OSMOS_ERR] = "";
