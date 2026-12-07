@@ -82,6 +82,17 @@ family on it - #93's `--loop`, reworked into the module with no bit of its outpu
   `tests/api` (`RecurPromptSplit`), `test_install.py` (`RecurLoop4HC`). Quick speed (osmos-serve, one stream,
   UD-IQ4_XS): stock 54.1 decode / 1,732 prompt tok/s; T 3 Uniform 25.4 / 807, Prompt-Split 25.4 / 966 (DESIGN.md,
   "Loop4-HC v3.0 on Qwen4-35B-A3B").
+- **Qwen3.8-Flash-Next on it: alesha-pro's adapter and Jason Titus's merge of it:** the q4x forward's other model,
+  the same code. `osmos_install.py qwen38-ud-iq3_xxs --recur [titus|alesha]` (and `qwen38-ud-q4_k_xl`) fetches
+  sliderforthewin's `ckpt_final` (the default, T 2) or alesha-pro's (T 2), ~281 MB each, pinned in `packs.json`'s
+  `recur.alesha-v3-qwen38`; `--recur` with `--npu` is refused at T 2 or more. Both read as 863 tensors (an entry, 16
+  mixers, 210 LoRAs) with their 9 `dflash_bridges.*` accepted unused and named in osmos-serve's new load line (`NOTE
+  recur: ...`, from `recur_line` through `OsmosStats.recur`). `tools/convert/recur_zero_gates.py --loras` zeroes the
+  LoRAs' B too (gate 0 for an adapter with trained LoRAs). Tests: `test_recur_v3` (both checkpoints, the shape against
+  the GGUF), `test_recur_q38_golden` (written by the build before the q4x forward took the module: stock, T 1 and
+  gate 0 the same bits; looped configs bit-same across streams, chunks, saved states, marks, rollbacks),
+  `test_engine_ledger_gpu qwen38-ud-iq3_xxs-recur`, `test_install` (`test_real_qwen38`). At 512K with `--parallel 4`:
+  the KV pool 10.09 GiB at T 2 (7.72 stock); speed at T 2 0.56x stock decode (its 210 LoRAs on top of the visits).
 
 ## [0.26.0]: `keep` - prune any MoE at load (DeepSeek first) & the `osmos-evo-1017-fast` pack
 

@@ -8836,6 +8836,62 @@ fixed order) cost little past the core's layers run again. prompt reads scale th
 drafter or the NPU beside a looped core, LoopCD on thinking tokens alone (xupremix's `loop_cd_thinking`: refused with an
 omega).
 
+#### Qwen3.8-Flash-Next on recur: alesha-pro's adapter and Jason Titus's merge of it (design, 2026-12-07)
+
+the q4x forward's other model, the same code: Qwen3.8-Flash-Next is qwen4exp at `D = 2560`, 48 layers (36 Gated
+DeltaNet, 12 QSA), 48 value heads over 16 key heads, 512 experts (top 10), the shared expert 640 wide; its adapters'
+core is `[16, 32)` (4 of the core's 16 layers QSA), coda LoRAs on 32-39. two published alesha-v3 checkpoints, both
+863 F32 tensors: alesha-pro's `ckpt_final` ([alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next),
+MIT: SFT then GSPO RLVR, trained at T 4, run at T 2 on its card) and Jason Titus's merge of it with a direct-answer
+tuning ([sliderforthewin/Looped-Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next),
+MIT, from [jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next): T 2). nothing in the loader,
+the fold, the kernels or the forward was Qwen4's alone; this change adds the checks, the tests and the installer's
+entries.
+
+**read**: an entry and 16 mixers (17 bridges), 210 LoRAs (140 on the core's 13 sites - 12 Gated DeltaNet layers x 9,
+4 QSA layers x 8 - and 70 on the coda's), pass slots 0 .. 6, trained 4 (alesha-pro's) and 2 (Titus's); none all zero.
+their 9 `dflash_bridges.*` tensors (a DFlash2 drafter's bridges at layers 25, 35, 45: no drafter here taps a looped
+core) are accepted unused by name, and said: osmos-serve's load line (`recur_line`, `OsmosStats.recur`) is
+`NOTE recur: ckpt_final.safetensors (alesha-v3): core [16, 32), T 2 (trained 2), 17 bridges, 210 LoRAs (0 all zero,
+skipped), 9 tensors unused (dflash_bridges.*), 651.1 MiB`.
+
+**gate 0 with trained LoRAs**: `recur_zero_gates.py --loras` zeroes every `lora_b` as well as the 102 gates, so each
+LoRA is all zero and skipped and a pass is pass 0 again in its own slots: the stock bits at T 2 and 3.
+
+**guarantees, and how each is held** (`test_recur_q38_golden`: `test_recur_q4x_golden`'s workloads on this model, its
+golden file written by the build before the q4x forward took the module, UD-IQ3_XXS with every expert resident): the
+stock forward on this branch, T 1 with either adapter (identity stock's too) and gate 0 (alesha-pro's at T 2 and 3,
+Titus's at T 2) are those 25 lines' bits; alesha-pro's adapter at T 2, 3, 4 and Titus's at T 2, 3 are bit-same at 1, 4
+and 8 streams, across two prompt chunkings, a loaded state, a mark and a rollback (their 125 lines held after);
+osmos-serve: MTP drafted == plain (gate 0, Titus T 2, alesha-pro T 2), 4 lanes == 1 lane, a set-aside turn == the
+held one, gate 0's ids stock's; `test_engine_ledger_gpu qwen38-ud-iq3_xxs-recur` every byte back. refused by name as
+on Qwen4: a DFlash2 drafter or the NPU beside a looped core (the installer refuses `--recur` with `--npu` at T 2 or
+more before fetching anything).
+
+**memory** (osmos-serve as `qwen38-ud-iq3_xxs` runs it: 512K, its MTP head, `--parallel 4`): a looped core's 4 QSA
+layers are paged KV slabs again per extra pass - the KV pool is 7.72 GiB stock, 10.09 at T 2, 12.47 at T 3 - and the
+adapter on the GPU is 651 MiB at T 2 (698 at T 3); the 12 DeltaNet layers' states per pass are a sequence's own.
+`--budget auto` sizes every build to the GPU and keeps 8 GiB of RAM free, looped ones included (94.9 GiB at T 2, 93.3
+at T 3, against 96.8 stock). with 16 GiB or more of the machine left for other work and every expert resident: stock
+at `--budget 86`, T 2 at 84, T 3 at 82.
+
+**speed** (quick: osmos-serve greedy, one stream, one process a config after a warm-up, 3 runs of 256 decoded tokens
+and of a ~5K-token prompt read cold; UD-IQ3_XXS, every expert resident, `--budget auto`):
+
+| | decode tok/s (min .. max) | with the MTP head | prompt tok/s | decode vs stock |
+|---|---|---|---|---|
+| stock | 31.3 (31.3 .. 31.4) | 73.8 | 1025 | 1 |
+| T = 2, Titus | 17.4 (17.4 .. 17.5) | 46.9 | 645 | 0.56x |
+| T = 2, alesha-pro | 17.4 (17.4 .. 17.4) | 47.7 | 645 | 0.56x |
+
+the visits alone would give 48/64 = 0.75x: here the 210 LoRAs (F32, fixed order, every site of the core's layers and
+the coda's) cost as much again - Titus's Qwen4 adapter, whose LoRAs are all zero, ran at 0.70x. prompts lose less
+(0.63x).
+
+**not in this change**: a pass count per request, LoRAs folded into the base weights, a DFlash2 drafter or the NPU
+beside a looped core, LoopCD on thinking tokens alone (alesha-pro's `loop_cd_thinking`: refused with an omega), the
+1M context with an adapter (not measured).
+
 #### R5-A on DeepSeek-V4.1-Flash-1017: #93's loop, the module's first (design, 2026-12-02)
 
 (the options here were #93's `--loop` names before the module took them over: `--recur`, `--recur-passes`, `--recur-cd`,
