@@ -146,6 +146,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->draft_passes = ((const Eng *)p)->draft_passes;
   s->kv_bytes = forward_kv_bytes(f), s->kv_pages = forward_kv_pages(f);
   s->kv_used = forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
+  snprintf(s->recur, sizeof s->recur, "%s", forward_recur_line(f));
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,

@@ -111,3 +111,5 @@ bool fwd_lora(Forward *f, Ds4Site site, const float *x, uint32_t xs, const void 
 }
 
 uint64_t fwd_recur_identity(const Forward *f, uint64_t h) { return recur_identity(f->recur, h); }
+
+const char *forward_recur_line(const Forward *f) { return recur_line(f->recur); }

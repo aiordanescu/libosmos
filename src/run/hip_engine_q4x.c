@@ -150,6 +150,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->budget = q4x_forward_bytes(f), s->draft_passes = ((const Eng *)p)->draft_passes;
   s->kv_bytes = q4x_forward_kv_bytes(f), s->kv_pages = q4x_forward_kv_pages(f);
   s->kv_used = q4x_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
+  snprintf(s->recur, sizeof s->recur, "%s", q4x_forward_recur_line(f));
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run, at their rows), Q4X_MAX_RUNS at a time; a
