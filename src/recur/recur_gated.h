@@ -28,3 +28,12 @@ uint64_t recur_gated_scratch(const RecurSpec *s);
    before's core exit. n rows, a launch of RECUR_BRIDGE_ROWS at a time; queued on the default stream */
 bool recur_gated_entry(const RecurGated *g, int p, const float *anchor, float *h, uint32_t n, float *scratch);
 bool recur_gated_mixer(const RecurGated *g, int p, float *h, const float *exit, uint32_t n, float *scratch);
+
+/* alesha-v3's LoRAs on the device, a layer's [site][pass]: a core LoRA's B gated by its pass (pass 1 .. T - 1), a coda
+   LoRA's at pass 0 (ungated); one all zero on a pass not uploaded (its a NULL: skipped, as Titus's every one) */
+typedef RecurLoraDev RecurV3Loras[RECUR_SITES_MAX][RECUR_PASSES_MAX];
+
+/* s's LoRAs folded (value heads to the model's order) and uploaded through bufs for T passes into out[layer]; *widest
+   the largest rank uploaded (the middle product's row); *skipped the all-zero ones */
+bool recur_v3_loras_put(GpuBufs *bufs, const RecurSpec *s, const RecurModel *m, int T, RecurV3Loras *out,
+                        uint32_t *widest, int *skipped, char *err);

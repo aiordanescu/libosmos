@@ -109,6 +109,7 @@ static void sub_end(Q4xForward *f, const Q4xBuf *saved) { f->b = *saved; }
 static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisit *v, uint32_t n, bool *pending)
 {
   const int l = v->layer, slot = v->slot;
+  f->visit = f->recur ? v : NULL; /* (its LoRAs: q4x_lora's) */
   const Q4xGeometry *g = &f->w->geo;
   const Q4xLayer *L = &f->w->layer[l];
   Q4xBuf *b = &f->b;
@@ -299,6 +300,7 @@ bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t
     if (ok)
       q4x_seen(f, "l_last", v->layer, b->h, n * hd);
   }
+  f->visit = NULL; /* (the MTP head's layer, after: no visit's) */
   const Q4xWeights *w = f->w;
   if (ok)
     stage = "the end mixer", ok = q4x_mix(f, w->out_hc_norm, w->out_hc_down, w->out_hc_up, NULL, n, pending);

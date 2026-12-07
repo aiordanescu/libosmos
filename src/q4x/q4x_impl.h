@@ -18,6 +18,7 @@
 #include "osmos/model/moe_route.h"
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/q4x/recur.h"
 #include "osmos/recur/recur.h"
 
 /* a sequence's state slots at most: each layer's own, and a looped core's extra passes' (osmos/recur/schedule.h) */
@@ -107,6 +108,7 @@ struct Q4xForward
   /* a looped adapter's module (osmos/recur/recur.h; NULL: the stock forward) and the state slots its schedule visits:
      n_slots of them, slot s < n_layers layer s's own, past it a core layer's on a pass >= 1 (q4x_slot_layer) */
   Recur *recur;
+  const RecurVisit *visit; /* the visit a step's layer runs (q4x_lora's), NULL outside a step's layers (the MTP head) */
   int n_slots, core_start, core;
   uint8_t *kc_pool[Q4X_MAX_STATES], *vc_pool[Q4X_MAX_STATES]; /* attention slots' paged Q8_0 KV slabs */
   float *ixk_pool[Q4X_MAX_STATES]; /* attention slots' paged QSA pooled indexer keys */
@@ -249,6 +251,10 @@ void q4x_recur_destroy(Q4xForward *f);
    reads it (and then false) */
 bool q4x_recur_in(Q4xForward *f, const RecurVisit *v, uint32_t n, bool *pending, char err[OSMOS_ERR]);
 bool q4x_recur_out(Q4xForward *f, const RecurVisit *v, uint32_t n, bool *pending, char err[OSMOS_ERR]);
+/* y (rows ys apart) += the running visit's LoRA of site (osmos/q4x/recur.h's Q4xSite) for n rows of F32 x (xs
+   apart), on the stream the matmuls launch on now (f->st) - right after the site's projection, before anything reads
+   y; nothing without a module, outside a visit or where the site is not adapted */
+bool q4x_lora(Q4xForward *f, int site, const float *x, uint32_t xs, uint32_t n, float *y, uint32_t ys);
 bool q4x_seq_reset(Q4xSeq *s); /* hip_q4x_seq.c: empty, position 0 (its recurrent states and histories zeroed) */
 
 /* y = W x for n tokens (rows xs, ys apart): mm (f16 activations, WMMA) for a matrix it tiles, else the matvec - by the

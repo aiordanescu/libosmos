@@ -56,6 +56,14 @@ static bool flush(void *p, char *err)
          osmos_fail(err, "a GPU call failed (the residual made whole for the recur module)");
 }
 
+bool q4x_lora(Q4xForward *f, int site, const float *x, uint32_t xs, uint32_t n, float *y, uint32_t ys)
+{
+  if (!f->recur || !f->visit)
+    return true;
+  const RecurX rx = {x, xs, NULL};
+  return recur_lora_at(f->recur, f->visit, (uint32_t)site, &rx, n, y, ys, f->st);
+}
+
 bool q4x_recur_in(Q4xForward *f, const RecurVisit *v, uint32_t n, bool *pending, char err[OSMOS_ERR])
 {
   if (!f->recur || !n || !v->in)
