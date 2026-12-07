@@ -8825,11 +8825,11 @@ alesha-v3 and Loop4-HC v3.0 for Qwen4-35B-A3B and Qwen3.8-Flash-Next). so a core
 onto it first and no bit of its output moved; the q4x family is the next (its own change). libosmos already runs a
 native looped model (Inkling-2-Mini, "0.12.0") with the same slot formula, so the shape is the tree's own.
 
-**the families and adapters on it** (each its own section below, in the order they landed):
+**the families and adapters on it** (each its own section below):
 
 | model (family) | format | adapters | the installer's default | section |
 |---|---|---|---|---|
-| DeepSeek-V4.1-Flash-1017 (`deepseek41`) | R5-A | Jason Titus's v41-000060 (r5a-000300, r5a-000250) | T 2 | this one, and "R5-A on DeepSeek-V4.1-Flash-1017" |
+| DeepSeek-V4.1-Flash-1017 (`deepseek41`) | R5-A | Jason Titus's v41-000060 (r5a-000300, r5a-000250) | T 2 (DSpark drafts beside it) | this one, "R5-A on DeepSeek-V4.1-Flash-1017", "DSpark beside the loop on DeepSeek" |
 | Qwen4-35B-A3B (`qwen4exp`) | alesha-v3 | Jason Titus's `ckpt_best_alesha_v3`, xupremix's `ckpt_final` | Titus's, T 3 | "Qwen4-35B-A3B on recur" |
 | Qwen4-35B-A3B (`qwen4exp`) | Loop4-HC v3.0 | 0xBakeer's FP32 and BF16 exports | T 3, Uniform (`--recur-prompt-split`) | "Loop4-HC v3.0 on Qwen4-35B-A3B" |
 | Qwen3.8-Flash-Next (`qwen4exp`) | alesha-v3 | Jason Titus's merge `ckpt_final`, alesha-pro's `ckpt_final` | Titus's, T 2 | "Qwen3.8-Flash-Next on recur" |
