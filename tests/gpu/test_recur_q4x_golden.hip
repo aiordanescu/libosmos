@@ -10,7 +10,10 @@
 // a loaded state, a mark and a rollback continue as the sequence did; an adapter at T = 1 the stock bits and identity,
 // and "gate 0" - an adapter whose every bridge gate is zero (tools/convert/recur_zero_gates.py), each pass then the
 // first again in its own state slots - the stock bits at T = 2 and 3 (schedule, slots, rings, rollback, parts), its
-// identity not stock's. needs a gfx1151 and Qwen4-35B-A3B (OSMOS_TEST_QWEN4: its first shard, default
+// identity not stock's. Loop4-HC v3.0 (0xBakeer, Apache-2.0) at T = 3, Uniform and Prompt-Split, LoopCD off and
+// 0.15: its properties, and Prompt-Split's own - every prompt's last row (its first token's logits) the stock bits, the
+// passes after the first unbridged for a prompt's rows; T = 1 the stock bits whatever the mode; a state saved by one
+// config's engine loaded by another's iff their identities are one (a mode's states not the other's). needs a gfx1151 and Qwen4-35B-A3B (OSMOS_TEST_QWEN4: its first shard, default
 // ~/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf); 77 without it. adapters under
 // OSMOS_TEST_RECUR (~/osmos-recur-adapters), the zeroed copies under OSMOS_TEST_RECUR_GEN (~/osmos-oracle/recur-gen:
 // titus-zero/, l4hc-zero/); a config whose adapter is not there skipped, said. OSMOS_RECUR_GOLDEN_CFGS: the configs
@@ -58,19 +61,27 @@ struct Cfg {
   float cd;
   bool first;
   bool stock;  // every workload the stock bits (T = 1, gate 0)
+  bool split;  // Prompt-Split (Loop4-HC's)
 };
+#define L4HC "loop4hc/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors"
+
 const Cfg kCfgs[] = {
-    {"stock", nullptr, 0, 0, false, true},
-    {"t1", "titus/ckpt_best_alesha_v3.safetensors", 1, 0, false, true},
-    {"z2", "@gen/titus-zero/ckpt_best_alesha_v3.safetensors", 2, 0, false, true},
-    {"z3", "@gen/titus-zero/ckpt_best_alesha_v3.safetensors", 3, 0, false, true},
-    {"lz3", "@gen/l4hc-zero/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors", 3, 0, false, true},
-    {"t2", "titus/ckpt_best_alesha_v3.safetensors", 2, 0, false, false},
-    {"t3", "titus/ckpt_best_alesha_v3.safetensors", 3, 0, false, false},
-    {"t3cd", "titus/ckpt_best_alesha_v3.safetensors", 3, 0.3f, true, false},  // (LoopCD per stream, ref first)
-    {"x1", "xupremix/ckpt_final.safetensors", 1, 0, false, true},
-    {"x2", "xupremix/ckpt_final.safetensors", 2, 0, false, false},
-    {"x3", "xupremix/ckpt_final.safetensors", 3, 0, false, false},
+    {"stock", nullptr, 0, 0, false, true, false},
+    {"t1", "titus/ckpt_best_alesha_v3.safetensors", 1, 0, false, true, false},
+    {"z2", "@gen/titus-zero/ckpt_best_alesha_v3.safetensors", 2, 0, false, true, false},
+    {"z3", "@gen/titus-zero/ckpt_best_alesha_v3.safetensors", 3, 0, false, true, false},
+    {"lz3", "@gen/l4hc-zero/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors", 3, 0, false, true, false},
+    {"t2", "titus/ckpt_best_alesha_v3.safetensors", 2, 0, false, false, false},
+    {"t3", "titus/ckpt_best_alesha_v3.safetensors", 3, 0, false, false, false},
+    {"t3cd", "titus/ckpt_best_alesha_v3.safetensors", 3, 0.3f, true, false, false},  // (LoopCD per stream, ref first)
+    {"x1", "xupremix/ckpt_final.safetensors", 1, 0, false, true, false},
+    {"x2", "xupremix/ckpt_final.safetensors", 2, 0, false, false, false},
+    {"x3", "xupremix/ckpt_final.safetensors", 3, 0, false, false, false},
+    {"l1", L4HC, 1, 0, false, true, true},
+    {"l3", L4HC, 3, 0, false, false, false},  // (each next to the config one mode apart: its state refused by mode)
+    {"p3", L4HC, 3, 0, false, false, true},
+    {"l3cd", L4HC, 3, 0.15f, true, false, false},
+    {"p3cd", L4HC, 3, 0.15f, true, false, true},
 };
 
 // a run's ids as text (a look at what a config writes: not checked)
@@ -105,6 +116,7 @@ uint64_t fnv(uint64_t h, const void* p, size_t n) {
 struct Run {  // a sequence's greedy ids and its rows' logits, hashed
   std::vector<int32_t> ids;
   uint64_t logits = 1469598103934665603ull;
+  uint64_t first = 0;  // its prompt's last row alone (the first token's logits)
 };
 
 struct Ctx {
@@ -130,6 +142,11 @@ int32_t prompt_read(Ctx& c, OsmosSeq* s, const std::vector<int32_t>& p, uint32_t
     if (!osmos_read(c.e, ss.data(), p.data() + at, n, c.err)) std::fprintf(stderr, "  %s\n", c.err), std::exit(1);
   }
   hash_row(c, n - 1, r);
+  if (!r.first) {
+    Run one;
+    hash_row(c, n - 1, one);
+    r.first = one.logits;
+  }
   int32_t y = -1;
   CHECK(osmos_greedy(c.e, n - 1, 1, &y, c.err));
   r.ids.push_back(y);
@@ -224,6 +241,9 @@ int main() {
   const double gib = std::getenv("OSMOS_RECUR_GOLDEN_GIB") ? std::atof(std::getenv("OSMOS_RECUR_GOLDEN_GIB")) : 48;
   std::vector<std::string> out;
   std::map<std::string, std::string> stock;  // the stock config's lines by workload (T = 1's bar)
+  std::map<std::string, std::pair<uint64_t, int32_t>> stock_first;  // its prompts' last rows and first ids
+  std::vector<uint8_t> prev_state;  // the config before's saved state, and its identity
+  uint64_t prev_id = 0;
   uint64_t stock_id = 0;
   int bad = 0;
   for (const Cfg& g : kCfgs) {
@@ -240,6 +260,7 @@ int main() {
         continue;
       }
       o.recur = ad.c_str(), o.recur_passes = g.passes, o.recur_cd = g.cd, o.recur_cd_first = g.first;
+      o.recur_prompt_split = g.split;
     }
     Ctx c = {nullptr, osmos_facts(m).vocab, {}, ""};
     c.e = osmos_create(m, &o, c.err);
@@ -253,7 +274,7 @@ int main() {
     if (!g.adapter) stock_id = id;
     if (g.adapter && g.passes == 1 && stock_id) CHECK(id == stock_id);  // T = 1: the stock forward's states
     if (g.adapter && g.passes > 1) CHECK(id != stock_id);                // a looped build's states are not stock's
-    if (g.adapter) std::printf("  %s: %s, T %u\n", g.name, ad.c_str(), g.passes);
+    if (g.adapter) std::printf("  %s: %s, T %u%s\n", g.name, ad.c_str(), g.passes, g.split ? ", Prompt-Split" : "");
     std::vector<OsmosSeq*> s(kStreams);
     for (auto& q : s) CHECK(q = oseq_create(c.e, c.err));
     std::vector<std::pair<std::string, Run>> runs;
@@ -311,6 +332,12 @@ int main() {
     CHECK(marked.ids == cont.ids && marked.logits == cont.logits);
     CHECK(rolled.ids == cont.ids && rolled.logits == cont.logits);
     add("saved", cont);
+    if (!prev_state.empty()) {  // the config before's state: loaded iff the identities are one
+      const bool took = oseq_load(s[2], prev_state.data(), prev_state.size(), c.err);
+      if (took != (prev_id == id))
+        std::printf("  %s: the config before's state %s\n", g.name, took ? "loaded across identities" : "refused"), bad++;
+    }
+    prev_state = st, prev_id = id;
     // a held conversation's second turn on the same sequence (where the rollback's run left it: the answer's end)
     Run t2 = cont;
     std::vector<int32_t> next = {cont.ids.back()};  // (the answer's last token, not yet read)
@@ -318,6 +345,18 @@ int main() {
     prompt_read(c, s[0], next, kStep, t2);
     decode(c, &s[0], {&t2}, kDecode);
     add("turn2", t2);
+    bool moved = false;
+    for (auto& [w, r] : runs) {
+      if (w == "turn2" || w == "saved") continue;  // (their first rows a decode's: the prompts' alone here)
+      if (!g.adapter) stock_first[w] = {r.first, r.ids[0]};
+      const auto f = stock_first.find(w);
+      if (f == stock_first.end()) continue;
+      moved = moved || f->second.first != r.first;
+      if (g.split && (f->second.first != r.first || f->second.second != r.ids[0]))  // Prompt-Split: unbridged
+        std::printf("  %s %s: a prompt's last row not the stock bits\n", g.name, w.c_str()), bad++;
+    }
+    if (g.adapter && !g.stock && !g.split && !moved)
+      std::printf("  %s: no prompt's last row moved by the bridges\n", g.name), bad++;
     for (auto& [w, r] : runs) {
       const std::string l = line(g.name, w, r);
       out.push_back(l);
