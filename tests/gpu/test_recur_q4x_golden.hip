@@ -14,7 +14,8 @@
 // ~/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf); 77 without it. adapters under
 // OSMOS_TEST_RECUR (~/osmos-recur-adapters), the zeroed copies under OSMOS_TEST_RECUR_GEN (~/osmos-oracle/recur-gen:
 // titus-zero/, l4hc-zero/); a config whose adapter is not there skipped, said. OSMOS_RECUR_GOLDEN_CFGS: the configs
-// to run (comma-separated names; default every one).
+// to run (comma-separated names; default every one). tests/gpu/test_recur_q38_golden.hip is this test on
+// Qwen3.8-Flash-Next (RECUR_GOLDEN_Q38: its model, golden directory, adapters and configs below).
 #include <hip/hip_runtime.h>
 
 #include <dirent.h>
@@ -59,6 +60,39 @@ struct Cfg {
   bool first;
   bool stock;  // every workload the stock bits (T = 1, gate 0)
 };
+#ifdef RECUR_GOLDEN_Q38
+// Qwen3.8-Flash-Next UD-IQ3_XXS (OSMOS_TEST_QWEN38), every expert resident; alesha-pro's adapter and Jason Titus's
+// (sliderforthewin's) under OSMOS_TEST_RECUR_Q38 (else OSMOS_TEST_RECUR's qwen38/): alesha/, titus/
+#define GOLDEN_NAME "test_recur_q38_golden"
+#define GOLDEN_MODEL "Qwen3.8-Flash-Next"
+#define GOLDEN_MODEL_ENV "OSMOS_TEST_QWEN38"
+#define GOLDEN_MODEL_PATH "/Models/qwen38/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf"
+#define GOLDEN_DIR "/osmos-oracle/recur-q38-golden"
+#define GOLDEN_ADAPTERS_ENV "OSMOS_TEST_RECUR_Q38"
+#define GOLDEN_ADAPTERS_SUB "/qwen38"
+#define GOLDEN_GIB 0  // (a budget of 0: every expert resident)
+const Cfg kCfgs[] = {
+    {"stock", nullptr, 0, 0, false, true},
+    {"a1", "alesha/ckpt_final.safetensors", 1, 0, false, true},
+    {"s1", "titus/ckpt_final.safetensors", 1, 0, false, true},
+    {"az2", "@gen/q38-alesha-zero/ckpt_final.safetensors", 2, 0, false, true},
+    {"az3", "@gen/q38-alesha-zero/ckpt_final.safetensors", 3, 0, false, true},
+    {"sz2", "@gen/q38-titus-zero/ckpt_final.safetensors", 2, 0, false, true},
+    {"a2", "alesha/ckpt_final.safetensors", 2, 0, false, false},
+    {"a3", "alesha/ckpt_final.safetensors", 3, 0, false, false},
+    {"a4", "alesha/ckpt_final.safetensors", 4, 0, false, false},
+    {"s2", "titus/ckpt_final.safetensors", 2, 0, false, false},
+    {"s3", "titus/ckpt_final.safetensors", 3, 0, false, false},
+};
+#else
+#define GOLDEN_NAME "test_recur_q4x_golden"
+#define GOLDEN_MODEL "Qwen4-35B-A3B"
+#define GOLDEN_MODEL_ENV "OSMOS_TEST_QWEN4"
+#define GOLDEN_MODEL_PATH "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+#define GOLDEN_DIR "/osmos-oracle/recur-q4x-golden"
+#define GOLDEN_ADAPTERS_ENV "OSMOS_TEST_RECUR"
+#define GOLDEN_ADAPTERS_SUB ""
+#define GOLDEN_GIB 48
 const Cfg kCfgs[] = {
     {"stock", nullptr, 0, 0, false, true},
     {"t1", "titus/ckpt_best_alesha_v3.safetensors", 1, 0, false, true},
@@ -72,6 +106,7 @@ const Cfg kCfgs[] = {
     {"x2", "xupremix/ckpt_final.safetensors", 2, 0, false, false},
     {"x3", "xupremix/ckpt_final.safetensors", 3, 0, false, false},
 };
+#endif
 
 // a run's ids as text (a look at what a config writes: not checked)
 std::string text_of(const Tokenizer* t, const std::vector<int32_t>& ids) {
@@ -190,14 +225,15 @@ bool wanted(const char* name) {
 
 int main() {
   const std::string home = std::getenv("HOME") ? std::getenv("HOME") : "";
-  const char* mv = std::getenv("OSMOS_TEST_QWEN4");
+  const char* mv = std::getenv(GOLDEN_MODEL_ENV);
+  const char* qv = std::getenv(GOLDEN_ADAPTERS_ENV);  // (Qwen4's: OSMOS_TEST_RECUR itself)
   const char* rv = std::getenv("OSMOS_TEST_RECUR");
   const char* xv = std::getenv("OSMOS_TEST_RECUR_GEN");
   const char* gv = std::getenv("OSMOS_RECUR_GOLDEN");
-  const std::string model = mv ? mv : home + "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
-  const std::string adapters = rv ? rv : home + "/osmos-recur-adapters";
+  const std::string model = mv ? mv : home + GOLDEN_MODEL_PATH;
+  const std::string adapters = qv ? qv : (rv ? std::string(rv) : home + "/osmos-recur-adapters") + GOLDEN_ADAPTERS_SUB;
   const std::string gen = xv ? xv : home + "/osmos-oracle/recur-gen";
-  const std::string gdir = gv ? gv : home + "/osmos-oracle/recur-q4x-golden";
+  const std::string gdir = gv ? gv : home + GOLDEN_DIR;
   const char* wv = std::getenv("OSMOS_RECUR_GOLDEN_WRITE");
   const bool write = wv != nullptr;
   const size_t wn = wv ? std::strlen(wv) : 0;
@@ -206,8 +242,8 @@ int main() {
   int ndev = 0;
   if (access(model.c_str(), R_OK) || (!write && access(golden.c_str(), R_OK)) || hipGetDeviceCount(&ndev) != hipSuccess ||
       !ndev)
-    return std::printf("[test_recur_q4x_golden] skipped: no Qwen4-35B-A3B, golden file or GPU\n"), 77;
-  std::printf("[test_recur_q4x_golden] start (%s)\n", write ? "writing the golden file" : "against the golden file");
+    return std::printf("[%s] skipped: no %s, golden file or GPU\n", GOLDEN_NAME, GOLDEN_MODEL), 77;
+  std::printf("[%s] start (%s)\n", GOLDEN_NAME, write ? "writing the golden file" : "against the golden file");
   char err[OSMOS_ERR] = "";
   OsmosFiles files = {model.c_str(), nullptr, nullptr, nullptr};
   OsmosModel* m = osmos_open(&files, err);
@@ -221,7 +257,7 @@ int main() {
   for (const char* p : kPrompts) prompts.push_back(encode(tok, p));
   const std::vector<int32_t> lp = encode(tok, long_text()), turn2 = encode(tok, "\nNow say it in one sentence.\n");
   std::printf("  prompts: 8 short (%zu .. %zu tokens), one of %zu\n", prompts[3].size(), prompts[2].size(), lp.size());
-  const double gib = std::getenv("OSMOS_RECUR_GOLDEN_GIB") ? std::atof(std::getenv("OSMOS_RECUR_GOLDEN_GIB")) : 48;
+  const double gib = std::getenv("OSMOS_RECUR_GOLDEN_GIB") ? std::atof(std::getenv("OSMOS_RECUR_GOLDEN_GIB")) : GOLDEN_GIB;
   std::vector<std::string> out;
   std::map<std::string, std::string> stock;  // the stock config's lines by workload (T = 1's bar)
   uint64_t stock_id = 0;
@@ -339,7 +375,7 @@ int main() {
     for (auto& l : out) std::fprintf(f, "%s\n", l.c_str());
     std::fclose(f);
     if (wname != "golden.txt")
-      return std::printf("[test_recur_q4x_golden] wrote %zu lines to %s\n", out.size(), golden.c_str()), 0;
+      return std::printf("[%s] wrote %zu lines to %s\n", GOLDEN_NAME, out.size(), golden.c_str()), 0;
     FILE* ids = std::fopen((gdir + "/prompts.txt").c_str(), "w");  // (the server-level checks' prompts)
     CHECK(ids);
     for (size_t i = 0; i <= prompts.size(); i++) {
@@ -352,7 +388,7 @@ int main() {
     for (size_t k = 0; k < lp.size(); k++) std::fprintf(ids, "%c%d", k ? ',' : ' ', lp[k]);
     std::fprintf(ids, "\n");
     std::fclose(ids);
-    return std::printf("[test_recur_q4x_golden] wrote %zu lines to %s\n", out.size(), golden.c_str()), 0;
+    return std::printf("[%s] wrote %zu lines to %s\n", GOLDEN_NAME, out.size(), golden.c_str()), 0;
   }
   std::map<std::string, std::string> want;  // every golden*.txt's lines by key
   DIR* dir = opendir(gdir.c_str());
@@ -390,6 +426,6 @@ int main() {
       if (ran) std::printf("  missing: %s\n", l.c_str()), bad++;
     }
   CHECK(!bad);
-  std::printf("[test_recur_q4x_golden] ok: %zu lines the golden bits, %zu not in it\n", held, fresh);
+  std::printf("[%s] ok: %zu lines the golden bits, %zu not in it\n", GOLDEN_NAME, held, fresh);
   return 0;
 }
