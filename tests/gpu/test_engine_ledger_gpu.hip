@@ -2,8 +2,8 @@
 // through its ledger - what the library's own code holds from HIP and HSA (alloc_count.h: the linker's --wrap) the
 // ledger's count, byte for byte, after osmos_create, with sequences, after a step and a drafted round, after a
 // sequence's destroy; and after osmos_destroy and osmos_close nothing held at all. every family's pack (a name: that
-// pack alone), and DeepSeek's with a looped adapter at T = 2 (the recur module's buffers its own record's); 77 if none
-// here.
+// pack alone), and DeepSeek's with a looped adapter at T = 2 (the recur module's buffers its own record's; with DSpark
+// beside it too); 77 if none here.
 #include <hip/hip_runtime.h>
 
 #include <cstdio>
@@ -51,6 +51,9 @@ static const Pack kPacks[] = {
      false},
     {"osmos-evo-recur", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf", nullptr,
      nullptr, false, false, "/Models/looped-dsv41/checkpoints/v41-000060"},
+    // and with DSpark beside it (its taps, layers 37-39, past the core): the drafted round's buffers too
+    {"osmos-evo-recur-dspark", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf",
+     nullptr, "/Models/osmos/osmos-evo/dspark", false, true, "/Models/looped-dsv41/checkpoints/v41-000060"},
     {"coder27", "/Models/coder390-halo/models/osmos-vibes-nvfp4.gguf", nullptr, nullptr,
      false},  // (the 27B: no pack ships it, the engine still builds it)
 };
