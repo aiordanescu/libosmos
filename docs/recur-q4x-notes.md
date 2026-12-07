@@ -1,10 +1,11 @@
 # recur on q4x: where the hooks attach (Qwen4-35B-A3B)
 
-Notes for M2/M3 of the `recur` module (plan: aiordanescu/llm_testing `docs/plans/2026-12-06-libosmos-loop-adapters.md`).
-Line numbers are `main` at `a748f39`. Qwen4-35B-A3B: 40 layers, `D` 2048, 4 hyper-connection streams, attention (QSA)
-on `(l + 1) % 4 == 0` (`src/q4x/geo.c:26`), so the core `[12, 28)` holds QSA layers 15, 19, 23, 27 and 12 Gated
-DeltaNet (GDN) layers; 16 heads of 256 over 2 KV heads; GDN 16 key heads and 32 value heads of 128; 256 experts, a
-shared expert of 512; the Engram (PLE) at layer 1. `tests/test_recur_v3.c` checks these against the Q8_0 GGUF's header.
+Notes written while the q4x family went onto the `recur` module (alesha-v3, then Loop4-HC; Qwen3.8-Flash-Next is the
+same code at its own geometry: DESIGN.md). Line numbers are `main` at `a748f39`. Qwen4-35B-A3B: 40 layers, `D` 2048, 4
+hyper-connection streams, attention (QSA) on `(l + 1) % 4 == 0` (`src/q4x/geo.c:26`), so the core `[12, 28)` holds QSA
+layers 15, 19, 23, 27 and 12 Gated DeltaNet (GDN) layers; 16 heads of 256 over 2 KV heads; GDN 16 key heads and 32 value
+heads of 128; 256 experts, a shared expert of 512; the Engram (PLE) at layer 1. `tests/test_recur_v3.c` checks these
+against the Q8_0 GGUF's header.
 
 ## What the q4x formats add to the module (before any forward change)
 
