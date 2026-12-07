@@ -90,3 +90,33 @@ bool recur_gated_mixer(const RecurGated *g, int p, float *h, const float *exit, 
   }
   return ok;
 }
+
+bool recur_v3_loras_put(GpuBufs *bufs, const RecurSpec *s, const RecurModel *m, int T, RecurV3Loras *out,
+                        uint32_t *widest, int *skipped, char *err)
+{
+  *widest = 0, *skipped = 0;
+  for (int i = 0; i < s->n_lora; i++)
+  {
+    const RecurLora *l = &s->lora[i];
+    for (int p = l->coda ? 0 : 1; p < (l->coda ? 1 : T); p++)
+    {
+      RecurLoraHost h;
+      bool zero = false;
+      if (!recur_fold_lora(s, i, m, l->coda ? 0 : T, p, &h, &zero, err))
+        return false;
+      if (zero)
+      {
+        ++*skipped;
+        continue;
+      }
+      RecurLoraDev *d = &out[l->layer][l->site][p]; /* (its a and b the record's: out outlives it) */
+      *d = (RecurLoraDev){NULL, NULL, h.in, h.out, h.rank, 1, h.scale};
+      const bool put = up(bufs, h.a, (uint64_t)h.in * h.rank, &d->a) && up(bufs, h.b, (uint64_t)h.rank * h.out, &d->b);
+      *widest = h.rank > *widest ? h.rank : *widest;
+      recur_lora_host_free(&h);
+      if (!put)
+        return osmos_fail(err, "recur: GPU memory refused (the LoRA on layer %d, %s)", l->layer, m->site[l->site].name);
+    }
+  }
+  return true;
+}

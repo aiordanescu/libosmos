@@ -68,7 +68,23 @@ const Cfg kCfgs[] = {
     {"t2", "titus/ckpt_best_alesha_v3.safetensors", 2, 0, false, false},
     {"t3", "titus/ckpt_best_alesha_v3.safetensors", 3, 0, false, false},
     {"t3cd", "titus/ckpt_best_alesha_v3.safetensors", 3, 0.3f, true, false},  // (LoopCD per stream, ref first)
+    {"x1", "xupremix/ckpt_final.safetensors", 1, 0, false, true},
+    {"x2", "xupremix/ckpt_final.safetensors", 2, 0, false, false},
+    {"x3", "xupremix/ckpt_final.safetensors", 3, 0, false, false},
 };
+
+// a run's ids as text (a look at what a config writes: not checked)
+std::string text_of(const Tokenizer* t, const std::vector<int32_t>& ids) {
+  std::string s;
+  char piece[TOKENIZER_PIECE_MAX];
+  for (int32_t id : ids) {
+    const int n = tokenizer_piece(t, id, false, piece);
+    if (n > 0) s.append(piece, (size_t) n);
+  }
+  for (char& c : s)
+    if (c == '\n') c = ' ';
+  return s;
+}
 
 const char* kPrompts[kStreams] = {
     "Question: How many ways are there to tile a 3x8 rectangle with 2x1 dominoes?\nAnswer:",
@@ -310,6 +326,7 @@ int main() {
         std::printf("  %s %s: not the stock bits\n", g.name, w.c_str()), bad++;  // T = 1, gate 0: every line stock's
     }
     std::printf("  %s: %zu workloads, identity %016llx\n", g.name, runs.size(), (unsigned long long) id);
+    std::printf("    p0: %s\n    p5: %s\n", text_of(tok, one[0].ids).c_str(), text_of(tok, one[5].ids).c_str());
     for (auto& q : s) oseq_destroy(q);
     osmos_destroy(c.e);
   }
