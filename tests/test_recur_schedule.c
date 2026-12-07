@@ -147,6 +147,40 @@ int main(void)
   for (int T = 2; T <= RECUR_PASSES_MAX; T++)
     q4x_kinds(sch, false, T), q4x_kinds(sch, true, T);
   printf("  alesha-v3's and Loop4-HC's kinds on Qwen4's core, T 2 .. 8: entry, mixers before / after, the exits\n");
+  /* a drafter's taps: outside the core they run (DeepSeek's DSpark: 37-39 beside R5-A's [24, 36)); a core layer's,
+     refused by name (the layer, the core); no schedule (no adapter, T 1): any */
+  {
+    RecurSpec *d = spec(24, 36);
+    bool at[RECUR_LAYERS_MAX] = {false};
+    for (int T = 2; T <= RECUR_PASSES_MAX; T++)
+    {
+      assert(recur_schedule(d, 40, (uint32_t)T, 0, false, sch, err));
+      memset(at, 0, sizeof at);
+      at[37] = at[38] = at[39] = true;
+      osmos_clear(err);
+      assert(recur_taps_ok(sch, at, 40, err) && !err[0]);
+      for (int l = 0; l < 40; l++)
+      {
+        memset(at, 0, sizeof at);
+        at[l] = true;
+        osmos_clear(err);
+        const bool ok = recur_taps_ok(sch, at, 40, err);
+        assert(ok == (l < 24 || l >= 36));
+        if (!ok)
+        {
+          char want[32];
+          snprintf(want, sizeof want, "layer %d", l);
+          assert(strstr(err, "drafter") && strstr(err, want) && strstr(err, "[24, 36)"));
+        }
+      }
+    }
+    at[30] = true;
+    assert(recur_taps_ok(NULL, at, 40, err));
+    recur_schedule_stock(40, sch);
+    assert(recur_taps_ok(sch, at, 40, err)); /* (the stock schedule: no core) */
+    free(d);
+    printf("  a drafter's taps: outside the core taken, inside refused by name (the layer, the core), T 2 .. 8\n");
+  }
   free(s), free(sch);
   printf("[test_recur_schedule] ok\n");
   return 0;

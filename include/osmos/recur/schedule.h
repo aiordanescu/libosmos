@@ -48,6 +48,8 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
                     char err[OSMOS_ERR]);
 /* the stock forward's: visit v layer v, slot v, pass 0, nothing of the module's */
 void recur_schedule_stock(int n_layers, RecurSchedule *out);
+/* a drafter's taps beside the schedule (tapped[l]: it reads layer l's input, l < n): every tap outside the core */
+bool recur_taps_ok(const RecurSchedule *s, const bool *tapped, int n, char err[OSMOS_ERR]);
 
 #endif
 
@@ -64,6 +66,14 @@ recur_schedule
   exit (a mixer, Loop4-HC's entry) - the core's exit kept after its last layer on passes 0 .. T - 2. false (nothing
   written) for T outside 2 .. RECUR_PASSES_MAX, n_layers outside 1 .. RECUR_LAYERS_MAX or a core not inside it, or a
   bridge of a kind this build does not run or not where its kind runs.
+
+recur_taps_ok
+  true when no tapped layer is a core layer (or s is NULL: no core). a layer outside the core has one visit, at the
+  place the stock forward gives it (pass 0), so a drafter's tap there reads what it reads without the adapter - the
+  states differ (the loop changed what reaches it; the drafter's acceptance may fall) but never the bits of what is
+  verified. a core layer is visited T times and which visit a drafter was meant to read is not defined here (Talus
+  reads the last; nothing in this tree needs it: DeepSeek's DSpark taps layers 37-39, R5-A's core is [24, 36)), so
+  such a tap is refused by name - the layer and the core. false with why.
 
 recur_schedule_stock
   n_layers visits, each its own layer and slot - what a family runs without an adapter or at T = 1 (no family builds
