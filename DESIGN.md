@@ -8625,8 +8625,8 @@ the same; its identity is #93's hash in #93's order.
 and identity (`test_recur_ds4_golden`: T = 1's lines and identity the stock config's); a malformed adapter is refused
 by name (`test_recur_r5a`); a row's bits are its own whatever it is batched with (every kernel sums a row in a fixed
 order: `test_recur_ops_gpu`'s alone / batched cases; the golden's 1, 4 and 8 streams); #93's output is unchanged
-(`test_recur_ds4_golden`, below). a drafter beside an adapter stays refused, as in #93 (its taps are a layer's one
-visit).
+(`test_recur_ds4_golden`, below). a drafter beside an adapter: its taps outside the core run, a core layer's are
+refused by name (below, "DSpark beside the loop").
 
 **#93's outputs, written down before the move** (`tests/gpu/test_recur_ds4_golden.hip`): on #93 rebased onto 0.25.2,
 before any of this, greedy ids and every step's logits hashed for the stock forward, T = 1 with v41-000060, T = 2, T =
@@ -8657,9 +8657,40 @@ build and budget (0.63x); not the same run, so not compared further.
 
 **not in this change**: alesha-v3 and Loop4-HC (their loaders, kernels and the q4x family's hooks: slots for its
 DeltaNet states and paged KV slabs, fused rows, the GDN value-head order, Prompt-Split), per-request passes (needs row
-compaction and mode-tagged cache keys), a drafter beside an adapter, an installer-written `recur.json` naming the
+compaction and mode-tagged cache keys), an installer-written `recur.json` naming the
 format (one format here: the rule list is enough), the membrane's "wanted again n_layers visits on" guess counted in
 visits.
+
+#### DSpark beside the loop on DeepSeek: a drafter's taps outside the core (design, 2026-12-06)
+
+#93 refused any drafter beside a loop adapter (`hip_ds4_loop.c`, then `hip_ds4_recur.c`: "its taps a layer's one
+visit; a looped core visits it T times"), every tap alike. DSpark taps the streams' mean entering layers 37, 38 and 39
+(its `dspark.json` targets; DESIGN.md's drafter section), and R5-A's core is [24, 36): those layers are in the coda,
+one visit a token at T = 1 or T = 3 alike. so the refusal now names what it was about:
+
+**the rule** (`recur_taps_ok`, `osmos/recur/schedule.h`): a tap on a layer outside the core is taken at that layer's
+one visit, where the stock forward has it - `layer_in` takes it after the visit's module input (the coda has none but
+LoopCD's, at layer core_end, which DSpark does not tap), as it does without an adapter. a tap on a core layer is
+refused by name at build (the layer, the core, T): a core layer is visited T times and which visit a drafter was
+trained for is not defined (Talus reads the last, `loop_tap_pass`). nothing in this tree taps a core: no rule is
+written for a case no drafter meets.
+
+**why the bits hold**: drafts only propose. a round's verify is an ordinary step of the looped model over the draft
+rows, every kernel (the module's too) sums a row in a fixed order, so a kept row's logits are the plain decode's at
+that position; a rejected draft's rows are rolled back (`oseq_rollback`: every slot's window ring by position, as
+the stock forward's) and the drafter seeded from the kept rows. what the loop does change is the states that reach
+layers 37-39: DSpark was trained on the stock trunk's, so its acceptance can fall, never the output.
+
+**tests**: `test_recur_schedule` (taps outside the core taken, each core layer's refused by name, T 2 .. 8, the
+stock schedule any), `test_recur_ds4_draft` (DSpark drafting with osmos-serve's rounds - `oseq_draft_all`, one verify
+step for every sequence, the rejected rows rolled back, `oseq_seed_all` - at stock, T 2, T 3 and T 3 with LoopCD
+0.3: greedy ids and every kept row's logits hashed, one stream, four and eight together, a state saved and a mark
+taken right after a round's rejected drafts went back and each continued drafted, a 6-token rollback read again
+drafted, a held second turn - the golden file's lines, written by #93's plain forward; T 3 without LoopCD, which the
+file does not have, the same engine's plain decode), `test_engine_ledger_gpu osmos-evo-recur-dspark` (every byte
+back), `test_recur_ds4_golden` (125/125, unchanged). osmos-serve: DSpark drafted == plain at stock, T 2, T 3 and
+T 3 + LoopCD over four lanes, the ids #93's plain build gave; a set-aside turn drafted, the held one's ids (a small
+driver, out of tree).
 
 #### R5-A on DeepSeek-V4.1-Flash-1017: #93's loop, the module's first (design, 2026-12-02)
 
