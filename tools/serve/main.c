@@ -490,6 +490,8 @@ int main(int argc, char **argv)
       out("NOTE kv-pool: %u pages (%llu tokens, %.2f GiB; page=%u)\n", kst.kv_pages,
           (unsigned long long)kst.kv_pages * kst.kv_page_tokens, (double)kst.kv_bytes / (double)(1ull << 30),
           kst.kv_page_tokens);
+    if (kst.recur[0]) /* (the looped adapter's load line: what it runs, what it holds unused) */
+      out("NOTE recur: %s\n", kst.recur);
   }
   if (osmos_reads_apart(sv.e)) /* (a client's - a test's - what a next turn reuses: its prompt's point, not its answer) */
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");

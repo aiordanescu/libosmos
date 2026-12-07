@@ -135,6 +135,7 @@ typedef struct RecurSpec
   bool prompt_split_ok;         /* Prompt-Split is the format's (Loop4-HC) */
   uint32_t query;               /* Loop4-HC's depth attention's query width, else 0 */
   int n_unused;                 /* tensors accepted unused, by name (Flash-Next's dflash_bridges.*) */
+  const char *unused_as;        /* their names, said (static; NULL with none) */
   uint64_t tag;                 /* the format's identity tag (recur_identity's seed) */
   int n_files;
   Gguf *file[RECUR_FILES_MAX];  /* the safetensors files, open (their headers; values read at upload) */
