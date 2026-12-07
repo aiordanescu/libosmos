@@ -238,12 +238,13 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         except manifest.ManifestError as x:
             raise LayoutError(f"pack {pid}: {x}")
         d = os.path.join(out, "recur")
-        for fid in c["files"]:  # (the checkpoint's own tree: loop.json, entry.safetensors, core/, coda/)
-            src, _ = _resolve(m, fid, have, trust_size, fetch, found)
+        for fid in c["files"]:  # (the checkpoint's own tree: R5-A's loop.json, entry.safetensors, core/, coda/;
+            src, _ = _resolve(m, fid, have, trust_size, fetch, found)  # alesha-v3's checkpoint and its sidecar)
             dst = os.path.join(d, m["files"][fid]["path"][len(c["root"]):])
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             _link(src, dst)
-        cfg["recur"] = {"path": d, "passes": passes, "cd": cd}
+        ck = manifest.recur_checkpoint(m["recur"][pack["recur"]], c, m)  # (osmos-serve --recur: the directory, or the file)
+        cfg["recur"] = {"path": os.path.join(d, ck) if ck else d, "passes": passes, "cd": cd}
     cfg.update(pack["settings"])
     if ctx:
         cfg["max_context"] = ctx
