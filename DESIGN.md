@@ -9044,6 +9044,22 @@ back), `test_recur_ds4_golden` (125/125, unchanged). osmos-serve: DSpark drafted
 T 3 + LoopCD over four lanes, the ids #93's plain build gave; a set-aside turn drafted, the held one's ids (a small
 driver, out of tree).
 
+**speed and acceptance** (quick, not by the measuring protocol: osmos-serve greedy, one stream, `--budget 90`, one
+process a config after a warm-up, 3 runs of 384 decoded tokens, three chat-rendered asks for long answers - an
+explainer, a story, code; every run its full 384; v41-000060, LoopCD off; rounds = produced - 1 - accepted, the share
+with none accepted read off the token stream's bursts):
+
+| | decode tok/s | with DSpark | DSpark's gain | accepted a round | of drafted | rounds with none |
+|---|---|---|---|---|---|---|
+| stock | 16.6 | 23.1 | 1.39x | 1.64 | 56% | 29% |
+| T = 2 | 11.3 | 16.9 | 1.50x | 1.67 | 57% | 29% |
+| T = 3 | 8.6 | 13.6 | 1.58x | 1.55 | 54% | 31% |
+
+the drafter keeps its acceptance under the loop: T = 2 the stock trunk's, T = 3 a little under (1.55 against 1.64 a
+round), although DSpark was trained on the stock trunk's states at layers 37-39. it gains more there because a
+looped verify step costs more, and a draft accepted saves one. a looped T = 2 with DSpark decodes as fast as stock
+without it.
+
 #### R5-A on DeepSeek-V4.1-Flash-1017: #93's loop, the module's first (design, 2026-12-02)
 
 (the options here were #93's `--loop` names before the module took them over: `--recur`, `--recur-passes`, `--recur-cd`,
