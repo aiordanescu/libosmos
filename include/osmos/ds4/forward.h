@@ -146,7 +146,9 @@ forward_create_with forward_create_ranked with a step's most tokens its own (max
 
 forward_budget
   the resident set's budget the forward was built with: ForwardOptions' budget, or for a budget of 0 its dense
-  weights' bytes (no expert resident: every one streamed) - the first build of osmos/run/fit.h's sizing.
+  weights' bytes (no expert resident: every one streamed) - the first build of osmos/run/fit.h's sizing. a keep auto
+  build short of every expert: the budget it was given, though it holds less (one more expert a layer past it) - a
+  larger budget keeps more, so the sizing steps on to its window, never stopping at it as at a capped build's.
 
 forward_room
   the GPU memory free past what this forward will still take - the free memory less the expert pool's room, which the

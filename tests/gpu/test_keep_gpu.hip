@@ -28,7 +28,7 @@ extern "C" {
     }                                                                            \
   } while (0)
 
-constexpr uint32_t kMaxTokens = 2048, kMaxCtx = 4096, kPrompt = 512, kDecode = 16;
+constexpr uint32_t kMaxTokens = 2048, kMaxCtx = 4096, kPrompt = 512, kDecode = 16, kS = 8;
 constexpr uint32_t kKeep = 16;          // a layer's: ~1/24 of DeepSeek's 384 - whole at kBudget
 constexpr uint64_t kBudget = 24ull << 30; // the dense weights (~7 GB) and 40 layers x 16 experts (~6 GB) with room
 
@@ -42,7 +42,8 @@ static void prompt(Forward* f, Seq* s, const std::vector<int32_t>& p, char* err)
   CHECK(seq_prompt(s, (uint32_t) p.size()));
   std::vector<Seq*> ss(p.size(), s);
   osmos_clear(err);
-  CHECK(forward_batch(f, ss.data(), p.data(), (uint32_t) p.size(), err));
+  if (!forward_batch(f, ss.data(), p.data(), (uint32_t) p.size(), err)) std::fprintf(stderr, "  forward_batch: %s\n", err);
+  CHECK(err[0] == 0);
 }
 
 static uint64_t waits(const Forward* f) {
@@ -79,6 +80,7 @@ int main() {
 
   ForwardOptions o = {(int) L, kMaxCtx, kBudget, picks.data(), kMaxTokens};
   o.lane = true;
+  o.kv_tokens = kMaxCtx * (2 * kS + 1); // the shared KV pool: every sequence's whole context
   {
     ForwardOptions bad = o;
     bad.keep = kKeep, bad.picks = nullptr;
@@ -108,6 +110,32 @@ int main() {
     CHECK(forward_greedy(f, 0, 1, &t, err));
   }
   CHECK(waits(f) == w0);
+  // batch invariance whole and pruned (0.26.0: osmos-evo-1017-fast's decode_bench found S=4 and drafted apart from
+  // S=1): kS sequences each stepped alone, then twins of them stepped in one batch - every row's logits the same bits
+  {
+    std::vector<Seq*> one(kS), many(kS);
+    std::vector<int32_t> next(kS);
+    std::vector<std::vector<float>> alone(kS, std::vector<float>(V));
+    std::vector<float> lg((size_t) kS * V);
+    for (uint32_t i = 0; i < kS; i++) {
+      one[i] = seq_create(f, err), many[i] = seq_create(f, err);
+      CHECK(one[i] && many[i]);
+      const std::vector<int32_t> p = tokens(kPrompt / 4, 77 + 13 * i, V);
+      prompt(f, one[i], p, err), prompt(f, many[i], p, err);
+      CHECK(forward_greedy(f, kPrompt / 4 - 1, 1, &next[i], err));
+    }
+    for (uint32_t i = 0; i < kS; i++) {
+      CHECK(forward_step(f, one[i], next[i], err) && hipDeviceSynchronize() == hipSuccess);
+      CHECK(hipMemcpy(alone[i].data(), forward_logits(f), V * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    }
+    CHECK(forward_batch(f, many.data(), next.data(), kS, err) && hipDeviceSynchronize() == hipSuccess);
+    CHECK(hipMemcpy(lg.data(), forward_logits(f), lg.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    uint32_t same = 0;
+    for (uint32_t i = 0; i < kS; i++) same += !std::memcmp(alone[i].data(), lg.data() + (size_t) i * V, V * 4);
+    std::printf("  %u sequences alone and in one batch: %u of %u rows the same bits\n", kS, same, kS);
+    CHECK(same == kS);
+    for (uint32_t i = 0; i < kS; i++) seq_destroy(one[i]), seq_destroy(many[i]);
+  }
   const uint64_t* got = forward_picks(f);
   uint64_t live = 0, dead = 0;
   for (uint32_t l = 0; l < L; l++)

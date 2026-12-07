@@ -50,7 +50,9 @@
    lowers it; past it a state streams to the folder in pieces), --slot-days (7) - osmos.json's slots object.
    --keep: a pruned build (OsmosOptions' keep: DeepSeek's, with --picks; the others refuse it) - each layer's N
    most-picked experts the router's alone and the only ones read, or auto: the most the budget holds whole, never
-   under half a layer's (forward.h). the build's NOTE says how many a layer it kept. the default every expert.
+   under half a layer's (forward.h) - sized once, then frozen in the sizing hint: every later start of the same flags
+   the same model (--no-fit-hint sizes it again). the build's NOTE says how many a layer it kept. the default every
+   expert.
    --stats: the forward's read counters on stderr at exit (the reads it waited on, their time; the guess's).
    --serve: maya's, taken and ignored. maya's penalty and thinking keys are refused, named */
 #define _GNU_SOURCE
@@ -450,7 +452,7 @@ int main(int argc, char **argv)
     osmos_stats(sv.e, &kst);
     if (kst.keep)
       out("NOTE keep: %u of %u experts a layer (the rest never routed to, never read)%s\n", kst.keep, kst.keep_of,
-          sv.whole ? ", every kept one in memory" : "");
+          sv.keep_frozen ? "; frozen: an earlier start's auto, in the sizing hint (--no-fit-hint sizes it again)" : "");
     if (kst.kv_pages)
       out("NOTE kv-pool: %u pages (%llu tokens, %.2f GiB; page=%u)\n", kst.kv_pages,
           (unsigned long long)kst.kv_pages * kst.kv_page_tokens, (double)kst.kv_bytes / (double)(1ull << 30),

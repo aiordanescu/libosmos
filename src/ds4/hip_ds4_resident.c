@@ -211,6 +211,8 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
   free(order);
   if (ok) /* (forward_budget: the whole build's bytes, as made - the fixed part and the experts' host slots) */
     f->budget = fixed + host_slots_bytes(f->hs) + host_slots_bytes(f->hs_stream);
+  if (ok && keep == FORWARD_KEEP_AUTO && f->keep && budget > f->budget)
+    f->budget = budget; /* auto short of every expert: more budget keeps more - never taken as a capped build's */
   return ok;
 }
 

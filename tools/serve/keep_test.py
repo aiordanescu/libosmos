@@ -5,7 +5,8 @@
   --keep 288 without --picks             refused before any model is read: the experts ranked by nothing
   --keep 288 (a DeepSeek pack's picks)    ready; its NOTE says 288 a layer kept; a GEN answers
   --keep auto                             ready; its NOTE says the experts a layer kept: half a layer's or more, under
-                                          all of them when the model's experts do not fit whole
+                                          all of them when the model's experts do not fit whole - the GPU filled to
+                                          the sizing's window; the next start the same keep, frozen in the sizing hint
 
     python tools/serve/keep_test.py [--model <first shard> --picks <file>] [--exe bin/osmos-serve]
 
@@ -61,9 +62,17 @@ def main():
     r = e.gen([0] + list(range(1000, 1064)), 8)
     check(f"--keep 288: a GEN answers ({len(r.get('tokens', []))} tokens)", "err" not in r and len(r["tokens"]) == 8)
     e.quit()
-    e = Engine(a.exe, base + ["--keep", "auto"])
+    hinted = ["--model", a.model, "--picks", a.picks, "--max-context", "8192", "--no-slots", "--keep", "auto"]
+    e = Engine(a.exe, hinted)
     k = kept(e.notes)
+    left = [float(x) for n in e.notes for x in re.findall(r"sized to this GPU: [\d.]+ GiB \(([\d.]+) GiB left free", n)]
     check(f"--keep auto: ready, its NOTE {k}", k is not None and 2 * k[0] >= k[1] and k[0] < k[1])
+    check(f"--keep auto fills the GPU: {left} GiB left free (the headroom's 1 and a slack's 0.5 at most)",
+          len(left) == 1 and left[0] <= 1.5 + 0.5)  # (a keep a layer more: ~0.37 GB - within the window's step)
+    e.quit()
+    e = Engine(a.exe, hinted)  # the next start: the first's keep, frozen in the sizing hint - the same model
+    k2, frozen = kept(e.notes), [n for n in e.notes if "frozen" in n]
+    check(f"--keep auto again: the first start's {k} frozen {k2} ({frozen[:1]})", k2 == k and len(frozen) == 1)
     e.quit()
     return finish()
 

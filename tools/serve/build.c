@@ -80,8 +80,12 @@ bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOp
   FILE *hf = sv->fit_hint[0] ? fopen(sv->fit_hint, "r") : NULL;
   unsigned long long dr = 0, hb = 0, sr = 0, kr = 0;
   int cap = 0;
-  if (hf && fscanf(hf, "%llu %llu %llu %llu %d", &dr, &hb, &sr, &kr, &cap) == 5)
+  unsigned hk = 0; /* keep auto's count, frozen: the start that sized it the same model as every one after */
+  const int got = hf ? fscanf(hf, "%llu %llu %llu %llu %d %u", &dr, &hb, &sr, &kr, &cap, &hk) : 0;
+  if (got >= 5)
     hint = (FitHint){dr, hb, sr, kr, cap != 0};
+  if (got == 6 && hk && o.keep == OSMOS_KEEP_AUTO)
+    z.o.keep = hk, sv->keep_frozen = true;
   if (hf)
     fclose(hf);
   if (hint.budget)
@@ -93,10 +97,13 @@ bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOp
     char tmp[sizeof sv->fit_hint + 32];
     const int tw = snprintf(tmp, sizeof tmp, "%s.%ld.tmp", sv->fit_hint, (long)getpid());
     FILE *w = tw > 0 && (size_t)tw < sizeof tmp ? fopen(tmp, "w") : NULL;
+    OsmosStats st;
+    osmos_stats(sv->e, &st);
+    const unsigned keep = o.keep == OSMOS_KEEP_AUTO ? st.keep : 0; /* (0: none frozen - every expert, or keep given) */
     const bool ok =
-        w && fprintf(w, "%llu %llu %llu %llu %d\n", (unsigned long long)hint.dense_room,
+        w && fprintf(w, "%llu %llu %llu %llu %d %u\n", (unsigned long long)hint.dense_room,
                      (unsigned long long)hint.budget, (unsigned long long)hint.start_room,
-                     (unsigned long long)hint.room, hint.capped ? 1 : 0) > 0;
+                     (unsigned long long)hint.room, hint.capped ? 1 : 0, keep) > 0;
     const bool kept = w && !fclose(w) && ok && !rename(tmp, sv->fit_hint);
     if (!kept)
       remove(tmp), out("NOTE sizing: the hint not kept (%s)\n", sv->fit_hint);
