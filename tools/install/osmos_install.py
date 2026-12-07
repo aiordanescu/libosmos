@@ -195,7 +195,7 @@ def recur_cd(v):
 def recur_ask(m, a):
     """--recur's request ({checkpoint, passes, cd}, each or None for the pack's own), or None without --recur - refused
     before anything is fetched: a pack with no adapter, a checkpoint it has not, an adapter the release --rig builds
-    lacks"""
+    lacks, the NPU beside a looped core (T 2 or more: osmos-serve's builds refuse it)"""
     if a.recur is None:
         if a.recur_passes is not None or a.recur_cd is not None:
             raise SystemExit("--recur-passes and --recur-cd are nothing without --recur")
@@ -203,9 +203,12 @@ def recur_ask(m, a):
     want = {"checkpoint": a.recur or None, "passes": a.recur_passes, "cd": a.recur_cd}
     for pid in a.packs:
         try:
-            manifest.recur_choice(m, m["packs"][pid], want)
+            passes = manifest.recur_choice(m, m["packs"][pid], want)[2]
         except manifest.ManifestError as x:
             raise SystemExit(f"--recur {pid}: {x}")
+        if getattr(a, "npu", False) and passes > 1:
+            raise SystemExit(f"--recur --npu {pid}: a looped core (T {passes}) runs on the GPU alone - the NPU's share of "
+                             "the experts is not run under it; --npu without --recur, or --recur-passes 1")
         since = m["recur"][m["packs"][pid]["recur"]]["since"]
         if a.rig and not a.rig_dev and tuple(map(int, own_version().split("."))) < tuple(map(int, since.split("."))):
             raise SystemExit(f"--recur --rig {pid}: osmos {since} is the first release that runs the adapter (this is "

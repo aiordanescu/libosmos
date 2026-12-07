@@ -800,6 +800,9 @@ class Recur(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, why, msg=argv):
                     ask(*argv)
             self.assertIsNotNone(ask("p", "--recur", "--rig", "--rig-dev"))
+            with self.assertRaisesRegex(SystemExit, "--recur --npu p: a looped core"):  # (T 2: no NPU beside it)
+                ask("p", "--recur", "--npu")
+            self.assertEqual(ask("p", "--recur", "--recur-passes", "1", "--npu")["passes"], 1)  # (T 1: the stock model)
             for bad in ("0", "9", "x"):
                 with self.assertRaises(argparse.ArgumentTypeError):
                     osmos_install.recur_passes(bad)
