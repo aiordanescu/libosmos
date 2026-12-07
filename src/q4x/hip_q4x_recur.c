@@ -70,7 +70,7 @@ bool q4x_recur_in(Q4xForward *f, const RecurVisit *v, uint32_t n, bool *pending,
     return true;
   Flush x = {f, n, pending};
   const RecurHooks k = {&x, flush};
-  const RecurRows rows = {f->b.h, NULL, n, 0, NULL};
+  const RecurRows rows = {f->b.h, NULL, n, 0, f->reading ? recur_prompt_rows(f->recur) : NULL};
   return recur_in(f->recur, &k, v, &rows, err);
 }
 
@@ -80,6 +80,8 @@ bool q4x_recur_out(Q4xForward *f, const RecurVisit *v, uint32_t n, bool *pending
     return true;
   Flush x = {f, n, pending};
   const RecurHooks k = {&x, flush};
-  const RecurRows rows = {f->b.h, NULL, n, 0, NULL};
+  const RecurRows rows = {f->b.h, NULL, n, 0, f->reading ? recur_prompt_rows(f->recur) : NULL};
   return recur_out(f->recur, &k, v, &rows, err);
 }
+
+bool q4x_forward_split(const Q4xForward *f) { return f && recur_prompt_split(f->recur); }

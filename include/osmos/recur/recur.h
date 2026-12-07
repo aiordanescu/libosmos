@@ -71,6 +71,8 @@ bool recur_lora_at(const Recur *r, const RecurVisit *v, uint32_t site, const Rec
                    uint32_t ys, void *stream);
 uint64_t recur_identity(const Recur *r, uint64_t h);
 uint64_t recur_device_bytes(const Recur *r);
+bool recur_prompt_split(const Recur *r);
+const uint8_t *recur_prompt_rows(const Recur *r);
 
 #endif
 
@@ -116,4 +118,9 @@ recur_identity
 
 recur_device_bytes
   the GPU memory the module holds (adapter and step buffers): the sizing's count.
+
+recur_prompt_split, recur_prompt_rows
+  whether the build runs Prompt-Split (its family then reads apart: a prompt's steps the read ones, a turn's earlier
+  answer read again as a prompt's, as the reference prefills a conversation whole); the flags of a step whose every
+  row is a prompt's - a build's rows of 1, for RecurRows' prompt_row on a read step - or NULL without Prompt-Split.
 */

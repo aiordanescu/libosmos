@@ -46,6 +46,7 @@ struct Recur
   int16_t mixer_at[RECUR_LAYERS_MAX];
   float *bscratch;                       /* their launches' (recur_gated_scratch) */
   RecurHist *hist;                       /* the depth-attention bridges and their history (Loop4-HC), or NULL */
+  uint8_t *prompt_rows;                  /* Prompt-Split's: a build's rows of 1 (a read step's every row a prompt's) */
   uint64_t identity;
 };
 
@@ -179,6 +180,10 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
   }
   if (!recur_hist_make(s, o->passes, o->prompt_split, b, &r->bufs, &r->hist, err))
     return false;
+  if (o->prompt_split && !(r->prompt_rows = malloc(b->rows)))
+    return osmos_fail(err, "out of memory");
+  if (r->prompt_rows)
+    memset(r->prompt_rows, 1, b->rows);
   for (int v = 0; v < r->sch.n_visits && !r->hist; v++) /* (Loop4-HC's exits: its history's) */
     exits = exits || (r->sch.v[v].out & RECUR_OUT_EXIT);
   const uint64_t B = b->rows, hc = m->hc, D = m->d, F = sizeof(float);
@@ -245,6 +250,7 @@ void recur_destroy(Recur *r)
     return;
   gpu_bufs_free(&r->bufs); /* (before the pointers it writes NULL to: the history's among them) */
   recur_hist_destroy(r->hist);
+  free(r->prompt_rows);
   free(r->anchor), free(r->anchor_aux), free(r->ref_h), free(r->exit), free(r->gated), free(r->v3);
   free(r);
 }
@@ -333,3 +339,7 @@ bool recur_lora(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX
 uint64_t recur_identity(const Recur *r, uint64_t h) { return r ? fnv_u64(r->identity, h) : h; }
 
 uint64_t recur_device_bytes(const Recur *r) { return r ? r->bufs.bytes : 0; }
+
+bool recur_prompt_split(const Recur *r) { return r && r->prompt_rows; }
+
+const uint8_t *recur_prompt_rows(const Recur *r) { return r ? r->prompt_rows : NULL; }

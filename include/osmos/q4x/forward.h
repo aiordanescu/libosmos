@@ -89,6 +89,9 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
 #define Q4X_MAX_RUNS 64 /* a step's sequences at most (q4x_step) */
 void q4x_forward_reading(Q4xForward *f, bool on);
 bool q4x_forward_int8(const Q4xForward *f);
+/* whether its looped adapter runs Prompt-Split (osmos/recur/recur.h): the engine then reads apart - a prompt's steps
+   read (q4x_forward_reading), every row of them unbridged */
+bool q4x_forward_split(const Q4xForward *f);
 bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
               uint32_t row0, char err[OSMOS_ERR]);
 bool q4x_batch(Q4xForward *f, Q4xSeq *s, const int32_t *tokens, uint32_t n, uint32_t row0, char err[OSMOS_ERR]);
