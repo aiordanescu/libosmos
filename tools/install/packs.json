@@ -294,6 +294,18 @@
     "loop-r5a-000300-coda": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
                             "path": "checkpoints/r5a-000300/coda/adapter.safetensors", "bytes": 31404668,
                             "sha256": "7515059ce1c5923f16a37031cbb6488cbe87f327d5e52e0aa511cdb697db539c"},
+    "loop-q4-titus-ckpt": {"repo": "sliderforthewin/Looped-Qwen4-35B-A3B", "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+                           "path": "ckpt_best_alesha_v3.safetensors", "bytes": 104617112,
+                           "sha256": "cd1328a223cf9e8b30da5f44c8b051d909de5a1e7e6abf6f1cc3fb963c968494"},
+    "loop-q4-titus-json": {"repo": "sliderforthewin/Looped-Qwen4-35B-A3B", "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+                           "path": "ckpt_best_alesha_v3.json", "bytes": 1240,
+                           "sha256": "c5c8f6f8e7a11d5189907bad32c18eab99f6aa59c918f5f86c9235837a5f1d1f"},
+    "loop-q4-xupremix-ckpt": {"repo": "xupremix/Looped-Qwen4-35B-A3B", "revision": "563e1c1591295459db4050ba9937d5b64eacfbcc",
+                              "path": "ckpt_final.safetensors", "bytes": 218662640,
+                              "sha256": "a5c25fa695c4e37fe6677d6246461904eb1c474aed169653a610b9815dc92fd2"},
+    "loop-q4-xupremix-json": {"repo": "xupremix/Looped-Qwen4-35B-A3B", "revision": "563e1c1591295459db4050ba9937d5b64eacfbcc",
+                              "path": "ckpt_final.json", "bytes": 7298,
+                              "sha256": "d28004f1700d039cb09e7d74c6290fb54c657e5cb3d9e7dca2e15b1a6a57f2f5"},
     "loop-v41-000060-loop-json": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
                                  "path": "checkpoints/v41-000060/loop.json", "bytes": 1615,
                                  "sha256": "da3aa4ecf279c940e480c6846aea4a4f15980bb702979df7b128fc5cf6ea618e"},
@@ -328,6 +340,18 @@
         "v41-000060": {"root": "checkpoints/v41-000060/", "passes": 2, "cd": 0,
                        "note": "the default: T 2, omega 0; the coda's LoRAs on layers 36-37 alone (38-39 the stock layers), which clears r5a-000300's reasoning that never closes on casual agent turns (osmos-evo-1017, 15 seeds: 0 stalls against 1)",
                        "files": ["loop-v41-000060-loop-json", "loop-v41-000060-entry", "loop-v41-000060-core-cfg", "loop-v41-000060-core", "loop-v41-000060-coda-cfg", "loop-v41-000060-coda"]}
+      }
+    },
+    "alesha-v3-qwen4": {
+      "title": "alesha-v3 recurrent-depth adapters for Qwen4-35B-A3B (Jason Titus's ckpt_best_alesha_v3 ~105 MB, an entry and 4 mixers: the default; xupremix's ckpt_final ~219 MB, a mixer a core layer and LoRAs on 13 sites): layers 12-27 run T times; --recur",
+      "format": "alesha-v3", "since": "0.27.0", "default": "titus",
+      "checkpoints": {
+        "titus": {"root": "", "passes": 3, "cd": 0,
+                  "note": "the default: T 3 (its trained passes), LoopCD off (the sidecar's omega 0); every LoRA all zero, so the bridges alone run",
+                  "files": ["loop-q4-titus-ckpt", "loop-q4-titus-json"]},
+        "xupremix": {"root": "", "passes": 2, "cd": 0,
+                     "note": "T 2 (its card's looped run); LoopCD off - its sidecar's loop_cd_thinking (LoopCD on thinking tokens alone) is refused with an omega, and T 1 here is the stock model, not the card's 'T=1 (coda on)'",
+                     "files": ["loop-q4-xupremix-ckpt", "loop-q4-xupremix-json"]}
       }
     }
   },
@@ -461,6 +485,7 @@
     "qwen4-35b-a3b-q4": {
       "title": "Qwen4-35B-A3B UD-Q4_K_M (fast; was qwen4-35b-a3b) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context", "quality": {"wiki_kld": 0.0338},
       "shards": ["qwen4-35b-q4km-1"], "gpu_gib": 22,
+      "recur": "alesha-v3-qwen4",
       "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "overlay": null,
       "rig": {"id": "qwen4-35b-a3b-q4", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4-s", "qwen4-q4", "qwen4-35b-a3b"]},
       "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
@@ -468,6 +493,7 @@
     "qwen4-35b-a3b-fp8": {
       "title": "Qwen4-35B-A3B-FP8 (lossless FP8_128 experts + BF16 dense) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context", "quality": {"wiki_kld": 0.0},
       "shards": ["qwen4-35b-fp8"], "gpu_gib": 30,
+      "recur": "alesha-v3-qwen4",
       "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "overlay": null,
       "rig": {"id": "qwen4-35b-a3b-fp8", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4", "qwen4-fp8"]},
       "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}

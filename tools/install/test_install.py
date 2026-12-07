@@ -703,6 +703,55 @@ class Recur(unittest.TestCase):
         ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={"checkpoint": "r5a-000300"})
         self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000300"]["files"])  # (the one before it, on request)
 
+    def test_real_qwen4(self):
+        """Qwen4's alesha-v3 adapters: Jason Titus's (the default, T 3) and xupremix's (T 2), each a checkpoint and its
+        sidecar at its repo's top, pinned; both Qwen4 packs name them"""
+        m = manifest.load(REAL)
+        v3 = m["recur"]["alesha-v3-qwen4"]
+        self.assertEqual((v3["format"], v3["default"], sorted(v3["checkpoints"])), ("alesha-v3", "titus", ["titus", "xupremix"]))
+        for ck, (repo, rev, names, passes, mb) in {
+                "titus": ("sliderforthewin/Looped-Qwen4-35B-A3B", "7b08957d6bf36562a825e3c248285c37f6c361b6",
+                          ["ckpt_best_alesha_v3.safetensors", "ckpt_best_alesha_v3.json"], 3, 104),
+                "xupremix": ("xupremix/Looped-Qwen4-35B-A3B", "563e1c1591295459db4050ba9937d5b64eacfbcc",
+                             ["ckpt_final.safetensors", "ckpt_final.json"], 2, 218)}.items():
+            c = v3["checkpoints"][ck]
+            self.assertEqual((c["root"], c["passes"], c["cd"]), ("", passes, 0), ck)
+            self.assertEqual([m["files"][f]["path"] for f in c["files"]], names, ck)
+            self.assertEqual({(m["files"][f]["repo"], m["files"][f]["revision"]) for f in c["files"]}, {(repo, rev)}, ck)
+            self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
+            self.assertEqual(manifest.recur_checkpoint(v3, c, m), names[0], ck)
+        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"):
+            self.assertEqual(m["packs"][pid]["recur"], "alesha-v3-qwen4", pid)
+            self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
+
+    def test_v3_laid_out(self):
+        """an alesha-v3 checkpoint laid out as its two files under <pack>/recur/, osmos.json's recur path the
+        .safetensors (the loader tells the format by its sidecar); a checkpoint without its sidecar refused"""
+        with tempfile.TemporaryDirectory() as d:
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")
+            os.makedirs(have)
+            shard = os.path.join(have, "M-00001-of-00001.gguf")
+            gguf(shard, 1, 1, b"w" * 500)
+            files = {"s": entry(shard)}
+            for n in ("ckpt.safetensors", "ckpt.json", "other.json"):
+                p = os.path.join(have, n)
+                put(p, n.encode())
+                files[n] = dict(entry(p), path=n)
+            ck = {"root": "", "passes": 3, "cd": 0, "files": ["ckpt.safetensors", "ckpt.json"]}
+            m = {"version": 1, "rig": RIG_PIN, "files": files,
+                 "recur": {"v": {"title": "t", "format": "alesha-v3", "since": "999.0.0", "default": "a",
+                                 "checkpoints": {"a": ck}}},
+                 "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [],
+                                 "overlay": None, "recur": "v", "rig": ROW, "settings": {"max_context": 4096}}}}
+            out = layout.lay(m, "p", models, [have], False, False, None, recur={})
+            pack = os.path.join(models, "p")
+            self.assertEqual(layout.read_config(out)["recur"],
+                             {"path": os.path.join(pack, "recur", "ckpt.safetensors"), "passes": 3, "cd": 0})
+            self.assertEqual(open(os.path.join(pack, "recur", "ckpt.json"), "rb").read(), b"ckpt.json")
+            for bad in (["ckpt.safetensors"], ["ckpt.safetensors", "other.json"]):
+                with self.assertRaisesRegex(manifest.ManifestError, "alesha-v3's"):
+                    manifest.check(dict(m, recur={"v": dict(m["recur"]["v"], checkpoints={"a": dict(ck, files=bad)})}))
+
     def fixture(self, d):
         have, models = os.path.join(d, "have"), os.path.join(d, "models")
         os.makedirs(have)
