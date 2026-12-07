@@ -8661,6 +8661,82 @@ compaction and mode-tagged cache keys), a drafter beside an adapter, an installe
 format (one format here: the rule list is enough), the membrane's "wanted again n_layers visits on" guess counted in
 visits.
 
+#### Qwen4-35B-A3B on recur: alesha-v3, Jason Titus's adapter first (design, 2026-12-06)
+
+the module's second family and second format: the q4x forward (Qwen4-35B-A3B, Qwen3.8-Flash-Next) runs alesha-v3
+adapters - Jason Titus's `ckpt_best_alesha_v3` ([sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B):
+an entry and four mixers, every LoRA zero) first, xupremix's `ckpt_final` ([xupremix/Looped-Qwen4-35B-A3B](https://huggingface.co/xupremix/Looped-Qwen4-35B-A3B):
+a mixer a core layer and LoRAs on 13 sites) after. the reference math is loopedqwen-next's `loop_math.py` (MIT).
+
+**the formats read** (`src/recur/fmt_v3.c`, `fmt_v3_map.c`, `fmt_l4hc.c`, `keys.c`): a `.safetensors` checkpoint whose
+sidecar says `"version": 3` is alesha-v3's, `"loop4-hc-..."` Loop4-HC v3.0's; both read into the one `RecurSpec`, on
+qwen4exp models alone (a DeepSeek model refuses them by arch). every sidecar key used, checked, informational with why,
+or refused by name (`mixer_source` other than `core_exit`, `mode` other than `gated_workspace`, `loop_cd_rms_match`
+false, `per_pass_conditioning` false); the loop's keys under `loop_config` when it is there (the reference's
+`from_dict`). every tensor one role, shaped by the model's site on the layer's kind, F32 or BF16 (Titus: 730 tensors,
+5 bridges, 202 LoRAs; xupremix: 854, 17, 210; Loop4-HC FP32 and BF16: 76, 5). `osmos/recur/fold.h` puts them in the
+kernels' layouts on the host: A and B transposed, each pass's gates folded (`base + pass[slot] + rem[slot]`, tanh by
+the form; `slot` clamped to `min(rows - 1, max_trained_passes - 2)`), a LoRA's B gated by its pass and an all-zero B
+skipped (all 342 of Titus's at T 3).
+
+**the family's side** (`osmos/q4x/recur.h`): the 13 sites under canonical names with widths from the geometry
+(`lin.qkv`, `lin.z`, `lin.a`, `lin.b`, `lin.out` on Gated DeltaNet layers; `attn.q`, `attn.k`, `attn.v`, `attn.o` on
+QSA layers; `moe.router`, `shexp.gate`, `shexp.up`, `shexp.down` on every layer - `RecurSite.kinds`, each layer's
+kind in `RecurModel.kind`); the value heads: the GGUF holds them tiled (llama.cpp's converter; the kernels pair value
+head h with key head h % key heads), an HF checkpoint grouped, so `lin.qkv`'s V rows, `lin.z`'s, `lin.a`'s and
+`lin.b`'s rows and `lin.out`'s inputs carry a permutation (`RecurSite.perm`, applied by the fold - moves only). a core
+is repeatable when it does not hold the Engram's layer (its n-gram history is one ring a sequence).
+
+**the forward on the schedule** (`hip_q4x_step.c`, `hip_q4x_recur.c`): the step iterates the module's visits in place
+of its layers; a visit runs its layer's weights over its state slot. per slot now, up to `Q4X_MAX_STATES`
+(`Q4X_MAX_LAYERS + 7 x 32`): each sequence's DeltaNet state and conv history (`Q4X_SLOTS` snapshots each: rollback
+moves one `cur` for every ring and trims the KV pool, as before), its QSA indexer ring, and the attention slots' paged
+KV and pooled-key slabs - every slot's slabs under the sequence's one page table, so admission, the tiers and
+trimming are the pool's as they were, a page wider. a state's parts and a mark's loop over slots (`MAX_PARTS` grows
+with them); the identity folds the module's. the module is made before the KV pool and the experts (`kv_bytes` turns
+into tokens in the forward now, a page every attention slot's). h is whole only at a mixer's norm: a layer's MoE output
+waits in `b.out` / `b.inj` for the next layer's fused combine, so `RecurHooks.flush` combines it first wherever the
+module reads or writes h (the same bits: combine-then-norm is the fused launch's). no adapter, or T = 1: every visit
+its layer, every slot its layer's - the stock launches. refused by name: a DFlash2 drafter beside a looped core (its
+taps a layer's one visit), the NPU. the MTP head reads the final residual: it drafts as before.
+
+**gate 0** (`tools/convert/recur_zero_gates.py`): a copy of an adapter with every bridge gate zero makes each bridge
+the references' short circuit (the entry the anchor itself, a mixer nothing), so at any T each pass is pass 0 again in
+its own slots and the coda reads what T = 1 gives it. `test_recur_q4x_golden` holds such a copy of Titus's at T = 2
+and 3, and of Loop4-HC's at T = 3, to the stock bits, every workload - the schedule, the slots, the rings, rollback,
+save and mark parts and the paged slabs proven before any bridge's arithmetic ran.
+
+**the bridges** (`src/recur/hip_recur_gated.c`, `kernels/recur_v3.hip`): each bridge's weights folded and uploaded once,
+its gates a pass; the entry before core_start on passes >= 1 (`s` the last pass's exit in h, `anchor` the prelude's
+end), each mixer before its core layer on passes >= 1 from the pass before's core exit (kept by `RECUR_OUT_EXIT`), F32,
+no BLAS, a launch of `RECUR_BRIDGE_ROWS` (512) rows at a time - a row's sums are its own, so the launches' sizes move no
+bit, and the GPU is the C reference's bits (`test_recur_bridges_gpu`, 62 cases on the references' fixtures). LoopCD:
+alesha-v3's global RMS a token's hc streams, Titus's `per_stream` a stream's.
+
+**guarantees, and how each is held**: the stock forward and T = 1 (with Titus's adapter) are the bits written by the
+build before the q4x forward took the module, every workload, and T = 1's identity is stock's
+(`test_recur_q4x_golden`); 1, 4 and 8 streams, a prompt in two chunk sizes, a loaded state, a mark and a rollback are
+the same bits at every config, looped ones included; MTP drafted == plain, stock and looped, and a turn set aside to a
+slot and taken back == one held in a lane (osmos-serve, `bench`'s `serve_golden_q4x.py`); a looped build's states are
+not a stock build's (its identity). T = 1 is always the stock model: xupremix's card's "T=1 (coda on)" row is not
+offered.
+
+**speed** (quick: osmos-serve greedy, one stream, one process a config after a warm-up, 3 runs of 256 decoded tokens
+and of a ~5K-token prompt read cold; UD-IQ4_XS, every expert resident):
+
+| | decode tok/s (min .. max) | with the MTP head | prompt tok/s | decode vs stock |
+|---|---|---|---|---|
+| stock | 54.1 (54.0 .. 54.1) | 82.5 | 1748 | 1 |
+| T = 2, Titus | 37.7 (37.3 .. 37.7) | 59.3 | 1199 | 0.70x |
+| T = 3, Titus | 28.8 (28.8 .. 28.9) | 46.6 | 917 | 0.53x |
+
+the visits alone would give 40/56 = 0.71x and 40/72 = 0.56x: the bridges (an entry and four mixers a pass, F32,
+fixed order) cost little past the core's layers run again. prompt reads scale the same way.
+
+**not in this change**: Loop4-HC's depth-attention bridges and Prompt-Split (M3), per-request passes, a DFlash2
+drafter or the NPU beside a looped core, LoopCD on thinking tokens alone (xupremix's `loop_cd_thinking`: refused with an
+omega).
+
 #### R5-A on DeepSeek-V4.1-Flash-1017: #93's loop, the module's first (design, 2026-12-02)
 
 (the options here were #93's `--loop` names before the module took them over: `--recur`, `--recur-passes`, `--recur-cd`,
