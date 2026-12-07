@@ -2,8 +2,8 @@
 // through its ledger - what the library's own code holds from HIP and HSA (alloc_count.h: the linker's --wrap) the
 // ledger's count, byte for byte, after osmos_create, with sequences, after a step and a drafted round, after a
 // sequence's destroy; and after osmos_destroy and osmos_close nothing held at all. every family's pack (a name: that
-// pack alone), and DeepSeek's and Qwen4's with a looped adapter at T = 2 (the recur module's buffers its own record's;
-// Qwen4's Loop4-HC with Prompt-Split: its bridges and history); 77 if none here.
+// pack alone), and DeepSeek's, Qwen4's and Qwen3.8's with a looped adapter at T = 2 (the recur module's buffers its
+// own record's; Qwen4's Loop4-HC with Prompt-Split: its bridges and history); 77 if none here.
 #include <hip/hip_runtime.h>
 
 #include <cstdio>
@@ -46,6 +46,11 @@ static const Pack kPacks[] = {
      nullptr, true},
     {"qwen38-ud-iq3_xxs", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf", nullptr,
      "/Models/qwen38/DFlash2/dflash2-Q8_0.gguf", true},
+    // and with Jason Titus's alesha-v3 adapter at T = 2 (bridges and LoRAs on the GPU), drafted by its MTP head (the
+    // loop refuses DFlash2's taps)
+    {"qwen38-ud-iq3_xxs-recur", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+     nullptr, "/Models/osmos/qwen38-ud-iq3_xxs/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", true, false,
+     "/osmos-recur-adapters/qwen38/titus/ckpt_final.safetensors"},
     {"hy4-flash", "/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf", nullptr,
      "/Models/osmos/hy4-flash/model-00148-of-00148.safetensors", true},
     {"osmos-evo", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf", nullptr, nullptr,
