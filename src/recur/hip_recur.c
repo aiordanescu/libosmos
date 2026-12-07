@@ -150,7 +150,7 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
   if (s->cd.thinking_only && o->cd != 0.0f) /* (xupremix's: its rows would need to know they are thinking) */
     return osmos_fail(err, "recur: loop_cd_thinking (LoopCD on thinking tokens alone): not run by this build - "
                            "LoopCD off (omega 0) runs the adapter");
-  if (!recur_schedule(s, m->n_layers, o->passes, o->cd, o->cd_first, &r->sch, err))
+  if (!recur_schedule(s, m->n_layers, o->passes, o->cd, o->cd_first, false, &r->sch, err))
     return false;
   uint64_t widest = 0, max_groups = 0; /* a LoRA's groups x rank at most: the middle product's row */
   for (int i = 0; i < s->n_lora; i++)
