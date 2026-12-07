@@ -67,3 +67,16 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
   }
   return true;
 }
+
+bool recur_taps_ok(const RecurSchedule *s, const bool *tapped, int n, char err[OSMOS_ERR])
+{
+  if (!s || !tapped)
+    return true;
+  for (int l = s->core_start; l < s->core_end && l < n; l++)
+    if (tapped[l])
+      return osmos_fail(err,
+                        "recur: a drafter's tap at layer %d, inside the looped core [%d, %d) - a core layer is visited "
+                        "%d times, and which visit a drafter reads is not defined: refused (taps outside the core run)",
+                        l, s->core_start, s->core_end, s->T);
+  return true;
+}

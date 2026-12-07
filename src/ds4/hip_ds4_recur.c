@@ -21,8 +21,9 @@ bool fwd_recur_check(const Forward *f, const RecurOptions *o, char *err)
     return osmos_fail(err, "recur: LoopCD's omega not finite");
   if (f->n_layers != f->g->n_layers)
     return osmos_fail(err, "recur: a forward of every layer (its core and coda among them)");
-  if (f->n_tap)
-    return osmos_fail(err, "recur: no drafter (its taps a layer's one visit; a looped core visits it T times)");
+  /* a drafter's taps (fwd_taps_plan's, made before this) are checked against the adapter's core once its schedule is
+     made (fwd_recur_make: recur_taps_ok) - a tap outside the core runs at its layer's one visit, one on a core layer
+     is refused by name there */
   return true;
 }
 
@@ -38,6 +39,10 @@ bool fwd_recur_make(Forward *f, const RecurOptions *o, char *err)
   if (!recur_make(o, &dm.m, &b, &f->recur, err))
     return false;
   const RecurSchedule *s = recur_schedule_of(f->recur);
+  /* a drafter's taps (DSpark's: layers 37-39, past R5-A's core [24, 36)) outside the core: their layer's one visit,
+     where the stock forward has it; a tap on a core layer refused by name (recur_taps_ok) */
+  if (s && f->n_tap && !recur_taps_ok(s, f->tapped, f->n_layers, err))
+    return fwd_recur_destroy(f), false;
   if (s)
   {
     f->n_visits = s->n_visits, f->n_rings = s->n_slots; /* a core layer's pass p >= 1 its own ring */
