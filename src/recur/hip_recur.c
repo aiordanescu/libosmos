@@ -45,6 +45,7 @@ struct Recur
   int16_t mixer_at[RECUR_LAYERS_MAX];
   float *bscratch;                       /* their launches' (recur_gated_scratch) */
   uint64_t identity;
+  char line[512];                        /* recur_line's */
 };
 
 static bool alloc(Recur *r, void *p, uint64_t bytes) { return gpu_bufs_one(&r->bufs, r->bufs.ledger, p, bytes); }
@@ -150,10 +151,10 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
   if (!recur_schedule(s, m->n_layers, o->passes, o->cd, o->cd_first, &r->sch, err))
     return false;
   uint64_t widest = 0; /* a LoRA's groups x rank at most: the middle product's row */
+  int skipped = 0;     /* alesha-v3's LoRAs all zero at every pass (never uploaded) */
   if (s->format == RECUR_FMT_V3) /* alesha-v3's: folded a pass, all-zero ones skipped */
   {
     uint32_t w = 0;
-    int skipped = 0;
     if (!(r->v3 = calloc(RECUR_LAYERS_MAX, sizeof *r->v3)))
       return osmos_fail(err, "out of memory");
     if (!recur_v3_loras_put(&r->bufs, s, m, (int)o->passes, r->v3, &w, &skipped, err))
@@ -215,7 +216,16 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
          (o->cd == 0.0f || alloc(r, &r->ref_h[k], B * hc * D * F)) &&
          (!exits || alloc(r, &r->exit[k], B * hc * D * F));
   r->identity = identity(s, o);
-  return ok || osmos_fail(err, "recur: GPU memory refused (the anchors)");
+  if (!ok)
+    return osmos_fail(err, "recur: GPU memory refused (the anchors)");
+  static const char *const kFmt[] = {[RECUR_FMT_R5A] = "R5-A", [RECUR_FMT_V3] = "alesha-v3", [RECUR_FMT_L4HC] = "Loop4-HC"};
+  char unused[96] = "";
+  if (s->n_unused)
+    snprintf(unused, sizeof unused, ", %d tensors unused (%s)", s->n_unused, s->unused_as ? s->unused_as : "by name");
+  snprintf(r->line, sizeof r->line, "%.64s (%s): core [%d, %d), T %d (trained %d), %d bridges, %d LoRAs (%d all zero, "
+           "skipped)%s, %.1f MiB", s->ident[0], kFmt[s->format], s->core_start, s->core_end, r->T, s->trained,
+           s->n_bridges, s->n_lora, skipped, unused, (double)r->bufs.bytes / (1 << 20));
+  return true;
 }
 
 bool recur_make(const RecurOptions *o, const RecurModel *m, const RecurBuild *b, Recur **out, char err[OSMOS_ERR])
@@ -337,3 +347,5 @@ bool recur_lora(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX
 uint64_t recur_identity(const Recur *r, uint64_t h) { return r ? fnv_u64(r->identity, h) : h; }
 
 uint64_t recur_device_bytes(const Recur *r) { return r ? r->bufs.bytes : 0; }
+
+const char *recur_line(const Recur *r) { return r ? r->line : ""; }

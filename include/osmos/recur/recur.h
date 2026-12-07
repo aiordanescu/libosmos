@@ -69,6 +69,7 @@ bool recur_lora_at(const Recur *r, const RecurVisit *v, uint32_t site, const Rec
                    uint32_t ys, void *stream);
 uint64_t recur_identity(const Recur *r, uint64_t h);
 uint64_t recur_device_bytes(const Recur *r);
+const char *recur_line(const Recur *r);
 
 #endif
 
@@ -110,4 +111,9 @@ recur_identity
 
 recur_device_bytes
   the GPU memory the module holds (adapter and step buffers): the sizing's count.
+
+recur_line
+  the adapter as built, one line (a server's load line): its file, format, core, T and trained passes, bridges, LoRAs
+  (those all zero, skipped), the tensors it holds unused by name (Flash-Next's dflash_bridges.*), the GPU memory. ""
+  for NULL (no adapter, or T = 1: the stock forward).
 */

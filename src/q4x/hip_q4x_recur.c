@@ -29,6 +29,8 @@ bool q4x_recur_make(Q4xForward *f, const RecurOptions *o, char err[OSMOS_ERR])
   return true;
 }
 
+const char *q4x_forward_recur_line(const Q4xForward *f) { return recur_line(f->recur); }
+
 void q4x_recur_destroy(Q4xForward *f)
 {
   recur_destroy(f->recur);
