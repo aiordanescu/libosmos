@@ -2,7 +2,9 @@
    LoopNextConfig.from_dict reads it (forms, pass slots); every key, tensor and shape it must refuse, refused by name;
    the fold's moves exact (A and B transposed, the pass gate on B, Gated DeltaNet value heads tiled); then the real
    checkpoints (Titus's ckpt_best_alesha_v3, xupremix's ckpt_final; OSMOS_TEST_RECUR, else ~/osmos-recur-adapters),
-   every tensor mapped, and Qwen4's shape against its GGUF (OSMOS_TEST_Q4X_GGUF) when there */
+   every tensor mapped, and Qwen4's shape against its GGUF (OSMOS_TEST_Q4X_GGUF) when there; Qwen3.8-Flash-Next's
+   two (alesha-pro's and Jason Titus's ckpt_final; OSMOS_TEST_RECUR_Q38, else OSMOS_TEST_RECUR's qwen38/) and its
+   shape against its GGUF (OSMOS_TEST_Q38_GGUF) */
 #include <math.h>
 
 #include "../src/q4x/q4x_geo.h"
@@ -249,23 +251,25 @@ static void folds(void)
          "         a coda LoRA ungated; an all-zero B skipped; gates (base + pass) + rem, tanh by form\n");
 }
 
-/* a real checkpoint: every tensor mapped, the counts Talus's load lines give, every LoRA folded */
-static void real(const char *rel, int bridges, int loras, int cap, int trained, int T, int zeros)
+/* a real checkpoint under root, against model q: every tensor mapped (unused of them named unused: Flash-Next's
+   dflash_bridges.*), the counts Talus's load lines give, every LoRA folded */
+static void real_of(const char *root, Q4xGeometry q, const char *rel, int bridges, int loras, int unused, int cap,
+                    int trained, int T, int zeros)
 {
   char path[2048], err[OSMOS_ERR] = "";
-  snprintf(path, sizeof path, "%s/%s", rc_real(), rel);
+  snprintf(path, sizeof path, "%s/%s", root, rel);
   if (access(path, R_OK))
   {
     printf("  %s skipped: not here\n", rel);
     return;
   }
-  const Q4xGeometry q = rc_qwen4();
   Q4xRecurModel qm;
   q4x_recur_model(&q, &qm);
   RecurSpec *a = recur_spec_open(path, &qm.m, err);
   if (!a)
     fprintf(stderr, "  %s: %s\n", rel, err);
-  TA_CHECK(a && a->n_bridges == bridges && a->n_lora == loras && a->slot_cap == cap && a->trained == trained);
+  TA_CHECK(a && a->n_bridges == bridges && a->n_lora == loras && a->n_unused == unused && a->slot_cap == cap &&
+           a->trained == trained);
   int z = 0;
   for (int k = 0; k < a->n_lora; k++)
     for (int pass = a->lora[k].coda ? 0 : 1; pass < (a->lora[k].coda ? 1 : T); pass++)
@@ -287,22 +291,27 @@ static void real(const char *rel, int bridges, int loras, int cap, int trained, 
   printf("  %s: %zu tensors, %d bridges (mixers before", rel, a->file[0]->n_tensors, a->n_bridges);
   for (int b = 1; b < a->n_bridges && b < 6; b++)
     printf(" %d", a->bridge[b].layer);
-  printf("%s), %d LoRAs, slots 0 .. %d; T %d: %d all-zero LoRAs skipped\n", a->n_bridges > 6 ? " ..." : "", a->n_lora,
-         a->slot_cap, T, z);
+  printf("%s), %d LoRAs, %d unused (dflash_bridges.*), slots 0 .. %d; T %d: %d all-zero LoRAs skipped\n",
+         a->n_bridges > 6 ? " ..." : "", a->n_lora, a->n_unused, a->slot_cap, T, z);
   recur_spec_close(a);
 }
 
-static void gguf_shape(void)
+static void real(const char *rel, int bridges, int loras, int cap, int trained, int T, int zeros)
 {
-  const char *p = getenv("OSMOS_TEST_Q4X_GGUF");
+  real_of(rc_real(), rc_qwen4(), rel, bridges, loras, 0, cap, trained, T, zeros);
+}
+
+/* the tests' shape of a model (q) is its GGUF's (env: its first shard) */
+static void gguf_shape(const char *who, const char *env, Q4xGeometry q)
+{
+  const char *p = getenv(env);
   if (!p)
-    return (void)printf("  Qwen4's shape against its GGUF skipped: OSMOS_TEST_Q4X_GGUF not set\n");
+    return (void)printf("  %s's shape against its GGUF skipped: %s not set\n", who, env);
   char err[OSMOS_ERR] = "";
   Gguf *m = gguf_header(p, err);
   Q4xGeometry g;
   memset(&g, 0, sizeof g);
   TA_CHECK(m && q4x_geometry(m, &g, err));
-  const Q4xGeometry q = rc_qwen4();
   TA_CHECK(g.n_layers == q.n_layers && g.n_embd == q.n_embd && g.hc == q.hc && g.n_heads == q.n_heads &&
            g.n_kv_heads == q.n_kv_heads && g.head_dim == q.head_dim && g.ssm_state == q.ssm_state &&
            g.ssm_groups == q.ssm_groups && g.ssm_v_heads == q.ssm_v_heads && g.ssm_inner == q.ssm_inner &&
@@ -314,7 +323,7 @@ static void gguf_shape(void)
   for (int s = 0; s < Q4X_SITES; s++)
     TA_CHECK(mg.site[s].in == mq.site[s].in && mg.site[s].out == mq.site[s].out && mg.site[s].perm_w == mq.site[s].perm_w);
   gguf_destroy(m);
-  printf("  Qwen4's shape (the tests') is its GGUF's: %s\n", p);
+  printf("  %s's shape (the tests') is its GGUF's: %s\n", who, p);
 }
 
 int main(void)
@@ -330,7 +339,11 @@ int main(void)
   folds();
   real("titus/ckpt_best_alesha_v3.safetensors", 5, 202, 1, 3, 3, 342);
   real("xupremix/ckpt_final.safetensors", 17, 210, 6, 4, 2, 0);
-  gguf_shape();
+  /* Qwen3.8-Flash-Next's (alesha-pro's, and Jason Titus's merged from it): 863 tensors, the 9 dflash_bridges.* unused */
+  real_of(rc_real_q38(), rc_qwen38(), "alesha/ckpt_final.safetensors", 17, 210, 9, 6, 4, 2, 0);
+  real_of(rc_real_q38(), rc_qwen38(), "titus/ckpt_final.safetensors", 17, 210, 9, 6, 2, 2, 0);
+  gguf_shape("Qwen4", "OSMOS_TEST_Q4X_GGUF", rc_qwen4());
+  gguf_shape("Qwen3.8-Flash-Next", "OSMOS_TEST_Q38_GGUF", rc_qwen38());
   char cmd[600];
   snprintf(cmd, sizeof cmd, "rm -rf %s", ta_dir);
   TA_CHECK(system(cmd) == 0);
