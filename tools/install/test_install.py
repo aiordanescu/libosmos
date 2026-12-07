@@ -686,7 +686,7 @@ class Recur(unittest.TestCase):
             self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
             self.assertEqual(manifest.recur_checkpoint(v3, c, m), names[0], ck)
         for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"):
-            self.assertEqual(m["packs"][pid]["recur"], "alesha-v3-qwen4", pid)
+            self.assertEqual(m["packs"][pid]["recur"], ["alesha-v3-qwen4", "loop4hc"], pid)
             self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
 
     def test_v3_laid_out(self):
@@ -769,10 +769,12 @@ class Recur(unittest.TestCase):
             _, _, m = self.fixture(d)
             ask = lambda *argv: osmos_install.recur_ask(m, osmos_install.parser().parse_args(list(argv)))  # noqa: E731
             self.assertIsNone(ask("p"))
-            self.assertEqual(ask("p", "--recur"), {"checkpoint": None, "passes": None, "cd": None})
+            self.assertEqual(ask("p", "--recur"), {"checkpoint": None, "passes": None, "cd": None, "prompt_split": None})
             self.assertEqual(ask("p", "--recur", "c300", "--recur-passes", "3", "--recur-cd", "0.25"),
-                             {"checkpoint": "c300", "passes": 3, "cd": 0.25})
+                             {"checkpoint": "c300", "passes": 3, "cd": 0.25, "prompt_split": None})
             for argv, why in ((("p", "--recur-passes", "2"), "nothing without"), (("p", "--recur-cd", "0.3"), "nothing without"),
+                              (("p", "--recur-prompt-split"), "nothing without"),
+                              (("p", "--recur", "--recur-prompt-split"), "Prompt-Split: not r5a's"),
                               (("q", "--recur"), "no recur"), (("p", "--recur", "c9"), "c9"),
                               (("p", "--recur", "--rig"), "999.0.0")):  # (a release past this checkout's)
                 with self.assertRaisesRegex(SystemExit, why, msg=argv):
@@ -796,11 +798,112 @@ class Recur(unittest.TestCase):
                               (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(cd="0.3"), "cd"),
                               (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(root="other/"), "not under"),
                               (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(files=["nope"]), "published file"),
-                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"]["files"].pop(0), "no loop.json")):
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"]["files"].pop(0), "no loop.json"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(prompt_split=True), "not r5a's")):
                 bad = json.loads(json.dumps(m))
                 edit(bad)
                 with self.assertRaisesRegex(manifest.ManifestError, why):
                     manifest.check(bad)
+
+
+class RecurLoop4HC(unittest.TestCase):
+    """Qwen4-35B-A3B's second looped adapter (--recur loop4hc; 0xBakeer's Loop4-HC v3.0) beside alesha-v3's (the packs'
+    default): a checkpoint is one .safetensors and the .json beside it, at the repo's top and its pinned commit, laid
+    out under <pack>/recur/ with osmos.json's recur path the .safetensors; Prompt-Split (--recur-prompt-split) the
+    format's alone; a pack's adapters a list, their checkpoints' ids apart"""
+
+    REV = "4799cbc439b405d1bed9a0762da4fbe05c8da6c2"
+    STEM = "loop4hc_v30_qwen4_35b_zero_lora_"
+
+    def test_real(self):
+        m = manifest.load(REAL)
+        l = m["recur"]["loop4hc"]
+        self.assertEqual((l["format"], l["default"], sorted(l["checkpoints"])),
+                         ("loop4hc", "loop4hc", ["loop4hc", "loop4hc-bf16"]))
+        for ck, kind, mb in (("loop4hc", "fp32", 69), ("loop4hc-bf16", "bf16", 34)):  # (the card's: 69.64, 34.82 MB)
+            c = l["checkpoints"][ck]
+            self.assertEqual((c["root"], c["passes"], c["cd"], c.get("prompt_split", False)), ("", 3, 0, False), ck)
+            self.assertEqual([m["files"][f]["path"] for f in c["files"]],
+                             [self.STEM + kind + ".safetensors", self.STEM + kind + ".json"])
+            self.assertEqual(manifest.recur_checkpoint(l, c, m), self.STEM + kind + ".safetensors")
+            self.assertEqual({(m["files"][f]["repo"], m["files"][f]["revision"]) for f in c["files"]},
+                             {("0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B", self.REV)})
+            self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
+        self.assertEqual(m["files"]["loop4hc-v30-fp32"]["sha256"],  # (the card's own table)
+                         "9f0f2f9bed59464da6517f306fb074369ce13741924af9cb97b3595462e99214")
+        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"):
+            p, want = m["packs"][pid], {"checkpoint": "loop4hc"}
+            self.assertEqual(manifest.pack_adapters(p), ["alesha-v3-qwen4", "loop4hc"])
+            self.assertEqual(osmos_install.needed(m, [pid], False, recur=want)[-2:], l["checkpoints"]["loop4hc"]["files"])
+            self.assertEqual(manifest.recur_choice(m, p, want)[2:], (3, 0, False, "loop4hc"))
+            self.assertEqual(manifest.recur_choice(m, p, dict(want, prompt_split=True))[4], True)
+            self.assertEqual(manifest.recur_choice(m, p, {})[0], "titus")  # (the pack's default: its first adapter's)
+            with self.assertRaisesRegex(manifest.ManifestError, "not alesha-v3's"):
+                manifest.recur_choice(m, p, {"prompt_split": True})
+        with self.assertRaisesRegex(manifest.ManifestError, "Prompt-Split: not r5a's"):
+            manifest.recur_choice(m, m["packs"]["osmos-evo-1017"], {"prompt_split": True})
+
+    def fixture(self, d):
+        have, models = os.path.join(d, "have"), os.path.join(d, "models")
+        os.makedirs(have)
+        shard = os.path.join(have, "M-00001-of-00001.gguf")
+        gguf(shard, 1, 1, b"w" * 500)
+        files, cks = {"s": entry(shard)}, {}
+        for ck in ("fp32", "bf16"):
+            ids = []
+            for ext in (".safetensors", ".json"):
+                p = os.path.join(have, self.STEM + ck + ext)
+                put(p, (ck + ext).encode())
+                files[ck + ext] = dict(entry(p), path=self.STEM + ck + ext)
+                ids.append(ck + ext)
+            cks[ck] = {"root": "", "passes": 3, "cd": 0, "files": ids}
+        m = {"version": 1, "rig": RIG_PIN, "files": files,
+             "recur": {"h": {"title": "t", "format": "loop4hc", "since": "999.0.0", "default": "fp32", "checkpoints": cks}},
+             "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [], "overlay": None,
+                             "recur": "h", "rig": ROW, "settings": {"max_context": 4096}}}}
+        return have, models, manifest.check(m)
+
+    def test_laid_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            have, models, m = self.fixture(d)
+            pack = os.path.join(models, "p")
+            out = layout.lay(m, "p", models, [have], False, False, None, recur={})
+            st = os.path.join(pack, "recur", self.STEM + "fp32.safetensors")
+            self.assertEqual(layout.read_config(out)["recur"], {"path": st, "passes": 3, "cd": 0})
+            self.assertEqual(open(st[:-len(".safetensors")] + ".json", "rb").read(), b"fp32.json")  # (its sidecar beside it)
+            out = layout.lay(m, "p", models, [have], False, False, None,
+                             recur={"checkpoint": "bf16", "prompt_split": True, "cd": 0.15})
+            self.assertEqual(layout.read_config(out)["recur"],
+                             {"path": os.path.join(pack, "recur", self.STEM + "bf16.safetensors"), "passes": 3, "cd": 0.15,
+                              "prompt_split": True})
+
+    def test_asked(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, _, m = self.fixture(d)
+            ask = lambda *argv: osmos_install.recur_ask(m, osmos_install.parser().parse_args(list(argv)))  # noqa: E731
+            self.assertEqual(ask("p", "--recur", "--recur-prompt-split"),
+                             {"checkpoint": None, "passes": None, "cd": None, "prompt_split": True})
+            self.assertEqual(ask("p", "--recur", "bf16")["prompt_split"], None)
+
+    def test_manifest_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, _, m = self.fixture(d)
+            for edit, why in ((lambda x: x["recur"]["h"]["checkpoints"]["fp32"]["files"].pop(1), "its .json beside it"),
+                              (lambda x: x["recur"]["h"]["checkpoints"]["fp32"]["files"].append("bf16.json"),
+                               "its .json beside it"),
+                              (lambda x: x["files"]["fp32.json"].update(path=self.STEM + "bf16.json"), "its .json beside it"),
+                              (lambda x: x["packs"]["p"].update(recur=["h", "h"]), "not apart"),
+                              (lambda x: x["packs"]["p"].update(recur=[]), "a list of them"),
+                              (lambda x: x["packs"]["p"].update(recur=["h", 7]), "a list of them"),
+                              (lambda x: x["recur"]["h"]["checkpoints"]["fp32"].update(prompt_split="yes"), "true or false"),
+                              (lambda x: x["recur"]["h"]["checkpoints"]["fp32"].update(root="x"), "root")):
+                bad = json.loads(json.dumps(m))
+                edit(bad)
+                with self.assertRaisesRegex(manifest.ManifestError, why):
+                    manifest.check(bad)
+            ok = json.loads(json.dumps(m))
+            ok["recur"]["h"]["checkpoints"]["fp32"]["prompt_split"] = True  # (the format's: taken)
+            manifest.check(ok)
 
 
 class Overlay(unittest.TestCase):

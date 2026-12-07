@@ -18,12 +18,13 @@ path, bytes and sha256 (its result's, pinned as a download's is), no repo nor re
 (tools/convert/gguf_assemble.py): base (a set's shards, in order), delta (gguf_delta.py's file, or a list of its parts), shard (which of the
 base's this file is, from 1) - every file of one base and delta made at once, each checked against its own sha256.
 
-recur (optional): {an adapter's id: {title, format (RECUR_FORMATS: r5a, an R5-A directory; alesha-v3, a checkpoint
-and its sidecar), since (the osmos release that runs it), default (a checkpoint's id), checkpoints: {id: {root (the repo
-folder it is under, ending /, or "" for the repo's top), files (file ids: r5a's loop.json, entry, core/ and coda/;
-alesha-v3's <name>.safetensors and <name>.json - laid out under root), passes, cd (LoopCD's omega; 0 off), note}}}} - a
-looped adapter of a pack's model (the recur module: osmos-serve --recur); a pack's recur: an adapter's id, opt-in (the
-installer's --recur)."""
+recur (optional): {an adapter's id: {title, format (RECUR_FORMATS: r5a, an R5-A directory; alesha-v3 and loop4hc, a
+checkpoint and its sidecar), since (the osmos release that runs it), default (a checkpoint's id), checkpoints: {id:
+{root (the repo folder it is under, ending /, or "" for the repo's top), files (file ids: r5a's loop.json, entry, core/
+and coda/; alesha-v3's and loop4hc's <name>.safetensors and <name>.json - laid out under root), passes, cd (LoopCD's
+omega; 0 off), prompt_split (optional, loop4hc's: Prompt-Split on), note}}}} - a looped adapter of a pack's model (the
+recur module: osmos-serve --recur); a pack's recur: an adapter's id, or a list of them (the first's default the pack's;
+their checkpoints' ids apart), opt-in (the installer's --recur)."""
 import json
 import re
 
@@ -125,7 +126,14 @@ def _derived(m, fid, f):
 
 
 RECUR_PASSES = (1, 8)  # osmos-serve's --recur-passes (1: the stock model's bits)
-RECUR_FORMATS = ("r5a", "alesha-v3")  # the formats this build's loader reads (osmos/recur/spec.h) and lays out
+RECUR_FORMATS = ("r5a", "alesha-v3", "loop4hc")  # the formats this build's loader reads (osmos/recur/spec.h) and lays out
+RECUR_SPLIT = ("loop4hc",)  # the formats with Prompt-Split (the spec's prompt_split_ok)
+
+
+def pack_adapters(pack):
+    """a pack's looped adapters' ids, in order (its recur: one id, or a list): [] for none"""
+    r = pack.get("recur")
+    return [] if r is None else [r] if isinstance(r, str) else list(r)
 
 
 def _recur(m):
@@ -156,16 +164,20 @@ def _recur(m):
             paths = [m["files"][fid]["path"] for fid in files]
             if l["format"] == "r5a" and root + "loop.json" not in paths:
                 raise ManifestError(f"recur {lid} {cid}: no loop.json among its files (an R5-A directory's)")
-            if l["format"] == "alesha-v3" and recur_checkpoint(l, c, m) is None:
-                raise ManifestError(f"recur {lid} {cid}: not one .safetensors and its .json beside it (alesha-v3's)")
+            if l["format"] != "r5a" and recur_checkpoint(l, c, m) is None:
+                raise ManifestError(f"recur {lid} {cid}: not one .safetensors and its .json beside it ({l['format']}'s)")
             if not (type(c.get("passes")) is int and RECUR_PASSES[0] <= c["passes"] <= RECUR_PASSES[1]):
                 raise ManifestError(f"recur {lid} {cid}: passes {c.get('passes')!r}: {RECUR_PASSES[0]} .. {RECUR_PASSES[1]}")
             if not (isinstance(c.get("cd"), (int, float)) and not isinstance(c["cd"], bool) and abs(c["cd"]) < 1e6):
                 raise ManifestError(f"recur {lid} {cid}: cd is not a number (LoopCD's omega; 0 off)")
+            if not isinstance(c.get("prompt_split", False), bool):
+                raise ManifestError(f"recur {lid} {cid}: prompt_split is not true or false")
+            if c.get("prompt_split") and l["format"] not in RECUR_SPLIT:
+                raise ManifestError(f"recur {lid} {cid}: prompt_split: not {l['format']}'s (Loop4-HC's alone)")
 
 
 def recur_checkpoint(adapter, c, m):
-    """an alesha-v3 checkpoint's .safetensors, its path under its root: the one of its files, with its sidecar (the
+    """an alesha-v3 or Loop4-HC checkpoint's .safetensors, its path under its root: the one of its files, with its sidecar (the
     stem's .json) beside it and nothing else - else None. an R5-A directory: "" (its root itself)"""
     if adapter["format"] == "r5a":
         return ""
@@ -177,20 +189,26 @@ def recur_checkpoint(adapter, c, m):
 
 
 def recur_choice(m, pack, want):
-    """what --recur asks of a pack: (the checkpoint's id, its entry, passes, omega) - the pack's adapter's default
-    checkpoint, its passes and omega unless `want` ({checkpoint, passes, cd}, each or None) names others; ManifestError
-    for a pack with no adapter, a checkpoint it has not, passes outside RECUR_PASSES"""
-    if not pack.get("recur"):
+    """what --recur asks of a pack: (the checkpoint's id, its entry, passes, omega, Prompt-Split, its adapter's id) -
+    the pack's first adapter's default checkpoint, its passes, omega and mode unless `want` ({checkpoint, passes, cd,
+    prompt_split}, each or None) names others (a checkpoint of any of the pack's adapters); ManifestError for a pack
+    with no adapter, a checkpoint it has not, passes outside RECUR_PASSES, Prompt-Split for a format without it"""
+    ids = pack_adapters(pack)
+    if not ids:
         raise ManifestError("no recur adapter for this pack")
-    l = m["recur"][pack["recur"]]
-    ck = want.get("checkpoint") or l["default"]
-    if ck not in l["checkpoints"]:
-        raise ManifestError(f"recur checkpoint {ck!r}: one of {', '.join(l['checkpoints'])}")
+    ck = want.get("checkpoint") or m["recur"][ids[0]]["default"]
+    lid = next((i for i in ids if ck in m["recur"][i]["checkpoints"]), None)
+    if lid is None:
+        raise ManifestError(f"recur checkpoint {ck!r}: one of {', '.join(k for i in ids for k in m['recur'][i]['checkpoints'])}")
+    l = m["recur"][lid]
     c = l["checkpoints"][ck]
     passes = c["passes"] if want.get("passes") is None else want["passes"]
     if not RECUR_PASSES[0] <= passes <= RECUR_PASSES[1]:
         raise ManifestError(f"recur passes {passes}: {RECUR_PASSES[0]} .. {RECUR_PASSES[1]}")
-    return ck, c, passes, c["cd"] if want.get("cd") is None else want["cd"]
+    split = c.get("prompt_split", False) if want.get("prompt_split") is None else want["prompt_split"]
+    if split and l["format"] not in RECUR_SPLIT:
+        raise ManifestError(f"recur Prompt-Split: not {l['format']}'s (Loop4-HC's alone)")
+    return ck, c, passes, c["cd"] if want.get("cd") is None else want["cd"], split, lid
 
 
 def _slot(s):
@@ -262,8 +280,15 @@ def check(m):
                 _ref(m, pid, k, p[k])
         if p.get("table") is not None and p.get("engram") is not None:
             raise ManifestError(f"pack {pid}: table and engram cannot both be set")
-        if p.get("recur") is not None and p["recur"] not in m.get("recur", {}):
-            raise ManifestError(f"pack {pid}: recur {p['recur']!r} is not an adapter of the manifest")
+        r = p.get("recur")
+        if r is not None and not (isinstance(r, str) or (isinstance(r, list) and r and all(isinstance(i, str) for i in r))):
+            raise ManifestError(f"pack {pid}: recur {r!r}: an adapter's id, or a list of them")
+        for i in pack_adapters(p):
+            if i not in m.get("recur", {}):
+                raise ManifestError(f"pack {pid}: recur {i!r} is not an adapter of the manifest")
+        cks = [k for i in pack_adapters(p) for k in m["recur"][i]["checkpoints"]]
+        if len(cks) != len(set(cks)):
+            raise ManifestError(f"pack {pid}: its adapters' checkpoint ids are not apart ({', '.join(cks)})")
         if "gpu_gib" in p and not (type(p["gpu_gib"]) is int and 0 < p["gpu_gib"] <= GPU_GIB_MEASURED):
             raise ManifestError(f"pack {pid}: gpu_gib {p['gpu_gib']!r}: a measured start, 1 .. {GPU_GIB_MEASURED} GiB")
         if p.get("npu") is not None:

@@ -176,8 +176,8 @@ def _npu(tar, out):
 def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None, recur=None):
     """the pack's folder made; the path of its osmos.json. npu: its NPU kernels unpacked and named (0.7.0). ctx: the
     context length (--ctx, 0.7.3) in place of the pack's max_context - osmos.json's, so osmos-api and rig's row agree.
-    recur: {checkpoint, passes, cd} (--recur; each or None for the pack's own): the looped adapter's checkpoint laid out
-    under <pack>/recur/ and osmos.json's recur object naming it"""
+    recur: {checkpoint, passes, cd, prompt_split} (--recur; each or None for the pack's own): the looped adapter's
+    checkpoint laid out under <pack>/recur/ and osmos.json's recur object naming it (its folder, or its .safetensors)"""
     pack = m["packs"][pid]
     out = os.path.join(models, pid)
     os.makedirs(out, exist_ok=True)
@@ -233,7 +233,7 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         _npu(src, cfg["npu"])
     if recur is not None:
         try:
-            _, c, passes, cd = manifest.recur_choice(m, pack, recur)
+            _, c, passes, cd, split, lid = manifest.recur_choice(m, pack, recur)
         except manifest.ManifestError as x:
             raise LayoutError(f"pack {pid}: {x}")
         d = os.path.join(out, "recur")
@@ -242,8 +242,10 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
             dst = os.path.join(d, m["files"][fid]["path"][len(c["root"]):])
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             _link(src, dst)
-        ck = manifest.recur_checkpoint(m["recur"][pack["recur"]], c, m)  # (osmos-serve --recur: the directory, or the file)
+        ck = manifest.recur_checkpoint(m["recur"][lid], c, m)  # (osmos-serve --recur: the directory, or the file)
         cfg["recur"] = {"path": os.path.join(d, ck) if ck else d, "passes": passes, "cd": cd}
+        if split:
+            cfg["recur"]["prompt_split"] = True
     cfg.update(pack["settings"])
     if ctx:
         cfg["max_context"] = ctx
