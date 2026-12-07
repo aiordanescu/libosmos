@@ -197,7 +197,8 @@ def recur_cd(v):
 def recur_ask(m, a):
     """--recur's request ({checkpoint, passes, cd, prompt_split}, each or None for the pack's own), or None without
     --recur - refused before anything is fetched: a pack with no adapter, a checkpoint it has not, Prompt-Split for an
-    adapter without it, an adapter the release --rig builds lacks"""
+    adapter without it, an adapter the release --rig builds lacks, the NPU beside a looped core (T 2 or more:
+    osmos-serve's builds refuse it)"""
     if a.recur is None:
         if a.recur_passes is not None or a.recur_cd is not None or a.recur_prompt_split:
             raise SystemExit("--recur-passes, --recur-cd and --recur-prompt-split are nothing without --recur")
@@ -208,9 +209,12 @@ def recur_ask(m, a):
             "prompt_split": True if a.recur_prompt_split else None}
     for pid in a.packs:
         try:
-            lid = manifest.recur_choice(m, m["packs"][pid], want)[5]
+            _, _, passes, _, _, lid = manifest.recur_choice(m, m["packs"][pid], want)
         except manifest.ManifestError as x:
             raise SystemExit(f"--recur {pid}: {x}")
+        if getattr(a, "npu", False) and passes > 1:
+            raise SystemExit(f"--recur --npu {pid}: a looped core (T {passes}) runs on the GPU alone - the NPU's share of "
+                             "the experts is not run under it; --npu without --recur, or --recur-passes 1")
         since = m["recur"][lid]["since"]
         if a.rig and not a.rig_dev and tuple(map(int, own_version().split("."))) < tuple(map(int, since.split("."))):
             raise SystemExit(f"--recur --rig {pid}: osmos {since} is the first release that runs the adapter (this is "
