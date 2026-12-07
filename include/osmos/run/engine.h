@@ -118,6 +118,7 @@ typedef struct OsmosStats
   uint32_t kv_page_tokens;       /* tokens per KV page (KV_PAGE_TOKENS) */
   uint32_t keep, keep_of;        /* the experts a layer kept (OsmosOptions' keep, as built) of a layer's: 0, 0 where
                                     none are pruned */
+  char recur[256];               /* the looped adapter as built (recur_line): "" without one, or at T = 1 */
 } OsmosStats;
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR]);

@@ -225,6 +225,7 @@ bool recur_v3_map(RecurSpec *a, const RecurModel *model, const V3Cfg *c, const c
             osmos_fail(err, "%s: num_tensors %lld, the file has %zu", file, (long long)c->num_tensors, f->n_tensors);
   for (size_t k = 0; ok && k < f->n_tensors; k++)
     ok = place(m, &f->tensors[k], c, &a->n_unused, err);
+  a->unused_as = a->n_unused ? "dflash_bridges.*" : NULL; /* (Flash-Next's DFlash2 bridges: no drafter here taps them) */
   uint32_t rows = 0;
   ok = ok && bridge(a, m->entry, kEntryPart, "workspace_entry.", RECUR_ENTRY_GATED, c->core_start, &rows, err);
   for (int i = 0; ok && i < core; i++)
