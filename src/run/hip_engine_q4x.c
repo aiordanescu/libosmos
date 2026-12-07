@@ -76,7 +76,8 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   /* a decode round's most tokens: below every expert's read (a step past it reads them all, as a prompt's) */
   *facts = (OsmosFacts){"qwen4exp", (uint32_t)geo->n_vocab,
                         ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
-                        (uint32_t)((geo->n_experts - 1) / geo->n_used), 0, true};
+                        (uint32_t)((geo->n_experts - 1) / geo->n_used), 0, true,
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used};
   facts->seed_window = facts->native_ctx; /* the MTP head's cache: every position seeded, as llama.cpp's process() */
   if (!facts->native_ctx)
     return osmos_fail(err, "qwen4exp.context_length: missing"), m_close(m), NULL;

@@ -170,10 +170,10 @@ class Manifest(unittest.TestCase):
         self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017"], False)[:6],
                          m["packs"]["ud-iq1_m"]["shards"] + ["evo-a-delta", "evo-a2-patch"])
         self.assertEqual((evo["table"], evo["overlay"]), (m["packs"]["ud-iq1_m"]["table"], m["packs"]["ud-iq1_m"]["overlay"]))
-        fast = m["packs"]["osmos-evo-1017-fast"]  # 0.26.0: evo pruned to fit (keep auto) - evo's every file, none its own
+        fast = m["packs"]["osmos-evo-1017-fast"]  # 0.26.0: evo pruned (keep 271) - evo's every file, none its own
         self.assertEqual({k: v for k, v in fast.items() if k not in ("title", "rig", "settings", "quality")},
                          {k: v for k, v in evo.items() if k not in ("title", "rig", "settings", "quality")})
-        self.assertEqual(fast["settings"], dict(evo["settings"], keep="auto"))
+        self.assertEqual(fast["settings"], dict(evo["settings"], keep=271))  # (271: whole at its 1M here, 1.5 GiB left)
         self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017", "osmos-evo-1017-fast"], False),
                          osmos_install.needed(m, ["osmos-evo-1017"], False))  # nothing more fetched
         self.assertEqual((fast["rig"]["id"], fast["rig"]["efforts"], fast["rig"]["effort"]),

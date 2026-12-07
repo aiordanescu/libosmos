@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """tools/serve/keep_test.py - --keep (0.26.0: a pruned build, DeepSeek's) through osmos-serve.
 
-  --keep 0 | -3 | 2.5 | x | 4294967295   refused before any model is read: a whole count of 1 or more, or auto
+  --keep 0 | -3 | 2.5 | x | auto | 2^32  refused before any model is read: a whole count of experts a layer
   --keep 288 without --picks             refused before any model is read: the experts ranked by nothing
   --keep 288 (a DeepSeek pack's picks)    ready; its NOTE says 288 a layer kept; a GEN answers
-  --keep auto                             ready; its NOTE says the experts a layer kept: half a layer's or more, under
-                                          all of them when the model's experts do not fit whole - the GPU filled to
-                                          the sizing's window; the next start the same keep, frozen in the sizing hint
+  --keep 385 | 5                          refused before a build is sized: the model's 6 to 384 a layer
 
     python tools/serve/keep_test.py [--model <first shard> --picks <file>] [--exe bin/osmos-serve]
 
@@ -48,7 +46,7 @@ def main():
     ap.add_argument("--model")
     ap.add_argument("--picks")
     a = ap.parse_args()
-    for v in ["0", "-3", "2.5", "x", "4294967295"]:
+    for v in ["0", "-3", "2.5", "x", "auto", "4294967296"]:
         ok, last = refused(a.exe, ["--model", "/nonexistent.gguf", "--keep", v], "--keep takes")
         check(f"--keep {v} refused before a model is read {last}", ok)
     ok, last = refused(a.exe, ["--model", "/nonexistent.gguf", "--keep", "288"], "--keep needs --picks")
@@ -62,18 +60,9 @@ def main():
     r = e.gen([0] + list(range(1000, 1064)), 8)
     check(f"--keep 288: a GEN answers ({len(r.get('tokens', []))} tokens)", "err" not in r and len(r["tokens"]) == 8)
     e.quit()
-    hinted = ["--model", a.model, "--picks", a.picks, "--max-context", "8192", "--no-slots", "--keep", "auto"]
-    e = Engine(a.exe, hinted)
-    k = kept(e.notes)
-    left = [float(x) for n in e.notes for x in re.findall(r"sized to this GPU: [\d.]+ GiB \(([\d.]+) GiB left free", n)]
-    check(f"--keep auto: ready, its NOTE {k}", k is not None and 2 * k[0] >= k[1] and k[0] < k[1])
-    check(f"--keep auto fills the GPU: {left} GiB left free (the headroom's 1 and a slack's 0.5 at most)",
-          len(left) == 1 and left[0] <= 1.5 + 0.5)  # (a keep a layer more: ~0.37 GB - within the window's step)
-    e.quit()
-    e = Engine(a.exe, hinted)  # the next start: the first's keep, frozen in the sizing hint - the same model
-    k2, frozen = kept(e.notes), [n for n in e.notes if "frozen" in n]
-    check(f"--keep auto again: the first start's {k} frozen {k2} ({frozen[:1]})", k2 == k and len(frozen) == 1)
-    e.quit()
+    for v in ["385", "5"]:  # the model's bounds (its facts): refused before any build is sized
+        ok, last = refused(a.exe, base + ["--keep", v], "a layer keeps 6 to 384")
+        check(f"--keep {v} refused before sizing, the model's bounds said {last}", ok and "does not fit" not in last[0])
     return finish()
 
 

@@ -196,7 +196,7 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
   ExpertsPlan plan = {0};
   const uint64_t fixed = built(f);
   bool ok = (order || osmos_fail(err, "out of memory (the experts' order)")) &&
-            (!keep || fwd_keep(f, keep, picks, budget, fixed, err)); /* (a pruned build's live ones: order's first) */
+            (!keep || fwd_keep(f, keep, picks, err)); /* (a pruned build's live ones: order's first) */
   ok = ok && (experts_plan(f->units, (uint32_t)f->n_layers, E, order, f->live, 0, budget, fixed, ARENA_GRAIN, &plan) ||
               osmos_fail(err, "the experts' plan (their units, or their order)"));
   ok = ok && (direct_units(f, f->units) || osmos_fail(err, "out of memory (the pools' units)"));
@@ -211,8 +211,6 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
   free(order);
   if (ok) /* (forward_budget: the whole build's bytes, as made - the fixed part and the experts' host slots) */
     f->budget = fixed + host_slots_bytes(f->hs) + host_slots_bytes(f->hs_stream);
-  if (ok && keep == FORWARD_KEEP_AUTO && f->keep && budget > f->budget)
-    f->budget = budget; /* auto short of every expert: more budget keeps more - never taken as a capped build's */
   return ok;
 }
 

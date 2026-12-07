@@ -420,10 +420,10 @@ bool fwd_dense(Forward *f, char *err);
 int fwd_engram_fd(const Forward *f, const Weights *w);
 size_t fwd_engram_layers(const Weights *w, int n_layers);
 bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t keep, bool huge_pages, char *err);
-/* keep (hip_ds4_keep.c): forward.h's checks before a build; a build's live experts (auto: the most its budget holds
-   whole past fixed), then their routers masked once the resident set holds the biases */
+/* keep (hip_ds4_keep.c; engine.h's contract): forward.h's checks before a build; a build's live experts, then their
+   routers masked once the resident set holds the biases */
 bool fwd_keep_check(const Weights *w, uint32_t keep, const uint64_t *picks, char *err);
-bool fwd_keep(Forward *f, uint32_t keep, const uint64_t *picks, uint64_t budget, uint64_t fixed, char *err);
+bool fwd_keep(Forward *f, uint32_t keep, const uint64_t *picks, char *err);
 bool fwd_keep_routers(Forward *f, char *err);
 bool fwd_gates(Forward *f, const Weights *w, char *err);
 bool fwd_guess_routers(Forward *f, const Weights *w, char *err);

@@ -61,7 +61,8 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   const GgufKv *ctx = gguf_kv(m->g, "deepseek41.context_length");
   *facts = (OsmosFacts){"deepseek41", (uint32_t)geo->n_vocab,
                          ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
-                         (uint32_t)((geo->n_experts - 1) / geo->n_used), (uint32_t)geo->window, true};
+                         (uint32_t)((geo->n_experts - 1) / geo->n_used), (uint32_t)geo->window, true,
+                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used};
   if (!facts->native_ctx)
     return osmos_fail(err, "deepseek41.context_length: missing"), m_close(m), NULL;
   return m;
@@ -124,7 +125,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              o->drafter,
                              o->no_int8,
                              kv_tokens,
-                             o->keep == OSMOS_KEEP_AUTO ? FORWARD_KEEP_AUTO : o->keep};
+                             o->keep};
   e->experts = (uint32_t)m->w->geo.n_experts;
   if (!(e->f = forward_create_with(m->w, &fo, err)))
     return e_destroy(e), NULL;

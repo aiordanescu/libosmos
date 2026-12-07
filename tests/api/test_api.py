@@ -1349,17 +1349,17 @@ class Int8(Served, unittest.TestCase):
 
 
 class Keep(Served, unittest.TestCase):
-    """osmos.json's keep (0.26.0, a pruned build): osmos-serve's --keep - a whole count of experts a layer, 1 or more,
-    or "auto"; anything else refused before the engine starts"""
-    settings = {"keep": "auto"}
+    """osmos.json's keep (0.26.0, a pruned build): osmos-serve's --keep - a whole count of experts a layer, 1 or more;
+    anything else refused before the engine starts"""
+    settings = {"keep": 271}
 
     def test_0_passed_on(self):
         self.ready()
         argv = self.log()[0].split()
-        self.assertEqual(argv[argv.index("--keep") + 1], "auto")
+        self.assertEqual(argv[argv.index("--keep") + 1], "271")
 
     def test_1_refused(self):
-        for bad in [0, -1, 2.5, "all", True, 4294967295]:
+        for bad in [0, -1, 2.5, "auto", "271", True, 4294967295]:
             d = tempfile.mkdtemp()
             cfg = os.path.join(d, "osmos.json")
             with open(cfg, "w") as f:
@@ -1368,16 +1368,6 @@ class Keep(Served, unittest.TestCase):
                                capture_output=True, text=True, timeout=30)
             self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad!r}")
             self.assertIn("keep", r.stderr)
-
-
-class KeepCount(Served, unittest.TestCase):
-    """osmos.json's keep as a count: --keep 288; none given, no --keep (every expert)"""
-    settings = {"keep": 288}
-
-    def test_0_passed_on(self):
-        self.ready()
-        argv = self.log()[0].split()
-        self.assertEqual(argv[argv.index("--keep") + 1], "288")
 
 
 class Profile(Served, unittest.TestCase):

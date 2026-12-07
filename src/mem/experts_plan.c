@@ -178,27 +178,3 @@ bool experts_keep(uint32_t layers, uint32_t experts, const uint64_t *picks, uint
   free(order);
   return true;
 }
-
-uint32_t experts_keep_fit(const PoolUnit *units, uint32_t layers, uint32_t experts, const uint64_t *picks,
-                          uint32_t least, uint64_t budget, uint64_t fixed, uint64_t grain)
-{
-  if (!picks || !least || least > experts)
-    return 0;
-  const size_t n = (size_t)layers * experts;
-  uint32_t *order = experts_order(layers, experts, picks, true);
-  bool *live = malloc(n ? n : 1);
-  uint32_t keep = least;
-  for (uint32_t k = experts; budget && order && live && k > least; k--)
-  {
-    ExpertsPlan p;
-    for (size_t i = 0; i < n; i++)
-      live[order[i]] = i < (size_t)layers * k;
-    if (experts_plan(units, layers, experts, order, live, 0, budget, fixed, grain, &p) && p.n_warm == p.n_live)
-    {
-      keep = k;
-      break;
-    }
-  }
-  free(order), free(live);
-  return keep;
-}

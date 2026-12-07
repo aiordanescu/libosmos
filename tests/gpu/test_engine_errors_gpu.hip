@@ -75,7 +75,7 @@ static bool one(const SmallPack& p) {
   // keep (0.26.0, a pruned build) DeepSeek's alone: every small pack's family refuses it, named
   {
     OsmosOptions q = small_pack_options(m, 1024);
-    q.keep = OSMOS_KEEP_AUTO;
+    q.keep = 16;
     err[0] = 0;
     CHECK(!osmos_create(m, &q, err) && std::strstr(err, "keep"));
     named_once(arch, "keep refused", err);

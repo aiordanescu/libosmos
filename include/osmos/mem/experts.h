@@ -37,12 +37,8 @@ experts_stream_room
   layer (one layer held, the next read ahead), and never under a whole layer's.
 experts_keep
   a pruned build's live units: each layer's keep most-picked (picks[unit] descending, ties to the lower expert -
-  experts_order's per-layer rank, so its order's first layers * keep units are these). false for no picks, or keep 0
-  or past experts.
-experts_keep_fit
-  the most experts a layer keeps (experts_keep's, of least .. experts) whose live units the budget holds whole
-  (experts_plan's every live unit warm, fixed and grain its) - least when none does, or budget is 0 (the least build).
-  0 for least 0 or past experts, or no picks.
+  experts_order's per-layer rank, so its order's first layers * keep units are these) - the shared half of keep's
+  contract (osmos/run/engine.h). false for no picks, or keep 0 or past experts.
 */
 #define EXPERTS_PASSES 8
 
@@ -51,8 +47,6 @@ bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, cons
 uint64_t experts_stream_room(const PoolUnit *units, uint32_t layers, uint32_t experts, const bool *warm,
                              const bool *live, uint64_t grain);
 bool experts_keep(uint32_t layers, uint32_t experts, const uint64_t *picks, uint32_t keep, bool *live);
-uint32_t experts_keep_fit(const PoolUnit *units, uint32_t layers, uint32_t experts, const uint64_t *picks,
-                          uint32_t least, uint64_t budget, uint64_t fixed, uint64_t grain);
 /* every unit (layers * experts) in warm-set preference order: picks NULL interleaves expert r across layers;
    picks non-NULL ranks descending (per_layer: within each layer then interleaved; else globally across all units). */
 uint32_t *experts_order(uint32_t layers, uint32_t experts, const uint64_t *picks, bool per_layer);

@@ -31,7 +31,6 @@ typedef struct Server
   float draft_cum;       /* cumulative draft confidence floor (--draft-cum; 0: engine default) */
   uint64_t ram_kept;     /* the system's RAM kept free (--fill; FIT_RAM_FREE by default): the build's and the slots' */
   char fit_hint[4096];   /* the file a sized build's hint is kept in (build.c; "": none), beside the model */
-  bool keep_frozen; /* keep auto's count the hint's (an earlier start's sizing): build.c - its NOTE says so */
   int32_t eos[SERVE_MAX_EOS];
   int n_eos;
   AnswerRule answer; /* --answer-after's: no end before a turn's answer has begun (blank NULL: off) */

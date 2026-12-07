@@ -50,15 +50,9 @@ typedef struct ForwardOptions
   bool no_int8;          /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
   uint32_t kv_tokens;    /* shared compressed-KV + indexer pool capacity in tokens (0: max_ctx) */
-  uint32_t keep;         /* a pruned build (below: "keep"): each layer's keep most-picked experts the router's alone -
-                            FORWARD_KEEP_AUTO the most the budget holds whole (FORWARD_KEEP_LEAST's at least); 0 every
-                            expert */
+  uint32_t keep;         /* a pruned build (below: "keep"): each layer's keep most-picked experts the router's alone; 0
+                            every expert */
 } ForwardOptions;
-
-#define FORWARD_KEEP_AUTO UINT32_MAX
-/* auto's least, a layer's experts over it: half, the most pruned build measured (DESIGN.md, "0.26.0: the pruner") -
-   a budget that holds no more whole streams half a layer's, never prunes past it */
-#define FORWARD_KEEP_LEAST_DIV 2
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);
 Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget,
@@ -146,9 +140,7 @@ forward_create_with forward_create_ranked with a step's most tokens its own (max
 
 forward_budget
   the resident set's budget the forward was built with: ForwardOptions' budget, or for a budget of 0 its dense
-  weights' bytes (no expert resident: every one streamed) - the first build of osmos/run/fit.h's sizing. a keep auto
-  build short of every expert: the budget it was given, though it holds less (one more expert a layer past it) - a
-  larger budget keeps more, so the sizing steps on to its window, never stopping at it as at a capped build's.
+  weights' bytes (no expert resident: every one streamed) - the first build of osmos/run/fit.h's sizing.
 
 forward_room
   the GPU memory free past what this forward will still take - the free memory less the expert pool's room, which the
@@ -267,8 +259,7 @@ keep
   each layer's keep experts most picked (picks' counts, ties to the lower expert: experts_keep's) the only ones its
   router can pick - every other expert's bias far below any score, so the top k is taken among the kept and their
   weights renormalize as an unpruned build's do - and the only ones read: the membrane's live units, the budget's
-  whole (forward_whole) when it holds them. FORWARD_KEEP_AUTO: the most a layer the budget holds whole
-  (experts_keep_fit), never under a layer's experts / FORWARD_KEEP_LEAST_DIV (a budget short of that streams them).
+  whole (forward_whole) when it holds them.
   refused, why said, before anything is built: keep without picks, under the experts a token takes, or past a
   layer's. forward_keep: the experts a layer kept, 0 where none is pruned.
 

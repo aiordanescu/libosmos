@@ -10,7 +10,7 @@
 // prints the mean KL, its median and 99th percentile, the top-1 agreement and the perplexity over the scored rows;
 // the per-row dumps are tools/bench/kld_compare.py's (paired differences, splits by row).
 // environment: MODEL (a first shard), PICKS (forward_create_ranked's profile), OVERLAY (weights_create_with's), KEEP
-// (forward.h's keep: a count a layer or auto); BIG, FILL, NPU / NPU_SHARE where they are read.
+// (forward.h's keep: a count a layer); BIG, FILL, NPU / NPU_SHARE where they are read.
 // build: hipcc -O2 -Iinclude --offload-arch=gfx1151 tools/bench/kld.hip -Llib -losmos_hip -losmos
 //        -lhsa-runtime64 -o bin/kld   (after `make lib/libosmos.a lib/libosmos_hip.a`)
 #include <hip/hip_runtime.h>
@@ -117,8 +117,8 @@ int main(int argc, char** argv) {
     std::fclose(pf);
     o.picks = picks.data();
   }
-  if (const char* kp = std::getenv("KEEP"))  // a pruned build (forward.h's keep): experts a layer, or auto; needs PICKS
-    o.keep = std::strcmp(kp, "auto") ? (uint32_t) std::strtoul(kp, nullptr, 10) : FORWARD_KEEP_AUTO;
+  if (const char* kp = std::getenv("KEEP"))  // a pruned build (forward.h's keep): experts a layer; needs PICKS
+    o.keep = (uint32_t) std::strtoul(kp, nullptr, 10);
   Forward* f = nullptr;
   if (auto_budget) {
     struct Ctx { const Weights* w; ForwardOptions o; Forward* f; } z = {w, o, nullptr};

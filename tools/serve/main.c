@@ -5,7 +5,7 @@
                      [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] [--no-guess]
                      [--stream-ngram] [--kv-q8] [--no-int8] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text>]
                      [--profile] [--rope-stages <from:factor,...>] [--npu <dir> [--npu-share S]] [--stats]
-                     [--no-fit-hint] [--draft-max N] [--keep N|auto]
+                     [--no-fit-hint] [--draft-max N] [--keep N]
                      [--no-slots | --slot-cap N --slot-dir <dir> --slot-gb GB --slot-min N --slot-ram-gb GB
                       --slot-days D] [--serve]
      osmos-serve --version
@@ -49,10 +49,8 @@
    under --slot-gb (16), --slot-min (1024) tokens at least, RAM's room the available above --fill's (--slot-ram-gb
    lowers it; past it a state streams to the folder in pieces), --slot-days (7) - osmos.json's slots object.
    --keep: a pruned build (OsmosOptions' keep: DeepSeek's, with --picks; the others refuse it) - each layer's N
-   most-picked experts the router's alone and the only ones read, or auto: the most the budget holds whole, never
-   under half a layer's (forward.h) - sized once, then frozen in the sizing hint: every later start of the same flags
-   the same model (--no-fit-hint sizes it again). the build's NOTE says how many a layer it kept. the default every
-   expert.
+   most-picked experts the router's alone and the only ones read (osmos/run/engine.h's keep) - one model for a given
+   N, on any machine. the build's NOTE says how many a layer it kept. the default every expert.
    --stats: the forward's read counters on stderr at exit (the reads it waited on, their time; the guess's).
    --serve: maya's, taken and ignored. maya's penalty and thinking keys are refused, named */
 #define _GNU_SOURCE
@@ -79,7 +77,7 @@ static const char kUsage[] =
     "       [--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8]\n"
     "       [--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text|#id>]\n"
     "       [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F]\n"
-    "       [--keep N|auto]\n"
+    "       [--keep N]\n"
     "       [--no-slots | --slot-dir <dir> --slot-cap N --slot-gb GB --slot-ram-gb GB --slot-min N --slot-days D]\n"
     "       [--stats] [--serve] [--version] [--help]\n";
 
@@ -360,9 +358,8 @@ int main(int argc, char **argv)
   if (!parse_num(draft_cum_arg, 0, 0, 1.0, &draft_cum))
     return die("--draft-cum takes a cumulative confidence floor in [0, 1] (0: engine default)");
   uint32_t keep = 0; /* every expert */
-  if (keep_arg && !(strcmp(keep_arg, "auto") ? parse_u32(keep_arg, 0, 1, OSMOS_KEEP_AUTO - 1, &keep)
-                                             : (keep = OSMOS_KEEP_AUTO, true)))
-    return die("--keep takes a whole count of experts a layer, 1 or more, or auto");
+  if (keep_arg && !parse_u32(keep_arg, 0, 1, UINT32_MAX, &keep))
+    return die("--keep takes a whole count of experts a layer, 1 or more");
   if (keep && !picks)
     return die("--keep needs --picks: the experts ranked by their picks (a pack's osmos-picks.bin)");
   sv.draft_max = (uint32_t)draft_max;
@@ -409,6 +406,13 @@ int main(int argc, char **argv)
     goto cleanup;
   }
   const OsmosFacts fx = osmos_facts(m);
+  if (keep && fx.experts && (keep < fx.experts_used || keep > fx.experts))
+  {
+    snprintf(err, sizeof err, "--keep %u: a layer keeps %u to %u experts (%s's: a token takes %u)", keep, fx.experts_used,
+             fx.experts, fx.family, fx.experts_used);
+    rc = die(err);
+    goto cleanup;
+  }
   sv.round_tokens = fx.round_tokens;
   sv.window = fx.seed_window;
   /* Option A default: shared pool holds max_ctx tokens (at least one page per lane for small --max-context) */
@@ -452,7 +456,7 @@ int main(int argc, char **argv)
     osmos_stats(sv.e, &kst);
     if (kst.keep)
       out("NOTE keep: %u of %u experts a layer (the rest never routed to, never read)%s\n", kst.keep, kst.keep_of,
-          sv.keep_frozen ? "; frozen: an earlier start's auto, in the sizing hint (--no-fit-hint sizes it again)" : "");
+          "");
     if (kst.kv_pages)
       out("NOTE kv-pool: %u pages (%llu tokens, %.2f GiB; page=%u)\n", kst.kv_pages,
           (unsigned long long)kst.kv_pages * kst.kv_page_tokens, (double)kst.kv_bytes / (double)(1ull << 30),

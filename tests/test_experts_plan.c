@@ -93,8 +93,7 @@ static ExpertsPlan ref_plan(const PoolUnit *u, uint32_t L, uint32_t E, const uin
 }
 
 /* a pruned build (experts_keep's live units, each layer keep of them): its plan the plan of a model of keep experts a
-   layer made of the live units alone - every field the same, the warm set the same units - and every live unit warm
-   once the budget holds them (experts_keep_fit's the most a layer that does) */
+   layer made of the live units alone - every field the same, the warm set the same units */
 static int test_keep(void)
 {
   int checked = 0;
@@ -168,36 +167,8 @@ static int test_keep(void)
       order[0] = order[n - 1], order[n - 1] = t;
       assert(!experts_plan(u, L, E, order, live, 0, 0, 0, GRAIN, &p));
     }
-    /* experts_keep_fit: the most a layer whose live units the budget holds whole - one more does not */
-    const uint32_t least = 1 + (uint32_t)draw(E);
-    for (size_t b = 0; b < sizeof budgets / sizeof *budgets; b++)
-    {
-      const uint32_t k = experts_keep_fit(u, L, E, picks, least, budgets[b], fixed, GRAIN);
-      assert(k >= least && k <= E);
-      uint32_t *o = experts_order(L, E, picks, true);
-      ExpertsPlan p;
-      bool whole[2];
-      for (uint32_t j = 0; j < 2; j++)
-      {
-        const uint32_t kk = k + j;
-        if (kk > E)
-        {
-          whole[j] = false;
-          continue;
-        }
-        assert(experts_keep(L, E, picks, kk, live) && experts_plan(u, L, E, o, live, 0, budgets[b], fixed, GRAIN, &p));
-        whole[j] = budgets[b] && p.n_warm == p.n_live;
-      }
-      assert(!whole[1]);                     /* one more a layer: not whole */
-      assert(whole[0] || k == least);        /* whole, or the least */
-      free(o);
-    }
     assert(!experts_keep(L, E, picks, 0, live) && !experts_keep(L, E, picks, E + 1, live) &&
            !experts_keep(L, E, NULL, 1, live));
-    assert(!experts_keep_fit(u, L, E, picks, 0, ~0ull >> 4, 0, GRAIN) &&
-           !experts_keep_fit(u, L, E, picks, E + 1, ~0ull >> 4, 0, GRAIN) &&
-           !experts_keep_fit(u, L, E, NULL, 1, ~0ull >> 4, 0, GRAIN));
-    assert(experts_keep_fit(u, L, E, picks, 1, ~0ull >> 4, 0, GRAIN) == E); /* room for all: nothing pruned */
     free(u), free(picks), free(live), free(all_live), free(order), free(ku), free(kid), free(korder);
   }
   return checked;
@@ -287,8 +258,7 @@ int main(void)
     free(rr), free(pl), free(gl);
     printf("  experts_order (round-robin, per-layer, global, ties) & experts_host_copy ok\n");
   }
-  printf("  %d pruned plans: a model of the live units' own plan; experts_keep's ranking; experts_keep_fit the most "
-         "that fit whole\n", test_keep());
+  printf("  %d pruned plans: a model of the live units' own plan; experts_keep's ranking\n", test_keep());
   printf("[test_experts_plan] ok\n");
   return 0;
 }
