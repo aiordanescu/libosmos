@@ -152,7 +152,7 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
                                const uint64_t *picks, char err[OSMOS_ERR])
 {
   const ForwardOptions o = {n_layers, max_ctx, budget, picks, FORWARD_MAX_TOKENS, false, false, 0, 0, 0, NULL,
-                            false, 0, NULL, NULL, 0, NULL, false, 0};
+                            false, 0, NULL, NULL, 0, NULL, false, 0, 0};
   return forward_create_with(w, &o, err);
 }
 
@@ -166,6 +166,8 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     return osmos_fail(err, "no weights, or layers, a context or a step it cannot run"), NULL;
   if (w->n_files > FWD_MAX_FILES)
     return osmos_fail(err, "more files than this build maps"), NULL;
+  if (!fwd_keep_check(w, o ? o->keep : 0, picks, err))
+    return NULL;
   for (int l = 0; l < n_layers; l++)
   {
     const int r = w->geo.compress[l];
@@ -303,7 +305,8 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   if (ok && dix)
     ok = (f->drafter = fwd_drafter_make(f, dix, err)) != NULL, dix = NULL; /* (the drafter's: freed with it) */
   dspark_index_destroy(dix);
-  ok = ok && fwd_experts(f, budget, picks, o->npu != NULL, err) && (!o->npu || fwd_npu_make(f, o->npu, o->npu_share, err));
+  ok = ok && fwd_experts(f, budget, picks, o->keep, o->npu != NULL, err) && fwd_keep_routers(f, err) &&
+       (!o->npu || fwd_npu_make(f, o->npu, o->npu_share, err));
   if (!ok)
   {
     forward_destroy(f);
@@ -358,7 +361,7 @@ void forward_destroy(Forward *f)
   if (f->xf0) /* the views back at the whole buffers: the record frees what was made */
     f->b.xf = f->xf0, f->b.moe = f->moe0, f->b.mid = f->mid0, f->b.f_post = f->f_post0, f->b.f_comb = f->f_comb0;
   free(f->m_by), free(f->m_row), free(f->m_base), free(f->m_slot0), free(f->m_gidx), free(f->m_hidx);
-  free(f->picks), free(f->units);
+  free(f->picks), free(f->units), free(f->live); /* (live: after the membrane, which read it) */
   fwd_cpu_destroy(f);
   if (f->sub[0].h) /* the first sub-batch's buffers back where they came from: the record frees them */
   {

@@ -145,6 +145,8 @@ struct Forward
   HipSlots *gpu_slots;      /* res's memory (hip_slots.h): made before it, destroyed after */
   uint32_t n_expert_units;  /* the pool's units: layer * n_experts + expert */
   uint64_t *picks;          /* each unit's picks by the router so far (forward_picks) */
+  uint32_t keep;            /* the experts a layer kept (forward_keep), 0: none pruned */
+  bool *live;               /* keep's live units (the membrane's: outlives it), or NULL: every unit */
   PoolUnit *units;          /* each expert unit's file ranges (the CPU lane's parts) */
   const uint8_t **tdev;     /* a tensor's device pointer (index: weights_tensor_index), resident ones only */
   uint32_t *ttype;          /* its type as the GPU reads it when not the file's (QUANT_Q5_KR: repacked), else 0 */
@@ -417,7 +419,12 @@ bool fwd_cpu_submit(Forward *f, int l, uint32_t picks, uint32_t nc, const int32_
 bool fwd_dense(Forward *f, char *err);
 int fwd_engram_fd(const Forward *f, const Weights *w);
 size_t fwd_engram_layers(const Weights *w, int n_layers);
-bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, bool huge_pages, char *err);
+bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t keep, bool huge_pages, char *err);
+/* keep (hip_ds4_keep.c): forward.h's checks before a build; a build's live experts (auto: the most its budget holds
+   whole past fixed), then their routers masked once the resident set holds the biases */
+bool fwd_keep_check(const Weights *w, uint32_t keep, const uint64_t *picks, char *err);
+bool fwd_keep(Forward *f, uint32_t keep, const uint64_t *picks, uint64_t budget, uint64_t fixed, char *err);
+bool fwd_keep_routers(Forward *f, char *err);
 bool fwd_gates(Forward *f, const Weights *w, char *err);
 bool fwd_guess_routers(Forward *f, const Weights *w, char *err);
 bool fwd_oa_tables(Forward *f, char *err);

@@ -65,7 +65,12 @@ typedef struct OsmosOptions
                    measured slower): each family's f16 / F32 path at every step. OSMOS_Q8=0 the engine-wide switch */
   uint32_t kv_tokens; /* total tokens in the shared GPU KV cache pool across all sequences (0: max_ctx; osmos-serve's auto: max(max_ctx, lanes * KV_PAGE_TOKENS)) */
   uint64_t kv_bytes;  /* optional shared GPU KV pool cap in bytes (0: unset; mutually exclusive with kv_tokens) */
+  uint32_t keep;      /* a pruned build: each layer's most-picked experts kept, the router's alone (osmos-serve's --keep;
+                         DeepSeek's - the others refuse it; it needs picks): OSMOS_KEEP_AUTO the most the budget holds
+                         whole, 0 every expert */
 } OsmosOptions;
+
+#define OSMOS_KEEP_AUTO UINT32_MAX
 
 /* the NPU's default shares: each model's best measured */
 #define OSMOS_NPU_SHARE_DS 0.08f
@@ -83,6 +88,7 @@ typedef struct OsmosStats
   uint32_t kv_pages;             /* total physical pages in the shared KV pool */
   uint32_t kv_used;              /* currently allocated physical pages across all sequences */
   uint32_t kv_page_tokens;       /* tokens per KV page (KV_PAGE_TOKENS) */
+  uint32_t keep;                 /* the experts a layer kept (OsmosOptions' keep, as built): 0 where none are pruned */
 } OsmosStats;
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR]);

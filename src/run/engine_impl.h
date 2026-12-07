@@ -41,6 +41,7 @@ enum
   OSMOS_TAKES_KV_Q8 = 1u << 6,
   OSMOS_TAKES_PROFILE = 1u << 7,
   OSMOS_TAKES_ROPE_STAGES = 1u << 8,
+  OSMOS_TAKES_KEEP = 1u << 9,
 };
 
 typedef struct OsmosFamily
