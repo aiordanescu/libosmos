@@ -59,6 +59,21 @@ static inline Q4xGeometry rc_qwen4(void)
   return g;
 }
 
+/* Qwen3.8-Flash-Next's shape (the qwen4exp family at D 2560: 48 layers, 24 heads over 2 KV heads, 48 value heads over
+   16 key heads, 512 experts; tests/test_q4x_weights.c reads it from the GGUF) */
+static inline Q4xGeometry rc_qwen38(void)
+{
+  Q4xGeometry g;
+  memset(&g, 0, sizeof g);
+  g.n_layers = 48, g.n_embd = 2560, g.hc = 4, g.attn_interval = 4;
+  for (int l = 0; l < g.n_layers; l++)
+    g.recurrent[l] = (l + 1) % g.attn_interval != 0;
+  g.n_heads = 24, g.n_kv_heads = 2, g.head_dim = 256;
+  g.ssm_state = 128, g.ssm_groups = 16, g.ssm_v_heads = 48, g.ssm_inner = 6144;
+  g.n_experts = 512, g.n_used = 10, g.ff_shexp = 640, g.ple_layer = 1;
+  return g;
+}
+
 static inline const char *rc_home(void) { return getenv("HOME") ? getenv("HOME") : ""; }
 
 /* the cases' directory: OSMOS_TEST_RECUR_CASES, else ~/osmos-oracle/recur-cases */
@@ -81,6 +96,18 @@ static inline const char *rc_real(void)
     snprintf(d, sizeof d, "%s", e);
   else
     snprintf(d, sizeof d, "%s/osmos-recur-adapters", rc_home());
+  return d;
+}
+
+/* Qwen3.8-Flash-Next's real adapters' root: OSMOS_TEST_RECUR_Q38, else rc_real()'s qwen38/ (alesha/, titus/) */
+static inline const char *rc_real_q38(void)
+{
+  static char d[1100];
+  const char *e = getenv("OSMOS_TEST_RECUR_Q38");
+  if (e)
+    snprintf(d, sizeof d, "%s", e);
+  else
+    snprintf(d, sizeof d, "%s/qwen38", rc_real());
   return d;
 }
 
