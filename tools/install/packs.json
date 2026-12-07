@@ -132,6 +132,18 @@
     "qwen38-mtp": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "d96201194f103c906994f283f504209dc8d2a10c",
                   "path": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "bytes": 2786568256,
                   "sha256": "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6"},
+    "loop-q38-titus-ckpt": {"repo": "sliderforthewin/Looped-Qwen3.8-Flash-Next", "revision": "a54edcdd16e8336bb41bb128c9a1451f8b56bc1b",
+                            "path": "ckpt_final.safetensors", "bytes": 280990760,
+                            "sha256": "43d88b48fac6721978301cb424fdf7fffc5617653df03fd211b2a4fa467aca81"},
+    "loop-q38-titus-json": {"repo": "sliderforthewin/Looped-Qwen3.8-Flash-Next", "revision": "a54edcdd16e8336bb41bb128c9a1451f8b56bc1b",
+                            "path": "ckpt_final.json", "bytes": 920,
+                            "sha256": "b456965c35dcf15d9330eb2aafbd81dbe297bd7e0803e3c0b5e1231e9c89282e"},
+    "loop-q38-alesha-ckpt": {"repo": "alesha-pro/Looped-Qwen3.8-Flash-Next", "revision": "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec",
+                             "path": "ckpt_final.safetensors", "bytes": 280990961,
+                             "sha256": "021b46c882468bd623b81a887ebd3ed2dcbc4c3a00a53e1ebb3b7c1d21230602"},
+    "loop-q38-alesha-json": {"repo": "alesha-pro/Looped-Qwen3.8-Flash-Next", "revision": "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec",
+                             "path": "ckpt_final.json", "bytes": 839,
+                             "sha256": "18abd13b055cfa771783d9141380b9f27cd800b1da2613f620a1fd86eacaf8b7"},
     "qwen4-35b-q4km-1": {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "revision": "baa46a43ed24a6d0a8f058087cab2cae7f4e84cd",
                          "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "bytes": 23664328800,
                          "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"},
@@ -342,6 +354,18 @@
                        "files": ["loop-v41-000060-loop-json", "loop-v41-000060-entry", "loop-v41-000060-core-cfg", "loop-v41-000060-core", "loop-v41-000060-coda-cfg", "loop-v41-000060-coda"]}
       }
     },
+    "alesha-v3-qwen38": {
+      "title": "alesha-v3 recurrent-depth adapters for Qwen3.8-Flash-Next (Jason Titus's merged ckpt_final ~281 MB: the default; alesha-pro's ckpt_final ~281 MB, the one it was merged from): an entry, a mixer a core layer and LoRAs on 13 sites; layers 16-31 run T times; --recur",
+      "format": "alesha-v3", "since": "0.26.0", "default": "titus",
+      "checkpoints": {
+        "titus": {"root": "", "passes": 2, "cd": 0,
+                  "note": "the default: T 2 (its card's and its sidecar's), LoopCD off (omega 0); sliderforthewin's merge of alesha-pro's RLVR adapter with a direct-answer tuning (jasontitus/loopedqwen-next)",
+                  "files": ["loop-q38-titus-ckpt", "loop-q38-titus-json"]},
+        "alesha": {"root": "", "passes": 2, "cd": 0,
+                   "note": "T 2 (its card's runs; trained at 4); LoopCD off - its sidecar's loop_cd_thinking (LoopCD on thinking tokens alone) is refused with an omega",
+                   "files": ["loop-q38-alesha-ckpt", "loop-q38-alesha-json"]}
+      }
+    },
     "alesha-v3-qwen4": {
       "title": "alesha-v3 recurrent-depth adapters for Qwen4-35B-A3B (Jason Titus's ckpt_best_alesha_v3 ~105 MB, an entry and 4 mixers: the default; xupremix's ckpt_final ~219 MB, a mixer a core layer and LoRAs on 13 sites): layers 12-27 run T times; --recur",
       "format": "alesha-v3", "since": "0.26.0", "default": "titus",
@@ -397,6 +421,7 @@
     "qwen38-ud-iq3_xxs": {
       "title": "Qwen3.8-Flash-Next UD-IQ3_XXS (drafted by its MTP head), 512K context (1M: --ctx 1m, YaRN: slightly weaker on short text)",
       "shards": ["qwen38-iq3xxs-1", "qwen38-iq3xxs-2", "qwen38-iq3xxs-3", "qwen38-iq3xxs-4"], "gpu_gib": 40,
+      "recur": "alesha-v3-qwen38",
       "table": null, "picks": null, "drafter": ["qwen38-mtp"], "drafter_kind": "mtp", "overlay": "abl-qwen38-ud-iq3_xxs", "npu": "npu-qwen",
       "rig": {"id": "qwen3.8-flash-next", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "medium", "xhigh"], "effort": "xhigh",
               "aliases": ["qwen"]},
@@ -405,6 +430,7 @@
     "qwen38-ud-q4_k_xl": {
       "title": "Qwen3.8-Flash-Next UD-Q4_K_XL (the larger quant; slower, no better on our text), 512K context (1M: --ctx 1m, YaRN: slightly weaker on short text)",
       "shards": ["qwen38-q4kxl-1", "qwen38-q4kxl-2", "qwen38-q4kxl-3", "qwen38-q4kxl-4"],
+      "recur": "alesha-v3-qwen38",
       "table": null, "picks": null, "drafter": ["qwen38-mtp"], "drafter_kind": "mtp", "overlay": "abl-qwen38-ud-q4_k_xl",
       "rig": {"id": "qwen3.8-flash-next-l", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "medium", "xhigh"], "effort": "xhigh",
               "aliases": ["qwen-l"]},
