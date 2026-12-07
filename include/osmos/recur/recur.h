@@ -65,6 +65,8 @@ bool recur_out(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRo
 bool recur_lora_on(const Recur *r, const RecurVisit *v, uint32_t site);
 bool recur_lora(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y,
                 uint32_t ys);
+bool recur_lora_at(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y,
+                   uint32_t ys, void *stream);
 uint64_t recur_identity(const Recur *r, uint64_t h);
 uint64_t recur_device_bytes(const Recur *r);
 
@@ -94,9 +96,12 @@ recur_in, recur_out
   visit with no flag of its side. k's flush first (h made whole) wherever a side has a flag. queued on the default
   stream; false with why for a GPU call refused.
 
-recur_lora_on, recur_lora
-  whether visit v adapts the site (a LoRA of v's layer, v.lora); y (row t at y + t ys) += the site's delta for x's n
-  rows - nothing for a site not adapted at v. a family's fused path past a site steps aside where recur_lora_on.
+recur_lora_on, recur_lora, recur_lora_at
+  whether visit v adapts the site (a LoRA of v's layer, v.lora: R5-A's the same every pass, alesha-v3's B gated by v's
+  pass, a coda LoRA's ungated); y (row t at y + t ys) += the site's delta for x's n rows - nothing for a site not
+  adapted at v (or its LoRA all zero there: never uploaded). recur_lora queues on the default stream; recur_lora_at on
+  `stream` (the family's second one: its middle product a scratch of its own, so the two streams never share one). a
+  family's fused path past a site steps aside where recur_lora_on.
 
 recur_identity
   h folded with the adapter's identity: its format's tag, T, LoopCD's reference and omega, the trained passes, its

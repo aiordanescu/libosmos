@@ -32,12 +32,14 @@ struct Recur
   uint32_t hc, d, aux, subs, entry_rank;
   uint32_t cd_width; /* LoopCD's RMS row: d (a stream's: R5-A, per_stream) or hc d (a token's: alesha-v3's global) */
   float omega;
-  RecurLoraDev lora[RECUR_LAYERS_MAX][RECUR_SITES_MAX]; /* a NULL: the site not adapted on the layer */
+  RecurLoraDev lora[RECUR_LAYERS_MAX][RECUR_SITES_MAX]; /* R5-A's (a NULL: the site not adapted on the layer) */
+  RecurV3Loras *v3;                                    /* alesha-v3's, a layer's [site][pass] (NULL: R5-A's) */
   EntryDev entry[RECUR_SLOTS_MAX];
   float **anchor, **anchor_aux, **ref_h; /* a sub-batch's own: the prelude's end (h, aux), LoopCD's reference */
   float **exit;                          /* a sub-batch's own: the core's exit of the pass before (a mixer's source) */
   float *scratch;                        /* the entry's (recur_entry_r5a_scratch of a sub-batch's rows) */
-  float *mid;                            /* a site's x a (a step's every row: the shared expert's run them all) */
+  float *mid, *mid2; /* a site's x a (a step's every row: the shared expert's run them all), on the default stream and
+                        on the family's other */
   RecurGated *gated;                     /* alesha-v3's bridges (n_gated); entry_at, mixer_at[layer]: theirs, or -1 */
   int n_gated, entry_at;
   int16_t mixer_at[RECUR_LAYERS_MAX];
@@ -120,23 +122,6 @@ static bool zero_bridge(const RecurSpec *s, int b, int T, char *err)
   return true;
 }
 
-/* an alesha-v3 LoRA on every pass it runs: all zero (skipped, as every one of Titus's) - the ones this build runs */
-static bool zero_lora(const RecurSpec *s, const RecurModel *m, int i, int T, char *err)
-{
-  for (int p = s->lora[i].coda ? 0 : 1; p < (s->lora[i].coda ? 1 : T); p++)
-  {
-    RecurLoraHost h;
-    bool zero = false;
-    if (!recur_fold_lora(s, i, m, s->lora[i].coda ? 0 : T, p, &h, &zero, err))
-      return false;
-    recur_lora_host_free(&h);
-    if (!zero)
-      return osmos_fail(err, "recur: alesha-v3's LoRA on layer %d (%s): not run by this build (only all-zero ones are)",
-                        s->lora[i].layer, m->site[s->lora[i].site].name);
-  }
-  return true;
-}
-
 /* the format's tag, T, LoopCD's reference and omega, the trained passes, the adapter's files: #93's hash, in its order */
 static uint64_t identity(const RecurSpec *s, const RecurOptions *o)
 {
@@ -165,14 +150,25 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
   if (!recur_schedule(s, m->n_layers, o->passes, o->cd, o->cd_first, &r->sch, err))
     return false;
   uint64_t widest = 0; /* a LoRA's groups x rank at most: the middle product's row */
+  if (s->format == RECUR_FMT_V3) /* alesha-v3's: folded a pass, all-zero ones skipped */
+  {
+    uint32_t w = 0;
+    int skipped = 0;
+    if (!(r->v3 = calloc(RECUR_LAYERS_MAX, sizeof *r->v3)))
+      return osmos_fail(err, "out of memory");
+    if (!recur_v3_loras_put(&r->bufs, s, m, (int)o->passes, r->v3, &w, &skipped, err))
+      return false;
+    widest = w;
+  }
   bool exits = false;
   for (int i = 0; i < s->n_lora; i++)
   {
-    if (s->format == RECUR_FMT_R5A ? !put_lora(r, m, &s->lora[i], err) : !zero_lora(s, m, i, (int)o->passes, err))
+    if (s->format != RECUR_FMT_R5A)
+      break;
+    if (!put_lora(r, m, &s->lora[i], err))
       return false;
-    if (s->format == RECUR_FMT_R5A)
-      widest = (uint64_t)s->lora[i].groups * s->lora[i].rank > widest ? (uint64_t)s->lora[i].groups * s->lora[i].rank
-                                                                       : widest;
+    widest = (uint64_t)s->lora[i].groups * s->lora[i].rank > widest ? (uint64_t)s->lora[i].groups * s->lora[i].rank
+                                                                     : widest;
   }
   r->entry_at = -1;
   memset(r->mixer_at, 0xff, sizeof r->mixer_at);
@@ -212,7 +208,8 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
     return osmos_fail(err, "out of memory");
   bool ok = (!r->entry_rank || alloc(r, &r->scratch, recur_entry_r5a_scratch(B * hc, r->entry_rank) * F)) &&
             (!r->n_gated || alloc(r, &r->bscratch, recur_gated_scratch(s) * F)) &&
-            (!widest || alloc(r, &r->mid, (uint64_t)b->max_tokens * widest * F));
+            (!widest || alloc(r, &r->mid, (uint64_t)b->max_tokens * widest * F)) &&
+            (!widest || s->format == RECUR_FMT_R5A || alloc(r, &r->mid2, (uint64_t)b->max_tokens * widest * F));
   for (uint32_t k = 0; ok && k < b->subs; k++)
     ok = alloc(r, &r->anchor[k], B * hc * D * F) && (!b->aux || alloc(r, &r->anchor_aux[k], B * b->aux * F)) &&
          (o->cd == 0.0f || alloc(r, &r->ref_h[k], B * hc * D * F)) &&
@@ -261,7 +258,7 @@ void recur_destroy(Recur *r)
   if (!r)
     return;
   gpu_bufs_free(&r->bufs);
-  free(r->anchor), free(r->anchor_aux), free(r->ref_h), free(r->exit), free(r->gated);
+  free(r->anchor), free(r->anchor_aux), free(r->ref_h), free(r->exit), free(r->gated), free(r->v3);
   free(r);
 }
 
@@ -314,15 +311,27 @@ bool recur_out(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRo
   return ok || osmos_fail(err, "a GPU call failed (the recur module's anchor)");
 }
 
-bool recur_lora_on(const Recur *r, const RecurVisit *v, uint32_t site)
+/* the visit's LoRA of site on the device, or NULL: alesha-v3's a pass's (a coda LoRA's at pass 0), R5-A's one */
+static const RecurLoraDev *lora_of(const Recur *r, const RecurVisit *v, uint32_t site)
 {
-  return r && v->lora && site < RECUR_SITES_MAX && r->lora[v->layer][site].a;
+  if (!r || !v->lora || site >= RECUR_SITES_MAX)
+    return NULL;
+  const RecurLoraDev *d = r->v3 ? &r->v3[v->layer][site][v->pass] : &r->lora[v->layer][site];
+  return d->a ? d : NULL;
+}
+
+bool recur_lora_on(const Recur *r, const RecurVisit *v, uint32_t site) { return lora_of(r, v, site) != NULL; }
+
+bool recur_lora_at(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y,
+                   uint32_t ys, void *stream)
+{
+  const RecurLoraDev *d = lora_of(r, v, site);
+  return !d || !n || recur_lora_add(d, x->x, x->xs, x->x16, n, stream && r->mid2 ? r->mid2 : r->mid, y, ys, stream);
 }
 
 bool recur_lora(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y, uint32_t ys)
 {
-  return !recur_lora_on(r, v, site) || !n ||
-         recur_lora_add(&r->lora[v->layer][site], x->x, x->xs, x->x16, n, r->mid, y, ys, NULL);
+  return recur_lora_at(r, v, site, x, n, y, ys, NULL);
 }
 
 uint64_t recur_identity(const Recur *r, uint64_t h) { return r ? fnv_u64(r->identity, h) : h; }

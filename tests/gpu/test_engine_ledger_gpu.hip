@@ -55,6 +55,8 @@ static const Pack kPacks[] = {
     {"qwen4-iq4xs", "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", nullptr, nullptr, false},
     {"qwen4-iq4xs-recur", "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", nullptr, nullptr,
      false, false, "/osmos-recur-adapters/titus/ckpt_best_alesha_v3.safetensors"},
+    {"qwen4-iq4xs-recur-x", "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", nullptr, nullptr,
+     false, false, "/osmos-recur-adapters/xupremix/ckpt_final.safetensors"},  // (its LoRAs on the GPU too)
     {"coder27", "/Models/coder390-halo/models/osmos-vibes-nvfp4.gguf", nullptr, nullptr,
      false},  // (the 27B: no pack ships it, the engine still builds it)
 };

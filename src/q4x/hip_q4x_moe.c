@@ -190,7 +190,8 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   }
   /* router: when q4x_moe_shared ran on s2 using b.x16b for swiglu, b.x16 still holds b.mixed's f16 (read-only on
      both streams); otherwise b.x16 was overwritten by q4x_moe_shared so mm converts from b.mixed */
-  if (!q4x_mat(f, L->router, E, D, b->mixed, D, n, b->rl, E, f->moe_side && n <= MM_MAX_TOKENS))
+  if (!q4x_mat(f, L->router, E, D, b->mixed, D, n, b->rl, E, f->moe_side && n <= MM_MAX_TOKENS) ||
+      !q4x_lora(f, Q4X_SITE_ROUTER, b->mixed, D, n, b->rl, E))
     return false;
   /* a decode's or a verify's experts on int8 (q8_experts): every expert in memory route_tok's tables (each expert's
      picks one entry; its fault - a pick out of range or twice, q4x_route's never - b.overflow's: the step refused),
@@ -289,10 +290,13 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const Q4xX16 *sw_side = side_stream ? (sh_down_mm ? &side_b : NULL) : q4x_side(f, n, sff, &sd);
   const bool ok = q4x_mat2(f, L->sh_gate, sff, b->shg, sff, L->sh_up, sff, b->shu, sff, D, b->mixed, D, n,
                            n <= MM_MAX_TOKENS) &&
+                  q4x_lora(f, Q4X_SITE_SH_GATE, b->mixed, D, n, b->shg, sff) &&
+                  q4x_lora(f, Q4X_SITE_SH_UP, b->mixed, D, n, b->shu, sff) &&
                   q4x_swiglu(b->shg, b->shu, (uint64_t)n * sff, b->shg, sw_side, f->st) &&
                   (side_stream && sh_down_mm
                        ? mm_run(q4x_type(f, L->sh_down), q4x_dev(f, L->sh_down), D, sff, b->x16b, n, b->sh, D, f->st)
                        : q4x_mat(f, L->sh_down, D, sff, b->shg, sff, n, b->sh, D, n <= MM_MAX_TOKENS)) &&
+                  q4x_lora(f, Q4X_SITE_SH_DOWN, b->shg, sff, n, b->sh, D) &&
                   mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1);
   f->st = NULL;
   if (ok && side_stream)
