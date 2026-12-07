@@ -71,6 +71,7 @@ uint64_t q4x_forward_bytes(const Q4xForward *f);
 uint64_t q4x_forward_kv_bytes(const Q4xForward *f);
 uint32_t q4x_forward_kv_pages(const Q4xForward *f);
 uint32_t q4x_forward_kv_used(const Q4xForward *f);
+const char *q4x_forward_recur_line(const Q4xForward *f); /* the looped adapter's load line (recur_line), "" none */
 bool q4x_forward_kv_full(const Q4xForward *f);
 void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed);
 bool q4x_forward_whole(const Q4xForward *f);
