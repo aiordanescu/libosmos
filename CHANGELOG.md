@@ -47,7 +47,9 @@ family on it - #93's `--loop`, reworked into the module with no bit of its outpu
   visit (DSpark's, layers 37-39, past R5-A's core [24, 36)), so `--dspark` with `--recur` drafts; a tap on a core
   layer is refused by name (`recur_taps_ok`: the layer, the core). Drafted output is the plain output, bit for bit
   (`test_recur_ds4_draft`: stock, T 2, T 3, T 3 + LoopCD; 1, 4 and 8 streams; a saved state, a mark and a rollback with
-  drafts in flight; against the golden file). DESIGN.md, "DSpark beside the loop".
+  drafts in flight; against the golden file). Its acceptance holds under the loop (1.64 accepted a round stock, 1.67
+  at T 2, 1.55 at T 3): T 2 decodes 11.3 tok/s plain, 16.9 drafted; T 3 8.6 and 13.6. DESIGN.md, "DSpark beside the
+  loop".
 - **Qwen4-35B-A3B on it: alesha-v3 (Jason Titus's adapter, then xupremix's):** the module's second family and format.
   `recur_spec_open` reads alesha-v3 checkpoints (a `.safetensors` and its sidecar `.json`, `"version": 3`) and Loop4-HC
   v3.0's (`"loop4-hc-..."`), every sidecar key allowlisted and every tensor one role, on qwen4exp models alone
