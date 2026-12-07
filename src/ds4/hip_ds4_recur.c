@@ -13,14 +13,16 @@ bool fwd_recur_make(Forward *f, const RecurOptions *o, char *err)
     return true;
   if (o->path && f->n_layers != f->g->n_layers)
     return osmos_fail(err, "recur: a forward of every layer (its core and coda among them)");
-  if (o->path && f->n_tap)
-    return osmos_fail(err, "recur: no drafter (its taps a layer's one visit; a looped core visits it T times)");
   Ds4RecurModel dm;
   ds4_recur_model(f->g, f->dec, &dm);
   const RecurBuild b = {(uint32_t)f->step, f->n_subs, f->max_tokens, (uint32_t)f->g->hc, f->ledger};
   if (!recur_make(o, &dm.m, &b, &f->recur, err))
     return false;
   const RecurSchedule *s = recur_schedule_of(f->recur);
+  /* a drafter's taps (DSpark's: layers 37-39, past R5-A's core [24, 36)) outside the core: their layer's one visit,
+     where the stock forward has it; a tap on a core layer refused by name (recur_taps_ok) */
+  if (s && f->n_tap && !recur_taps_ok(s, f->tapped, f->n_layers, err))
+    return fwd_recur_destroy(f), false;
   if (s)
   {
     f->n_visits = s->n_visits, f->n_rings = s->n_slots; /* a core layer's pass p >= 1 its own ring */
