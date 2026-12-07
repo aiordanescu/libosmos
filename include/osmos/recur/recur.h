@@ -76,10 +76,11 @@ recur_make
   before the family's experts, which take what is left) with its step buffers and schedule: *out the module. no
   adapter (o->path NULL, passes 0), or T = 1 (the adapter read and checked, then dropped): *out NULL, true - the family
   runs its stock forward, nothing of the module's launched. false with why for passes without a path, T past
-  RECUR_PASSES_MAX, omega not finite, an adapter refused, or GPU memory refused. alesha-v3's and Loop4-HC's bridges
-  run where their gates are zero on every pass (the references' short circuit: the entry the anchor, a mixer nothing),
-  their LoRAs where all zero (skipped) - others refused by name, not run by this build yet. LoopCD's RMS: a stream's
-  row (R5-A, per_stream) or a token's hc streams (alesha-v3's global).
+  RECUR_PASSES_MAX, omega not finite, an adapter refused, or GPU memory refused. alesha-v3's bridges run (its gated
+  entry and mixers, recur_v3_entry and recur_v3_mixer, a pass whose gates are all zero the references' short circuit:
+  the entry the anchor, a mixer nothing), its LoRAs where all zero (skipped, as Titus's); Loop4-HC's bridges where
+  their gates are zero; others refused by name, not run by this build yet, as is loop_cd_thinking with an omega.
+  LoopCD's RMS: a stream's row (R5-A, per_stream) or a token's hc streams (alesha-v3's global).
 
 recur_destroy
   the module and its GPU memory (the ledger's back). NULL is nothing to do.

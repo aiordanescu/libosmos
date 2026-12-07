@@ -3,7 +3,9 @@
 // sizes, a state saved and loaded, a mark, a rollback, a held two-turn conversation. the golden file was written by
 // the build before the q4x forward took the module: every line of it the same bits is "no behaviour change". its
 // lines are keyed ("<config> <workload>"): a config the file does not hold is checked for its properties alone.
-// OSMOS_RECUR_GOLDEN_WRITE=1 writes it (~/osmos-oracle/recur-q4x-golden/golden.txt, or OSMOS_RECUR_GOLDEN's dir).
+// OSMOS_RECUR_GOLDEN_WRITE=1 writes it (~/osmos-oracle/recur-q4x-golden/golden.txt, or OSMOS_RECUR_GOLDEN's dir);
+// OSMOS_RECUR_GOLDEN_WRITE=<name>.txt writes that file of the dir instead (the looped configs' bits, written once
+// they run, held by the builds after). every golden*.txt of the dir is read.
 // properties checked whatever the file says: a row's bits whatever it is batched with, a prompt's whatever its chunks,
 // a loaded state, a mark and a rollback continue as the sequence did; an adapter at T = 1 the stock bits and identity,
 // and "gate 0" - an adapter whose every bridge gate is zero (tools/convert/recur_zero_gates.py), each pass then the
@@ -15,6 +17,7 @@
 // to run (comma-separated names; default every one).
 #include <hip/hip_runtime.h>
 
+#include <dirent.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -62,6 +65,9 @@ const Cfg kCfgs[] = {
     {"z2", "@gen/titus-zero/ckpt_best_alesha_v3.safetensors", 2, 0, false, true},
     {"z3", "@gen/titus-zero/ckpt_best_alesha_v3.safetensors", 3, 0, false, true},
     {"lz3", "@gen/l4hc-zero/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors", 3, 0, false, true},
+    {"t2", "titus/ckpt_best_alesha_v3.safetensors", 2, 0, false, false},
+    {"t3", "titus/ckpt_best_alesha_v3.safetensors", 3, 0, false, false},
+    {"t3cd", "titus/ckpt_best_alesha_v3.safetensors", 3, 0.3f, true, false},  // (LoopCD per stream, ref first)
 };
 
 const char* kPrompts[kStreams] = {
@@ -176,8 +182,11 @@ int main() {
   const std::string adapters = rv ? rv : home + "/osmos-recur-adapters";
   const std::string gen = xv ? xv : home + "/osmos-oracle/recur-gen";
   const std::string gdir = gv ? gv : home + "/osmos-oracle/recur-q4x-golden";
-  const std::string golden = gdir + "/golden.txt";
-  const bool write = std::getenv("OSMOS_RECUR_GOLDEN_WRITE") != nullptr;
+  const char* wv = std::getenv("OSMOS_RECUR_GOLDEN_WRITE");
+  const bool write = wv != nullptr;
+  const size_t wn = wv ? std::strlen(wv) : 0;
+  const std::string wname = wn > 4 && !std::strcmp(wv + wn - 4, ".txt") ? wv : "golden.txt";
+  const std::string golden = gdir + "/" + (write ? wname : "golden.txt");
   int ndev = 0;
   if (access(model.c_str(), R_OK) || (!write && access(golden.c_str(), R_OK)) || hipGetDeviceCount(&ndev) != hipSuccess ||
       !ndev)
@@ -312,6 +321,8 @@ int main() {
     CHECK(f);
     for (auto& l : out) std::fprintf(f, "%s\n", l.c_str());
     std::fclose(f);
+    if (wname != "golden.txt")
+      return std::printf("[test_recur_q4x_golden] wrote %zu lines to %s\n", out.size(), golden.c_str()), 0;
     FILE* ids = std::fopen((gdir + "/prompts.txt").c_str(), "w");  // (the server-level checks' prompts)
     CHECK(ids);
     for (size_t i = 0; i <= prompts.size(); i++) {
@@ -326,15 +337,23 @@ int main() {
     std::fclose(ids);
     return std::printf("[test_recur_q4x_golden] wrote %zu lines to %s\n", out.size(), golden.c_str()), 0;
   }
-  FILE* f = std::fopen(golden.c_str(), "r");
-  CHECK(f);
-  std::map<std::string, std::string> want;
-  char buf[1 << 14];
-  while (std::fgets(buf, sizeof buf, f)) {
-    const std::string l(buf, std::strcspn(buf, "\n"));
-    want[key(l)] = l;
+  std::map<std::string, std::string> want;  // every golden*.txt's lines by key
+  DIR* dir = opendir(gdir.c_str());
+  CHECK(dir);
+  for (dirent* e; (e = readdir(dir));) {
+    const std::string n = e->d_name;
+    if (n.compare(0, 6, "golden") || n.size() < 10 || n.compare(n.size() - 4, 4, ".txt")) continue;
+    FILE* f = std::fopen((gdir + "/" + n).c_str(), "r");
+    CHECK(f);
+    char buf[1 << 14];
+    while (std::fgets(buf, sizeof buf, f)) {
+      const std::string l(buf, std::strcspn(buf, "\n"));
+      CHECK(!want.count(key(l)) || want[key(l)] == l);  // (a key in two files: the same line)
+      want[key(l)] = l;
+    }
+    std::fclose(f);
   }
-  std::fclose(f);
+  closedir(dir);
   size_t held = 0, fresh = 0;
   std::map<std::string, bool> seen;
   for (const std::string& l : out) {
