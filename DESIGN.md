@@ -8570,6 +8570,19 @@ alesha-v3 and Loop4-HC v3.0 for Qwen4-35B-A3B and Qwen3.8-Flash-Next). so a core
 onto it first and no bit of its output moved; the q4x family is the next (its own change). libosmos already runs a
 native looped model (Inkling-2-Mini, "0.12.0") with the same slot formula, so the shape is the tree's own.
 
+**the families and adapters on it** (each its own section below, in the order they landed):
+
+| model (family) | format | adapters | the installer's default | section |
+|---|---|---|---|---|
+| DeepSeek-V4.1-Flash-1017 (`deepseek41`) | R5-A | Jason Titus's v41-000060 (r5a-000300, r5a-000250) | T 2 | this one, and "R5-A on DeepSeek-V4.1-Flash-1017" |
+| Qwen4-35B-A3B (`qwen4exp`) | alesha-v3 | Jason Titus's `ckpt_best_alesha_v3`, xupremix's `ckpt_final` | Titus's, T 3 | "Qwen4-35B-A3B on recur" |
+| Qwen4-35B-A3B (`qwen4exp`) | Loop4-HC v3.0 | 0xBakeer's FP32 and BF16 exports | T 3, Uniform (`--recur-prompt-split`) | "Loop4-HC v3.0 on Qwen4-35B-A3B" |
+| Qwen3.8-Flash-Next (`qwen4exp`) | alesha-v3 | Jason Titus's merge `ckpt_final`, alesha-pro's `ckpt_final` | Titus's, T 2 | "Qwen3.8-Flash-Next on recur" |
+
+one loader a format, one schedule, one runtime: a format's bridges are kinds of the one spec (R5-A's entry, alesha-v3's
+gated entry and mixers, Loop4-HC's depth-attention entry and mixers over a history), and a family's forward calls the
+same hooks whichever it runs. at T = 1, or without an adapter, every family is its stock forward bit for bit.
+
 **the name**: `recur` ("recurrent-depth adapters"): `osmos.loop`, `x-osmos-loop` and `osmos_loop_stuck_total` are
 osmos-api's repetition detector, and "depth" is context depth everywhere here. user docs say "looped" beside it.
 
@@ -8578,12 +8591,12 @@ doing so, so nothing is re-exported: each format has a loader that fills one `Re
 trained for, its bridges (a kind, the layer it runs at, before or after it, its per-pass parts), its LoRAs (a layer, the
 family's site, rank, groups, scale, core or coda), LoopCD's defaults, the files its identity hashes - and everything
 after the loader sees the spec alone. the format is told by a fixed rule list (a directory with loop.json: R5-A; a
-safetensors checkpoint whose sidecar says `"version": 3`: alesha-v3, `"loop4-hc-..."`: Loop4-HC - both named and
-refused until their loaders land); anything else is refused with the rules in the error. **every key allowlisted**:
-each key of a format's files is used, checked against the model, or listed as informational with why it is safe to
-skip (R5-A's `entry`, `*_sha256`, `source`, `zero_gates`; adapter_config.json's trainer notes); any other is refused by
-name (`loop.json: zero_gate: not a key this build reads (format sushi-dsv41-loop-v1)`) - #93 read the keys it knew
-and ignored the rest. every tensor gets one role, every role is filled once, shapes come from the model's sites.
+safetensors checkpoint whose sidecar says `"version": 3`: alesha-v3, `"loop4-hc-..."`: Loop4-HC; #93's move read R5-A
+alone, the q4x change below added the other two); anything else is refused with the rules in the error. **every key
+allowlisted**: each key of a format's files is used, checked against the model, or listed as informational with why it
+is safe to skip (R5-A's `entry`, `*_sha256`, `source`, `zero_gates`; adapter_config.json's trainer notes); any other is
+refused by name (`loop.json: zero_gate: not a key this build reads (format sushi-dsv41-loop-v1)`) - #93 read the keys it
+knew and ignored the rest. every tensor gets one role, every role is filled once, shapes come from the model's sites.
 
 **the family's side** (`RecurModel`, `RecurSite`): the sites it can adapt under canonical names (DeepSeek's eight:
 `attn.q_a`, `attn.kv`, `attn.q_b`, `attn.o_a` in o_groups groups, `attn.o_b`, `shexp.gate`, `shexp.up`, `shexp.down`),
@@ -8655,11 +8668,10 @@ the reads alone would give 40/52 = 0.77x and 40/64 = 0.63x; the rest is the entr
 of the core's layers again (their membrane hits the same). #93 measured 12.4 at T = 2 against 19.6 stock on its own
 build and budget (0.63x); not the same run, so not compared further.
 
-**not in this change**: alesha-v3 and Loop4-HC (their loaders, kernels and the q4x family's hooks: slots for its
-DeltaNet states and paged KV slabs, fused rows, the GDN value-head order, Prompt-Split), per-request passes (needs row
-compaction and mode-tagged cache keys), a drafter beside an adapter, an installer-written `recur.json` naming the
-format (one format here: the rule list is enough), the membrane's "wanted again n_layers visits on" guess counted in
-visits.
+**not in #93's move** (alesha-v3 and Loop4-HC on the q4x family came after it: the sections below): per-request passes
+(needs row compaction and mode-tagged cache keys), a drafter beside a DeepSeek adapter, an installer-written
+`recur.json` naming the format (the rule list tells the three apart), the membrane's "wanted again n_layers visits on"
+guess counted in visits.
 
 #### Qwen4-35B-A3B on recur: alesha-v3, Jason Titus's adapter first (design, 2026-12-06)
 
@@ -8733,9 +8745,92 @@ and of a ~5K-token prompt read cold; UD-IQ4_XS, every expert resident):
 the visits alone would give 40/56 = 0.71x and 40/72 = 0.56x: the bridges (an entry and four mixers a pass, F32,
 fixed order) cost little past the core's layers run again. prompt reads scale the same way.
 
-**not in this change**: Loop4-HC's depth-attention bridges and Prompt-Split (M3), per-request passes, a DFlash2
-drafter or the NPU beside a looped core, LoopCD on thinking tokens alone (xupremix's `loop_cd_thinking`: refused with an
-omega).
+**not in this change**: per-request passes, a DFlash2 drafter or the NPU beside a looped core, LoopCD on thinking
+tokens alone (xupremix's `loop_cd_thinking`: refused with an omega). Loop4-HC's depth-attention bridges and
+Prompt-Split are the next section.
+
+#### Loop4-HC v3.0 on Qwen4-35B-A3B: depth attention and Prompt-Split (2026-12-06)
+
+0xBakeer's [Loop4-HC v3.0](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B) (Apache-2.0) loops Qwen4's
+layers 12-27 with bridges that attend over depth instead of a fixed gate: the **entry** before each extra pass p is
+attention over `[anchor, rms_match(s_0, anchor) .. s_{p-1}]` (the anchor and every earlier pass's core exit), each
+**mixer** after layers 15, 19, 23 and 27 attends over that layer's own outputs on the passes before. Query and keys
+are per-stream projections to 64 of the RMS-normalized candidates, plus a per-pass query offset and per-candidate
+biases; the attended state feeds a rank-128 low-rank delta, then a tanh-gated combine. No LoRA (the zero-LoRA export:
+every rank 0). Two exports, FP32 and BF16, 76 tensors each. The reference's loop is `vllm_loop4hc`'s
+`modeling_loop4hc_qwen4.py`; `tests/gpu/test_recur_hist_gpu` replays it on the host and holds the module to it.
+
+**the module's side**: the loader, the fold and the kernel (`fmt_l4hc.c`, `fold.c`, `kernels/recur_hc.hip`,
+`ref_hist.c`) came with the q4x formats; this adds what runs them. The schedule keeps each **history layer**'s output
+on passes 0 .. T - 2 (`RECUR_OUT_HIST`: a mixer's layer, and the core's last, whose outputs are the entry's
+candidates), after the layer's mixer. The runtime's depth-attention part (`src/recur/hip_recur_hist.c`) folds and
+uploads the bridges once per T (weights once, each pass's gates, query offset and candidate biases), and keeps each
+sub-batch's history: taps x (T - 1) rows a token beside the anchor - for Qwen4 at T = 3, 4 x 2 = 8 rows of 32 KiB a
+token. The bridges launch over at most `MM_MAX_TOKENS` rows at a time (a row's sums are its own), so their scratch is
+a matmul sub-batch's whatever the step's size. At Qwen4's 4,096-token step and T = 3, by the buffers' sizes: the bridges 64 MiB (the FP32 export's values, BF16's
+widened), the history 1 GiB, the bridges' scratch 273 MiB, the anchor 128 MiB (LoopCD's reference another 128) -
+about 1.5 GiB, counted by the build's ledger before the experts (`test_engine_ledger_gpu qwen4-iq4xs-recur-l4hc`: every byte
+counted and given back).
+
+**Prompt-Split**: the reference's second mode (`LOOP4HC_PROMPT_SPLIT=1`, "T_prompt = 1 -> T_gen = T"): a prefill
+row still runs every pass (its later passes' caches filled) but with the bridges off - its entry the anchor, its
+mixers nothing - and the coda reads its first pass's exit; a decode row is bridged. Here a prompt's rows are a read
+step's (`osmos_read`; the q4x forward's `reading`), a decode or a draft's verify is bridged. Under Prompt-Split the
+engine **reads apart** (`OsmosFamily.apart`), so osmos-serve keeps a conversation's state at its prompt's end and
+reads a turn's earlier answer again as the prompt's: the reference prefills a whole conversation with the bridges
+off, and so does this. A prompt row's later passes start from the anchor and read caches of prompt rows alone, so
+they repeat the first pass bit for bit, and its coda's input is pass 0's exit by the mask anyway (`RECUR_IN_SPLIT`,
+after LoopCD): a fresh prompt's last row - its first token's logits - is the stock model's bits, and so is every
+turn's through osmos-serve, which reads the conversation again from its prompt's end. A Prompt-Split build's
+identity is apart from its Uniform one (`recur_identity`), so states and slots do not cross modes. `osmos-serve
+--recur-prompt-split`, osmos.json's `"recur": {"prompt_split": true}`; refused by name for R5-A.
+
+The flags are per row (`RecurRows.prompt_row`): a sub-batch of prompt rows only launches no bridge (the copies the
+masks give), one of none launches them unmasked, a mixed one hands the kernels a flag a row. This engine's steps are
+whole: a read or a decode.
+
+**LoopCD-Hidden**: the reference's, per stream against pass 0's exit (`recur_cd` over rows of d, R5-A's kernel);
+LoopCD against the pass before the last is refused on Loop4-HC by name (the option's default is R5-A's), and the
+installer writes `"cd_ref": "first"` for it. The card's omega for reasoning is 0.15; the pack's default is off.
+
+**checks** (the Strix Halo box, Qwen4-35B-A3B UD-IQ4_XS):
+- `test_recur_hist_gpu`: the real adapter through `recur_make` on Qwen4's shape, its schedule run over a stand-in
+  forward (each layer one fmaf of h), against a host replay of `vllm_loop4hc`'s loop made of the C reference's ops -
+  bit for bit, T 2, 3 and 4, LoopCD off and on, Uniform and Prompt-Split with every, no and some rows a prompt's; a
+  prompt row the stock forward's bits, every other moved; each row alone the same; a 2,051-row step's rows the bits
+  of their own steps. A mutant runtime (a mixer reading the exits' history, not its own layer's) fails it.
+- `test_recur_bridges_gpu` (the kernels against the C reference and the reference modules): 62 cases, the real FP32
+  and BF16 exports' entry and mixers among them.
+- `test_recur_q4x_golden`: the golden file's lines the same bits (the stock forward, Titus at T = 1, the gate-0 Titus
+  and Loop4-HC copies at T = 2 and 3 - Loop4-HC's now through its real kernels with zero gates); Loop4-HC at T = 1
+  with Prompt-Split asked the stock bits and identity; at T = 3, Uniform and Prompt-Split, LoopCD off and 0.15: one,
+  four and eight streams the same bits, a 5,719-token prompt read in chunks of 4,096 and of 1,500 the same, a saved
+  and loaded state, a mark and a rollback continuing as the sequence did; Prompt-Split's every prompt's last row the
+  stock bits and first token, Uniform's moved; a config's saved state refused by the next config's engine, each a mode
+  apart.
+- osmos-serve (greedy; MTP inline): drafted == plain in both modes (the head drafting); one, four and eight lanes the
+  same ids; a turn taken back from its slot == the turn held in a lane, both modes; Prompt-Split: every prompt's first
+  token the stock one's, and a held second turn == the conversation read whole by a new server; with `--no-int8` the
+  engine reads apart under Prompt-Split alone (with the int8 decode on, every Qwen4 build does).
+- `make tests`, `make asan`, `make tsan` (57 each), `make api-test`, the installer's tests; every commit builds and
+  passes the host tests; `make gpu-tests`: 52 pass, 70 skip (their packs not on the box), 0 fail.
+
+**speed** (quick: osmos-serve greedy, one stream, no drafting, one process a config after a warm-up, 3 runs of 256
+decoded tokens and of a ~5K-token prompt read cold):
+
+| | decode tok/s (min .. max) | prompt tok/s (min .. max) | vs stock (decode, prompt) |
+|---|---|---|---|
+| stock | 54.1 (54.1 .. 54.1) | 1,732 (1,720 .. 1,732) | 1, 1 |
+| Uniform, T = 3 | 25.4 (25.4 .. 25.4) | 807 (807 .. 808) | 0.47x, 0.47x |
+| Prompt-Split, T = 3 | 25.4 (25.4 .. 25.4) | 966 (966 .. 966) | 0.47x, 0.56x |
+
+the layers' reads alone would give 40/72 = 0.56x; the rest is the bridges (at T = 3 a decode step runs ten depth
+attentions, each of a handful of blocks at one row: latency, not bandwidth) and the extra passes' states. A
+Prompt-Split prompt launches no bridge, so it reads ~1.2x Uniform's; its decode is Uniform's.
+
+**not in this change**: copying a prompt's first-pass states into its later passes' slots in place of running them
+(under Prompt-Split, read apart, they are the same bits: a prompt step could cost about a stock one); the depth
+attention's decode launches batched across bridges; per-request passes or mode; quality (the card's).
 
 #### Qwen3.8-Flash-Next on recur: alesha-pro's adapter and Jason Titus's merge of it (design, 2026-12-07)
 
@@ -8955,86 +9050,3 @@ pack) with an adapter; KL against T = 1; speed by the measuring protocol (decode
 0.63x); any eval past the prompts above. one prompt at temperature 0 (the essay) reasons without closing at T = 2 with
 r5a-000300 ("Final. Ok. Let's write." to the token limit); whether T = 1 does the same on it, and whether v41-000060
 does, is not checked. LoopCD applies to every row here; sushi applies it only to thinking requests.
-
-#### Loop4-HC v3.0 on Qwen4-35B-A3B: depth attention and Prompt-Split (2026-12-06)
-
-0xBakeer's [Loop4-HC v3.0](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B) (Apache-2.0) loops Qwen4's
-layers 12-27 with bridges that attend over depth instead of a fixed gate: the **entry** before each extra pass p is
-attention over `[anchor, rms_match(s_0, anchor) .. s_{p-1}]` (the anchor and every earlier pass's core exit), each
-**mixer** after layers 15, 19, 23 and 27 attends over that layer's own outputs on the passes before. Query and keys
-are per-stream projections to 64 of the RMS-normalized candidates, plus a per-pass query offset and per-candidate
-biases; the attended state feeds a rank-128 low-rank delta, then a tanh-gated combine. No LoRA (the zero-LoRA export:
-every rank 0). Two exports, FP32 and BF16, 76 tensors each. The reference's loop is `vllm_loop4hc`'s
-`modeling_loop4hc_qwen4.py`; `tests/gpu/test_recur_hist_gpu` replays it on the host and holds the module to it.
-
-**the module's side**: the loader, the fold and the kernel (`fmt_l4hc.c`, `fold.c`, `kernels/recur_hc.hip`,
-`ref_hist.c`) came with the q4x formats; this adds what runs them. The schedule keeps each **history layer**'s output
-on passes 0 .. T - 2 (`RECUR_OUT_HIST`: a mixer's layer, and the core's last, whose outputs are the entry's
-candidates), after the layer's mixer. The runtime's depth-attention part (`src/recur/hip_recur_hist.c`) folds and
-uploads the bridges once per T (weights once, each pass's gates, query offset and candidate biases), and keeps each
-sub-batch's history: taps x (T - 1) rows a token beside the anchor - for Qwen4 at T = 3, 4 x 2 = 8 rows of 32 KiB a
-token. The bridges launch over at most `MM_MAX_TOKENS` rows at a time (a row's sums are its own), so their scratch is
-a matmul sub-batch's whatever the step's size. At Qwen4's 4,096-token step and T = 3, by the buffers' sizes: the bridges 64 MiB (the FP32 export's values, BF16's
-widened), the history 1 GiB, the bridges' scratch 273 MiB, the anchor 128 MiB (LoopCD's reference another 128) -
-about 1.5 GiB, counted by the build's ledger before the experts (`test_engine_ledger_gpu qwen4-iq4xs-recur-l4hc`: every byte
-counted and given back).
-
-**Prompt-Split**: the reference's second mode (`LOOP4HC_PROMPT_SPLIT=1`, "T_prompt = 1 -> T_gen = T"): a prefill
-row still runs every pass (its later passes' caches filled) but with the bridges off - its entry the anchor, its
-mixers nothing - and the coda reads its first pass's exit; a decode row is bridged. Here a prompt's rows are a read
-step's (`osmos_read`; the q4x forward's `reading`), a decode or a draft's verify is bridged. Under Prompt-Split the
-engine **reads apart** (`OsmosFamily.apart`), so osmos-serve keeps a conversation's state at its prompt's end and
-reads a turn's earlier answer again as the prompt's: the reference prefills a whole conversation with the bridges
-off, and so does this. A prompt row's later passes start from the anchor and read caches of prompt rows alone, so
-they repeat the first pass bit for bit, and its coda's input is pass 0's exit by the mask anyway (`RECUR_IN_SPLIT`,
-after LoopCD): a fresh prompt's last row - its first token's logits - is the stock model's bits, and so is every
-turn's through osmos-serve, which reads the conversation again from its prompt's end. A Prompt-Split build's
-identity is apart from its Uniform one (`recur_identity`), so states and slots do not cross modes. `osmos-serve
---recur-prompt-split`, osmos.json's `"recur": {"prompt_split": true}`; refused by name for R5-A.
-
-The flags are per row (`RecurRows.prompt_row`): a sub-batch of prompt rows only launches no bridge (the copies the
-masks give), one of none launches them unmasked, a mixed one hands the kernels a flag a row. This engine's steps are
-whole: a read or a decode.
-
-**LoopCD-Hidden**: the reference's, per stream against pass 0's exit (`recur_cd` over rows of d, R5-A's kernel);
-LoopCD against the pass before the last is refused on Loop4-HC by name (the option's default is R5-A's), and the
-installer writes `"cd_ref": "first"` for it. The card's omega for reasoning is 0.15; the pack's default is off.
-
-**checks** (the Strix Halo box, Qwen4-35B-A3B UD-IQ4_XS):
-- `test_recur_hist_gpu`: the real adapter through `recur_make` on Qwen4's shape, its schedule run over a stand-in
-  forward (each layer one fmaf of h), against a host replay of `vllm_loop4hc`'s loop made of the C reference's ops -
-  bit for bit, T 2, 3 and 4, LoopCD off and on, Uniform and Prompt-Split with every, no and some rows a prompt's; a
-  prompt row the stock forward's bits, every other moved; each row alone the same; a 2,051-row step's rows the bits
-  of their own steps. A mutant runtime (a mixer reading the exits' history, not its own layer's) fails it.
-- `test_recur_bridges_gpu` (the kernels against the C reference and the reference modules): 62 cases, the real FP32
-  and BF16 exports' entry and mixers among them.
-- `test_recur_q4x_golden`: the golden file's lines the same bits (the stock forward, Titus at T = 1, the gate-0 Titus
-  and Loop4-HC copies at T = 2 and 3 - Loop4-HC's now through its real kernels with zero gates); Loop4-HC at T = 1
-  with Prompt-Split asked the stock bits and identity; at T = 3, Uniform and Prompt-Split, LoopCD off and 0.15: one,
-  four and eight streams the same bits, a 5,719-token prompt read in chunks of 4,096 and of 1,500 the same, a saved
-  and loaded state, a mark and a rollback continuing as the sequence did; Prompt-Split's every prompt's last row the
-  stock bits and first token, Uniform's moved; a config's saved state refused by the next config's engine, each a mode
-  apart.
-- osmos-serve (greedy; MTP inline): drafted == plain in both modes (the head drafting); one, four and eight lanes the
-  same ids; a turn taken back from its slot == the turn held in a lane, both modes; Prompt-Split: every prompt's first
-  token the stock one's, and a held second turn == the conversation read whole by a new server; with `--no-int8` the
-  engine reads apart under Prompt-Split alone (with the int8 decode on, every Qwen4 build does).
-- `make tests`, `make asan`, `make tsan` (57 each), `make api-test`, the installer's tests; every commit builds and
-  passes the host tests; `make gpu-tests`: 52 pass, 70 skip (their packs not on the box), 0 fail.
-
-**speed** (quick: osmos-serve greedy, one stream, no drafting, one process a config after a warm-up, 3 runs of 256
-decoded tokens and of a ~5K-token prompt read cold):
-
-| | decode tok/s (min .. max) | prompt tok/s (min .. max) | vs stock (decode, prompt) |
-|---|---|---|---|
-| stock | 54.1 (54.1 .. 54.1) | 1,732 (1,720 .. 1,732) | 1, 1 |
-| Uniform, T = 3 | 25.4 (25.4 .. 25.4) | 807 (807 .. 808) | 0.47x, 0.47x |
-| Prompt-Split, T = 3 | 25.4 (25.4 .. 25.4) | 966 (966 .. 966) | 0.47x, 0.56x |
-
-the layers' reads alone would give 40/72 = 0.56x; the rest is the bridges (at T = 3 a decode step runs ten depth
-attentions, each of a handful of blocks at one row: latency, not bandwidth) and the extra passes' states. A
-Prompt-Split prompt launches no bridge, so it reads ~1.2x Uniform's; its decode is Uniform's.
-
-**not in this change**: copying a prompt's first-pass states into its later passes' slots in place of running them
-(under Prompt-Split, read apart, they are the same bits: a prompt step could cost about a stock one); the depth
-attention's decode launches batched across bridges; per-request passes or mode; quality (the card's).
