@@ -5,7 +5,7 @@
 // before the module (#93's forward, rebased): every line here the same bits is "no behaviour change".
 // OSMOS_RECUR_GOLDEN_WRITE=1 writes it (~/osmos-oracle/recur-ds4-golden/golden.txt, or OSMOS_RECUR_GOLDEN's dir).
 // properties checked whatever the file says: T = 1 the stock bits and identity, a loaded state and a mark continue as
-// the sequence did, a drafter beside the loop refused by name. needs a gfx1151, the osmos-evo pack
+// the sequence did (DSpark beside the loop: test_recur_ds4_draft, against this file). needs a gfx1151, the osmos-evo pack
 // (~/Models/osmos/osmos-evo, or OSMOS_TEST_EVO: its first shard) and the adapter (OSMOS_TEST_RECUR_R5A, default
 // ~/Models/looped-dsv41/checkpoints/v41-000060); 77 without them.
 #include <hip/hip_runtime.h>
@@ -262,17 +262,6 @@ int main() {
     std::printf("  %s: %zu workloads, identity %016llx\n", g.name, runs.size(), (unsigned long long) id);
     for (auto& q : s) oseq_destroy(q);
     osmos_destroy(c.e);
-  }
-  // a drafter beside the loop: refused by name (the drafter's taps read a layer's one visit)
-  {
-    OsmosOptions o = {};
-    o.max_ctx = kCtx, o.max_tokens = kStep, o.budget = (uint64_t) (gib * (double) (1ull << 30));
-    const std::string dspark = model.substr(0, model.rfind('/')) + "/dspark";
-    o.drafter = dspark.c_str();
-    set_adapter(o, kCfgs[2], adapter.c_str());
-    Osmos* e = access((dspark + "/dspark.json").c_str(), R_OK) ? nullptr : osmos_create(m, &o, err);
-    CHECK(!e);
-    if (!access((dspark + "/dspark.json").c_str(), R_OK)) CHECK(std::strstr(err, "drafter"));
   }
   tokenizer_destroy(tok), gguf_destroy(gg), osmos_close(m);
   if (write) {
