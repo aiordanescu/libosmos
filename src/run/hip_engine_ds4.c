@@ -28,6 +28,7 @@ typedef struct Eng
   uint64_t *picks; /* or NULL: held while the forward is */
   Seq **seqs;      /* a batch's sequences, FORWARD_MAX_TOKENS of them */
   uint32_t rows;   /* the forward's logit_rows: a decode step's most tokens (the facts' round_tokens) */
+  uint32_t experts; /* a layer's routed experts (OsmosStats' keep_of) */
 } Eng;
 
 static void m_close(void *p)
@@ -124,6 +125,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              o->no_int8,
                              kv_tokens,
                              o->keep == OSMOS_KEEP_AUTO ? FORWARD_KEEP_AUTO : o->keep};
+  e->experts = (uint32_t)m->w->geo.n_experts;
   if (!(e->f = forward_create_with(m->w, &fo, err)))
     return e_destroy(e), NULL;
   e->d = forward_drafter(e->f); /* (borrowed: the forward's) */
@@ -136,7 +138,7 @@ static void e_stats(const void *p, OsmosStats *s)
 {
   const Forward *f = ((const Eng *)p)->f;
   s->budget = forward_budget(f), s->cpu_picks = forward_cpu_picks(f);
-  s->keep = forward_keep(f);
+  s->keep = forward_keep(f), s->keep_of = s->keep ? ((const Eng *)p)->experts : 0;
   forward_guesses(f, &s->streamed, &s->guessed, &s->guess_read);
   forward_waits(f, s->waits, s->wait_ns);
   s->draft_passes = ((const Eng *)p)->draft_passes;

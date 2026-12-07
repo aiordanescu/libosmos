@@ -88,7 +88,8 @@ typedef struct OsmosStats
   uint32_t kv_pages;             /* total physical pages in the shared KV pool */
   uint32_t kv_used;              /* currently allocated physical pages across all sequences */
   uint32_t kv_page_tokens;       /* tokens per KV page (KV_PAGE_TOKENS) */
-  uint32_t keep;                 /* the experts a layer kept (OsmosOptions' keep, as built): 0 where none are pruned */
+  uint32_t keep, keep_of;        /* the experts a layer kept (OsmosOptions' keep, as built) of a layer's: 0, 0 where
+                                    none are pruned */
 } OsmosStats;
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR]);

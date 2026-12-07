@@ -5,7 +5,7 @@
                      [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] [--no-guess]
                      [--stream-ngram] [--kv-q8] [--no-int8] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text>]
                      [--profile] [--rope-stages <from:factor,...>] [--npu <dir> [--npu-share S]] [--stats]
-                     [--no-fit-hint] [--draft-max N]
+                     [--no-fit-hint] [--draft-max N] [--keep N|auto]
                      [--no-slots | --slot-cap N --slot-dir <dir> --slot-gb GB --slot-min N --slot-ram-gb GB
                       --slot-days D] [--serve]
      osmos-serve --version
@@ -48,6 +48,9 @@
    conversations are kept (--no-slots: not): --slot-cap (4) in RAM, past it --slot-dir (<the model's folder>/slots)
    under --slot-gb (16), --slot-min (1024) tokens at least, RAM's room the available above --fill's (--slot-ram-gb
    lowers it; past it a state streams to the folder in pieces), --slot-days (7) - osmos.json's slots object.
+   --keep: a pruned build (OsmosOptions' keep: DeepSeek's, with --picks; the others refuse it) - each layer's N
+   most-picked experts the router's alone and the only ones read, or auto: the most the budget holds whole, never
+   under half a layer's (forward.h). the build's NOTE says how many a layer it kept. the default every expert.
    --stats: the forward's read counters on stderr at exit (the reads it waited on, their time; the guess's).
    --serve: maya's, taken and ignored. maya's penalty and thinking keys are refused, named */
 #define _GNU_SOURCE
@@ -74,6 +77,7 @@ static const char kUsage[] =
     "       [--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8]\n"
     "       [--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text|#id>]\n"
     "       [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F]\n"
+    "       [--keep N|auto]\n"
     "       [--no-slots | --slot-dir <dir> --slot-cap N --slot-gb GB --slot-ram-gb GB --slot-min N --slot-days D]\n"
     "       [--stats] [--serve] [--version] [--help]\n";
 
@@ -234,7 +238,8 @@ static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOption
   memcpy(&share_bits, &o->npu_share, sizeof share_bits);
   const uint64_t nums[] = {(uint64_t)lanes,     o->max_ctx,     o->max_tokens, o->fill,
                            o->kv_tokens,        o->kv_bytes,    share_bits,    (uint64_t)o->no_guess,
-                           (uint64_t)o->stream_ngram, (uint64_t)o->kv_q8, (uint64_t)o->profile, (uint64_t)o->no_int8};
+                           (uint64_t)o->stream_ngram, (uint64_t)o->kv_q8, (uint64_t)o->profile, (uint64_t)o->no_int8,
+                           o->keep};
   h = hint_mix(h, nums, sizeof nums);
   const char *slash = strrchr(files->model, '/');
   snprintf(sv->fit_hint, sizeof sv->fit_hint, "%.*s/.osmos-fit-%016llx", slash ? (int)(slash - files->model) : 1,
@@ -252,7 +257,7 @@ int main(int argc, char **argv)
   const char *npu_arg = NULL, *share_arg = NULL, *rope_stages = NULL;
   const char *draft_max_arg = NULL, *draft_cum_arg = NULL;
   const char *slot_dir = NULL, *slot_cap_arg = NULL, *slot_gb_arg = NULL, *slot_ram_arg = NULL, *slot_min_arg = NULL,
-             *slot_days_arg = NULL;
+             *slot_days_arg = NULL, *keep_arg = NULL;
   for (int i = 1; i < argc; i++)
   {
     const char *a = argv[i];
@@ -285,7 +290,8 @@ int main(int argc, char **argv)
              !strcmp(a, "--answer-after") || !strcmp(a, "--npu") || !strcmp(a, "--npu-share") ||
              !strcmp(a, "--rope-stages") || !strcmp(a, "--draft-max") || !strcmp(a, "--draft-cum") ||
              !strcmp(a, "--slot-dir") || !strcmp(a, "--slot-cap") || !strcmp(a, "--slot-gb") ||
-             !strcmp(a, "--slot-ram-gb") || !strcmp(a, "--slot-min") || !strcmp(a, "--slot-days"))
+             !strcmp(a, "--slot-ram-gb") || !strcmp(a, "--slot-min") || !strcmp(a, "--slot-days") ||
+             !strcmp(a, "--keep"))
     {
       if (i + 1 >= argc)
       {
@@ -320,6 +326,7 @@ int main(int argc, char **argv)
       else if (!strcmp(a, "--slot-ram-gb")) slot_ram_arg = v;
       else if (!strcmp(a, "--slot-min")) slot_min_arg = v;
       else if (!strcmp(a, "--slot-days")) slot_days_arg = v;
+      else if (!strcmp(a, "--keep")) keep_arg = v;
     }
     else
     {
@@ -350,6 +357,12 @@ int main(int argc, char **argv)
     return die("--draft-max takes a whole count of drafts, 0 (the drafter's block) .. OSMOS_MAX_BLOCK");
   if (!parse_num(draft_cum_arg, 0, 0, 1.0, &draft_cum))
     return die("--draft-cum takes a cumulative confidence floor in [0, 1] (0: engine default)");
+  uint32_t keep = 0; /* every expert */
+  if (keep_arg && !(strcmp(keep_arg, "auto") ? parse_u32(keep_arg, 0, 1, OSMOS_KEEP_AUTO - 1, &keep)
+                                             : (keep = OSMOS_KEEP_AUTO, true)))
+    return die("--keep takes a whole count of experts a layer, 1 or more, or auto");
+  if (keep && !picks)
+    return die("--keep needs --picks: the experts ranked by their picks (a pack's osmos-picks.bin)");
   sv.draft_max = (uint32_t)draft_max;
   sv.draft_cum = (float)draft_cum;
   double budget = 0; /* 0: sized to this GPU (build.c) */
@@ -415,7 +428,8 @@ int main(int argc, char **argv)
                           .rope_stages = rope_stages,
                           .no_int8 = no_int8,
                           .kv_tokens = kv_gb > 0 ? 0u : (kv_tok ? kv_tok : auto_kv),
-                          .kv_bytes = kv_gb > 0 ? (uint64_t)(kv_gb * (double)(1ull << 30)) : 0u};
+                          .kv_bytes = kv_gb > 0 ? (uint64_t)(kv_gb * (double)(1ull << 30)) : 0u,
+                          .keep = keep};
   if (!no_fit_hint)
     fit_hint_path(&sv, &files, &o, lanes);
   conv = calloc((size_t)lanes, sizeof *conv);
@@ -434,6 +448,9 @@ int main(int argc, char **argv)
   {
     OsmosStats kst;
     osmos_stats(sv.e, &kst);
+    if (kst.keep)
+      out("NOTE keep: %u of %u experts a layer (the rest never routed to, never read)%s\n", kst.keep, kst.keep_of,
+          sv.whole ? ", every kept one in memory" : "");
     if (kst.kv_pages)
       out("NOTE kv-pool: %u pages (%llu tokens, %.2f GiB; page=%u)\n", kst.kv_pages,
           (unsigned long long)kst.kv_pages * kst.kv_page_tokens, (double)kst.kv_bytes / (double)(1ull << 30),
