@@ -54,11 +54,12 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | **Ultra-fast tiny helper** | `osmos1.7b` (LFM3-1.7B) | 1.9 GB · 256K | `python3 tools/install/osmos_install.py osmos1.7b --serve` |
 
 <details>
-<summary>All 16 packs, overlays, and installer flags</summary>
+<summary>All 17 packs, overlays, and installer flags</summary>
 
 | Pack | Files | Context | Pick it for |
 | --- | --- | --- | --- |
 | `osmos-evo-1017` | 147 GB (UD-IQ1_M + 34 GB delta + 23 GB patch) + 203 GB Engram | 1M | **default DeepSeek**: halfway from IQ1_M to IQ2_XXS quality, faster than either |
+| `osmos-evo-1017-fast` | evo's files (nothing more to fetch) | 1M | evo **pruned at load** (`keep: 271` of 384, `v0.26.0`): wholly resident on 128 GB - prefill +10–20%, decode holds ~19 tok/s to 128K, 4×8 agents in 40% less wall time; agent-trace perplexity +1.4%, general knowledge weaker (wiki 3.37 vs 1.88) |
 | `ud-iq1_s` / `ud-iq1_m` / `ud-iq2_xxs` | 122 / 140 / 165 GB + 203 GB Engram | 1M | stock unsloth DeepSeek quants (speed -> closest to BF16) |
 | `qwen38-ud-iq3_xxs` | 84 GB + 3 GB MTP head | 512K | Qwen3.8, 100% resident in GPU memory (`qwen38-ud-q4_k_xl`: 111 GB, SSD n-gram) |
 | `qwen4-35b-a3b-fp8` | 39.8 GB (lossless `FP8_128` + verbatim BF16, inline MTP) + 41.0 GB BF16 Engram (SSD-streamed) | 1M | **lossless-weights Qwen4** (`rig`: `qwen4`): the official FP8 checkpoint's weights bit-for-bit + BF16 Engram, Wiki10K PPL 6.3784, 57.8 GiB resident @ 1M (51 GiB free) |
@@ -322,10 +323,27 @@ Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine er
 
 ---
 
+### 6. Pruning at load: `keep` (`v0.26.0`)
+
+`osmos-evo-1017-fast` is `osmos-evo-1017` with `keep: 271` - the same files, each layer's 271 most-used experts of 384, wholly resident. Both measured on `v0.26.0`, the same harness and calibration picks (DESIGN.md, "0.26.0"):
+
+| | `osmos-evo-1017` (streamed) | `osmos-evo-1017-fast` (`keep 271`) | ISTA GSQ-RCO Coder (192 of 384, 72 GB, PR #99) |
+| --- | --- | --- | --- |
+| Prefill 16K / 32K / 64K / 128K tok/s | 676 / 704 / 677 / 559 | **759 / 775 / 753 / 670** | 781 / 806 / 780 / 708 |
+| Plain decode at 16K → 128K tok/s | 17.3 → 8.9 | **19.4 → 19.0** | 21.1 → 20.3 |
+| `decode_bench` 32K plain S=1/2/4/8 | 17.1 / 27.2 / 42.1 / 48.0 | **19.7 / 32.9 / 51.3 / 66.5** | 21.2 / 34.5 / 51.9 / 70.2 |
+| `agent_bench` 4×8 wall | 552 s | **331 s** | 299 s |
+| Agent traces, perplexity (pooled) | **2.476** | 2.512 | 2.733 |
+| Wiki10K perplexity | **1.876** | 3.368 | 3.637 |
+| HumanEval-164, effort `low` | **159** | 157 | 155 |
+
+Every stream bit-exact across `S=1..8` and plain vs drafted at a given `keep`; `keep` off is bit-exact with `osmos-evo-1017`. The full model is a restart away: the same files stream unpruned. The coder's column was measured on PR #99's branch (`0.25.2` and its commits), the same harness.
+
 ## How it works
 
 - **Unified paged GPU KV cache (`v0.22.0`, `docs/unified-kv.md`):** all six model families (`ink2`, `q4x`, `lfm3`, `hy4`, `ds4`, `mc5`) and their full-context MTP/DFly2/DSpark drafters share one `KvPool` (`512`-token pages) sized to `max_context` by default (configurable via `--kv-tokens` / `--kv-gb` / `osmos.json`). Active lanes allocate pages on demand and return tail pages on rollback or O(1) lightweight `mark_load`. Under pool pressure, `osmos-serve` runs a 4-tier manager: (1) LRU `IDLE` eviction into `Slots`, (2) strict FIFO admission + prefill pacing, (3) lossless `READING` preemption, and (4) clean single-lane refusal (`ERR <rid> KV cache pool full`) keeping sibling streams bit-exact.
 - **Shared expert cache (the membrane):** dense weights stay in GPU memory while routed experts share one LRU cache auto-sized to available RAM (leaving 8 GiB free via `--fill`). Calibration preloads hot experts; misses stream via `O_DIRECT` into registered host memory scheduled by [libevt](https://github.com/mrsirg97-rgb/libevt), with separate prompt read pools so prefills never evict decode's hot experts.
+- **Pruning at load, opt-in (`keep`, `v0.26.0`):** `--keep N` (or a pack's `"keep": N`) keeps each MoE layer's N most-used experts (ranked by the pack's calibration picks) as the router's only choices and the only experts ever read. Pruned experts are never loaded or counted in memory, so a pruned model that fits runs wholly resident, from the same files that stream unpruned. A given N is one model on any machine. One engine-wide contract (`include/osmos/run/engine.h`); DeepSeek is its first implementation, and the other families refuse it until each has its router's mask and its own measurements.
 - **Bit-exact unified int8 decode (`kernels/q8.h`, `kernels/lane.h`):** every MoE family decodes routed experts at any batch size through one int8 `v_dot4` kernel with fixed-order scaling (identical bits on GPU and AVX-512 CPU lane). Dense matmuls run on matrix cores with f16 activations and F32 sums.
 - **Batched multi-lane serving & drafting:** `osmos-serve --parallel N` batches active lanes through paged `attn_core_run_many` and per-family multi-run kernels. Ink2, Hy4, DS4, and MiniCPM5 draft all active lanes in one batched pass (`oseq_draft_all`) with deterministic confidence-ranked draft allocation (`draft_rank_alloc`).
 - **Compact caches & exact rollback:** FP8/FP4 MLA caches (DeepSeek: ~0.9 KB/token), Q8_0 MLA (Hy4: ~11 KB/token), Q8_0 KV (Qwen: ~7.7 GiB/512K; Mini: ~17 GiB/1M), Q4_0 KV + LSA maps (`osmos1.7b`), with exact state rollback for rejected drafts (including DeltaNet recurrence and conv tails).

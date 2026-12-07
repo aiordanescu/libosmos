@@ -8561,3 +8561,97 @@ failed** (including new tests in `test_ops_rms_add_rms_gpu`, `test_route_tok_gpu
 **84/84** installer tests; all 7 live `osmos-serve` integration tests (`turn`, `parallel`, `kv_pool`, `sample` on
 `p8192.txt`, `answer`, `slot` + `--ram-gb 0` on `minicpm5`, plus `fill_test` on `osmos-evo-1017`); ASan+LSan+UBSan
 and TSan.
+
+### 0.26.0: keep - a pruned build, each layer's most-used experts (design + measured, 2026-12-07)
+
+the question came from a contributor's PR (#99): ISTA-DASLab's GSQ-RCO "Coder" - DeepSeek-V4.1-Flash-1017 pruned to
+192 of 384 experts a layer by their router-weighted calibration (RCO), IQ2_XXS, 72.1 GB, resident on this box. the
+review measured it beside osmos-evo-1017 (the same build, harness and tokens; HumanEval at effort low, the card's):
+
+| | coder (RCO, 192/384) | osmos-evo-1017 (384/384) |
+|---|---|---|
+| perplexity, wiki10k / the 4 agent traces pooled | 3.637 / 2.733 | **1.876 / 2.476** |
+| HumanEval-164, effort 50 / max | 155 / 144 | **159 / 149** |
+| GSM-100, max | 97 | **99** |
+| prefill tok/s, 16K / 32K / 64K (picks given) | **781 / 806 / 780** | 678 / 705 / 691 |
+| decode tok/s, plain | **21.1** | 17.4 |
+
+a pruned model trades general knowledge for residency; this one's speed is residency's (its decode reads ~2.06 GB
+of experts a token against evo's ~2.19 - the bytes nearly the same), and its code is not better than evo's. not
+shipped (the PR closed with these numbers). the operator's idea from it: prune at load, from the pack the user
+already has - a count of experts a layer, not a second download.
+
+**the prototype** (a local branch, never shipped): each layer's least-picked experts (osmos-picks.bin's 16K-token
+count) masked out of the router - their bias far below any score, so ops_router's top k (score + bias) never takes
+one and the k it takes renormalize as before - on osmos-evo-1017, the same tokens (kld, steps of 2,048):
+
+| keep a layer | agent traces, pooled ppl | wiki10k ppl | HumanEval, effort 50 |
+|---|---|---|---|
+| 384 (evo) | **2.476** | **1.876** | **159** |
+| 288 | 2.498 (+0.9%, NLL +0.0086 ± 0.0024) | 3.061 | 155 |
+| 192 | 2.766 | 5.530 | - |
+| 192, ranked across layers by raw count | 3.185 | 7.618 | - |
+
+288 a layer ties the coder on code (155 each; 5 items each the other missed), beats it on both texts, and costs evo
+~1% on agent work - general text pays most for the first cut (wiki +63% at 288). a cross-layer budget by raw counts
+is wrong: counts are not comparable across layers (the early layers kept 250-350, the late 51-108); a better score
+(router weight mass, measured loss) is later work. with the masked experts never read (the streaming membrane reads
+only what is picked), 288's prefill ran 759 / 783 / 759 / 685 tok/s at 16K-128K against evo's 678 / 705 / 691 / 622
+(same harness, picks given) - the coder's 781 / 806 / 780 / 708 within 3%.
+
+**the design**: one contract, every MoE family's (osmos/run/engine.h, "keep"), DeepSeek its first implementation;
+its shared half the membrane's (osmos/mem/experts.h, membrane.h):
+- experts_plan takes `live` (NULL: every unit): a dead unit never read and never counted - all, largest, a layer's
+  floor (its most live units) and the stream the live units' alone. the order's live units come first (refused
+  otherwise). so a pruned build whose live experts fit is whole: every live unit warm, the stream 3 units.
+- the membrane copies live: a dead unit warm refuses its create; score, guess and ahead pass it by; hold, begin and
+  wait refuse it with why (the router's mask broken: fail closed - the mask's mutation test fails on it); whole asks
+  only the live units.
+- experts_keep: each layer's keep most-picked - experts_order's per-layer rank, so its order's first layers x keep
+  units are the live ones.
+- DeepSeek (ForwardOptions' / OsmosOptions' keep; OSMOS_TAKES_KEEP - the other families refuse it, named, until each
+  has its router's mask and its own numbers): its live set made in fwd_experts, then each router's bias -INFINITY for
+  the dead (the guess's router reads the same bias). refused before anything is built: no picks, under the k a token
+  takes, past a layer's.
+- osmos-serve `--keep N` (in the fit hint; its NOTE says what was kept), osmos.json's `keep`, and the opt-in pack
+  `osmos-evo-1017-fast` (evo's every file, `keep: 271`). the existing packs unchanged.
+- an explicit count only. an auto (the most a budget holds whole) was built and taken out: the sizing had to be told a
+  pruned build would take more than it held (it stopped at the first that fit - 13.6 GiB left), and its count moved
+  with each start's room and flags (255 / 242 / 236 seen), so two starts of one pack answered apart - a count frozen in
+  the sizing hint fixed that, at the price of a model that depends on a file beside the weights. not earned by a
+  machine it could be measured on: a count is one model everywhere. 271 is what it found at the pack's 1M settings
+  here (1.50 GiB left).
+
+**verified**: `KEEP=288` through the membrane's live units (whole, 109 GiB auto) against the prototype's mask
+(streamed): every wiki10k row's dump the same bits, and the agent trace's; keep off against evo's own dump: the same
+bits. test_keep_gpu (UD-IQ1_M): 16 a layer whole at 24 GiB, no read waited, 126,720 picks on live experts and none on
+pruned ones; the bias unmasked: the membrane refuses the first pruned pick. test_experts_plan: a pruned plan is the
+plan of a model of the live units alone (240 plans); test_membrane: the dead never read, refused, whole without them.
+
+
+**the pack at 271** (0.26.0, performance, the same build, harness and picks; evo streamed beside it):
+
+| | osmos-evo-1017 | keep 271 |
+|---|---|---|
+| prefill 16K / 32K / 64K / 128K tok/s | 676 / 704 / 677 / 559 | 759 / 775 / 753 / 670 |
+| plain decode at 16K / 64K / 128K | 17.3 / 11.3 / 8.9 | 19.4 / 19.2 / 19.0 |
+| decode_bench 32K plain S=1/2/4/8 | 17.1 / 27.2 / 42.1 / 48.0 | 19.7 / 32.9 / 51.3 / 66.5 |
+| decode_bench 32K drafted S=1/2/4/8 | 25.8 / 36.1 / 44.9 / 45.7 | 23.3 / 47.5 / 52.0 / 66.7 |
+| agent_bench 4x8 wall | 552 s | 331 s |
+| agent traces pooled ppl | 2.476 | 2.512 (NLL +0.0143 ± 0.0027) |
+| wiki10k ppl | 1.876 | 3.368 |
+| HumanEval-164, effort 50 | 159 | 157 (4 evo alone solved, 2 it alone: within noise) |
+
+a single chat's prompt +10-20%; what residency buys is the rest - decode holding at depth (evo's misses grow with
+the context's), and four agents' different experts never read (wall -40%). decode itself is bandwidth's: a token
+still reads six of evo's experts, so no count doubles it. drafted S=1 (23.3 against 25.8) the one row behind - its
+acceptance not compared yet, not chased in this release. every decode_bench stream bit-exact across S and plain / drafted at the
+pinned count.
+
+**later**: an auto that fits smaller machines, once one can be measured (the case it is for: a 64-96 GB box, where evo
+streams most); picks a user records from their own sessions (forward_picks' counts, a picks file of their own: their
+work's experts kept) - opt-in and named, since the shipped picks are what make one N one model for everyone; the
+calibration (picks from the user's own sessions, or a broader mix - the wiki loss is where 288 pays);
+a cross-layer score (router mass or measured loss, not raw counts); the other families' router masks, each measured
+against its own bar; the README's `osmos-evo-1017` prefill row is a cold first request's (its footnote's steady state
+629-634 tok/s at 16K-64K), not this table's method.
