@@ -9,8 +9,8 @@
 //                  trace's assistant tokens alone; every row without it
 // prints the mean KL, its median and 99th percentile, the top-1 agreement and the perplexity over the scored rows;
 // the per-row dumps are tools/bench/kld_compare.py's (paired differences, splits by row).
-// environment: MODEL (a first shard), PICKS (forward_create_ranked's profile), OVERLAY (weights_create_with's); BIG,
-// FILL, NPU / NPU_SHARE where they are read.
+// environment: MODEL (a first shard), PICKS (forward_create_ranked's profile), OVERLAY (weights_create_with's), KEEP
+// (forward.h's keep: a count a layer or auto); BIG, FILL, NPU / NPU_SHARE where they are read.
 // build: hipcc -O2 -Iinclude --offload-arch=gfx1151 tools/bench/kld.hip -Llib -losmos_hip -losmos
 //        -lhsa-runtime64 -o bin/kld   (after `make lib/libosmos.a lib/libosmos_hip.a`)
 #include <hip/hip_runtime.h>
@@ -117,6 +117,8 @@ int main(int argc, char** argv) {
     std::fclose(pf);
     o.picks = picks.data();
   }
+  if (const char* kp = std::getenv("KEEP"))  // a pruned build (forward.h's keep): experts a layer, or auto; needs PICKS
+    o.keep = std::strcmp(kp, "auto") ? (uint32_t) std::strtoul(kp, nullptr, 10) : FORWARD_KEEP_AUTO;
   Forward* f = nullptr;
   if (auto_budget) {
     struct Ctx { const Weights* w; ForwardOptions o; Forward* f; } z = {w, o, nullptr};
@@ -147,6 +149,7 @@ int main(int argc, char** argv) {
     f = forward_create_with(w, &o, ferr);
     if (!f) std::fprintf(stderr, "forward_create_with: %s\n", ferr), std::_Exit(1);
   }
+  if (forward_keep(f)) std::fprintf(stderr, "keep: %u experts a layer\n", forward_keep(f));
   Seq* s = seq_create(f, ferr);
   CHECK(s);
   std::vector<Seq*> ss(big ? big : step, s);
