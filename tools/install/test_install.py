@@ -219,7 +219,7 @@ class Manifest(unittest.TestCase):
             self.assertEqual((g["picks"], g["overlay"]), (None, None))
             self.assertEqual((g["drafter"], g["npu"]), (["drafter-bin", "drafter-json"], "npu-ds"))
             self.assertEqual((g["rig"]["id"], g["rig"]["efforts"], g["rig"]["effort"], g["rig"]["aliases"]),
-                             (rid, ["low", "high", "max"], "max", [alias]))
+                             (rid, ["low", "high", "max"], "low", [alias]))  # low: budget 50, the card's (HE-164 155 vs 144 at max)
             self.assertEqual(g["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,
                                              "temperature": 1.0, "top_p": 1.0})
         self.assertNotIn("engram-iq4_nl", m["files"])  # one Engram for every DeepSeek pack: none of its own

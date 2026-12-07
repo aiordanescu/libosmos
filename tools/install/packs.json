@@ -498,7 +498,7 @@
       "shards": ["gsq-coder-1", "gsq-coder-2", "gsq-coder-3", "gsq-coder-4", "gsq-coder-5"], "gpu_gib": 23,
       "table": {"file": "engram-mxfp8", "slot": [6, 6]},
       "picks": null, "drafter": ["drafter-bin", "drafter-json"], "overlay": null, "npu": "npu-ds",
-      "rig": {"id": "deepseek-1017-coder", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
+      "rig": {"id": "deepseek-1017-coder", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "low",
               "aliases": ["ds-coder"]},
       "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
     },
@@ -507,7 +507,7 @@
       "shards": ["gsq-coder-unc-1", "gsq-coder-unc-2", "gsq-coder-unc-3", "gsq-coder-unc-4", "gsq-coder-unc-5"], "gpu_gib": 23,
       "table": {"file": "engram-mxfp8", "slot": [6, 6]},
       "picks": null, "drafter": ["drafter-bin", "drafter-json"], "overlay": null, "npu": "npu-ds",
-      "rig": {"id": "deepseek-1017-coder-uncensored", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
+      "rig": {"id": "deepseek-1017-coder-uncensored", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "low",
               "aliases": ["ds-coder-uncensored"]},
       "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
     },
