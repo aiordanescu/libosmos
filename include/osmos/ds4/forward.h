@@ -65,6 +65,7 @@ void forward_probe(Forward *f, OsmosProbe fn, void *arg);
 uint64_t forward_kv_bytes(const Forward *f);
 uint32_t forward_kv_pages(const Forward *f);
 uint32_t forward_kv_used(const Forward *f);
+const char *forward_recur_line(const Forward *f); /* the looped adapter's load line (recur_line), "" none */
 bool forward_kv_full(const Forward *f);
 void forward_kv_shuffle(Forward *f, uint64_t seed);
 
