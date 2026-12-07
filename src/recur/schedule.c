@@ -25,8 +25,21 @@ static int layer_of(int start, int end, int T, int v, int *pass)
   return start + again % core;
 }
 
-bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, bool cd_first, RecurSchedule *out,
-                    char err[OSMOS_ERR])
+bool recur_hist_layer(const RecurSpec *s, int l)
+{
+  if (!s || l < s->core_start || l >= s->core_end)
+    return false;
+  bool hist = false;
+  for (int b = 0; b < s->n_bridges; b++)
+    if (s->bridge[b].kind == RECUR_MIXER_HIST && s->bridge[b].layer == l)
+      return true;
+    else if (s->bridge[b].kind == RECUR_ENTRY_HIST)
+      hist = true;
+  return hist && l == s->core_end - 1; /* (the passes' exits: the entry's candidates) */
+}
+
+bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, bool cd_first, bool prompt_split,
+                    RecurSchedule *out, char err[OSMOS_ERR])
 {
   if (!s || !out)
     return osmos_fail(err, "recur: no adapter or no schedule");
@@ -53,6 +66,12 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
       (x->after ? after : before)[x->layer] = true;
     exits = exits || is_mixer || x->kind == RECUR_ENTRY_HIST; /* (their sources: an earlier pass's exit) */
   }
+  if (prompt_split && !s->prompt_split_ok)
+    return osmos_fail(err, "recur: Prompt-Split: not %s's (Loop4-HC's alone)",
+                      s->version[0] ? s->version : "this format");
+  if (prompt_split && end >= n_layers)
+    return osmos_fail(err, "recur: Prompt-Split with no coda after the core [%d, %d): its rows' exit read nowhere",
+                      start, end);
   const int cd_pass = cd_first ? 0 : t - 2;
   memset(out, 0, sizeof *out);
   out->n_layers = n_layers, out->T = t, out->core_start = start, out->core_end = end;
@@ -67,7 +86,7 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
     v->slot = (int16_t)(p ? n_layers + (p - 1) * core + (l - start) : l);
     v->core_step = (int16_t)(in_core ? l - start : -1);
     v->lora = (in_core && p > 0) || l >= end;
-    v->edge = l == end - 1;
+    v->edge = l == end - 1 || (in_core && p > 0 && after[l]); /* (a Loop4-HC mixer changes h past its layer) */
     if (l == start && p > 0 && entry)
       v->in |= RECUR_IN_ENTRY;
     if (in_core && p > 0 && before[l])
@@ -76,8 +95,12 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
       v->out |= RECUR_OUT_MIXER;
     if (l == end - 1 && p < t - 1 && exits)
       v->out |= RECUR_OUT_EXIT;
+    if (p <= t - 2 && recur_hist_layer(s, l))
+      v->out |= RECUR_OUT_HIST;
     if (l == end && omega != 0.0f)
       v->in |= RECUR_IN_CD;
+    if (l == end && prompt_split)
+      v->in |= RECUR_IN_SPLIT;
     if (l == start - 1)
       v->out |= RECUR_OUT_ANCHOR;
     if (l == end - 1 && omega != 0.0f && p == cd_pass)
