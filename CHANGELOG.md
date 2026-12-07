@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased: the recur module - recurrent-depth ("looped") adapters, DeepSeek-V4.1-Flash-1017's R5-A the first
+## Unreleased: the recur module - recurrent-depth ("looped") adapters on DeepSeek-V4.1-Flash-1017, Qwen4-35B-A3B and Qwen3.8-Flash-Next
 
 A core, opt-in module runs a recurrent-depth adapter on a stock model: the prelude once, the core T times (each pass
 after the first entered through a bridge, its layers adapted by LoRA, its own state slots), then the coda. One
@@ -11,18 +11,18 @@ its reference math [jasontitus/dsv41-loop-eval](https://github.com/jasontitus/ds
 family on it - #93's `--loop`, reworked into the module with no bit of its output moved. Without an adapter, and at
 `--recur-passes 1`, every launch is the stock forward's (DESIGN.md, "the recur module").
 
-- **Options:** `osmos-serve --recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]`;
-  osmos.json's `"recur": {"path", "passes", "cd", "cd_ref"}`, any other key refused. `OsmosOptions` `recur`,
-  `recur_passes`, `recur_cd`, `recur_cd_first` (`OSMOS_TAKES_RECUR`: DeepSeek-V4.1's family; the others refuse it by
-  name). osmos-api says what it runs: `GET /v1/models`' `osmos.recur` (`adapter`, `passes`) and `/metrics`'
+- **Options:** `osmos-serve --recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]
+  [--recur-prompt-split]`; osmos.json's `"recur": {"path", "passes", "cd", "cd_ref", "prompt_split"}`, any other key
+  refused. `OsmosOptions` `recur`, `recur_passes`, `recur_cd`, `recur_cd_first`, `recur_prompt_split`
+  (`OSMOS_TAKES_RECUR`: the DeepSeek-V4.1 and q4x families; the others refuse it by name). osmos-api says what it runs: `GET /v1/models`' `osmos.recur` (`adapter`, `passes`) and `/metrics`'
   `osmos_recur_info` (`osmos_loop_*` stays the repetition detector's).
 - **The module (`include/osmos/recur/`, `src/recur/`, `kernels/recur.hip`):** `spec.h` (`RecurSpec`, `RecurModel`,
   `RecurSite`), `schedule.h` (the visits and slots: n_layers + (T - 1) core, Inkling-2-Mini's formula), `recur.h` (the
   runtime and the hooks a family's forward calls: `recur_in`, `recur_out`, `recur_lora_on`, `recur_lora_at`,
   `recur_lora`, `recur_identity`), `osmos/gpu/recur_ops.h` (`recur_lora_add`, `recur_lora_add_cap`, `recur_entry_r5a`,
   `recur_cd`: #93's kernels renamed, with 0-ULP bit-exact decode split-parts and prefill LDS/register token tiling) and
-  `ref.h` (each op on the CPU in its kernel's summation order). The bridge kinds of alesha-v3 and Loop4-HC are named;
-  this release reads R5-A's format alone and refuses the others by name.
+  `ref.h` (each op on the CPU in its kernel's summation order). Three formats, each read by its own loader into the one
+  spec: R5-A (DeepSeek), alesha-v3 and Loop4-HC v3.0 (the q4x family's two models), the entries below.
 - **The R5-A loader (`src/recur/fmt_r5a.c`, `fmt_r5a_map.c`):** #93's `sushi-dsv41-loop-v1` reader writing the spec,
   stricter: every key of loop.json, `adapters.*` and each `adapter_config.json` is used, checked or listed as
   informational, any other refused by name. Every tensor one role (488 of 488 on the r5a checkpoints, 428 of 428 on
