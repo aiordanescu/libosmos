@@ -52,7 +52,7 @@ family on it - #93's `--loop`, reworked into the module with no bit of its outpu
   state, QSA ring and paged KV slabs (under the sequence's one page table), a state's and a mark's parts over every
   slot, the identity the module's. alesha-v3's gated entry and mixers (`kernels/recur_v3.hip`, F32, no BLAS, the C
   reference's bits) and its LoRAs on the 13 sites (`lin.*`, `attn.*`, `moe.router`, `shexp.*`) run in the forward;
-  Loop4-HC's bridges are read but run only with their gates zero (M3). `osmos_install.py qwen4-35b-a3b-q4 --recur
+  Loop4-HC's run as well (the next entry). `osmos_install.py qwen4-35b-a3b-q4 --recur
   [titus|xupremix]` fetches Titus's `ckpt_best_alesha_v3` (~105 MB, the default: T 3) or xupremix's `ckpt_final`
   (~219 MB: T 2), pinned in `packs.json`'s `recur.alesha-v3-qwen4`. Refused by name: a DFlash2 drafter or the NPU
   beside a looped core, `loop_cd_thinking` with an omega; the inline MTP head drafts as before. Tests:
@@ -61,6 +61,21 @@ family on it - #93's `--loop`, reworked into the module with no bit of its outpu
   the q4x forward took the module: stock and T 1 the same bits; gate 0 - every bridge gate zero - at T 2 and 3 the
   stock bits; looped configs' 1, 4 and 8 streams, chunked prompts, saved states, marks and rollbacks bit-same),
   `test_engine_ledger_gpu qwen4-iq4xs-recur`.
+- **Loop4-HC v3.0 on Qwen4-35B-A3B** (0xBakeer's adapter,
+  [Loop4-HC-v3.0-Qwen4-35B-A3B](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B), Apache-2.0): its
+  depth-attention bridges run (`src/recur/hip_recur_hist.c`: the entry over the anchor and the passes' exits, the
+  mixers after layers 15, 19, 23, 27 over their own earlier outputs, each sub-batch's history), both of the
+  reference's modes - Uniform and `--recur-prompt-split` (osmos.json `"prompt_split": true`: a prompt read with every
+  pass's bridges off, its first token the stock model's, the answer bridged; the engine then reads apart; a mode's
+  states and slots not the other's) - and its LoopCD-Hidden (per stream against pass 0's exit; the pass before the
+  last refused on it by name). `osmos_install.py qwen4-35b-a3b-q4 --recur loop4hc|loop4hc-bf16 [--recur-prompt-split]`
+  (pinned at the Hub commit 4799cbc; T 3, LoopCD off; alesha-v3's Titus stays the packs' default). `GET /v1/models`'
+  `osmos.recur.prompt_split`, `/metrics`' `osmos_recur_info{mode}`. Tests: `test_recur_schedule` (56,239
+  depth-attention schedules), `test_recur_hist_gpu` (the runtime against a host replay of the reference's loop, bit
+  for bit), `test_recur_q4x_golden`'s Loop4-HC configs, `test_engine_ledger_gpu` (`qwen4-iq4xs-recur-l4hc`),
+  `tests/api` (`RecurPromptSplit`), `test_install.py` (`RecurLoop4HC`). Quick speed (osmos-serve, one stream,
+  UD-IQ4_XS): stock 54.1 decode / 1,732 prompt tok/s; T 3 Uniform 25.4 / 807, Prompt-Split 25.4 / 966 (DESIGN.md,
+  "Loop4-HC v3.0 on Qwen4-35B-A3B").
 
 ## [0.25.2]: Full-stack `minicpm5` optimization (+16–26% prefill, 254.6 tok/s S=8 drafted, 101.7 s 4×8 agents)
 
