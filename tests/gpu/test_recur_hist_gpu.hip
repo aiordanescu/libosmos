@@ -3,7 +3,7 @@
 // its schedule over a stand-in forward (each layer a fixed fmaf of h, the same on every pass), against a host replay
 // of the reference's loop (vllm_loop4hc's modeling_loop4hc_qwen4.py: the entry over the anchor and the passes' exits,
 // each mixer over its layer's earlier outputs, LoopCD, Prompt-Split's masks) made of the CPU reference's ops
-// (osmos/recur/ref.h) - bit for bit. T 2, 3 and 4; LoopCD off, first and prev; Uniform and Prompt-Split with every
+// (osmos/recur/ref.h) - bit for bit. T 2, 3 and 4; LoopCD off and on (its reference the first pass's exit); Uniform and Prompt-Split with every
 // row a prompt's, none and some, a prompt row's bits the stock forward's and every other row moved. then: a row's bits the same alone and in a step past MM_MAX_TOKENS rows (the
 // bridges' launches in pieces); the identity apart by mode and T, the same made twice; T 1 the stock forward.
 // skipped (77) without a GPU or the adapter (OSMOS_TEST_RECUR, else ~/osmos-recur-adapters: loop4hc/)
@@ -211,14 +211,13 @@ int main()
   for (uint32_t T = 2; T <= 4; T++)
     one(a, T, 0.0f, true, false, nullptr, "");
   one(a, 3, 0.15f, true, false, nullptr, "");
-  one(a, 3, 0.15f, false, false, nullptr, "");
   one(a, 3, 0.0f, true, false, some, "(flags unread)");
   for (uint32_t T = 2; T <= 4; T += 2)
     one(a, T, 0.0f, true, true, some, "some rows");
   one(a, 3, 0.0f, true, true, none, "no row");
   one(a, 3, 0.0f, true, true, all, "every row");
   one(a, 3, 0.15f, true, true, some, "some rows");
-  one(a, 3, 0.15f, false, true, all, "every row");
+  one(a, 3, 0.15f, true, true, all, "every row");
   // a step past MM_MAX_TOKENS rows: the bridges' launches in pieces, each row's bits its own
   {
     const uint32_t n = MM_MAX_TOKENS + 3, tail = 6;
@@ -248,7 +247,11 @@ int main()
     const RecurBuild b = {4, 1, 4, 0, nullptr};
     Recur *one_pass = nullptr;
     RC_CHECK(recur_make(&o, &qm.m, &b, &one_pass, err) && !one_pass);
-    printf("  identity: Uniform and Prompt-Split apart, T 2 and 3 apart, one config the same twice; T 1: no module\n");
+    // LoopCD against the pass before the last: refused (the reference's reads the first pass's exit)
+    const RecurOptions prev = {path, 3, 0.15f, false, false};
+    RC_CHECK(!recur_make(&prev, &qm.m, &b, &one_pass, err) && strstr(err, "first pass's exit"));
+    printf("  identity: Uniform and Prompt-Split apart, T 2 and 3 apart, one config the same twice; T 1: no module;\n"
+           "  LoopCD against the pass before the last refused (the reference's reads the first's)\n");
   }
   recur_spec_close(a);
   printf("[test_recur_hist_gpu] ok\n");
