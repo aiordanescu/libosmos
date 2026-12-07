@@ -39,10 +39,11 @@
    --draft-max: a lane's most drafts a round (0, the default: its drafter's block) - the verify's rows a lane; the
    drafter's block drafted whole either way, the answer's bits the same.
    --recur, --recur-passes: a recurrent-depth ("looped") adapter (the recur module: an R5-A directory such as a
-   Looped-DeepSeek-V4.1-Flash checkpoint) and the core's passes T (1 .. 8; 1: the stock model's bits, the adapter
-   checked) - together; --recur-cd: LoopCD-Hidden's omega (0, the default: off), --recur-cd-ref its reference, prev
-   (s_{T-2}, the default) or first (s_0). OsmosOptions' recur: DeepSeek-V4.1's family takes it, the others refuse it
-   (DESIGN.md, "the recur module").
+   Looped-DeepSeek-V4.1-Flash checkpoint, or an alesha-v3 checkpoint's .safetensors such as Looped-Qwen4-35B-A3B's,
+   its sidecar .json beside it) and the core's passes T (1 .. 8; 1: the stock model's bits, the adapter checked) -
+   together; --recur-cd: LoopCD-Hidden's omega (0, the default: off), --recur-cd-ref its reference, prev (s_{T-2},
+   the default) or first (s_0). OsmosOptions' recur: DeepSeek-V4.1's family and Qwen4's / Qwen3.8's take it, the
+   others refuse it (DESIGN.md, "the recur module").
    --budget: GiB of experts and dense weights in GPU memory, or auto (the default): sized to this GPU (build.c).
    --fill: GiB of the system's RAM kept free - 8 by default (FIT_RAM_FREE: room for an editor, a browser, language
    servers and the agent harness beside the model), 0 or more: auto's sizing fills past it, and saved conversations'

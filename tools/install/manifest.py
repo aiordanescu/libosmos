@@ -18,9 +18,10 @@ path, bytes and sha256 (its result's, pinned as a download's is), no repo nor re
 (tools/convert/gguf_assemble.py): base (a set's shards, in order), delta (gguf_delta.py's file, or a list of its parts), shard (which of the
 base's this file is, from 1) - every file of one base and delta made at once, each checked against its own sha256.
 
-recur (optional): {an adapter's id: {title, format (RECUR_FORMATS: r5a, an R5-A directory), since (the osmos release
-that runs it), default (a checkpoint's id), checkpoints: {id: {root (the repo folder it is under, ending /), files (file
-ids: r5a's loop.json, entry, core/ and coda/ - laid out under root), passes, cd (LoopCD's omega; 0 off), note}}}} - a
+recur (optional): {an adapter's id: {title, format (RECUR_FORMATS: r5a, an R5-A directory; alesha-v3, a checkpoint
+and its sidecar), since (the osmos release that runs it), default (a checkpoint's id), checkpoints: {id: {root (the repo
+folder it is under, ending /, or "" for the repo's top), files (file ids: r5a's loop.json, entry, core/ and coda/;
+alesha-v3's <name>.safetensors and <name>.json - laid out under root), passes, cd (LoopCD's omega; 0 off), note}}}} - a
 looped adapter of a pack's model (the recur module: osmos-serve --recur); a pack's recur: an adapter's id, opt-in (the
 installer's --recur)."""
 import json
@@ -124,7 +125,7 @@ def _derived(m, fid, f):
 
 
 RECUR_PASSES = (1, 8)  # osmos-serve's --recur-passes (1: the stock model's bits)
-RECUR_FORMATS = ("r5a",)  # the formats this build's loader reads (osmos/recur/spec.h): R5-A's directories
+RECUR_FORMATS = ("r5a", "alesha-v3")  # the formats this build's loader reads (osmos/recur/spec.h) and lays out
 
 
 def _recur(m):
@@ -142,8 +143,8 @@ def _recur(m):
             raise ManifestError(f"recur {lid}: default {l.get('default')!r} is not one of its checkpoints")
         for cid, c in l["checkpoints"].items():
             root, files = c.get("root"), c.get("files")
-            if not (isinstance(root, str) and root.endswith("/")):
-                raise ManifestError(f"recur {lid} {cid}: root is not a folder (ending /)")
+            if not (isinstance(root, str) and (root == "" or root.endswith("/"))):
+                raise ManifestError(f"recur {lid} {cid}: root is not a folder (ending /, or \"\" for the repo's top)")
             if not (isinstance(files, list) and files):
                 raise ManifestError(f"recur {lid} {cid}: no files")
             for fid in files:
@@ -152,12 +153,27 @@ def _recur(m):
                     raise ManifestError(f"recur {lid} {cid}: {fid!r} is not a published file of the manifest")
                 if not f["path"].startswith(root) or len(f["path"]) == len(root):
                     raise ManifestError(f"recur {lid} {cid}: {fid} ({f['path']}) is not under {root}")
-            if root + "loop.json" not in [m["files"][fid]["path"] for fid in files]:
+            paths = [m["files"][fid]["path"] for fid in files]
+            if l["format"] == "r5a" and root + "loop.json" not in paths:
                 raise ManifestError(f"recur {lid} {cid}: no loop.json among its files (an R5-A directory's)")
+            if l["format"] == "alesha-v3" and recur_checkpoint(l, c, m) is None:
+                raise ManifestError(f"recur {lid} {cid}: not one .safetensors and its .json beside it (alesha-v3's)")
             if not (type(c.get("passes")) is int and RECUR_PASSES[0] <= c["passes"] <= RECUR_PASSES[1]):
                 raise ManifestError(f"recur {lid} {cid}: passes {c.get('passes')!r}: {RECUR_PASSES[0]} .. {RECUR_PASSES[1]}")
             if not (isinstance(c.get("cd"), (int, float)) and not isinstance(c["cd"], bool) and abs(c["cd"]) < 1e6):
                 raise ManifestError(f"recur {lid} {cid}: cd is not a number (LoopCD's omega; 0 off)")
+
+
+def recur_checkpoint(adapter, c, m):
+    """an alesha-v3 checkpoint's .safetensors, its path under its root: the one of its files, with its sidecar (the
+    stem's .json) beside it and nothing else - else None. an R5-A directory: "" (its root itself)"""
+    if adapter["format"] == "r5a":
+        return ""
+    rel = [m["files"][fid]["path"][len(c["root"]):] for fid in c["files"]]
+    st = [p for p in rel if p.endswith(".safetensors")]
+    if len(rel) != 2 or len(st) != 1 or st[0][: -len(".safetensors")] + ".json" not in rel:
+        return None
+    return st[0]
 
 
 def recur_choice(m, pack, want):
