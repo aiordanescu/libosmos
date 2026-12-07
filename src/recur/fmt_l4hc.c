@@ -198,7 +198,8 @@ bool recur_l4hc_read(RecurSpec *s, const RecurModel *m, const char *st_path, cha
     return osmos_fail(err, "%s: a file name past %d bytes", st_path, RECUR_NAME_MAX - 1);
   s->format = RECUR_FMT_L4HC, s->tag = L4HC_TAG, s->n_ident = 2;
   snprintf(s->version, sizeof s->version, L4HC_VERSION);
-  snprintf(s->ident[0], RECUR_NAME_MAX, "%s", name), snprintf(s->ident[1], RECUR_NAME_MAX, "%s", side);
+  snprintf(s->ident[0], RECUR_NAME_MAX, "%.*s", RECUR_NAME_MAX - 1, name); /* (both checked to fit, above) */
+  snprintf(s->ident[1], RECUR_NAME_MAX, "%.*s", RECUR_NAME_MAX - 1, side);
   const Gguf *f = s->file[0];
   int claimed = 0;
   ok = bridge(s, &c, true, s->core_start, &claimed, file, err);
