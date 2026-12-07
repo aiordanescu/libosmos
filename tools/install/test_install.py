@@ -689,6 +689,28 @@ class Recur(unittest.TestCase):
             self.assertEqual(m["packs"][pid]["recur"], ["alesha-v3-qwen4", "loop4hc"], pid)
             self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
 
+    def test_real_qwen38(self):
+        """Qwen3.8-Flash-Next's alesha-v3 adapters: Jason Titus's merged one (the default, T 2) and alesha-pro's (T 2),
+        each a checkpoint and its sidecar at its repo's top, pinned; both Qwen3.8 packs name them"""
+        m = manifest.load(REAL)
+        v3 = m["recur"]["alesha-v3-qwen38"]
+        self.assertEqual((v3["format"], v3["default"], sorted(v3["checkpoints"])), ("alesha-v3", "titus", ["alesha", "titus"]))
+        for ck, (repo, rev) in {
+                "titus": ("sliderforthewin/Looped-Qwen3.8-Flash-Next", "a54edcdd16e8336bb41bb128c9a1451f8b56bc1b"),
+                "alesha": ("alesha-pro/Looped-Qwen3.8-Flash-Next", "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec")}.items():
+            c = v3["checkpoints"][ck]
+            self.assertEqual((c["root"], c["passes"], c["cd"]), ("", 2, 0), ck)
+            self.assertEqual([m["files"][f]["path"] for f in c["files"]], ["ckpt_final.safetensors", "ckpt_final.json"], ck)
+            self.assertEqual({(m["files"][f]["repo"], m["files"][f]["revision"]) for f in c["files"]}, {(repo, rev)}, ck)
+            self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, 280, ck)
+            self.assertTrue(all(len(m["files"][f]["sha256"]) == 64 for f in c["files"]), ck)
+            self.assertEqual(manifest.recur_checkpoint(v3, c, m), "ckpt_final.safetensors", ck)
+        for pid in ("qwen38-ud-iq3_xxs", "qwen38-ud-q4_k_xl"):
+            self.assertEqual(m["packs"][pid]["recur"], "alesha-v3-qwen38", pid)
+            self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
+            self.assertEqual(osmos_install.needed(m, [pid], False, recur={"checkpoint": "alesha"})[-2:],
+                             v3["checkpoints"]["alesha"]["files"])
+
     def test_v3_laid_out(self):
         """an alesha-v3 checkpoint laid out as its two files under <pack>/recur/, osmos.json's recur path the
         .safetensors (the loader tells the format by its sidecar); a checkpoint without its sidecar refused"""
