@@ -869,7 +869,8 @@ class RecurLoop4HC(unittest.TestCase):
                          ("loop4hc", "loop4hc", ["loop4hc", "loop4hc-bf16"]))
         for ck, kind, mb in (("loop4hc", "fp32", 69), ("loop4hc-bf16", "bf16", 34)):  # (the card's: 69.64, 34.82 MB)
             c = l["checkpoints"][ck]
-            self.assertEqual((c["root"], c["passes"], c["cd"], c.get("prompt_split", False)), ("", 3, 0, False), ck)
+            self.assertEqual((c["root"], c["passes"], c["cd"], c["cd_ref"], c.get("prompt_split", False)),
+                             ("", 3, 0, "first", False), ck)
             self.assertEqual([m["files"][f]["path"] for f in c["files"]],
                              [self.STEM + kind + ".safetensors", self.STEM + kind + ".json"])
             self.assertEqual(manifest.recur_checkpoint(l, c, m), self.STEM + kind + ".safetensors")
@@ -903,7 +904,7 @@ class RecurLoop4HC(unittest.TestCase):
                 put(p, (ck + ext).encode())
                 files[ck + ext] = dict(entry(p), path=self.STEM + ck + ext)
                 ids.append(ck + ext)
-            cks[ck] = {"root": "", "passes": 3, "cd": 0, "files": ids}
+            cks[ck] = {"root": "", "passes": 3, "cd": 0, "cd_ref": "first", "files": ids}
         m = {"version": 1, "rig": RIG_PIN, "files": files,
              "recur": {"h": {"title": "t", "format": "loop4hc", "since": "999.0.0", "default": "fp32", "checkpoints": cks}},
              "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [], "overlay": None,
@@ -916,13 +917,13 @@ class RecurLoop4HC(unittest.TestCase):
             pack = os.path.join(models, "p")
             out = layout.lay(m, "p", models, [have], False, False, None, recur={})
             st = os.path.join(pack, "recur", self.STEM + "fp32.safetensors")
-            self.assertEqual(layout.read_config(out)["recur"], {"path": st, "passes": 3, "cd": 0})
+            self.assertEqual(layout.read_config(out)["recur"], {"path": st, "passes": 3, "cd": 0, "cd_ref": "first"})
             self.assertEqual(open(st[:-len(".safetensors")] + ".json", "rb").read(), b"fp32.json")  # (its sidecar beside it)
             out = layout.lay(m, "p", models, [have], False, False, None,
                              recur={"checkpoint": "bf16", "prompt_split": True, "cd": 0.15})
             self.assertEqual(layout.read_config(out)["recur"],
                              {"path": os.path.join(pack, "recur", self.STEM + "bf16.safetensors"), "passes": 3, "cd": 0.15,
-                              "prompt_split": True})
+                              "cd_ref": "first", "prompt_split": True})
 
     def test_asked(self):
         with tempfile.TemporaryDirectory() as d:
@@ -943,6 +944,7 @@ class RecurLoop4HC(unittest.TestCase):
                               (lambda x: x["packs"]["p"].update(recur=[]), "a list of them"),
                               (lambda x: x["packs"]["p"].update(recur=["h", 7]), "a list of them"),
                               (lambda x: x["recur"]["h"]["checkpoints"]["fp32"].update(prompt_split="yes"), "true or false"),
+                              (lambda x: x["recur"]["h"]["checkpoints"]["fp32"].update(cd_ref="last"), "prev or first"),
                               (lambda x: x["recur"]["h"]["checkpoints"]["fp32"].update(root="x"), "root")):
                 bad = json.loads(json.dumps(m))
                 edit(bad)

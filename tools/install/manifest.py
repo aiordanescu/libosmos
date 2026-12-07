@@ -22,7 +22,8 @@ recur (optional): {an adapter's id: {title, format (RECUR_FORMATS: r5a, an R5-A 
 checkpoint and its sidecar), since (the osmos release that runs it), default (a checkpoint's id), checkpoints: {id:
 {root (the repo folder it is under, ending /, or "" for the repo's top), files (file ids: r5a's loop.json, entry, core/
 and coda/; alesha-v3's and loop4hc's <name>.safetensors and <name>.json - laid out under root), passes, cd (LoopCD's
-omega; 0 off), prompt_split (optional, loop4hc's: Prompt-Split on), note}}}} - a looped adapter of a pack's model (the
+omega; 0 off), cd_ref (optional, "prev" or "first": LoopCD's reference where the adapter fixes it - Loop4-HC's the
+first pass's exit), prompt_split (optional, loop4hc's: Prompt-Split on), note}}}} - a looped adapter of a pack's model (the
 recur module: osmos-serve --recur); a pack's recur: an adapter's id, or a list of them (the first's default the pack's;
 their checkpoints' ids apart), opt-in (the installer's --recur)."""
 import json
@@ -170,6 +171,8 @@ def _recur(m):
                 raise ManifestError(f"recur {lid} {cid}: passes {c.get('passes')!r}: {RECUR_PASSES[0]} .. {RECUR_PASSES[1]}")
             if not (isinstance(c.get("cd"), (int, float)) and not isinstance(c["cd"], bool) and abs(c["cd"]) < 1e6):
                 raise ManifestError(f"recur {lid} {cid}: cd is not a number (LoopCD's omega; 0 off)")
+            if c.get("cd_ref", "prev") not in ("prev", "first"):
+                raise ManifestError(f"recur {lid} {cid}: cd_ref {c['cd_ref']!r}: prev or first")
             if not isinstance(c.get("prompt_split", False), bool):
                 raise ManifestError(f"recur {lid} {cid}: prompt_split is not true or false")
             if c.get("prompt_split") and l["format"] not in RECUR_SPLIT:
