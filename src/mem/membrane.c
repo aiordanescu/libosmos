@@ -10,6 +10,7 @@
 struct Membrane
 {
   PoolUnit *units;
+  bool *live; /* MembraneOptions' (copied), or NULL: every unit live */
   uint32_t n_units, n_layers;
   Reads *reads; /* both pools' (fetcher 0 the membrane's, 1 the stream's) */
   Pool *pool, *stream;
@@ -36,6 +37,8 @@ struct Membrane
   uint64_t ahead_limit, ahead_now; /* the option's bound, and the readers' now (none while a visit is passing) */
   MembraneStats stats;
 };
+
+static bool dead(const Membrane *m, uint32_t unit) { return m->live && !m->live[unit]; }
 
 static const char kBroken[] = "the membrane refused: a promotion's copy failed - membrane_end, the GPU past it, first";
 
@@ -75,8 +78,8 @@ Membrane *membrane_create(const MembraneOptions *o, char err[OSMOS_ERR])
   if (n > UINT32_MAX)
     return osmos_fail(err, "the membrane: more units than it numbers"), NULL;
   for (size_t i = 0; i < o->n_warm; i++)
-    if (o->warm[i] >= n)
-      return osmos_fail(err, "the membrane: a warm unit past its units"), NULL;
+    if (o->warm[i] >= n || (o->live && !o->live[o->warm[i]]))
+      return osmos_fail(err, "the membrane: a warm unit past its units, or a pruned one"), NULL;
   Membrane *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
@@ -87,13 +90,16 @@ Membrane *membrane_create(const MembraneOptions *o, char err[OSMOS_ERR])
                   (m->held_in = malloc(2 * n * sizeof *m->held_in)) && (m->is_held = calloc(n, sizeof *m->is_held)) &&
                   (m->pend = malloc(n * sizeof *m->pend)) &&
                   (m->pend_in = malloc(n * sizeof *m->pend_in)) && (m->failed = malloc(n * sizeof *m->failed)) && (m->guessed = calloc(n, sizeof *m->guessed)) &&
-                  (!o->n_warm || (m->warm = malloc(o->n_warm * sizeof *m->warm)));
+                  (!o->n_warm || (m->warm = malloc(o->n_warm * sizeof *m->warm))) &&
+                  (!o->live || (m->live = malloc(n * sizeof *m->live)));
   if (!ok)
     return membrane_destroy(m), osmos_fail(err, "out of memory"), NULL;
   memcpy(m->units, o->units, n * sizeof *m->units);
+  if (o->live)
+    memcpy(m->live, o->live, n * sizeof *m->live);
   m->room = o->room;
   for (uint64_t u = 0; u < n; u++)
-    m->all_bytes += pool_unit_bytes(&m->units[u], o->read_align);
+    m->all_bytes += dead(m, (uint32_t)u) ? 0 : pool_unit_bytes(&m->units[u], o->read_align);
   if (o->n_warm)
     memcpy(m->warm, o->warm, o->n_warm * sizeof *m->warm);
   if (!(m->reads = reads_create(m->n_units, o->readers, perr)) ||
@@ -113,7 +119,7 @@ void membrane_destroy(Membrane *m)
     return;
   reads_destroy(m->reads); /* its readers stopped before the pools they feed go */
   pool_destroy(m->pool), pool_destroy(m->stream);
-  free(m->units), free(m->held), free(m->held_in), free(m->is_held), free(m->pend), free(m->pend_in), free(m->failed), free(m->guessed), free(m->warm);
+  free(m->units), free(m->held), free(m->held_in), free(m->is_held), free(m->pend), free(m->pend_in), free(m->failed), free(m->guessed), free(m->warm), free(m->live);
   free(m);
 }
 
@@ -205,6 +211,8 @@ bool membrane_visit(Membrane *m, uint32_t layer, bool passing, char err[OSMOS_ER
 
 void membrane_score(Membrane *m, uint32_t unit)
 {
+  if (dead(m, unit))
+    return;
   const Pool *in = pool_in(m, unit);
   if (!(in && pool_state(in, unit) == POOL_PINNED))
     m->stats.streamed++, m->stats.guessed += m->guessed[unit] == m->visits;
@@ -212,6 +220,8 @@ void membrane_score(Membrane *m, uint32_t unit)
 
 void membrane_guess(Membrane *m, uint32_t unit)
 {
+  if (dead(m, unit))
+    return;
   m->guessed[unit] = m->visits + 1;
   if (pool_in(m, unit) == m->stream)
     return;
@@ -222,7 +232,7 @@ void membrane_guess(Membrane *m, uint32_t unit)
 
 void membrane_ahead(Membrane *m, uint32_t unit)
 {
-  if (pool_in(m, unit) != m->pool) /* one in the membrane a hit, its order left alone */
+  if (!dead(m, unit) && pool_in(m, unit) != m->pool) /* one in the membrane a hit, its order left alone */
     pool_want(m->stream, unit, m->visits + 1);
 }
 
@@ -250,10 +260,17 @@ static bool promote(Membrane *m, uint32_t unit, bool *done, char *err)
   return true;
 }
 
+static bool refuse_dead(uint32_t unit, char *err)
+{
+  return osmos_fail(err, "a pruned expert (unit %u) asked for: the router's mask let it through", unit);
+}
+
 bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR])
 {
   if (m->n_failed)
     return osmos_fail(err, "%s", kBroken);
+  if (dead(m, unit))
+    return refuse_dead(unit, err);
   if (m->is_held[unit])
     return true;
   bool promoted = false;
@@ -275,13 +292,15 @@ bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR])
 bool membrane_ready(const Membrane *m, uint32_t unit, const void *dev[POOL_PARTS])
 {
   const Pool *in = pool_in(m, unit);
-  return !m->n_failed && in && pool_dev(in, unit, dev);
+  return !m->n_failed && !dead(m, unit) && in && pool_dev(in, unit, dev);
 }
 
 bool membrane_wait(Membrane *m, uint32_t unit, const void *dev[POOL_PARTS], char err[OSMOS_ERR])
 {
   if (m->n_failed)
     return osmos_fail(err, "%s", kBroken);
+  if (dead(m, unit))
+    return refuse_dead(unit, err);
   Pool *p = pool_in(m, unit);
   if (p && pool_state(p, unit) == POOL_READING)
   {
@@ -300,7 +319,7 @@ bool membrane_whole(const Membrane *m)
   if (!m || m->n_failed || m->all_bytes > m->room)
     return false;
   for (uint32_t u = 0; u < m->n_units; u++)
-    if (pool_state(m->pool, u) != POOL_PINNED)
+    if (!dead(m, u) && pool_state(m->pool, u) != POOL_PINNED)
       return false;
   return true;
 }
@@ -308,12 +327,12 @@ bool membrane_whole(const Membrane *m)
 bool membrane_in_memory(const Membrane *m, uint32_t unit)
 {
   const Pool *in = pool_in(m, unit);
-  return !m->n_failed && in && pool_state(in, unit) == POOL_PINNED;
+  return !m->n_failed && !dead(m, unit) && in && pool_state(in, unit) == POOL_PINNED;
 }
 
 bool membrane_begin(Membrane *m, uint32_t unit)
 {
-  if (m->n_failed)
+  if (m->n_failed || dead(m, unit))
     return false;
   if (m->is_held[unit])
     return true;

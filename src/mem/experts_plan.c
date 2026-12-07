@@ -79,7 +79,7 @@ const void **experts_ready_tab(const Membrane *mem, uint32_t layers, uint32_t ex
 }
 
 uint64_t experts_stream_room(const PoolUnit *units, uint32_t layers, uint32_t experts, const bool *warm,
-                             uint64_t grain)
+                             const bool *live, uint64_t grain)
 {
   uint64_t most = 0, whole = 0;
   for (uint32_t l = 0; l < layers; l++)
@@ -87,34 +87,49 @@ uint64_t experts_stream_room(const PoolUnit *units, uint32_t layers, uint32_t ex
     uint64_t layer = 0, cold = 0;
     for (uint32_t e = 0; e < experts; e++)
     {
-      const uint64_t b = pool_unit_bytes(&units[(size_t)l * experts + e], grain);
-      layer += b, cold += warm[(size_t)l * experts + e] ? 0 : b;
+      const size_t u = (size_t)l * experts + e;
+      const uint64_t b = live && !live[u] ? 0 : pool_unit_bytes(&units[u], grain);
+      layer += b, cold += warm[u] ? 0 : b;
     }
     most = cold > most ? cold : most, whole = layer > whole ? layer : whole;
   }
   return 2 * most > whole ? 2 * most : whole;
 }
 
-bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, const uint32_t *order, uint64_t room,
-                  uint64_t budget, uint64_t fixed, uint64_t grain, ExpertsPlan *p)
+bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, const uint32_t *order, const bool *live,
+                  uint64_t room, uint64_t budget, uint64_t fixed, uint64_t grain, ExpertsPlan *p)
 {
   const size_t n = (size_t)layers * experts;
   if (!units || !order || !p || !n)
     return false;
   bool *warm = calloc(n, 1);
-  if (!warm)
-    return false;
+  uint32_t *per = calloc(layers, sizeof *per);
+  if (!warm || !per)
+    return free(warm), free(per), false;
   uint64_t all = 0, largest = 0;
-  bool every = true;
+  size_t n_live = 0;
+  bool every = true, dead_seen = false;
   for (size_t i = 0; i < n; i++)
   {
-    const uint64_t b = pool_unit_bytes(&units[i], grain);
-    all += b, largest = b > largest ? b : largest;
-    every = every && order[i] < n && !warm[order[i]], warm[order[i] < n ? order[i] : 0] = true;
+    const uint32_t u = order[i];
+    every = every && u < n && !warm[u];
+    if (!every)
+      break;
+    warm[u] = true;
+    const bool is_live = !live || live[u];
+    every = !(is_live && dead_seen), dead_seen = dead_seen || !is_live; /* the live units first, then the dead */
+    if (!is_live)
+      continue;
+    const uint64_t b = pool_unit_bytes(&units[u], grain);
+    all += b, largest = b > largest ? b : largest, n_live++, per[u / experts]++;
   }
-  if (!every)
+  uint32_t most = 0;
+  for (uint32_t l = 0; l < layers; l++)
+    most = per[l] > most ? per[l] : most;
+  free(per);
+  if (!every || !n_live)
     return free(warm), false;
-  const uint64_t given = room, floor = (uint64_t)experts * largest;
+  const uint64_t given = room, floor = (uint64_t)most * largest; /* a layer's live units */
   uint64_t stream_room = 2 * floor;
   size_t n_warm = 0;
   for (int pass = 0; pass < EXPERTS_PASSES; pass++)
@@ -128,7 +143,7 @@ bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, cons
     }
     room = room > all ? all : room < floor ? floor : room;
     n_warm = 0;
-    for (uint64_t took = 0; n_warm < n; n_warm++)
+    for (uint64_t took = 0; n_warm < n_live; n_warm++)
     {
       const uint64_t b = pool_unit_bytes(&units[order[n_warm]], grain);
       if (took + b > room)
@@ -138,13 +153,52 @@ bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, cons
     memset(warm, 0, n);
     for (size_t i = 0; i < n_warm; i++)
       warm[order[i]] = true;
-    const uint64_t want = n_warm == n ? 3 * largest : experts_stream_room(units, layers, experts, warm, grain);
+    const uint64_t want = n_warm == n_live ? 3 * largest : experts_stream_room(units, layers, experts, warm, live, grain);
     const bool settled = want >= stream_room;
     stream_room = want < stream_room ? want : stream_room;
     if (settled || !budget)
       break;
   }
   free(warm);
-  *p = (ExpertsPlan){room, stream_room, largest, all, n_warm, false}; /* (huge_pages: the caller's) */
+  *p = (ExpertsPlan){.room = room, .stream_room = stream_room, .largest = largest, .all = all, .n_warm = n_warm,
+                     .live = live, .n_live = n_live}; /* (huge_pages: the caller's) */
   return true;
+}
+
+bool experts_keep(uint32_t layers, uint32_t experts, const uint64_t *picks, uint32_t keep, bool *live)
+{
+  if (!picks || !live || !keep || keep > experts)
+    return false;
+  uint32_t *order = experts_order(layers, experts, picks, true);
+  if (!order)
+    return false;
+  const size_t n = (size_t)layers * experts;
+  for (size_t i = 0; i < n; i++)
+    live[order[i]] = i < (size_t)layers * keep; /* (per-layer ranks interleaved: the first layers * keep each layer's keep) */
+  free(order);
+  return true;
+}
+
+uint32_t experts_keep_fit(const PoolUnit *units, uint32_t layers, uint32_t experts, const uint64_t *picks,
+                          uint32_t least, uint64_t budget, uint64_t fixed, uint64_t grain)
+{
+  if (!picks || !least || least > experts)
+    return 0;
+  const size_t n = (size_t)layers * experts;
+  uint32_t *order = experts_order(layers, experts, picks, true);
+  bool *live = malloc(n ? n : 1);
+  uint32_t keep = least;
+  for (uint32_t k = experts; budget && order && live && k > least; k--)
+  {
+    ExpertsPlan p;
+    for (size_t i = 0; i < n; i++)
+      live[order[i]] = i < (size_t)layers * k;
+    if (experts_plan(units, layers, experts, order, live, 0, budget, fixed, grain, &p) && p.n_warm == p.n_live)
+    {
+      keep = k;
+      break;
+    }
+  }
+  free(order), free(live);
+  return keep;
 }

@@ -72,7 +72,7 @@ static MembraneOptions options(uint32_t room_units, uint32_t stream_units, const
 {
   const uint64_t ub = pool_unit_bytes(&units[0], 0);
   return (MembraneOptions){units, L, E, room_units * ub, stream_units * ub, {fake_alloc, fake_free, NULL},
-                           {fake_alloc, fake_free, NULL}, 0, 4, warm, n_warm, fake_copy, &copies, ahead_limit};
+                           {fake_alloc, fake_free, NULL}, 0, 4, warm, n_warm, fake_copy, &copies, ahead_limit, NULL};
 }
 
 static Membrane *make(uint32_t room_units, uint32_t stream_units, const uint32_t *warm, size_t n_warm)
@@ -375,6 +375,44 @@ static void test_whole(void)
          "or not yet read: not whole\n");
 }
 
+/* a pruned build's units (live): the dead never read, never counted - asked for, refused with why; whole with every
+   live unit in memory, the room the live units' alone */
+static void test_dead(void)
+{
+  enum { N = L * E };
+  bool live[N];
+  uint32_t warm[N], n_live = 0, dead = N;
+  for (uint32_t u = 0; u < N; u++)
+    if ((live[u] = u % E < E - 3)) /* each layer's last 3 dead */
+      warm[n_live++] = u;
+    else if (dead == N)
+      dead = u;
+  char err[OSMOS_ERR] = "";
+  MembraneOptions o = options(n_live, 2, warm, n_live);
+  o.live = live;
+  Membrane *m = membrane_create(&o, err);
+  assert(m && !membrane_whole(m));
+  assert(membrane_warm(m, err) && membrane_whole(m)); /* the room the live units' alone: whole */
+  const void *dev[POOL_PARTS];
+  visit(m, 0, false);
+  membrane_score(m, dead), membrane_guess(m, dead + E), membrane_ahead(m, dead); /* passed by: nothing read */
+  err[0] = 0;
+  assert(!membrane_hold(m, dead, err) && strstr(err, "pruned"));
+  err[0] = 0;
+  assert(!membrane_wait(m, dead, dev, err) && strstr(err, "pruned"));
+  assert(!membrane_begin(m, dead) && !membrane_ready(m, dead, dev) && !membrane_in_memory(m, dead));
+  take(m, warm[0]); /* a live one as before */
+  membrane_end(m);
+  MembraneStats st;
+  membrane_stats(m, &st);
+  assert(st.streamed == 0 && st.guess_read == 0 && membrane_whole(m));
+  membrane_destroy(m);
+  warm[0] = dead; /* a dead unit warm: refused */
+  err[0] = 0;
+  assert(!membrane_create(&o, err) && err[0]);
+  printf("  a pruned build: its dead units never read, asked for - refused with why; whole with the live units'\n");
+}
+
 /* more held in a visit than the room: refused with why, and the next visit sound */
 static void test_full(void)
 {
@@ -502,6 +540,7 @@ int main(void)
     test_warm_failed();
     test_drift();
     test_whole();
+    test_dead();
     test_full();
     test_walk();
   }

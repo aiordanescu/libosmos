@@ -16,6 +16,9 @@ typedef struct ExpertsPlan
   uint64_t largest;     /* the largest unit (the slots' slack: 2 of them a side) */
   uint64_t all;         /* every unit's bytes (room == all: every expert resident) */
   size_t n_warm;        /* order's first n_warm the warm set */
+  const bool *live;     /* the units the router may pick (a pruned build's, experts_keep): borrowed, outliving the
+                           membrane; NULL every unit */
+  size_t n_live;        /* order's first n_live: the live units (every unit: layers * experts) */
   bool huge_pages;      /* the slots on 2 MiB pages (host_slots_create's: the NPU reads them) - the caller's, past
                            experts_plan */
 } ExpertsPlan;
@@ -26,17 +29,30 @@ experts_plan
   room as given; else budget is the build's whole, fixed's bytes, the stream's and 4 units' slack taken first. room at
   least a layer's experts, at most all; the warm set order's first that fit; the stream experts_stream_room's of it
   (every unit warm: 3 units); room and stream settled together over at most EXPERTS_PASSES. sizes are
-  pool_unit_bytes at grain. false for no units, or an order not of every unit.
+  pool_unit_bytes at grain. live (NULL: every unit) the units the router may pick - a dead one never read, never
+  counted: all, largest, a layer's floor (its most live units) and the stream's live units' alone, every live unit
+  warm the whole build. false for no units, an order not of every unit, or a dead unit before a live one in it.
 experts_stream_room
-  the stream's room for a warm set (warm[unit]): twice the most cold bytes of any layer (one layer held, the next read
-  ahead), and never under a whole layer's.
+  the stream's room for a warm set (warm[unit]) of the live units (NULL: every unit): twice the most cold bytes of any
+  layer (one layer held, the next read ahead), and never under a whole layer's.
+experts_keep
+  a pruned build's live units: each layer's keep most-picked (picks[unit] descending, ties to the lower expert -
+  experts_order's per-layer rank, so its order's first layers * keep units are these). false for no picks, or keep 0
+  or past experts.
+experts_keep_fit
+  the most experts a layer keeps (experts_keep's, of least .. experts) whose live units the budget holds whole
+  (experts_plan's every live unit warm, fixed and grain its) - least when none does, or budget is 0 (the least build).
+  0 for least 0 or past experts, or no picks.
 */
 #define EXPERTS_PASSES 8
 
-bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, const uint32_t *order, uint64_t room,
-                  uint64_t budget, uint64_t fixed, uint64_t grain, ExpertsPlan *p);
+bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, const uint32_t *order, const bool *live,
+                  uint64_t room, uint64_t budget, uint64_t fixed, uint64_t grain, ExpertsPlan *p);
 uint64_t experts_stream_room(const PoolUnit *units, uint32_t layers, uint32_t experts, const bool *warm,
-                             uint64_t grain);
+                             const bool *live, uint64_t grain);
+bool experts_keep(uint32_t layers, uint32_t experts, const uint64_t *picks, uint32_t keep, bool *live);
+uint32_t experts_keep_fit(const PoolUnit *units, uint32_t layers, uint32_t experts, const uint64_t *picks,
+                          uint32_t least, uint64_t budget, uint64_t fixed, uint64_t grain);
 /* every unit (layers * experts) in warm-set preference order: picks NULL interleaves expert r across layers;
    picks non-NULL ranks descending (per_layer: within each layer then interleaved; else globally across all units). */
 uint32_t *experts_order(uint32_t layers, uint32_t experts, const uint64_t *picks, bool per_layer);

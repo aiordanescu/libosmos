@@ -26,6 +26,8 @@ typedef struct MembraneOptions
   membrane_copy_fn copy; /* a promotion's bytes, stream's memory to the membrane's */
   void *copy_ctx;
   uint64_t ahead_limit; /* the most bytes of reads ahead (guesses, a prompt's) read at once: reads.h's; 0: no bound */
+  const bool *live;     /* the units the router may pick (copied): a dead one never read - asked for, refused -
+                           and never counted (membrane_whole: every live unit in memory); NULL every unit */
 } MembraneOptions;
 
 typedef struct MembraneStats
@@ -67,7 +69,7 @@ Membrane
 
 membrane_create
   the two pools (room, stream_room; each over its Slots, read_align both), their reads (`readers` threads), the
-  units copied. NULL with why for no units, layers or copy, a warm unit out of range, or what pool_create and
+  units and live copied. NULL with why for no units, layers or copy, a warm unit out of range or dead, or what pool_create and
   reads_create refuse (a unit larger than a room among them). no read is made: membrane_warm's. ahead_limit: the
   readers' bound on reads ahead in flight (reads_ahead_limit); a warm start's reads and a hold's are waited reads,
   never bound, and a passing visit lifts it until the next visit that is not (a prompt's reads ahead are its reads).
@@ -132,6 +134,11 @@ membrane_in_memory, membrane_begin, membrane_settle
   begin: a unit not held is pinned without a wait, in the pool that has it or the membrane's - still reading, it is
   pending; false where the pool is full (not held). settle: the pending units whose reads have ended become the
   visit's holds; those still reading stay pending.
+
+a dead unit (live's false: a pruned build's)
+  never read and never counted: membrane_create refuses one warm; score, guess and ahead pass it by; hold, begin and
+  wait refuse it, why said (a pruned expert asked for - the router's mask broken); ready is false; whole asks only
+  that every live unit be in memory.
 
 membrane_clock, membrane_stats
   the visits so far (a caller's mark of "this visit"); the counters since create.
