@@ -48,6 +48,11 @@ family on it - #93's `--loop`, reworked into the module with no bit of its outpu
   written by #93's forward rebased onto 0.25.2, the same bits on the module), `test_recur_keep_gpu` (`keep` + `T=2`
   whole-resident `s2`/`drop_shh` vs streamed vs probed 0-ULP parity, identity normalization, fail-fast refusals),
   `tests/api` (`Recur`, `RecurMaxArgv`), `tools/install/test_install.py` (`Recur`).
+- **DeepSeek's DSpark drafter beside the adapter:** a drafter's taps outside the looped core run at their layer's one
+  visit (DSpark's, layers 37-39, past R5-A's core [24, 36)), so `--dspark` with `--recur` drafts; a tap on a core
+  layer is refused by name (`recur_taps_ok`: the layer, the core). Drafted output is the plain output, bit for bit
+  (`test_recur_ds4_draft`: stock, T 2, T 3, T 3 + LoopCD; 1, 4 and 8 streams; a saved state, a mark and a rollback with
+  drafts in flight; against the golden file). DESIGN.md, "DSpark beside the loop".
 
 ## [0.26.1]: Qwen4 & Qwen3.8 long-context prefill (+10–35%) and cost-depth MTP drafting (+8–15%)
 
