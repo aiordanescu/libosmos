@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "osmos/mem/experts.h"
 #include "osmos/mem/membrane.h"
 
 /* the membrane on real files and real readers (membrane.h; DESIGN.md, "0.6.2: the membrane a module of its own"): its
@@ -401,6 +402,18 @@ static void test_dead(void)
   err[0] = 0;
   assert(!membrane_wait(m, dead, dev, err) && strstr(err, "pruned"));
   assert(!membrane_begin(m, dead) && !membrane_ready(m, dead, dev) && !membrane_in_memory(m, dead));
+  assert(membrane_pruned(m, dead) && !membrane_pruned(m, warm[0]) && !membrane_pruned(m, N));
+  const void **tab = experts_ready_tab(m, L, E, PARTS);
+  assert(tab);
+  for (uint32_t u = 0; u < N; u++)
+  {
+    const void *want[POOL_PARTS] = {NULL, NULL, NULL};
+    assert(live[u] ? membrane_ready(m, u, want) : !membrane_ready(m, u, want));
+    for (uint32_t p = 0; p < PARTS; p++)
+      assert(tab[((u / E) * PARTS + p) * E + u % E] == want[p]);
+  }
+  free(tab);
+  assert(!experts_ready_tab(m, L + 1, E, PARTS)); /* out of range still refused */
   take(m, warm[0]); /* a live one as before */
   membrane_end(m);
   MembraneStats st;

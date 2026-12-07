@@ -25,17 +25,30 @@ __device__ inline int run_of(int c) { return c <= 16 ? 0 : c <= 32 ? 1 : c <= 64
 __device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, uint32_t n_exp, uint32_t dim,
                                    uint32_t ff, const Q4xExpertTiles& t, const Q4xExpertBounds& bd) {
   constexpr int T = MM_TILE, A = 2 + Q4X_TILE_RUNS;  // scanned: places, slots, each run's entries
-  __shared__ int count[kMaxExperts], sc[A][kMaxExperts], live[A];
+  __shared__ int count[kMaxExperts], sc[A][kMaxExperts], live[A], bad;
   for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads) count[e] = 0;
+  if (threadIdx.x == 0) bad = 0;
   __syncthreads();
   for (uint32_t i = threadIdx.x; i < n; i += kGroupThreads) {
     const int32_t e = ids[i];
-    if (e >= 0 && (uint32_t) e < n_exp)
+    if (e >= 0 && (uint32_t) e < n_exp && (!t.tab[0] || t.tab[0][e]))
       atomicAdd(&count[e], 1);
-    else
+    else {
       t.where[i] = 0;
+      if (t.fault) bad = 1;
+    }
   }
   __syncthreads();
+  if (bad) {
+    for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads)
+      t.off[e] = 0, t.off[n_exp + e] = 0, t.off[2 * n_exp + e] = 0;
+    for (int r = 0; r < Q4X_TILE_RUNS; r++)
+      for (uint32_t i = threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
+    for (uint32_t s = threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;
+    for (uint32_t i = threadIdx.x; i < n; i += kGroupThreads) t.where[i] = 0;
+    if (threadIdx.x == 0) *t.fault = 1;
+    return;
+  }
   auto own = [&](uint32_t e, int a) {  // expert e's own share of scan a
     const int c = count[e];
     if (a == 0) return c;
@@ -72,10 +85,27 @@ __device__ inline void tiles_block(const int32_t* ids, uint32_t n, uint32_t k, u
     if (threadIdx.x < A) live[threadIdx.x] = carry[threadIdx.x];
   }
   __syncthreads();
+  if (t.max_live && threadIdx.x == 0) {
+    bool over = (uint32_t) live[1] > bd.slots;
+    for (int r = 0; r < Q4X_TILE_RUNS; r++) over |= (uint32_t) live[2 + r] > bd.count[r];
+    if (over) bad = 1;
+  }
+  __syncthreads();
+  if (bad) {
+    for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads)
+      t.off[e] = 0, t.off[n_exp + e] = 0, t.off[2 * n_exp + e] = 0;
+    for (int r = 0; r < Q4X_TILE_RUNS; r++)
+      for (uint32_t i = threadIdx.x; i < bd.count[r]; i += kGroupThreads) t.cnt[bd.first[r] + i] = 0;
+    for (uint32_t s = threadIdx.x; s < bd.slots; s += kGroupThreads) t.gidx[s] = -1, t.hidx[s] = -1;
+    for (uint32_t i = threadIdx.x; i < n; i += kGroupThreads) t.where[i] = 0;
+    if (threadIdx.x == 0 && t.fault) *t.fault = 1;
+    return;
+  }
   for (uint32_t e = threadIdx.x; e < n_exp; e += kGroupThreads) {
     const int c = count[e];
     t.off[e] = sc[0][e], t.off[n_exp + e] = sc[1][e], t.off[2 * n_exp + e] = c;  // place_kernel's
     if (!c) continue;
+    if (t.picks) t.picks[e] += (uint32_t) c;
     const int p0 = sc[0][e], s0 = sc[1][e];
     if (n <= kPlaceInline) {  // the picks in pick order, this thread's expert's
       int q = p0;

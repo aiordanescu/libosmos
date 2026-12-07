@@ -40,6 +40,7 @@ typedef struct OsmosFacts
   bool streams;           /* experts streamed under a budget (sized to the GPU); false: every weight resident */
   uint32_t experts, experts_used; /* an MoE layer's routed experts and the ones a token takes (keep's bounds); 0, 0
                                      for a dense model */
+  bool keeps;                     /* whether this family implements keep (OSMOS_TAKES_KEEP) */
 } OsmosFacts;
 
 typedef struct OsmosOptions

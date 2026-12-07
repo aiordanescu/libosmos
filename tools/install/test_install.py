@@ -441,7 +441,8 @@ class Fetch(unittest.TestCase):
                 t.join(0.5)
                 self.assertTrue(t.is_alive())   # (waiting, not fetching beside it)
                 self.assertEqual(s.asked, [])
-                open(p, "wb").write(self.BODY)  # the first's fetch done
+                with open(p, "wb") as f:  # the first's fetch done
+                    f.write(self.BODY)
             t.join(10)
             self.assertFalse(t.is_alive())
             self.assertEqual((got, s.asked), ([p], []))  # found there and right: no request of its own

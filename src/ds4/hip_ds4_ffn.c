@@ -6,9 +6,14 @@
 
 #include "osmos/ds4/ahead.h"
 #include "ds4_impl.h"
+#include "osmos/gpu/hy4_ops.h"
+#include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/q8.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/route.h"
 #include "osmos/model/moe_route.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/err.h"
@@ -126,22 +131,26 @@ static Rest rest_entries(MoeStage *c, uint32_t nd, const int32_t *cnt_j, const u
 }
 
 /* the shared expert, batched, into its own buffers: queued before the router's result is read, so the GPU has it to
-   do while the host pins the routed ones */
-static bool shared(Forward *f, int l)
+   do while the host pins the routed ones (or on side stream s2 overlapped with GPU-routed whole decode) */
+static bool shared_on(Forward *f, int l, void *stream)
 {
   const Geometry *g = f->g;
   const LayerWeights *L = &f->w->layer[l];
   Scratch *b = &f->b;
   const uint32_t D = g->n_embd, FF = g->expert_ff, n = f->n;
   const bool fits = n <= MM_MAX_TOKENS; /* the swiglu writes the down's x16 (ops_swiglu_x16) */
+  const bool drop_shh = fits && !f->probe && mm_known(fwd_type(f, L->sh_down));
   /* the input's x16 the FFN's mix wrote (f->xf_x16; the router's and the guess's matrices, between, read F32 - or
      write this same x16 of xf) */
-  return fwd_mat2(f, L->sh_gate, fwd_dev(f, L->sh_gate), FF, b->sga, FF, L->sh_up, fwd_dev(f, L->sh_up), FF, b->sup,
-                  FF, D, b->xf, D, n, f->xf_x16) &&
-         (fits ? ops_swiglu_x16(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, b->x16, b->overflow, NULL)
-               : ops_swiglu(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, NULL)) &&
-         fwd_mat_ready(f, L->sh_down, fwd_dev(f, L->sh_down), D, FF, b->shh, FF, n, b->sye, D, fits);
+  return fwd_mat2_on(f, L->sh_gate, fwd_dev(f, L->sh_gate), FF, b->sga, FF, L->sh_up, fwd_dev(f, L->sh_up), FF, b->sup,
+                     FF, D, b->xf, D, n, f->xf_x16, stream) &&
+         (fits ? ops_swiglu_x16(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, drop_shh ? NULL : b->shh, b->x16,
+                                b->overflow, stream)
+               : ops_swiglu(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, stream)) &&
+         fwd_mat_ready_on(f, L->sh_down, fwd_dev(f, L->sh_down), D, FF, b->shh, FF, n, b->sye, D, fits, stream);
 }
+
+static bool shared(Forward *f, int l) { return shared_on(f, l, NULL); }
 
 /* the next layer's experts a prompt's step will pick read into the stream while this one runs (a decode's few would
    make the reads waste): the union of the next router's picks for its tokens (fwd_guess_queue's; ahead.h) - not every
@@ -150,7 +159,7 @@ static bool shared(Forward *f, int l)
 static void prefetch(Forward *f, int l, uint32_t picks)
 {
   const uint32_t E = (uint32_t)f->g->n_experts;
-  if (picks < E)
+  if (picks < E || membrane_whole(f->mem))
     return;
   const uint32_t next = (uint32_t)((l + 1) % f->n_layers) * E;
   bool named[OPS_MAX_EXPERTS];
@@ -164,6 +173,103 @@ static void prefetch(Forward *f, int l, uint32_t picks)
       membrane_ahead(f->mem, next + e);
 }
 
+/* whole-resident GPU-routed decode (zero host syncs, bit-exact with fwd_lane_experts): shared expert overlapped on side
+   stream s2 (disjoint buffers: b->x16/sga/sup/shh/sye vs router F32 & q8 lane_xq/ga/upr/hh/ye), fused router + table
+   build via route_tok_scored_picks (fail-closed on NULL pruned entries via b->overflow[1]), q8_experts by_count, and
+   ascending-expert-id gather sum */
+static bool fwd_moe_whole_small(Forward *f, int l, char *err)
+{
+  const Geometry *g = f->g;
+  const LayerWeights *L = &f->w->layer[l];
+  Scratch *b = &f->b;
+  const uint32_t D = (uint32_t)g->n_embd, FF = (uint32_t)g->expert_ff, E = (uint32_t)g->n_experts,
+                 K = (uint32_t)g->n_used, n = f->n, P = n * K;
+  const uint32_t chunk = q8_decode_chunk(n);
+  MoeStage c = {f->r_up, (uint8_t *)b->up, 0, FWD_UP_BYTES((uint64_t)f->max_tokens * K)};
+  int32_t *dgidx, *dsidx, *dcnt, *dxrow;
+  const void **dwptr;
+  if (!moe_stage_carve(&c, (uint64_t)P * 4, (void **)&dgidx) ||
+      !moe_stage_carve(&c, (uint64_t)P * 4, (void **)&dsidx) ||
+      !moe_stage_carve(&c, (uint64_t)P * 4, (void **)&dcnt) ||
+      !moe_stage_carve(&c, (uint64_t)P * 4, (void **)&dxrow) ||
+      !moe_stage_carve(&c, 3ull * P * sizeof *dwptr, (void **)&dwptr))
+    return osmos_fail(err, "the experts' staging buffer overflowed");
+  const void *const *tab = f->exp_tab + (uint64_t)l * 3 * E;
+  const bool side = f->s2 && n <= 2 && !mm_known(fwd_type(f, L->router));
+  bool ok = true;
+  if (side)
+    ok = hipEventRecord(f->e_sh_in, NULL) == hipSuccess &&
+         hipStreamWaitEvent(f->s2, f->e_sh_in, 0) == hipSuccess &&
+         shared_on(f, l, f->s2) &&
+         hipEventRecord(f->e_sh_out, f->s2) == hipSuccess;
+  else
+    ok = shared_on(f, l, NULL);
+  ok = ok && fwd_mat(f, L->router, fwd_dev(f, L->router), E, D, b->xf, D, n, b->logits, E);
+  const uint32_t E_live = f->keep ? f->keep : E;
+  const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, FF);
+  const Q8Experts q8 = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
+                        .wg = dwptr, .wu = dwptr + P, .wd = dwptr + 2 * (uint64_t)P, .cnt = dcnt, .xrow = dxrow,
+                        .xin = dgidx, .n = P, .max_cnt = chunk, .max_entries = route_tok_max_entries(P, E_live, chunk),
+                        .by_count = true, .d = D, .ff = FF, .x = f->xf_q8 ? NULL : b->xf, .x_rows = n,
+                        .xq = f->lane_xq, .xqd = f->lane_xqd, .scale = b->rwp, .lim = g->clamp_exp[l],
+                        .ga = b->ga, .up = b->upr, .h = fuse_h ? NULL : b->hh, .h_rows = P, .hq = f->lane_q,
+                        .hqd = f->lane_qd, .y = b->ye};
+  ok = ok &&
+       route_tok_scored_picks(b->logits, (const float *)fwd_dev(f, L->router_bias), n, K, E, g->expert_scale,
+                              OPS_SCORE_SQRT_SOFTPLUS, chunk, tab, b->ridx, b->rw, dgidx, dsidx, b->rwp, dcnt, dxrow,
+                              dwptr, b->overflow + 1, f->picks_d + (uint64_t)l * E, NULL) &&
+       q8_experts(&q8, NULL) &&
+       (!side || hipStreamWaitEvent(NULL, f->e_sh_out, 0) == hipSuccess) &&
+       ops_gather_sum_add_asc(b->moe, b->ye, dsidx, K, n, D, b->sye, NULL);
+  return ok || osmos_fail(err, "a GPU call failed (the whole-resident decode experts)");
+}
+
+/* whole-resident GPU-routed prefill (zero host syncs, bit-exact with host fwd_moe): q4x_expert_tiles (fail-closed on
+   NULL pruned entries via b->overflow[1]) + mm_group_tile_runs + ascending-expert-id gather sum */
+static bool fwd_moe_whole_large(Forward *f, int l, bool *fell_back, char *err)
+{
+  const Geometry *g = f->g;
+  const LayerWeights *L = &f->w->layer[l];
+  Scratch *b = &f->b;
+  const uint32_t D = (uint32_t)g->n_embd, FF = (uint32_t)g->expert_ff, E = (uint32_t)g->n_experts,
+                 K = (uint32_t)g->n_used, n = f->n, P = n * K;
+  const uint32_t E_live = f->keep ? f->keep : E;
+  Q4xExpertBounds bd;
+  q4x_expert_bounds(P, E_live, &bd);
+  MoeStage c = {f->r_up, (uint8_t *)b->up, 0, FWD_UP_BYTES((uint64_t)f->max_tokens * K)};
+  int32_t *dwhere = NULL;
+  Q4xExpertTiles et = {0};
+  if (bd.slots > FWD_MAX_SLOTS((uint64_t)f->max_tokens * K, E) ||
+      !moe_stage_carve(&c, (uint64_t)P * 4, (void **)&dwhere) ||
+      !moe_stage_carve_tiles(&c, &bd, E, &et))
+  {
+    *fell_back = true;
+    return true;
+  }
+  et.where = dwhere;
+  for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
+    et.tab[j] = f->exp_tab + ((uint64_t)l * Q4X_GROUP_TENSORS + (uint64_t)j) * E;
+  et.fault = b->overflow + 1;
+  et.picks = f->picks_d + (uint64_t)l * E;
+  et.max_live = f->keep;
+  const bool ok =
+      shared_on(f, l, NULL) &&
+      fwd_mat(f, L->router, fwd_dev(f, L->router), E, D, b->xf, D, n, b->logits, E) &&
+      ops_router(b->logits, (const float *)fwd_dev(f, L->router_bias), E, K, g->expert_scale, n, b->ridx, b->rw, NULL) &&
+      q4x_expert_tiles(b->ridx, P, K, E, D, FF, &et, NULL) &&
+      hy4_scatter_f32(b->rwp, b->rw, et.where, P, NULL) &&
+      mm_x16_rows(b->xf, D, et.gidx, bd.slots, D, b->xe16, b->overflow, NULL) &&
+      mm_group_tile_runs(L->exp_gate->type, et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, P, FF, D, b->xe16,
+                         et.xg, b->ga, et.yg, NULL) &&
+      mm_group_tile_runs(L->exp_up->type, et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, P, FF, D, b->xe16,
+                         et.xg, b->upr, et.yg, NULL) &&
+      ops_swiglu_x16_rows(b->ga, b->upr, FF, g->clamp_exp[l], b->rwp, et.hidx, bd.slots, b->xe16, b->overflow, NULL) &&
+      mm_group_tile_runs(L->exp_down->type, et.ptr[2], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, P, D, FF, b->xe16,
+                         et.xd, b->ye, et.yd, NULL) &&
+      ops_gather_sum_add_asc(b->moe, b->ye, et.where, K, n, D, b->sye, NULL);
+  return ok || osmos_fail(err, "a GPU call failed (the whole-resident prompt experts)");
+}
+
 /* the routed experts: each distinct one resident or held in the pool (their reads at once) and read once for
    all the tokens routed to it - gate, up, swiglu (each pair its weight, before the down projection, as ref.py) and
    down, a launch each (mm_group); each token's summed in ascending expert id (ref.py's index_add order), the shared
@@ -175,6 +281,18 @@ bool fwd_moe(Forward *f, int l, char *err)
   const LayerWeights *L = &f->w->layer[l];
   Scratch *b = &f->b;
   const uint32_t D = g->n_embd, FF = g->expert_ff, E = g->n_experts, K = g->n_used, n = f->n, P = n * K;
+  if (f->whole && !f->probe && !f->cpu)
+  {
+    if (fwd_small(f, P) && fwd_lane_q8(f, l))
+      return fwd_moe_whole_small(f, l, err);
+    if (!fwd_small(f, P) && !f->npu)
+    {
+      bool fell_back = false;
+      const bool ok = fwd_moe_whole_large(f, l, &fell_back, err);
+      if (!fell_back)
+        return ok;
+    }
+  }
   bool ok = fwd_mat(f, L->router, fwd_dev(f, L->router), E, D, b->xf, D, n, b->logits, E);
   if (ok)
     fwd_probe(f, "router_logits", l, f->at, b->logits, (uint64_t)n * E, false);

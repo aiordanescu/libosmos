@@ -71,6 +71,7 @@ OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR])
   m->fam = fam;
   if (!engine_named(fam, err, (m->impl = fam->open(files, &m->facts, err)) != NULL))
     return free(m), NULL;
+  m->facts.keeps = (fam->takes & OSMOS_TAKES_KEEP) != 0;
   return m;
 }
 

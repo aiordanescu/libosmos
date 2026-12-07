@@ -52,6 +52,24 @@ static uint64_t waits(const Forward* f) {
   return n[0] + n[1];
 }
 
+struct BufIO {
+  std::vector<uint8_t>* buf;
+  size_t off;
+};
+static bool buf_sink(void* ctx, const void* data, size_t n) {
+  auto* b = (BufIO*) ctx;
+  const auto* p = (const uint8_t*) data;
+  b->buf->insert(b->buf->end(), p, p + n);
+  return true;
+}
+static bool buf_src(void* ctx, void* data, size_t n) {
+  auto* b = (BufIO*) ctx;
+  if (b->off + n > b->buf->size()) return false;
+  std::memcpy(data, b->buf->data() + b->off, n);
+  b->off += n;
+  return true;
+}
+
 static bool refused(const Weights* w, ForwardOptions o, const char* what) {
   char err[OSMOS_ERR] = "";
   Forward* f = forward_create_with(w, &o, err);
@@ -100,16 +118,31 @@ int main() {
   const uint32_t V = (uint32_t) w->geo.n_vocab;
   Seq* s = seq_create(f, err);
   CHECK(s);
-  prompt(f, s, tokens(kPrompt, 1017, V), err);
+  const std::vector<int32_t> p0 = tokens(kPrompt, 1017, V);
+  prompt(f, s, p0, err);
   CHECK(forward_whole(f)); // every live expert in memory after the warm start: nothing left to read
   const uint64_t w0 = waits(f);
-  int32_t t = 0;
+  std::vector<float> p_whole(V), d_whole(V);
+  CHECK(hipDeviceSynchronize() == hipSuccess &&
+        hipMemcpy(p_whole.data(), forward_logits(f) + (size_t) (kPrompt - 1) * V, V * 4, hipMemcpyDeviceToHost) ==
+            hipSuccess);
+  int32_t t = 0, t0 = 0;
   CHECK(forward_greedy(f, kPrompt - 1, 1, &t, err));
+  t0 = t;
+  std::vector<int32_t> dec_toks(kDecode);
   for (uint32_t i = 0; i < kDecode; i++) {
+    dec_toks[i] = t;
     CHECK(forward_step(f, s, t, err));
     CHECK(forward_greedy(f, 0, 1, &t, err));
   }
+  CHECK(hipDeviceSynchronize() == hipSuccess &&
+        hipMemcpy(d_whole.data(), forward_logits(f), V * 4, hipMemcpyDeviceToHost) == hipSuccess);
   CHECK(waits(f) == w0);
+  // save s's state so we verify identity isolation across keep counts and picks below
+  const uint64_t id_keep = forward_identity(f);
+  std::vector<uint8_t> saved;
+  BufIO bio = {&saved, 0};
+  CHECK(seq_state_bytes(s) > 0 && seq_save_to(s, buf_sink, &bio, err) && saved.size() == seq_state_bytes(s));
   // batch invariance whole and pruned (0.26.0: osmos-evo-1017-fast's decode_bench found S=4 and drafted apart from
   // S=1): kS sequences each stepped alone, then twins of them stepped in one batch - every row's logits the same bits
   {
@@ -145,6 +178,61 @@ int main() {
   CHECK(dead == 0 && live > 0);
   seq_destroy(s);
   forward_destroy(f);
+
+  // bit-exact parity: whole GPU-routed path vs streamed host-routed path (budget 0 -> not whole) at the same keep,
+  // plus forward_identity equality at same (keep, picks) and inequality + seq_load_from refusal on different keep/picks
+  {
+    ForwardOptions os = o;
+    os.budget = 0, os.kv_tokens = kMaxCtx;
+    Forward* fs = forward_create_with(w, &os, err);
+    CHECK(fs && forward_identity(fs) == id_keep);
+    Seq* ss = seq_create(fs, err);
+    CHECK(ss);
+    prompt(fs, ss, p0, err);
+    CHECK(!forward_whole(fs));
+    std::vector<float> p_str(V), d_str(V);
+    CHECK(hipDeviceSynchronize() == hipSuccess &&
+          hipMemcpy(p_str.data(), forward_logits(fs) + (size_t) (kPrompt - 1) * V, V * 4, hipMemcpyDeviceToHost) ==
+              hipSuccess);
+    CHECK(std::memcmp(p_whole.data(), p_str.data(), V * 4) == 0);
+    int32_t ts = 0;
+    CHECK(forward_greedy(fs, kPrompt - 1, 1, &ts, err) && ts == t0);
+    for (uint32_t i = 0; i < kDecode; i++) {
+      CHECK(forward_step(fs, ss, dec_toks[i], err));
+      CHECK(forward_greedy(fs, 0, 1, &ts, err));
+    }
+    CHECK(hipDeviceSynchronize() == hipSuccess &&
+          hipMemcpy(d_str.data(), forward_logits(fs), V * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::memcmp(d_whole.data(), d_str.data(), V * 4) == 0);
+    std::printf("  whole (GPU-routed) vs streamed (host-routed) at keep %u: prompt + %u decode steps bit-exact\n",
+                kKeep, kDecode);
+    seq_destroy(ss), forward_destroy(fs);
+
+    // identity differs for unpruned, for keep+1, and for different picks at same keep; seq_load_from refuses each
+    auto check_refused_load = [&](Forward* fx) {
+      CHECK(fx && forward_identity(fx) != id_keep);
+      Seq* sx = seq_create(fx, err);
+      CHECK(sx);
+      BufIO r = {&saved, 0};
+      err[0] = 0;
+      CHECK(!seq_load_from(sx, saved.size(), buf_src, &r, err) && err[0]);
+      seq_destroy(sx), forward_destroy(fx);
+    };
+    ForwardOptions ou = os;
+    ou.keep = 0;
+    check_refused_load(forward_create_with(w, &ou, err));
+
+    ForwardOptions ok2 = os;
+    ok2.keep = kKeep + 1;
+    check_refused_load(forward_create_with(w, &ok2, err));
+
+    std::vector<uint64_t> picks2 = picks;
+    picks2[0] = 0, picks2[kKeep] = E + 1; // swaps one expert in layer 0 at the same keep count
+    ForwardOptions op2 = os;
+    op2.picks = picks2.data();
+    check_refused_load(forward_create_with(w, &op2, err));
+    std::printf("  identity: differs across unpruned / keep+1 / swapped picks, seq_load_from refuses each\n");
+  }
   weights_destroy(w);
   gguf_destroy(g), gguf_destroy(eg);
   std::printf("[test_keep_gpu] ok\n");

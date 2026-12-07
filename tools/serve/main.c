@@ -406,6 +406,12 @@ int main(int argc, char **argv)
     goto cleanup;
   }
   const OsmosFacts fx = osmos_facts(m);
+  if (keep && !fx.keeps)
+  {
+    snprintf(err, sizeof err, "%s: an option it does not take: keep (DeepSeek's)", fx.family);
+    rc = die(err);
+    goto cleanup;
+  }
   if (keep && fx.experts && (keep < fx.experts_used || keep > fx.experts))
   {
     snprintf(err, sizeof err, "--keep %u: a layer keeps %u to %u experts (%s's: a token takes %u)", keep, fx.experts_used,
@@ -435,7 +441,7 @@ int main(int argc, char **argv)
                           .no_int8 = no_int8,
                           .kv_tokens = kv_gb > 0 ? 0u : (kv_tok ? kv_tok : auto_kv),
                           .kv_bytes = kv_gb > 0 ? (uint64_t)(kv_gb * (double)(1ull << 30)) : 0u,
-                          .keep = keep};
+                          .keep = keep == fx.experts ? 0u : keep};
   if (!no_fit_hint)
     fit_hint_path(&sv, &files, &o, lanes);
   conv = calloc((size_t)lanes, sizeof *conv);
@@ -455,8 +461,7 @@ int main(int argc, char **argv)
     OsmosStats kst;
     osmos_stats(sv.e, &kst);
     if (kst.keep)
-      out("NOTE keep: %u of %u experts a layer (the rest never routed to, never read)%s\n", kst.keep, kst.keep_of,
-          "");
+      out("NOTE keep: %u of %u experts a layer (the rest never routed to, never read)\n", kst.keep, kst.keep_of);
     if (kst.kv_pages)
       out("NOTE kv-pool: %u pages (%llu tokens, %.2f GiB; page=%u)\n", kst.kv_pages,
           (unsigned long long)kst.kv_pages * kst.kv_page_tokens, (double)kst.kv_bytes / (double)(1ull << 30),

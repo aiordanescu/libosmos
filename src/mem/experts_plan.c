@@ -69,8 +69,8 @@ const void **experts_ready_tab(const Membrane *mem, uint32_t layers, uint32_t ex
     return NULL;
   for (size_t u = 0; u < n; u++)
   {
-    const void *dev[POOL_PARTS];
-    if (!membrane_ready(mem, (uint32_t)u, dev))
+    const void *dev[POOL_PARTS] = {NULL, NULL, NULL};
+    if (!membrane_pruned(mem, (uint32_t)u) && !membrane_ready(mem, (uint32_t)u, dev))
       return free(tab), NULL;
     for (uint32_t k = 0; k < parts; k++)
       tab[((u / experts) * parts + k) * experts + u % experts] = dev[k];

@@ -652,28 +652,56 @@ __global__ void gather_rows_kernel(float* dst, const float* src, const int32_t* 
   if (i < (uint64_t) n * len) dst[i] = src[(uint64_t) idx[i / len] * len + i % len];
 }
 
-// y[t][d] = sum over j < m of src[idx[t * m + j]][d], in j's order from 0 (the same sums as a zeroed y and m adds)
+// y[t][d] = sum over j < m of src[idx[t * m + j]][d], in j's order from 0 (or ascending row index when Asc: ascending
+// expert id for route_tok / q4x_expert_tiles, matching the host's summation order bit for bit)
 // add (when not NULL): its value added after the sum, as ops_add after it would
+template <bool Asc>
 __global__ void gather_sum_kernel(float* y, const float* src, const int32_t* idx, uint32_t m, uint32_t n,
                                   uint32_t dim, const float* add) {
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
   if (i >= (uint64_t) n * dim) return;
   const uint32_t t = (uint32_t) (i / dim), d = (uint32_t) (i % dim);
   float s = 0.0f;
-  for (uint32_t j = 0; j < m; j++) s += src[(uint64_t) idx[t * m + j] * dim + d];
+  if constexpr (Asc) {
+    int32_t ord[OPS_MAX_TOPK];
+    for (uint32_t j = 0; j < m; j++) ord[j] = idx[t * m + j];
+    for (uint32_t a = 1; a < m; a++)
+      for (uint32_t c = a; c > 0 && ord[c] < ord[c - 1]; c--) {
+        const int32_t tmp = ord[c];
+        ord[c] = ord[c - 1], ord[c - 1] = tmp;
+      }
+    for (uint32_t j = 0; j < m; j++) s += src[(uint64_t) ord[j] * dim + d];
+  } else {
+    for (uint32_t j = 0; j < m; j++) s += src[(uint64_t) idx[t * m + j] * dim + d];
+  }
   y[i] = add ? s + add[i] : s;
 }
 
 // float4 vectorized gather_sum_kernel: exact per-component summation order (100% bit-exact), 4x fewer load instructions
+template <bool Asc>
 __global__ void gather_sum4_kernel(float4* __restrict__ y, const float4* __restrict__ src, const int32_t* __restrict__ idx,
                                    uint32_t m, uint32_t n, uint32_t dim4, const float4* __restrict__ add) {
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
   if (i >= (uint64_t) n * dim4) return;
   const uint32_t t = (uint32_t) (i / dim4), d = (uint32_t) (i % dim4);
   float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  for (uint32_t j = 0; j < m; j++) {
-    const float4 v = src[(uint64_t) idx[t * m + j] * dim4 + d];
-    s.x += v.x, s.y += v.y, s.z += v.z, s.w += v.w;
+  if constexpr (Asc) {
+    int32_t ord[OPS_MAX_TOPK];
+    for (uint32_t j = 0; j < m; j++) ord[j] = idx[t * m + j];
+    for (uint32_t a = 1; a < m; a++)
+      for (uint32_t c = a; c > 0 && ord[c] < ord[c - 1]; c--) {
+        const int32_t tmp = ord[c];
+        ord[c] = ord[c - 1], ord[c - 1] = tmp;
+      }
+    for (uint32_t j = 0; j < m; j++) {
+      const float4 v = src[(uint64_t) ord[j] * dim4 + d];
+      s.x += v.x, s.y += v.y, s.z += v.z, s.w += v.w;
+    }
+  } else {
+    for (uint32_t j = 0; j < m; j++) {
+      const float4 v = src[(uint64_t) idx[t * m + j] * dim4 + d];
+      s.x += v.x, s.y += v.y, s.z += v.z, s.w += v.w;
+    }
   }
   if (add) {
     const float4 a = add[i];
@@ -1626,10 +1654,10 @@ extern "C" bool ops_gather_sum(float* y, const float* src, const int32_t* idx, u
                                void* stream) {
   if (!m || !n || !dim) return false;
   if (dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) src % 16 == 0)
-    gather_sum4_kernel<<<grid((uint64_t) n * (dim / 4)), kThreads, 0, st(stream)>>>(
+    gather_sum4_kernel<false><<<grid((uint64_t) n * (dim / 4)), kThreads, 0, st(stream)>>>(
         (float4*) y, (const float4*) src, idx, m, n, dim / 4, nullptr);
   else
-    gather_sum_kernel<<<grid((uint64_t) n * dim), kThreads, 0, st(stream)>>>(y, src, idx, m, n, dim, nullptr);
+    gather_sum_kernel<false><<<grid((uint64_t) n * dim), kThreads, 0, st(stream)>>>(y, src, idx, m, n, dim, nullptr);
   return ok();
 }
 
@@ -1637,10 +1665,21 @@ extern "C" bool ops_gather_sum_add(float* y, const float* src, const int32_t* id
                                    uint32_t dim, const float* add, void* stream) {
   if (!m || !n || !dim || !add) return false;
   if (dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) src % 16 == 0 && (uintptr_t) add % 16 == 0)
-    gather_sum4_kernel<<<grid((uint64_t) n * (dim / 4)), kThreads, 0, st(stream)>>>(
+    gather_sum4_kernel<false><<<grid((uint64_t) n * (dim / 4)), kThreads, 0, st(stream)>>>(
         (float4*) y, (const float4*) src, idx, m, n, dim / 4, (const float4*) add);
   else
-    gather_sum_kernel<<<grid((uint64_t) n * dim), kThreads, 0, st(stream)>>>(y, src, idx, m, n, dim, add);
+    gather_sum_kernel<false><<<grid((uint64_t) n * dim), kThreads, 0, st(stream)>>>(y, src, idx, m, n, dim, add);
+  return ok();
+}
+
+extern "C" bool ops_gather_sum_add_asc(float* y, const float* src, const int32_t* idx, uint32_t m, uint32_t n,
+                                       uint32_t dim, const float* add, void* stream) {
+  if (!m || m > OPS_MAX_TOPK || !n || !dim || !add) return false;
+  if (dim % 4 == 0 && (uintptr_t) y % 16 == 0 && (uintptr_t) src % 16 == 0 && (uintptr_t) add % 16 == 0)
+    gather_sum4_kernel<true><<<grid((uint64_t) n * (dim / 4)), kThreads, 0, st(stream)>>>(
+        (float4*) y, (const float4*) src, idx, m, n, dim / 4, (const float4*) add);
+  else
+    gather_sum_kernel<true><<<grid((uint64_t) n * dim), kThreads, 0, st(stream)>>>(y, src, idx, m, n, dim, add);
   return ok();
 }
 

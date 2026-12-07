@@ -51,6 +51,7 @@ bool membrane_wait(Membrane *m, uint32_t unit, const void *dev[POOL_PARTS], char
 void membrane_end(Membrane *m);
 
 bool membrane_whole(const Membrane *m);
+bool membrane_pruned(const Membrane *m, uint32_t unit);
 bool membrane_in_memory(const Membrane *m, uint32_t unit);
 bool membrane_begin(Membrane *m, uint32_t unit);
 void membrane_settle(Membrane *m);

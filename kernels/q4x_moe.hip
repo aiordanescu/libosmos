@@ -412,7 +412,8 @@ extern "C" bool q4x_expert_tiles(const int32_t* ids, uint32_t n, uint32_t k, uin
   for (int j = 0; j < Q4X_GROUP_TENSORS; j++)
     if ((!t->tab[j] && (!t->base[j] || !t->bytes[j])) || !t->ptr[j]) return false;
   Q4xExpertBounds bd;
-  q4x_expert_bounds(n, n_exp, &bd);
+  const uint32_t bound_exp = (t->max_live && t->max_live < n_exp) ? t->max_live : n_exp;
+  q4x_expert_bounds(n, bound_exp, &bd);
   if ((uint64_t) bd.slots * (dim > ff ? dim : ff) > UINT32_MAX) return false;
   tiles_kernel<<<1, kGroupThreads, 0, st(stream)>>>(ids, n, k, n_exp, dim, ff, *t, bd);
   if (!ok()) return false;

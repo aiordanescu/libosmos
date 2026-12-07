@@ -111,9 +111,9 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 
 ---
 
-## Benchmarks (`osmos 0.25.2`)
+## Benchmarks (`osmos 0.26.0`)
 
-Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`, 128 GB LPDDR5X, 2 TB PCIe 4.0 NVMe, `performance` profile; `minicpm5` measured on `v0.25.2`, `qwen4-35b-a3b-fp8` and `qwen4-35b-a3b-q4` on `v0.25.1`, prior packs on `v0.22.0`–`v0.25.0`; release version tagged inline per row). Every multi-stream and single-stream benchmark hashes every output token: **0 hash diffs** across 1–8 streams and drafted vs plain (and 0 hash diffs against prior releases across all unchanged packs; `minicpm5` moved dense decode projections onto f16 WMMA `mm` in `v0.25.2` to match prefill).
+Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`, 128 GB LPDDR5X, 2 TB PCIe 4.0 NVMe, `performance` profile; `osmos-evo-1017-fast` measured on `v0.26.0`, `minicpm5` on `v0.25.2`, `qwen4-35b-a3b-fp8` and `qwen4-35b-a3b-q4` on `v0.25.1`, prior packs on `v0.22.0`–`v0.25.0`; release version tagged inline per row). Every multi-stream and single-stream benchmark hashes every output token: **0 hash diffs** across 1–8 streams and drafted vs plain (and 0 hash diffs against prior releases across all unchanged packs; `minicpm5` moved dense decode projections onto f16 WMMA `mm` in `v0.25.2` to match prefill).
 
 ### 1. Unified Paged KV Cache (`v0.22.0`): Multi-Agent Speedup at Full 512K–1M Context
 

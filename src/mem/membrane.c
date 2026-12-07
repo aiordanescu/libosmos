@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +39,7 @@ struct Membrane
   MembraneStats stats;
 };
 
-static bool dead(const Membrane *m, uint32_t unit) { return m->live && !m->live[unit]; }
+static bool dead(const Membrane *m, uint32_t unit) { return m->live && unit < m->n_units && !m->live[unit]; }
 
 static const char kBroken[] = "the membrane refused: a promotion's copy failed - membrane_end, the GPU past it, first";
 
@@ -123,16 +124,35 @@ void membrane_destroy(Membrane *m)
   free(m);
 }
 
+static int warm_disk_cmp(const void *a, const void *b, void *ctx)
+{
+  const PoolUnit *units = ctx;
+  const uint32_t ua = *(const uint32_t *)a, ub = *(const uint32_t *)b;
+  const PoolRange *ra = &units[ua].part[0], *rb = &units[ub].part[0];
+  if (ra->fd != rb->fd)
+    return (ra->fd > rb->fd) - (ra->fd < rb->fd);
+  if (ra->offset != rb->offset)
+    return (ra->offset > rb->offset) - (ra->offset < rb->offset);
+  return (ua > ub) - (ua < ub);
+}
+
 bool membrane_warm(Membrane *m, char err[OSMOS_ERR])
 {
   if (m->n_failed)
     return osmos_fail(err, "%s", kBroken);
   const size_t n = m->n_warm;
   m->n_warm = 0; /* once, read or refused */
+  uint32_t *ord = n > 1 ? malloc(n * sizeof *ord) : NULL;
+  if (ord)
+  { /* read in file-offset order for sequential NVMe I/O; release in reverse warm order below to preserve eviction rank */
+    memcpy(ord, m->warm, n * sizeof *ord);
+    qsort_r(ord, n, sizeof *ord, warm_disk_cmp, m->units);
+  }
+  const uint32_t *pin_ord = ord ? ord : m->warm;
   size_t pinned = 0;
   bool ok = true;
   for (; ok && pinned < n; pinned++)
-    if (pool_pin(m->pool, m->warm[pinned], (const void *[POOL_PARTS]){0}) == POOL_FULL)
+    if (pool_pin(m->pool, pin_ord[pinned], (const void *[POOL_PARTS]){0}) == POOL_FULL)
       ok = osmos_fail(err, "an expert the budget holds the pool could not");
   if (!ok)
     pinned--; /* the one refused holds nothing */
@@ -141,9 +161,11 @@ bool membrane_warm(Membrane *m, char err[OSMOS_ERR])
   for (size_t k = 0; ok && k < n; k++)
     if (pool_state(m->pool, m->warm[k]) != POOL_PINNED)
       ok = osmos_fail(err, "an expert's read from its file failed");
+  const uint32_t *rel_ord = pinned == n ? m->warm : pin_ord;
   for (size_t k = pinned; k-- > 0;) /* every hold the warm start took ended, refused or not (else the room held
                                        for good) */
-    pool_release(m->pool, m->warm[k], 0);
+    pool_release(m->pool, rel_ord[k], 0);
+  free(ord);
   return ok;
 }
 
@@ -211,7 +233,7 @@ bool membrane_visit(Membrane *m, uint32_t layer, bool passing, char err[OSMOS_ER
 
 void membrane_score(Membrane *m, uint32_t unit)
 {
-  if (dead(m, unit))
+  if (!m || unit >= m->n_units || dead(m, unit))
     return;
   const Pool *in = pool_in(m, unit);
   if (!(in && pool_state(in, unit) == POOL_PINNED))
@@ -220,7 +242,7 @@ void membrane_score(Membrane *m, uint32_t unit)
 
 void membrane_guess(Membrane *m, uint32_t unit)
 {
-  if (dead(m, unit))
+  if (!m || unit >= m->n_units || dead(m, unit))
     return;
   m->guessed[unit] = m->visits + 1;
   if (pool_in(m, unit) == m->stream)
@@ -232,7 +254,7 @@ void membrane_guess(Membrane *m, uint32_t unit)
 
 void membrane_ahead(Membrane *m, uint32_t unit)
 {
-  if (!dead(m, unit) && pool_in(m, unit) != m->pool) /* one in the membrane a hit, its order left alone */
+  if (m && unit < m->n_units && !dead(m, unit) && pool_in(m, unit) != m->pool) /* one in the membrane a hit, its order left alone */
     pool_want(m->stream, unit, m->visits + 1);
 }
 
@@ -269,6 +291,8 @@ bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR])
 {
   if (m->n_failed)
     return osmos_fail(err, "%s", kBroken);
+  if (unit >= m->n_units)
+    return osmos_fail(err, "an expert past the membrane's units");
   if (dead(m, unit))
     return refuse_dead(unit, err);
   if (m->is_held[unit])
@@ -291,14 +315,18 @@ bool membrane_hold(Membrane *m, uint32_t unit, char err[OSMOS_ERR])
 
 bool membrane_ready(const Membrane *m, uint32_t unit, const void *dev[POOL_PARTS])
 {
+  if (!m || unit >= m->n_units || m->n_failed || dead(m, unit))
+    return false;
   const Pool *in = pool_in(m, unit);
-  return !m->n_failed && !dead(m, unit) && in && pool_dev(in, unit, dev);
+  return in && pool_dev(in, unit, dev);
 }
 
 bool membrane_wait(Membrane *m, uint32_t unit, const void *dev[POOL_PARTS], char err[OSMOS_ERR])
 {
   if (m->n_failed)
     return osmos_fail(err, "%s", kBroken);
+  if (unit >= m->n_units)
+    return osmos_fail(err, "an expert past the membrane's units");
   if (dead(m, unit))
     return refuse_dead(unit, err);
   Pool *p = pool_in(m, unit);
@@ -324,15 +352,22 @@ bool membrane_whole(const Membrane *m)
   return true;
 }
 
+bool membrane_pruned(const Membrane *m, uint32_t unit)
+{
+  return m && unit < m->n_units && dead(m, unit);
+}
+
 bool membrane_in_memory(const Membrane *m, uint32_t unit)
 {
+  if (!m || unit >= m->n_units || m->n_failed || dead(m, unit))
+    return false;
   const Pool *in = pool_in(m, unit);
-  return !m->n_failed && !dead(m, unit) && in && pool_state(in, unit) == POOL_PINNED;
+  return in && pool_state(in, unit) == POOL_PINNED;
 }
 
 bool membrane_begin(Membrane *m, uint32_t unit)
 {
-  if (m->n_failed || dead(m, unit))
+  if (!m || unit >= m->n_units || m->n_failed || dead(m, unit))
     return false;
   if (m->is_held[unit])
     return true;

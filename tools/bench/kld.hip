@@ -16,6 +16,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -117,8 +118,14 @@ int main(int argc, char** argv) {
     std::fclose(pf);
     o.picks = picks.data();
   }
-  if (const char* kp = std::getenv("KEEP"))  // a pruned build (forward.h's keep): experts a layer; needs PICKS
-    o.keep = (uint32_t) std::strtoul(kp, nullptr, 10);
+  if (const char* kp = std::getenv("KEEP")) {  // a pruned build (forward.h's keep): experts a layer; needs PICKS
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = kp[0] >= '0' && kp[0] <= '9' ? std::strtoull(kp, &end, 10) : 0;
+    if (errno || !end || end == kp || *end || !v || v > UINT32_MAX)
+      std::fprintf(stderr, "KEEP: expected a whole count of experts a layer (>= 1), got '%s'\n", kp), std::_Exit(2);
+    o.keep = (uint32_t) v;
+  }
   Forward* f = nullptr;
   if (auto_budget) {
     struct Ctx { const Weights* w; ForwardOptions o; Forward* f; } z = {w, o, nullptr};

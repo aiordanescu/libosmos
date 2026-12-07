@@ -8644,9 +8644,14 @@ plan of a model of the live units alone (240 plans); test_membrane: the dead nev
 
 a single chat's prompt +10-20%; what residency buys is the rest - decode holding at depth (evo's misses grow with
 the context's), and four agents' different experts never read (wall -40%). decode itself is bandwidth's: a token
-still reads six of evo's experts, so no count doubles it. drafted S=1 (23.3 against 25.8) the one row behind - its
-acceptance not compared yet, not chased in this release. every decode_bench stream bit-exact across S and plain / drafted at the
+still reads six of evo's experts, so no count doubles it. every decode_bench stream bit-exact across S and plain / drafted at the
 pinned count.
+
+**whole-resident `keep` fast path & hardening (2026-12-07, pre-release pass on `rel-260`, 0-ULP bit-exact):**
+- once `membrane_warm()` pins every live expert (sorted by `(fd, offset)` for sequential `O_DIRECT` NVMe reads while releasing in reverse `m->warm` order to preserve LRU rank), DS4 lazily builds `f->exp_tab` (`[L][3][E]` via `experts_ready_tab`, `NULL` for pruned units) and routes wholly on the GPU with zero per-layer host syncs: `route_tok_scored_picks` + `q8_experts` (`s2` shared-expert overlap for `n <= 2`; serial `shared_on` before `router` for `n >= 3`) on decode, and `q4x_expert_tiles` (`max_live = f->keep`) + `mm_group_tile_runs` on prefill, summed in ascending expert id (`ops_gather_sum_add_asc`), with `b->overflow[1]` failing closed if any pruned/invalid entry is routed.
+- `q8` small-batch IQ fusion (`kernels/q8.{h,hip}`, `kernels/q8_experts.hip`): added `NT <= 2` L=32 fused `gate_up` + LDS `q8_round` (16 waves/block, 2 simultaneous rows/wave sharing `x` loads & `qsum`, 95–96 VGPRs, 0 spills) and L=16 `MAX_NT=2` `down` for `IQ1_M`/`IQ2_XXS`/`IQ2_XS`. **abandoned:** extending fused L=32 multi-count to `MAX_NT = 4..16` hurt `drafted S=1..8` by 10–14% (`4,209` vs `2,036 us` on `IQ2_XXS` `S=8` microbench due to 2-row serialization, 4× fewer blocks, and 148–211 VGPR pressure); scoping fusion strictly to `max_cnt <= 2` keeps the `S=1/2` gain without touching `n >= 3`.
+- measured deltas on `keep 271` (`--against` baseline `k271-decode.json` 0 hash diffs): cold 4K `first_s` `25.72 → 20.73–21.86 s` (`−3.9 to −5.0 s`), `decode_bench` 2K prefill `4.56 → 4.47 s` (`+2.0%`), 32K/64K/128K prefill `775 / 753 / 670 → 784 / 760 / 677 tok/s`, `decode_bench` plain `S=1/2/4/8` `19.7 / 32.9 / 51.3 / 66.5 → 20.4 / 33.6 / 50.1 / 67.2 tok/s` (`+3.6%` S=1, `+2.1%` S=2), drafted `23.3 / 47.5 / 52.0 / 66.7 → 26.3 / 47.1 / 51.5 / 66.7 tok/s` (`30.5–32.2` standalone at S=1).
+- hardening: `forward_identity` mixes `keep` + live mask (preventing KV/slot collisions); `fwd_cpu_takes` refuses pruned units; `OsmosFacts.keeps` checked in `osmos-serve` before bounds/sizing and `--keep == experts` normalized in fit hints; `membrane.c` bounds-checks `unit < n_units` across all unit-indexed functions (caught by ASan on out-of-range `experts_ready_tab`); `kld.hip` strictly validates `KEEP`.
 
 **later**: an auto that fits smaller machines, once one can be measured (the case it is for: a 64-96 GB box, where evo
 streams most); picks a user records from their own sessions (forward_picks' counts, a picks file of their own: their

@@ -54,6 +54,11 @@ uint64_t forward_identity(const Forward *f)
     memcpy(&share, &f->npu_share, sizeof share);
     h = fnv_u64(0x4e50553200000000ull | share, h);
   }
+  if (f->keep && f->live) /* keep: another pruned expert set, another model's states */
+  {
+    h = fnv_u64(0x4b45455000000000ull | f->keep, h);
+    h = fnv(f->live, (size_t)f->n_layers * (size_t)g->n_experts, h);
+  }
   return h;
 }
 

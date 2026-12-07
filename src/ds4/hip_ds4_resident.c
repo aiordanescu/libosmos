@@ -214,6 +214,44 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
   return ok;
 }
 
+/* once membrane_warm has pinned every live expert in memory (e.g. a pruned keep build that fits), build a device
+   pointer table [layer][3][expert] (NULL for pruned experts), GPU pick counters, and a non-blocking side stream for
+   the shared expert so steps run zero-sync on the GPU. falls back quietly if tight memory refuses the ~430 KB table */
+bool fwd_whole_init(Forward *f)
+{
+  if (f->whole_checked)
+    return true;
+  f->whole_checked = true;
+  if (!membrane_whole(f->mem))
+    return true;
+  const uint32_t L = (uint32_t)f->n_layers, E = (uint32_t)f->g->n_experts;
+  const size_t n = (size_t)L * E;
+  const void **tab = experts_ready_tab(f->mem, L, E, 3);
+  if (!tab)
+    return true;
+  const bool ok = fwd_alloc(&f->bufs, &f->exp_tab, n * 3 * sizeof *tab) &&
+                  fwd_put((void *)f->exp_tab, tab, n * 3 * sizeof *tab) &&
+                  fwd_alloc(&f->bufs, &f->picks_d, n * sizeof *f->picks_d) &&
+                  (f->picks_all = calloc(n, sizeof *f->picks_all)) != NULL &&
+                  hipStreamCreateWithFlags(&f->s2, hipStreamNonBlocking) == hipSuccess &&
+                  hipEventCreateWithFlags(&f->e_sh_in, hipEventDisableTiming) == hipSuccess &&
+                  hipEventCreateWithFlags(&f->e_sh_out, hipEventDisableTiming) == hipSuccess;
+  free(tab);
+  if (!ok)
+  {
+    if (f->e_sh_in)
+      hipEventDestroy(f->e_sh_in), f->e_sh_in = NULL;
+    if (f->e_sh_out)
+      hipEventDestroy(f->e_sh_out), f->e_sh_out = NULL;
+    if (f->s2)
+      hipStreamDestroy(f->s2), f->s2 = NULL;
+    free(f->picks_all), f->picks_all = NULL;
+    return true; /* fall back cleanly to the host-routed path */
+  }
+  f->whole = true;
+  return true;
+}
+
 /* each layer's wo_a, a matrix a group (the GGUF's [in, out, groups]: group k's rows k * rows ..), and where each
    group reads and writes: mm_group's tables, fixed for the forward's life */
 bool fwd_oa_tables(Forward *f, char *err)

@@ -95,8 +95,20 @@ static Routed routed(const Experts& e, const float* x, const int32_t* ids, uint3
     CHECK(hipMemcpy(tab, ht.data(), ht.size() * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
     Q4xExpertTiles tt = t;
     for (int i = 0; i < Q4X_GROUP_TENSORS; i++) tt.tab[i] = tab + (size_t) i * kExp, tt.base[i] = nullptr, tt.bytes[i] = 0;
+    uint32_t* pk = dev_alloc<uint32_t>(kExp);
+    int32_t* flt = dev_alloc<int32_t>(1);
+    CHECK(hipMemset(pk, 0, kExp * 4) == hipSuccess && hipMemset(flt, 0, 4) == hipSuccess);
+    tt.picks = pk, tt.fault = flt;
     CHECK(q4x_expert_tiles(ids, picks, kK, kExp, kDim, kFf, &tt, nullptr));
     CHECK(hipMemcpy(p1.data(), ptr, p1.size() * sizeof(void*), hipMemcpyDeviceToHost) == hipSuccess);
+    std::vector<uint32_t> hpk(kExp), want_pk(kExp, 0);
+    int32_t hflt = -1;
+    CHECK(hipMemcpy(hpk.data(), pk, kExp * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(&hflt, flt, 4, hipMemcpyDeviceToHost) == hipSuccess);
+    std::vector<int32_t> hids(picks);
+    CHECK(hipMemcpy(hids.data(), ids, picks * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    for (int32_t id : hids) want_pk[(uint32_t) id]++;
+    CHECK(hflt == 0 && hpk == want_pk);
     uint32_t live = 0;
     for (int i = 0; i < Q4X_GROUP_TENSORS; i++)
       for (uint32_t en = 0; en < ne; en++) {
@@ -106,6 +118,23 @@ static Routed routed(const Experts& e, const float* x, const int32_t* ids, uint3
         live++;
       }
     CHECK(live > 0);
+    // pruned expert (NULL tab entry) picked -> fault set and every cnt zeroed (fail closed)
+    ht[(uint32_t) hids[0]] = nullptr;
+    CHECK(hipMemcpy(tab, ht.data(), ht.size() * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(q4x_expert_tiles(ids, picks, kK, kExp, kDim, kFf, &tt, nullptr));
+    std::vector<int32_t> zcnt(ne);
+    CHECK(hipMemcpy(&hflt, flt, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          hipMemcpy(zcnt.data(), t.cnt, ne * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hflt == 1);
+    for (int32_t c : zcnt) CHECK(c == 0);
+    // max_live smaller than active experts -> fail closed (fault set, cnt zeroed)
+    ht[(uint32_t) hids[0]] = (const void*) (0x10000000ull + (uint32_t) hids[0] * 16ull);
+    CHECK(hipMemcpy(tab, ht.data(), ht.size() * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemset(flt, 0, 4) == hipSuccess);
+    tt.max_live = 1;
+    CHECK(q4x_expert_tiles(ids, picks, kK, kExp, kDim, kFf, &tt, nullptr));
+    CHECK(hipMemcpy(&hflt, flt, 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(hflt == 1);
     CHECK(q4x_expert_tiles(ids, picks, kK, kExp, kDim, kFf, &t, nullptr));  // the base's tables again
     CHECK(hipMemcpy(p1.data(), ptr, p1.size() * sizeof(void*), hipMemcpyDeviceToHost) == hipSuccess);
     for (uint32_t en = 0; en < ne; en++)
