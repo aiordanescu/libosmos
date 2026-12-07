@@ -167,7 +167,12 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 
 static void e_kept(const void *p, KeptView *k) { q4x_kept_view(((const Eng *)p)->f, k); }
 
-static bool e_apart(const void *p) { return q4x_forward_int8(((const Eng *)p)->f); }
+/* (the int8 decode on: a prompt's read f16; Prompt-Split: a prompt's rows unbridged - either a prompt's math apart) */
+static bool e_apart(const void *p)
+{
+  const Q4xForward *f = ((const Eng *)p)->f;
+  return q4x_forward_int8(f) || q4x_forward_split(f);
+}
 static bool e_whole(const void *p) { return q4x_forward_whole(((const Eng *)p)->f); }
 static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
 
@@ -233,7 +238,7 @@ const OsmosFamily osmos_q4x = {
     s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,
     false, /* f16 alone: its small and large steps one math (the same bits on every path) */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark the states a later token changes (q4x_seq_mark_save) */
-    e_apart,  /* the int8 decode on: a decode's experts int8, a prompt's read f16 at any size - apart */
+    e_apart,  /* the int8 decode on (a prompt's read f16 at any size) or Prompt-Split (its rows unbridged) - apart */
     e_whole,
     e_round_tokens,
     e_kv_full,
