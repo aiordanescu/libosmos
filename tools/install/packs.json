@@ -371,10 +371,10 @@
       "format": "loop4hc",
       "since": "0.26.0", "default": "loop4hc",
       "checkpoints": {
-        "loop4hc": {"root": "", "passes": 3, "cd": 0,
+        "loop4hc": {"root": "", "passes": 3, "cd": 0, "cd_ref": "first",
                     "note": "the FP32 export, T 3 (the card's Uniform T=3), LoopCD off (the card's 0.15 is for reasoning)",
                     "files": ["loop4hc-v30-fp32", "loop4hc-v30-fp32-json"]},
-        "loop4hc-bf16": {"root": "", "passes": 3, "cd": 0,
+        "loop4hc-bf16": {"root": "", "passes": 3, "cd": 0, "cd_ref": "first",
                          "note": "the BF16 export: the same adapter rounded to BF16 (widened to F32 at load), half the download",
                          "files": ["loop4hc-v30-bf16", "loop4hc-v30-bf16-json"]}
       }

@@ -225,6 +225,12 @@ bool recur_make(const RecurOptions *o, const RecurModel *m, const RecurBuild *b,
     recur_spec_close(s);
     return false;
   }
+  if (s->format == RECUR_FMT_L4HC && o->cd != 0.0f && !o->cd_first) /* (vllm_loop4hc's apply_loop_cd_hidden: m0) */
+  {
+    osmos_fail(err, "recur: Loop4-HC's LoopCD reads the first pass's exit, not the one before the last (cd_ref first)");
+    recur_spec_close(s);
+    return false;
+  }
   bool ok = true;
   if (o->passes > 1) /* (T = 1: the adapter checked, nothing made - the stock forward) */
   {

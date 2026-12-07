@@ -244,6 +244,8 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
             _link(src, dst)
         ck = manifest.recur_checkpoint(m["recur"][lid], c, m)  # (osmos-serve --recur: the directory, or the file)
         cfg["recur"] = {"path": os.path.join(d, ck) if ck else d, "passes": passes, "cd": cd}
+        if c.get("cd_ref"):  # (the adapter's own LoopCD reference: Loop4-HC's the first pass's exit)
+            cfg["recur"]["cd_ref"] = c["cd_ref"]
         if split:
             cfg["recur"]["prompt_split"] = True
     cfg.update(pack["settings"])

@@ -82,8 +82,8 @@ recur_make
   before the family's experts, which take what is left) with its step buffers and schedule: *out the module. no
   adapter (o->path NULL, passes 0), or T = 1 (the adapter read and checked, then dropped): *out NULL, true - the family
   runs its stock forward, nothing of the module's launched. false with why for passes without a path, T past
-  RECUR_PASSES_MAX, omega not finite, an adapter refused, Prompt-Split for a format without it (at T = 1 too), or GPU
-  memory refused. alesha-v3's bridges run (its gated
+  RECUR_PASSES_MAX, omega not finite, an adapter refused, Prompt-Split for a format without it (at T = 1 too), LoopCD
+  against the pass before the last on Loop4-HC (its reference reads the first's), or GPU memory refused. alesha-v3's bridges run (its gated
   entry and mixers, recur_v3_entry and recur_v3_mixer, a pass whose gates are all zero the references' short circuit:
   the entry the anchor, a mixer nothing), its LoRAs where all zero (skipped, as Titus's); Loop4-HC's depth-attention
   bridges and their history (recur_hist.h); loop_cd_thinking with an omega refused by name, not run by this build.
