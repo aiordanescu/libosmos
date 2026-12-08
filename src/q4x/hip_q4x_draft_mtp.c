@@ -255,6 +255,8 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
   uint32_t who[Q4X_MAX_RUNS], limit[Q4X_MAX_RUNS], na = 0; /* sequences still drafting, m.hin's rows in their order */
   int32_t tok[Q4X_MAX_RUNS], pos[Q4X_MAX_RUNS], id[Q4X_MAX_RUNS];
   float cum[Q4X_MAX_RUNS], p[Q4X_MAX_RUNS];
+  DraftRound rd[Q4X_MAX_RUNS]; /* each drafting sequence's round so far (draft_depth_*) */
+  const DraftDepth depth = Q4X_MTP_DEPTH;
   bool ok = true;
   for (uint32_t i = 0; i < n; i++)
   {
@@ -272,7 +274,7 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
     const uint32_t avail = cap > (uint64_t)s[i]->pos ? (uint32_t)(cap - (uint64_t)s[i]->pos) : 0;
     limit[i] = max < avail ? max : avail;
     if (limit[i] > 0)
-      who[na] = i, as[na] = s[i], tok[na] = y[i], cum[na] = 1, pos[na] = s[i]->pos,
+      who[na] = i, as[na] = s[i], tok[na] = y[i], cum[na] = 1, rd[na] = draft_round_start(), pos[na] = s[i]->pos,
       ok = ok && first_h(f, s[i], s[i]->pos, f->m.hin + na * hd), na++;
   }
   while (ok && na)
@@ -296,14 +298,16 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
     for (uint32_t j = 0; ok && j < na; j++)
     {
       const uint32_t i = who[j];
-      if (!draft_accept(p[j], conf_min, cum_min, &cum[j]))
+      if (!draft_accept(p[j], conf_min, cum_min, &cum[j]) || (f->draft_depth && !draft_depth_keep(&depth, p[j], &rd[j])))
         continue;
       drafts[(uint64_t)i * stride + counts[i]] = id[j], conf[(uint64_t)i * stride + counts[i]] = p[j], counts[i]++;
-      if ((uint32_t)counts[i] >= limit[i] || (uint32_t)(pos[j] + 1) >= f->max_ctx)
+      if ((uint32_t)counts[i] >= limit[i] || (uint32_t)(pos[j] + 1) >= f->max_ctx ||
+          (f->draft_depth && !draft_depth_more(&depth, p[j], &rd[j])))
         continue;
       if (kept != j) /* its h down to its new row (rows in order: a row only ever moves up) */
         ok = copy(f->m.hin + kept * hd, f->m.hin + j * hd, hd * F);
-      who[kept] = i, as[kept] = as[j], tok[kept] = id[j], cum[kept] = cum[j], pos[kept] = pos[j] + 1, kept++;
+      who[kept] = i, as[kept] = as[j], tok[kept] = id[j], cum[kept] = cum[j], rd[kept] = rd[j],
+      pos[kept] = pos[j] + 1, kept++;
     }
     na = kept;
   }

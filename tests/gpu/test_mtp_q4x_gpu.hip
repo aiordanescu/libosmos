@@ -3,10 +3,13 @@
 // two ways on one engine - plain (a token a step) and drafted (the server's rounds: drafts after y, [y, drafts] one
 // step, the agreeing prefix kept, the rest rolled back, the kept positions seeded) - the same tokens, every one;
 // the acceptance printed; then three sequences at their own positions drafting at once (oseq_draft_all), under the
-// engine's floors (some stopping early) and none (the first at the context's end after 3, the others their whole
-// block - their rows moved up past it): each one's drafts, confidences and count
-// the bits of its own oseq_draft. needs a gfx1151, the UD-IQ3_XXS set and a drafter (the shared MTP head, or
-// tools/convert/dflash2_gguf.py's DFlash2: ~81 GB of GPU memory), the dump's ids; skipped (77) without them.
+// engine's floors (some stopping early) and none (the first at the context's end after 3, the others - under the
+// floors alone - their whole block, their rows moved up past it): each one's drafts, confidences and count
+// the bits of its own oseq_draft. the MTP head twice: its drafts a round by their cost (the default), then under the
+// floors alone (no_draft_depth) - each drafted the bits of plain, and at 16 positions the first's drafts a prefix of
+// the second's, their confidences the same bits (the rule only stops a round early); then the same for Qwen4-35B-A3B's
+// own head (inline), where its UD-IQ4_XS set is. needs a gfx1151, the UD-IQ3_XXS set and a drafter (the shared MTP
+// head, or tools/convert/dflash2_gguf.py's DFlash2: ~81 GB of GPU memory), the dump's ids; skipped (77) without them.
 #include "q4x_ref.h"
 
 extern "C" {
@@ -16,6 +19,7 @@ extern "C" {
 constexpr uint32_t kCtx = 1024, kStep = 256, kPrompt = 200, kGen = 96;
 constexpr const char* kMtp = "%s/Models/qwen38/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf";
 constexpr const char* kDflash = "%s/Models/qwen38/DFlash2/dflash2-Q8_0.gguf";
+constexpr const char* kQwen4 = "%s/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
 
 static std::vector<int32_t> dump_ids() {
   FILE* f = std::fopen((home_path(kQwenDump) + "/ids.txt").c_str(), "r");
@@ -145,10 +149,32 @@ static void window_seeded(Osmos* e, const std::vector<int32_t>& ids) {
 }
 
 // greedy decode plain, then drafted the server's way, on an engine with the drafter at path: the same tokens
-static void drafted(OsmosModel* m, const std::vector<int32_t>& ids, const std::string& path, const char* name) {
+// the head's drafts at the engine's floors after 16 prompts (the dump's ids from 16 offsets): each one's count,
+// drafts and confidences
+struct Firsts {
+  int k[16];
+  int32_t d[16][OSMOS_MAX_BLOCK];
+  float c[16][OSMOS_MAX_BLOCK];
+};
+
+static void firsts(Osmos* e, const std::vector<int32_t>& ids, Firsts* f) {
+  char err[OSMOS_ERR] = "";
+  for (int i = 0; i < 16; i++) {
+    OsmosSeq* s = oseq_create(e, err);
+    CHECK(s);
+    const int32_t y = prompt(e, s, ids, true, (uint32_t) i * 2, 100 + (uint32_t) i * 4);  // (within kPrompt)
+    f->k[i] = oseq_draft(s, y, OSMOS_DRAFT_CONF_MIN, OSMOS_DRAFT_CUM_MIN, f->d[i], f->c[i], err);
+    CHECK(f->k[i] >= 0);
+    oseq_destroy(s);
+  }
+}
+
+static void drafted(OsmosModel* m, const std::vector<int32_t>& ids, const std::string& path, const char* name,
+                    bool no_depth, Firsts* f) {
   char err[OSMOS_ERR] = "";
   OsmosOptions o = {kCtx, kStep, 0, nullptr, false, path.c_str(), false, 0, false};
   o.kv_tokens = 2048;  // drafted_together holds 3 live sequences (up to 4 pages with near_the_end)
+  o.no_draft_depth = no_depth;
   Osmos* e = osmos_create(m, &o, err);
   if (!e) std::fprintf(stderr, "  %s\n", err);
   CHECK(e);
@@ -196,10 +222,29 @@ static void drafted(OsmosModel* m, const std::vector<int32_t>& ids, const std::s
               (double) (kGen - 1) / rounds);
   CHECK(accepted > 0);
   oseq_destroy(s);
+  if (f) firsts(e, ids, f);
   if (!std::strcmp(name, "the MTP head")) restored(e, ids), window_seeded(e, ids);
   drafted_together(e, ids, OSMOS_DRAFT_CONF_MIN, OSMOS_DRAFT_CUM_MIN, false);
   drafted_together(e, ids, 0.0f, 0.0f, true);  // the first's drafts cut at the context's end, the others' whole
   osmos_destroy(e);
+}
+
+// the MTP head by its drafts' cost (the default), then under the floors alone: each drafted the bits of plain; the
+// first's drafts at 16 positions a prefix of the second's, the same bits, and some rounds shorter
+static void by_cost_and_floors(OsmosModel* m, const std::vector<int32_t>& ids, const std::string& path) {
+  Firsts by_cost, floors;
+  drafted(m, ids, path, "the MTP head", false, &by_cost);
+  drafted(m, ids, path, "the MTP head, the floors alone", true, &floors);
+  int shorter = 0, total[2] = {0, 0};
+  for (int i = 0; i < 16; i++) {
+    const int k = by_cost.k[i];
+    CHECK(k <= floors.k[i] && !std::memcmp(by_cost.d[i], floors.d[i], k * 4) &&
+          !std::memcmp(by_cost.c[i], floors.c[i], k * 4));
+    shorter += k < floors.k[i], total[0] += k, total[1] += floors.k[i];
+  }
+  std::printf("  16 rounds' drafts by their cost a prefix of the floors' alone, the same bits: %d against %d drafts, "
+              "%d rounds shorter\n", total[0], total[1], shorter);
+  CHECK(shorter > 0);  // (the rule moved something: a test of it, not of two equal builds)
 }
 
 int main() {
@@ -220,9 +265,20 @@ int main() {
   // the model as its own drafter: not an MTP head
   const OsmosOptions bad = {kCtx, kStep, 0, nullptr, false, first.c_str(), false, 0, false};
   CHECK(!osmos_create(m, &bad, err) && std::strstr(err, "nextn"));
-  if (has_mtp) drafted(m, ids, mtp, "the MTP head");
-  if (has_dflash) drafted(m, ids, dflash, "DFlash2");
+  if (has_mtp) by_cost_and_floors(m, ids, mtp);
+  if (has_dflash) drafted(m, ids, dflash, "DFlash2", false, nullptr);
   osmos_close(m);
+  // Qwen4-35B-A3B's own head (the drafter "inline": the model's nextn layer), where its UD-IQ4_XS set is
+  const std::string q4 = home_path(kQwen4);
+  if (!access(q4.c_str(), R_OK)) {
+    const OsmosFiles f4 = {q4.c_str(), nullptr, nullptr};
+    OsmosModel* m4 = osmos_open(&f4, err);
+    CHECK(m4);
+    std::printf("  Qwen4-35B-A3B:\n");
+    by_cost_and_floors(m4, ids, "inline");
+    osmos_close(m4);
+  } else
+    std::printf("  Qwen4-35B-A3B: no UD-IQ4_XS set, skipped\n");
   std::printf("[test_mtp_q4x_gpu] ok\n");
   return 0;
 }

@@ -80,6 +80,14 @@ static bool one(const SmallPack& p) {
     CHECK(!osmos_create(m, &q, err) && std::strstr(err, "keep"));
     named_once(arch, "keep refused", err);
   }
+  // no_draft_depth (Qwen's MTP head's depth rule off) Qwen's alone: every small pack's family refuses it, named
+  {
+    OsmosOptions q = small_pack_options(m, 1024);
+    q.no_draft_depth = true;
+    err[0] = 0;
+    CHECK(!osmos_create(m, &q, err) && std::strstr(err, "no_draft_depth"));
+    named_once(arch, "no_draft_depth refused", err);
+  }
   // an option the family has no use for refused, never ignored (0.16.0: one table, the engine's - stream_ngram was
   // taken silently by every family but Qwen's, no_guess by Inkling's), the option named
   {

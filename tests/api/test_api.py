@@ -1348,6 +1348,35 @@ class Int8(Served, unittest.TestCase):
         self.assertIn("int8", r.stderr)
 
 
+class DraftDepth(Served, unittest.TestCase):
+    """osmos.json's draft_depth: false - osmos-serve's --no-draft-depth (Qwen's MTP head's drafts under the floors
+    alone, an A/B's); a bool alone, the flag absent unless false"""
+    settings = {"draft_depth": False}
+
+    def test_0_passed_on(self):
+        self.ready()
+        self.assertIn("--no-draft-depth", self.log()[0].split())
+
+    def test_1_refused(self):
+        d = tempfile.mkdtemp()
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "draft_depth": 0}, f)
+        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("draft_depth", r.stderr)
+
+
+class DraftDepthDefault(Served, unittest.TestCase):
+    """draft_depth unset (or true): no flag - the head's depth by cost, osmos-serve's default"""
+    settings = {"draft_depth": True}
+
+    def test_0_not_passed(self):
+        self.ready()
+        self.assertNotIn("--no-draft-depth", self.log()[0].split())
+
+
 class Keep(Served, unittest.TestCase):
     """osmos.json's keep (0.26.0, a pruned build): osmos-serve's --keep - a whole count of experts a layer, 1 or more;
     anything else refused before the engine starts"""

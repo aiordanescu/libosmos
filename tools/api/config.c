@@ -163,6 +163,9 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
   if (!strcmp(k, "int8")) /* the routed experts' int8 decode: true (the default) or false */
     return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->no_int8 = v->type == JSON_FALSE, true
                                                          : fail(err, "true or false", k);
+  if (!strcmp(k, "draft_depth")) /* Qwen's MTP head's drafts a round by their cost: true (the default) or false */
+    return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->no_draft_depth = v->type == JSON_FALSE, true
+                                                         : fail(err, "true or false", k);
   if (!strcmp(k, "slots"))
     return slots(c, v, err);
   if (!strcmp(k, "stats"))
@@ -281,6 +284,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push(argv, &n, "--kv-q8");
   if (ok && c->no_int8)
     ok = push(argv, &n, "--no-int8");
+  if (ok && c->no_draft_depth)
+    ok = push(argv, &n, "--no-draft-depth");
   if (ok && c->keep[0])
     ok = push2(argv, &n, "--keep", c->keep);
   if (ok && c->profile)
