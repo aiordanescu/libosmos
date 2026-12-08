@@ -115,6 +115,8 @@ static bool recur(Config *c, const Json *v, char *err)
       if (x->type != JSON_INT && x->type != JSON_FLOAT)
         return fail(err, "a number (LoopCD-Hidden's omega; 0 off)", "recur.cd");
       c->recur_cd = x->type == JSON_INT ? atof(x->s) : x->f;
+      if (!isfinite(c->recur_cd) || fabs(c->recur_cd) > (double)FLT_MAX)
+        return fail(err, "a finite number (LoopCD-Hidden's omega; 0 off)", "recur.cd");
     }
     else if (!strcmp(k, "cd_ref"))
     {

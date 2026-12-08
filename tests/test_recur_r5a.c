@@ -476,6 +476,25 @@ int main(void)
   refused("loop.json cut short", &(Case){.loop_json = "{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[4,"},
           "not a JSON object");
   {
+    char *exact = malloc((1u << 20) + 1), p[1024], body[2048];
+    assert(exact);
+    const int n = snprintf(body, sizeof body, kLoop, kTargets, kTargets);
+    assert(n > 0 && (size_t)n < sizeof body);
+    memset(exact, ' ', 1u << 20);
+    memcpy(exact, body, (size_t)n);
+    exact[1u << 20] = 0;
+    write_case(&good);
+    pathf(p, sizeof p, "%s/loop.json", root);
+    text_write(p, exact);
+    free(exact);
+    RecurSpec *ok_exact = open_at(root, &g, err);
+    if (!ok_exact)
+      fprintf(stderr, "  exact 1 MiB loop.json refused: %s\n", err);
+    assert(ok_exact);
+    recur_spec_close(ok_exact);
+    printf("    %-42s -> accepted\n", "loop.json of exact 1 MiB");
+  }
+  {
     char *big = malloc((1u << 20) + 64), p[1024];
     assert(big);
     memset(big, ' ', (1u << 20) + 32);
@@ -486,6 +505,37 @@ int main(void)
     text_write(p, big);
     free(big);
     refused_at("loop.json past 1 MiB", root, "at most 1 MiB");
+  }
+  /* strict integer parsing in tensor names (no leading '+' or whitespace accepted by sscanf %d) */
+  refused("signed block index in tensor name", &(Case){.extra = "core/blocks.+4.attn.linears.wq_a.lora_a"},
+          "not a tensor of this part's layers");
+  refused("whitespace block index in tensor name", &(Case){.extra = "core/blocks. 4.attn.linears.wq_a.lora_a"},
+          "not a tensor of this part's layers");
+  refused("signed entry pass in tensor name", &(Case){.extra = "entr/entry.p+1.gs"},
+          "not a tensor of the loop's entries");
+  refused("signed group index in tensor name", &(Case){.extra = "core/blocks.4.attn.linears.wo_a.g+0.lora_a"},
+          "a group g0 .. g1");
+  /* DS4 repeatable-core guards: 1-layer core refused (membrane holds per layer), non-ix_source start refused when an
+     ix_source runs inside the core */
+  {
+    const char *at = strstr(kLoop, "\"core\":[4,6]");
+    assert(at);
+    snprintf(bad, sizeof bad, "%.*s\"core\":[4,5]%s", (int)(at - kLoop), kLoop, at + strlen("\"core\":[4,6]"));
+    refused("a 1-layer core on DS4", &(Case){.loop_json = bad}, "1-layer");
+  }
+  {
+    Geometry gix = small_geo();
+    gix.ix_source[5] = true; /* layer 5 overwrites b->sel, layer 4 does not recompute it */
+    write_case(&good);
+    osmos_clear(err);
+    RecurSpec *bad_ix = open_at(root, &gix, err);
+    assert(!bad_ix && strstr(err, "indexer"));
+    printf("    %-42s -> %s\n", "core starting past its ix_source", strstr(err, ": ") ? strstr(err, ": ") + 2 : err);
+    gix.ix_source[4] = true; /* layer 4 recomputes b->sel each pass: accepted */
+    osmos_clear(err);
+    RecurSpec *ok_ix = open_at(root, &gix, err);
+    assert(ok_ix);
+    recur_spec_close(ok_ix);
   }
   printf("  the format rules:\n");
   char path[1024];

@@ -680,6 +680,7 @@ class Recur(unittest.TestCase):
         m = manifest.load(REAL)
         r5a = m["recur"]["r5a"]
         self.assertEqual(r5a["format"], "r5a")
+        self.assertEqual(r5a["since"], "0.27.0")
         self.assertEqual((r5a["default"], sorted(r5a["checkpoints"])),
                          ("v41-000060", ["r5a-000250", "r5a-000300", "v41-000060"]))
         r5a_rev, v41_rev = "fd4a69459657a8198257ce1c171ab2e52b606562", "832ac223f41c95ecef5dd46530cb4558cb9f662e"
@@ -693,9 +694,12 @@ class Recur(unittest.TestCase):
             self.assertEqual({m["files"][f]["revision"] for f in c["files"]}, {rev}, ck)
             self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
         self.assertEqual(m["packs"]["osmos-evo-1017"]["recur"], "r5a")
+        self.assertEqual(m["packs"]["osmos-evo-1017-fast"]["recur"], "r5a")
         self.assertEqual(osmos_install.needed(m, ["ud-iq1_s"], False, recur=None), osmos_install.needed(m, ["ud-iq1_s"], False))
         ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={})
         self.assertEqual(ids[-6:], r5a["checkpoints"]["v41-000060"]["files"])  # (the default: v41-000060, omega 0)
+        for df in m["packs"]["osmos-evo-1017"]["drafter"]:
+            self.assertNotIn(df, ids)
         ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={"checkpoint": "r5a-000300"})
         self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000300"]["files"])  # (the one before it, on request)
 
@@ -704,7 +708,9 @@ class Recur(unittest.TestCase):
         os.makedirs(have)
         shard = os.path.join(have, "M-00001-of-00001.gguf")
         gguf(shard, 1, 1, b"w" * 500)
-        files, cks = {"s": entry(shard)}, {}
+        dr = os.path.join(have, "draft.bin")
+        put(dr, b"draft" * 16)
+        files, cks = {"s": entry(shard), "dr": entry(dr)}, {}
         for ck, (passes, cd) in {"c250": (2, 0.3), "c300": (2, 0)}.items():
             ids = []
             for n in self.NAMES:
@@ -716,7 +722,7 @@ class Recur(unittest.TestCase):
             cks[ck] = {"root": f"checkpoints/{ck}/", "passes": passes, "cd": cd, "files": ids}
         m = {"version": 1, "rig": RIG_PIN, "files": files,
              "recur": {"r": {"title": "t", "format": "r5a", "since": "999.0.0", "default": "c250", "checkpoints": cks}},
-             "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [], "overlay": None,
+             "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": ["dr"], "overlay": None,
                              "recur": "r", "rig": ROW, "settings": {"max_context": 4096}},
                        "q": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [], "overlay": None,
                              "rig": dict(ROW, id="q"), "settings": {"max_context": 4096}}}}
@@ -725,12 +731,17 @@ class Recur(unittest.TestCase):
     def test_laid_out(self):
         with tempfile.TemporaryDirectory() as d:
             have, models, m = self.fixture(d)
-            out = layout.lay(m, "p", models, [have], False, False, None)   # (no --recur: none)
-            self.assertNotIn("recur", layout.read_config(out))
+            out = layout.lay(m, "p", models, [have], False, False, None)   # (no --recur: none; drafter kept)
+            cfg0 = layout.read_config(out)
+            self.assertNotIn("recur", cfg0)
+            self.assertIn("drafter", cfg0)
             self.assertFalse(os.path.exists(os.path.join(models, "p", "recur")))
             out = layout.lay(m, "p", models, [have], False, False, None, recur={})
             cfg, pack = layout.read_config(out), os.path.join(models, "p")
             self.assertEqual(cfg["recur"], {"path": os.path.join(pack, "recur"), "passes": 2, "cd": 0.3})
+            self.assertNotIn("drafter", cfg)  # (osmos-serve refuses drafter + recur on this build)
+            self.assertNotIn("dr", osmos_install.needed(m, ["p"], False, recur={}))
+            self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur=None))
             for n in self.NAMES:
                 self.assertEqual(open(os.path.join(pack, "recur", n), "rb").read(), b"c250" + n.encode(), n)
             out = layout.lay(m, "p", models, [have], False, False, None,   # (the full-precision checkpoint, T 3)
@@ -756,6 +767,7 @@ class Recur(unittest.TestCase):
                              {"checkpoint": "c300", "passes": 3, "cd": 0.25})
             for argv, why in ((("p", "--recur-passes", "2"), "nothing without"), (("p", "--recur-cd", "0.3"), "nothing without"),
                               (("q", "--recur"), "no recur"), (("p", "--recur", "c9"), "c9"),
+                              (("--recur",), "pack"), (("--recur", "p"), "pack"),
                               (("p", "--recur", "--rig"), "999.0.0")):  # (a release past this checkout's)
                 with self.assertRaisesRegex(SystemExit, why, msg=argv):
                     ask(*argv)

@@ -199,20 +199,21 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         src, _ = _resolve(m, pack["picks"], have, trust_size, fetch, found)
         cfg["picks"] = os.path.join(out, "osmos-picks.bin")
         _link(src, cfg["picks"])
-    if pack.get("drafter_kind") == "inline":  # inline MTP head in the model's shard (osmos-serve --dspark inline)
-        cfg["drafter"] = "inline"
-    elif pack.get("drafter") and pack.get("drafter_kind", "dspark") in ("mtp", "dfly", "dflash"):  # one file: osmos.json names it
-        fid = pack["drafter"][0]
-        src, _ = _resolve(m, fid, have, trust_size, fetch, found)
-        cfg["drafter"] = os.path.join(out, os.path.basename(m["files"][fid]["path"]))
-        _link(src, cfg["drafter"])
-    elif pack.get("drafter"):
-        d = os.path.join(out, "dspark")
-        os.makedirs(d, exist_ok=True)
-        for fid in pack["drafter"]:
+    if recur is None:  # (this build refuses a drafter beside a looped adapter; omitted when --recur is asked)
+        if pack.get("drafter_kind") == "inline":  # inline MTP head in the model's shard (osmos-serve --dspark inline)
+            cfg["drafter"] = "inline"
+        elif pack.get("drafter") and pack.get("drafter_kind", "dspark") in ("mtp", "dfly", "dflash"):  # one file: osmos.json names it
+            fid = pack["drafter"][0]
             src, _ = _resolve(m, fid, have, trust_size, fetch, found)
-            _link(src, os.path.join(d, os.path.basename(m["files"][fid]["path"])))
-        cfg["drafter"] = d
+            cfg["drafter"] = os.path.join(out, os.path.basename(m["files"][fid]["path"]))
+            _link(src, cfg["drafter"])
+        elif pack.get("drafter"):
+            d = os.path.join(out, "dspark")
+            os.makedirs(d, exist_ok=True)
+            for fid in pack["drafter"]:
+                src, _ = _resolve(m, fid, have, trust_size, fetch, found)
+                _link(src, os.path.join(d, os.path.basename(m["files"][fid]["path"])))
+            cfg["drafter"] = d
     if pack.get("lsa"):  # latent sparse attention's maps: osmos.json names them (osmos-serve --lsa)
         src, _ = _resolve(m, pack["lsa"], have, trust_size, fetch, found)
         cfg["lsa"] = os.path.join(out, os.path.basename(m["files"][pack["lsa"]]["path"]))

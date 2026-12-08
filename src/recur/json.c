@@ -23,11 +23,11 @@ Json *recur_read_json(const char *dir, const char *name, char *err)
   FILE *f = fopen(path, "rb");
   if (!f)
     return osmos_fail(err, "%s: could not be opened", path), NULL;
-  char *text = malloc(RECUR_CONFIG_BYTES_MAX);
-  const size_t n = text ? fread(text, 1, RECUR_CONFIG_BYTES_MAX, f) : 0;
+  char *text = malloc(RECUR_CONFIG_BYTES_MAX + 1);
+  const size_t n = text ? fread(text, 1, RECUR_CONFIG_BYTES_MAX + 1, f) : 0;
   fclose(f);
   char jerr[OSMOS_ERR] = "";
-  Json *j = n && n < RECUR_CONFIG_BYTES_MAX ? json_parse(text, n, jerr) : NULL;
+  Json *j = n && n <= RECUR_CONFIG_BYTES_MAX ? json_parse(text, n, jerr) : NULL;
   free(text);
   if (!j || j->type != JSON_OBJECT)
     return json_free(j), osmos_fail(err, "%s: not a JSON object of at most 1 MiB%s%s", path, jerr[0] ? ": " : "", jerr),

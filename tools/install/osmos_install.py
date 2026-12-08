@@ -100,7 +100,8 @@ def needed(m, pids, abliterated, made=lambda fid: False, recur=None):
         ids += [p["table"]["file"]] if p.get("table") else []
         ids += [p["engram"]] if p.get("engram") else []
         ids += [p["picks"]] if p.get("picks") else []
-        ids += p.get("drafter") or []
+        if recur is None:
+            ids += p.get("drafter") or []
         ids += [p["lsa"]] if p.get("lsa") else []
         if abliterated and p.get("overlay"):
             ids += inputs(m, p["overlay"])
@@ -200,6 +201,8 @@ def recur_ask(m, a):
         if a.recur_passes is not None or a.recur_cd is not None:
             raise SystemExit("--recur-passes and --recur-cd are nothing without --recur")
         return None
+    if not a.packs:
+        raise SystemExit("--recur needs a pack name (put the pack before --recur, e.g. osmos_install.py osmos-evo-1017 --recur [CHECKPOINT])")
     want = {"checkpoint": a.recur or None, "passes": a.recur_passes, "cd": a.recur_cd}
     for pid in a.packs:
         try:
@@ -346,6 +349,8 @@ def run():
         print(f"  {old}: now {manifest.pack_id(m, old)}")
     a.packs = list(dict.fromkeys(manifest.pack_id(m, p) for p in a.packs))
     if a.list or not a.packs:
+        if not a.list and (a.recur is not None or a.recur_passes is not None or a.recur_cd is not None):
+            recur_ask(m, a)
         for pid, p in m["packs"].items():
             print(f"{pid:12s} {p['title']}")
             if p.get("quality"):  # 0.6.6's reference (DESIGN.md): the distance from the model's own weights

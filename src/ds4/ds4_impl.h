@@ -386,12 +386,16 @@ bool fwd_npu_make(Forward *f, const char *dir, float share, char *err);
    (and Forward's next, ring and visit for it). fwd_recur_in, fwd_recur_out: the running sub-batch's streams before a
    visit's layer_in (the entry, LoopCD-Hidden) and after its layer_out (the anchor, LoopCD's reference). fwd_lora: y +=
    the visit's site's delta, nothing without one */
+bool fwd_recur_check(const Forward *f, const RecurOptions *o, char *err);
 bool fwd_recur_make(Forward *f, const RecurOptions *o, char *err);
 void fwd_recur_destroy(Forward *f);
 int fwd_visit(Forward *f, int v, int *pass);
 bool fwd_recur_edge(const Forward *f); /* the streams change between this visit's end and the next's start */
 bool fwd_recur_in(Forward *f, char *err);
 bool fwd_recur_out(Forward *f, char *err);
+bool fwd_lora_on(const Forward *f, Ds4Site site);
+bool fwd_lora_at(Forward *f, Ds4Site site, const float *x, uint32_t xs, const void *x16, uint32_t n, float *y,
+                 uint32_t ys, void *stream);
 bool fwd_lora(Forward *f, Ds4Site site, const float *x, uint32_t xs, const void *x16, uint32_t n, float *y, uint32_t ys);
 uint64_t fwd_recur_identity(const Forward *f, uint64_t h);
 bool fwd_drafter_plan(const Forward *f, const char *dir, DsparkIndex **ix, bool *at, char *err);
