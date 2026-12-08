@@ -6,13 +6,15 @@
 // together; a state saved and a mark taken right after a round's rejected drafts were rolled back, each continued
 // drafted (the loaded copy reseeded from its own steps); a 6-token rollback past them read again drafted; a held
 // second turn. the bars: the golden file's lines (test_recur_ds4_golden's: written by #93's plain forward) where it
-// has the config; T = 3 without LoopCD, which it does not, against the same engine's plain decode. the drafter's
-// acceptance a config is said (rounds, drafts, accepted, rounds with none accepted). needs a gfx1151, the osmos-evo
-// pack with its dspark/ (~/Models/osmos/osmos-evo, or OSMOS_TEST_EVO: its first shard), the adapter
-// (OSMOS_TEST_RECUR_R5A, default ~/Models/looped-dsv41/checkpoints/v41-000060) and the golden file
-// (OSMOS_RECUR_GOLDEN's dir, default ~/osmos-oracle/recur-ds4-golden); 77 without them.
+// has the config; T = 3 without LoopCD, keep=48 + T = 2 (0.26.0 whole-resident s2/drop_shh), and runs without a
+// golden file compare against the same engine's plain decode. also checks end-to-end refusal of a drafter tapping a
+// looped core layer. the drafter's acceptance a config is said (rounds, drafts, accepted, rounds with none accepted).
+// needs a gfx1151, the osmos-evo pack with its dspark/ (~/Models/osmos/osmos-evo, or OSMOS_TEST_EVO: its first shard),
+// and the adapter (OSMOS_TEST_RECUR_R5A, default ~/Models/looped-dsv41/checkpoints/v41-000060); golden file
+// (OSMOS_RECUR_GOLDEN's dir, default ~/osmos-oracle/recur-ds4-golden) used when present; 77 without model/DSpark/adapter.
 #include <hip/hip_runtime.h>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdint>
@@ -50,9 +52,14 @@ struct Cfg {
   const char* name;
   uint32_t passes;  // 0: no adapter
   float cd;
-  bool golden;  // the golden file has its lines
+  bool golden;    // the golden file has its lines
+  uint32_t keep;  // 0: unpruned; >0: 0.26.0 whole-resident keep path
 };
-const Cfg kCfgs[] = {{"stock", 0, 0, true}, {"t2", 2, 0, true}, {"t3", 3, 0, false}, {"t3cd", 3, 0.3f, true}};
+const Cfg kCfgs[] = {{"stock", 0, 0, true, 0},
+                     {"t2", 2, 0, true, 0},
+                     {"t3", 3, 0, false, 0},
+                     {"t3cd", 3, 0.3f, true, 0},
+                     {"t2_keep48", 2, 0, false, 48}};
 
 const char* kPrompts[kStreams] = {
     "Question: How many ways are there to tile a 3x8 rectangle with 2x1 dominoes?\nAnswer:",
@@ -231,12 +238,13 @@ int main() {
   const std::string dir = model.substr(0, model.rfind('/')), golden = gdir + "/golden.txt",
                     picks = dir + "/osmos-picks.bin", dspark = dir + "/dspark";
   if (access(model.c_str(), R_OK) || access((adapter + "/loop.json").c_str(), R_OK) ||
-      access((dspark + "/dspark.json").c_str(), R_OK) || access(golden.c_str(), R_OK))
-    return std::printf("[test_recur_ds4_draft] skipped: no osmos-evo pack, DSpark, adapter or golden file\n"), 77;
-  std::printf("[test_recur_ds4_draft] start\n");
+      access((dspark + "/dspark.json").c_str(), R_OK))
+    return std::printf("[test_recur_ds4_draft] skipped: no osmos-evo pack, DSpark or adapter\n"), 77;
+  const bool have_golden = !access(golden.c_str(), R_OK);
+  std::printf("[test_recur_ds4_draft] start%s\n", have_golden ? "" : " (no golden file: plain-decode reference)");
   // the golden lines by config, then workload: "<hash> <count> <ids>"
   std::map<std::string, std::map<std::string, std::string>> want;
-  {
+  if (have_golden) {
     FILE* f = std::fopen(golden.c_str(), "r");
     CHECK(f);
     char buf[1 << 14];
@@ -260,12 +268,68 @@ int main() {
   for (const char* p : kPrompts) prompts.push_back(encode(tok, p));
   const std::vector<int32_t> turn2 = encode(tok, "\nNow say it in one sentence.\n");
   const double gib = std::getenv("OSMOS_RECUR_GOLDEN_GIB") ? std::atof(std::getenv("OSMOS_RECUR_GOLDEN_GIB")) : 48;
+  // end-to-end refusal: a valid R5-A adapter whose core [36, 38) overlaps DSpark's real tap at layer 37 must be
+  // refused by name in recur_taps_ok before dense/KV allocations
+  {
+    FILE* in = std::fopen((adapter + "/coda/adapter.safetensors").c_str(), "rb");
+    CHECK(in);
+    uint64_t hlen = 0;
+    CHECK(std::fread(&hlen, sizeof hlen, 1, in) == 1 && hlen > 0 && hlen < (1u << 20));
+    std::string hdr(hlen, '\0');
+    CHECK(std::fread(hdr.data(), 1, hlen, in) == hlen);
+    if (hdr.find("\"blocks.36.") != std::string::npos && hdr.find("\"blocks.37.") != std::string::npos &&
+        hdr.find("\"blocks.38.") == std::string::npos) {
+      char tmpl[] = "/tmp/osmos-coretap-XXXXXX";
+      char* td = mkdtemp(tmpl);
+      CHECK(td);
+      const std::string tdir(td), tcoda = tdir + "/coda";
+      CHECK(!mkdir(tcoda.c_str(), 0700));
+      CHECK(!symlink((adapter + "/entry.safetensors").c_str(), (tdir + "/entry.safetensors").c_str()));
+      CHECK(!symlink((adapter + "/coda").c_str(), (tdir + "/core").c_str()));
+      for (size_t p = 0; (p = hdr.find("\"blocks.36.", p)) != std::string::npos; p += 11) hdr.replace(p, 11, "\"blocks.38.");
+      for (size_t p = 0; (p = hdr.find("\"blocks.37.", p)) != std::string::npos; p += 11) hdr.replace(p, 11, "\"blocks.39.");
+      FILE* out = std::fopen((tcoda + "/adapter.safetensors").c_str(), "wb");
+      CHECK(out && std::fwrite(&hlen, sizeof hlen, 1, out) == 1 && std::fwrite(hdr.data(), 1, hlen, out) == hlen);
+      char buf[1 << 16];
+      for (size_t got; (got = std::fread(buf, 1, sizeof buf, in)) > 0;) CHECK(std::fwrite(buf, 1, got, out) == got);
+      CHECK(!std::fclose(out));
+      const char* targets = "[\"shexp_w1\",\"shexp_w2\",\"shexp_w3\",\"wkv\",\"wo_a\",\"wo_b\",\"wq_a\",\"wq_b\"]";
+      FILE* cf = std::fopen((tcoda + "/adapter_config.json").c_str(), "wb");
+      CHECK(cf && std::fprintf(cf, "{\"rank\":16,\"alpha\":32.0,\"wo_a_groups\":8,\"adapter_layers\":[38,39],\"targets\":%s}\n", targets) > 0 && !std::fclose(cf));
+      FILE* lf = std::fopen((tdir + "/loop.json").c_str(), "wb");
+      CHECK(lf && std::fprintf(lf,
+                               "{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[36,38],\"coda\":[38,39],\"passes\":3,"
+                               "\"entry_rank\":128,\"hidden\":5120,\"hc_mult\":4,\"lora_rank\":16,\"lora_scale\":2.0,"
+                               "\"lora_round\":\"trainer\",\"control\":false,\"delta_rms_match\":false,\"coda_lora_layers\":2,"
+                               "\"adapters\":{\"core\":{\"layers\":[36,37],\"targets\":%s},\"coda\":{\"layers\":[38,39],\"targets\":%s}}}\n",
+                               targets, targets) > 0 && !std::fclose(lf));
+      OsmosOptions o = {};
+      o.max_ctx = kCtx, o.max_tokens = kStep, o.kv_tokens = 4 * kCtx, o.no_guess = true;
+      o.drafter = dspark.c_str(), o.recur = tdir.c_str(), o.recur_passes = 2;
+      char rerr[OSMOS_ERR] = "";
+      Osmos* bad_e = osmos_create(m, &o, rerr);
+      unlink((tcoda + "/adapter.safetensors").c_str()), unlink((tcoda + "/adapter_config.json").c_str());
+      rmdir(tcoda.c_str()), unlink((tdir + "/core").c_str()), unlink((tdir + "/entry.safetensors").c_str());
+      unlink((tdir + "/loop.json").c_str()), rmdir(tdir.c_str());
+      CHECK(!bad_e);
+      if (!std::strstr(rerr, "drafter") || !std::strstr(rerr, "layer 37") || !std::strstr(rerr, "[36, 38)"))
+        std::fprintf(stderr, "  unexpected refusal: %s\n", rerr);
+      CHECK(std::strstr(rerr, "drafter") && std::strstr(rerr, "layer 37") && std::strstr(rerr, "[36, 38)"));
+      std::printf("  core-tap drafter refused by name: %s\n", rerr);
+    }
+    std::fclose(in);
+  }
   for (const Cfg& g : kCfgs) {
+    if (g.keep && access(picks.c_str(), R_OK)) {
+      std::printf("  %s: no osmos-picks.bin, skipped\n", g.name);
+      continue;
+    }
     OsmosOptions o = {};
     o.max_ctx = kCtx, o.max_tokens = kStep, o.kv_tokens = 4 * kCtx, o.no_guess = true;
     o.budget = (uint64_t) (gib * (double) (1ull << 30));
     o.picks = access(picks.c_str(), R_OK) ? nullptr : picks.c_str();
     o.drafter = dspark.c_str();
+    o.keep = g.keep;
     if (g.passes) o.recur = adapter.c_str(), o.recur_passes = g.passes, o.recur_cd = g.cd, o.recur_cd_first = false;
     Ctx c = {nullptr, osmos_facts(m).vocab, osmos_facts(m).seed_window, {}, "", {}};
     c.e = osmos_create(m, &o, c.err);
@@ -275,7 +339,7 @@ int main() {
     std::vector<OsmosSeq*> s(kStreams);
     for (auto& q : s) CHECK(q = oseq_create(c.e, c.err));
     std::map<std::string, std::string>& w = want[g.name];
-    if (!g.golden) {  // the bar: this engine's plain decode, the golden's workloads (a drafter built beside it)
+    if (!have_golden || !g.golden) {  // the bar: this engine's plain decode, the golden's workloads (a drafter built beside it)
       for (int i = 0; i < kStreams; i++) {
         Run r;
         CHECK(oseq_reset(s[i], c.err));
@@ -346,11 +410,16 @@ int main() {
                 c.st.drafted ? 100.0 * c.st.accepted / c.st.drafted : 0.0, (unsigned long long) c.st.none,
                 c.st.rounds ? 100.0 * c.st.none / c.st.rounds : 0.0);
     CHECK(c.st.accepted > 0);  // (the drafter drafted, and some of it held)
+    if (g.keep) {
+      OsmosStats st = {};
+      osmos_stats(c.e, &st);
+      CHECK(st.keep == g.keep && st.waits[0] == 0 && st.waits[1] == 0);  // wholly resident 0.26.0 keep path
+    }
     for (auto& q : s) oseq_destroy(q);
     osmos_destroy(c.e);
   }
   tokenizer_destroy(tok), gguf_destroy(gg), osmos_close(m);
   CHECK(!bad);
-  std::printf("[test_recur_ds4_draft] ok: drafted == plain at stock, T 2, T 3 and T 3 + LoopCD\n");
+  std::printf("[test_recur_ds4_draft] ok: core-tap refused; drafted == plain at stock, T 2, T 3, T 3 + LoopCD, and keep + T 2\n");
   return 0;
 }

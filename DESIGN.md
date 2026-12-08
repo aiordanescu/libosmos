@@ -9216,6 +9216,12 @@ round), although DSpark was trained on the stock trunk's states at layers 37-39.
 looped verify step costs more, and a draft accepted saves one. a looped T = 2 with DSpark decodes as fast as stock
 without it.
 
+On this `0.26.0` + optimized-`recur` build (`decode_bench.py`, 2K/128, 32K ctx, `performance`, `v41-000060`, 100%
+`drafted == plain` bit-exact): `osmos-evo-1017` T = 2 decodes **20.3 / 31.9 / 40.1** drafted vs 13.0 / 21.3 / 34.4
+tok/s plain (`S=1/2/4`); `osmos-evo-1017-fast` (`keep=271`, wholly resident) T = 2 decodes **23.6 / 35.2 / 45.2**
+drafted vs 15.3 / 24.8 / 37.2 tok/s plain (`S=1/2/4`, matching unpruned stock drafted at `S=4`); and `keep=271`
+T = 3 decodes **18.6 / 29.0** drafted vs 12.3 / 20.0 tok/s plain (`S=1/2`).
+
 #### R5-A on DeepSeek-V4.1-Flash-1017: #93's loop, the module's first (design, 2026-12-02)
 
 (the options here were #93's `--loop` names before the module took them over: `--recur`, `--recur-passes`, `--recur-cd`,
