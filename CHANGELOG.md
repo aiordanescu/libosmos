@@ -81,7 +81,10 @@ family on it - #93's `--loop`, reworked into the module with no bit of its outpu
   for bit), `test_recur_q4x_golden`'s Loop4-HC configs, `test_engine_ledger_gpu` (`qwen4-iq4xs-recur-l4hc`),
   `tests/api` (`RecurPromptSplit`), `test_install.py` (`RecurLoop4HC`). Quick speed (osmos-serve, one stream,
   UD-IQ4_XS): stock 54.1 decode / 1,732 prompt tok/s; T 3 Uniform 25.4 / 807, Prompt-Split 25.4 / 966 (DESIGN.md,
-  "Loop4-HC v3.0 on Qwen4-35B-A3B").
+  "Loop4-HC v3.0 on Qwen4-35B-A3B"). Its bridges' kernels then made fast with every bit kept (the depth attention
+  in three wide launches, the shared low-rank product staged through LDS - alesha-v3's bridges gain too; the C
+  reference unchanged; `tools/bench/recur_hc_bench`): a T=3 decode step's ten bridges 4.54 -> 0.78 ms, a 2,048-row
+  prefill's 420 -> 119 ms; end to end Uniform T=3 decodes 25.0 -> 29.8 tok/s without MTP, 40.6 -> 50.5 with it.
 
 ## [0.26.1]: Qwen4 & Qwen3.8 long-context prefill (+10–35%) and cost-depth MTP drafting (+8–15%)
 
