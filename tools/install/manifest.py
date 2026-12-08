@@ -176,6 +176,17 @@ def recur_checkpoint(adapter, c, m):
     return st[0]
 
 
+# the drafter kinds this build runs beside a looped adapter (osmos-serve refuses the others by name): the q4x family's
+# MTP head, inline (Qwen4) or its own file (Qwen3.8) - its draft a step of the looped model, verified by the same
+RECUR_DRAFTERS = ("inline", "mtp")
+
+
+def drafter_beside(pack, recur):
+    """whether a pack's drafter is laid out and fetched: always without --recur (recur None); with it, a kind this build
+    runs beside a looped adapter"""
+    return recur is None or pack.get("drafter_kind", "dspark") in RECUR_DRAFTERS
+
+
 def recur_choice(m, pack, want):
     """what --recur asks of a pack: (the checkpoint's id, its entry, passes, omega) - the pack's adapter's default
     checkpoint, its passes and omega unless `want` ({checkpoint, passes, cd}, each or None) names others; ManifestError

@@ -60,7 +60,8 @@ family on it - #93's `--loop`, reworked into the module with no bit of its outpu
   Loop4-HC's bridges are read but run only with their gates zero (M3). `osmos_install.py qwen4-35b-a3b-q4 --recur
   [titus|xupremix]` fetches Titus's `ckpt_best_alesha_v3` (~105 MB, the default: T 3) or xupremix's `ckpt_final`
   (~219 MB: T 2), pinned in `packs.json`'s `recur.alesha-v3-qwen4`. Refused by name: a DFlash2 drafter or the NPU
-  beside a looped core, `loop_cd_thinking` with an omega; the inline MTP head drafts as before. Tests:
+  beside a looped core, `loop_cd_thinking` with an omega; the inline MTP head drafts as before (and an install with
+  `--recur` keeps it: `manifest.RECUR_DRAFTERS`, the drafter kinds a looped build runs). Tests:
   `test_recur_v3`, `test_recur_l4hc`, `test_recur_ref_q4x` (62 cases of the references' own modules),
   `test_recur_bridges_gpu` (the same on the GPU, bit for bit), `test_recur_q4x_golden` (written by the build before
   the q4x forward took the module: stock and T 1 the same bits; gate 0 - every bridge gate zero - at T 2 and 3 the
