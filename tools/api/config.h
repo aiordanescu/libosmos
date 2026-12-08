@@ -4,7 +4,7 @@
 
 #include "api.h"
 
-#define CONFIG_ARGS_MAX 64 /* config_argv's every flag and its NULL */
+#define CONFIG_ARGS_MAX 96 /* config_argv's every flag and its NULL */
 
 /* a pack's osmos.json (the installer's: tools/install/layout.py) - what the engine is started with */
 typedef struct Config

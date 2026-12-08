@@ -7,14 +7,22 @@ static bool repeatable(const void *fam, int start, int end, char err[OSMOS_ERR])
 {
   const Ds4RecurModel *dm = fam;
   const Geometry *g = dm->g;
+  if (end - start < 2)
+    return osmos_fail(err, "a 1-layer core visits the same layer twice in a row (the membrane holds a layer's experts across one visit)");
   if (dm->dec >= start)
     return osmos_fail(err, "the decoder's first layer %d in or past it", dm->dec);
   if (g->cand_source >= start)
     return osmos_fail(err, "the candidate blocks' source (layer %d) inside or past it", g->cand_source);
+  bool has_ix = false;
   for (int l = start; l < end; l++)
+  {
     if (g->kv_source[l] || g->engram[l] || (g->compress[l] && g->kv_from[l] >= start))
       return osmos_fail(err, "layer %d keeps state of its own (a KV source, Engram's, or its compressed KV from "
                         "inside the core) - a pass cannot repeat it", l);
+    has_ix |= g->ix_source[l];
+  }
+  if (has_ix && g->compress[start] && !g->ix_source[start])
+    return osmos_fail(err, "layer %d reuses an earlier indexer selection overwritten inside the core", start);
   return true;
 }
 

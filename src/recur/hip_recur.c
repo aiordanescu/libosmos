@@ -33,6 +33,7 @@ struct Recur
   float **anchor, **anchor_aux, **ref_h; /* a sub-batch's own: the prelude's end (h, aux), LoopCD's reference */
   float *scratch;                        /* the entry's (recur_entry_r5a_scratch of a sub-batch's rows) */
   float *mid;                            /* a site's x a (a step's every row: the shared expert's run them all) */
+  uint64_t mid_cap;                      /* mid's capacity in floats (allows split-parts decode when >= n*groups*256) */
   uint64_t identity;
 };
 
@@ -91,9 +92,11 @@ static bool put_entry(Recur *r, const RecurBridge *br, int q, char *err)
 /* the format's tag, T, LoopCD's reference and omega, the trained passes, the adapter's files: #93's hash, in its order */
 static uint64_t identity(const RecurSpec *s, const RecurOptions *o)
 {
+  const float cd = o->cd == 0.0f ? 0.0f : o->cd;
+  const bool cd_first = cd != 0.0f && o->cd_first;
   uint32_t omega;
-  memcpy(&omega, &o->cd, sizeof omega);
-  uint64_t h = fnv_u64(s->tag | (uint64_t)o->passes << 8 | (uint64_t)o->cd_first, FNV_SEED);
+  memcpy(&omega, &cd, sizeof omega);
+  uint64_t h = fnv_u64(s->tag | (uint64_t)o->passes << 8 | (uint64_t)cd_first, FNV_SEED);
   h = fnv_u64((uint64_t)omega << 32 | (uint32_t)s->trained, h);
   for (int i = 0; i < s->n_ident; i++)
   {
@@ -111,14 +114,17 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
   r->omega = o->cd;
   if (!recur_schedule(s, m->n_layers, o->passes, o->cd, o->cd_first, &r->sch, err))
     return false;
-  uint64_t widest = 0; /* a LoRA's groups x rank at most: the middle product's row */
+  uint64_t widest = 0, max_groups = 0; /* a LoRA's groups x rank at most: the middle product's row */
   for (int i = 0; i < s->n_lora; i++)
   {
     if (!put_lora(r, m, &s->lora[i], err))
       return false;
-    widest = (uint64_t)s->lora[i].groups * s->lora[i].rank > widest ? (uint64_t)s->lora[i].groups * s->lora[i].rank
-                                                                     : widest;
+    const uint64_t gr = (uint64_t)s->lora[i].groups * s->lora[i].rank;
+    widest = gr > widest ? gr : widest;
+    max_groups = s->lora[i].groups > max_groups ? s->lora[i].groups : max_groups;
   }
+  if (s->n_bridges > 1)
+    return osmos_fail(err, "recur: %d bridges (at most 1 in this build)", s->n_bridges);
   for (int i = 0; i < s->n_bridges; i++) /* (R5-A's entry: the one kind the schedule lets through) */
   {
     r->entry_rank = s->bridge[i].rank;
@@ -131,8 +137,12 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
   r->ref_h = calloc(b->subs, sizeof *r->ref_h);
   if (!r->anchor || !r->anchor_aux || !r->ref_h)
     return osmos_fail(err, "out of memory");
-  bool ok = alloc(r, &r->scratch, recur_entry_r5a_scratch(B * hc, r->entry_rank) * F) &&
-            alloc(r, &r->mid, (uint64_t)b->max_tokens * widest * F);
+  const uint64_t min_split = 4ull * max_groups * RECUR_RANK_MAX;
+  r->mid_cap = widest ? (uint64_t)b->max_tokens * widest : 0;
+  if (widest && r->mid_cap < min_split)
+    r->mid_cap = min_split;
+  bool ok = (!s->n_bridges || alloc(r, &r->scratch, recur_entry_r5a_scratch(B * hc, r->entry_rank) * F)) &&
+            (!r->mid_cap || alloc(r, &r->mid, r->mid_cap * F));
   for (uint32_t k = 0; ok && k < b->subs; k++)
     ok = alloc(r, &r->anchor[k], B * hc * D * F) && (!b->aux || alloc(r, &r->anchor_aux[k], B * b->aux * F)) &&
          (o->cd == 0.0f || alloc(r, &r->ref_h[k], B * hc * D * F));
@@ -143,10 +153,10 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
 bool recur_make(const RecurOptions *o, const RecurModel *m, const RecurBuild *b, Recur **out, char err[OSMOS_ERR])
 {
   *out = NULL;
-  if (!o->path && !o->passes)
+  if (!o->path && !o->passes && o->cd == 0.0f && !o->cd_first)
     return true;
   if (!o->path)
-    return osmos_fail(err, "recur: passes without an adapter");
+    return osmos_fail(err, "recur: passes or LoopCD options without an adapter");
   if (o->passes < 1 || o->passes > RECUR_PASSES_MAX)
     return osmos_fail(err, "recur: passes %u (1 .. %d)", o->passes, RECUR_PASSES_MAX);
   if (!isfinite(o->cd))
@@ -228,10 +238,16 @@ bool recur_lora_on(const Recur *r, const RecurVisit *v, uint32_t site)
   return r && v->lora && site < RECUR_SITES_MAX && r->lora[v->layer][site].a;
 }
 
-bool recur_lora(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y, uint32_t ys)
+bool recur_lora_at(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y,
+                   uint32_t ys, void *stream)
 {
   return !recur_lora_on(r, v, site) || !n ||
-         recur_lora_add(&r->lora[v->layer][site], x->x, x->xs, x->x16, n, r->mid, y, ys, NULL);
+         recur_lora_add_cap(&r->lora[v->layer][site], x->x, x->xs, x->x16, n, r->mid, r->mid_cap, y, ys, stream);
+}
+
+bool recur_lora(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y, uint32_t ys)
+{
+  return recur_lora_at(r, v, site, x, n, y, ys, NULL);
 }
 
 uint64_t recur_identity(const Recur *r, uint64_t h) { return r ? fnv_u64(r->identity, h) : h; }

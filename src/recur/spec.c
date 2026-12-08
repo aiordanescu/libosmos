@@ -32,6 +32,8 @@ bool recur_core_fits(const RecurSpec *s, const RecurModel *m, const char *file, 
 static bool sidecar(const char *path, char *err)
 {
   const size_t n = strlen(path), ext = strlen(".safetensors");
+  if (n >= RECUR_PATH_MAX)
+    return osmos_fail(err, "%s: a path past %d bytes", path, RECUR_PATH_MAX - 1);
   if (n <= ext || strcmp(path + n - ext, ".safetensors"))
     return osmos_fail(err, "%s: not an adapter this build knows (%s)", path, RECUR_RULES);
   char dir[RECUR_PATH_MAX], name[RECUR_PATH_MAX];

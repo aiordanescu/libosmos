@@ -3,18 +3,35 @@
    around it. a pass p >= 1 enters the core through the entry (the anchor - the streams after the prelude, its f_pre
    mix beside them - and the last pass's); LoopCD-Hidden before the coda. without an adapter (or at T = 1) no module is
    made: every visit is its layer's, its ring its own, no site adapted - the stock forward's launches, bit for bit */
+#include <math.h>
+
 #include "ds4_impl.h"
 #include "osmos/ds4/recur.h"
 #include "osmos/err.h"
 
+bool fwd_recur_check(const Forward *f, const RecurOptions *o, char *err)
+{
+  if (!o->path && !o->passes && o->cd == 0.0f && !o->cd_first)
+    return true;
+  if (!o->path)
+    return osmos_fail(err, "recur: passes or LoopCD options without an adapter");
+  if (o->passes < 1 || o->passes > RECUR_PASSES_MAX)
+    return osmos_fail(err, "recur: passes %u (1 .. %d)", o->passes, RECUR_PASSES_MAX);
+  if (!isfinite(o->cd))
+    return osmos_fail(err, "recur: LoopCD's omega not finite");
+  if (f->n_layers != f->g->n_layers)
+    return osmos_fail(err, "recur: a forward of every layer (its core and coda among them)");
+  if (f->n_tap)
+    return osmos_fail(err, "recur: no drafter (its taps a layer's one visit; a looped core visits it T times)");
+  return true;
+}
+
 bool fwd_recur_make(Forward *f, const RecurOptions *o, char *err)
 {
-  if (!o->path && !o->passes)
+  if (!fwd_recur_check(f, o, err))
+    return false;
+  if (!o->path)
     return true;
-  if (o->path && f->n_layers != f->g->n_layers)
-    return osmos_fail(err, "recur: a forward of every layer (its core and coda among them)");
-  if (o->path && f->n_tap)
-    return osmos_fail(err, "recur: no drafter (its taps a layer's one visit; a looped core visits it T times)");
   Ds4RecurModel dm;
   ds4_recur_model(f->g, f->dec, &dm);
   const RecurBuild b = {(uint32_t)f->step, f->n_subs, f->max_tokens, (uint32_t)f->g->hc, f->ledger};
@@ -77,9 +94,20 @@ bool fwd_recur_out(Forward *f, char *err)
   return recur_out(f->recur, NULL, f->visit, &x, err);
 }
 
+bool fwd_lora_on(const Forward *f, Ds4Site site)
+{
+  return f->visit && recur_lora_on(f->recur, f->visit, (uint32_t)site);
+}
+
+bool fwd_lora_at(Forward *f, Ds4Site site, const float *x, uint32_t xs, const void *x16, uint32_t n, float *y,
+                 uint32_t ys, void *stream)
+{
+  return !f->visit || recur_lora_at(f->recur, f->visit, (uint32_t)site, &(RecurX){x, xs, x16}, n, y, ys, stream);
+}
+
 bool fwd_lora(Forward *f, Ds4Site site, const float *x, uint32_t xs, const void *x16, uint32_t n, float *y, uint32_t ys)
 {
-  return !f->visit || recur_lora(f->recur, f->visit, (uint32_t)site, &(RecurX){x, xs, x16}, n, y, ys);
+  return fwd_lora_at(f, site, x, xs, x16, n, y, ys, NULL);
 }
 
 uint64_t fwd_recur_identity(const Forward *f, uint64_t h) { return recur_identity(f->recur, h); }

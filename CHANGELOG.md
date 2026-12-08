@@ -18,31 +18,36 @@ family on it - #93's `--loop`, reworked into the module with no bit of its outpu
   `osmos_recur_info` (`osmos_loop_*` stays the repetition detector's).
 - **The module (`include/osmos/recur/`, `src/recur/`, `kernels/recur.hip`):** `spec.h` (`RecurSpec`, `RecurModel`,
   `RecurSite`), `schedule.h` (the visits and slots: n_layers + (T - 1) core, Inkling-2-Mini's formula), `recur.h` (the
-  runtime and the hooks a family's forward calls: `recur_in`, `recur_out`, `recur_lora`, `recur_identity`),
-  `osmos/gpu/recur_ops.h` (`recur_lora_add`, `recur_entry_r5a`, `recur_cd`: #93's kernels renamed) and `ref.h` (each op
-  on the CPU in its kernel's summation order). The bridge kinds of alesha-v3 and Loop4-HC are named; this release reads
-  R5-A's format alone and refuses the others by name.
+  runtime and the hooks a family's forward calls: `recur_in`, `recur_out`, `recur_lora_on`, `recur_lora_at`,
+  `recur_lora`, `recur_identity`), `osmos/gpu/recur_ops.h` (`recur_lora_add`, `recur_lora_add_cap`, `recur_entry_r5a`,
+  `recur_cd`: #93's kernels renamed, with 0-ULP bit-exact decode split-parts and prefill LDS/register token tiling) and
+  `ref.h` (each op on the CPU in its kernel's summation order). The bridge kinds of alesha-v3 and Loop4-HC are named;
+  this release reads R5-A's format alone and refuses the others by name.
 - **The R5-A loader (`src/recur/fmt_r5a.c`, `fmt_r5a_map.c`):** #93's `sushi-dsv41-loop-v1` reader writing the spec,
   stricter: every key of loop.json, `adapters.*` and each `adapter_config.json` is used, checked or listed as
   informational, any other refused by name. Every tensor one role (488 of 488 on the r5a checkpoints, 428 of 428 on
   v41-000060), shapes from the model's sites.
 - **DeepSeek on it (`include/osmos/ds4/recur.h`, `src/ds4/ds4_recur.c`, `hip_ds4_recur.c`):** its eight sites by
   canonical name, its rule for a repeatable core; the step iterates the module's schedule (the window ring a visit's
-  slot, the f_pre mix the anchor's aux), `recur_lora` after each adapted projection. #93's `osmos/ds4/loop.h`,
-  `loop.c`, `loop_map.c`, `hip_ds4_loop.c`, `ds4_loop_ops.h` and `ds4_loop.hip` are gone into the module.
-- **The installer:** `osmos_install.py osmos-evo-1017 --recur [v41-000060|r5a-000300|r5a-000250] [--recur-passes T]
+  slot, the f_pre mix the anchor's aux), `recur_lora_at` after each adapted projection (preserving `0.26.0` whole-resident
+  `keep` side-stream `s2` overlap and unadapted-visit `drop_shh`). #93's `osmos/ds4/loop.h`, `loop.c`, `loop_map.c`,
+  `hip_ds4_loop.c`, `ds4_loop_ops.h` and `ds4_loop.hip` are gone into the module.
+- **The installer:** `osmos_install.py osmos-evo-1017[-fast] --recur [v41-000060|r5a-000300|r5a-000250] [--recur-passes T]
   [--recur-cd w]` fetches the adapter (~126 MB; an r5a checkpoint ~141 MB; pinned by commit and SHA-256 in
-  `packs.json`'s `recur`, its `format` `r5a`), lays it out under `<pack>/recur/` and writes osmos.json's `recur`.
-  Default `v41-000060`, T 2, LoopCD off: its coda LoRAs on layers 36-37 alone, where `r5a-000300`'s reasoning sometimes
-  never closed on a casual agent turn (DESIGN.md, "v41-000060 and the reasoning that never closes"). `--recur --rig` is
-  refused until the release rig builds runs the module (`recur.<id>.since`: 0.26.0).
+  `packs.json`'s `recur`, its `format` `r5a`), lays it out under `<pack>/recur/` and writes osmos.json's `recur` (omitting
+  `drafter` while drafter+recur is refused). Default `v41-000060`, T 2, LoopCD off: its coda LoRAs on layers 36-37 alone,
+  where `r5a-000300`'s reasoning sometimes never closed on a casual agent turn (DESIGN.md, "v41-000060 and the reasoning
+  that never closes"). `--recur --rig` is refused until the release rig builds runs the module (`recur.<id>.since`:
+  0.27.0).
 - **Tests:** `test_recur_schedule` (every core of every model to 24 layers, 40 and 64, T 2 .. 8: #93's visits and
   slots), `test_recur_r5a` (#93's 26 broken adapters refused by name, unknown keys, the format rules, the six real
   checkpoints), `test_recur_ref` and `test_recur_ops_gpu` (each op against the reference's `math_ops.py` and the C
-  reference: lora_add's and LoopCD's bits, the entry to rel L2 6e-9), `test_recur_ds4_golden` (greedy ids and every
-  step's logits, hashed, at the stock forward, T 1, 2 and 3 with LoopCD, 1, 4 and 8 streams, a 5K prompt in two chunk
-  sizes, a saved and loaded state, a mark, a held turn: written by #93's forward rebased onto 0.25.2, the same bits on
-  the module), `tests/api` (`Recur`), `tools/install/test_install.py` (`Recur`).
+  reference: lora_add's and LoopCD's bits, the entry to rel L2 6e-9, plus self-contained GPU vs C-ref and adversarial
+  refusals), `test_recur_ds4_golden` (greedy ids and every step's logits, hashed, at the stock forward, T 1, 2 and 3
+  with LoopCD, 1, 4 and 8 streams, a 5K prompt in two chunk sizes, a saved and loaded state, a mark, a held turn:
+  written by #93's forward rebased onto 0.25.2, the same bits on the module), `test_recur_keep_gpu` (`keep` + `T=2`
+  whole-resident `s2`/`drop_shh` vs streamed vs probed 0-ULP parity, identity normalization, fail-fast refusals),
+  `tests/api` (`Recur`, `RecurMaxArgv`), `tools/install/test_install.py` (`Recur`).
 
 ## [0.26.1]: Qwen4 & Qwen3.8 long-context prefill (+10–35%) and cost-depth MTP drafting (+8–15%)
 

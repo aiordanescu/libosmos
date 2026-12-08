@@ -226,6 +226,8 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     return forward_destroy(f), NULL;
   if (o->drafter)
     fwd_taps_plan(f, at);
+  if (!fwd_recur_check(f, &o->recur, err))
+    return dspark_index_destroy(dix), forward_destroy(f), NULL;
   bool ok = true, direct = true;
   for (int i = 0; ok && i < w->n_files; i++) /* the model's files, then an overlay's (weights.h) */
     ok = (f->fds[i] = open(w->paths[i], O_RDONLY)) >= 0 &&

@@ -22,9 +22,13 @@ typedef struct RecurLoraDev
 } RecurLoraDev;
 
 /* y[t][g out + o] += scale (x_t,g a_g b_g)[o] for n tokens: x row t at x + t xs (group g's at g in), or - x NULL - the
-   tiled f16 x16 (mm.h's layout, rows groups in wide); y row t at y + t ys. mid: n groups rank floats of the caller's */
+   tiled f16 x16 (mm.h's layout, rows groups in wide); y row t at y + t ys. mid: n groups rank floats of the caller's;
+   recur_lora_add_cap takes mid's capacity in floats (at least n groups rank; when >= n groups RECUR_RANK_MAX, small
+   decode steps split across workgroups with the same bit-exact summation order) */
 bool recur_lora_add(const RecurLoraDev *l, const float *x, uint32_t xs, const void *x16, uint32_t n, float *mid, float *y,
                     uint32_t ys, void *stream);
+bool recur_lora_add_cap(const RecurLoraDev *l, const float *x, uint32_t xs, const void *x16, uint32_t n, float *mid,
+                        uint64_t mid_cap, float *y, uint32_t ys, void *stream);
 /* R5-A's WorkspaceEntry: n tokens' hc streams of d, each row out = anchor + tanh(gs) (s_hat - anchor) + gm (pair a b), pair
    = [s / rms(s), anchor / rms(anchor)], s_hat = (s / rms(s)) rms(anchor) / rms(s / rms(s)) - gs, gm [hc][d], a
    [2 d][rank], b [rank][d]. out may be s. scratch: recur_entry_r5a_scratch(n hc, rank) floats */

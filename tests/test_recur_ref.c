@@ -145,6 +145,13 @@ int main(void)
   assert(recur_ref_cd(an, s, 0.0f, N, D, cd));
   assert(!recur_ref_cd(an, s, 0.3f, 0, D, cd) && !recur_ref_lora_add(&(RecurLoraDev){a, b, IN, OUT, 12, G, 2.0f}, x,
                                                                        G * IN, N, y, G * OUT));
+  /* non-finite scalars and 32-bit stride/row overflows refused without writing */
+  assert(!recur_ref_cd(an, s, NAN, N, D, cd) && !recur_ref_cd(an, s, INFINITY, N, D, cd));
+  assert(!recur_ref_lora_add(&(RecurLoraDev){a, b, IN, OUT, R, G, NAN}, x, G * IN, N, y, G * OUT));
+  assert(!recur_ref_lora_add(&(RecurLoraDev){a, b, IN, OUT, R, G, INFINITY}, x, G * IN, N, y, G * OUT));
+  assert(!recur_ref_lora_add(&(RecurLoraDev){a, b, 1u << 20, OUT, R, 1u << 16, 2.0f}, x, UINT32_MAX, N, y, G * OUT));
+  assert(!recur_ref_entry_r5a(an, s, gs, gm, ea, eb, HC, (1u << 31), R, 1, out));
+  assert(!recur_ref_entry_r5a(an, s, gs, gm, ea, eb, 1u << 20, D, R, 1u << 16, out));
   assert(!memcmp(cd, an, sizeof cd));
   printf("  cd             omega 0 the input's bits\n");
   printf("[test_recur_ref] ok\n");

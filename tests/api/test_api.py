@@ -1516,7 +1516,8 @@ class Recur(Served, unittest.TestCase):
 
     def test_1_refused(self):
         for bad in ({"passes": 2}, {"path": "/x"}, {"path": "/x", "passes": 0}, {"path": "/x", "passes": "2"},
-                    {"path": "/x", "passes": 2, "cd": "0.3"}, {"path": "/x", "passes": 2, "cd_ref": "last"},
+                    {"path": "/x", "passes": 2, "cd": "0.3"}, {"path": "/x", "passes": 2, "cd": 1e40},
+                    {"path": "/x", "passes": 2, "cd": -1e40}, {"path": "/x", "passes": 2, "cd_ref": "last"},
                     {"path": "/x", "passes": 2, "depth": 3}, {"dir": "/x", "passes": 2}):
             Npu.refused(self, {"recur": bad}, "recur")
         Npu.refused(self, {"recur": "/x"}, "recur")
@@ -1529,6 +1530,24 @@ class Recur(Served, unittest.TestCase):
         body = self.get("/metrics")[1].decode()
         self.assertIn('osmos_recur_info{model_name="osmos-test",adapter="v41-000060",passes="2"} 1', body)
         self.assertIn("# TYPE osmos_recur_info gauge", body)
+
+
+class RecurMaxArgv(Served, unittest.TestCase):
+    """every osmos.json flag set at once (keep + recur + slots + npu + toggles) fits within CONFIG_ARGS_MAX"""
+    settings = {
+        "parallel": 4, "max_tokens": 2048, "engram": "/e", "picks": "/p", "drafter": "/d", "overlay": "/o", "lsa": "/l",
+        "no_guess": True, "stream_ngram": True, "kv_q8": True, "int8": False, "keep": 271, "profile": True,
+        "stats": True, "rope_stages": "0:1", "npu": "/n", "npu_share": 0.15, "fill_gib": 8, "kv_tokens": 4096,
+        "slots": {"keep": False, "dir": "/s", "cap": 4, "gb": 16, "ram_gb": 8, "min": 1024, "days": 7},
+        "recur": {"path": "/r", "passes": 2, "cd": 0.3, "cd_ref": "first"},
+    }
+
+    def test_0_all_flags_fit(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertIn("--keep", argv)
+        self.assertIn("--recur", argv)
+        self.assertIn("--recur-cd-ref", argv)
 
 
 class FillZero(Fill):

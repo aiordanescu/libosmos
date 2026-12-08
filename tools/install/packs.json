@@ -317,7 +317,7 @@
     "r5a": {
       "title": "R5-A recurrent-depth adapter (sliderforthewin/Looped-DeepSeek-V4.1-Flash; v41-000060 ~126 MB, an r5a checkpoint ~141 MB): layers 24-35 run T times; --recur",
       "format": "r5a",
-      "since": "0.26.0", "default": "v41-000060",
+      "since": "0.27.0", "default": "v41-000060",
       "checkpoints": {
         "r5a-000250": {"root": "checkpoints/r5a-000250/", "passes": 2, "cd": 0.3,
                        "note": "the adapter card's recipe for sushi's STQ-1.75bpw packs (T 2, LoopCD omega 0.3); on the packs here it degrades into word salad (#1)",
@@ -346,6 +346,7 @@
     "osmos-evo-1017-fast": {
       "title": "DeepSeek-V4.1-Flash-1017 osmos-evo-1017 pruned: each layer's 271 most-used experts of 384, wholly in memory on a 128 GB box - faster at depth and with many agents, weaker on general knowledge; evo's files (nothing more to fetch), 1M context (shorter: --ctx 512k)",
       "shards": ["evo-a2-1", "evo-a2-2", "evo-a2-3", "evo-a2-4"], "gpu_gib": 7,
+      "recur": "r5a",
       "table": {"file": "engram-mxfp8", "slot": [5, 5]},
       "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_m", "npu": "npu-ds",
       "rig": {"id": "deepseek-1017-evo-fast", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
