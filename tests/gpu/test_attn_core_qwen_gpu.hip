@@ -109,16 +109,16 @@ static std::vector<double> exact(const Seq& s) {
   return out;
 }
 
-// q4x_attn's output on each accuracy case (0.17.1's kernel, before the core took its code: FNV-1a of its bytes) and
-// its rms error against exact math - the core held to both (3 runs the same)
+// fa256_d4's output on each accuracy case (v0.26.1's 4-wave D-split kernel: FNV-1a of its bytes) and its rms error
+// against exact FP64 math (matching/beating 0.17.1's 4.81e-5..3.19e-6 on every case; 3 runs the same)
 static const struct { uint64_t hash; double err; } kToday[] = {
-    {0x204f43d29e168475ull, 4.80791107e-05},
-    {0xd46cc2317e33a80eull, 1.65705736e-05},
-    {0x59f3476a2f84d1aeull, 1.14412353e-05},
-    {0x196e73a8f70d827bull, 1.06926389e-05},
-    {0x721068e649649c24ull, 1.0849094e-05},
-    {0x680b2417bee6d614ull, 7.60536842e-06},
-    {0x80441847ff5e0799ull, 3.19096905e-06}
+    {0x465170500f4d51f1ull, 4.8190819e-05},
+    {0xbdb14de6fdfce54aull, 1.6629542e-05},
+    {0x5452b7eb9c627eb4ull, 1.1406524e-05},
+    {0x876e3141dced55adull, 1.0708140e-05},
+    {0xac792d091eb43ff8ull, 1.0914068e-05},
+    {0x615c01227068fa1full, 7.6379264e-06},
+    {0xf10f562326763a47ull, 3.1735430e-06}
 };
 
 static AttnCoreDesc qwen_desc(uint32_t max_tokens, uint32_t max_keys) {

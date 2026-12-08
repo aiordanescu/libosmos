@@ -128,7 +128,8 @@ int main(void)
       check(!draft_depth_keep(&d, bad[i], &r) && r.e == 1.0f && r.p == 1.0f, "a bad confidence refused");
     }
     DraftRound r = draft_round_start();
-    check(!draft_depth_more(&d, NAN, &r), "no more drafts after a NaN");
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+      check(!draft_depth_more(&d, bad[i], &r), "no more drafts after a bad confidence");
   }
   /* draft_depth_more: a certain head drafts on when a row and a step cost less than a token; never past break-even */
   {

@@ -48,10 +48,19 @@ __device__ inline uint32_t select_core(uint32_t n, uint32_t k, const Key& key, c
         if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & (kBins - 1)], 1u);
       }
     } else {
+      uint32_t last_b = 0xffffffffu, run = 0;
       for (uint32_t c = tid; c < n; c += kSelectThreads) {
         const uint32_t u = key(c);
-        if ((u & mask) == prefix) atomicAdd(&hist[(u >> shift) & (kBins - 1)], 1u);
+        if ((u & mask) == prefix) {
+          const uint32_t b = (u >> shift) & (kBins - 1);
+          if (b == last_b) run++;
+          else {
+            if (run) atomicAdd(&hist[last_b], run);
+            last_b = b, run = 1;
+          }
+        }
       }
+      if (run) atomicAdd(&hist[last_b], run);
     }
     __syncthreads();
     if (tid == 0) {  // the bin the need-th highest of the candidates falls in, from the top
@@ -68,7 +77,7 @@ __device__ inline uint32_t select_core(uint32_t n, uint32_t k, const Key& key, c
       }
     }
     __syncthreads();
-    if (shift == 32 - kRadixBits && shift > 0 && bin_n <= kCandCap) {  // the first pass done: its bin's keys gathered
+    if (!listed && shift > 0 && bin_n <= kCandCap) {  // first pass whose target bin fits in LDS: gather once
       if (tid == 0) n_cand = 0;
       __syncthreads();
       for (uint32_t c = tid; c < n; c += kSelectThreads) {

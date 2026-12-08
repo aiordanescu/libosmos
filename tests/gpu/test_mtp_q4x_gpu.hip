@@ -20,6 +20,7 @@ constexpr uint32_t kCtx = 1024, kStep = 256, kPrompt = 200, kGen = 96;
 constexpr const char* kMtp = "%s/Models/qwen38/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf";
 constexpr const char* kDflash = "%s/Models/qwen38/DFlash2/dflash2-Q8_0.gguf";
 constexpr const char* kQwen4 = "%s/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
+constexpr const char* kQwen4Q4 = "%s/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf";
 
 static std::vector<int32_t> dump_ids() {
   FILE* f = std::fopen((home_path(kQwenDump) + "/ids.txt").c_str(), "r");
@@ -223,7 +224,7 @@ static void drafted(OsmosModel* m, const std::vector<int32_t>& ids, const std::s
   CHECK(accepted > 0);
   oseq_destroy(s);
   if (f) firsts(e, ids, f);
-  if (!std::strcmp(name, "the MTP head")) restored(e, ids), window_seeded(e, ids);
+  if (no_depth) restored(e, ids), window_seeded(e, ids);
   drafted_together(e, ids, OSMOS_DRAFT_CONF_MIN, OSMOS_DRAFT_CUM_MIN, false);
   drafted_together(e, ids, 0.0f, 0.0f, true);  // the first's drafts cut at the context's end, the others' whole
   osmos_destroy(e);
@@ -268,8 +269,9 @@ int main() {
   if (has_mtp) by_cost_and_floors(m, ids, mtp);
   if (has_dflash) drafted(m, ids, dflash, "DFlash2", false, nullptr);
   osmos_close(m);
-  // Qwen4-35B-A3B's own head (the drafter "inline": the model's nextn layer), where its UD-IQ4_XS set is
-  const std::string q4 = home_path(kQwen4);
+  // Qwen4-35B-A3B's own head (the drafter "inline": the model's nextn layer), where a Qwen4 set is present
+  std::string q4 = home_path(kQwen4);
+  if (access(q4.c_str(), R_OK)) q4 = home_path(kQwen4Q4);
   if (!access(q4.c_str(), R_OK)) {
     const OsmosFiles f4 = {q4.c_str(), nullptr, nullptr};
     OsmosModel* m4 = osmos_open(&f4, err);
@@ -278,7 +280,7 @@ int main() {
     by_cost_and_floors(m4, ids, "inline");
     osmos_close(m4);
   } else
-    std::printf("  Qwen4-35B-A3B: no UD-IQ4_XS set, skipped\n");
+    std::printf("  Qwen4-35B-A3B: not present, skipped\n");
   std::printf("[test_mtp_q4x_gpu] ok\n");
   return 0;
 }

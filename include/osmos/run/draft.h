@@ -52,6 +52,8 @@ static inline bool draft_depth_keep(const DraftDepth *d, float conf, DraftRound 
 
 static inline bool draft_depth_more(const DraftDepth *d, float conf, const DraftRound *r)
 {
+  if (!(conf >= 0.0f && conf <= 1.0f))
+    return false;
   const float p = r->p * powf(conf, d->gamma);
   return (r->e + p) * r->c > r->e * (r->c + d->row + d->step);
 }
