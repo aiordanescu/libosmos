@@ -79,8 +79,33 @@ static void same(const char* pack, const char* when, const Osmos* e, uint64_t ou
   CHECK(lib == led);
 }
 
+static std::string resolve_model(const Pack& p) {
+  std::string m = home(p.model);
+  if (!access(m.c_str(), R_OK)) return m;
+  if (!std::strncmp(p.name, "qwen4-", 6)) {
+    if (const char* ev = std::getenv("OSMOS_TEST_QWEN4")) return ev;
+    std::string fb = home("/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf");
+    if (!access(fb.c_str(), R_OK)) return fb;
+  }
+  return m;
+}
+
+static std::string resolve_recur(const Pack& p) {
+  if (!p.recur) return {};
+  std::string r = home(p.recur);
+  if (!access(r.c_str(), R_OK)) return r;
+  static const char kPref[] = "/osmos-recur-adapters/";
+  if (!std::strncmp(p.recur, kPref, sizeof(kPref) - 1)) {
+    const char* rel = p.recur + (sizeof(kPref) - 1);
+    if (const char* ev = std::getenv("OSMOS_TEST_RECUR")) return std::string(ev) + "/" + rel;
+    std::string fb = home("/Models/looped-qwen4/") + rel;
+    if (!access(fb.c_str(), R_OK)) return fb;
+  }
+  return r;
+}
+
 static bool one(const Pack& p) {
-  const std::string model = home(p.model), lsa = home(p.lsa), drafter = home(p.drafter), recur = home(p.recur);
+  const std::string model = resolve_model(p), lsa = home(p.lsa), drafter = home(p.drafter), recur = resolve_recur(p);
   if (access(model.c_str(), R_OK) || (p.need_drafter && (!p.drafter || access(drafter.c_str(), R_OK))) ||
       (p.recur && access(recur.c_str(), R_OK)))
     return std::printf("  %s: no pack, skipped\n", p.name), false;

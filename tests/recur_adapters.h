@@ -77,8 +77,8 @@ static inline uint64_t ta_count(const TaTensor *t)
   return n;
 }
 
-/* tensor k's value i: distinct across tensors and positions, never zero (unless zeroed) */
-static inline float ta_value(int k, uint64_t i) { return (float)(k + 1) * 0.5f + (float)(i % 1000) * 0.001f; }
+/* tensor k's value i: distinct across tensors and positions, never zero (unless zeroed), exact binary F32 (FMA-invariant) */
+static inline float ta_value(int k, uint64_t i) { return (float)(k + 1) * 0.5f + (float)(i % 1000) * (1.0f / 2048.0f); }
 
 static char ta_dir[] = "/tmp/test_recur_XXXXXX";
 

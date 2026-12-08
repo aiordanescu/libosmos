@@ -88,7 +88,7 @@ static bool one(const SmallPack& p) {
     CHECK(!osmos_create(m, &q, err) && std::strstr(err, "no_draft_depth"));
     named_once(arch, "no_draft_depth refused", err);
   }
-  // recur (a looped adapter) DeepSeek's alone in this build: every small pack's family refuses it, named
+  // recur (a looped adapter: DeepSeek-V4.1 and Qwen): every small pack's family refuses it, named
   {
     OsmosOptions q = small_pack_options(m, 1024);
     q.recur = "/nonexistent", q.recur_passes = 2;
