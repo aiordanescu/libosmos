@@ -1,0 +1,280 @@
+// the vision transformer's steps (osmos/gpu/vit_ops.h) against double-precision references on seeded data: the patch
+// embedding with its position taps, LayerNorm (its F32 and its tiled f16, a merger's 4 rows one), the MLP's bias and
+// both GELUs, the residual (bit for bit), the qkv's rotary and tiles, the bidirectional attention at sizes that pad
+// (n 64, 100, 333; heads of 72 and 64 dims) - and every step twice, the same bits. needs a GPU; 77 without.
+#include <hip/hip_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "mm.h"
+
+extern "C" {
+#include "osmos/gpu/vit_ops.h"
+}
+
+#define CHECK(x)                                                                 \
+  do {                                                                           \
+    if (!(x)) {                                                                  \
+      std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #x); \
+      std::_Exit(1);                                                             \
+    }                                                                            \
+  } while (0)
+
+static uint64_t g_seed = 0x9e3779b97f4a7c15ull;
+static float noise(float scale) {  // uniform in [-scale, scale)
+  g_seed = g_seed * 6364136223846793005ull + 1442695040888963407ull;
+  return scale * ((float) (g_seed >> 40) / (float) (1ull << 24) * 2.0f - 1.0f);
+}
+
+template <typename T>
+static T* dev(const std::vector<T>& h) {
+  T* d = nullptr;
+  CHECK(hipMalloc(&d, h.size() * sizeof(T) + 16) == hipSuccess);
+  CHECK(hipMemcpy(d, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice) == hipSuccess);
+  return d;
+}
+template <typename T>
+static std::vector<T> host(const T* d, size_t n) {
+  std::vector<T> h(n);
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  CHECK(hipMemcpy(h.data(), d, n * sizeof(T), hipMemcpyDeviceToHost) == hipSuccess);
+  return h;
+}
+static void* zeros(size_t bytes) {
+  void* d = nullptr;
+  CHECK(hipMalloc(&d, bytes + 16) == hipSuccess && hipMemset(d, 0, bytes + 16) == hipSuccess);
+  return d;
+}
+static uint32_t whole(uint32_t n, uint32_t m) { return (n + m - 1) / m * m; }
+static float h2f(_Float16 h) { return (float) h; }
+
+static void patch_embed() {
+  const uint32_t n = 70, k = 48, dim = 80, side = 4;
+  std::vector<float> px(n * k), w(dim * k), b(dim), pos(side * side * dim), wts(n * 4);
+  std::vector<int32_t> taps(n * 4);
+  for (auto& v : px) v = noise(1.0f);
+  for (auto& v : w) v = noise(0.2f);
+  for (auto& v : b) v = noise(0.5f);
+  for (auto& v : pos) v = noise(1.0f);
+  for (uint32_t i = 0; i < n * 4; i++) taps[i] = (int32_t) ((i * 7 + 3) % (side * side)), wts[i] = noise(0.5f) + 0.5f;
+  float *dpx = dev(px), *dw = dev(w), *db = dev(b), *dpos = dev(pos), *dwt = dev(wts), *dh = (float*) zeros(n * dim * 4);
+  int32_t* dt = dev(taps);
+  CHECK(vit_patch_embed(dpx, n, k, dw, db, dim, dt, dwt, dpos, dh, nullptr));
+  auto h1 = host(dh, n * dim);
+  CHECK(vit_patch_embed(dpx, n, k, dw, db, dim, dt, dwt, dpos, dh, nullptr));
+  auto h2 = host(dh, n * dim);
+  CHECK(std::memcmp(h1.data(), h2.data(), n * dim * 4) == 0);
+  double worst = 0;
+  for (uint32_t t = 0; t < n; t++)
+    for (uint32_t o = 0; o < dim; o++) {
+      double s = b[o];
+      for (uint32_t c = 0; c < k; c++) s += (double) w[o * k + c] * px[t * k + c];
+      for (int j = 0; j < 4; j++) s += (double) pos[taps[4 * t + j] * dim + o] * wts[4 * t + j];
+      worst = std::fmax(worst, std::fabs(s - h1[t * dim + o]) / (1.0 + std::fabs(s)));
+    }
+  CHECK(worst < 1e-5);
+  std::printf("  patch embedding: %u x %u from %u, the taps' sum: within %.1e of double, twice the same bits\n", n, dim,
+              k, worst);
+  (void) hipFree(dpx), (void) hipFree(dw), (void) hipFree(db), (void) hipFree(dpos), (void) hipFree(dwt), (void) hipFree(dh), (void) hipFree(dt);
+}
+
+static void layernorm() {
+  const uint32_t n = 36, dim = 96, group = 4;  // 9 merged rows: x16's tile of 16 rows, 7 of them pad
+  std::vector<float> x(n * dim), w(dim), b(dim);
+  for (uint32_t i = 0; i < n * dim; i++) x[i] = noise(3.0f) + (i % dim == 5 ? 40.0f : 0.0f);
+  for (auto& v : w) v = noise(1.0f) + 1.0f;
+  for (auto& v : b) v = noise(0.3f);
+  const uint32_t xts = group * dim, rows16 = whole(n / group, 16);
+  float *dx = dev(x), *dw = dev(w), *db = dev(b), *dy = (float*) zeros(n * dim * 4);
+  _Float16* x16 = (_Float16*) zeros((size_t) rows16 * xts * 2);
+  (void) hipMemset(x16, 0x7b, (size_t) rows16 * xts * 2);  // the pad rows must be written, not left
+  int32_t* ovf = (int32_t*) zeros(4);
+  CHECK(vit_layernorm(dx, n, dim, dw, db, 1e-6f, dy, x16, group, ovf, nullptr));
+  auto y = host(dy, n * dim);
+  auto xh = host(x16, (size_t) rows16 * xts);
+  double worst = 0;
+  for (uint32_t t = 0; t < n; t++) {
+    double mean = 0, var = 0;
+    for (uint32_t c = 0; c < dim; c++) mean += x[t * dim + c];
+    mean /= dim;
+    for (uint32_t c = 0; c < dim; c++) var += (x[t * dim + c] - mean) * (x[t * dim + c] - mean);
+    var /= dim;
+    for (uint32_t c = 0; c < dim; c++) {
+      const double r = (x[t * dim + c] - mean) / std::sqrt(var + 1e-6) * w[c] + b[c];
+      worst = std::fmax(worst, std::fabs(r - y[t * dim + c]));
+      CHECK(h2f(xh[mm::x16_at(t / group, t % group * dim + c, xts)]) == (float) (_Float16) y[t * dim + c]);
+    }
+  }
+  for (uint32_t r = n / group; r < rows16; r++)
+    for (uint32_t c = 0; c < xts; c++) CHECK(h2f(xh[mm::x16_at(r, c, xts)]) == 0.0f);
+  CHECK(worst < 2e-5 && host(ovf, 1)[0] == 0);
+  std::printf("  layernorm: within %.1e of double; its f16 a merger's %u rows one, the pad rows zero\n", worst, group);
+  (void) hipFree(dx), (void) hipFree(dw), (void) hipFree(db), (void) hipFree(dy), (void) hipFree(x16), (void) hipFree(ovf);
+}
+
+static void bias_act() {
+  const uint32_t n = 21, cols = 40, xts = 48;
+  std::vector<float> y(n * cols), b(cols);
+  for (auto& v : y) v = noise(6.0f);
+  for (auto& v : b) v = noise(1.0f);
+  float *dy = dev(y), *db = dev(b);
+  const uint32_t rows = whole(n, 16);
+  _Float16 *x16 = (_Float16*) zeros((size_t) rows * xts * 2), *lo16 = (_Float16*) zeros((size_t) rows * xts * 2);
+  int32_t* ovf = (int32_t*) zeros(4);
+  for (int a = 0; a < 2; a++) {
+    (void) hipMemset(x16, 0x7b, (size_t) rows * xts * 2);
+    CHECK(vit_bias_act(dy, n, cols, cols, db, a ? VIT_GELU_ERF : VIT_GELU_TANH, x16, lo16, xts, ovf, nullptr));
+    auto xh = host(x16, (size_t) rows * xts), xl = host(lo16, (size_t) rows * xts);
+    for (uint32_t t = 0; t < rows; t++)
+      for (uint32_t c = 0; c < xts; c++) {
+        const float got = h2f(xh[mm::x16_at(t, c, xts)]);
+        const double both = (double) got + h2f(xl[mm::x16_at(t, c, xts)]);
+        if (t >= n || c >= cols) {
+          CHECK(got == 0.0f);
+          continue;
+        }
+        const double z = (double) y[t * cols + c] + b[c];
+        const double r = a ? 0.5 * z * (1 + std::erf(z / std::sqrt(2.0)))
+                           : 0.5 * z * (1 + std::tanh(std::sqrt(2.0 / M_PI) * (z + 0.044715 * z * z * z)));
+        CHECK(std::fabs(got - r) <= 1e-3 * (1 + std::fabs(r)));  // f16's rounding
+        CHECK(std::fabs(both - r) <= 2e-6 * (1 + std::fabs(r)));  // the two parts: the F32 value's
+      }
+  }
+  CHECK(host(ovf, 1)[0] == 0);
+  std::printf("  bias + GELU (tanh, erf): within f16's rounding of double, its two parts within 2e-6, the pad zero\n");
+  (void) hipFree(dy), (void) hipFree(db), (void) hipFree(x16), (void) hipFree(lo16), (void) hipFree(ovf);
+}
+
+static void residual() {
+  const uint32_t n = 13, dim = 50;
+  std::vector<float> h(n * dim), y(n * dim), y2(n * dim), b(dim);
+  for (auto& v : h) v = noise(10.0f);
+  for (auto& v : y) v = noise(3.0f);
+  for (auto& v : y2) v = noise(0.01f);
+  for (auto& v : b) v = noise(1.0f);
+  float *dh = dev(h), *dy = dev(y), *dy2 = dev(y2), *db = dev(b);
+  CHECK(vit_residual(dh, dy, dy2, db, n, dim, nullptr));
+  auto got = host(dh, n * dim);
+  for (uint32_t i = 0; i < n * dim; i++) {
+    volatile float sum = y[i] + y2[i];
+    volatile float add = sum + b[i % dim];
+    volatile float want = h[i] + add;
+    CHECK(got[i] == want);
+  }
+  std::printf("  residual: h + ((y + y2) + b), bit for bit\n");
+  (void) hipFree(dh), (void) hipFree(dy), (void) hipFree(dy2), (void) hipFree(db);
+}
+
+// the rotary and the tiles, then the attention on them, against double over the same f16 operands
+static void attention(uint32_t n, uint32_t heads, uint32_t hd, uint32_t gw) {
+  const uint32_t dim = heads * hd, n_pad = whole(n, VIT_QUERIES), hdp = whole(hd, 16), quarter = hd / 4;
+  const uint32_t gh = n / gw;
+  CHECK(gh * gw == n);
+  std::vector<float> qkv(n * 3 * dim), b(3 * dim), ct(64 * quarter), st(64 * quarter);
+  for (auto& v : qkv) v = noise(2.0f);
+  for (auto& v : b) v = noise(0.5f);
+  for (uint32_t p = 0; p < 64; p++)
+    for (uint32_t j = 0; j < quarter; j++) {
+      const double a = p * std::pow(10000.0, -2.0 * j / (hd / 2));
+      ct[p * quarter + j] = (float) std::cos(a), st[p * quarter + j] = (float) std::sin(a);
+    }
+  float *dq = dev(qkv), *db = dev(b), *dc = dev(ct), *ds = dev(st);
+  const size_t hb = (size_t) n_pad * heads * hdp * 2;
+  _Float16 *q16 = (_Float16*) zeros(2 * hb), *k16 = (_Float16*) zeros(2 * hb), *v16 = (_Float16*) zeros(hb);
+  int32_t* ovf0 = (int32_t*) zeros(4);
+  CHECK(vit_qkv_rope(dq, db, n, n_pad, heads, hd, gw, 2, dc, ds, q16, k16, v16, ovf0, nullptr));
+  CHECK(host(ovf0, 1)[0] == 0);
+  (void) hipFree(ovf0);
+  auto qh = host(q16, hb), kh = host(k16, hb), vh = host(v16, hb / 2);
+  auto both = [&](const std::vector<_Float16>& x, uint64_t i) { return (double) h2f(x[i]) + h2f(x[hb / 2 + i]); };
+  const uint32_t RT = n_pad / 16, DT = hdp / 16;
+  auto at = [&](uint32_t h, uint32_t t, uint32_t d) {
+    return (((uint64_t) h * RT + t / 16) * DT + d / 16) * 256 + (t % 16) * 16 + d % 16;
+  };
+  auto at_v = [&](uint32_t h, uint32_t t, uint32_t d) {
+    return (((uint64_t) h * RT + t / 16) * DT + d / 16) * 256 + (d % 16) * 16 + t % 16;
+  };
+  for (uint32_t h = 0; h < heads; h++)  // the rotary: each pair turned by its row's or column's angle
+    for (uint32_t t = 0; t < n_pad; t++)
+      for (uint32_t d = 0; d < hdp; d++) {
+        float q = 0, k = 0, v = 0;
+        if (t < n && d < hd) {
+          const uint32_t blk = t / 4, in = t % 4, row = blk / (gw / 2) * 2 + in / 2, col = blk % (gw / 2) * 2 + in % 2;
+          const uint32_t half = hd / 2, j = d % half, p = j < quarter ? row : col, jj = j < quarter ? j : j - quarter;
+          const uint32_t a = h * hd + d, pa = h * hd + (d < half ? d + half : d - half);
+          const double c = ct[p * quarter + jj], s = st[p * quarter + jj];
+          const double q0 = (double) qkv[t * 3 * dim + a] + b[a], qp = (double) qkv[t * 3 * dim + pa] + b[pa];
+          const double k0 = (double) qkv[t * 3 * dim + dim + a] + b[dim + a];
+          const double kp = (double) qkv[t * 3 * dim + dim + pa] + b[dim + pa];
+          q = (float) (d < half ? q0 * c - qp * s : q0 * c + qp * s);
+          k = (float) (d < half ? k0 * c - kp * s : k0 * c + kp * s);
+          v = qkv[t * 3 * dim + 2 * dim + a] + b[2 * dim + a];
+        }
+        CHECK(std::fabs(both(qh, at(h, t, d)) - q) <= 1e-5 * (1 + std::fabs(q)));  // the two parts: F32's value
+        CHECK(std::fabs(both(kh, at(h, t, d)) - k) <= 1e-5 * (1 + std::fabs(k)));
+        CHECK(std::fabs(h2f(vh[at_v(h, t, d)]) - v) <= 2e-3f * (1 + std::fabs(v)));
+      }
+  const uint32_t rows = whole(n, 16);
+  _Float16* x16 = (_Float16*) zeros((size_t) rows * dim * 2);
+  int32_t* ovf = (int32_t*) zeros(4);
+  const float scale = 1.0f / std::sqrt((float) hd);
+  (void) hipMemset(x16, 0x7b, (size_t) rows * dim * 2);
+  CHECK(vit_attn(q16, k16, v16, n, n_pad, heads, hd, scale, x16, ovf, nullptr));
+  auto o1 = host(x16, (size_t) rows * dim);
+  CHECK(vit_attn(q16, k16, v16, n, n_pad, heads, hd, scale, x16, ovf, nullptr));
+  auto o2 = host(x16, (size_t) rows * dim);
+  CHECK(std::memcmp(o1.data(), o2.data(), o1.size() * 2) == 0 && host(ovf, 1)[0] == 0);
+  double err2 = 0, ref2 = 0, worst = 0;
+  std::vector<double> sc(n);
+  for (uint32_t h = 0; h < heads; h++)
+    for (uint32_t t = 0; t < rows; t++) {
+      if (t >= n) {
+        for (uint32_t d = 0; d < hd; d++) CHECK(h2f(o1[mm::x16_at(t, h * hd + d, dim)]) == 0.0f);
+        continue;
+      }
+      double mx = -1e300, sum = 0;
+      for (uint32_t s = 0; s < n; s++) {
+        double dot = 0;
+        for (uint32_t d = 0; d < hd; d++) dot += both(qh, at(h, t, d)) * both(kh, at(h, s, d));
+        sc[s] = dot * scale, mx = std::fmax(mx, sc[s]);
+      }
+      for (uint32_t s = 0; s < n; s++) sc[s] = std::exp(sc[s] - mx), sum += sc[s];
+      for (uint32_t d = 0; d < hd; d++) {
+        double r = 0;
+        for (uint32_t s = 0; s < n; s++) r += sc[s] / sum * h2f(vh[at_v(h, s, d)]);
+        const double g = h2f(o1[mm::x16_at(t, h * hd + d, dim)]);
+        err2 += (g - r) * (g - r), ref2 += r * r, worst = std::fmax(worst, std::fabs(g - r));
+      }
+    }
+  const double rel = std::sqrt(err2 / ref2);
+  CHECK(rel < 2e-3 && worst < 1e-2);
+  std::printf("  attention n %u (pad %u), %u heads of %u: rms %.1e relative, worst %.1e; twice the same bits\n", n,
+              n_pad, heads, hd, rel, worst);
+  (void) hipFree(dq), (void) hipFree(db), (void) hipFree(dc), (void) hipFree(ds), (void) hipFree(q16), (void) hipFree(k16), (void) hipFree(v16), (void) hipFree(x16),
+      (void) hipFree(ovf);
+}
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::printf("[test_vit_ops_gpu] start\n");
+  int ndev = 0;
+  if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) return std::printf("[test_vit_ops_gpu] skipped: no GPU\n"), 77;
+  patch_embed();
+  layernorm();
+  bias_act();
+  residual();
+  attention(64, 2, 72, 8);
+  attention(100, 4, 72, 10);
+  attention(336, 2, 72, 24);
+  attention(120, 2, 64, 12);
+  CHECK(!vit_attn(nullptr, nullptr, nullptr, 1, 64, 1, 72, 1.0f, nullptr, nullptr, nullptr));
+  CHECK(!vit_qkv_rope(nullptr, nullptr, 10, 60, 1, 72, 2, 2, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                      nullptr));
+  std::printf("[test_vit_ops_gpu] ok\n");
+  return 0;
+}

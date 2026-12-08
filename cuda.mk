@@ -19,13 +19,15 @@ CUDA_GPUFLAGS = -x cuda --cuda-path=$(CUDA_VIEW) --cuda-gpu-arch=$(CUDA_ARCH) -O
 	-Wno-unknown-cuda-version -Wno-pass-failed -isystem $(CUDA_SHIM)/compat -I$(CUDA_SHIM) -Iinclude -I$(KERNEL_DIR)
 CUDA_LINK = -L$(CUDA)/lib64 -lcudart -Wl,-rpath,$(CUDA)/lib64 -lpthread -lm
 
-CUDA_HOST_SRCS := $(filter-out $(SRC_DIR)/mem/hip_slots.c,$(filter-out $(SRC_DIR)/npu/%,$(shell find $(SRC_DIR) -name 'hip_*.c'))) \
+# the vision encoder (src/vision/hip_vision.c, kernels/vit.hip) out: its attention's softmax rows are RDNA's WMMA
+# lane layout (a lane's 8 rows, port.h's osmos_slots); CUDA's when vision comes to it
+CUDA_HOST_SRCS := $(filter-out $(SRC_DIR)/vision/%,$(filter-out $(SRC_DIR)/mem/hip_slots.c,$(filter-out $(SRC_DIR)/npu/%,$(shell find $(SRC_DIR) -name 'hip_*.c')))) \
 	$(SRC_DIR)/npu/hip_npu_none.c $(SRC_DIR)/mem/cuda_slots.c
 CUDA_HOST_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CUDA_OBJ)/%.o,$(CUDA_HOST_SRCS))
 # q4x_qsa.hip (Qwen-Next's indexer) out: its tiles' 57.6 KB of static shared memory past CUDA's 48 KB (RDNA's LDS
 # is 64 KB) - dynamic shared memory when Qwen-Next comes to CUDA. -Wno-pass-failed: an unroll clang's CUDA pipeline
 # declines (the MoE routers') is a speed, not a result
-CUDA_KERNEL_SRCS := $(filter-out $(KERNEL_DIR)/q4x_qsa.hip,$(wildcard $(KERNEL_DIR)/*.hip))
+CUDA_KERNEL_SRCS := $(filter-out $(KERNEL_DIR)/q4x_qsa.hip $(KERNEL_DIR)/vit.hip,$(wildcard $(KERNEL_DIR)/*.hip))
 CUDA_KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.hip,$(CUDA_OBJ)/kernels/%.o,$(CUDA_KERNEL_SRCS))
 CUDA_LIB := $(LIB_DIR)/libosmos_cuda.a
 CUDA_TESTS ?= test_kvfmt_gpu test_mv_gpu test_mv_f32_wide_gpu test_mm_gpu test_q8_gpu test_quant_gpu \
