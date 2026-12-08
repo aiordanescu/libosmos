@@ -9,7 +9,7 @@
 #include "osmos/ds4/recur.h"
 #include "osmos/err.h"
 
-bool fwd_recur_check(const Forward *f, const RecurOptions *o, char *err)
+static bool fwd_recur_check(const Forward *f, const RecurOptions *o, char *err)
 {
   if (!o->path && !o->passes && o->cd == 0.0f && !o->cd_first)
     return true;

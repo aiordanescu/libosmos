@@ -226,7 +226,9 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     return forward_destroy(f), NULL;
   if (o->drafter)
     fwd_taps_plan(f, at);
-  if (!fwd_recur_check(f, &o->recur, err))
+  /* a looped adapter before model I/O and dense/KV GPU allocations: invalid options, malformed adapter, or a drafter's
+     tap inside the core fails immediately (counted before experts take what is left) */
+  if (!fwd_recur_make(f, &o->recur, err))
     return dspark_index_destroy(dix), forward_destroy(f), NULL;
   bool ok = true, direct = true;
   for (int i = 0; ok && i < w->n_files; i++) /* the model's files, then an overlay's (weights.h) */
@@ -301,7 +303,6 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   }
   /* made whole (ForwardOptions'): the lane and the drafter, then the experts in what the whole build's budget leaves
      past them, then the NPU (it maps the experts' host slots) */
-  ok = ok && fwd_recur_make(f, &o->recur, err); /* (a looped adapter: before the experts take what is left) */
   ok = ok && fwd_lane_make(f, o->cpu_threads, o->cpu_cores, err);
   if (ok)
     f->lane = o->lane;

@@ -700,6 +700,7 @@ class Recur(unittest.TestCase):
         self.assertEqual(ids[-6:], r5a["checkpoints"]["v41-000060"]["files"])  # (the default: v41-000060, omega 0)
         for df in m["packs"]["osmos-evo-1017"]["drafter"]:  # (DSpark beside the adapter: its taps outside the core)
             self.assertIn(df, ids)
+        self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017-fast"], False, recur={}), ids)
         ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={"checkpoint": "r5a-000300"})
         self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000300"]["files"])  # (the one before it, on request)
 

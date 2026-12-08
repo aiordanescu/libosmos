@@ -70,9 +70,9 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
 
 bool recur_taps_ok(const RecurSchedule *s, const bool *tapped, int n, char err[OSMOS_ERR])
 {
-  if (!s || !tapped)
+  if (!s || !tapped || s->T <= 1)
     return true;
-  for (int l = s->core_start; l < s->core_end && l < n; l++)
+  for (int l = s->core_start > 0 ? s->core_start : 0; l < s->core_end && l < n; l++)
     if (tapped[l])
       return osmos_fail(err,
                         "recur: a drafter's tap at layer %d, inside the looped core [%d, %d) - a core layer is visited "

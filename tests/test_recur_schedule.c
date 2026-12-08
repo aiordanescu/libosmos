@@ -137,8 +137,19 @@ int main(void)
     }
     at[30] = true;
     assert(recur_taps_ok(NULL, at, 40, err));
+    assert(recur_taps_ok(sch, NULL, 40, err));
+    assert(recur_taps_ok(sch, at, 0, err));
     recur_schedule_stock(40, sch);
     assert(recur_taps_ok(sch, at, 40, err)); /* (the stock schedule: no core) */
+    /* defensive guards: T <= 1 even with non-zero core bounds, and negative core_start */
+    sch->core_start = 24, sch->core_end = 36;
+    assert(recur_taps_ok(sch, at, 40, err));
+    sch->T = 2, sch->core_start = -4, sch->core_end = 2;
+    memset(at, 0, sizeof at);
+    assert(recur_taps_ok(sch, at, 40, err));
+    at[0] = true;
+    osmos_clear(err);
+    assert(!recur_taps_ok(sch, at, 40, err) && strstr(err, "layer 0"));
     free(d);
     printf("  a drafter's taps: outside the core taken, inside refused by name (the layer, the core), T 2 .. 8\n");
   }
