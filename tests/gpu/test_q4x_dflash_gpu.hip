@@ -1,6 +1,6 @@
 // DFlash2's drafter on Qwen (osmos/q4x/forward.h, q4x_dflash_seed / q4x_dflash_draft) against its reference
 // (~/osmos-oracle/dflash2-chat: z-lab/dflash's model in torch, F32, the converted Q8_0 drafter's weights dequantized,
-// fed osmos's own taps of a chat's greedy path): the prompt one step and seeded, then each of the reference's rounds
+// fed osmos's own taps of a chat's greedy path - oracle/q4x_dflash_capture.hip, then oracle/q4x_dflash.py): the prompt one step and seeded, then each of the reference's rounds
 // - a draft at the anchor, the round's accepted tokens a step, seeded - its drafts the reference's, its final hidden
 // (rounds 0 and 10) within mm's f16; then the same on a second sequence with two tokens past each round rolled back
 // - its prompt shared with another sequence's step, seeded in two parts: every draft and hidden the first's bits; a
