@@ -9234,6 +9234,32 @@ the layers' reads alone would give 40/72 = 0.56x; the rest is the bridges (at T 
 attentions, each of a handful of blocks at one row: latency, not bandwidth) and the extra passes' states. A
 Prompt-Split prompt launches no bridge, so it reads ~1.2x Uniform's; its decode is Uniform's.
 
+**the bridges' kernels, fast (2026-12-08)**: the speed above was the bridges' latency. `attn_kernel` ran one block a
+row-stream - 4 workgroups for a decode row, each query sum a 512-step run of loads that did not overlap - and the
+shared low-rank product (`kernels/recur_v3.hip`, alesha-v3's too) a block a chunk, each a long run of loads. Both now
+have a fast path with every value the same bits (the C reference unchanged; #93's `e1d9af2` did the same for R5-A's
+LoRA kernels): `stats_kernel` (m_j, u_j: the same runs and tree), `qk_kernel` (q and every k_j - a thread holds a
+value's four parts side by side, row i feeding part i % 4, which is each part's run in i order; the projections staged
+through LDS a whole float4 row at a time, the next stage's loads in flight; a decode step's tile chosen by its rows, a
+prefill tile of 32 rows sharing every load) and `mix_kernel` (logits, softmax, s, the normalized inputs); the low-rank
+product's parts the same way (`part_fast_kernel`: a value's parts side by side, a decode row over column groups x
+chunks) and its B product with the chunks' sums folded in (`b_fast_kernel`). The scales and q/k live in scratch the
+low-rank product has not written yet: no memory beyond `recur_bridge_scratch`'s (the ledger's numbers unchanged).
+Other shapes keep the old kernels. `tools/bench/recur_hc_bench` (Loop4-HC's shapes, each call's bits against the C
+reference), ms:
+
+| rows | Loop4-HC T=3 step (10 calls), before | after | alesha-v3 entry / mixer, before | after |
+|---|---:|---:|---|---|
+| 1 | 4.54 | 0.78 | 0.172 / 0.164 | 0.059 / 0.039 |
+| 4 | 10.34 | 0.86 | 0.241 / 0.231 | 0.063 / 0.040 |
+| 8 | 17.98 | 1.02 | 0.333 / 0.321 | 0.070 / 0.044 |
+| 2048 | 420.3 | 119.3 | 22.8 / 12.3 | 9.2 / 5.6 |
+
+End to end (osmos-api over osmos-serve, 512-token greedy answers, ~2.3K and ~37K prompts; tok/s): Uniform T=3
+without MTP decodes 25.0 -> 29.8, with MTP 40.6 -> 50.5 (code) and 32.7 -> 40.1 (prose); its prompts 837 -> 959
+(~2.3K) and 764 -> 860 (~37K). Prompt-Split's prompts launch no bridge and read as before; its decode moves as
+Uniform's. alesha-v3 (Titus) T=3 without MTP 28.3 -> 30.4. MTP acceptance unchanged.
+
 **not in this change**: copying a prompt's first-pass states into its later passes' slots in place of running them
 (under Prompt-Split, read apart, they are the same bits: a prompt step could cost about a stock one); the depth
 attention's decode launches batched across bridges; per-request passes or mode; quality (the card's).
