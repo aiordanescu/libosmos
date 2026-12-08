@@ -8661,7 +8661,7 @@ a cross-layer score (router mass or measured loss, not raw counts); the other fa
 against its own bar; the README's `osmos-evo-1017` prefill row is a cold first request's (its footnote's steady state
 629-634 tok/s at 16K-64K), not this table's method.
 
-### Unreleased: the MTP head's depth by cost - Qwen4-35B-A3B and Qwen3.8-Flash-Next (measured, 2026-12-08)
+### 0.26.1 (Part 1, PR #109 by @aiordanescu): the MTP head's depth by cost - Qwen4-35B-A3B and Qwen3.8-Flash-Next (measured, 2026-12-08)
 
 **the problem.** Qwen's MTP head drafted under the server's floors alone (each draft's confidence at least 0.1, their
 product at least 0.1), up to Q4X_MTP_BLOCK (5) a round. measured beside Talus (nsbradley88/talus-public, MIT) on
@@ -8750,3 +8750,69 @@ no_draft_depth turn it off (the floors alone, the old rounds bit for bit). the o
 **later**: the costs from the engine's own step (a verify row's experts read are the routed experts' share; the head
 step its layer and shortlist) rather than two models' means, if a third model's optimum falls outside the flat
 region; the same rule over DSpark, DFly2 and DFlash2's blocks (their costs and calibrations measured first).
+
+
+### 0.26.1 (Part 2, Issue #110 reported by @aiordanescu): QSA indexer & 4-wave D-split attention on `gfx1151` (2026-12-08)
+
+**the problem (Issue #110).** Profiling Qwen4-35B-A3B on Radeon 8060S (`gfx1151`) at 37K and 102K prompts showed
+`libosmos` reading 10–15% slower than Talus (1,636 vs 1,793 tok/s at 37K; 1,533 vs 1,762 at 102K) despite reading 2×
+faster on short prompts. Two `q4x`-only bottlenecks accounted for the entire gap:
+1. `ix_score_blocked_kernel` (`kernels/q4x_qsa.hip`) dynamically indexed `acc[i][j][h]` over `h = 0..heads-1`, blocking
+   LLVM SROA and causing a **272 B/lane scratch spill** (16 `scratch_load_b128` + 16 `scratch_store_b128` per 16-dim
+   stage), plus oversized score buffers thrashing DRAM between `ix_score` and `ix_pick`.
+2. `fa_kernel<256>` + `fa_merge_kernel` (`kernels/attn_core_heads.h`) spent 4 `__syncthreads()` per 16 keys (8 per 32
+   keys), ran QKᵀ + softmax on wave 0 alone while waves 1–3 idled, dequantized Q8_0 via scalar byte shifts, ran scalar
+   `expf`, and wrote ~100 GB of chunked `ml`/`po` DRAM partials at 102K.
+
+**what changed (strictly `q4x` on HIP; all other families 0-ULP untouched; CUDA hardware `mma.sync` untouched):**
+- **QSA indexer (`kernels/q4x_qsa.hip`, `kernels/select.h` — 0-ULP bit-exact vs `ix_score_kernel` naive):**
+  - Rewrote `ix_score_blocked_kernel` to `32×64` (256 threads, 1 head per lane `h = lane & 3`, 32 VGPR accumulators,
+    `ScratchSize: 0`, `VGPRs: 157`, occupancy 9 waves/SIMD), double-buffered LDS, 128-bit `float4` global loads (with
+    alignment guard fallback to `ix_score_kernel`), 64-bit `float2` bank-conflict-free LDS loads, and exact ascending
+    `h=0..heads-1` in-wave shuffle reduction (`osmos_shfl_f` outside control-flow divergence).
+  - Capped per-piece score buffer in `ix_pick_one` at 4M floats (16 MB, rounded to multiple of `kBT=32`) to stay
+    resident in Radeon 8060S's 32 MB MALL/L3 cache.
+  - Added run-length coalesced LDS `atomicAdd` on hot exponent bins and early candidate gather on any pass `shift > 0`
+    when `!listed && bin_n <= kCandCap` in `kernels/select.h` (0-ULP bit-exact; also passes DeepSeek and Hy4 tests).
+  - Standalone microbench (`N=4096`, production `-O2 -ffp-contract=off`): 37K `17.22 -> 10.01 ms/layer` (**1.72×**),
+    102K `51.25 -> 25.22 ms/layer` (**2.03×**), 262K `120.82 -> 68.18 ms/layer` (**1.77×**).
+- **4-wave D-split QSA attention (`HD=256`, `kernels/attn_core_heads.h` — guarded by `if constexpr (!osmos_cuda && HD == Q4X_HEAD_DIM)`):**
+  - All 4 waves own 64 dims each (2 Q8_0 blocks), keeping Q & K in registers, dequantizing via packed-f16
+    `osmos_q8_dequant4_u32` (hardware-verified 0-ULP across all `2^24` pairs), broadcasting K across wave halves via
+    `osmos_other_half_u`, and transposing V into a private 8 KB bank-conflict-free per-wave `vt` LDS (0 cross-wave
+    barriers for V). Partial QKᵀ scores exchange through a double-buffered `s` LDS with **1 `__syncthreads()` per 32
+    keys** (8× fewer barriers). Softmax runs on all 4 waves using `osmos_exp2f` and RNE `h2` `P` packing (`VGPRs=233`,
+    `ScratchSize: 0`, 6 waves/SIMD on `G=8`, 5 on `G=12`).
+  - `SINGLE_PASS` (`n_tok * kv_heads >= 32`) folds 128-key chunks online in registers using `fa256_merge_val`'s exact
+    recurrence (zero `ml`/`po` scratch, zero merge launch, fused `gate` + `x16` epilogue), keeping **0-ULP batch
+    invariance** across `SINGLE_PASS`, `SPLIT_CHUNK` (`n_tok < 16`), and `fa256_d4_many_kernel`.
+  - **reverted / abandoned candidates:** `osmos_cvt_pkrtz_u32` (RTZ) raised `rel_L2` from `2.37e-4` to `3.59e-4` (switched
+    to RNE `h2`, restoring `2.36e-4`); forcing `osmos_waves_per_eu(8, 8)` spilled 48 B/lane (`17.72 -> 20.38 ms`);
+    `#pragma unroll 1` on `d4_store_vt16` spilled `vq[4]` (`80 B/lane`, `17.72 -> 25.15 ms`); `64×64` indexer tile
+    (`27.7 ms` vs `25.2 ms` for double-buffered `32×64`).
+  - Standalone microbench (`N=4096, 2050 keys`): Qwen4 `G=8` `56.61 -> 17.68 ms/layer` (**3.20×**, `rel_L2=2.36e-4` vs
+    `2.37e-4`, dense prefix `7.53 -> 3.96 ms`, decode `N=1` `0.051 -> 0.021 ms`, verify `N=4` `0.072 -> 0.033 ms`);
+    Qwen3.8 `G=12` `63.38 -> 19.44 ms/layer` (**3.26×**, `rel_L2=2.17e-4`).
+
+**accuracy & quality (`q4x_kld`, 4,096 tokens, dense + sparse QSA):**
+- Layer-by-layer probe on Qwen4 Q4 (`v0.26.1` vs `v0.26.0`): layers 0–2 **0-ULP exact**, layer 3 (first QSA layer)
+  `rel_L2 = 2.68e-5` (`max_abs = 3.27e-5`).
+- Against `v0.26.0` FP8 reference (4,096 tokens): `v0.26.0` Q4 `ppl 6.4261, kld 0.03016, top-1 91.55%` vs `v0.26.1` Q4
+  **`ppl 6.4178, kld 0.03045, top-1 91.65%`**; Qwen4 FP8 `ppl 6.4469` vs `6.4464`.
+
+**combined `v0.26.1` measurements (Issue #110 + PR #109, Strix Halo `gfx1151`, `performance`, 0 hash diffs across `S=1..8` & `drafted == plain`):**
+- Needle-in-a-haystack (`qwen4-35b-a3b-q4`, `ctx=131072`, inline MTP, 100% needle OK): `2.5K` `1,842.9 ->` **1,953.8**,
+  `10.9K` `1,738.1 ->` **1,979.7**, `36.8K` **1,965.5** (`+9.6%` vs Talus `1,793`), `45.6K` `1,638.9 ->` **1,941.3**,
+  `101.6K` **1,881.3** (`+6.8%` vs Talus `1,762`), `127.8K` `1,487.2 ->` **1,825.8 tok/s** (`+22.8%`).
+- Full depth sweep (`4K / 16K / 32K / 64K / 128K / 256K`, `0 -> D` prefill & 256 plain decode):
+  - `qwen4-35b-a3b-q4` (`1M`): prefill **2,011.4 / 1,993.2 / 1,973.8 / 1,926.5 / 1,848.7 / 1,698.3 tok/s** (`+10.2–26.9%`),
+    plain decode **47.45 / 46.46 / 45.81 / 44.48 / 42.11 / 38.27 tok/s** (`-11.3%` 4K -> 128K).
+  - `qwen4-35b-a3b-fp8` (`1M`): prefill **1,962.1 / 1,956.0 / 1,938.2 / 1,901.3 / 1,825.7 / 1,688.4 tok/s** (`+9.7–25.9%`),
+    plain decode **29.65 / 29.25 / 28.87 / 28.31 / 27.57 / 26.02 tok/s** (`-7.0%` 4K -> 128K).
+  - `qwen38-ud-iq3_xxs` (`512K`, `4K..128K`): prefill **1,153.3 / 1,144.9 / 1,079.1 / 1,122.8 / 1,068.9 tok/s** (`+22.8–35.3%`),
+    plain decode **30.91 / 30.34 / 30.01 / 28.80 / 26.66 tok/s**.
+- `decode_bench` (`2K/128`, `32K` ctx, `S=1/2/4/8`): `qwen4-q4` plain **47.1 / 78.5 / 127.6 / 192.7**, drafted **71.2 / 114.9 / 175.2 / 243.4 tok/s**; `qwen4-fp8` plain **29.5 / 51.9 / 85.4 / 132.5**, drafted **44.0 / 74.5 / 118.6 / 168.7 tok/s**; `qwen38` plain **30.3 / 51.5 / 65.9 / 98.6**, drafted **37.9 / 73.3 / 91.6 / 120.6 tok/s**.
+- `session_bench --fast --plain` (`8/8` parsed, `8/8` `drafted == plain`): `qwen4-q4` **14.8 s** (**71.8** drafted / **47.7** plain tok/s), `qwen4-fp8` **20.0 s** (**48.3** / **29.8**), `qwen38` **25.8 s** (**69.6** / **31.0**).
+- `agent_bench` (`4×8`, `98,757` prompt tok, `32/32` `drafted == plain`): `qwen4-q4` **117.2 s** drafted / **136.8 s** plain (`p50/p95` TTFT `0.96 / 11.80 s`, turn done `10.29 / 21.23 s`); `qwen4-fp8` **138.5 s** / **169.0 s** (`0.85 / 12.52 s`, `12.63 / 24.29 s`); `qwen38` **186.4 s** / **215.9 s** (`2.10 / 21.06 s`, `13.51 / 35.67 s`).
+- `throughput_bench` (`S=1/2/4/8`, SSD slots, `32/32` bit-exact): `qwen4-q4` drafted **75.7 / 103.9 / 131.0 / 151.0 tok/s** (`112.9 s` `S=8` wall), plain **47.7 / 72.3 / 102.2 / 124.2**; `qwen4-fp8` drafted **52.8 / 73.6 / 98.6 / 116.7 tok/s** (`134.5 s` `S=8` wall), plain **29.6 / 48.2 / 73.7 / 93.6**.
+- Non-regression: live `decode_bench --against v0.26.0` on `osmos1.7b` and `minicpm5` confirmed **0 hash diffs**.
