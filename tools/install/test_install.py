@@ -723,6 +723,7 @@ class Recur(unittest.TestCase):
         for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"):
             self.assertEqual(m["packs"][pid]["recur"], "alesha-v3-qwen4", pid)
             self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
+            self.assertTrue(manifest.drafter_beside(m["packs"][pid], {}), pid)  # (its inline MTP head beside the adapter)
 
     def test_v3_laid_out(self):
         """an alesha-v3 checkpoint laid out as its two files under <pack>/recur/, osmos.json's recur path the
@@ -788,7 +789,10 @@ class Recur(unittest.TestCase):
             out = layout.lay(m, "p", models, [have], False, False, None, recur={})
             cfg, pack = layout.read_config(out), os.path.join(models, "p")
             self.assertEqual(cfg["recur"], {"path": os.path.join(pack, "recur"), "passes": 2, "cd": 0.3})
-            self.assertNotIn("drafter", cfg)  # (osmos-serve refuses drafter + recur on this build)
+            self.assertNotIn("drafter", cfg)  # (a DSpark drafter beside a looped adapter refused on this build)
+            for kind, beside in (("dspark", False), ("inline", True), ("mtp", True), ("dfly", False), ("dflash", False)):
+                self.assertEqual(manifest.drafter_beside({"drafter_kind": kind}, {}), beside, kind)  # (Qwen's MTP head)
+                self.assertTrue(manifest.drafter_beside({"drafter_kind": kind}, None), kind)
             self.assertNotIn("dr", osmos_install.needed(m, ["p"], False, recur={}))
             self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur=None))
             for n in self.NAMES:
