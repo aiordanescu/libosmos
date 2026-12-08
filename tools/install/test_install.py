@@ -144,6 +144,11 @@ class Manifest(unittest.TestCase):
                          (["none", "low", "high", "xhigh"], "high", ["qwen4", "qwen4-fp8"]))
         self.assertEqual(m["files"]["qwen4-35b-fp8"]["repo"], "mrsirg97-rgb/Qwen4-35B-A3B-FP8-GGUF")
         self.assertEqual(m["files"][q4f["engram"]]["repo"], "unsloth/Qwen4-35B-A3B-GGUF")
+        # the vision encoder's projectors (src/vision), pinned beside the packs they serve: unsloth's mmproj-BF16.gguf
+        for fid, repo, size in (("qwen4-35b-mmproj-bf16", "unsloth/Qwen4-35B-A3B-GGUF", 902822144),
+                                ("qwen38-mmproj-bf16", "unsloth/Qwen3.8-Flash-Next-GGUF", 907542944)):
+            f = m["files"][fid]
+            self.assertEqual((f["repo"], f["path"], f["bytes"]), (repo, "mmproj-BF16.gguf", size), fid)
         h = m["packs"]["hy4-flash"]  # 0.11.0: AngelSlim's Q3_K (the Engram table its shard 2), Tencent's own DFly2
         self.assertEqual((h["drafter"], h["drafter_kind"], h["table"]), (["hy4-dfly2"], "dfly", None))
         self.assertEqual({m["files"][f]["repo"] for f in h["shards"]}, {"AngelSlim/Hy4-flash-GGUF"})

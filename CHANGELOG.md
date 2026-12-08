@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased: the vision encoder - qwen3vl on the GPU, native (PR 2 of #112)
+
+Image input's encoder, under the maintainer's split on [#112](https://github.com/mrsirg97-rgb/libosmos/issues/112):
+`src/vision/` turns an image's bytes into the language model's embedding rows on the GPU - Qwen4-35B-A3B's and
+Qwen3.8-Flash-Next's projector (`qwen3vl_merger`, unsloth's `mmproj-BF16.gguf`) read with the GGUF reader, every byte
+in the ledger, deterministic. The design is kva19's from Talus ([nsbradley88/talus-public#7](https://github.com/nsbradley88/talus-public/pull/7));
+llama.cpp's `mtmd` (Talus's encoder) and transformers are its test oracles, not dependencies. PR 1 (the vision
+contract, q4x's injection and IMRoPE, osmos-api's `image_url`) consumes the rows; text-only paths are untouched.
+
+- **API (`include/osmos/vision/vision.h`):** `osmos_vision_create(opts, ledger)` (the projector, its weights and the
+  scratch for `max_pixels` in GPU memory), `osmos_vision_encode(bytes)` -> F32 rows `[n_tokens][n_embd]` and the
+  merged grid `(t, h, w)`, `osmos_vision_encode_patches` with per-stage taps (the parity seam). `bin/osmos-vision`
+  (`make vision`): the encoder alone, rows, taps, ms, determinism.
+- **Preprocessing (`osmos/vision/image.h`, `qwen3vl.h`):** PNG and JPEG via stb_image (pinned, `third_party/stb`,
+  v2.34: mtmd's decoder), every other format refused by name, a size past the bound refused before decoding;
+  transformers' `smart_resize` and the processor's torchvision bicubic resize **byte for byte**; the position taps and
+  rotary frequencies bit for bit.
+- **The ViT (`osmos/gpu/vit_ops.h`, `kernels/vit.hip`):** patch embedding, LayerNorm, the 2-D rotary, a bidirectional
+  WMMA attention (online softmax, F32), tanh/erf GELU, the residual, reusable for other ViTs; the matrices are `mm`'s
+  BF16 tile. q and k, and the down projection's input, carried in two f16 parts (exact to ~2^-22): this encoder's
+  attention-sink tokens move with f16's rounding (DESIGN.md, "the vision encoder").
+- **Parity (transformers F32, same patches):** rows 6e-4 .. 2e-3 relative rms on PNGs (worst row cosine >= 0.9998),
+  6e-3 on the photo; mtmd at 0.8 .. 1.5e-2 on the same images. Every image the same bits every run.
+- **Speed (gfx1151):** 22 ms (70 tokens), 83 ms (300), 416 ms (1,024), 3.67 s (4,056) - 8-13x mtmd on 16 CPU threads.
+- **Memory:** ~0.9 GB of weights; 1.17 GB in the ledger at a 1,024-token cap, 1.98 GB at 4,096; nothing allocated by
+  an encode.
+- **Installer:** both projectors pinned in `packs.json` (`qwen4-35b-mmproj-bf16`, `qwen38-mmproj-bf16`), laid out by
+  a pack once PR 1 wires vision into the server.
+- **Tests:** `test_vision_image` (formats, refusals, torchvision's resize bytes), `test_vision_qwen3vl`
+  (transformers' sizes, taps and rotary bits), `test_vision_mmproj` (the file checked whole, each departure refused by
+  name), `test_vit_ops_gpu` (each step against double, twice the same bits), `test_vision_gpu` (the ledger counts
+  every byte, determinism, the cap, refusals, transformers' rows with `OSMOS_TEST_VISION_REF`), `test_install.py`.
+
 ## [0.26.1]: Qwen4 & Qwen3.8 long-context prefill (+10–35%) and cost-depth MTP drafting (+8–15%)
 
 Prompted by and built with [@aiordanescu](https://github.com/aiordanescu) — Issue [#110](https://github.com/mrsirg97-rgb/libosmos/issues/110) (profiling long-prompt QSA indexer and attention bottlenecks on `gfx1151` beside Talus) and PR [#109](https://github.com/mrsirg97-rgb/libosmos/pull/109) (adapting Talus's `costdepth.rs` from [nsbradley88/talus-public](https://github.com/nsbradley88/talus-public), MIT). Both tracks target `q4x` (`qwen4-35b-a3b-q4`, `qwen4-35b-a3b-fp8`, `qwen38-ud-iq3_xxs`) while leaving all other model families **0-ULP bit-exact** against `v0.26.0` (verified live on `osmos1.7b` and `minicpm5`, and CUDA's hardware `mma.sync` path untouched).
