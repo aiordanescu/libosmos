@@ -698,8 +698,8 @@ class Recur(unittest.TestCase):
         self.assertEqual(osmos_install.needed(m, ["ud-iq1_s"], False, recur=None), osmos_install.needed(m, ["ud-iq1_s"], False))
         ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={})
         self.assertEqual(ids[-6:], r5a["checkpoints"]["v41-000060"]["files"])  # (the default: v41-000060, omega 0)
-        for df in m["packs"]["osmos-evo-1017"]["drafter"]:
-            self.assertNotIn(df, ids)
+        for df in m["packs"]["osmos-evo-1017"]["drafter"]:  # (DSpark beside the adapter: its taps outside the core)
+            self.assertIn(df, ids)
         ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={"checkpoint": "r5a-000300"})
         self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000300"]["files"])  # (the one before it, on request)
 
@@ -811,12 +811,12 @@ class Recur(unittest.TestCase):
             out = layout.lay(m, "p", models, [have], False, False, None, recur={})
             cfg, pack = layout.read_config(out), os.path.join(models, "p")
             self.assertEqual(cfg["recur"], {"path": os.path.join(pack, "recur"), "passes": 2, "cd": 0.3})
-            self.assertNotIn("drafter", cfg)  # (a DSpark drafter beside a looped adapter refused on this build)
-            for kind, beside in (("dspark", False), ("inline", True), ("mtp", True), ("dfly", False), ("dflash", False)):
-                self.assertEqual(manifest.drafter_beside({"drafter_kind": kind}, {}), beside, kind)  # (Qwen's MTP head)
-                self.assertTrue(manifest.drafter_beside({"drafter_kind": kind}, None), kind)
-            self.assertNotIn("dr", osmos_install.needed(m, ["p"], False, recur={}))
+            self.assertEqual(cfg["drafter"], cfg0["drafter"])  # (DSpark beside the adapter: its taps outside the core)
+            self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur={}))
             self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur=None))
+            for kind, beside in (("dspark", True), ("inline", True), ("mtp", True), ("dfly", False), ("dflash", False)):
+                self.assertEqual(manifest.drafter_beside({"drafter_kind": kind}, {}), beside, kind)  # (the rest refused)
+                self.assertTrue(manifest.drafter_beside({"drafter_kind": kind}, None), kind)
             for n in self.NAMES:
                 self.assertEqual(open(os.path.join(pack, "recur", n), "rb").read(), b"c250" + n.encode(), n)
             out = layout.lay(m, "p", models, [have], False, False, None,   # (the full-precision checkpoint, T 3)
