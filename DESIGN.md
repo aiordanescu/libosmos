@@ -9510,3 +9510,77 @@ square in one prompt, 230-412 tokens - and one of text alone, `oracle/vision_cas
 **not in it**: the encoder (the next part); video and audio (refused by name); fetching image URLs; images in
 system, assistant and tool messages (the API refuses them: a template that reorders tool results would move them);
 M-RoPE in DFlash2's own attention.
+
+### unreleased: the vision encoder - qwen3vl on the GPU, native (design, 2026-12-08)
+
+the maintainer's split on #112: PR 1 the generic vision contract (`OSMOS_TAKES_VISION`, embedding rows with `(t, h, w)`
+M-RoPE positions, q4x's injection and IMRoPE, osmos-api's `image_url`); this, PR 2, the encoder that makes the rows -
+native under `src/vision/`, reading the projector's GGUF with the existing reader, every byte in `OsmosLedger`, with
+llama.cpp's `mtmd` and transformers as test oracles only. the design is kva19's from Talus (nsbradley88/talus-public#7:
+the rows at the image pads, a content hash for identity, refusal over a picture dropped), its encoder moved from an
+`mtmd` subprocess on the CPU into the engine's own kernels.
+
+**the contract's input, per image**: F32 rows `[n_tokens][n_embd]` after the merger (n_embd 2048 for Qwen4-35B-A3B,
+2560 for Qwen3.8-Flash-Next: the projector's `projection_dim`), in the merged grid's raster order, and the merged grid
+`(t, h, w)` (t 1 for an image) the rows' M-RoPE positions span. `osmos_vision_encode` (bytes in) and
+`osmos_vision_encode_patches` (patches in, with per-stage taps: the parity seam); wiring into the request path is PR
+1's, once it lands.
+
+**the projector** (`osmos/vision/mmproj.h`): both models ship unsloth's `mmproj-BF16.gguf`, `clip.projector_type
+qwen3vl_merger`: a 27-block ViT (1152 wide, 16 heads of 72, MLP 4304 with tanh GELU, LayerNorm with bias), patch 16,
+merge 2, a learned 48 x 48 position table, no deepstack layers; the merger LayerNorm, then 4 patches a row (4608), fc1,
+erf GELU, fc2. the two files differ only in fc2's width. read whole: every key and tensor checked at its shape and type,
+any tensor left over refused, another projector type refused by name (`clip.projector_type: a value this build does
+not run`), a deepstack layer refused. transformers' `Qwen4MoeVisionModel` and `Qwen4ExpVisionModel` are the same code
+(checked: the classes' source equal but the prefix), so one path serves both.
+
+**preprocessing, on the CPU** (`osmos/vision/image.h`, `qwen3vl.h`): PNG and JPEG decoded by stb_image (pinned,
+v2.34 - mtmd's decoder; every other format refused by its name, the header read and a size past the bound refused
+before a pixel is decoded); transformers' `smart_resize` (factor 32, Qwen's 65,536 .. 16,777,216 pixels, Python's
+half-even rounding, aspect over 200 refused); the processor's resize - `Qwen2VLImageProcessorFast`, i.e. torchvision's
+bicubic antialias on uint8 (Pillow's separable filter, int16 weights) - **byte for byte torchvision's** on six sizes
+(`test_vision_image`); patches in the merger's order, `(p - 127.5) / 127.5`; the position table's bilinear taps and
+the rotary's inverse frequencies **bit for bit transformers'** (`test_vision_qwen3vl`). an image is its frame twice
+(`temporal_patch_size` 2), so Conv3d's two temporal slices are summed once at load and a patch is 768 values.
+
+**the ViT, on the GPU** (`osmos/gpu/vit_ops.h`, `kernels/vit.hip`; the matrices `mm`'s BF16 tile on f16 activations):
+the patch embedding plus the positions' taps (F32), LayerNorm (into mm's tiled f16), qkv, the 2-D rotary and the
+operands' tiles, a bidirectional attention on the matrix cores (4 waves of 16 queries a block, keys 64 a chunk through
+the LDS, an online softmax in F32), out, the residual, LayerNorm, up, tanh GELU, down, the residual; the merger as
+transformers'. ffn_down's rows are zero-padded 4304 -> 4352 at load (a whole 128-value slab). every sum in a fixed order:
+an image's rows are **the same bits every run** (5 and 10 runs an image, both models, `same: true`), with or without
+taps.
+
+**two places where f16 is not enough** (measured, then fixed): against transformers in F32, libosmos's first build
+held 1e-4 through block 9 and then drifted on a few tokens once the ViT's massive-activation channel appears (~620,
+then ~10^4 by the last block): worst row cosine 0.937 on the photo. emulating each rounding in transformers' own model
+(oracle/vision_ref.py's weights, F32) named the causes: q or k as f16 alone takes the worst row to 0.92-0.93, the down
+projection's input as f16 to 0.993, the other matrices' inputs to 0.998, the weights' f16 nothing (BF16 is f16-exact
+in range), v 0.9998. this encoder is chaotic on those few tokens - transformers' own BF16 run lands at worst row 0.694,
+relative rms 1.3e-1 - so the operands that move them are carried in two parts: **q and k** each as its f16 and the
+remainder's f16, the scores from three WMMAs (the remainders' products, then the f16s'), and **the down projection's
+input** the same way, two matmuls summed into the residual (exact to ~2^-22, not f16's 2^-11). cost: 66 -> 83 ms on
+the 300-token photo; worst row 0.937 -> 0.998, relative rms 1.1e-2 -> 6.0e-3.
+
+**parity** (bench: llm_testing `bench/libosmos-vision-pr2/`, six images: a photo (mtmd's test JPEG), a 1024 JPEG, PNGs
+wide, tall, small (upscaled to the minimum), large (to the cap); the 1,024-token cap, Talus's setting):
+- the encoder alone, transformers' own patches in, against transformers in F32: the patch embedding 6e-7 relative,
+  block 0 8e-5, the rows **6e-4 .. 2e-3 relative rms on the PNGs** (worst row cosine >= 0.99984), the photo 6.0e-3 /
+  0.998 (Qwen4) and 4.9e-3 / 0.999 (Flash-Next). mtmd (ggml's CPU path, its own roundings) is at 0.8 .. 1.5e-2 on the same
+  PNGs. `test_vision_gpu` holds the photo to mean row cosine > 0.9999, worst > 0.995, relative rms < 1e-2.
+- the whole path, the file's bytes in: the PNGs' patches are transformers' processor's exactly, so the rows are as
+  above. JPEGs differ: PIL (libjpeg-turbo) and stb_image decode the same file 1-4 levels apart on 6% of the photo's
+  values, and that alone moves transformers' worst row as far (mtmd, stb's pixels: 0.63 against transformers on the
+  photo). libosmos decodes as mtmd does.
+
+**speed** (the Strix Halo box, gfx1151; GPU ms the encode with its copies, median of 10; mtmd 16 CPU threads, flash
+attention on, as Talus runs it): 70 tokens 22 ms (mtmd 195), 300 tokens 83 ms (876), 1,024 tokens 416 ms (4,083),
+4,056 tokens 3.67 s (36.3 s): 8-13x, plus 1-110 ms of CPU prep (decode and resize; the 3000 x 2000 PNG's decode the
+most). attention and matmuls take about equal parts at 1,024 tokens (~9 TFLOP a 4,096-patch image, ~22 TFLOP/s).
+
+**memory**: the weights ~0.9 GB (BF16 as stored), the scratch sized at create for max_pixels, nothing allocated by an encode:
+the ledger holds 1.17 GB at the 1,024-token cap, 1.98 GB at 4,096 (`test_vision_gpu`: every byte HIP gave the encoder
+in the ledger, all of it back at destroy).
+
+**not here**: video (t > 1), deepstack projectors, the request path (PR 1), the encoder on CUDA (its softmax rows are
+RDNA's WMMA layout: kept out of cuda.mk), a pack laying the mmproj out (pinned in packs.json, its use with PR 1).

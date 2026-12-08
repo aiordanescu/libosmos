@@ -13,6 +13,39 @@ Issue [#112](https://github.com/mrsirg97-rgb/libosmos/issues/112), part 1 of 2 (
 - **Tests:** `test_mrope`, `test_gen` (img=, keys), `test_serve_conv` (an image read in pieces, its keys), `test_chat_qwen` / `test_chat_qwen4`, `test_api.py` (`QwenVision`, `QwenNoVision`), `test_q4x_imrope_gpu`, `test_q4x_vision_gpu`, `test_engine_ledger_gpu` (a vision build), `test_engine_errors_gpu` (vision refused by name), `tools/serve/vision_test.py`.
 - **Measured against llama.cpp** (master `a4e5552`, mtmd, Q8_0 cache; three image prompts and one text prompt, both models): positions every token llama.cpp's and transformers' exactly; logits within the text path's own distance from llama.cpp (pooled image rows: KL median `1.6e-2` / `7.1e-4`, the greatest token `90.6%` / `98.4%` the same on Qwen4 / Flash-Next; llama.cpp moves as far against itself on a cache change); every invariant bit-exact (pieces cutting images, 1/4/8 lanes, save/load and marks mid-image, rollback into an image, MTP drafted == plain); text decode hashes equal to 0.26.1's on both models (`decode_bench`, S=1/2/4/8, plain and drafted, as built and as a vision build). DESIGN.md, "image input".
 
+### Unreleased, part 2: the vision encoder - qwen3vl on the GPU, native (PR 2 of #112)
+
+Image input's encoder, under the maintainer's split on [#112](https://github.com/mrsirg97-rgb/libosmos/issues/112):
+`src/vision/` turns an image's bytes into the language model's embedding rows on the GPU - Qwen4-35B-A3B's and
+Qwen3.8-Flash-Next's projector (`qwen3vl_merger`, unsloth's `mmproj-BF16.gguf`) read with the GGUF reader, every byte
+in the ledger, deterministic. The design is kva19's from Talus ([nsbradley88/talus-public#7](https://github.com/nsbradley88/talus-public/pull/7));
+llama.cpp's `mtmd` (Talus's encoder) and transformers are its test oracles, not dependencies. PR 1 (the vision
+contract, q4x's injection and IMRoPE, osmos-api's `image_url`) consumes the rows; text-only paths are untouched.
+
+- **API (`include/osmos/vision/vision.h`):** `osmos_vision_create(opts, ledger)` (the projector, its weights and the
+  scratch for `max_pixels` in GPU memory), `osmos_vision_encode(bytes)` -> F32 rows `[n_tokens][n_embd]` and the
+  merged grid `(t, h, w)`, `osmos_vision_encode_patches` with per-stage taps (the parity seam). `bin/osmos-vision`
+  (`make vision`): the encoder alone, rows, taps, ms, determinism.
+- **Preprocessing (`osmos/vision/image.h`, `qwen3vl.h`):** PNG and JPEG via stb_image (pinned, `third_party/stb`,
+  v2.34: mtmd's decoder), every other format refused by name, a size past the bound refused before decoding;
+  transformers' `smart_resize` and the processor's torchvision bicubic resize **byte for byte**; the position taps and
+  rotary frequencies bit for bit.
+- **The ViT (`osmos/gpu/vit_ops.h`, `kernels/vit.hip`):** patch embedding, LayerNorm, the 2-D rotary, a bidirectional
+  WMMA attention (online softmax, F32), tanh/erf GELU, the residual, reusable for other ViTs; the matrices are `mm`'s
+  BF16 tile. q and k, and the down projection's input, carried in two f16 parts (exact to ~2^-22): this encoder's
+  attention-sink tokens move with f16's rounding (DESIGN.md, "the vision encoder").
+- **Parity (transformers F32, same patches):** rows 6e-4 .. 2e-3 relative rms on PNGs (worst row cosine >= 0.9998),
+  6e-3 on the photo; mtmd at 0.8 .. 1.5e-2 on the same images. Every image the same bits every run.
+- **Speed (gfx1151):** 22 ms (70 tokens), 83 ms (300), 416 ms (1,024), 3.67 s (4,056) - 8-13x mtmd on 16 CPU threads.
+- **Memory:** ~0.9 GB of weights; 1.17 GB in the ledger at a 1,024-token cap, 1.98 GB at 4,096; nothing allocated by
+  an encode.
+- **Installer:** both projectors pinned in `packs.json` (`qwen4-35b-mmproj-bf16`, `qwen38-mmproj-bf16`), laid out by
+  a pack once PR 1 wires vision into the server.
+- **Tests:** `test_vision_image` (formats, refusals, torchvision's resize bytes), `test_vision_qwen3vl`
+  (transformers' sizes, taps and rotary bits), `test_vision_mmproj` (the file checked whole, each departure refused by
+  name), `test_vit_ops_gpu` (each step against double, twice the same bits), `test_vision_gpu` (the ledger counts
+  every byte, determinism, the cap, refusals, transformers' rows with `OSMOS_TEST_VISION_REF`), `test_install.py`.
+
 ## [0.27.1]: Qwen4 2026-12-07 MTP head (`Q4X_MTP_BLOCK=8`), osmos-api `served_name`/`ignore_fields`, and `api`/`serve` audit & hot-path streamlining
 
 Includes [@aiordanescu](https://github.com/aiordanescu)'s PR [#116](https://github.com/mrsirg97-rgb/libosmos/pull/116) (Qwen4 Q4 `2026-12-07` MTP pin) and PR [#117](https://github.com/mrsirg97-rgb/libosmos/pull/117) (`osmos-api` `served_name` and `ignore_fields`).
