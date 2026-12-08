@@ -189,14 +189,15 @@ static uint64_t built(const Forward *f) { return f->bufs.bytes + resident_bytes(
 /* the experts through the membrane (osmos/mem/experts.h): the shared plan, the whole build's budget - the experts'
    room what the rest leaves (the build so far, the stream, the slack; budget 0 the least: a layer's) - their warm
    start read at the first step (membrane_warm), not here: fit.h's builds */
-bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, bool huge_pages, char *err)
+bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t keep, bool huge_pages, char *err)
 {
   const uint32_t E = (uint32_t)f->g->n_experts;
   uint32_t *order = experts_order((uint32_t)f->n_layers, E, picks, true);
   ExpertsPlan plan = {0};
   const uint64_t fixed = built(f);
-  bool ok = order || osmos_fail(err, "out of memory (the experts' order)");
-  ok = ok && (experts_plan(f->units, (uint32_t)f->n_layers, E, order, 0, budget, fixed, ARENA_GRAIN, &plan) ||
+  bool ok = (order || osmos_fail(err, "out of memory (the experts' order)")) &&
+            (!keep || fwd_keep(f, keep, picks, err)); /* (a pruned build's live ones: order's first) */
+  ok = ok && (experts_plan(f->units, (uint32_t)f->n_layers, E, order, f->live, 0, budget, fixed, ARENA_GRAIN, &plan) ||
               osmos_fail(err, "the experts' plan (their units, or their order)"));
   ok = ok && (direct_units(f, f->units) || osmos_fail(err, "out of memory (the pools' units)"));
   if (ok)
@@ -211,6 +212,44 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, bool huge_p
   if (ok) /* (forward_budget: the whole build's bytes, as made - the fixed part and the experts' host slots) */
     f->budget = fixed + host_slots_bytes(f->hs) + host_slots_bytes(f->hs_stream);
   return ok;
+}
+
+/* once membrane_warm has pinned every live expert in memory (e.g. a pruned keep build that fits), build a device
+   pointer table [layer][3][expert] (NULL for pruned experts), GPU pick counters, and a non-blocking side stream for
+   the shared expert so steps run zero-sync on the GPU. falls back quietly if tight memory refuses the ~430 KB table */
+bool fwd_whole_init(Forward *f)
+{
+  if (f->whole_checked)
+    return true;
+  f->whole_checked = true;
+  if (!membrane_whole(f->mem))
+    return true;
+  const uint32_t L = (uint32_t)f->n_layers, E = (uint32_t)f->g->n_experts;
+  const size_t n = (size_t)L * E;
+  const void **tab = experts_ready_tab(f->mem, L, E, 3);
+  if (!tab)
+    return true;
+  const bool ok = fwd_alloc(&f->bufs, &f->exp_tab, n * 3 * sizeof *tab) &&
+                  fwd_put((void *)f->exp_tab, tab, n * 3 * sizeof *tab) &&
+                  fwd_alloc(&f->bufs, &f->picks_d, n * sizeof *f->picks_d) &&
+                  (f->picks_all = calloc(n, sizeof *f->picks_all)) != NULL &&
+                  hipStreamCreateWithFlags(&f->s2, hipStreamNonBlocking) == hipSuccess &&
+                  hipEventCreateWithFlags(&f->e_sh_in, hipEventDisableTiming) == hipSuccess &&
+                  hipEventCreateWithFlags(&f->e_sh_out, hipEventDisableTiming) == hipSuccess;
+  free(tab);
+  if (!ok)
+  {
+    if (f->e_sh_in)
+      hipEventDestroy(f->e_sh_in), f->e_sh_in = NULL;
+    if (f->e_sh_out)
+      hipEventDestroy(f->e_sh_out), f->e_sh_out = NULL;
+    if (f->s2)
+      hipStreamDestroy(f->s2), f->s2 = NULL;
+    free(f->picks_all), f->picks_all = NULL;
+    return true; /* fall back cleanly to the host-routed path */
+  }
+  f->whole = true;
+  return true;
 }
 
 /* each layer's wo_a, a matrix a group (the GGUF's [in, out, groups]: group k's rows k * rows ..), and where each

@@ -72,6 +72,14 @@ static bool one(const SmallPack& p) {
       osmos_destroy(ok);
     }
   }
+  // keep (0.26.0, a pruned build) DeepSeek's alone: every small pack's family refuses it, named
+  {
+    OsmosOptions q = small_pack_options(m, 1024);
+    q.keep = 16;
+    err[0] = 0;
+    CHECK(!osmos_create(m, &q, err) && std::strstr(err, "keep"));
+    named_once(arch, "keep refused", err);
+  }
   // an option the family has no use for refused, never ignored (0.16.0: one table, the engine's - stream_ngram was
   // taken silently by every family but Qwen's, no_guess by Inkling's), the option named
   {

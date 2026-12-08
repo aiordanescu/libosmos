@@ -12,12 +12,18 @@ extern "C" bool q8_experts_round_fused(uint32_t gate_type, uint32_t up_type, uin
   return gate_type == up_type && gate_type == quant::kQ8_0 && LANE_Q8_LANES(d) == 16 && ff && !(ff % LANE_Q8_VALUES);
 }
 
+static bool iq_round_fused(const Q8Experts* e, int act) {
+  return e->max_cnt <= 2 && act == q8::kActLane && e->gate_type == e->up_type &&
+         (e->gate_type == quant::kIQ1_M || e->gate_type == quant::kIQ2_XXS || e->gate_type == quant::kIQ2_XS) &&
+         LANE_Q8_LANES(e->d) == 32 && e->ff && !(e->ff % LANE_Q8_VALUES);
+}
+
 extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
   const hipStream_t s = (hipStream_t) stream;
   if (!e || !e->n || !e->max_cnt || e->max_cnt > Q8_MAX_TOKENS) return false;
   const bool fused = e->gate_type == e->up_type;
-  const bool fuse_round = q8_experts_round_fused(e->gate_type, e->up_type, e->d, e->ff);
   const int act = e->act == Q8_ACT_INK2 ? q8::kActInk2 : q8::kActLane;
+  const bool fuse_round = q8_experts_round_fused(e->gate_type, e->up_type, e->d, e->ff) || iq_round_fused(e, act);
   if (!q8_takes(e->gate_type) || !q8_takes(e->up_type) || !q8_takes(e->down_type) || (!e->h && !fuse_round) ||
       !e->hq || !e->hqd || !e->h_rows || !e->y || (e->act != Q8_ACT_LANE && e->act != Q8_ACT_INK2) ||
       (!fused && (act != q8::kActLane || !e->ga || !e->up || !e->scale || e->win)))
@@ -38,7 +44,7 @@ extern "C" bool q8_experts(const Q8Experts* e, void* stream) {
     ok = ok && each([&](uint32_t a, uint32_t n, uint32_t c, bool exact) {
            const q8::GateUp g = {e->wg + a, e->wu + a, e->cnt + a, e->xrow + a, e->xin,
                                  n,         e->ff,     e->d,       e->xq,       e->xqd,
-                                 act,       args,      e->h,       e->ff,
+                                 act,       args,      fuse_round ? nullptr : e->h, e->ff,
                                  fuse_round ? e->hq : nullptr,     fuse_round ? e->hqd : nullptr};
            return q8::gate_up(e->gate_type, g, c, exact, e->by_count, exact ? e->max_entries : 0u, s);
          });

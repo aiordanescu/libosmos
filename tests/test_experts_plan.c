@@ -89,7 +89,89 @@ static ExpertsPlan ref_plan(const PoolUnit *u, uint32_t L, uint32_t E, const uin
     if (settled || !budget)
       break;
   }
-  return (ExpertsPlan){room, stream_room, largest, all, n_warm, false};
+  return (ExpertsPlan){room, stream_room, largest, all, n_warm, NULL, n, false};
+}
+
+/* a pruned build (experts_keep's live units, each layer keep of them): its plan the plan of a model of keep experts a
+   layer made of the live units alone - every field the same, the warm set the same units */
+static int test_keep(void)
+{
+  int checked = 0;
+  for (int c = 0; c < 40; c++)
+  {
+    const uint32_t L = 2 + (uint32_t)draw(20), E = 8 + (uint32_t)draw(120);
+    const size_t n = (size_t)L * E;
+    PoolUnit *u = calloc(n, sizeof *u);
+    uint64_t *picks = malloc(n * sizeof *picks);
+    bool *live = malloc(n), *all_live = malloc(n);
+    assert(u && picks && live && all_live);
+    for (size_t i = 0; i < n; i++)
+    {
+      u[i].n_parts = 1 + (int)draw(3);
+      for (int p = 0; p < u[i].n_parts; p++)
+        u[i].part[p] = (PoolRange){3, draw(1u << 30), 1000 + draw(3u << 20)};
+      picks[i] = draw(c % 3 ? 1000 : 4); /* (few values: ties to the lower expert) */
+      all_live[i] = true;
+    }
+    const uint32_t keep = 1 + (uint32_t)draw(E);
+    assert(experts_keep(L, E, picks, keep, live));
+    uint32_t *order = experts_order(L, E, picks, true);
+    assert(order);
+    for (uint32_t l = 0; l < L; l++) /* each layer's keep most-picked, ties to the lower expert */
+    {
+      uint32_t kept = 0;
+      for (uint32_t e = 0; e < E; e++)
+        kept += live[l * E + e];
+      assert(kept == keep);
+      for (uint32_t a = 0; a < E; a++)
+        for (uint32_t b = 0; b < E; b++)
+          if (live[l * E + a] && !live[l * E + b])
+            assert(picks[l * E + a] > picks[l * E + b] || (picks[l * E + a] == picks[l * E + b] && a < b));
+    }
+    for (size_t i = 0; i < n; i++) /* experts_order's first layers * keep: the live ones */
+      assert(live[order[i]] == (i < (size_t)L * keep));
+    /* the model of keep experts a layer: the live units, each layer's in expert order */
+    const size_t nk = (size_t)L * keep;
+    PoolUnit *ku = malloc(nk * sizeof *ku);
+    uint32_t *kid = malloc(n * sizeof *kid), *korder = malloc(nk * sizeof *korder);
+    assert(ku && kid && korder);
+    for (size_t i = 0, k = 0; i < n; i++)
+      if (live[i])
+        kid[i] = (uint32_t)k, ku[k++] = u[i];
+    for (size_t i = 0; i < nk; i++)
+      korder[i] = kid[order[i]];
+    uint64_t all = 0;
+    for (size_t i = 0; i < nk; i++)
+      all += pool_unit_bytes(&ku[i], GRAIN);
+    const uint64_t fixed = draw(8ull << 30);
+    const uint64_t budgets[] = {0, 1, fixed + all / 3, fixed + all, 2 * (fixed + all), ~0ull >> 4};
+    for (size_t b = 0; b < sizeof budgets / sizeof *budgets; b++)
+    {
+      ExpertsPlan got, want, same;
+      assert(experts_plan(u, L, E, order, live, all / 5, budgets[b], fixed, GRAIN, &got));
+      assert(experts_plan(ku, L, keep, korder, NULL, all / 5, budgets[b], fixed, GRAIN, &want));
+      assert(got.room == want.room && got.stream_room == want.stream_room && got.n_warm == want.n_warm &&
+             got.largest == want.largest && got.all == want.all && got.n_live == nk && got.live == live);
+      for (size_t i = 0; i < got.n_warm; i++)
+        assert(live[order[i]] && kid[order[i]] == korder[i]);
+      assert(experts_plan(u, L, E, order, all_live, all / 5, budgets[b], fixed, GRAIN, &same));
+      assert(experts_plan(u, L, E, order, NULL, all / 5, budgets[b], fixed, GRAIN, &want)); /* every unit live: NULL's */
+      assert(same.room == want.room && same.stream_room == want.stream_room && same.n_warm == want.n_warm &&
+             same.all == want.all && same.n_live == n && want.n_live == n && !want.live);
+      checked++;
+    }
+    if (keep < E) /* a dead unit before a live one: refused */
+    {
+      ExpertsPlan p;
+      const uint32_t t = order[0];
+      order[0] = order[n - 1], order[n - 1] = t;
+      assert(!experts_plan(u, L, E, order, live, 0, 0, 0, GRAIN, &p));
+    }
+    assert(!experts_keep(L, E, picks, 0, live) && !experts_keep(L, E, picks, E + 1, live) &&
+           !experts_keep(L, E, NULL, 1, live));
+    free(u), free(picks), free(live), free(all_live), free(order), free(ku), free(kid), free(korder);
+  }
+  return checked;
 }
 
 int main(void)
@@ -130,7 +212,7 @@ int main(void)
       for (size_t r = 0; r < (budgets[b] ? 1 : sizeof rooms / sizeof *rooms); r++)
       {
         ExpertsPlan got;
-        assert(experts_plan(u, L, E, order, rooms[r], budgets[b], fixed, GRAIN, &got));
+        assert(experts_plan(u, L, E, order, NULL, rooms[r], budgets[b], fixed, GRAIN, &got));
         const ExpertsPlan want = ref_plan(u, L, E, order, rooms[r], budgets[b], fixed);
         assert(got.room == want.room && got.stream_room == want.stream_room && got.n_warm == want.n_warm &&
                got.largest == want.largest && got.all == want.all);
@@ -143,15 +225,15 @@ int main(void)
         for (size_t i = 0; i < got.n_warm; i++)
           warm[order[i]] = true;
         if (got.n_warm < n)
-          assert(experts_stream_room(u, L, E, warm, GRAIN) == ref_stream(u, L, E, warm));
+          assert(experts_stream_room(u, L, E, warm, NULL, GRAIN) == ref_stream(u, L, E, warm));
         checked++;
       }
     uint32_t bad = order[0];
     order[0] = order[1];  /* a unit twice, another never: refused */
     ExpertsPlan p;
-    assert(!experts_plan(u, L, E, order, 0, 0, 0, GRAIN, &p));
+    assert(!experts_plan(u, L, E, order, NULL, 0, 0, 0, GRAIN, &p));
     order[0] = bad;
-    assert(!experts_plan(u, 0, E, order, 0, 0, 0, GRAIN, &p));
+    assert(!experts_plan(u, 0, E, order, NULL, 0, 0, 0, GRAIN, &p));
     free(u), free(order), free(warm);
   }
   printf("  %d plans: 0.12.3's room, stream and warm set (every unit warm: 3 units); DeepSeek's stream rule\n", checked);
@@ -176,6 +258,7 @@ int main(void)
     free(rr), free(pl), free(gl);
     printf("  experts_order (round-robin, per-layer, global, ties) & experts_host_copy ok\n");
   }
+  printf("  %d pruned plans: a model of the live units' own plan; experts_keep's ranking\n", test_keep());
   printf("[test_experts_plan] ok\n");
   return 0;
 }

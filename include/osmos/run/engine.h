@@ -38,6 +38,9 @@ typedef struct OsmosFacts
   uint32_t round_tokens;  /* a decode step's most tokens: past it, a prompt's step */
   uint32_t seed_window;   /* the positions a drafter's seed reads back from a prompt's end */
   bool streams;           /* experts streamed under a budget (sized to the GPU); false: every weight resident */
+  uint32_t experts, experts_used; /* an MoE layer's routed experts and the ones a token takes (keep's bounds); 0, 0
+                                     for a dense model */
+  bool keeps;                     /* whether this family implements keep (OSMOS_TAKES_KEEP) */
 } OsmosFacts;
 
 typedef struct OsmosOptions
@@ -65,7 +68,26 @@ typedef struct OsmosOptions
                    measured slower): each family's f16 / F32 path at every step. OSMOS_Q8=0 the engine-wide switch */
   uint32_t kv_tokens; /* total tokens in the shared GPU KV cache pool across all sequences (0: max_ctx; osmos-serve's auto: max(max_ctx, lanes * KV_PAGE_TOKENS)) */
   uint64_t kv_bytes;  /* optional shared GPU KV pool cap in bytes (0: unset; mutually exclusive with kv_tokens) */
+  uint32_t keep;      /* a pruned build (below: "keep"): each layer's keep most-picked experts, the router's alone and
+                         the only ones read; 0 every expert (osmos-serve's --keep, osmos.json's keep) */
 } OsmosOptions;
+
+/*
+keep - a pruned build, every MoE family's one contract
+  OsmosOptions' keep (n > 0): each MoE layer's n experts most picked on the pack's calibration text (picks: the
+  ranking, required) are its router's only choices, and the only experts read - the rest never routed to, never
+  loaded, never counted in the build's memory, so a pruned model that fits is wholly resident. a given n is one model:
+  the same bits on every machine and every start (no sizing moves it). refused, why said, before anything is built:
+  keep without picks, n under the experts a token takes or past a layer's (OsmosFacts' experts_used, experts: a
+  server may check them before it sizes a build), or a family that does not take it (OSMOS_TAKES_KEEP: refused by
+  name).
+  a family that takes it gives three things: its live experts the shared ranking's (experts_keep: osmos/mem/experts.h),
+  handed to the experts' plan and membrane (a pruned expert never read; one asked for refused - fail closed); its
+  router's mask, so the top k is taken among the live alone and weighted as an unpruned build's (DeepSeek's and every
+  score + bias router: the dead experts' bias -INFINITY); and its own measurement against its own bar before a pack
+  sets it (DESIGN.md, "0.26.0").
+  implemented: DeepSeek-V4.1 (osmos-evo-1017-fast). the others refuse it until each has its mask and its numbers.
+*/
 
 /* the NPU's default shares: each model's best measured */
 #define OSMOS_NPU_SHARE_DS 0.08f
@@ -83,6 +105,8 @@ typedef struct OsmosStats
   uint32_t kv_pages;             /* total physical pages in the shared KV pool */
   uint32_t kv_used;              /* currently allocated physical pages across all sequences */
   uint32_t kv_page_tokens;       /* tokens per KV page (KV_PAGE_TOKENS) */
+  uint32_t keep, keep_of;        /* the experts a layer kept (OsmosOptions' keep, as built) of a layer's: 0, 0 where
+                                    none are pruned */
 } OsmosStats;
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR]);

@@ -31,7 +31,8 @@ bool experts_create(OsmosLedger *l, const PoolUnit *units, uint32_t layers, uint
     return experts_destroy(out), false;
   }
   const MembraneOptions mo = {units, layers, experts, p->room, p->stream_room, host_slots(out->slots),
-                              host_slots(out->stream), grain, readers, order, p->n_warm, copy, copy_ctx, ahead_limit};
+                              host_slots(out->stream), grain, readers, order, p->n_warm, copy, copy_ctx, ahead_limit,
+                              p->live};
   if (!(out->mem = membrane_create(&mo, err)) || (warm_now && !membrane_warm(out->mem, err)))
     return experts_destroy(out), false;
   return true;
@@ -62,7 +63,7 @@ bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR])
        osmos_fail(err, "out of memory, a model file not opened O_DIRECT, or the experts not n_experts equal slices");
   ExpertsPlan plan;
   char merr[OSMOS_ERR] = "";
-  ok = ok && (experts_plan(units, ML, E, order, 0, s->budget, s->fixed_bytes, ARENA_GRAIN, &plan) ||
+  ok = ok && (experts_plan(units, ML, E, order, NULL, 0, s->budget, s->fixed_bytes, ARENA_GRAIN, &plan) ||
               osmos_fail(err, "the experts' plan refused"));
   ok = ok && (experts_create(s->ledger, units, ML, E, order, &plan, ARENA_GRAIN, s->readers, experts_host_copy, NULL, 0,
                              true, s->ex, merr) ||

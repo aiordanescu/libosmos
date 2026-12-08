@@ -26,6 +26,11 @@ bool route_tok_scored(const float *logits, const float *bias, uint32_t n_tok, ui
                       OpsScore score, uint32_t chunk, const void *const *tab, int32_t *idx, float *wtok, int32_t *gidx,
                       int32_t *sidx, float *wsel, int32_t *cnt, int32_t *xrow, const void **wptr, int32_t *fault,
                       void *stream);
+/* route_tok_scored with optional per-expert pick counts accumulated into picks[0 .. n_exp) (NULL: skipped) */
+bool route_tok_scored_picks(const float *logits, const float *bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,
+                            float scale, OpsScore score, uint32_t chunk, const void *const *tab, int32_t *idx,
+                            float *wtok, int32_t *gidx, int32_t *sidx, float *wsel, int32_t *cnt, int32_t *xrow,
+                            const void **wptr, int32_t *fault, uint32_t *picks, void *stream);
 
 #endif
 

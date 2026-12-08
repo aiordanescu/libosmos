@@ -71,6 +71,7 @@ OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR])
   m->fam = fam;
   if (!engine_named(fam, err, (m->impl = fam->open(files, &m->facts, err)) != NULL))
     return free(m), NULL;
+  m->facts.keeps = (fam->takes & OSMOS_TAKES_KEEP) != 0;
   return m;
 }
 
@@ -106,6 +107,7 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
       {o->kv_q8, OSMOS_TAKES_KV_Q8, "kv_q8 (Inkling's)"},
       {o->profile, OSMOS_TAKES_PROFILE, "profile (Inkling's)"},
       {o->rope_stages != NULL, OSMOS_TAKES_ROPE_STAGES, "rope_stages (osmos1.7b's)"},
+      {o->keep != 0, OSMOS_TAKES_KEEP, "keep (DeepSeek's)"},
   };
   for (size_t i = 0; i < sizeof opt / sizeof *opt; i++)
     if (opt[i].set && !(f->takes & opt[i].bit))

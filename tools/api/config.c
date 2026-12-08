@@ -156,6 +156,10 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
   if (!strcmp(k, "kv_q8"))
     return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->kv_q8 = v->type == JSON_TRUE, true
                                                          : fail(err, "true or false", k);
+  if (!strcmp(k, "keep")) /* a pruned build (osmos/run/engine.h's keep): experts a layer, 1 or more */
+    return v->type == JSON_INT && v->s[0] != '-' && v->s[0] != '0' && strlen(v->s) <= 9
+               ? (snprintf(c->keep, sizeof c->keep, "%s", v->s), true)
+               : fail(err, "a whole count of experts a layer, 1 or more", k);
   if (!strcmp(k, "int8")) /* the routed experts' int8 decode: true (the default) or false */
     return v->type == JSON_TRUE || v->type == JSON_FALSE ? c->no_int8 = v->type == JSON_FALSE, true
                                                          : fail(err, "true or false", k);
@@ -277,6 +281,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push(argv, &n, "--kv-q8");
   if (ok && c->no_int8)
     ok = push(argv, &n, "--no-int8");
+  if (ok && c->keep[0])
+    ok = push2(argv, &n, "--keep", c->keep);
   if (ok && c->profile)
     ok = push(argv, &n, "--profile");
   if (ok && c->stats)

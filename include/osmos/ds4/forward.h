@@ -50,6 +50,8 @@ typedef struct ForwardOptions
   bool no_int8;          /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
   uint32_t kv_tokens;    /* shared compressed-KV + indexer pool capacity in tokens (0: max_ctx) */
+  uint32_t keep;         /* a pruned build (below: "keep"): each layer's keep most-picked experts the router's alone; 0
+                            every expert */
 } ForwardOptions;
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);
@@ -98,6 +100,7 @@ bool forward_greedy(Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char
 const uint64_t *forward_picks(const Forward *f);
 uint64_t forward_budget(const Forward *f);
 bool forward_whole(const Forward *f);
+uint32_t forward_keep(const Forward *f);
 bool forward_room(const Forward *f, uint64_t *bytes);
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read);
 uint64_t forward_cpu_picks(const Forward *f);
@@ -251,6 +254,14 @@ forward_batch n tokens (1 .. FORWARD_MAX_TOKENS, or the forward's max_tokens) at
   once a layer. false, with why, as forward_step, for a batch of 0 or more than FORWARD_MAX_TOKENS tokens, or a sequence
   of another forward; on
   a refusal no sequence has moved. probes see a sub-batch at a time (its rows; index: its first token's position).
+
+keep
+  each layer's keep experts most picked (picks' counts, ties to the lower expert: experts_keep's) the only ones its
+  router can pick - every other expert's bias far below any score, so the top k is taken among the kept and their
+  weights renormalize as an unpruned build's do - and the only ones read: the membrane's live units, the budget's
+  whole (forward_whole) when it holds them.
+  refused, why said, before anything is built: keep without picks, under the experts a token takes, or past a
+  layer's. forward_keep: the experts a layer kept, 0 where none is pruned.
 
 forward_picks
   each expert's picks by the router since forward_create, [layer][expert] (n_layers x n_experts): a profile for

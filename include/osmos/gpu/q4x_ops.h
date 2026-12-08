@@ -260,6 +260,9 @@ typedef struct Q4xExpertTiles
   uint32_t *xg, *yg, *xd, *yd;         /* out: an entry's x16 and y offsets, gate / up then down */
   int32_t *where;                      /* out: a pick's place */
   int32_t *off;                        /* scratch: an expert's first place, first slot and count (3 n_exp) */
+  int32_t *fault;                      /* optional (NULL: off): set to 1 on out-of-range or pruned (NULL tab) pick */
+  uint32_t *picks;                     /* optional (NULL: off): per-expert pick counts accumulated [n_exp] */
+  uint32_t max_live;                   /* optional (0: n_exp): upper bound on active experts (pruned keep builds) */
 } Q4xExpertTiles;
 
 #define Q4X_TILE_RUNS 4 /* an expert part's tiles: 1, 2, 4 or 8 (16 to 128 tokens) - a launch each */

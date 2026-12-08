@@ -28,6 +28,7 @@ typedef struct Eng
   uint64_t *picks; /* or NULL: held while the forward is */
   Seq **seqs;      /* a batch's sequences, FORWARD_MAX_TOKENS of them */
   uint32_t rows;   /* the forward's logit_rows: a decode step's most tokens (the facts' round_tokens) */
+  uint32_t experts; /* a layer's routed experts (OsmosStats' keep_of) */
 } Eng;
 
 static void m_close(void *p)
@@ -60,7 +61,8 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   const GgufKv *ctx = gguf_kv(m->g, "deepseek41.context_length");
   *facts = (OsmosFacts){"deepseek41", (uint32_t)geo->n_vocab,
                          ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
-                         (uint32_t)((geo->n_experts - 1) / geo->n_used), (uint32_t)geo->window, true};
+                         (uint32_t)((geo->n_experts - 1) / geo->n_used), (uint32_t)geo->window, true,
+                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true};
   if (!facts->native_ctx)
     return osmos_fail(err, "deepseek41.context_length: missing"), m_close(m), NULL;
   return m;
@@ -122,7 +124,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_DS,
                              o->drafter,
                              o->no_int8,
-                             kv_tokens};
+                             kv_tokens,
+                             o->keep};
+  e->experts = (uint32_t)m->w->geo.n_experts;
   if (!(e->f = forward_create_with(m->w, &fo, err)))
     return e_destroy(e), NULL;
   e->d = forward_drafter(e->f); /* (borrowed: the forward's) */
@@ -135,6 +139,7 @@ static void e_stats(const void *p, OsmosStats *s)
 {
   const Forward *f = ((const Eng *)p)->f;
   s->budget = forward_budget(f), s->cpu_picks = forward_cpu_picks(f);
+  s->keep = forward_keep(f), s->keep_of = s->keep ? ((const Eng *)p)->experts : 0;
   forward_guesses(f, &s->streamed, &s->guessed, &s->guess_read);
   forward_waits(f, s->waits, s->wait_ns);
   s->draft_passes = ((const Eng *)p)->draft_passes;
@@ -202,7 +207,8 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 
 const OsmosFamily osmos_ds4 = {
     "deepseek41",
-    OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU, /* its options (engine_impl.h) */
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU |
+        OSMOS_TAKES_KEEP, /* its options (engine_impl.h) */
     m_open,   m_close,   e_create, e_destroy,  e_identity,    e_stats,
     e_step,       e_kept,  e_block,  s_create,   s_destroy, s_reset,     s_prompt, s_rollback,
     s_reach,      s_position, s_state_bytes, s_save_to, s_load_from, s_seed,        s_draft_all, /* its drafts one sequence at a time */

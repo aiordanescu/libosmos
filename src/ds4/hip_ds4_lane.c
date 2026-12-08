@@ -94,13 +94,14 @@ static bool entries(Forward *f, int l, uint32_t picks, uint32_t a0, uint32_t z0,
   if (q8)
   {
     const bool fused = L->exp_gate->type == L->exp_up->type; /* x by token, the weight by pair: neither gathered */
+    const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, FF);
     const Q8Experts e = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
                          .wg = d->w[0] + a0, .wu = d->w[1] + a0, .wd = d->w[2] + a0, .cnt = d->cnt + a0,
                          .xrow = d->xrow + a0, .xin = d->tok, .n = z0 - a0, .max_cnt = (uint32_t)t->cnt[z0 - 1],
                          .h_cnt = t->cnt + a0, .d = D, .ff = FF, .xq = f->lane_xq, .xqd = f->lane_xqd,
                          .scale = fused ? b->rw : f->lane_w, .win = fused ? d->pair : NULL, .lim = g->clamp_exp[l],
-                         .ga = b->ga, .up = b->upr, .h = b->hh, .h_rows = picks, .hq = f->lane_q, .hqd = f->lane_qd,
-                         .y = b->ye};
+                         .ga = b->ga, .up = b->upr, .h = fuse_h ? NULL : b->hh, .h_rows = picks, .hq = f->lane_q,
+                         .hqd = f->lane_qd, .y = b->ye};
     return q8_experts(&e, NULL);
   }
   bool ok = true;

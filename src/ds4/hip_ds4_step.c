@@ -324,6 +324,7 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
     return osmos_fail(err, "a batch of no tokens, or more than the forward's max_tokens");
   if (!membrane_warm(f->mem, err)) /* the budget's experts, at the first step (nothing to do after it) */
     return false;
+  fwd_whole_init(f);
   f->vocab_rows = 0, f->tap_n = 0; /* (its head's and taps', when it runs them) */
   f->step_n = n;
   f->pf.kind = n > MV_MAX_TOKENS;
@@ -381,7 +382,7 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
   if (!ok)
     return fail_held(f);
   /* the step's one wait: the last layer's experts are read, the pinned buffers free for the next step */
-  if (hipMemcpyAsync(&f->pin->overflow, f->b.overflow, 4, hipMemcpyDeviceToHost, NULL) != hipSuccess ||
+  if (hipMemcpyAsync(f->pin->overflow, f->b.overflow, 8, hipMemcpyDeviceToHost, NULL) != hipSuccess ||
       !fwd_settle(f))
     return osmos_fail(err, "a GPU call failed (the step)"), fail_held(f);
   if (f->cpu && !cpu_lane_wait(f->cpu))
@@ -390,7 +391,10 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
     f->pf.s[f->pf.kind][7] += fwd_now() - pt, f->pf.steps[f->pf.kind]++, f->pf.tokens[f->pf.kind] += n,
         f->pf.step_s[f->pf.kind] += fwd_now() - pf0;
   membrane_end(f->mem);
-  if (f->pin->overflow) /* the flag cleared here and after a failed step (fail_held), not every step: a launch a step */
+  if (f->pin->overflow[1])
+    return overflow_reset(&f->ovf, NULL),
+           osmos_fail(err, "a pruned expert asked for: the router's mask let it through");
+  if (f->pin->overflow[0]) /* the flag cleared here and after a failed step (fail_held), not every step: a launch a step */
     return overflow_reset(&f->ovf, NULL),
            osmos_fail(err, "an activation past f16's range: the step's results are not to be trusted");
   for (uint32_t i = 0; i < n; i++)

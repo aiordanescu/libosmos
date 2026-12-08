@@ -69,7 +69,7 @@ class Manifest(unittest.TestCase):
     def test_real(self):
         m = manifest.load(REAL)
         self.assertRegex(m["rig"]["version"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-        self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "qwen38-ud-iq3_xxs",
+        self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "qwen38-ud-iq3_xxs",
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
@@ -101,7 +101,7 @@ class Manifest(unittest.TestCase):
         # generation_config.json) where greedy looped on the stuck session's replay - Mini and Small (entered it),
         # DeepSeek (kept it); greedy where it did not and drafts faster - Qwen, Hy4-flash; osmos1.7b its card's (free:
         # no drafter). Inkling-2-Small's states none: Mini's 1.0, its family's
-        release = {"osmos-evo-1017": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
+        release = {"osmos-evo-1017": (1.0, 1.0, None), "osmos-evo-1017-fast": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
                    "ud-iq2_xxs": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
                    "qwen38-ud-q4_k_xl": (None, None, None), "osmos-evo-inkling": (1.0, None, None),
                    "osmos1.7b": (0.1, None, 50), "hy4-flash": (None, None, None), "osmos-evo-hy4": (None, None, None),
@@ -170,6 +170,14 @@ class Manifest(unittest.TestCase):
         self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017"], False)[:6],
                          m["packs"]["ud-iq1_m"]["shards"] + ["evo-a-delta", "evo-a2-patch"])
         self.assertEqual((evo["table"], evo["overlay"]), (m["packs"]["ud-iq1_m"]["table"], m["packs"]["ud-iq1_m"]["overlay"]))
+        fast = m["packs"]["osmos-evo-1017-fast"]  # 0.26.0: evo pruned (keep 271) - evo's every file, none its own
+        self.assertEqual({k: v for k, v in fast.items() if k not in ("title", "rig", "settings", "quality")},
+                         {k: v for k, v in evo.items() if k not in ("title", "rig", "settings", "quality")})
+        self.assertEqual(fast["settings"], dict(evo["settings"], keep=271))  # (271: whole at its 1M here, 1.5 GiB left)
+        self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017", "osmos-evo-1017-fast"], False),
+                         osmos_install.needed(m, ["osmos-evo-1017"], False))  # nothing more fetched
+        self.assertEqual((fast["rig"]["id"], fast["rig"]["efforts"], fast["rig"]["effort"]),
+                         ("deepseek-1017-evo-fast", evo["rig"]["efforts"], evo["rig"]["effort"]))
         q4 = m["packs"]["qwen38-ud-q4_k_xl"]  # the larger Qwen: its n-gram table streamed to fit, huihui's overlay its own
         self.assertTrue(q4["settings"]["stream_ngram"])
         self.assertEqual(q4["overlay"], "abl-qwen38-ud-q4_k_xl")
@@ -415,6 +423,29 @@ class Fetch(unittest.TestCase):
             with self.assertRaisesRegex(fetch.FetchError, "not the manifest's"):
                 self.run_fetch(d, self.Server(self.BODY), self.entry(b"another file"))
             self.assertFalse(os.path.exists(p))
+
+    def test_one_installer_at_a_time(self):
+        """two installers fetching one file (two packs' shared Engram): the second waits on the first's lock, then
+        finds the file there and right - fetched once, its .part never written by two"""
+        import threading
+        import fcntl
+        import fetch
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(fetch.cache(d, self.entry()), "big.gguf")
+            os.makedirs(os.path.dirname(p))
+            with open(p + ".lock", "a") as held:  # the first installer, mid-fetch
+                fcntl.flock(held, fcntl.LOCK_EX)
+                s, got = self.Server(self.BODY), []
+                t = threading.Thread(target=lambda: got.append(self.run_fetch(d, s)))
+                t.start()
+                t.join(0.5)
+                self.assertTrue(t.is_alive())   # (waiting, not fetching beside it)
+                self.assertEqual(s.asked, [])
+                with open(p, "wb") as f:  # the first's fetch done
+                    f.write(self.BODY)
+            t.join(10)
+            self.assertFalse(t.is_alive())
+            self.assertEqual((got, s.asked), ([p], []))  # found there and right: no request of its own
 
 
 class Layout(unittest.TestCase):
@@ -1427,7 +1458,8 @@ class Rig(unittest.TestCase):
 
     def test_each_packs_id(self):                        # rig's names: the model, its date, the quant's size
         ids = {pid: p["rig"]["id"] for pid, p in self.PACKS.items()}
-        self.assertEqual(ids, {"osmos-evo-1017": "deepseek-1017-evo", "ud-iq1_s": "deepseek-1017-ud-s",
+        self.assertEqual(ids, {"osmos-evo-1017": "deepseek-1017-evo", "osmos-evo-1017-fast": "deepseek-1017-evo-fast",
+                               "ud-iq1_s": "deepseek-1017-ud-s",
                                "ud-iq1_m": "deepseek-1017-ud-m",
                                "ud-iq2_xxs": "deepseek-1017-ud-l", "qwen38-ud-iq3_xxs": "qwen3.8-flash-next",
                                "qwen38-ud-q4_k_xl": "qwen3.8-flash-next-l",

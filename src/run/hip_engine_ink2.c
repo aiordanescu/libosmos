@@ -55,7 +55,8 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   const Ink2Geometry *geo = &m->w->geo;
   /* a decode round's most tokens below every expert's read (a step past it reads them all, as a prompt's) */
   *facts = (OsmosFacts){"inkling2", (uint32_t)geo->n_vocab, geo->native_ctx,
-                        (uint32_t)((geo->n_experts - 1) / geo->n_used), geo->native_ctx, true};
+                        (uint32_t)((geo->n_experts - 1) / geo->n_used), geo->native_ctx, true,
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false};
   /* (seed_window: a drafter's context every position - its full layer's attention reads them all) */
   return m;
 }

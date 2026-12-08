@@ -218,6 +218,8 @@ bool ops_gather_sum(float *y, const float *src, const int32_t *idx, uint32_t m, 
                     void *stream);
 bool ops_gather_sum_add(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
                         const float *add, void *stream);
+bool ops_gather_sum_add_asc(float *y, const float *src, const int32_t *idx, uint32_t m, uint32_t n, uint32_t dim,
+                            const float *add, void *stream);
 bool ops_scale(float *x, uint64_t n, float s, void *stream);
 bool ops_softcap(float *x, uint64_t n, float cap, void *stream);
 bool ops_add(float *y, const float *a, uint64_t n, void *stream);

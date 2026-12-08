@@ -174,6 +174,7 @@ class Api(Served, unittest.TestCase):
         self.assertEqual(argv[argv.index("--budget") + 1], "auto")      # no budget given: sized to the GPU
         self.assertEqual(argv[argv.index("--max-tokens") + 1], "8192")  # the pack's step, osmos-serve's
         self.assertEqual(argv[argv.index("--eos") + 1], ids(EOS))
+        self.assertNotIn("--keep", argv)  # none given: every expert
         models = json.loads(self.get("/v1/models")[1])
         self.assertEqual(models["data"][0]["id"], "osmos-test")
 
@@ -1345,6 +1346,28 @@ class Int8(Served, unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("int8", r.stderr)
+
+
+class Keep(Served, unittest.TestCase):
+    """osmos.json's keep (0.26.0, a pruned build): osmos-serve's --keep - a whole count of experts a layer, 1 or more;
+    anything else refused before the engine starts"""
+    settings = {"keep": 271}
+
+    def test_0_passed_on(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertEqual(argv[argv.index("--keep") + 1], "271")
+
+    def test_1_refused(self):
+        for bad in [0, -1, 2.5, "auto", "271", True, 4294967295]:
+            d = tempfile.mkdtemp()
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "keep": bad}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, f"expected refusal for {bad!r}")
+            self.assertIn("keep", r.stderr)
 
 
 class Profile(Served, unittest.TestCase):

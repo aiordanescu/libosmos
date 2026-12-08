@@ -74,7 +74,7 @@ static bool scratch(Forward *f)
       /* past the last slot, a part's tiles read whole: group_gemm_kernel loads a block's every column tile's x (the
          WMMAs past an expert's tokens skipped), up to 8 tiles past its own - as Qwen's (src/q4x/hip_q4x_make.c) */
       {&b->xe16, (FWD_MAX_SLOTS(P, g->n_experts) + 8 * MM_TILE) * (D > FF ? D : FF) * 2},
-      {&b->overflow, 4},          {&b->oa_cnt, FWD_MAX_GROUPS * 4},
+      {&b->overflow, 8},          {&b->oa_cnt, FWD_MAX_GROUPS * 4},
       {&b->keep, B * 4},          {&b->back, B * 4},
       {&b->gw, S * FWD_GUESS_K * F}, /* a layer's tokens: a prompt's read ahead guesses them all (ahead.h) */
   };
@@ -89,7 +89,7 @@ static bool scratch(Forward *f)
   for (int l = 0; l < g->n_layers; l++)
     n_eg += g->engram[l];
   f->xf0 = b->xf, f->moe0 = b->moe, f->mid0 = b->mid, f->f_post0 = b->f_post, f->f_comb0 = b->f_comb;
-  f->ovf = (OverflowFlag){b->overflow, 4, false, NULL}; /* (zeroed: osmos/gpu/bufs.h) */
+  f->ovf = (OverflowFlag){b->overflow, 8, false, NULL}; /* (zeroed: osmos/gpu/bufs.h) */
   return fwd_put(b->pre0, pre0, B * hc * F) && fwd_alloc(&f->bufs, &f->argmax_part, ops_argmax_scratch((uint32_t)B)) &&
          (!f->n_tap || fwd_alloc(&f->bufs, &f->taps, (uint64_t)f->step * f->n_tap * f->g->n_embd * F)) &&
          fwd_mapped(&f->bufs, &f->r_ids, P * 4) &&
@@ -152,7 +152,7 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
                                const uint64_t *picks, char err[OSMOS_ERR])
 {
   const ForwardOptions o = {n_layers, max_ctx, budget, picks, FORWARD_MAX_TOKENS, false, false, 0, 0, 0, NULL,
-                            false, 0, NULL, NULL, 0, NULL, false, 0};
+                            false, 0, NULL, NULL, 0, NULL, false, 0, 0};
   return forward_create_with(w, &o, err);
 }
 
@@ -166,6 +166,8 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     return osmos_fail(err, "no weights, or layers, a context or a step it cannot run"), NULL;
   if (w->n_files > FWD_MAX_FILES)
     return osmos_fail(err, "more files than this build maps"), NULL;
+  if (!fwd_keep_check(w, o ? o->keep : 0, picks, err))
+    return NULL;
   for (int l = 0; l < n_layers; l++)
   {
     const int r = w->geo.compress[l];
@@ -303,7 +305,8 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   if (ok && dix)
     ok = (f->drafter = fwd_drafter_make(f, dix, err)) != NULL, dix = NULL; /* (the drafter's: freed with it) */
   dspark_index_destroy(dix);
-  ok = ok && fwd_experts(f, budget, picks, o->npu != NULL, err) && (!o->npu || fwd_npu_make(f, o->npu, o->npu_share, err));
+  ok = ok && fwd_experts(f, budget, picks, o->keep, o->npu != NULL, err) && fwd_keep_routers(f, err) &&
+       (!o->npu || fwd_npu_make(f, o->npu, o->npu_share, err));
   if (!ok)
   {
     forward_destroy(f);
@@ -358,7 +361,7 @@ void forward_destroy(Forward *f)
   if (f->xf0) /* the views back at the whole buffers: the record frees what was made */
     f->b.xf = f->xf0, f->b.moe = f->moe0, f->b.mid = f->mid0, f->b.f_post = f->f_post0, f->b.f_comb = f->f_comb0;
   free(f->m_by), free(f->m_row), free(f->m_base), free(f->m_slot0), free(f->m_gidx), free(f->m_hidx);
-  free(f->picks), free(f->units);
+  free(f->picks), free(f->picks_all), free(f->units), free(f->live); /* (live: after the membrane, which read it) */
   fwd_cpu_destroy(f);
   if (f->sub[0].h) /* the first sub-batch's buffers back where they came from: the record frees them */
   {
@@ -375,6 +378,12 @@ void forward_destroy(Forward *f)
     hipEventDestroy(f->routed);
   if (f->passed)
     hipEventDestroy(f->passed);
+  if (f->e_sh_in)
+    hipEventDestroy(f->e_sh_in);
+  if (f->e_sh_out)
+    hipEventDestroy(f->e_sh_out);
+  if (f->s2)
+    hipStreamDestroy(f->s2);
   for (int i = 0; i < FWD_MAX_FILES; i++)
   {
     if (f->fds[i] >= 0)
@@ -407,7 +416,19 @@ void forward_kv_shuffle(Forward *f, uint64_t seed)
   if (f && f->kv_pool)
     kv_pool_shuffle(f->kv_pool, (uint32_t)seed);
 }
-const uint64_t *forward_picks(const Forward *f) { return f->picks; }
+const uint64_t *forward_picks(const Forward *f)
+{
+  if (!f || !f->whole || !f->picks_d || !f->picks_all)
+    return f ? f->picks : NULL;
+  const size_t n = (size_t)f->n_layers * (size_t)f->g->n_experts;
+  uint32_t *d = malloc(n * sizeof *d);
+  if (!d || hipMemcpy(d, f->picks_d, n * sizeof *d, hipMemcpyDeviceToHost) != hipSuccess)
+    return free(d), f->picks;
+  for (size_t u = 0; u < n; u++)
+    f->picks_all[u] = f->picks[u] + d[u];
+  free(d);
+  return f->picks_all;
+}
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read)
 {
   MembraneStats s;

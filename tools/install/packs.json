@@ -270,6 +270,15 @@
               "aliases": ["ds-evo", "deepseek-1017-evo-a"]},
       "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
     },
+    "osmos-evo-1017-fast": {
+      "title": "DeepSeek-V4.1-Flash-1017 osmos-evo-1017 pruned: each layer's 271 most-used experts of 384, wholly in memory on a 128 GB box - faster at depth and with many agents, weaker on general knowledge; evo's files (nothing more to fetch), 1M context (shorter: --ctx 512k)",
+      "shards": ["evo-a2-1", "evo-a2-2", "evo-a2-3", "evo-a2-4"], "gpu_gib": 7,
+      "table": {"file": "engram-mxfp8", "slot": [5, 5]},
+      "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_m", "npu": "npu-ds",
+      "rig": {"id": "deepseek-1017-evo-fast", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
+              "aliases": ["ds-evo-fast"]},
+      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0, "keep": 271}
+    },
     "ud-iq1_s": {
       "title": "DeepSeek-V4.1-Flash-1017 UD-IQ1_S (speed), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.2592, "agent_kld": 0.0664},
       "shards": ["ud-iq1_s-1", "ud-iq1_s-2", "ud-iq1_s-3", "ud-iq1_s-4"],

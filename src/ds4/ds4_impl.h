@@ -113,7 +113,7 @@ typedef struct Pinned
 {
   int32_t tok[FWD_MAX_BATCH];
   int32_t pos[FWD_MAX_BATCH];
-  int32_t overflow;               /* an activation past f16: the step refused */
+  int32_t overflow[2];            /* [0]: activation past f16; [1]: pruned/invalid expert route fault */
   int32_t oa_cnt[FWD_MAX_GROUPS]; /* each wo_a group's tokens: the step's */
   int32_t rpos[WEIGHTS_MAX_LAYERS][FWD_MAX_BATCH];
   int32_t keep[FWD_MAX_BATCH], back[FWD_MAX_BATCH]; /* hip_ds4_skip.c's: the kept tokens' rows, and back */
@@ -145,6 +145,14 @@ struct Forward
   HipSlots *gpu_slots;      /* res's memory (hip_slots.h): made before it, destroyed after */
   uint32_t n_expert_units;  /* the pool's units: layer * n_experts + expert */
   uint64_t *picks;          /* each unit's picks by the router so far (forward_picks) */
+  uint32_t keep;            /* the experts a layer kept (forward_keep), 0: none pruned */
+  bool *live;               /* keep's live units (the membrane's: outlives it), or NULL: every unit */
+  bool whole, whole_checked; /* every live expert permanently in memory: GPU-side routing (zero host syncs) */
+  const void **exp_tab;     /* [n_layers][3][n_experts] device pointers (NULL for pruned experts), made once whole */
+  uint32_t *picks_d;        /* [n_layers][n_experts] GPU pick counters when whole */
+  uint64_t *picks_all;      /* host merge buffer for forward_picks(f) when whole */
+  hipStream_t s2;           /* non-blocking side stream: shared expert overlapped with routed experts on decode */
+  hipEvent_t e_sh_in, e_sh_out;
   PoolUnit *units;          /* each expert unit's file ranges (the CPU lane's parts) */
   const uint8_t **tdev;     /* a tensor's device pointer (index: weights_tensor_index), resident ones only */
   uint32_t *ttype;          /* its type as the GPU reads it when not the file's (QUANT_Q5_KR: repacked), else 0 */
@@ -374,8 +382,13 @@ bool fwd_mat(Forward *f, const GgufTensor *t, const void *w, uint32_t rows, uint
 bool fwd_mat2(Forward *f, const GgufTensor *t0, const void *w0, uint32_t rows0, float *y0, uint32_t ys0,
               const GgufTensor *t1, const void *w1, uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols,
               const float *x, uint32_t xs, uint32_t n, bool ready);
+bool fwd_mat2_on(Forward *f, const GgufTensor *t0, const void *w0, uint32_t rows0, float *y0, uint32_t ys0,
+                 const GgufTensor *t1, const void *w1, uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols,
+                 const float *x, uint32_t xs, uint32_t n, bool ready, void *stream);
 bool fwd_mat_ready(Forward *f, const GgufTensor *t, const void *w, uint32_t rows, uint32_t cols, const float *x,
                    uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready);
+bool fwd_mat_ready_on(Forward *f, const GgufTensor *t, const void *w, uint32_t rows, uint32_t cols, const float *x,
+                      uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready, void *stream);
 bool fwd_engram(Forward *f, int l, int nth, char *err);
 /* every Engram row a step reads, begun at its start (the forward's thread goes on); fwd_engram waits for them */
 bool fwd_engram_issue(Forward *f, char *err);
@@ -417,7 +430,13 @@ bool fwd_cpu_submit(Forward *f, int l, uint32_t picks, uint32_t nc, const int32_
 bool fwd_dense(Forward *f, char *err);
 int fwd_engram_fd(const Forward *f, const Weights *w);
 size_t fwd_engram_layers(const Weights *w, int n_layers);
-bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, bool huge_pages, char *err);
+bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t keep, bool huge_pages, char *err);
+bool fwd_whole_init(Forward *f); /* lazy setup after membrane_warm: builds GPU expert table + side stream if whole */
+/* keep (hip_ds4_keep.c; engine.h's contract): forward.h's checks before a build; a build's live experts, then their
+   routers masked once the resident set holds the biases */
+bool fwd_keep_check(const Weights *w, uint32_t keep, const uint64_t *picks, char *err);
+bool fwd_keep(Forward *f, uint32_t keep, const uint64_t *picks, char *err);
+bool fwd_keep_routers(Forward *f, char *err);
 bool fwd_gates(Forward *f, const Weights *w, char *err);
 bool fwd_guess_routers(Forward *f, const Weights *w, char *err);
 bool fwd_oa_tables(Forward *f, char *err);

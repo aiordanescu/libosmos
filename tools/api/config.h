@@ -23,6 +23,7 @@ typedef struct Config
   bool stream_ngram; /* osmos-serve's --stream-ngram */
   bool kv_q8;        /* osmos-serve's --kv-q8 (Inkling's full layers' cached values Q8, not Q5) */
   bool no_int8;      /* osmos-serve's --no-int8 ("int8": false: the routed experts' int8 decode off) */
+  char keep[16];     /* osmos-serve's --keep ("keep": a count of experts a layer): "" every expert */
   bool profile;      /* osmos-serve's --profile (a measurement's build: a step's sections timed, said at its end) */
   char rope_stages[256]; /* osmos-serve's --rope-stages (osmos1.7b's YaRN stages, "from:factor,..."): "" none */
   double temperature, top_p; /* the pack's sampling, a request's unset (its release's); temperature 0 greedy (the

@@ -102,7 +102,9 @@ int main() {
   if (hipGetDeviceCount(&devs) != hipSuccess || !devs) return std::printf("[test_q8_experts_gpu] skipped: no GPU\n"), 77;
   const Shape shapes[] = {{"Hy4 (Q3_K / Q4_K)", 1536, 1536, QTYPE_Q3_K, QTYPE_Q4_K},
                           {"Qwen (IQ3_XXS / IQ4_NL)", 2560, 640, QTYPE_IQ3_XXS, QTYPE_IQ4_NL},
-                          {"MC5 (Q8_0 / Q8_0)", 2048, 768, QTYPE_Q8_0, QTYPE_Q8_0}};
+                          {"MC5 (Q8_0 / Q8_0)", 2048, 768, QTYPE_Q8_0, QTYPE_Q8_0},
+                          {"DS4 (IQ1_M / IQ1_M)", 5120, 512, QTYPE_IQ1_M, QTYPE_IQ1_M},
+                          {"DS4 (IQ2_XXS / IQ2_XS)", 5120, 512, QTYPE_IQ2_XXS, QTYPE_IQ2_XS}};
   const uint32_t ns[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 16, 24, 32};
   std::mt19937 rng(20261126);
   uint32_t steps = 0;
@@ -157,11 +159,13 @@ int main() {
         const std::vector<float> capped = run(S, tab, idx, w, x, n, true, cap);
         CHECK(std::memcmp(exact.data(), by.data(), exact.size() * 4) == 0);
         CHECK(std::memcmp(exact.data(), capped.data(), exact.size() * 4) == 0);
-        if (S.gate_up == QTYPE_Q8_0) {
+        const bool iq_fused = (S.gate_up == QTYPE_IQ1_M || S.gate_up == QTYPE_IQ2_XXS || S.gate_up == QTYPE_IQ2_XS) &&
+                              S.d >= 4096 && !(S.ff % 32) && n <= 2;
+        if (S.gate_up == QTYPE_Q8_0 || iq_fused) {
           const std::vector<float> fused = run(S, tab, idx, w, x, n, true, cap, true);
           CHECK(std::memcmp(exact.data(), fused.data(), exact.size() * 4) == 0);
           // the host's counts (h_cnt runs), the activations rounded in gate / up's kernel and through h
-          CHECK(q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff));
+          if (S.gate_up == QTYPE_Q8_0) CHECK(q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff));
           const std::vector<float> runs_fused = run(S, tab, idx, w, x, n, false, 0, true, true);
           const std::vector<float> runs_h = run(S, tab, idx, w, x, n, false, 0, false, true);
           CHECK(std::memcmp(exact.data(), runs_fused.data(), exact.size() * 4) == 0);
