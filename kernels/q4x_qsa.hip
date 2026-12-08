@@ -2,6 +2,7 @@
 // blocks pooled, a token's scores against them and its top blocks - llama.cpp's build_qsa_sel in its order mode
 #include "block.h"
 #include "launch.h"
+#include "port.h"
 #include "rope.h"
 #include "select.h"
 
@@ -179,63 +180,112 @@ __global__ __launch_bounds__(256) void ix_score_kernel(const float* q, const flo
   }
 }
 
-// the scores register-blocked - a tile of 64 tokens x 64 blocks, 256 threads, a thread 4 tokens x 4 blocks x
-// the 4 heads' dot products (64 sums in registers), d staged 16 at a time: 20 LDS reads a thread for 64 products
-// (ix_score_kernel's 2 for 1). each (token, head, block) dot over d ascending, a multiply then an add; the heads
-// folded in order, s += relu(dot) / sqrt(kDim) (a head past `heads` 0: s + 0) - ix_score_kernel's bits
-constexpr int kBT = 64, kBB = 64, kBS = 16, kBThreads = 256;
+// the scores register-blocked - a tile of 32 tokens x 64 blocks, 256 threads (8 waves), a lane owns 1 head (4 adjacent
+// lanes = 4 heads of the same (token, block)) x 4 tokens x 8 blocks (32 VGPR accumulators, 0 scratch spills), d staged
+// 16 at a time with double-buffered LDS, 128-bit float4 global loads and 64-bit float2 LDS loads. each (token, head,
+// block) dot over d ascending (separate mul + add), heads folded 0 .. heads-1 in wave via shuffle - ix_score_kernel's
+// exact bits (0-ULP).
+constexpr int kBT = 32, kBB = 64, kBS = 16, kBThreads = 256;
 __global__ __launch_bounds__(kBThreads) void ix_score_blocked_kernel(const float* __restrict__ q,
                                                                      const float* __restrict__ pooled, uint32_t m,
                                                                      uint32_t heads, int32_t p0, uint32_t ratio,
                                                                      uint32_t stride, float* __restrict__ score,
                                                                      const int32_t* __restrict__ bt, uint32_t bpp) {
-  static_assert(kMaxHeads == 4 && kDim % kBS == 0, "4 head slots; whole stages");
-  __shared__ float qs[kBS][kBT * kMaxHeads + 4], ks[kBS][kBB + 4];
+  static_assert(kMaxHeads == 4 && kDim % kBS == 0 && kBS == 16, "4 head slots; 16-dim stages");
+  __shared__ __attribute__((aligned(16))) float qs[2][kBS][kBT * kMaxHeads + 4];
+  __shared__ __attribute__((aligned(16))) float ks[2][kBS][kBB + 4];
   __shared__ uint32_t krow[kBB];
   const uint32_t tt = blockIdx.y * kBT, tb = blockIdx.x * kBB;
   const uint32_t t_last = tt + kBT - 1 < m ? tt + kBT - 1 : m - 1;
   const uint32_t nv_last = (uint32_t) (p0 + (int32_t) t_last + 1) / ratio;
   if (tb >= nv_last) return;
-  const uint32_t tid = threadIdx.x, tx = tid % 16, ty = tid / 16;  // blocks tx + 16 j, tokens ty + 16 i
+  const uint32_t tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
+  const uint32_t h = lane & 3u, tx = lane >> 2, ty = wave;  // tokens ty + 8*i, blocks tx*2 + 16*j2 + {0,1}
   if (tid < kBB) {
     const uint32_t b = tb + tid;
     krow[tid] = b < nv_last ? (bt ? (uint32_t) bt[b / bpp] * bpp + (b % bpp) : b) : 0;
   }
   __syncthreads();
-  float acc[4][4][kMaxHeads] = {};
-  for (uint32_t d0 = 0; d0 < (uint32_t) kDim; d0 += kBS) {
-    for (uint32_t i = tid; i < (uint32_t) (kBT * kMaxHeads * kBS); i += kBThreads) {
-      const uint32_t r = i / kBS, dd = i % kBS, t = tt + r / kMaxHeads, h = r % kMaxHeads;
-      qs[dd][r] = t < m && h < heads ? q[((uint64_t) t * heads + h) * kDim + d0 + dd] : 0.0f;
-    }
-    for (uint32_t i = tid; i < (uint32_t) (kBB * kBS); i += kBThreads) {
-      const uint32_t r = i / kBS, dd = i % kBS;
-      ks[dd][r] = tb + r < nv_last ? pooled[(uint64_t) krow[r] * kDim + d0 + dd] : 0.0f;
-    }
+
+  // Precompute global load indices (2 float4s of q + 1 float4 of pooled per thread per 16-dim stage)
+  const uint32_t q_f4 = tid & 3u;
+  const uint32_t q_r0 = tid >> 2, q_t0 = tt + (q_r0 >> 2), q_h0 = q_r0 & 3u;
+  const uint32_t q_r1 = q_r0 + 64u, q_t1 = tt + (q_r1 >> 2), q_h1 = q_r1 & 3u;
+  const float* qp0 = (q_t0 < m && q_h0 < heads) ? q + ((uint64_t) q_t0 * heads + q_h0) * kDim + q_f4 * 4u : nullptr;
+  const float* qp1 = (q_t1 < m && q_h1 < heads) ? q + ((uint64_t) q_t1 * heads + q_h1) * kDim + q_f4 * 4u : nullptr;
+  const uint32_t k_r = tid >> 2, k_f4 = tid & 3u;
+  const float* kp = (tb + k_r < nv_last) ? pooled + (uint64_t) krow[k_r] * kDim + k_f4 * 4u : nullptr;
+
+  auto fetch_stage = [&](uint32_t d0, float4& q0, float4& q1, float4& k0) {
+    q0 = qp0 ? *(const float4*) (qp0 + d0) : float4{0.0f, 0.0f, 0.0f, 0.0f};
+    q1 = qp1 ? *(const float4*) (qp1 + d0) : float4{0.0f, 0.0f, 0.0f, 0.0f};
+    k0 = kp ? *(const float4*) (kp + d0) : float4{0.0f, 0.0f, 0.0f, 0.0f};
+  };
+  auto store_stage = [&](int buf, const float4& q0, const float4& q1, const float4& k0) {
+    const uint32_t dd0 = q_f4 * 4u;
+    qs[buf][dd0 + 0][q_r0] = q0.x, qs[buf][dd0 + 1][q_r0] = q0.y, qs[buf][dd0 + 2][q_r0] = q0.z, qs[buf][dd0 + 3][q_r0] = q0.w;
+    qs[buf][dd0 + 0][q_r1] = q1.x, qs[buf][dd0 + 1][q_r1] = q1.y, qs[buf][dd0 + 2][q_r1] = q1.z, qs[buf][dd0 + 3][q_r1] = q1.w;
+    const uint32_t kd0 = k_f4 * 4u;
+    ks[buf][kd0 + 0][k_r] = k0.x, ks[buf][kd0 + 1][k_r] = k0.y, ks[buf][kd0 + 2][k_r] = k0.z, ks[buf][kd0 + 3][k_r] = k0.w;
+  };
+
+  float4 pq0, pq1, pk0;
+  {
+    float4 q0, q1, k0;
+    fetch_stage(0, q0, q1, k0);
+    store_stage(0, q0, q1, k0);
     __syncthreads();
+    fetch_stage(kBS, pq0, pq1, pk0);
+  }
+
+  float acc[4][8] = {};
+  int cur = 0;
+  for (uint32_t d0 = 0; d0 < (uint32_t) kDim; d0 += kBS) {
 #pragma unroll 4
     for (int dd = 0; dd < kBS; dd++) {
-      float kv[4];
-      for (int j = 0; j < 4; j++) kv[j] = ks[dd][tx + 16 * j];
-      for (int i = 0; i < 4; i++)
-        for (int h = 0; h < kMaxHeads; h++) {
-          const float qv = qs[dd][(ty + 16 * i) * kMaxHeads + h];
-          for (int j = 0; j < 4; j++) acc[i][j][h] = acc[i][j][h] + qv * kv[j];
-        }
+      const float2 k2_0 = *(const float2*) &ks[cur][dd][tx * 2u + 0u];
+      const float2 k2_1 = *(const float2*) &ks[cur][dd][tx * 2u + 16u];
+      const float2 k2_2 = *(const float2*) &ks[cur][dd][tx * 2u + 32u];
+      const float2 k2_3 = *(const float2*) &ks[cur][dd][tx * 2u + 48u];
+      const float kv[8] = {k2_0.x, k2_0.y, k2_1.x, k2_1.y, k2_2.x, k2_2.y, k2_3.x, k2_3.y};
+      const float qv[4] = {qs[cur][dd][(ty + 0u) * kMaxHeads + h], qs[cur][dd][(ty + 8u) * kMaxHeads + h],
+                           qs[cur][dd][(ty + 16u) * kMaxHeads + h], qs[cur][dd][(ty + 24u) * kMaxHeads + h]};
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+#pragma unroll
+        for (int j = 0; j < 8; j++) acc[i][j] = acc[i][j] + qv[i] * kv[j];
+      }
     }
-    __syncthreads();
+    if (d0 + kBS < (uint32_t) kDim) {
+      store_stage(cur ^ 1, pq0, pq1, pk0);
+      __syncthreads();
+      cur ^= 1;
+      if (d0 + 2 * kBS < (uint32_t) kDim) fetch_stage(d0 + 2 * kBS, pq0, pq1, pk0);
+    }
   }
+
   const float scale = 1.0f / sqrtf((float) kDim);
+  const uint32_t base_lane = lane & ~3u;
+#pragma unroll
   for (int i = 0; i < 4; i++) {
-    const uint32_t t = tt + ty + 16 * i;
-    if (t >= m) continue;
-    const uint32_t nv = (uint32_t) (p0 + (int32_t) t + 1) / ratio;
-    for (int j = 0; j < 4; j++) {
-      const uint32_t b = tb + tx + 16 * j;
-      if (b >= nv) continue;
-      float s = 0.0f;
-      for (uint32_t h = 0; h < heads; h++) s += fmaxf(acc[i][j][h], 0.0f) * scale;
-      score[(uint64_t) t * stride + b] = s;
+    const uint32_t t = tt + ty + 8u * (uint32_t) i;
+    const uint32_t nv = t < m ? (uint32_t) (p0 + (int32_t) t + 1) / ratio : 0u;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const float v = h < heads ? fmaxf(acc[i][j], 0.0f) * scale : 0.0f;
+      const float v0 = osmos_shfl_f(v, (int) (base_lane + 0u));
+      const float v1 = osmos_shfl_f(v, (int) (base_lane + 1u));
+      const float v2 = osmos_shfl_f(v, (int) (base_lane + 2u));
+      const float v3 = osmos_shfl_f(v, (int) (base_lane + 3u));
+      const uint32_t b = tb + tx * 2u + 16u * (uint32_t) (j >> 1) + (uint32_t) (j & 1);
+      if (h == 0u && t < m && b < nv) {
+        float s = 0.0f;
+        if (heads > 0u) s = s + v0;
+        if (heads > 1u) s = s + v1;
+        if (heads > 2u) s = s + v2;
+        if (heads > 3u) s = s + v3;
+        score[(uint64_t) t * stride + b] = s;
+      }
     }
   }
 }
@@ -457,7 +507,10 @@ static bool ix_pick_one(const Q4xIxPickRun& r, uint32_t heads, uint32_t ratio, u
   }
   if (scratch_floats < nv_max) return false;
   const uint32_t bpp = r.page_size ? r.page_size / ratio : 0;
-  const uint32_t piece = scratch_floats / nv_max < r.n_tok ? (uint32_t) (scratch_floats / nv_max) : r.n_tok;
+  // Cap per-piece score buffer at ~16 MB (4M floats) so ix_score -> ix_pick stays MALL/L3-resident, rounded to kBT
+  const uint64_t cap = (4ull << 20) >= nv_max && (4ull << 20) < scratch_floats ? (4ull << 20) : scratch_floats;
+  uint32_t piece = cap / nv_max < r.n_tok ? (uint32_t) (cap / nv_max) : r.n_tok;
+  if (piece >= (uint32_t) kBT && piece < r.n_tok) piece = (piece / (uint32_t) kBT) * (uint32_t) kBT;
   for (uint32_t t0 = 0; t0 < r.n_tok; t0 += piece) {
     const uint32_t n = r.n_tok - t0 < piece ? r.n_tok - t0 : piece;
     const int32_t p0 = r.pos0 + (int32_t) t0;
@@ -467,7 +520,7 @@ static bool ix_pick_one(const Q4xIxPickRun& r, uint32_t heads, uint32_t ratio, u
         ix_score_small_kernel<<<(nv + kOB - 1) / kOB, 256, 0, st(stream)>>>(r.q + (uint64_t) t0 * heads * kDim,
                                                                             r.pooled, n, heads, p0, ratio, nv, scratch,
                                                                             r.block_table, bpp);
-      else if (g_score_naive || n < kBlockedFrom)
+      else if (g_score_naive || n < kBlockedFrom || (uintptr_t) r.q % 16u != 0u || (uintptr_t) r.pooled % 16u != 0u)
         ix_score_kernel<<<dim3((nv + kTB - 1) / kTB, (n + kTT - 1) / kTT), 256, 0, st(stream)>>>(
             r.q + (uint64_t) t0 * heads * kDim, r.pooled, n, heads, p0, ratio, nv, scratch, r.block_table, bpp);
       else

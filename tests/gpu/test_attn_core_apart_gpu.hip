@@ -90,9 +90,9 @@ static const uint64_t kWas[] = {
     0x7b80e4c9f3a8f0f0ull,
     0x8bd88e31688307beull,
     0x622cfbb30dc88d16ull,
-    0xb379a46496a918e0ull,
-    0xe2377dff7e9aa553ull,
-    0xd8a93157449cd351ull,
+    0x0723d48e1d66956cull,  // v0.26.1 fa256_d4 (q35 HD=256 dense prompt 600@0)
+    0x10114fc58f7e8032ull,  // v0.26.1 fa256_d4 (q35 HD=256 dense prompt 500@1000)
+    0xd9f9596aa0ada68cull,  // v0.26.1 fa256_d4 (q35 HD=256 sliding prompt W=512)
     0x8222432ef8594b0aull,
     0xe32745355e3ba52eull,
     0xd7ed26f5d9242fb0ull,

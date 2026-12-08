@@ -19,6 +19,15 @@
 /* the MTP head's draft scored over the vocabulary's first ids alone (BPE's order: the frequent first). a draft is a
    proposal: the answer's bits are the verify step's, whatever the drafts */
 #define Q4X_MTP_VOCAB 65536
+/* the MTP head's drafts a round by their cost (draft_depth_*, osmos/run/draft.h; Q4xOptions' no_draft_depth: the
+   floors alone): a verified draft's row and a head step, each a part of a one-token step, and the head's calibration
+   (a draft taken at confidence c ^ gamma) - Qwen4-35B-A3B's and Qwen3.8-Flash-Next's measured means (row 0.108 / 0.125
+   and 0.078 / 0.118 at a short and a 32K context, step 0.057 / 0.059 and 0.049 / 0.051, gamma 1.3 and 1.7: DESIGN.md,
+   "the MTP head's depth by cost") */
+#define Q4X_MTP_DEPTH {Q4X_MTP_ROW, Q4X_MTP_STEP, Q4X_MTP_GAMMA}
+#define Q4X_MTP_ROW 0.11f
+#define Q4X_MTP_STEP 0.054f
+#define Q4X_MTP_GAMMA 1.5f
 #define Q4X_MAX_TAPS 8 /* Q4xOptions' tap layers at most */
 
 typedef struct Q4xForward Q4xForward;
@@ -46,6 +55,7 @@ typedef struct Q4xOptions
   bool no_int8;    /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
   uint32_t kv_tokens; /* total tokens in the shared GPU KV cache pool across all sequences (0: max_ctx) */
+  bool no_draft_depth; /* the MTP head's drafts a round under the floors alone, not by their cost (Q4X_MTP_DEPTH) */
 } Q4xOptions;
 
 Q4xForward *q4x_forward_create(const Q4xWeights *w, const Q4xMtp *mtp, uint32_t max_ctx, uint32_t max_tokens,
@@ -223,7 +233,8 @@ q4x_mtp_seed, q4x_mtp_draft (a forward built with an MTP head)
   v); the pending h then position to - 1's. draft: up to max tokens after y (the token at the sequence's position),
   greedily: draft i the head's greatest among the first Q4X_MTP_VOCAB tokens at position pos + i from token i (y, then
   draft i - 1) and h (the pending, then the head's own residual), each kept while its probability (q4x_top's) is at
-  least conf_min and their product at least cum_min - the count, or -1 with why. neither moves a bit of the sequence's
+  least conf_min and their product at least cum_min, and while each pays for its row and its head step
+  (Q4X_MTP_DEPTH, draft_depth_*: a forward built with no_draft_depth the floors alone) - the count, or -1 with why. neither moves a bit of the sequence's
   own state. draft_all: n sequences' (1 .. min(max_tokens, Q4X_MAX_RUNS), each once), y[i] sequence i's, its drafts
   and confidences at row i (stride apart), its count counts[i] - each the bits of its q4x_mtp_draft: a draft's depth
   one head step for the sequences still drafting (the head's weights read once for all). false with why.

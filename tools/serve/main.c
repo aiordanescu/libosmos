@@ -5,7 +5,7 @@
                      [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] [--no-guess]
                      [--stream-ngram] [--kv-q8] [--no-int8] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text>]
                      [--profile] [--rope-stages <from:factor,...>] [--npu <dir> [--npu-share S]] [--stats]
-                     [--no-fit-hint] [--draft-max N] [--keep N]
+                     [--no-fit-hint] [--draft-max N] [--keep N] [--no-draft-depth]
                      [--no-slots | --slot-cap N --slot-dir <dir> --slot-gb GB --slot-min N --slot-ram-gb GB
                       --slot-days D] [--serve]
      osmos-serve --version
@@ -30,6 +30,8 @@
    Mini's cache, not 14 - another output; a pack with the room's choice); the other families refuse it.
    --no-int8: the routed experts' int8 decode off - each family's f16 / F32 path at every step (OsmosOptions'
    no_int8: a pack's "int8": false, where its drafted decode measured slower: Inkling-2-Mini's NVFP4).
+   --no-draft-depth: Qwen's MTP head drafts a round under the floors alone, not while each draft pays for its row and
+   its head step (OsmosOptions' no_draft_depth: an A/B's; the others refuse it).
    --npu: the NPU's kernels' directory, the NPU beside the GPU; --npu-share its share of a layer's pairs (0 to 1).
    --profile: a measurement's build - a step's sections timed (each after a synchronize: the bits the same), their
    totals on stderr at the engine's destroy (OsmosOptions' profile: Inkling's; the others refuse it).
@@ -77,7 +79,7 @@ static const char kUsage[] =
     "       [--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8]\n"
     "       [--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text|#id>]\n"
     "       [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F]\n"
-    "       [--keep N]\n"
+    "       [--keep N] [--no-draft-depth]\n"
     "       [--no-slots | --slot-dir <dir> --slot-cap N --slot-gb GB --slot-ram-gb GB --slot-min N --slot-days D]\n"
     "       [--stats] [--serve] [--version] [--help]\n";
 
@@ -250,7 +252,7 @@ int main(int argc, char **argv)
 {
   bool want_version = false, want_help = false;
   bool no_guess = false, stream_ngram = false, kv_q8 = false, no_int8 = false, profile = false, stats = false,
-       no_slots = false, no_fit_hint = false;
+       no_slots = false, no_fit_hint = false, no_draft_depth = false;
   const char *model = NULL, *engram = NULL, *picks = NULL, *dspark = NULL, *overlay = NULL, *lsa = NULL;
   const char *max_ctx_arg = NULL, *max_tok_arg = NULL, *budget_arg = NULL, *fill_arg = NULL, *par_arg = NULL;
   const char *kv_tok_arg = NULL, *kv_gb_arg = NULL, *eos_arg = NULL, *answer_after = NULL;
@@ -273,6 +275,8 @@ int main(int argc, char **argv)
       kv_q8 = true;
     else if (!strcmp(a, "--no-int8"))
       no_int8 = true;
+    else if (!strcmp(a, "--no-draft-depth"))
+      no_draft_depth = true;
     else if (!strcmp(a, "--profile"))
       profile = true;
     else if (!strcmp(a, "--stats"))
@@ -441,7 +445,8 @@ int main(int argc, char **argv)
                           .no_int8 = no_int8,
                           .kv_tokens = kv_gb > 0 ? 0u : (kv_tok ? kv_tok : auto_kv),
                           .kv_bytes = kv_gb > 0 ? (uint64_t)(kv_gb * (double)(1ull << 30)) : 0u,
-                          .keep = keep == fx.experts ? 0u : keep};
+                          .keep = keep == fx.experts ? 0u : keep,
+                          .no_draft_depth = no_draft_depth};
   if (!no_fit_hint)
     fit_hint_path(&sv, &files, &o, lanes);
   conv = calloc((size_t)lanes, sizeof *conv);

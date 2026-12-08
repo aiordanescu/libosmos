@@ -1,6 +1,6 @@
 // DFlash2's drafter on Qwen (osmos/q4x/forward.h, q4x_dflash_seed / q4x_dflash_draft) against its reference
 // (~/osmos-oracle/dflash2-chat: z-lab/dflash's model in torch, F32, the converted Q8_0 drafter's weights dequantized,
-// fed osmos's own taps of a chat's greedy path): the prompt one step and seeded, then each of the reference's rounds
+// fed osmos's own taps of a chat's greedy path - oracle/q4x_dflash_capture.hip, then oracle/q4x_dflash.py): the prompt one step and seeded, then each of the reference's rounds
 // - a draft at the anchor, the round's accepted tokens a step, seeded - its drafts the reference's, its final hidden
 // (rounds 0 and 10) within mm's f16; then the same on a second sequence with two tokens past each round rolled back
 // - its prompt shared with another sequence's step, seeded in two parts: every draft and hidden the first's bits; a
@@ -26,12 +26,14 @@ constexpr const char* kDraft = "%s/Models/qwen38/DFlash2/dflash2-Q8_0.gguf";
 constexpr const char* kRef = "%s/osmos-oracle/dflash2-chat";
 constexpr uint32_t kCtx = 1024, kStep = 64, kJunk = 2;
 constexpr int32_t kJunkToken = 13;  // the tokens fed past a round's and rolled back
-// the block's hidden through 5 layers of mm's f16 matmuls and the head's norm: measured 1.0e-3 (rounds 0 and 10),
-// within one kF16Rel; twice it the bound. the drafts every one the reference's (measured 511 of 511): the anchor's
-// pairwise term moves 2 of the 73 rounds' first drafts (the sim's), so a bound short of all of them misses a wiring
-// fault - a flip from a near tie shown one before the bound moves
+// the reference's taps 0.26.1's (fa256_d4's attention: the chat's greedy path and its taps regenerated with it; its
+// drafter's acceptance on the path the two share the 0.17.1 reference's, 4.25 tokens a round). the block's hidden
+// through 5 layers of mm's f16 matmuls and the head's norm: measured 9.3e-4 (rounds 0 and 10), within one kF16Rel;
+// twice it the bound. the drafts every one the reference's (measured 567 of 567): the anchor's pairwise term moves a
+// round's first draft from a near tie (the sim's), so a bound short of all of them misses a wiring fault - a flip
+// from a near tie shown one before the bound moves
 constexpr double kHiddenRel = 2 * kF16Rel;
-// a draft's confidence: the head's logits of that hidden, a probability from two of them - measured 2.4e-3 from the
+// a draft's confidence: the head's logits of that hidden, a probability from two of them - measured 2.1e-3 from the
 // reference's; bound twice the hidden's (a difference of two logits, each its error)
 constexpr double kConfErr = 2 * kHiddenRel;
 constexpr float kConfMin = OSMOS_DRAFT_CONF_MIN, kCumMin = OSMOS_DRAFT_CUM_MIN;  // the engine's floors

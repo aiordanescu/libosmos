@@ -104,6 +104,74 @@ int main(void)
   check(fabsf(draft_lane_cum_min(4, false, 0.1f) - 0.70f) < 1e-6f, "S=4 streamed floor 0.70");
   check(fabsf(draft_lane_cum_min(8, false, 0.1f) - 0.70f) < 1e-6f, "S=8 streamed floor 0.70");
 
+  /* draft_depth_keep: the first draft kept iff its P raises e / c past the row it costs (e 1, c 1 + step: P > row / c);
+     its step counted kept or not */
+  {
+    const DraftDepth d = {0.25f, 0.25f, 1.0f};
+    DraftRound r = draft_round_start();
+    check(!draft_depth_keep(&d, 0.1f, &r) && r.e == 1.0f && r.c == 1.25f, "under break-even refused, its step paid");
+    r = draft_round_start();
+    check(draft_depth_keep(&d, 0.25f, &r) && r.e == 1.25f && r.p == 0.25f && r.c == 1.5f, "past break-even kept");
+    /* a second as confident: P 0.0625, c 1.75 -> (1.3125) 1.75 against 1.25 * 2.0: refused */
+    check(!draft_depth_keep(&d, 0.25f, &r) && r.e == 1.25f && r.c == 1.75f, "the product decides the next");
+    const DraftDepth g = {0.25f, 0.0f, 2.0f};
+    r = draft_round_start();
+    check(!draft_depth_keep(&g, 0.5f, &r), "calibrated: 0.5 ^ 2 = 0.25 is break-even, not past it (ties stop)");
+  }
+  /* draft_depth_keep, draft_depth_more: NaN or out-of-range confidences fail closed */
+  {
+    const DraftDepth d = {0.1f, 0.05f, 1.5f};
+    const float bad[] = {NAN, -0.1f, 1.5f, INFINITY, -INFINITY};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+    {
+      DraftRound r = draft_round_start();
+      check(!draft_depth_keep(&d, bad[i], &r) && r.e == 1.0f && r.p == 1.0f, "a bad confidence refused");
+    }
+    DraftRound r = draft_round_start();
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+      check(!draft_depth_more(&d, bad[i], &r), "no more drafts after a bad confidence");
+  }
+  /* draft_depth_more: a certain head drafts on when a row and a step cost less than a token; never past break-even */
+  {
+    const DraftDepth d = {0.2f, 0.1f, 1.0f};
+    DraftRound r = draft_round_start();
+    check(draft_depth_keep(&d, 1.0f, &r) && draft_depth_more(&d, 1.0f, &r), "certain drafts go on");
+    check(!draft_depth_more(&d, 0.0f, &r), "a draft that cannot be taken is never asked for");
+  }
+  /* property: with free head steps the kept prefix is the argmax of e / c over every prefix (ties the shorter) -
+     P_j never rises, so e / c rises then falls and a greedy stop is the best */
+  {
+    uint64_t x = 88172645463325252ull;
+    for (int t = 0; t < 20000; t++)
+    {
+      float c[8];
+      for (int j = 0; j < 8; j++)
+      {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        c[j] = (float)(x >> 40) / (float)(1ull << 24);
+      }
+      x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+      const DraftDepth d = {0.02f + 0.3f * (float)(x >> 40) / (float)(1ull << 24), 0.0f, t % 2 ? 1.5f : 1.0f};
+      DraftRound r = draft_round_start();
+      int kept = 0;
+      while (kept < 8 && draft_depth_keep(&d, c[kept], &r))
+        kept++;
+      float e = 1.0f, p = 1.0f, best = 1.0f;
+      int arg = 0;
+      for (int k = 1; k <= 8; k++)
+      {
+        p *= powf(c[k - 1], d.gamma), e += p;
+        if (e / (1.0f + d.row * (float)k) > best * (1.0f + 1e-5f))
+          best = e / (1.0f + d.row * (float)k), arg = k;
+      }
+      if (kept != arg && fabsf(best - r.e / r.c) > 1e-5f * best)
+      {
+        fprintf(stderr, "case %d: kept %d, argmax %d\n", t, kept, arg);
+        check(false, "the kept prefix the argmax of e / c");
+      }
+    }
+  }
+
   printf("[test_draft] ok\n");
   return 0;
 }

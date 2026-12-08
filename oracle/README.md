@@ -14,5 +14,12 @@ changed here (each marked `# osmos:` in the file):
 - `ref_gguf.py`: the embedding rows by their type (this model's are Q5_K), not Q8_0 only.
 - `ref_gguf.py`: the Engram gate folded from `q_weight` and `k_weight` where the GGUF keeps them apart (as `ref.py`).
 
+osmos's own references, beside maya's:
+
+- `q4x_dflash_capture.hip`, `q4x_dflash.py`: DFlash2's drafts on Qwen3.8-Flash-Next (`test_q4x_dflash_gpu`'s
+  `~/osmos-oracle/dflash2-chat`) - the target's taps along a greedy path, then the drafter in torch on them. the taps
+  move with the target's numerics (0.26.1's attention): rerun both then (each file's header: how), not the test's
+  bounds.
+
 run in `.oracle-venv` (`python3 -m venv .oracle-venv && .oracle-venv/bin/pip install pyyaml && .oracle-venv/bin/pip install torch numpy --index-url
 https://download.pytorch.org/whl/cpu`), with `PYTHONPATH=<maya>/third_party/llama.cpp/gguf-py`.

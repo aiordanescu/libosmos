@@ -98,6 +98,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   f->w = w, f->mtp = mtp, f->max_ctx = max_ctx, f->max_tokens = max_tokens, f->stream_ngram = o->stream_ngram;
   f->bf16_mm = w->output->type == QTYPE_BF16;
   f->no_int8 = o->no_int8;
+  f->draft_depth = !o->no_draft_depth;
   f->ledger = o->ledger;
   const Q4xDflash *df = o->dflash;
   /* a drafter's: its geometry these weights' (q4x_dflash_create's checks), its codebooks the selector's Q8_0 */

@@ -70,6 +70,9 @@ typedef struct OsmosOptions
   uint64_t kv_bytes;  /* optional shared GPU KV pool cap in bytes (0: unset; mutually exclusive with kv_tokens) */
   uint32_t keep;      /* a pruned build (below: "keep"): each layer's keep most-picked experts, the router's alone and
                          the only ones read; 0 every expert (osmos-serve's --keep, osmos.json's keep) */
+  bool no_draft_depth; /* Qwen's MTP head's drafts a round under the floors alone, not by their cost
+                          (osmos-serve's --no-draft-depth, osmos.json's "draft_depth": false: an A/B's; the others
+                          refuse it) */
 } OsmosOptions;
 
 /*

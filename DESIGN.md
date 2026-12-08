@@ -8660,3 +8660,159 @@ calibration (picks from the user's own sessions, or a broader mix - the wiki los
 a cross-layer score (router mass or measured loss, not raw counts); the other families' router masks, each measured
 against its own bar; the README's `osmos-evo-1017` prefill row is a cold first request's (its footnote's steady state
 629-634 tok/s at 16K-64K), not this table's method.
+
+### 0.26.1 (Part 1, PR #109 by @aiordanescu): the MTP head's depth by cost - Qwen4-35B-A3B and Qwen3.8-Flash-Next (measured, 2026-12-08)
+
+**the problem.** Qwen's MTP head drafted under the server's floors alone (each draft's confidence at least 0.1, their
+product at least 0.1), up to Q4X_MTP_BLOCK (5) a round. measured beside Talus (nsbradley88/talus-public, MIT) on
+Qwen4-35B-A3B UD-IQ4_XS with the same harness (512-token greedy code and prose answers, thinking off), a code answer
+took 332 of 604 drafts against Talus's 310 of 426: as many tokens taken from ~40% more verified rows, and 87.9 against
+97.3 tok/s. Talus sizes each round from the head's confidences and a measured cost of a verify row (talus-spec's
+costdepth.rs: of the drafts made, the k that maximizes expected tokens over the round's cost, each confidence
+calibrated as c ^ gamma).
+
+**the costs, measured** (a scratch tool beside the engine: a step of 1 .. 8 tokens rolled back and a draft call of
+1 .. 5 head steps, 16 times each, after a short prompt and after a 32K one; every expert resident; parts of a
+one-token step, the row a fit over 1 .. 6 rows):
+
+| model | one-token step | a verified row | a head step |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B UD-IQ4_XS (inline head) | 18.2 / 19.6 ms | 0.108 / 0.125 | 0.057 / 0.059 |
+| Qwen3.8-Flash-Next UD-IQ3_XXS (shared head) | 33.4 / 33.3 ms | 0.078 / 0.118 | 0.049 / 0.051 |
+
+**the head's calibration** (the same tool: at every position of four 512-token greedy answers, two code and two
+prose, the head's whole block drafted; a draft taken while every draft before it was): taken at a rate of c ^ gamma,
+gamma by maximum likelihood 1.3 (Qwen4: 4,749 drafts; confidence 0.3-0.4 taken 28%, 0.5-0.6 38%, 0.9+ 93%) and 1.7
+(Qwen3.8: 7,013; 25%, 53%, 96%). the head is overconfident below 0.9, more so Qwen3.8's.
+
+**the rule** (osmos/run/draft.h, draft_depth_keep / draft_depth_more; q4x_mtp_draft_all): costdepth's argmax taken a
+step at a time, the head's steps counted. a round of k drafts from h head steps costs 1 + row * k + step * h and emits
+e = 1 + P_1 + ... + P_k tokens on average (P_j the product of the first j calibrated confidences); a draft is kept
+while it raises e / c, its head step already paid, and the head steps again while one more draft as confident as the
+last would raise it, its row and its step paid. P_j never rises, so e / c rises then falls: with free head steps the
+kept prefix is the argmax over every prefix (test_draft's property, 20,000 cases). it only ends a round early - the
+drafts kept are a prefix of the floors' own, the same bits (test_mtp_q4x_gpu) - and the verify is exact, so the answer
+is the plain one. the constants (Q4X_MTP_DEPTH): the two models' means, row 0.11, step 0.054, gamma 1.5. the
+server's floors still apply under it (several lanes' raised floor, draft_lane_cum_min).
+
+**replayed first** (the drafts at every position replay any rule that reads only the confidences, exactly: a round at
+i keeps k, takes min(k, the drafts matching the answer), moves on; its time the measured costs). tok/s over the four
+answers, the floors' against the rule's:
+
+| | short context | 32K context |
+| --- | --- | --- |
+| Qwen4-35B-A3B | 80.2 -> 85.8 (+7.0%) | 71.6 -> 77.0 (+7.5%) |
+| Qwen3.8-Flash-Next | 62.3 -> 66.2 (+6.3%) | 55.5 -> 59.6 (+7.4%) |
+
+the optimum is flat: row 0.06 to 0.16 and gamma 1.25 to 2 all within 1.5% of the best on both models, so one set
+serves both. Talus's own chain-then-trim (drafts while each is at least 0.5, then the argmax over the verify's rows
+alone) replays at 84.1 on Qwen4 against 85.8: a head step here (~1 ms, ~6% of a step) is worth counting.
+
+**the shortlist, not changed.** the head scores the vocabulary's first 65,536 ids (Q4X_MTP_VOCAB). half of it
+(32,768) makes a head step 1.05 -> 0.78 ms on Qwen4, but fewer drafts are taken (a prose answer's tokens past id
+32,767: 62 of 471, against 15 past 65,535); with the rule, Qwen4 -1.5% / -1.6% (short / 32K), Qwen3.8 +2.1% / -2.3%.
+Talus drafts over an English-and-code set of 40,525 ids; on the same answers it misses 13 of the code answer's 512
+tokens and 51 of the prose answer's 471, against 4 and 15 for the first 65,536 ids. kept at 65,536.
+
+**measured** (the h2h harness: osmos-api over osmos-serve, the code and prose answers above, a ~2.3K and a ~37K
+prompt; 3 runs, medians; upstream main against this branch, and this branch with "draft_depth": false):
+
+| | decode code | decode prose | prompt 2.3K / 37K | accepted / drafted (code) | (prose) |
+| --- | --- | --- | --- | --- | --- |
+| Qwen4-35B-A3B UD-IQ4_XS, main | 87.6 | 67.4 | 1,790 / 1,595 | 332 / 604 | 220 / 524 |
+| this branch | **95.0** | **73.1** | 1,789 / 1,605 | 318 / 416 | 209 / 350 |
+| this branch, draft_depth false | 87.9 | 67.4 | 1,792 / 1,605 | 332 / 604 | 220 / 524 |
+| Qwen3.8-Flash-Next UD-IQ3_XXS, main | 64.0 | 35.9 | 723 / 754 | 407 / 518 | 228 / 692 |
+| this branch | **65.2** | **41.4** | 721 / 752 | 403 / 464 | 216 / 387 |
+| this branch, draft_depth false | 64.2 | 35.9 | 734 / 753 | 407 / 518 | 228 / 692 |
+
+Talus on the same Qwen4 harness: 97.3 / 72.9, 310 / 426 a code answer. decode_bench (2K prompts, 128 tokens, 32K
+context) drafted S = 1 / 4 / 8, by cost against the floors alone: Qwen4 77.4 / 149.8 / 211.0 against 74.1 / 147.4 /
+203.8; Qwen3.8 (S = 1 / 4: eight lanes at its 84 GiB budget pass this box's free-memory floor) 50.7 / 72.1 against
+51.8 / 73.0 - decode_bench's calibration text, where 91-97% of drafts are taken either way, is the rule's worst case
+(a cut draft there was a token), one run each. the multi-lane rounds keep their floor (0.30 whole) and the rule under
+it.
+
+**exactness.** every decode_bench stream bit-exact across S = 1 / 4 / 8, plain, drafted and drafted with
+--no-draft-depth (both models); test_mtp_q4x_gpu on Qwen3.8's head and now Qwen4's inline head: drafted == plain by
+cost and under the floors alone, the rule's drafts a prefix of the floors' (Qwen3.8 31 of 49 drafts over 16 rounds,
+Qwen4 18 of 27), a state taken back and a mark gone back to, a window seed, three lanes drafting at once;
+slot_test.py and parallel_test.py drafted on Qwen4; make tests, asan, tsan, api-test (170, 62 skipped for models
+not on this box), the installer's 85; the GPU suite 56 passed, 62 skipped, 0 failed (test_q4x_headroom_gpu,
+test_fit_gpu and test_engine_room_gpu, the memory-limit probes, not run on a shared box). on the recur stack (#105 -
+#107's Qwen4 with Titus's alesha-v3 at T = 3, its MTP head drafting) the same change keeps every golden id
+(drafted == plain at 4 lanes, a kept conversation taken back) and decodes 52.3 / 38.0 against 47.9 / 35.5.
+
+**the switch.** on by default; osmos-serve --no-draft-depth, osmos.json's "draft_depth": false, OsmosOptions'
+no_draft_depth turn it off (the floors alone, the old rounds bit for bit). the other families refuse it by name
+(OSMOS_TAKES_DRAFT_DEPTH): their drafters have their own floors.
+
+**later**: the costs from the engine's own step (a verify row's experts read are the routed experts' share; the head
+step its layer and shortlist) rather than two models' means, if a third model's optimum falls outside the flat
+region; the same rule over DSpark, DFly2 and DFlash2's blocks (their costs and calibrations measured first).
+
+
+### 0.26.1 (Part 2, Issue #110 reported by @aiordanescu): QSA indexer & 4-wave D-split attention on `gfx1151` (2026-12-08)
+
+**the problem (Issue #110).** Profiling Qwen4-35B-A3B on Radeon 8060S (`gfx1151`) at 37K and 102K prompts showed
+`libosmos` reading 10–15% slower than Talus (1,636 vs 1,793 tok/s at 37K; 1,533 vs 1,762 at 102K) despite reading 2×
+faster on short prompts. Two `q4x`-only bottlenecks accounted for the entire gap:
+1. `ix_score_blocked_kernel` (`kernels/q4x_qsa.hip`) dynamically indexed `acc[i][j][h]` over `h = 0..heads-1`, blocking
+   LLVM SROA and causing a **272 B/lane scratch spill** (16 `scratch_load_b128` + 16 `scratch_store_b128` per 16-dim
+   stage), plus oversized score buffers thrashing DRAM between `ix_score` and `ix_pick`.
+2. `fa_kernel<256>` + `fa_merge_kernel` (`kernels/attn_core_heads.h`) spent 4 `__syncthreads()` per 16 keys (8 per 32
+   keys), ran QKᵀ + softmax on wave 0 alone while waves 1–3 idled, dequantized Q8_0 via scalar byte shifts, ran scalar
+   `expf`, and wrote ~100 GB of chunked `ml`/`po` DRAM partials at 102K.
+
+**what changed (strictly `q4x` on HIP; all other families 0-ULP untouched; CUDA hardware `mma.sync` untouched):**
+- **QSA indexer (`kernels/q4x_qsa.hip`, `kernels/select.h` — 0-ULP bit-exact vs `ix_score_kernel` naive):**
+  - Rewrote `ix_score_blocked_kernel` to `32×64` (256 threads, 1 head per lane `h = lane & 3`, 32 VGPR accumulators,
+    `ScratchSize: 0`, `VGPRs: 157`, occupancy 9 waves/SIMD), double-buffered LDS, 128-bit `float4` global loads (with
+    alignment guard fallback to `ix_score_kernel`), 64-bit `float2` bank-conflict-free LDS loads, and exact ascending
+    `h=0..heads-1` in-wave shuffle reduction (`osmos_shfl_f` outside control-flow divergence).
+  - Capped per-piece score buffer in `ix_pick_one` at 4M floats (16 MB, rounded to multiple of `kBT=32`) to stay
+    resident in Radeon 8060S's 32 MB MALL/L3 cache.
+  - Added run-length coalesced LDS `atomicAdd` on hot exponent bins and early candidate gather on any pass `shift > 0`
+    when `!listed && bin_n <= kCandCap` in `kernels/select.h` (0-ULP bit-exact; also passes DeepSeek and Hy4 tests).
+  - Standalone microbench (`N=4096`, production `-O2 -ffp-contract=off`): 37K `17.22 -> 10.01 ms/layer` (**1.72×**),
+    102K `51.25 -> 25.22 ms/layer` (**2.03×**), 262K `120.82 -> 68.18 ms/layer` (**1.77×**).
+- **4-wave D-split QSA attention (`HD=256`, `kernels/attn_core_heads.h` — guarded by `if constexpr (!osmos_cuda && HD == Q4X_HEAD_DIM)`):**
+  - All 4 waves own 64 dims each (2 Q8_0 blocks), keeping Q & K in registers, dequantizing via packed-f16
+    `osmos_q8_dequant4_u32` (hardware-verified 0-ULP across all `2^24` pairs), broadcasting K across wave halves via
+    `osmos_other_half_u`, and transposing V into a private 8 KB bank-conflict-free per-wave `vt` LDS (0 cross-wave
+    barriers for V). Partial QKᵀ scores exchange through a double-buffered `s` LDS with **1 `__syncthreads()` per 32
+    keys** (8× fewer barriers). Softmax runs on all 4 waves using `osmos_exp2f` and RNE `h2` `P` packing (`VGPRs=233`,
+    `ScratchSize: 0`, 6 waves/SIMD on `G=8`, 5 on `G=12`).
+  - `SINGLE_PASS` (`n_tok * kv_heads >= 32`) folds 128-key chunks online in registers using `fa256_merge_val`'s exact
+    recurrence (zero `ml`/`po` scratch, zero merge launch, fused `gate` + `x16` epilogue), keeping **0-ULP batch
+    invariance** across `SINGLE_PASS`, `SPLIT_CHUNK` (`n_tok < 16`), and `fa256_d4_many_kernel`.
+  - **reverted / abandoned candidates:** `osmos_cvt_pkrtz_u32` (RTZ) raised `rel_L2` from `2.37e-4` to `3.59e-4` (switched
+    to RNE `h2`, restoring `2.36e-4`); forcing `osmos_waves_per_eu(8, 8)` spilled 48 B/lane (`17.72 -> 20.38 ms`);
+    `#pragma unroll 1` on `d4_store_vt16` spilled `vq[4]` (`80 B/lane`, `17.72 -> 25.15 ms`); `64×64` indexer tile
+    (`27.7 ms` vs `25.2 ms` for double-buffered `32×64`).
+  - Standalone microbench (`N=4096, 2050 keys`): Qwen4 `G=8` `56.61 -> 17.68 ms/layer` (**3.20×**, `rel_L2=2.36e-4` vs
+    `2.37e-4`, dense prefix `7.53 -> 3.96 ms`, decode `N=1` `0.051 -> 0.021 ms`, verify `N=4` `0.072 -> 0.033 ms`);
+    Qwen3.8 `G=12` `63.38 -> 19.44 ms/layer` (**3.26×**, `rel_L2=2.17e-4`).
+
+**accuracy & quality (`q4x_kld`, 4,096 tokens, dense + sparse QSA):**
+- Layer-by-layer probe on Qwen4 Q4 (`v0.26.1` vs `v0.26.0`): layers 0–2 **0-ULP exact**, layer 3 (first QSA layer)
+  `rel_L2 = 2.68e-5` (`max_abs = 3.27e-5`).
+- Against `v0.26.0` FP8 reference (4,096 tokens): `v0.26.0` Q4 `ppl 6.4261, kld 0.03016, top-1 91.55%` vs `v0.26.1` Q4
+  **`ppl 6.4178, kld 0.03045, top-1 91.65%`**; Qwen4 FP8 `ppl 6.4469` vs `6.4464`.
+
+**combined `v0.26.1` measurements (Issue #110 + PR #109, Strix Halo `gfx1151`, `performance`, 0 hash diffs across `S=1..8` & `drafted == plain`):**
+- Needle-in-a-haystack (`qwen4-35b-a3b-q4`, `ctx=131072`, inline MTP, 100% needle OK): `2.5K` `1,842.9 ->` **1,953.8**,
+  `10.9K` `1,738.1 ->` **1,979.7**, `36.8K` **1,965.5** (`+9.6%` vs Talus `1,793`), `45.6K` `1,638.9 ->` **1,941.3**,
+  `101.6K` **1,881.3** (`+6.8%` vs Talus `1,762`), `127.8K` `1,487.2 ->` **1,825.8 tok/s** (`+22.8%`).
+- Full depth sweep (`4K / 16K / 32K / 64K / 128K / 256K`, `0 -> D` prefill & 256 plain decode):
+  - `qwen4-35b-a3b-q4` (`1M`): prefill **2,011.4 / 1,993.2 / 1,973.8 / 1,926.5 / 1,848.7 / 1,698.3 tok/s** (`+10.2–26.9%`),
+    plain decode **47.45 / 46.46 / 45.81 / 44.48 / 42.11 / 38.27 tok/s** (`-11.3%` 4K -> 128K).
+  - `qwen4-35b-a3b-fp8` (`1M`): prefill **1,962.1 / 1,956.0 / 1,938.2 / 1,901.3 / 1,825.7 / 1,688.4 tok/s** (`+9.7–25.9%`),
+    plain decode **29.65 / 29.25 / 28.87 / 28.31 / 27.57 / 26.02 tok/s** (`-7.0%` 4K -> 128K).
+  - `qwen38-ud-iq3_xxs` (`512K`, `4K..128K`): prefill **1,153.3 / 1,144.9 / 1,079.1 / 1,122.8 / 1,068.9 tok/s** (`+22.8–35.3%`),
+    plain decode **30.91 / 30.34 / 30.01 / 28.80 / 26.66 tok/s**.
+- `decode_bench` (`2K/128`, `32K` ctx, `S=1/2/4/8`): `qwen4-q4` plain **47.1 / 78.5 / 127.6 / 192.7**, drafted **71.2 / 114.9 / 175.2 / 243.4 tok/s**; `qwen4-fp8` plain **29.5 / 51.9 / 85.4 / 132.5**, drafted **44.0 / 74.5 / 118.6 / 168.7 tok/s**; `qwen38` plain **30.3 / 51.5 / 65.9 / 98.6**, drafted **37.9 / 73.3 / 91.6 / 120.6 tok/s**.
+- `session_bench --fast --plain` (`8/8` parsed, `8/8` `drafted == plain`): `qwen4-q4` **14.8 s** (**71.8** drafted / **47.7** plain tok/s), `qwen4-fp8` **20.0 s** (**48.3** / **29.8**), `qwen38` **25.8 s** (**69.6** / **31.0**).
+- `agent_bench` (`4×8`, `98,757` prompt tok, `32/32` `drafted == plain`): `qwen4-q4` **117.2 s** drafted / **136.8 s** plain (`p50/p95` TTFT `0.96 / 11.80 s`, turn done `10.29 / 21.23 s`); `qwen4-fp8` **138.5 s** / **169.0 s** (`0.85 / 12.52 s`, `12.63 / 24.29 s`); `qwen38` **186.4 s** / **215.9 s** (`2.10 / 21.06 s`, `13.51 / 35.67 s`).
+- `throughput_bench` (`S=1/2/4/8`, SSD slots, `32/32` bit-exact): `qwen4-q4` drafted **75.7 / 103.9 / 131.0 / 151.0 tok/s** (`112.9 s` `S=8` wall), plain **47.7 / 72.3 / 102.2 / 124.2**; `qwen4-fp8` drafted **52.8 / 73.6 / 98.6 / 116.7 tok/s** (`134.5 s` `S=8` wall), plain **29.6 / 48.2 / 73.7 / 93.6**.
+- Non-regression: live `decode_bench --against v0.26.0` on `osmos1.7b` and `minicpm5` confirmed **0 hash diffs**.
