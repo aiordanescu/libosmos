@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased: Qwen's MTP head drafts a round by its cost (Qwen4-35B-A3B, Qwen3.8-Flash-Next)
+
+Qwen's MTP head drafted under the server's floors alone (each confidence at least 0.1, their product too), up to 5 a
+round; beside Talus ([nsbradley88/talus-public](https://github.com/nsbradley88/talus-public), MIT) on Qwen4-35B-A3B,
+a code answer took 332 of 604 drafts against Talus's 310 of 426 - as many tokens from ~40% more verified rows. Talus
+sizes each round from the head's confidences and a measured cost of a verify row (talus-spec's `costdepth.rs`); this
+adapts it to libosmos's drafter loop, the head's own steps counted (DESIGN.md, "the MTP head's depth by cost").
+
+- **The rule (`include/osmos/run/draft.h`: `DraftDepth`, `draft_depth_keep`, `draft_depth_more`):** a round of k
+  drafts from h head steps costs `1 + row * k + step * h` one-token steps and emits `1 + P_1 + ... + P_k` tokens on
+  average (`P_j` the product of the first j confidences, each `c ^ gamma`); a draft is kept while it raises tokens per
+  cost, and the head steps again while one more as confident as the last would. A pure function of the confidences:
+  the same drafts every run, a prefix of the floors' own, and the verify exact - the answer is the plain one.
+- **Qwen's MTP head takes it (`q4x_mtp_draft_all`, `Q4X_MTP_DEPTH`):** row 0.11, step 0.054, gamma 1.5 - Qwen4's and
+  Qwen3.8's measured means (a verified row 0.108 / 0.078 of a one-token step at a short context, a head step 0.057 /
+  0.049, the head's calibration 1.3 / 1.7 by maximum likelihood); the optimum is flat across both. The server's floors
+  still apply beneath it.
+- **The switch:** on by default; `osmos-serve --no-draft-depth`, osmos.json `"draft_depth": false`,
+  `OsmosOptions.no_draft_depth` - the floors alone, the old rounds bit for bit (`OSMOS_TAKES_DRAFT_DEPTH`: the q4x
+  family's; the others refuse it by name).
+- **Measured (the same harness, 3 runs, medians):** Qwen4-35B-A3B UD-IQ4_XS decode code / prose **95.0 / 73.1**
+  tok/s, from 87.6 / 67.4 (code drafts 604 -> 416, 332 -> 318 taken); Qwen3.8-Flash-Next UD-IQ3_XXS **65.2 / 41.4**,
+  from 64.0 / 35.9; prompts unchanged. decode_bench drafted S=1/4/8, Qwen4: 77.4 / 149.8 / 211.0 from 74.1 / 147.4 /
+  203.8.
+- **The shortlist, not changed:** the head's 65,536 ids measured against 32,768 (a head step 1.05 -> 0.78 ms on
+  Qwen4, but fewer drafts taken): -1.5% on Qwen4, mixed on Qwen3.8 - kept.
+- **Tests:** `test_draft` (the rule's break-even, fail-closed confidences, and the kept prefix the argmax over 20,000
+  random rounds); `test_mtp_q4x_gpu` (drafted == plain by cost and under the floors alone, the rule's drafts a prefix of
+  the floors' with the same bits, now Qwen4's inline head too); `test_engine_errors_gpu` (every other family refuses
+  `no_draft_depth`); `test_api` (`draft_depth` passed on, a non-bool refused).
+
 ## [0.26.0]: `keep` - prune any MoE at load (DeepSeek first) & the `osmos-evo-1017-fast` pack
 
 Prompted by [@BillyOutlast](https://github.com/BillyOutlast)'s [#99](https://github.com/mrsirg97-rgb/libosmos/pull/99) (ISTA-DASLab's GSQ-RCO Coder: DeepSeek-V4.1-Flash-1017 pruned offline to 192 of 384 experts a layer). Reviewing it measured a resident pruned model beside `osmos-evo-1017` - faster prompts, general knowledge lost, code no better (HumanEval 155 vs 159) - and led to a runtime alternative: prune at load from the pack the user already has, an explicit count, opt-in.
