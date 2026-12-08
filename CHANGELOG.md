@@ -34,8 +34,8 @@ family on it - #93's `--loop`, reworked into the module with no bit of its outpu
   `hip_ds4_loop.c`, `ds4_loop_ops.h` and `ds4_loop.hip` are gone into the module.
 - **The installer:** `osmos_install.py osmos-evo-1017[-fast] --recur [v41-000060|r5a-000300|r5a-000250] [--recur-passes T]
   [--recur-cd w]` fetches the adapter (~126 MB; an r5a checkpoint ~141 MB; pinned by commit and SHA-256 in
-  `packs.json`'s `recur`, its `format` `r5a`), lays it out under `<pack>/recur/` and writes osmos.json's `recur` (omitting
-  `drafter` while drafter+recur is refused). Default `v41-000060`, T 2, LoopCD off: its coda LoRAs on layers 36-37 alone,
+  `packs.json`'s `recur`, its `format` `r5a`), lays it out under `<pack>/recur/` and writes osmos.json's `recur` (with
+  the pack's DSpark drafter beside it: `manifest.RECUR_DRAFTERS`, the drafter kinds a looped build runs). Default `v41-000060`, T 2, LoopCD off: its coda LoRAs on layers 36-37 alone,
   where `r5a-000300`'s reasoning sometimes never closed on a casual agent turn (DESIGN.md, "v41-000060 and the reasoning
   that never closes"). `--recur --rig` is refused until the release rig builds runs the module (`recur.<id>.since`:
   0.27.0).
