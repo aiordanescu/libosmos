@@ -2,6 +2,7 @@
 #define OSMOS_RUN_DRAFT_H
 /* shared speculative-drafting helpers (one shape across every drafter family: DS4, Hy4, Ink2, Q4x/LFM3 DFlash,
    Q4x MTP) */
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -16,6 +17,43 @@ static inline bool draft_accept(float p, float conf_min, float cum_min, float *c
     return false;
   *cum = next;
   return true;
+}
+
+/* a round's depth by its expected tokens per unit of time (Talus's cost-table depth: nsbradley88/talus-public, MIT,
+   talus-spec's costdepth.rs): a round of k drafts from h head steps costs c = 1 + row * k + step * h (a one-token step
+   the unit; each verified draft's row `row` more, each head step `step`) and emits e = 1 + P_1 + ... + P_k tokens on
+   average, P_j the product of the first j drafts' confidences, each raised to gamma (the head's calibration). a draft is
+   kept while it raises e / c, its head step already paid (draft_depth_keep); the head steps again while one more draft
+   as confident as the last would raise it, its row and its step paid (draft_depth_more). a confidence outside [0, 1]
+   or NaN fails closed: the draft refused. a pure function of the confidences: the same drafts every run */
+typedef struct DraftDepth
+{
+  float row, step, gamma;
+} DraftDepth;
+
+typedef struct DraftRound
+{
+  float e, p, c; /* the expected tokens, the last kept draft's P_j, the round's cost */
+} DraftRound;
+
+static inline DraftRound draft_round_start(void) { return (DraftRound){1.0f, 1.0f, 1.0f}; }
+
+static inline bool draft_depth_keep(const DraftDepth *d, float conf, DraftRound *r)
+{
+  r->c += d->step;
+  if (!(conf >= 0.0f && conf <= 1.0f))
+    return false;
+  const float p = r->p * powf(conf, d->gamma);
+  if (!((r->e + p) * r->c > r->e * (r->c + d->row)))
+    return false;
+  r->e += p, r->p = p, r->c += d->row;
+  return true;
+}
+
+static inline bool draft_depth_more(const DraftDepth *d, float conf, const DraftRound *r)
+{
+  const float p = r->p * powf(conf, d->gamma);
+  return (r->e + p) * r->c > r->e * (r->c + d->row + d->step);
 }
 
 /* deterministic confidence-ranked multi-lane draft budget allocation:
