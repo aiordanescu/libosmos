@@ -34,7 +34,10 @@ static bool rank_ok(uint32_t r) { return r && r <= RECUR_RANK_MAX && !(r & (r - 
 bool recur_ref_lora_add(const RecurLoraDev *l, const float *x, uint32_t xs, uint32_t n, float *y, uint32_t ys)
 {
   if (!l || !l->a || !l->b || !rank_ok(l->rank) || !l->in || !l->out || !l->groups || !n || !x || !y ||
-      xs < l->groups * l->in || ys < l->groups * l->out)
+      !isfinite(l->scale))
+    return false;
+  const uint64_t xw = (uint64_t)l->groups * l->in, yw = (uint64_t)l->groups * l->out;
+  if (xw > UINT32_MAX || yw > UINT32_MAX || (uint64_t)xs < xw || (uint64_t)ys < yw)
     return false;
   const float *a = l->a, *b = l->b, scale = l->scale;
   const uint32_t in = l->in, out = l->out, rank = l->rank, groups = l->groups;
@@ -76,13 +79,15 @@ static float squares(const float *v, uint32_t d, float div, float *lds)
 bool recur_ref_entry_r5a(const float *anchor, const float *s, const float *gs, const float *gm, const float *a,
                          const float *b, uint32_t hc, uint32_t d, uint32_t rank, uint32_t n, float *out)
 {
+  if (!anchor || !s || !gs || !gm || !a || !b || !hc || !d || !rank_ok(rank) || !n || !out ||
+      (uint64_t)n * hc > UINT32_MAX || d > UINT32_MAX / 2u)
+    return false;
   float lds[RECUR_REF_THREADS], m[RECUR_RANK_MAX];
-  float *pair = anchor && s && gs && gm && a && b && hc && d && rank_ok(rank) && n && out
-                    ? malloc(2 * (size_t)d * sizeof *pair)
-                    : NULL;
+  float *pair = malloc(2 * (size_t)d * sizeof *pair);
   if (!pair)
     return false;
-  for (uint32_t row = 0; row < n * hc; row++)
+  const uint32_t rows = (uint32_t)((uint64_t)n * hc);
+  for (uint32_t row = 0; row < rows; row++)
   {
     const float *ar = anchor + (uint64_t)row * d, *sr = s + (uint64_t)row * d;
     const float ra = sqrtf(squares(ar, d, 1.0f, lds) / (float)d + RECUR_EPS);
@@ -109,7 +114,7 @@ bool recur_ref_entry_r5a(const float *anchor, const float *s, const float *gs, c
 bool recur_ref_cd(const float *fin, const float *ref, float omega, uint64_t rows, uint32_t d, float *out)
 {
   float lf[RECUR_REF_THREADS], lp[RECUR_REF_THREADS];
-  if (!fin || !ref || !rows || !d || !out)
+  if (!fin || !ref || !isfinite(omega) || !rows || !d || !out)
     return false;
   for (uint64_t r = 0; r < rows; r++)
   {

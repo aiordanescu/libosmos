@@ -88,6 +88,19 @@ static bool one(const SmallPack& p) {
     CHECK(!osmos_create(m, &q, err) && std::strstr(err, "no_draft_depth"));
     named_once(arch, "no_draft_depth refused", err);
   }
+  // recur (a looped adapter) DeepSeek's alone in this build: every small pack's family refuses it, named
+  {
+    OsmosOptions q = small_pack_options(m, 1024);
+    q.recur = "/nonexistent", q.recur_passes = 2;
+    err[0] = 0;
+    CHECK(!osmos_create(m, &q, err) && std::strstr(err, "recur"));
+    named_once(arch, "recur refused", err);
+    q = small_pack_options(m, 1024);
+    q.recur_cd = 0.3f;
+    err[0] = 0;
+    CHECK(!osmos_create(m, &q, err) && std::strstr(err, "recur"));
+    named_once(arch, "orphan recur_cd refused", err);
+  }
   // an option the family has no use for refused, never ignored (0.16.0: one table, the engine's - stream_ngram was
   // taken silently by every family but Qwen's, no_guess by Inkling's), the option named
   {

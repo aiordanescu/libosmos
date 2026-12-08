@@ -51,6 +51,24 @@ bool recur_r5a_targets(const Json *x, const char *file, const char *key, char *e
   return true;
 }
 
+/* non-negative decimal integer up to max (digits only, followed by sep): no whitespace or sign accepted */
+static bool uint_prefix(const char *s, char sep, int max, int *out, const char **after)
+{
+  if (*s < '0' || *s > '9')
+    return false;
+  int v = 0;
+  while (*s >= '0' && *s <= '9')
+  {
+    v = v * 10 + (*s++ - '0');
+    if (v > max)
+      return false;
+  }
+  if (*s != sep)
+    return false;
+  *out = v, *after = s + 1;
+  return true;
+}
+
 bool recur_r5a_entry(RecurSpec *s, const Gguf *f, int rank, const char *file, char *err)
 {
   const uint64_t D = s->d, hc = s->hc, r = (uint64_t)rank;
@@ -59,9 +77,9 @@ bool recur_r5a_entry(RecurSpec *s, const Gguf *f, int rank, const char *file, ch
   for (uint64_t i = 0; i < f->n_tensors; i++)
   {
     const GgufTensor *t = &f->tensors[i];
-    int q = 0, end = 0;
-    char part[3] = "";
-    if (sscanf(t->name, "entry.p%d.%2[a-z]%n", &q, part, &end) != 2 || t->name[end] || q < 1 || q >= s->trained)
+    int q = 0;
+    const char *part = NULL;
+    if (strncmp(t->name, "entry.p", 7) || !uint_prefix(t->name + 7, '.', s->trained - 1, &q, &part) || q < 1)
       return osmos_fail(err, "%s: %s: not a tensor of the loop's entries (entry.p1 .. p%d)", file, t->name,
                         s->trained - 1);
     const int p = !strcmp(part, "gs") ? RECUR_R5A_GS
@@ -108,10 +126,10 @@ bool recur_r5a_adapter(RecurSpec *s, const RecurModel *m, const Gguf *f, const b
   for (uint64_t i = 0; i < f->n_tensors; i++)
   {
     const GgufTensor *t = &f->tensors[i];
-    int l = -1, pos = 0;
-    if (sscanf(t->name, "blocks.%d.%n", &l, &pos) != 1 || !pos || l < 0 || l >= m->n_layers || !layers[l])
+    int l = -1;
+    const char *rest = NULL;
+    if (strncmp(t->name, "blocks.", 7) || !uint_prefix(t->name + 7, '.', m->n_layers - 1, &l, &rest) || !layers[l])
       return osmos_fail(err, "%s: %s: not a tensor of this part's layers", file, t->name);
-    const char *rest = t->name + pos;
     int k = 0;
     size_t len = 0;
     for (; k < R5A_SITES; k++)
@@ -122,10 +140,9 @@ bool recur_r5a_adapter(RecurSpec *s, const RecurModel *m, const Gguf *f, const b
     RecurLora *lo = &s->lora[at[l][k]];
     const RecurSite *site = &m->site[lo->site];
     rest += len + 1;
-    int grp = 0, gn = 0;
-    if (lo->groups > 1 && (sscanf(rest, "g%d.%n", &grp, &gn) != 1 || !gn || grp < 0 || grp >= (int)lo->groups))
+    int grp = 0;
+    if (lo->groups > 1 && (*rest != 'g' || !uint_prefix(rest + 1, '.', (int)lo->groups - 1, &grp, &rest)))
       return osmos_fail(err, "%s: %s: a group g0 .. g%u of the site expected", file, t->name, lo->groups - 1);
-    rest += gn;
     const bool a = !strcmp(rest, "lora_a"), b = !strcmp(rest, "lora_b");
     RecurTensor *slot = a ? &lo->a[grp] : b ? &lo->b[grp] : NULL;
     if (!slot || slot->t)

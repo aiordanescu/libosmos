@@ -63,6 +63,8 @@ const RecurSchedule *recur_schedule_of(const Recur *r);
 bool recur_in(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRows *x, char err[OSMOS_ERR]);
 bool recur_out(Recur *r, const RecurHooks *k, const RecurVisit *v, const RecurRows *x, char err[OSMOS_ERR]);
 bool recur_lora_on(const Recur *r, const RecurVisit *v, uint32_t site);
+bool recur_lora_at(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y,
+                   uint32_t ys, void *stream);
 bool recur_lora(const Recur *r, const RecurVisit *v, uint32_t site, const RecurX *x, uint32_t n, float *y,
                 uint32_t ys);
 uint64_t recur_identity(const Recur *r, uint64_t h);
@@ -89,9 +91,10 @@ recur_in, recur_out
   layer's output (the anchor and aux kept, LoopCD's reference, a pass's exit) - nothing for a visit with no flag of its
   side. k's flush first where a bridge reads h. queued on the default stream; false with why for a GPU call refused.
 
-recur_lora_on, recur_lora
+recur_lora_on, recur_lora_at, recur_lora
   whether visit v adapts the site (a LoRA of v's layer, v.lora); y (row t at y + t ys) += the site's delta for x's n
-  rows - nothing for a site not adapted at v. a family's fused path past a site steps aside where recur_lora_on.
+  rows on `stream` (recur_lora: default stream NULL) - nothing for a site not adapted at v. a family's fused path past
+  a site steps aside where recur_lora_on.
 
 recur_identity
   h folded with the adapter's identity: its format's tag, T, LoopCD's reference and omega, the trained passes, its

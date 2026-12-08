@@ -9001,7 +9001,7 @@ also its loop.json's own; the r5a two at commit fd4a694, SHA-256s the Hub's and 
 r5a-000300 (T 2, omega 0: the default before it) and r5a-000250 (T 2, omega 0.3: the card's STQ recipe) on request.
 The checkpoint is laid out as its own tree under `<pack>/recur/` and osmos.json gets
 `"recur": {"path", "passes", "cd"}`; a run without `--recur` writes osmos.json without it. `--recur --rig` is refused until
-the release rig builds is one that runs the module (`recur.<id>.since`: 0.26.0); `--rig-dev` registers this checkout's own.
+the release rig builds is one that runs the module (`recur.<id>.since`: 0.27.0); `--rig-dev` registers this checkout's own.
 
 **stage 2: on the model** (Strix Halo gfx1151, 128 GB; the osmos-evo-1017 pack; drafter off; one model loaded;
 `osmos-api` with `reasoning_effort: "high"`; the code before its rebase onto 0.22.2, which changed only the installer):

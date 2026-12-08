@@ -252,9 +252,11 @@ static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOption
   h = hint_mix(h, nums, sizeof nums);
   if (o->recur) /* a looped adapter is GPU memory beside the build's (none: the hint's name as before) */
   {
+    const float cd = o->recur_cd == 0.0f ? 0.0f : o->recur_cd;
+    const bool cd_first = cd != 0.0f && o->recur_cd_first;
     uint32_t cd_bits = 0;
-    memcpy(&cd_bits, &o->recur_cd, sizeof cd_bits);
-    const uint64_t recur_nums[] = {o->recur_passes, cd_bits, (uint64_t)o->recur_cd_first};
+    memcpy(&cd_bits, &cd, sizeof cd_bits);
+    const uint64_t recur_nums[] = {o->recur_passes, cd_bits, (uint64_t)cd_first};
     h = hint_mix(hint_str(h, o->recur), recur_nums, sizeof recur_nums);
   }
   const char *slash = strrchr(files->model, '/');
