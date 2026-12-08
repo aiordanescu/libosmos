@@ -129,6 +129,147 @@ __global__ __launch_bounds__(kT) void mixer_kernel(RecurGatedDev m, const float*
   }
 }
 
+// the low-rank product's fast path (in a whole number of chunks, rank 64, 128 or 256, a and b 16-byte aligned): the
+// same sums in the same order as part_kernel, mid_kernel and b_kernel - each part's fmaf run over its inputs in i
+// order, the parts in part order, the chunks in chunk order, each delta value an fmaf run over r - with the weights
+// staged through LDS by whole float4 rows and token tiles sharing them, so a decode step spreads over the GPU and a
+// prefill one reads each weight once a tile, not once a row. the order is a sum's, not a thread's: every value
+// below is bit for bit part_kernel's, mid_kernel's and b_kernel's (src/recur/ref_v3.c's recur_ref_lowrank)
+
+// parts[ch][t][r] for a column group of JG rank values and a tile of TM rows: thread (jl, tg) holds rows tg, tg + NG,
+// ... and each its NP parts' runs side by side (row i of the chunk feeds part i % NP: the chunk starts at a multiple
+// of RECUR_CHUNK, a multiple of NP). a stage is S rows of the chunk: the weights' S x JG and the rows' TM x S values,
+// the next stage's loads in flight while this one's fmafs run. grid (rank / JG, chunks, tiles)
+template <uint32_t NP, uint32_t JG, uint32_t TM>
+__global__ __launch_bounds__(kT) void part_fast_kernel(const float* xin, uint32_t in, const float* a, uint32_t n,
+                                                       float* parts) {
+  constexpr uint32_t rank = kT / NP, NG = kT / JG, TPT = TM / NG, S = 4096 / JG;
+  constexpr uint32_t W4 = S * JG / 4 / kT, XE = TM * S / kT;
+  static_assert(TPT * NG == TM && W4 * 4 * kT == S * JG && XE * kT == TM * S && S % NP == 0 && RECUR_CHUNK % S == 0,
+                "a stage's loads a whole number a thread");
+  __shared__ float wl[S][JG];
+  __shared__ float xl[TM][S];
+  const uint32_t g = blockIdx.x, ch = blockIdx.y, t0 = blockIdx.z * TM, nt = min(TM, n - t0);
+  const uint32_t jl = threadIdx.x % JG, tg = threadIdx.x / JG;
+  const uint64_t i0 = (uint64_t) ch * RECUR_CHUNK;
+  float acc[TPT][NP];
+#pragma unroll
+  for (uint32_t k = 0; k < TPT; k++)
+#pragma unroll
+    for (uint32_t p = 0; p < NP; p++) acc[k][p] = 0.0f;
+  float4 wr[W4];
+  float xr[XE];
+  auto load = [&](uint32_t s0) {
+#pragma unroll
+    for (uint32_t k = 0; k < W4; k++) {
+      const uint32_t f = threadIdx.x + k * kT, row = f / (JG / 4), c4 = f % (JG / 4);
+      wr[k] = *reinterpret_cast<const float4*>(a + (i0 + s0 + row) * rank + g * JG + c4 * 4);
+    }
+#pragma unroll
+    for (uint32_t k = 0; k < XE; k++) {
+      const uint32_t e = threadIdx.x + k * kT, row = e / S, s = e % S;
+      xr[k] = row < nt ? xin[(uint64_t) (t0 + row) * in + i0 + s0 + s] : 0.0f;
+    }
+  };
+  load(0);
+  for (uint32_t s0 = 0; s0 < RECUR_CHUNK; s0 += S) {
+    __syncthreads();
+#pragma unroll
+    for (uint32_t k = 0; k < W4; k++) {
+      const uint32_t f = threadIdx.x + k * kT, row = f / (JG / 4), c4 = f % (JG / 4);
+      wl[row][c4 * 4] = wr[k].x, wl[row][c4 * 4 + 1] = wr[k].y, wl[row][c4 * 4 + 2] = wr[k].z,
+      wl[row][c4 * 4 + 3] = wr[k].w;
+    }
+#pragma unroll
+    for (uint32_t k = 0; k < XE; k++) {
+      const uint32_t e = threadIdx.x + k * kT;
+      xl[e / S][e % S] = xr[k];
+    }
+    __syncthreads();
+    if (s0 + S < RECUR_CHUNK) load(s0 + S);
+#pragma unroll 2
+    for (uint32_t s = 0; s < S; s += NP)
+#pragma unroll
+      for (uint32_t p = 0; p < NP; p++) {
+        const float w = wl[s + p][jl];
+#pragma unroll
+        for (uint32_t k = 0; k < TPT; k++) acc[k][p] = fmaf(xl[tg + k * NG][s + p], w, acc[k][p]);
+      }
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < TPT; k++) {
+    const uint32_t t = tg + k * NG;
+    if (t >= nt) continue;
+    float s = 0.0f;
+#pragma unroll
+    for (uint32_t p = 0; p < NP; p++) s += acc[k][p];
+    parts[((uint64_t) ch * n + t0 + t) * rank + g * JG + jl] = s;
+  }
+}
+
+// delta[t][o] for OB outputs and a tile of TM rows: mid (the chunks' parts in chunk order, mid_kernel's sums) into
+// LDS first, then each output's fmaf run over r with the weights' loads 8 ahead. grid (outputs / OB, tiles)
+template <uint32_t OB, uint32_t TM>
+__global__ __launch_bounds__(OB) void b_fast_kernel(const float* parts, uint32_t chunks, const float* b, uint32_t rank,
+                                                    uint32_t out, uint32_t n, float* delta) {
+  __shared__ float m[TM][RECUR_THREADS];
+  const uint32_t t0 = blockIdx.y * TM, nt = min(TM, n - t0);
+  for (uint32_t k = threadIdx.x; k < TM * rank; k += OB) {
+    const uint32_t t = k / rank, r = k % rank;
+    float s = 0.0f;
+    if (t < nt)
+      for (uint32_t c = 0; c < chunks; c++) s += parts[((uint64_t) c * n + t0 + t) * rank + r];
+    m[t][r] = s;
+  }
+  __syncthreads();
+  const uint32_t o = blockIdx.x * OB + threadIdx.x;
+  if (o >= out) return;
+  float acc[TM];
+#pragma unroll
+  for (uint32_t t = 0; t < TM; t++) acc[t] = 0.0f;
+  for (uint32_t r = 0; r < rank; r += 8) {
+    float w[8];
+#pragma unroll
+    for (uint32_t u = 0; u < 8; u++) w[u] = b[(uint64_t) (r + u) * out + o];
+#pragma unroll
+    for (uint32_t u = 0; u < 8; u++)
+#pragma unroll
+      for (uint32_t t = 0; t < TM; t++) acc[t] = fmaf(m[t][r + u], w[u], acc[t]);
+  }
+#pragma unroll
+  for (uint32_t t = 0; t < TM; t++)
+    if (t < nt) delta[(uint64_t) (t0 + t) * out + o] = acc[t];
+}
+
+template <uint32_t NP>
+void part_fast(const float* xin, uint32_t in, const float* a, uint32_t n, float* parts, hipStream_t stream) {
+  constexpr uint32_t rank = kT / NP;
+  const uint32_t chunks = recur::chunks(in);
+  if (n <= 8)
+    part_fast_kernel<NP, 32, 8><<<dim3(rank / 32, chunks, 1), kT, 0, stream>>>(xin, in, a, n, parts);
+  else
+    part_fast_kernel<NP, 64, 32><<<dim3(rank / 64, chunks, (n + 31) / 32), kT, 0, stream>>>(xin, in, a, n, parts);
+}
+
+bool lowrank_fast(const float* xin, uint32_t in, const float* a, const float* b, uint32_t rank, uint32_t out,
+                  uint32_t n, const recur::Scratch& s, hipStream_t stream) {
+  if (in % RECUR_CHUNK || (rank != 64 && rank != 128 && rank != 256) || ((uintptr_t) a & 15) || !out ||
+      (n + 31) / 32 > launches::kMaxGridY)
+    return false;
+  switch (rank) {
+    case 64: part_fast<4>(xin, in, a, n, s.parts, stream); break;
+    case 128: part_fast<2>(xin, in, a, n, s.parts, stream); break;
+    default: part_fast<1>(xin, in, a, n, s.parts, stream); break;
+  }
+  const uint32_t chunks = recur::chunks(in);
+  if (n <= 8)
+    b_fast_kernel<128, 8><<<dim3((out + 127) / 128, 1), 128, 0, stream>>>(s.parts, chunks, b, rank, out, n, s.delta);
+  else
+    b_fast_kernel<256, 32><<<dim3((out + 255) / 256, (n + 31) / 32), 256, 0, stream>>>(s.parts, chunks, b, rank, out,
+                                                                                         n, s.delta);
+  return true;
+}
+
 bool shape_ok(const RecurGatedDev* g, uint32_t n) {
   return g && g->norm1 && g->a && g->b && g->g1 && g->g2 && g->hc && g->d && recur::rank_ok(g->rank) && n &&
          n <= launches::kMaxGridY;
@@ -151,6 +292,7 @@ Scratch carve(float* scratch, uint32_t n, uint32_t hc, uint32_t d, uint32_t in, 
 
 void lowrank(const float* xin, uint32_t in, const float* a, const float* b, uint32_t rank, uint32_t out, uint32_t n,
              const Scratch& s, hipStream_t stream) {
+  if (lowrank_fast(xin, in, a, b, rank, out, n, s, stream)) return;
   const uint32_t tiles = (n + kTile - 1) / kTile;
   part_kernel<<<dim3(chunks(in), tiles), kT, 0, stream>>>(xin, in, a, rank, n, s.parts);
   mid_kernel<<<(unsigned) (((uint64_t) n * rank + kT - 1) / kT), kT, 0, stream>>>(s.parts, chunks(in), rank, n, s.mid);
