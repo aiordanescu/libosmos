@@ -130,6 +130,7 @@ struct Q4xForward
   bool bf16_mm; /* route BF16 dense matrices through mm (WMMA) when the model's dense weights are BF16 */
   uint8_t *bf16r_m, *bf16r_ov, *bf16r_mtp; /* 1 per tensor repacked in place to QUANT_BF16R (q4x_type) */
   bool no_int8; /* the experts' int8 decode off (Q4xOptions') */
+  bool draft_depth; /* the MTP head's drafts a round by their cost (Q4X_MTP_DEPTH; Q4xOptions' no_draft_depth off) */
   bool reading; /* the steps a prompt's read (q4x_forward_reading): the matrix cores at any size, never int8 */
   int ple_fd;
   /* the experts on a membrane (q4x_forward_whole): its memory, the model's files opened O_DIRECT, the device table
