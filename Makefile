@@ -83,6 +83,9 @@ $(OBJ_DIR)/cpu/%.o: override CFLAGS += -ffp-contract=off -mavx2 -mfma -mf16c -I$
 # test_cpu_q8's and test_cpu_lane's replays of lane.h's contract: their products each rounded, as the kernels'
 $(BIN_DIR)/test_cpu_q8: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
 $(BIN_DIR)/test_cpu_lane: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
+# stb_image (third_party/stb, pinned: src/vision/image_stb.c) in its own object, its header a system one: its own code
+# not held to this library's warnings
+$(OBJ_DIR)/vision/image_stb.o: override CFLAGS += -isystem third_party/stb -Wno-unused-function
 # test_qtype: the lane contract's ids (lane.h)
 $(BIN_DIR)/test_qtype: override CFLAGS += -I$(KERNEL_DIR)
 
@@ -100,6 +103,7 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 # a test that counts the library's every allocation (tests/gpu/alloc_count.h): HIP's and HSA's allocators wrapped
 ALLOC_COUNT_WRAP := -Wl,--wrap=hipMalloc,--wrap=hipFree,--wrap=hipHostMalloc,--wrap=hipHostFree,--wrap=hipHostRegister,--wrap=hipHostUnregister,--wrap=hsa_amd_memory_pool_allocate,--wrap=hsa_amd_memory_pool_free
 $(BIN_DIR)/gpu/test_engine_ledger_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
+$(BIN_DIR)/gpu/test_vision_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 
 $(BIN_DIR)/gpu/%: $(TEST_DIR)/gpu/%.hip $(LIB) $(HIP_LIB)
 	@mkdir -p $(dir $@)
@@ -126,6 +130,16 @@ $(SERVE): $(SERVE_OBJS) $(LIB) $(HIP_LIB)
 	@mkdir -p $(dir $@)
 	$(HIPCC) $(SERVE_OBJS) -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
 serve: $(SERVE)
+
+# osmos-vision (tools/vision): the vision encoder alone, for parity and speed (src/vision)
+VISION := $(BIN_DIR)/osmos-vision
+$(OBJ_DIR)/tools/vision/%.o: tools/vision/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+$(VISION): $(OBJ_DIR)/tools/vision/main.o $(LIB) $(HIP_LIB)
+	@mkdir -p $(dir $@)
+	$(HIPCC) $< -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
+vision: $(VISION)
 
 # osmos-api (tools/api): the engine as an OpenAI-compatible server - osmos-serve its child; host C only
 API := $(BIN_DIR)/osmos-api
@@ -160,7 +174,7 @@ $(REQUANT_INK2_MTP): tools/requant/requant_ink2_mtp.c $(GGML)/build-ggml/ggml/sr
 requant: $(REQUANT) $(REQUANT_INK2) $(REQUANT_INK2_MTP)
 
 # the GPU's tests built, not run (CI: no gfx1151 there)
-gpu-build: $(GPU_TESTS) $(BENCH) $(SERVE)
+gpu-build: $(GPU_TESTS) $(BENCH) $(SERVE) $(VISION)
 
 # the GPU's tests (a gfx1151 and the model): exit 77 is a skip
 gpu-tests: $(GPU_TESTS)
@@ -205,4 +219,4 @@ tsan:
 	$(MAKE) clean
 	$(MAKE) CFLAGS="-Wall -Wextra -Werror -Iinclude -Isrc/model -Isrc/mem -O1 -g -fsanitize=thread" LDLIBS="-lpthread -lm -fsanitize=thread" tests
 
-.PHONY: all clean tests asan tsan gpu-tests gpu-build serve requant api api-test
+.PHONY: all clean tests asan tsan gpu-tests gpu-build serve requant api api-test vision
