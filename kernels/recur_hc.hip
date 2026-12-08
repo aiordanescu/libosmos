@@ -186,6 +186,213 @@ __global__ __launch_bounds__(kT) void combine_kernel(RecurHistDev h, const float
   }
 }
 
+// the fast path (d a multiple of 256, the query and keys fitting delta's rows, the scales parts'): the same values as
+// attn_kernel's, each sum in the same order, in three launches spread over the GPU instead of one block a row-stream:
+// stats_kernel (m_j, u_j: the candidates' sums of squares, the same runs and tree), qk_kernel (q and each k_j: the
+// query sums' four parts side by side in one thread, the projections staged through LDS a whole row at a time and
+// shared by a tile of rows), mix_kernel (logits, softmax, s and the bridge's normalized inputs). scratch: the scales in
+// the low-rank parts' space, q and the k_j in delta's (each free until the low-rank product)
+constexpr uint32_t kScal = 2 * kK; // a row-stream's scales: (m_j, u_j) for each candidate
+
+// stats[(t hc + c) kScal + 2 j]: m_j, then u_j. grid (hc, n)
+__global__ __launch_bounds__(kT) void stats_kernel(HistArgs a, float* stats) {
+  __shared__ float lds[kK * kT];
+  __shared__ float m[kK];
+  const uint32_t c = blockIdx.x, t = blockIdx.y, K = a.K, d = a.h.d;
+  const uint64_t at = (uint64_t) t * a.h.hc * d + (uint64_t) c * d;
+  const float* raw[kK];
+#pragma unroll
+  for (uint32_t j = 0; j < kK; j++) raw[j] = (j < K ? (j ? a.prev[j - 1] : a.base) : a.base) + at;
+  float ss[kK];
+#pragma unroll
+  for (uint32_t j = 0; j < kK; j++) ss[j] = 0.0f;
+#pragma unroll 4
+  for (uint32_t i = threadIdx.x; i < d; i += kT)
+#pragma unroll
+    for (uint32_t j = 0; j < kK; j++)
+      if (j < K) ss[j] = fmaf(raw[j][i], raw[j][i], ss[j]);
+  tree_sums<kK>(ss, lds);
+  if (threadIdx.x < K) {
+    const uint32_t j = threadIdx.x;
+    m[j] = j ? recur_rms(ss[0], d) / recur_rms(ss[j], d) : 1.0f;
+  }
+  __syncthreads();
+#pragma unroll
+  for (uint32_t j = 0; j < kK; j++) ss[j] = 0.0f;
+#pragma unroll 4
+  for (uint32_t i = threadIdx.x; i < d; i += kT)
+#pragma unroll
+    for (uint32_t j = 0; j < kK; j++)
+      if (j < K) {
+        const float v = raw[j][i] * m[j];
+        ss[j] = fmaf(v, v, ss[j]);
+      }
+  tree_sums<kK>(ss, lds);
+  if (threadIdx.x < K) {
+    float* o = stats + ((uint64_t) t * a.h.hc + c) * kScal + 2 * threadIdx.x;
+    o[0] = m[threadIdx.x], o[1] = 1.0f / recur_rms(ss[threadIdx.x], d);
+  }
+}
+
+// qk[((t hc + c) (K + 1) + r) Q + q]: r 0 the query (unit(base) q_proj + q_hor), r = j + 1 k_j (unit(C_j) k_proj). a
+// block: QG query values, one r, a tile of TM rows - thread (ql, tg) holds rows tg, tg + NG, ... and each its four
+// parts' runs side by side (row i of d feeds part i % 4, attn_kernel's part p's run over i = p, p + 4, ... in i
+// order). a stage S rows of the projection (S x QG) and the tile's TM x S inputs, the next stage's loads in flight.
+// grid (Q / QG, hc, (K + 1) tiles)
+template <uint32_t QG, uint32_t TM>
+__global__ __launch_bounds__(kT) void qk_kernel(HistArgs a, const float* stats, float* qk, uint32_t tiles) {
+  constexpr uint32_t NG = kT / QG, TPT = TM / NG, S = 4096 / QG, W4 = S * QG / 4 / kT, XE = TM * S / kT;
+  static_assert(kQParts == 4 && TPT * NG == TM && W4 * 4 * kT == S * QG && XE * kT == TM * S && S % 4 == 0,
+                "a stage's loads a whole number a thread");
+  __shared__ float wl[S][QG];
+  __shared__ float vl[TM][S + 1];
+  __shared__ float sc[TM][2];
+  const uint32_t g = blockIdx.x, c = blockIdx.y, r = blockIdx.z / tiles, t0 = (blockIdx.z % tiles) * TM;
+  const uint32_t nt = min(TM, a.n - t0), d = a.h.d, K = a.K;
+  const uint32_t ql = threadIdx.x % QG, tg = threadIdx.x / QG;
+  const uint64_t D = (uint64_t) a.h.hc * d;
+  const float* w = (r ? a.h.k_proj : a.h.q_proj) + (uint64_t) c * d * kQ + g * QG;
+  const float* src = (r > 1 ? a.prev[r - 2] : a.base) + (uint64_t) c * d;
+  if (threadIdx.x < nt) {
+    const float* st = stats + ((uint64_t) (t0 + threadIdx.x) * a.h.hc + c) * kScal;
+    sc[threadIdx.x][0] = r ? st[2 * (r - 1)] : st[1];  // m_j (k_j), u_0 (q)
+    sc[threadIdx.x][1] = r ? st[2 * (r - 1) + 1] : 0.0f;
+  }
+  __syncthreads();
+  float acc[TPT][kQParts];
+#pragma unroll
+  for (uint32_t k = 0; k < TPT; k++)
+#pragma unroll
+    for (uint32_t p = 0; p < kQParts; p++) acc[k][p] = 0.0f;
+  float4 wr[W4];
+  float vr[XE];
+  auto load = [&](uint32_t s0) {
+#pragma unroll
+    for (uint32_t k = 0; k < W4; k++) {
+      const uint32_t f = threadIdx.x + k * kT, row = f / (QG / 4), c4 = f % (QG / 4);
+      wr[k] = *reinterpret_cast<const float4*>(w + (uint64_t) (s0 + row) * kQ + c4 * 4);
+    }
+#pragma unroll
+    for (uint32_t k = 0; k < XE; k++) {
+      const uint32_t e = threadIdx.x + k * kT, row = e / S, s = e % S;
+      float v = 0.0f;
+      if (row < nt) {
+        const float x = src[(uint64_t) (t0 + row) * D + s0 + s];
+        v = r ? x * sc[row][0] * sc[row][1] : x * sc[row][0];  // attn_kernel's raw m u, raw u
+      }
+      vr[k] = v;
+    }
+  };
+  load(0);
+  for (uint32_t s0 = 0; s0 < d; s0 += S) {
+    __syncthreads();
+#pragma unroll
+    for (uint32_t k = 0; k < W4; k++) {
+      const uint32_t f = threadIdx.x + k * kT, row = f / (QG / 4), c4 = f % (QG / 4);
+      wl[row][c4 * 4] = wr[k].x, wl[row][c4 * 4 + 1] = wr[k].y, wl[row][c4 * 4 + 2] = wr[k].z,
+      wl[row][c4 * 4 + 3] = wr[k].w;
+    }
+#pragma unroll
+    for (uint32_t k = 0; k < XE; k++) {
+      const uint32_t e = threadIdx.x + k * kT;
+      vl[e / S][e % S] = vr[k];
+    }
+    __syncthreads();
+    if (s0 + S < d) load(s0 + S);
+#pragma unroll 2
+    for (uint32_t s = 0; s < S; s += kQParts)
+#pragma unroll
+      for (uint32_t p = 0; p < kQParts; p++) {
+        const float wv = wl[s + p][ql];
+#pragma unroll
+        for (uint32_t k = 0; k < TPT; k++) acc[k][p] = fmaf(vl[tg + k * NG][s + p], wv, acc[k][p]);
+      }
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < TPT; k++) {
+    const uint32_t t = tg + k * NG;
+    if (t >= nt) continue;
+    float s = 0.0f;
+#pragma unroll
+    for (uint32_t p = 0; p < kQParts; p++) s += acc[k][p];
+    if (!r) s = s + a.h.q_hor[c * kQ + g * QG + ql];
+    qk[(((uint64_t) (t0 + t) * a.h.hc + c) * (K + 1) + r) * kQ + g * QG + ql] = s;
+  }
+}
+
+// alpha (attn_kernel's logits and softmax), s and xin (its last loop). grid (hc, n)
+__global__ __launch_bounds__(kT) void mix_kernel(HistArgs a, const float* stats, const float* qk) {
+  __shared__ float lds[kT];
+  __shared__ float l[kK], alpha[kK], m[kK];
+  const uint32_t c = blockIdx.x, t = blockIdx.y, K = a.K, d = a.h.d;
+  const uint64_t D = (uint64_t) a.h.hc * d, at = (uint64_t) t * D + (uint64_t) c * d;
+  const float* st = stats + ((uint64_t) t * a.h.hc + c) * kScal;
+  if (threadIdx.x < K) {
+    const uint32_t j = threadIdx.x;
+    const float *q = qk + ((uint64_t) t * a.h.hc + c) * (K + 1) * kQ, *kv = q + (uint64_t) (j + 1) * kQ;
+    float dot = 0.0f;
+    for (uint32_t x = 0; x < kQ; x++) dot = fmaf(q[x], kv[x], dot);
+#ifdef RECUR_BREAK_FOR_TEST
+    l[j] = dot * RECUR_INV_SQRT_QUERY + a.h.bias[c]; /* deliberately wrong: slot 0's bias for every candidate */
+#else
+    l[j] = dot * RECUR_INV_SQRT_QUERY + a.h.bias[j * a.h.hc + c];
+#endif
+    m[j] = st[2 * j];
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float e[kK], mx = -INFINITY;
+    for (uint32_t j = 0; j < K; j++) mx = fmaxf(mx, l[j]);
+    float z = 0.0f;
+    for (uint32_t j = 0; j < K; j++) e[j] = recur_softmax_exp(l[j] - mx), z += e[j];
+    for (uint32_t j = 0; j < K; j++) alpha[j] = e[j] / z;
+  }
+  __syncthreads();
+  const float* raw[kK];
+#pragma unroll
+  for (uint32_t j = 0; j < kK; j++) raw[j] = (j < K ? (j ? a.prev[j - 1] : a.base) : a.base) + at;
+  float* so = a.s + at;
+  float ss = 0.0f;
+#pragma unroll 4
+  for (uint32_t i = threadIdx.x; i < d; i += kT) {
+    float v = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < kK; j++)
+      if (j < K) v = fmaf(alpha[j], raw[j][i] * m[j], v);
+    so[i] = v;
+    ss = fmaf(v, v, ss);
+  }
+  const float inv = 1.0f / recur_rms(block_sum<kT>(ss, lds), d);
+  float* xo = a.xin + (uint64_t) t * a.in + (uint64_t) c * d;
+  const float* w1 = a.h.norm1 + (uint64_t) c * d;
+  for (uint32_t i = threadIdx.x; i < d; i += kT) xo[i] = so[i] * inv * w1[i];
+  if (a.h.norm2) {
+    const float *w2 = a.h.norm2 + (uint64_t) c * d, u0 = st[1];
+    for (uint32_t i = threadIdx.x; i < d; i += kT) xo[D + i] = raw[0][i] * u0 * w2[i];
+  }
+}
+
+bool fast_ok(const RecurHistDev* h, uint32_t K, uint32_t in) {
+  return h->d % kT == 0 && (K + 1) * kQ <= h->d && (uint64_t) h->hc * kScal <= (uint64_t) recur::chunks(in) * h->rank &&
+         !((uintptr_t) h->q_proj & 15) && !((uintptr_t) h->k_proj & 15);
+}
+
+void attn_fast(const HistArgs& a, const recur::Scratch& sc, hipStream_t stream) {
+  const uint32_t hc = a.h.hc, n = a.n, K = a.K;
+  stats_kernel<<<dim3(hc, n), kT, 0, stream>>>(a, sc.parts);
+  if (n <= 4)  // (a decode row's projections read whole rows: fewer, wider blocks are the faster ones here)
+    qk_kernel<64, 4><<<dim3(1, hc, K + 1), kT, 0, stream>>>(a, sc.parts, sc.delta, 1);
+  else if (n <= 8)
+    qk_kernel<32, 8><<<dim3(kQ / 32, hc, K + 1), kT, 0, stream>>>(a, sc.parts, sc.delta, 1);
+  else if (n <= 16)
+    qk_kernel<16, 16><<<dim3(kQ / 16, hc, K + 1), kT, 0, stream>>>(a, sc.parts, sc.delta, 1);
+  else {
+    const uint32_t tiles = (n + 31) / 32;
+    qk_kernel<64, 32><<<dim3(1, hc, (K + 1) * tiles), kT, 0, stream>>>(a, sc.parts, sc.delta, tiles);
+  }
+  mix_kernel<<<dim3(hc, n), kT, 0, stream>>>(a, sc.parts, sc.delta);
+}
+
 }  // namespace
 
 extern "C" bool recur_hist(const RecurHistDev* h, const float* base, const float* const* prev, uint32_t K, uint32_t n,
@@ -204,7 +411,10 @@ extern "C" bool recur_hist(const RecurHistDev* h, const float* base, const float
   a.in = h->norm2 ? 2 * D : D;
   const recur::Scratch sc = recur::carve(scratch, n, h->hc, h->d, a.in, h->rank);
   a.s = sc.s, a.xin = sc.xin;
-  attn_kernel<<<dim3(h->hc, (n + kTile - 1) / kTile), kT, 0, st(stream)>>>(a);
+  if (fast_ok(h, K, a.in))
+    attn_fast(a, sc, st(stream));
+  else
+    attn_kernel<<<dim3(h->hc, (n + kTile - 1) / kTile), kT, 0, st(stream)>>>(a);
   recur::lowrank(sc.xin, a.in, h->a, h->b, h->rank, D, n, sc, st(stream));
   combine_kernel<<<dim3(h->hc, n), kT, 0, st(stream)>>>(*h, base, sc.s, sc.delta, prompt, out);
   return ok();
