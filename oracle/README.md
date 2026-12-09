@@ -21,5 +21,11 @@ osmos's own references, beside maya's:
   move with the target's numerics (0.26.1's attention): rerun both then (each file's header: how), not the test's
   bounds.
 
+- `qwen_vision_dump.cpp`, `vision_cases.py`, `vision_rows.py`: the image path's reference (`test_q4x_vision_gpu`,
+  `tools/serve/vision_test.py`) - llama.cpp's own forward of prompts with images (mtmd and the model's mmproj, master
+  `a4e5552`): each image's rows (what the engine is fed), every token's M-RoPE position, the text rows' logits and a
+  greedy answer's; the prompts and their images drawn by `vision_cases.py` (the same bytes on any box); the rows as
+  osmos-serve's image source reads them (`--vision-rows`) by `vision_rows.py`. each file's header: how.
+
 run in `.oracle-venv` (`python3 -m venv .oracle-venv && .oracle-venv/bin/pip install pyyaml && .oracle-venv/bin/pip install torch numpy --index-url
 https://download.pytorch.org/whl/cpu`), with `PYTHONPATH=<maya>/third_party/llama.cpp/gguf-py`.

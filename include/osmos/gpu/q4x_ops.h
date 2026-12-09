@@ -125,18 +125,24 @@ typedef struct Q4xRope
   Q4xTheta theta;         /* its angle step's form */
   float inv_freq[Q4X_ROPE_PAIRS_MAX]; /* Q4X_THETA_HF's: pair i's 1 / base^(2i / dim), formed on the host in F32 (the
                                          reference's own powf: the device's may differ by an ulp) */
+  uint8_t axis[Q4X_ROPE_PAIRS_MAX]; /* with a position table (a run's mpos: image rows), pair i's axis of a token's
+                                       (t, h, w) - interleaved M-RoPE's (mrope_imrope); read only with one */
 } Q4xRope;
 bool q4x_rope(uint32_t dim, uint32_t pairs, float base, uint32_t native_ctx, uint32_t ctx, Q4xTheta theta,
               Q4xRope *rope);
 #define Q4X_QK_HEAD_NARROW 128 /* q4x_qk's other head (LFM3's): its heads Q4X_HEAD_DIM wide or this */
 #define Q4X_ATTN_RUNS_MAX 32   /* q4x_qk_runs / q4x_kv_put_runs' most runs in one launch (chunked past it) */
 
+/* a run's rotary positions (mpos, every *Run's below): NULL, each token at its cell (pos0 + t: text's, the bits as
+   ever); else [n_tok][3] its tokens' (t, h, w), rope.axis' per pair (osmos/model/mrope.h) - QSA's pooled keys reading
+   back to its block's first member (rows before pos0: the table's from there) */
 typedef struct Q4xQkRun
 {
   const float *qfull, *k;
   float *q, *gate, *k_out;
   uint32_t n_tok;
   int32_t pos0;
+  const int32_t *mpos;
 } Q4xQkRun;
 
 bool q4x_qk(const float *qfull, const float *k, uint32_t n_tok, uint32_t heads, uint32_t kv_heads, uint32_t dim,
@@ -169,6 +175,7 @@ typedef struct Q4xQkKvRun
   int32_t pos0;
   const int32_t *block_table;
   uint32_t page_size;
+  const int32_t *mpos;
 } Q4xQkKvRun;
 bool q4x_qk_kv_put_runs(const Q4xQkKvRun *runs, uint32_t n_runs, uint32_t heads, uint32_t kv_heads, uint32_t dim,
                         const Q4xRope *rope, const float *q_norm, const float *k_norm, float eps, void *stream);
@@ -205,6 +212,7 @@ typedef struct Q4xIxQRun
   float *q;
   uint32_t n_tok;
   int32_t pos0;
+  const int32_t *mpos;
 } Q4xIxQRun;
 
 typedef struct Q4xIxPoolRun
@@ -215,6 +223,7 @@ typedef struct Q4xIxPoolRun
   int32_t pos0;
   const int32_t *block_table; /* physical page table for pooled (NULL: contiguous) */
   uint32_t page_size;         /* tokens per physical page (multiple of ratio; 0 iff block_table == NULL) */
+  const int32_t *mpos;        /* or NULL: its rows from the first pooled block's first member (pos0 - pos0 % ratio) */
 } Q4xIxPoolRun;
 
 typedef struct Q4xIxPickRun

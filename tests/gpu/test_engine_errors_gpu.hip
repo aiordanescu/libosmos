@@ -101,6 +101,15 @@ static bool one(const SmallPack& p) {
     CHECK(!osmos_create(m, &q, err) && std::strstr(err, "recur"));
     named_once(arch, "orphan recur_cd refused", err);
   }
+  // vision (image rows: osmos/run/engine.h's vision) q4x's alone: every small pack's family refuses it, named, and
+  // says so before a build (OsmosFacts' vision)
+  {
+    OsmosOptions q = small_pack_options(m, 1024);
+    q.vision = true;
+    err[0] = 0;
+    CHECK(!osmos_facts(m).vision && !osmos_create(m, &q, err) && std::strstr(err, "vision"));
+    named_once(arch, "vision refused", err);
+  }
   // an option the family has no use for refused, never ignored (0.16.0: one table, the engine's - stream_ngram was
   // taken silently by every family but Qwen's, no_guess by Inkling's), the option named
   {

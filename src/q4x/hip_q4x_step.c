@@ -14,7 +14,9 @@ bool q4x_pin_wait(Q4xForward *f) { return gpu_event_wait(f->pin_free, false); }
 
 bool q4x_pin_sent(Q4xForward *f) { return hipEventRecord(f->pin_free, NULL) == hipSuccess; }
 
-static bool embed(Q4xForward *f, const Q4xRun *r, uint32_t runs, const int32_t *tokens, uint32_t n)
+/* the step's tokens' embedding into hc streams: tokens (an image row's the model's image token: its n-gram rows), the
+   step's image rows (f->vspan, already in b.vrow) over theirs, its rotary tables (b.pin_mpos' first pos_rows) sent */
+static bool embed(Q4xForward *f, const Q4xRun *r, uint32_t runs, const int32_t *tokens, uint32_t n, uint64_t pos_rows)
 {
   const Q4xGeometry *g = &f->w->geo;
   const GgufTensor *e = f->w->embed;
@@ -41,13 +43,19 @@ static bool embed(Q4xForward *f, const Q4xRun *r, uint32_t runs, const int32_t *
   memcpy(b->pin_tok, tokens, n * sizeof *tokens);
   if (f->stream_ngram && !q4x_ple_issue(f, n)) /* the rows read while the GPU embeds and runs the layers before */
     return false;
-  return hipMemcpyAsync(b->tok, b->pin_tok, n * 4, hipMemcpyHostToDevice, NULL) == hipSuccess &&
-         (f->stream_ngram ||
-          hipMemcpyAsync(b->ple_rows, b->pin_rows, (uint64_t)n * g->ple_heads * 4, hipMemcpyHostToDevice, NULL) ==
-              hipSuccess) &&
-         q4x_pin_sent(f) &&
-         q4x_rows(e->type, q4x_dev(f, e), e->bytes / e->dims[1], (uint32_t)e->dims[0], b->tok, n, b->x, NULL) &&
-         q4x_streams(b->x, n, (uint32_t)g->hc, (uint32_t)g->n_embd, b->h, NULL);
+  const uint64_t D = (uint64_t)g->n_embd;
+  bool ok = hipMemcpyAsync(b->tok, b->pin_tok, n * 4, hipMemcpyHostToDevice, NULL) == hipSuccess &&
+            (f->stream_ngram ||
+             hipMemcpyAsync(b->ple_rows, b->pin_rows, (uint64_t)n * g->ple_heads * 4, hipMemcpyHostToDevice, NULL) ==
+                 hipSuccess) &&
+            (!pos_rows || hipMemcpyAsync(b->mpos, b->pin_mpos, pos_rows * MROPE_AXES * 4, hipMemcpyHostToDevice,
+                                         NULL) == hipSuccess) &&
+            q4x_pin_sent(f) &&
+            q4x_rows(e->type, q4x_dev(f, e), e->bytes / e->dims[1], (uint32_t)e->dims[0], b->tok, n, b->x, NULL);
+  for (uint32_t k = 0; ok && k < f->n_vspan; k++) /* an image's rows in place of its tokens' embeddings */
+    ok = hipMemcpyAsync(b->x + f->vspan[k].t * D, b->vrow + f->vspan[k].row * D, f->vspan[k].n * D * sizeof(float),
+                        hipMemcpyDeviceToDevice, NULL) == hipSuccess;
+  return ok && q4x_streams(b->x, n, (uint32_t)g->hc, (uint32_t)g->n_embd, b->h, NULL);
 }
 
 /* a layer's part before its routed experts, over n tokens (b's rows from 0, the runs' t0 from 0): the n-gram layer,
@@ -64,7 +72,7 @@ static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int
   Q4xCache c[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++)
     c[i] = (Q4xCache){f->kc_pool[slot], f->vc_pool[slot], f->ixk_pool[slot], r[i].s->ixr[slot], r[i].s->kv.d_pages,
-                      r[i].s->pos, r[i].t0, r[i].n};
+                      r[i].s->pos, r[i].t0, r[i].n, r[i].mpos};
   bool ok = true;
   if (pending && (l == g->ple_layer || f->probe))
     ok = q4x_inj_wait(f) && q4x_hc_combine(b->h, b->out, b->inj, n, hc, D, inv, NULL), pending = false;
@@ -95,7 +103,7 @@ static uint32_t sub_begin(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_
     Q4xSeq *s = &f->sub_seq[n];
     *s = *r[i].s;
     s->pos += (int32_t)o, s->cur = (s->cur + o) % Q4X_SLOTS;
-    sr[n++] = (Q4xRun){s, a - k0, e - a};
+    sr[n++] = (Q4xRun){s, a - k0, e - a, r[i].mpos ? r[i].mpos + (uint64_t)o * MROPE_AXES : NULL};
   }
   return n;
 }
@@ -154,20 +162,29 @@ static uint32_t runs_of(const Q4xForward *f, Q4xSeq *const *seqs, const uint32_t
     for (uint32_t j = 0; j < i; j++)
       if (seqs[j] == seqs[i])
         return 0;
-    r[i] = (Q4xRun){seqs[i], n, lens[i]};
+    r[i] = (Q4xRun){seqs[i], n, lens[i], NULL};
     n += lens[i];
   }
   return n;
 }
 
-/* a step's sequences after it: their last tokens, positions and rings' latest; with a head, the step's place */
-static void advance(Q4xForward *f, const Q4xRun *r, uint32_t runs, const int32_t *tokens, uint32_t row0)
+/* a step's sequences after it: their last tokens, positions (cells and rotary: tab[i] the run's, NULL text's) and
+   rings' latest; with a head, the step's place and table */
+static void advance(Q4xForward *f, const Q4xRun *r, uint32_t runs, const int32_t *tokens, uint32_t row0,
+                    MropePos *const *tab)
 {
   for (uint32_t i = 0; i < runs; i++)
   {
     Q4xSeq *s = r[i].s;
     const int32_t *tok = tokens + r[i].t0;
     const uint32_t n = r[i].n;
+    if (tab && tab[i])
+      mrope_keep(&s->mring, s->pos, tab[i], n);
+    else /* text's: each cell at itself */
+      for (uint32_t t = n > MROPE_RING ? n - MROPE_RING : 0; t < n; t++)
+        for (int a = 0; a < MROPE_AXES; a++)
+          s->mring.at[(uint32_t)(s->pos + (int32_t)t) % MROPE_RING][a] = s->pos + (int32_t)t;
+    s->step_mpos = r[i].mpos;
     if (f->mtp)
       memcpy(s->step_tok, tok, n * sizeof *tok);
     if (f->mtp || f->df) /* the step's place: the head's seed reads its rows, the drafter's feed its taps */
@@ -250,8 +267,48 @@ static bool head(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint
   return true;
 }
 
+/* the runs' rotary tables (a vision build's, b.pin_mpos): each run's cells from its first pooled block's first member,
+   tab[i] its own cells' (its first token's row), r[i].mpos the device's - NULL for a run whose cells are each at
+   themselves (text's: no table, the bits as ever). *rows the table's rows to send (0: none); why refused, or NULL */
+static const char *tables(Q4xForward *f, Q4xRun *r, uint32_t runs, const Q4xSpan *sp, uint32_t k, MropePos **tab,
+                          uint64_t *rows)
+{
+  const uint32_t ratio = f->w->geo.ix_ratio > 0 ? (uint32_t)f->w->geo.ix_ratio : 1;
+  MropePos *pin = (MropePos *)f->b.pin_mpos;
+  uint64_t at = 0;
+  uint32_t s = 0;
+  *rows = 0;
+  for (uint32_t i = 0; i < runs; i++)
+  {
+    MropeSpan *ms = f->mspan; /* (a run's spans: within its tokens, so max_tokens of them at most) */
+    uint32_t m = 0;
+    for (; s < k && sp[s].t < r[i].t0 + r[i].n; s++, m++)
+    {
+      if (sp[s].t < r[i].t0 || sp[s].n > r[i].t0 + r[i].n - sp[s].t)
+        return "an image span past its run";
+      ms[m] = (MropeSpan){sp[s].t - r[i].t0, sp[s].n, sp[s].from, sp[s].grid};
+    }
+    const int32_t pos = r[i].s->pos;
+    const uint32_t back = (uint32_t)pos % ratio;
+    const char *why = mrope_run(&r[i].s->mring, pos, back, r[i].n, ms, m, pin + at);
+    if (why)
+      return why;
+    tab[i] = pin + at + back;
+    r[i].mpos = mrope_plain(pin + at, pos - (int32_t)back, back + r[i].n) ? NULL : f->b.mpos + (at + back) * MROPE_AXES;
+    at += back + r[i].n;
+    *rows = r[i].mpos ? at : *rows;
+  }
+  return s < k ? "an image span past the step's runs" : NULL;
+}
+
 bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
               uint32_t row0, char err[OSMOS_ERR])
+{
+  return q4x_step_spans(f, seqs, lens, runs, tokens, row0, NULL, 0, err);
+}
+
+bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
+                    uint32_t row0, const Q4xSpan *spans, uint32_t n_spans, char err[OSMOS_ERR])
 {
   Q4xRun r[Q4X_MAX_RUNS];
   if (!f || !seqs || !lens || !tokens || !runs || runs > Q4X_MAX_RUNS)
@@ -269,6 +326,21 @@ bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t
   for (uint32_t i = 0; i < n; i++)
     if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
       return osmos_fail(err, "a token outside the vocabulary");
+  if (n_spans && (!f->vision || !spans))
+    return osmos_fail(err, "a step with image rows: the forward made without vision (Q4xOptions' vision)");
+  for (uint32_t k = 0; k < n_spans; k++)
+    if (!spans[k].rows || !spans[k].n || spans[k].t >= n || spans[k].n > n - spans[k].t ||
+        (k && spans[k].t < spans[k - 1].t + spans[k - 1].n))
+      return osmos_fail(err, "an image span without rows, empty, past the step or out of order");
+  MropePos *tab[Q4X_MAX_RUNS] = {0};
+  uint64_t pos_rows = 0;
+  if (f->vision)
+  {
+    const char *why = q4x_pin_wait(f) ? tables(f, r, runs, spans, n_spans, tab, &pos_rows)
+                                      : "a GPU call failed (the rotary tables' pinned copy)";
+    if (why)
+      return osmos_fail(err, "%s", why);
+  }
   {
     KvSeqPages *qpages[Q4X_MAX_RUNS];
     uint64_t need_tok[Q4X_MAX_RUNS];
@@ -281,11 +353,34 @@ bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
   const uint64_t hd = (uint64_t)g->hc * g->n_embd;
+  const int32_t *fed = tokens; /* the step's tokens as its n-gram layer and head read them: an image row's the image token */
+  if (f->vision)
+  {
+    f->n_vspan = 0;
+    if (n_spans)
+    {
+      memcpy(f->vtok, tokens, n * sizeof *tokens), fed = f->vtok;
+      const int32_t image = g->ple_image ? g->ple_image : g->ple_eos;
+      uint32_t row = 0;
+      for (uint32_t k = 0; k < n_spans; k++, f->n_vspan++)
+      {
+        for (uint32_t t = 0; t < spans[k].n; t++)
+          f->vtok[spans[k].t + t] = image;
+        f->vspan[k] = (Q4xVspan){spans[k].t, spans[k].n, row};
+        row += spans[k].n;
+      }
+    }
+  }
   for (uint32_t i = 0; i < runs; i++) /* from here a failure leaves the rings part written: advance clears it */
     r[i].s->broken = true;
   memset(b->slot + row0, 0xff, n * sizeof *b->slot); /* the step's rows: none kept until it is whole (-1) */
-  const char *stage = "the embedding";
-  bool ok = embed(f, r, runs, tokens, n);
+  const char *stage = "the image rows";
+  bool ok = true;
+  for (uint32_t k = 0; k < n_spans && ok; k++) /* (the caller's host rows: copied before this call returns) */
+    ok = hipMemcpy(b->vrow + (uint64_t)f->vspan[k].row * g->n_embd, spans[k].rows,
+                   (uint64_t)spans[k].n * g->n_embd * sizeof(float), hipMemcpyHostToDevice) == hipSuccess;
+  if (ok)
+    stage = "the embedding", ok = embed(f, r, runs, fed, n, pos_rows);
   bool pending = false;
   /* the visits: the layers in order (the stock forward), or a looped adapter's schedule - the module around each */
   const RecurSchedule *sch = recur_schedule_of(f->recur);
@@ -339,7 +434,7 @@ bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t
   for (uint32_t i = 0; i < runs; i++)
     for (uint32_t t = 0; t < r[i].n; t++)
       b->slot[row0 + r[i].t0 + t] = t >= unwanted(&r[i]) ? (int32_t)(row0 + r[i].t0 + t) : -1;
-  advance(f, r, runs, tokens, row0);
+  advance(f, r, runs, fed, row0, f->vision ? tab : NULL);
   return true;
 }
 

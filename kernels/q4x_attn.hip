@@ -79,7 +79,8 @@ __global__ __launch_bounds__(H) void qk_runs_kernel(QkBatch<N> b, uint32_t heads
     const uint32_t i = d % half;
     if (i < rope.pairs) {
       float c, s;
-      rope_cs(rope, (float) (run.pos0 + (int32_t) t), i, &c, &s);
+      rope_cs(rope, rope_at(rope, run.mpos ? run.mpos + (uint64_t) t * 3 : nullptr, (float) (run.pos0 + (int32_t) t), i),
+              i, &c, &s);
       const float x0 = y[i], x1 = y[i + half];
       v = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
     } else {
@@ -184,7 +185,8 @@ __global__ __launch_bounds__(H) void qk_kv_put_runs_kernel(QkKvBatch<N> b, uint3
     const uint32_t i = d % half;
     if (i < rope.pairs) {
       float c, s;
-      rope_cs(rope, (float) (run.pos0 + (int32_t) t), i, &c, &s);
+      rope_cs(rope, rope_at(rope, run.mpos ? run.mpos + (uint64_t) t * 3 : nullptr, (float) (run.pos0 + (int32_t) t), i),
+              i, &c, &s);
       const float x0 = y[i], x1 = y[i + half];
       v = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
     } else {

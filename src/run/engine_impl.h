@@ -44,6 +44,7 @@ enum
   OSMOS_TAKES_KEEP = 1u << 9,
   OSMOS_TAKES_DRAFT_DEPTH = 1u << 10,
   OSMOS_TAKES_RECUR = 1u << 11,
+  OSMOS_TAKES_VISION = 1u << 12, /* image rows (osmos/run/engine.h's vision): its step_spans, its facts' vision */
 };
 
 typedef struct OsmosFamily
@@ -97,6 +98,10 @@ typedef struct OsmosFamily
                    char err[OSMOS_ERR]);
   /* optional check whether seq's drafter context is ready for drafting (NULL: ready whenever block() > 0) */
   bool (*seq_draft_ready)(const void *seq);
+  /* a step with image rows (osmos_read_spans): step's, the spans the engine checked (each within its run, at the
+     step's token indices, the engine built with vision); NULL for a family without OSMOS_TAKES_VISION */
+  bool (*step_spans)(void *eng, void *const *runs, const uint32_t *len, uint32_t n_runs, const int32_t *tokens,
+                     bool read, const OsmosSpan *spans, uint32_t n_spans, char err[OSMOS_ERR]);
 } OsmosFamily;
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */
@@ -220,6 +225,8 @@ struct Osmos
   bool streams;      /* facts.streams: fallback for osmos_whole when fam->whole is NULL */
   uint32_t round_tokens; /* facts.round_tokens: fallback for osmos_round_tokens when fam->round_tokens is NULL */
   uint32_t step_cap;     /* min(o->max_tokens, o->max_ctx): upper bound on osmos_round_tokens across every family */
+  bool vision;           /* built with OsmosOptions' vision: its steps take spans of embd-wide rows */
+  uint32_t embd;
 };
 
 struct OsmosSeq

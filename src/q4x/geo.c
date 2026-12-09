@@ -3,6 +3,8 @@
 #include "gguf_meta.h"
 #include "q4x_geo.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/model/mrope.h"
+#include "osmos/q4x/forward.h"
 
 #define ARCH "qwen4exp"
 #define DIM_MAX (1 << 24)
@@ -141,4 +143,12 @@ bool q4x_geometry(const Gguf *model, Q4xGeometry *g, char err[OSMOS_ERR])
       meta_uint_in(&m, ARCH ".expert_shared_feed_forward_length", 1, DIM_MAX, &g->ff_shexp) && ple(&m, g);
   g->native_ctx = (uint32_t)ctx;
   return ok;
+}
+
+bool q4x_vision(const Q4xGeometry *g, uint8_t *axis)
+{
+  uint8_t own[Q4X_ROPE_PAIRS_MAX];
+  const uint32_t pairs = (uint32_t)g->rope_dim / 2;
+  return pairs && pairs <= sizeof own && mrope_imrope(g->rope_sections, pairs, axis ? axis : own) &&
+         mrope_fits(g->ix_ratio > 0 ? (uint32_t)g->ix_ratio : 1, Q4X_MAX_BACK);
 }
