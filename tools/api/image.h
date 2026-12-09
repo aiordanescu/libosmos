@@ -11,9 +11,10 @@
 #include "osmos/serve/gen.h"
 #include "osmos/text/json.h"
 
-/* an image's pixels at most unless osmos.json says fewer: Qwen3-VL's image processor's own (preprocessor_config.json:
-   size.longest_edge, 16,777,216 - 4096 x 4096) */
-#define API_IMAGE_PIXELS 16777216ull
+/* an image's own pixels at most unless osmos.json says fewer: 8192 x 8192 (192 MiB of RGB decoded). not Qwen3-VL's
+   longest_edge (16,777,216): that bounds the size an image is resized to, and a larger one is resized down to it - an
+   18 MP camera's photo refused at it end to end */
+#define API_IMAGE_PIXELS 67108864ull
 
 /* osmos.json's vision: a server that takes images (its source: osmos-serve's --vision or --vision-rows), its caps */
 typedef struct ApiVision
