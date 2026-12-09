@@ -10,7 +10,7 @@
 
 static bool parses(const char *text, Gen *g, char *why)
 {
-  char line[512];
+  char line[4096];
   snprintf(line, sizeof line, "%s", text);
   gen_free(g);
   return gen_parse(line, g, why, 256);
@@ -66,6 +66,50 @@ int main(void)
   alarm(0);
   gen_free(&g);
   printf("  a GEN's every number whole: %zu malformed lines refused, each saying why\n", sizeof bad / sizeof *bad);
+
+  /* img=: each image's first row and its hash; its rows the prompt's placeholder made its keys (gen_keys) - negative,
+     the hash's and the row's, so two images of one size never share a prefix and one image always does */
+  assert(parses("GEN 4 rid=3 img=2:00000000000000ff,7:0123456789abcdef 1,5,9,9,9,9,6,9,9,2", &g, why));
+  assert(g.n_img == 2 && g.img[0].at == 2 && g.img[0].hash == 0xff && g.img[1].at == 7 &&
+         g.img[1].hash == 0x0123456789abcdefull);
+  g.img[0].im.rows = 4, g.img[1].im.rows = 2; /* (osmos-serve's: the rows of the images IMG gave) */
+  assert(gen_keys(&g, why, sizeof why) && g.img[0].pad == 9 && g.img[1].pad == 9);
+  assert(g.ids[0] == 1 && g.ids[1] == 5 && g.ids[6] == 6 && g.ids[9] == 2);
+  for (uint32_t r = 0; r < 4; r++)
+    assert(g.ids[2 + r] == gen_key(0xff, r) && g.ids[2 + r] < 0);
+  assert(g.ids[7] == gen_key(0x0123456789abcdefull, 0) && g.ids[7] != gen_key(0xff, 0) && g.ids[8] != g.ids[7]);
+  int distinct = 0; /* one row of 4096 images apart: every key its own (a 31-bit key, the 64-bit hash mixed in) */
+  for (uint64_t a = 0; a < 4096; a++)
+    distinct += gen_key(a * 0x9e3779b97f4a7c15ull, 0) != gen_key((a + 1) * 0x9e3779b97f4a7c15ull, 0);
+  assert(distinct == 4096);
+  const char *bad_img[] = {"GEN 4 img=2:ff 1,9,9", "GEN 4 img=x:00000000000000ff 1,9,9",
+                           "GEN 4 img=2:00000000000000fg 1,9,9", "GEN 4 img=2 1,9,9", "GEN 4 img=2:00000000000000FF 1,9",
+                           "GEN 4 img=1:00000000000000ff img=1:00000000000000ff 1,9"};
+  for (size_t i = 0; i < sizeof bad_img / sizeof *bad_img; i++)
+    assert(!parses(bad_img[i], &g, why) && why[0]);
+  char many[64 * 24 + 64] = "GEN 4 img=";
+  for (int i = 0; i <= GEN_IMAGES_MAX; i++)
+    snprintf(many + strlen(many), sizeof many - strlen(many), "%s%d:00000000000000ff", i ? "," : "", i);
+  snprintf(many + strlen(many), sizeof many - strlen(many), " 1");
+  assert(!parses(many, &g, why));
+  const struct
+  {
+    const char *line;
+    uint32_t rows[2];
+  } keyless[] = {{"GEN 4 img=1:00000000000000ff 1,9,9,2", {3, 0}},                   /* past the prompt */
+                 {"GEN 4 img=1:00000000000000ff,2:00000000000000ee 1,9,9,9", {2, 1}}, /* over each other */
+                 {"GEN 4 img=1:00000000000000ff 1,9,8,2", {2, 0}}};                  /* rows two tokens */
+  for (size_t i = 0; i < sizeof keyless / sizeof *keyless; i++)
+  {
+    assert(parses(keyless[i].line, &g, why));
+    for (uint32_t k = 0; k < g.n_img; k++)
+      g.img[k].im.rows = keyless[i].rows[k];
+    why[0] = 0;
+    assert(!gen_keys(&g, why, sizeof why) && why[0]);
+  }
+  gen_free(&g);
+  printf("  img=: images' rows and hashes read, their rows keyed by image and row; %zu malformed and %zu misplaced "
+         "refused\n", sizeof bad_img / sizeof *bad_img + 1, sizeof keyless / sizeof *keyless);
   printf("[test_gen] ok\n");
   return 0;
 }

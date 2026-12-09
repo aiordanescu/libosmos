@@ -400,21 +400,44 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
    its own window, not the whole prompt's) - and one row more: the prompt's point at n - 1 holds its own window too
    (DeepSeek's drafter ready from a point only with the whole window before it: a turn reused from there drafts at
    once) (serve.h) */
-static bool read_piece(Conv *c, const Server *sv, const int32_t *p, uint32_t k, uint32_t n, bool seed)
+static bool read_piece(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, bool seed)
 {
   if (!k)
     return true;
   if (k > c->read_seqs_cap)
   {
-    OsmosSeq **ns = realloc(c->read_seqs, (size_t)k * sizeof *ns);
-    if (!ns)
+    OsmosSeq **nseq = realloc(c->read_seqs, (size_t)k * sizeof *nseq);
+    if (!nseq)
       return osmos_fail(c->err, "out of memory"), false;
-    c->read_seqs = ns, c->read_seqs_cap = k;
+    c->read_seqs = nseq, c->read_seqs_cap = k;
   }
+  const int32_t *p = g->ids; /* (its keys: an image row's its image's, the engine fed its placeholder and rows) */
+  const uint32_t at = c->held.n;
+  int32_t *toks = g->n_img ? malloc((size_t)k * sizeof *toks) : NULL;
+  OsmosSpan *sp = g->n_img ? calloc(g->n_img, sizeof *sp) : NULL;
+  if (g->n_img && (!toks || !sp))
+    return free(toks), free(sp), osmos_fail(c->err, "out of memory"), false;
   for (uint32_t i = 0; i < k; i++)
     c->read_seqs[i] = c->s;
-  const uint32_t at = c->held.n;
-  const bool ok = osmos_read(sv->e, c->read_seqs, p + at, k, c->err); /* a prompt's: its large steps' math at any size */
+  uint32_t ns = 0;
+  if (g->n_img)
+  {
+    memcpy(toks, p + at, (size_t)k * sizeof *toks);
+    for (uint32_t i = 0; i < g->n_img; i++) /* each image's rows in the piece: its placeholder, its rows from there */
+    {
+      const GenImage *m = &g->img[i];
+      const uint32_t a = m->at > at ? m->at : at, e = m->at + m->im.rows < at + k ? m->at + m->im.rows : at + k;
+      if (a >= e)
+        continue;
+      for (uint32_t t = a; t < e; t++)
+        toks[t - at] = m->pad;
+      sp[ns++] = (OsmosSpan){a - at, e - a, a - m->at, &m->im};
+    }
+  }
+  /* a prompt's: its large steps' math at any size */
+  const bool ok = ns ? osmos_read_spans(sv->e, c->read_seqs, toks, k, sp, ns, c->err)
+                     : osmos_read(sv->e, c->read_seqs, p + at, k, c->err);
+  free(toks), free(sp);
   if (ok && !ids_push_n(&c->held, p + at, k))
     return osmos_fail(c->err, "out of memory"), false;
   if (!ok)
@@ -437,7 +460,7 @@ uint32_t conv_prompt_end(const Conv *c, uint32_t n, uint32_t mark)
   return mark > c->held.n && mark < n - 1 ? mark : n;
 }
 
-bool conv_read(Conv *c, const Server *sv, const int32_t *p, uint32_t k, uint32_t n, uint32_t mark, bool seed,
+bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, uint32_t mark, bool seed,
                uint32_t *row)
 {
   if (mark && mark < n - 1 && mark == c->prompt.n && mark != c->user.n) /* the mark the last prompt's point (a tool
@@ -455,7 +478,7 @@ bool conv_read(Conv *c, const Server *sv, const int32_t *p, uint32_t k, uint32_t
     if (stops[i] > c->held.n && stops[i] <= end)
     {
       len = stops[i] - c->held.n;
-      if (!read_piece(c, sv, p, len, at_end, seed))
+      if (!read_piece(c, sv, g, len, at_end, seed))
         return false;
       take(c, i ? &c->prompt : &c->user, i ? "prompt's" : "last user turn's");
       if (!i && !oseq_prompt(c->s, n)) /* past the mark: the prompt's own end */
@@ -465,7 +488,7 @@ bool conv_read(Conv *c, const Server *sv, const int32_t *p, uint32_t k, uint32_t
   if (c->held.n < end)
   {
     len = end - c->held.n;
-    if (!read_piece(c, sv, p, len, at_end, seed))
+    if (!read_piece(c, sv, g, len, at_end, seed))
       return false;
   }
   *row = len - 1; /* the last read's last token: its logits the next token's */

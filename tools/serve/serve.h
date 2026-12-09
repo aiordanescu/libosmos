@@ -19,6 +19,39 @@ typedef struct Ids
   uint32_t n, cap;
 } Ids;
 
+/* where an IMG's rows come from (images.c: the encoder seam - the rows directory's here, a native encoder's next): the
+   image at path, its bytes' hash, as embd-wide rows and their grid (*rows malloc'd, im->data them); false with why */
+typedef struct ImageSource
+{
+  void *ctx;
+  bool (*encode)(void *ctx, const char *path, uint64_t hash, uint32_t embd, OsmosImage *im, float **rows,
+                 char err[OSMOS_ERR]);
+  void (*destroy)(void *ctx);
+} ImageSource;
+
+/* an image given (IMG) and not yet taken by its request's GEN */
+typedef struct Given
+{
+  long long rid; /* its request's (-1: an unframed engine's one) */
+  uint64_t hash;
+  OsmosImage im;
+  float *rows;
+} Given;
+
+typedef struct Images
+{
+  ImageSource src; /* NULL encode: no images taken */
+  Given *v;
+  uint32_t n, cap, cap_max; /* cap_max: the given at most - GEN_IMAGES_MAX a lane */
+} Images;
+
+bool images_rows_dir(ImageSource *src, const char *dir, char err[OSMOS_ERR]);
+bool images_give(Images *s, long long rid, uint64_t hash, const char *path, uint32_t embd, OsmosImage *im,
+                 char err[OSMOS_ERR]);
+bool images_take(Images *s, long long rid, Gen *g, char err[OSMOS_ERR]);
+void images_drop(Images *s, long long rid);
+void images_destroy(Images *s);
+
 typedef struct Server
 {
   Osmos *e;       /* the model's engine: its drafter when osmos_block is not 0 */
@@ -34,6 +67,8 @@ typedef struct Server
   int32_t eos[SERVE_MAX_EOS];
   int n_eos;
   AnswerRule answer; /* --answer-after's: no end before a turn's answer has begun (blank NULL: off) */
+  Images img;        /* images given and their source (--vision-rows): the engine built with vision when one is */
+  uint32_t embd;     /* an image row's width (OsmosFacts' embd) */
 } Server;
 
 /* a place the conversation goes back to: the sequence's mark (oseq_mark_save) at held.v's first n tokens - n 0:
@@ -86,7 +121,7 @@ void conv_set_aside(Conv *c, const Server *sv);
 uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t n);
 bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n);
 uint32_t conv_prompt_end(const Conv *c, uint32_t n, uint32_t mark);
-bool conv_read(Conv *c, const Server *sv, const int32_t *p, uint32_t k, uint32_t n, uint32_t mark, bool seed,
+bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, uint32_t mark, bool seed,
                uint32_t *row);
 
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR]);
@@ -94,6 +129,11 @@ void serve_unbuild(Server *sv, Conv *conv, int lanes);
 int serve_multi(Server *sv, Conv *lanes, int n, bool framed);
 
 /*
+images_give, images_take, images_drop
+  an IMG's image (its rows the source's) held for its request; its GEN takes those it names (img=), the rest dropped
+  then (or at the request's STOP) - an image named but not given refuses the GEN. refused past GEN_IMAGES_MAX a
+  request or cap_max in all, never a bigger store.
+
 conv_reach
   what the conversation would reuse of prompt p (n tokens, one left to read): its tokens when they are a prefix of
   p[0 .. n - 1), their common part when the rest is within the sequence's rollback reach (oseq_reach), else the
@@ -114,7 +154,8 @@ conv_prompt_end
   what a prompt ending at mark leaves (DeepSeek's decoder skip) - else n; conv_read moves it to n past the mark.
 
 conv_read
-  k tokens of p (from held.n) through osmos_read, into the sequence and held; *row the last read's row of the last
+  k tokens of g's prompt (from held.n) through osmos_read, into the sequence and held (its keys: an image row's
+  gen_key - a prefix the same images, not images of a size; its rows read as osmos_read_spans' spans); *row the last read's row of the last
   token (its logits the answer's first). the read stops at the prompt's points, each kept: mark (the last
   user turn's, when given: Conv.user) and n - 1 (Conv.prompt: the generation prompt's last token is one a later turn
   renders otherwise - DeepSeek's <think> becomes </think>), the rest then read - a prompt in pieces the bits of one
