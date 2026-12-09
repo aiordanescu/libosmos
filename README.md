@@ -78,6 +78,7 @@ Useful installer flags:
 - `--abliterated`: overlay huihui-ai's abliteration without modifying stock shards (DeepSeek & Qwen3.8).
 - `--npu`: enable optional XDNA 2 NPU prompt acceleration beside the GPU (`osmos-evo-1017`, `qwen38-ud-iq3_xxs`, `osmos1.7b`).
 - `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: install and wire a recurrent-depth ("looped") adapter (`v0.27.0`: DeepSeek-V4.1 R5-A, Qwen4-35B-A3B `titus`/`xupremix`/`loop4hc`, Qwen3.8 `titus`/`alesha`) alongside compatible drafters (DSpark / MTP).
+- `--vision`: install and wire the pack's pinned BF16 vision projector (`v0.28.0`: Qwen4-35B-A3B and Qwen3.8-Flash-Next) for native GPU multimodal `image_url` input.
 - `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) under `~/.local/share/osmos/<version>` (manage upgrades with `--upgrade`, `--rollback`, `--versions`, `--prune`).
 
 </details>
@@ -113,9 +114,9 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 
 ---
 
-## Benchmarks (`osmos 0.27.1`)
+## Benchmarks (`osmos 0.28.0`)
 
-Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`, 128 GB LPDDR5X, 2 TB PCIe 4.0 NVMe, `performance` profile; `qwen4-35b-a3b-q4` and `qwen4-35b-a3b-fp8` drafted scaling/agents/throughput/session measured on `v0.27.1` with Qwen's `2026-12-07` MTP head and `Q4X_MTP_BLOCK=8`, `qwen38-ud-iq3_xxs` and Qwen4 depth sweeps on `v0.26.1`, `osmos-evo-1017-fast` on `v0.26.0`, `minicpm5` on `v0.25.2`, prior packs on `v0.22.0`–`v0.25.0`; release version tagged inline per row). Every multi-stream and single-stream benchmark hashes every output token: **0 hash diffs** across 1–8 streams, drafted vs plain, and `v0.27.1` vs `v0.26.1` across every Qwen4 and Qwen3.8 benchmark (and 0 hash diffs against prior releases across all unchanged packs; Qwen's `v0.26.1` 4-wave QSA attention shifts layer-3 output by `2.68e-5` rel L2 with lower/matched WikiText-2 PPL, and `minicpm5` moved dense decode projections onto f16 WMMA `mm` in `v0.25.2` to match prefill).
+Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`, 128 GB LPDDR5X, 2 TB PCIe 4.0 NVMe, `performance` profile; native GPU vision encoder measured on `v0.28.0`, `qwen4-35b-a3b-q4` and `qwen4-35b-a3b-fp8` drafted scaling/agents/throughput/session measured on `v0.27.1` with Qwen's `2026-12-07` MTP head and `Q4X_MTP_BLOCK=8` and verified **0 hash diffs** on `v0.28.0` both stock and with `--vision` loaded, `qwen38-ud-iq3_xxs` and Qwen4 depth sweeps on `v0.26.1`, `osmos-evo-1017-fast` on `v0.26.0`, `minicpm5` on `v0.25.2`, prior packs on `v0.22.0`–`v0.25.0`; release version tagged inline per row). Every multi-stream and single-stream benchmark hashes every output token: **0 hash diffs** across 1–8 streams, drafted vs plain, and `v0.28.0` vs `v0.27.1` / `v0.26.1` across every Qwen4 and Qwen3.8 benchmark (and 0 hash diffs against prior releases across all unchanged packs; Qwen's `v0.26.1` 4-wave QSA attention shifts layer-3 output by `2.68e-5` rel L2 with lower/matched WikiText-2 PPL, and `minicpm5` moved dense decode projections onto f16 WMMA `mm` in `v0.25.2` to match prefill).
 
 ### 1. Unified Paged KV Cache (`v0.22.0`): Multi-Agent Speedup at Full 512K–1M Context
 
@@ -359,6 +360,21 @@ Opt-in looped adapters (`--recur <path> --recur-passes T`, PRs #93, #104–#107 
 
 `T = 1` and gate-zeroed adapters match the stock forward **0-ULP bit for bit**.
 
+### 8. Native GPU vision encoder (`v0.28.0`)
+
+Opt-in native HIP Qwen3-VL vision encoder (`osmos_install.py <qwen pack> --vision`, PRs #114–#115 by [@aiordanescu](https://github.com/aiordanescu) + 0-ULP ViT/CPU/LRU-cache optimizations) runs the full `qwen3vl_merger` projector on the GPU with byte-exact torchvision preprocessing, 0 per-encode GPU allocations, and bounded LRU row caching for multi-turn repeat images (`Qwen4-35B-A3B` `mmproj-BF16.gguf`, `1.17 GB` ledger at 1K cap / `1.98 GB` at 4K cap, Strix Halo `gfx1151`):
+
+| Input | Pixel cap / Merged tokens | CPU prep | GPU encode | Repeat multi-turn `IMG` (LRU cache) |
+| --- | --- | ---: | ---: | ---: |
+| `300×200` PNG | 1M / 70 | `1.2 ms` | **22.0 ms** | **0.25 ms** |
+| `1024×768` PNG | 1M / 768 | `2.8 ms` | **241.7 ms** | — |
+| `1920×1080` PNG | 1M / 1,008 | `8.3 ms` | **354.0 ms** | **2.02 ms** (`1.26 ms` Qwen3.8) |
+| `3840×2160` PNG | 1M / 1,008 | `21.8 ms` | **353.9 ms** | — |
+| `3840×2160` PNG | 4M / 4,080 | `25.0 ms` | **3.04 s** | — |
+| `2048×2048` PNG | 4M / 4,096 | `9.3 ms` | **3.08 s** | — |
+
+Text-only requests remain **0-ULP bit-exact** (`0` hash diffs vs `v0.27.1` stock and with `--vision` loaded) and compose cleanly with MTP drafting, `--parallel`, KV prefix reuse, and `--recur`.
+
 ## How it works
 
 - **Unified paged GPU KV cache (`v0.22.0`, `docs/unified-kv.md`):** all six model families (`ink2`, `q4x`, `lfm3`, `hy4`, `ds4`, `mc5`) and their full-context MTP/DFly2/DSpark drafters share one `KvPool` (`512`-token pages) sized to `max_context` by default (configurable via `--kv-tokens` / `--kv-gb` / `osmos.json`). Active lanes allocate pages on demand and return tail pages on rollback or O(1) lightweight `mark_load`. Under pool pressure, `osmos-serve` runs a 4-tier manager: (1) LRU `IDLE` eviction into `Slots`, (2) strict FIFO admission + prefill pacing, (3) lossless `READING` preemption, and (4) clean single-lane refusal (`ERR <rid> KV cache pool full`) keeping sibling streams bit-exact.
@@ -369,7 +385,7 @@ Opt-in looped adapters (`--recur <path> --recur-passes T`, PRs #93, #104–#107 
 - **Bit-exact unified int8 decode (`kernels/q8.h`, `kernels/lane.h`):** every MoE family decodes routed experts at any batch size through one int8 `v_dot4` kernel with fixed-order scaling (identical bits on GPU and AVX-512 CPU lane). Dense matmuls run on matrix cores with f16 activations and F32 sums.
 - **Batched multi-lane serving & drafting:** `osmos-serve --parallel N` batches active lanes through paged `attn_core_run_many` and per-family multi-run kernels. Ink2, Hy4, DS4, and MiniCPM5 draft all active lanes in one batched pass (`oseq_draft_all`) with deterministic confidence-ranked draft allocation (`draft_rank_alloc`).
 - **Recurrent-depth ("looped") adapters (`v0.27.0`, PRs #93, #104–#107; `--recur <path> --recur-passes T`):** an adapter run on the stock model - the core layers T times through a bridge, F32 LoRA on the looped core and the coda, each pass its own state slots, optional LoopCD-Hidden (`--recur-cd omega`); one in-memory adapter spec read from each format by its loader (every key and tensor allowlisted), one schedule, shared kernels, small per-family hooks. DeepSeek-V4.1-Flash-1017 with R5-A first: `osmos_install.py osmos-evo-1017 --recur` lays out `v41-000060` (coda adapters on layers 36-37 alone), T 2, LoopCD off; DSpark drafts beside it (its taps, layers 37-39, are past the core; a drafter tap on a core layer is refused by name). Qwen4-35B-A3B with alesha-v3: `osmos_install.py qwen4-35b-a3b-q4 --recur` lays out Jason Titus's `ckpt_best_alesha_v3` (T 3; `--recur xupremix` for xupremix's `ckpt_final`, T 2), each core pass its own DeltaNet state and paged KV slabs. Qwen4-35B-A3B with 0xBakeer's Loop4-HC v3.0 (depth-attention bridges over the passes): `osmos_install.py qwen4-35b-a3b-q4 --recur loop4hc` lays out the FP32 export, T 3, Uniform (every token bridged) or `--recur-prompt-split` (a prompt read with the bridges off, its first token the stock model's, the answer bridged). Qwen3.8-Flash-Next too: `osmos_install.py qwen38-ud-iq3_xxs --recur` lays out Jason Titus's merged `ckpt_final` (T 2; `--recur alesha` for alesha-pro's). `T = 1` is the stock forward bit for bit (DESIGN.md, "the recur module").
-- **Native vision encoder (`src/vision/`, unreleased; PR 2 of #112):** Qwen4-35B-A3B's and Qwen3.8-Flash-Next's `qwen3vl_merger` projector read from its `mmproj-BF16.gguf`, the ViT and merger on the GPU (8-13x llama.cpp's mtmd on 16 CPU threads, the same bits every run), preprocessing byte for byte transformers' processor, every byte in the ledger; wired in as osmos-serve's image source: `osmos_install.py <qwen pack> --vision` lays the projector out, and `image_url` parts (base64 `data:` URLs) work through osmos-api's chat endpoint.
+- **Native vision encoder (`src/vision/`, `v0.28.0`, PRs #114–#115):** Qwen4-35B-A3B's and Qwen3.8-Flash-Next's `qwen3vl_merger` projector read from its pinned `mmproj-BF16.gguf`, 8-wave 2-WG/CU WMMA attention and fused BF16 projections on the GPU (`~354 ms` at 1K tokens, `~3.04 s` at 4K tokens, bit-exact every run), parallel torchvision-exact CPU preprocessing, bounded 128 MiB multi-turn LRU row cache (`~1–2 ms` on repeat `IMG`), and every byte accounted in the ledger; wired into `osmos-serve --vision` and `osmos-api` (`image_url` base64 `data:` URLs) via `osmos_install.py <qwen pack> --vision`.
 - **Compact caches & exact rollback:** FP8/FP4 MLA caches (DeepSeek: ~0.9 KB/token), Q8_0 MLA (Hy4: ~11 KB/token), Q8_0 KV (Qwen: ~7.7 GiB/512K; Mini: ~17 GiB/1M), Q4_0 KV + LSA maps (`osmos1.7b`), with exact state rollback for rejected drafts (including DeltaNet recurrence and conv tails).
 
 See [DESIGN.md](DESIGN.md) for every measurement, kernel derivation, and reverted experiment, and [CHANGELOG.md](CHANGELOG.md) for release notes.

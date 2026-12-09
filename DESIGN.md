@@ -9394,7 +9394,7 @@ does, is not checked. LoopCD applies to every row here; sushi applies it only to
   - `throughput_bench` (`S=1/2/4/8`, SSD slots, `kv_tokens=65536`, `32/32` exact vs `v0.26.1`): `qwen4-q4` drafted **151.2 / 159.8 / 177.1 / 178.3 tok/s** (`95.6 s` `S=8` wall, **−15.3%**, `91–96%` acc), plain **47.8 / 72.4 / 102.4 / 126.0**; `qwen4-fp8` drafted **103.3 / 111.5 / 136.8 / 155.1 tok/s** (`106.7 s` `S=8` wall, **−20.7%**, `91–96%` acc — beating `v0.26.1` Q4 at every stream count), plain **29.5 / 48.4 / 73.6 / 93.9**.
 - **`osmos-api` & `osmos-serve` hardening, hot-path streamlining, and `SCOPE.md` memory safety:** Landed PR #117 (`served_name` + `ignore_fields` in `osmos.json`), 25 correctness fixes across `tools/api/` and `tools/serve/`, and a full latency + single-owner lifetime pass: early first/bonus-token emission before draft+verify (`−64.5 ms` live TTFT on Q4 `decode_bench`), coalesced 64 KiB `stdout` + buffered zero-copy `StdinBuf` (`multi.c`), `TCP_NODELAY` + vectored `sendmsg` + zero-alloc pre-formatted SSE chunking (`http.c`, `answer.c`, `engine.c`), 256-bucket CSR lead-byte special-token index (`src/text/tokenizer.c`), contiguous ASCII copy (`src/text/json.c`), direct owned `Json` tree builders (`request*.c`), lazy canonical dump in `loop.c`, and deterministic `engine_destroy()`/`drain_conns()` teardown. Zero-model latency micro-benchmark: **13.7×** faster SSE streaming (`5.61 → 0.41 ms` for `256×8` tokens) and **−27–30%** on 220 KB–850 KB coding requests (`34.32 → 25.10 ms`); verified with **0 bytes leaked** under ASan+LSan+UBSan (`make asan` + all 200 `test_api.py` + SIGTERM exit check) and **0 data races** under TSan (`make tsan` + 8-worker concurrent `osmos-api` stress).
 
-### unreleased: image input - the vision contract, q4x first (design + measured, 2026-12-08, issue #112)
+### 0.28.0: image input - the vision contract, q4x first (design + measured, 2026-12-08, issue #112)
 
 **the ask.** Qwen4-35B-A3B and Qwen3.8-Flash-Next are natively multimodal (their projector `qwen3vl_merger`,
 unsloth's `mmproj-BF16.gguf`); osmos read text alone. the design is kva19's, from Talus
@@ -9511,7 +9511,7 @@ square in one prompt, 230-412 tokens - and one of text alone, `oracle/vision_cas
 system, assistant and tool messages (the API refuses them: a template that reorders tool results would move them);
 M-RoPE in DFlash2's own attention.
 
-### unreleased: the vision encoder - qwen3vl on the GPU, native (design, 2026-12-08)
+### 0.28.0: the vision encoder - qwen3vl on the GPU, native (design, 2026-12-08)
 
 the maintainer's split on #112: PR 1 the generic vision contract (`OSMOS_TAKES_VISION`, embedding rows with `(t, h, w)`
 M-RoPE positions, q4x's injection and IMRoPE, osmos-api's `image_url`); this, PR 2, the encoder that makes the rows -
@@ -9585,7 +9585,7 @@ in the ledger, all of it back at destroy).
 **not here**: video (t > 1), deepstack projectors, the encoder on CUDA (its softmax rows are RDNA's WMMA layout: kept
 out of cuda.mk). the request path and the packs' projectors: below, "image input wired".
 
-### unreleased: image input wired - the native encoder as osmos-serve's image source (2026-12-08)
+### 0.28.0: image input wired - the native encoder as osmos-serve's image source (2026-12-08)
 
 PR 2 stacked on PR 1: the encoder above is the `ImageSource` PR 1 left as its seam (`tools/serve/images.c`), so an
 `image_url` in a chat request goes bytes -> `src/vision` on the GPU -> rows -> q4x at the pads, in one server.
@@ -9644,3 +9644,55 @@ that made the rows (mtmd's, this encoder's, transformers'), from 0.21 to 0.49 on
 read verbatim, the row is decisive in llama.cpp (0.69 .. 0.83 on its token, every cache and row source), and osmos's
 first answer token is llama.cpp's on all four cases (square, wide, and two photos), with mtmd's rows and with this
 encoder's (every image row's greatest token 97.3% / 98.9% the same, KL median 2.0e-4 / 3.2e-4).
+
+### 0.28.0: vision encoder & serving optimizations (2026-12-09)
+
+Stage-by-stage profiling of `osmos-vision` on Strix Halo (`gfx1151`, Qwen4 `mmproj-BF16.gguf`) at 1K (`4,032` patches,
+`1,008` tokens) and 4K (`16,384` patches, `4,096` tokens) showed four bottlenecks: (1) 4-wave `vit_attn` using 36 KB
+LDS (`1` WG/CU = 4 waves/CU, ~24.3 TFLOP/s vs ~33 TFLOP/s sustained WMMA ceiling — 51% of GPU time at 1K, 78% at 4K),
+(2) unfused BF16 projections + separate bias/GELU/residual passes and two separate `ffn_down` passes reading the same
+weights twice, (3) single-threaded strided vertical resize + patch extraction + host-copy `malloc`/`memcpy`, and (4)
+re-encoding the same image file on every multi-turn `IMG` line in `osmos-serve`.
+
+Every optimization below preserves **0-ULP bit-exact** output against PR #114's baseline across all 6 synthetic PNG
+benchmark images (`small_300x200`, `med_1024x768`, `hd_1920x1080`, `uhd_3840x2160` @ 1M & 4M caps, `sq_2048x2048` @ 4M
+cap) and matches `mm_tokens_x16` + `vit_residual`/`vit_bias_act` bit-for-bit in `test_vit_ops_gpu`:
+
+- **8-wave 2-WG/CU bidirectional attention (`kernels/vit.hip`, `attn_kernel<DT>`):** overlaps `ks[2]` (`20.5 KB`) with
+  wave-private `ps[8][4]` (`16 KB`) beside `vs` (`10.2 KB`) = `30,720 B` LDS (< 32 KB → `2` WG/CU = 16 waves/CU vs 4),
+  splits `Q·Kᵀ` into 2-tile halves (`Scr = 0`, 240 VGPRs, 3 barriers/chunk), interleaves `hh0/hh1` ahead of dependent
+  `acc0/acc1` WMMAs, and uses `osmos_wave_barrier()` for wave-private `ps`. Result: `vit_attn` (27×) `206.0 → 142.3 ms`
+  (1K, **1.45×**) and `3,050.2 → 2,345.6 ms` (4K, **1.30×**, ~32.4 TFLOP/s ≈ 98% of gfx1151 sustained WMMA).
+  - *Reverted attempt:* shrinking LDS further to 20.5 KB (`union { ks[2]; { vs; ps[8][1]; } }` + register `p_half[4][8]`
+    + `vreg[3]`) spilled `64 B/thread` to scratch (`160 ms` at 1K, `2,591 ms` at 4K).
+- **Fused BF16 projections with coalesced LDS epilogues (`vit_out_residual`, `vit_up_bias_act`, `vit_down_residual`):**
+  transposing each `(wave, j)` tile through dead `lds2` eliminated 16× cache-line RMW amplification on strided writes:
+  - `vit_out_residual` (`Short<kBF16>`, `SL=64, W=1`): `14.8 → 10.2 ms` (1K, **1.45×**), `80.2 → 49.1 ms` (4K, **1.63×**).
+  - `vit_up_bias_act` (`Short<kBF16>`, staging `ln2` output into free `v->t` to avoid aliasing `v->x16`): `54.1 → 35.4 ms`
+    (1K, **1.53×**), `217.0 → 137.2 ms` (4K, **1.58×**).
+  - `vit_down_residual` (`Shape<128, 8, 8>`, `BM=64, BN=128`, preloading `bhi[RN]` & `blo[RN]` before all 8 WMMAs):
+    `75.4 → 57.3 ms` (1K, **1.32×**), `311.6 → 212.7 ms` (4K, **1.46×**).
+  - *Reverted attempt:* `RM=1, RN=4` (`BM=32, BN=256`) halved `BM` and doubled global reads of `x16_hi + x16_lo` (285 MB/layer
+    at 4K), regressing `down` to `561 ms`.
+- **Bandwidth kernels:** register-cached `layernorm_kernel`, 8-elem `uint4` `bias_act_vec_kernel`, 2D `float4`
+  `residual_vec_kernel`/`bias_vec_kernel`, and tile-staged `uint4` `qkv_rope_tile_kernel` (stride `VIT_HEAD_MAX + 2` for
+  zero LDS bank conflicts on `vt16` transpose: `14.8 ms` at 1K, `59.1 ms` at 4K, ~195–199 GB/s).
+- **Parallel CPU preprocessing (`resize.c`, `qwen3vl.c`, `hip_vision.c`):** RGB-unrolled horizontal + `VERT_TILE=128`
+  L1-tiled vertical bicubic resize via `cpu_par_rows` (`3840×2160 → 2720×1536` resize `59.4 → 6.0 ms`, **10×**;
+  byte-for-byte torchvision exact); 256-entry normalize LUT + parallel `qwen3vl_patches` directly into `(float *)v->pin`
+  (`7.8 → 1.4 ms`, **~6×**, zero per-image `malloc`+`memcpy`).
+- **Bounded LRU encoded-row cache (`tools/serve/vision.c`):** 128 MiB / 32-entry LRU cache owned by `Encoder`
+  (`SCOPE.md`, freed on eviction / `encoder_destroy()`), keyed by dual-seed FNV-1a + length + `embd` after verifying
+  the file's FNV-1a hash. Live `osmos-serve` repeat `IMG` on `1920×1080` PNG: `365.7 → 2.02 ms` (**181×**) on Qwen4 and
+  `373.8 → 1.26 ms` (**297×**) on Qwen3.8.
+
+**End-to-end `osmos-vision` (Qwen4 `mmproj-BF16.gguf`, `gfx1151`, median GPU ms, 0-ULP identical `fnv`):**
+
+| Image | Cap / Tokens | Prep (before → after) | GPU (before → after) | Speedup (GPU / E2E) |
+| --- | --- | ---: | ---: | ---: |
+| `small_300x200.png` | 1M / 70 | `1.17 → 1.24 ms` | `24.7 → 22.0 ms` | `1.12× / 1.11×` |
+| `med_1024x768.png` | 1M / 768 | `3.64 → 2.80 ms` | `320.0 → 241.7 ms` | `1.32× / 1.32×` |
+| `hd_1920x1080.png` | 1M / 1,008 | `23.5 → 8.28 ms` | `494.6 → 354.0 ms` | `1.40× / 1.43×` |
+| `uhd_3840x2160.png` | 1M / 1,008 | `58.4 → 21.79 ms` | `514.4 → 353.9 ms` | `1.45× / 1.52×` |
+| `uhd_3840x2160.png` | 4M / 4,080 | `82.6 → 24.97 ms` | `4,183.6 → 3,036.1 ms` | `1.38× / 1.39×` |
+| `sq_2048x2048.png` | 4M / 4,096 | `15.8 → 9.34 ms` | `4,100.5 → 3,078.3 ms` | `1.33× / 1.33×` |
