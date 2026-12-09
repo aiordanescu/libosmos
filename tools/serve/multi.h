@@ -34,7 +34,9 @@ typedef struct Multi
 } Multi;
 
 void lane_tok(const Multi *m, const Lane *ln, int32_t tok);
+void lane_tok_q(const Multi *m, const Lane *ln, int32_t tok);
 void lane_finish(Multi *m, Lane *ln, const char *why);
+void lane_finish_q(Multi *m, Lane *ln, const char *why);
 void lane_fail(Multi *m, Lane *ln);
 uint32_t multi_kv_page_tokens(const Multi *m);
 uint32_t multi_kv_free(const Multi *m, uint32_t *total_out);

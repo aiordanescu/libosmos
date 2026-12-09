@@ -107,34 +107,42 @@ static bool system_turn(JsonBuf *b, const Json *ms, const Json *br, const Json *
   return ok;
 }
 
-/* a param's value: a string as given, any other its JSON; CDATA around one holding '<', '&' or a newline */
-static bool param(JsonBuf *b, const char *key, size_t klen, const Json *v, char *err)
+/* a param's value: a string as given, any other its JSON; CDATA around one holding '<', '&' or a newline (decided from
+   branch bv so defused '<' -> '=' keeps identical framing) */
+static bool param(JsonBuf *b, const char *key, size_t klen, const Json *v, const Json *bv, char *err)
 {
   if (!name_ok(key, klen))
     return osmos_fail(err, "a tool call's argument key holds a newline, '\"' or '<' (the format's own markup)");
-  JsonBuf j = {0};
+  JsonBuf j = {0}, bj = {0};
   Span s = v->type == JSON_STRING ? (Span){v->s, v->len} : (json_dump(&j, v), (Span){j.p ? j.p : "", j.n});
-  const bool cdata = memchr(s.p, '<', s.n) || memchr(s.p, '&', s.n) || memchr(s.p, '\n', s.n);
-  if (cdata && has(s, "]]>"))
-    return free(j.p), osmos_fail(err, "a tool call's argument value holds ]]> where it would be CDATA (the section's end)");
+  Span bs = s;
+  if (bv && bv != v)
+    bs = bv->type == JSON_STRING ? (Span){bv->s, bv->len} : (json_dump(&bj, bv), (Span){bj.p ? bj.p : "", bj.n});
+  const bool cdata = memchr(bs.p, '<', bs.n) || memchr(bs.p, '&', bs.n) || memchr(bs.p, '\n', bs.n);
+  if (cdata && has(bs, "]]>"))
+    return free(j.p), free(bj.p), osmos_fail(err, "a tool call's argument value holds ]]> where it would be CDATA (the section's end)");
   json_puts(b, "<param name=\""), json_put(b, key, klen), json_puts(b, "\">");
   if (cdata)
     json_puts(b, "<![CDATA["), put(b, s), json_puts(b, "]]>");
   else
     put(b, s);
   json_puts(b, "</param>");
-  free(j.p);
+  free(j.p), free(bj.p);
   return true;
 }
 
-static bool calls(JsonBuf *b, const Json *list, bool content, char *err)
+static bool calls(JsonBuf *b, const Json *list, const Json *blist, bool content, char *err)
 {
   for (size_t k = 0; k < list->n; k++)
   {
     const Json *tc = list->item[k];
+    const Json *btc = blist && blist->type == JSON_ARRAY && k < blist->n ? blist->item[k] : tc;
     if (json_get(tc, "function"))
       tc = json_get(tc, "function");
+    if (json_get(btc, "function"))
+      btc = json_get(btc, "function");
     const Json *name = json_get(tc, "name"), *args = json_get(tc, "arguments");
+    const Json *bargs = json_get(btc, "arguments");
     if (!name || name->type != JSON_STRING || !name_ok(name->s, name->len))
       return osmos_fail(err, "a tool call's function name: a string, without a newline, '\"' or '<' (its markup)");
     if (args && args->type == JSON_STRING && qchat_trim((Span){args->s, args->len}).n)
@@ -143,8 +151,11 @@ static bool calls(JsonBuf *b, const Json *list, bool content, char *err)
     json_puts(b, (k || content) ? "\n" : ""), json_puts(b, "<function name=\""), json_put(b, name->s, name->len);
     json_puts(b, "\">");
     for (size_t i = 0; args && args->type == JSON_OBJECT && i < args->n; i++)
-      if (!param(b, args->key[i], args->klen[i], args->item[i], err))
+    {
+      const Json *bv = bargs && bargs->type == JSON_OBJECT && i < bargs->n ? bargs->item[i] : args->item[i];
+      if (!param(b, args->key[i], args->klen[i], args->item[i], bv, err))
         return false;
+    }
     json_puts(b, "</function>");
   }
   return true;
@@ -184,9 +195,9 @@ static bool assistant(JsonBuf *b, const Json *m, const Json *bm, char *err)
     json_puts(b, "<think>\n\n</think>\n\n"), put(b, lstrip_nl(content));
   else
     put(b, content);
-  const Json *tc = json_get(m, "tool_calls");
+  const Json *tc = json_get(m, "tool_calls"), *btc = json_get(bm, "tool_calls");
   if (ok && tc && tc->type == JSON_ARRAY && tc->n)
-    ok = calls(b, tc, content.n > 0, err);
+    ok = calls(b, tc, btc ? btc : tc, content.n > 0, err);
   json_puts(b, MCHAT_EOS "\n");
   free(joined.p), free(bjoined.p);
   return ok;

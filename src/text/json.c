@@ -117,6 +117,20 @@ static char *string(Cur *c, size_t *len)
   while (c->p < c->end && *c->p != '"')
   {
     const unsigned char b = (unsigned char)*c->p;
+    if (b >= 0x20 && b < 0x80 && b != '\\')
+    {
+      const char *run = c->p++;
+      while (c->p < c->end)
+      {
+        const unsigned char u = (unsigned char)*c->p;
+        if (u < 0x20 || u >= 0x80 || u == '"' || u == '\\')
+          break;
+        c->p++;
+      }
+      const size_t k = (size_t)(c->p - run);
+      memcpy(o + n, run, k), n += k;
+      continue;
+    }
     if (b < 0x20)
       return free(o), fail(c, "a control character in a string"), NULL;
     if (b != '\\')

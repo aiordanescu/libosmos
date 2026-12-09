@@ -57,6 +57,10 @@ void slots_drop(Slots *s, uint32_t i)
 {
   free(s->e[i].tokens), free(s->e[i].state);
   s->e[i] = s->e[--s->n];
+  if (s->pin == (int64_t)i)
+    s->pin = -1;
+  else if (s->pin == (int64_t)s->n)
+    s->pin = (int64_t)i;
 }
 
 bool slots_grow(Slots *s)
@@ -152,12 +156,22 @@ uint64_t slots_dir_bytes(const Slots *s)
 
 uint64_t slots_evictions(const Slots *s) { return s ? s->evictions : 0; }
 
-/* the least recently used entry in RAM (dir false) or in the folder (true), other than `keep`; -1 for none */
+void slots_pin(Slots *s, int64_t id)
+{
+  if (!s)
+    return;
+  s->pin = (id >= 0 && (uint64_t)id < s->n) ? id : -1;
+  if (s->pin >= 0)
+    s->e[s->pin].used = slots_stamp();
+}
+
+/* the least recently used entry in RAM (dir false) or in the folder (true), other than `keep` and `s->pin`; -1 for none */
 int64_t slots_lru(const Slots *s, bool dir, int64_t keep)
 {
   int64_t best = -1;
   for (uint32_t i = 0; i < s->n; i++)
-    if ((s->e[i].state == NULL) == dir && (int64_t)i != keep && (best < 0 || s->e[i].used < s->e[best].used))
+    if ((s->e[i].state == NULL) == dir && (int64_t)i != keep && (int64_t)i != s->pin &&
+        (best < 0 || s->e[i].used < s->e[best].used))
       best = i;
   return best;
 }
@@ -188,6 +202,8 @@ bool slots_trim_ram(Slots *s)
   while (slots_in_ram(s) > s->o.cap || slots_ram_bytes(s) > s->o.ram_bytes)
   {
     const int64_t i = slots_lru(s, false, -1);
+    if (i < 0)
+      break;
     if (!s->dir)
     {
       slots_drop(s, (uint32_t)i);
@@ -344,6 +360,7 @@ Slots *slots_create(const SlotsOptions *o, char err[OSMOS_ERR])
   if (!s)
     return slots_fail(err, "out of memory"), NULL;
   s->o = *o;
+  s->pin = -1;
   if (o->dir)
   {
     if (!(s->dir = strdup(o->dir)) || (mkdir(s->dir, 0755) != 0 && errno != EEXIST) || !index_dir(s, err))

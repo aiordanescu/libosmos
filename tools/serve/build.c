@@ -1,4 +1,7 @@
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -66,6 +69,42 @@ static void sized_unbuild(void *ctx)
   serve_unbuild(z->sv, z->conv, z->lanes);
 }
 
+/* parse 5 unsigned fields of a .osmos-fit-* line strictly (no signs, overflow, FIT_BUDGET_NOW, or trailing junk) */
+static bool read_fit_hint(const char *path, FitHint *out)
+{
+  FILE *hf = path && path[0] ? fopen(path, "r") : NULL;
+  if (!hf)
+    return false;
+  char line[256];
+  const bool got = fgets(line, sizeof line, hf) != NULL;
+  fclose(hf);
+  if (!got)
+    return false;
+  uint64_t v[5] = {0};
+  const uint64_t lim = (uint64_t)INT64_MAX / 2;
+  const char *p = line;
+  for (int i = 0; i < 5; i++)
+  {
+    while (*p == ' ' || *p == '\t')
+      p++;
+    if (*p < '0' || *p > '9')
+      return false;
+    char *end = NULL;
+    errno = 0;
+    const unsigned long long x = strtoull(p, &end, 10);
+    if (errno || end == p || (i < 4 ? x > lim : x > 1) || (*end && *end != ' ' && *end != '\t' && *end != '\r' && *end != '\n'))
+      return false;
+    v[i] = (uint64_t)x;
+    p = end;
+  }
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+    p++;
+  if (*p || v[1] == FIT_BUDGET_NOW)
+    return false;
+  *out = (FitHint){v[0], v[1], v[2], v[3], v[4] != 0};
+  return true;
+}
+
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR])
 {
   if (o.budget || !osmos_facts(m).streams) /* a budget given: as it is; a family streaming none: once, at 0 */
@@ -77,13 +116,7 @@ bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOp
   uint64_t start_room = 0; /* the room before any build: the hint's build alone, no dense one (fit_sized_hint) */
   if (!osmos_machine_room(sv->ram_kept, &start_room))
     start_room = 0;
-  FILE *hf = sv->fit_hint[0] ? fopen(sv->fit_hint, "r") : NULL;
-  unsigned long long dr = 0, hb = 0, sr = 0, kr = 0;
-  int cap = 0;
-  if (hf && fscanf(hf, "%llu %llu %llu %llu %d", &dr, &hb, &sr, &kr, &cap) == 5)
-    hint = (FitHint){dr, hb, sr, kr, cap != 0};
-  if (hf)
-    fclose(hf);
+  (void)read_fit_hint(sv->fit_hint, &hint);
   if (hint.budget)
     out("NOTE sizing: the last start's budget first (%.2f GiB, %s)\n", (double)hint.budget / (1ull << 30), sv->fit_hint);
   if (!fit_sized_hint(sized_build, sized_unbuild, &z, FIT_HEADROOM, start_room, &hint, &budget, ferr))

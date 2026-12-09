@@ -86,8 +86,10 @@ bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_
       }
     return slots_fail(err, "a conversation could not be written to the folder");
   }
-  if (kept)
-    *kept = true;
+  for (uint32_t i = 0; kept && i < s->n; i++) /* kept: still held (RAM or folder) - the trim may have dropped it alone,
+                                                  every other RAM conversation pinned */
+    if (!strcmp(s->e[i].name, e.name))
+      *kept = true;
   return true;
 }
 
@@ -246,6 +248,8 @@ bool slots_room(Slots *s, uint64_t bytes, char err[OSMOS_ERR])
   while (slots_ram_bytes(s) > s->o.ram_bytes - bytes)
   {
     const int64_t i = slots_lru(s, false, -1);
+    if (i < 0)
+      return slots_fail(err, "a pinned conversation holds RAM");
     if (!s->dir)
       slots_drop(s, (uint32_t)i), s->evictions++;
     else if (!slots_to_dir(s, (uint32_t)i))

@@ -24,6 +24,18 @@
    closed */
 #define API_REQUEST_S 10
 #define API_ORIGINS_MAX 16 /* --allow-origin's at most */
+
+/* osmos.json's ignore_fields: request fields osmos-api does not know, named by the operator to be dropped unread
+   instead of refused (a client or a gateway that always sends its own, e.g. LiteLLM's max_thinking_tokens); "*" any
+   field osmos-api does not know. a field osmos-api knows keeps its meaning and its refusals (stop, n, penalties) */
+#define API_IGNORE_MAX 32
+#define API_IGNORE_NAME 64
+typedef struct ApiIgnore
+{
+  bool any;  /* "*": every field osmos-api does not know */
+  unsigned n;
+  char name[API_IGNORE_MAX][API_IGNORE_NAME];
+} ApiIgnore;
 #define API_BODY_S_MB 1
 
 /* a GEN's run: the tokens as they come, then its DONE (or ERR); its owner waits on cv */
@@ -92,6 +104,7 @@ typedef struct Engine
   bool spec;          /* a drafter: GEN spec=1 */
   EngineMetrics metrics;
   pthread_t reader;
+  bool reader_started;
 } Engine;
 
 bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR]);
@@ -111,6 +124,7 @@ unsigned engine_kv_tokens(Engine *e);
 void engine_metrics(Engine *e, EngineMetrics *out);
 void engine_note_stuck(Engine *e);
 bool engine_quit(Engine *e, int wait_s);
+void engine_destroy(Engine *e);
 
 /* a connection's request: its method, path, body */
 typedef struct Http
@@ -122,7 +136,7 @@ typedef struct Http
   size_t body_n;
   char origin[256];      /* the Origin header's value ("" none: a local client's; one past it refused - a browser's) */
   char host[256];        /* the Host header's value ("" none) */
-  char req_headers[256]; /* validated Access-Control-Request-Headers for CORS preflight */
+  char req_headers[512]; /* validated Access-Control-Request-Headers for CORS preflight */
   char cors[512];        /* an allowed origin's (--allow-origin) CORS header lines, every response's: "" none */
 } Http;
 
@@ -143,6 +157,7 @@ bool http_send_head(const Http *h, int status, const char *type, size_t n, const
 /* a CORS preflight's answer (OPTIONS from an allowed origin): 204, the methods and headers a page may send */
 bool http_preflight(const Http *h);
 bool http_stream_open_h(const Http *h, const char *head);
+bool http_stream_raw(int fd, const char *data, size_t n);
 bool http_stream_event(int fd, const char *data, size_t n);
 /* an SSE comment (": keep-alive"), every client's to pass over: a long prompt's read not silent */
 bool http_stream_comment(int fd);
@@ -187,6 +202,7 @@ typedef struct Api
   const char *allow[API_ORIGINS_MAX]; /* --allow-origin's: browsers' origins taken (CORS), any other refused */
   uint32_t keepalive_ms; /* a stream's keep-alive comment past this quiet (--keepalive-ms) */
   int n_allow;
+  ApiIgnore ignore; /* osmos.json's ignore_fields: unknown request fields dropped unread, not refused */
   long long started;
   pthread_mutex_t seen_mu;
   PromptSeen seen[API_PROMPT_RING];

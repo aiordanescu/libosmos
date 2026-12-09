@@ -15,7 +15,7 @@ bool request_lfm3(const Json *body, Request *r, char err[OSMOS_ERR])
   const Json *msgs = json_get(body, "messages"), *eff = request_effort(body);
   const Json *pt = json_get(json_get(body, "chat_template_kwargs"), "preserve_thinking");
   if (eff && eff->type != JSON_NULL &&
-      (eff->type != JSON_STRING || (strcmp(eff->s, "none") != 0 && strcmp(eff->s, "high") != 0)))
+      (eff->type != JSON_STRING || (!json_eq(eff->s, eff->len, "none") && !json_eq(eff->s, eff->len, "high"))))
     return osmos_fail(err, "reasoning_effort: LFM3's template has no effort levels (high: thinking on, none: off)");
   if (pt && pt->type != JSON_TRUE && pt->type != JSON_FALSE && pt->type != JSON_NULL)
     return osmos_fail(err, "chat_template_kwargs.preserve_thinking: true or false");

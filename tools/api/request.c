@@ -30,23 +30,60 @@ bool request_tools(const Json *body, Json **out, char err[OSMOS_ERR])
     return osmos_fail(err, "tools: an array");
   if (!tools->n)
     return true;
-  JsonBuf b = {0};
-  json_puts(&b, "[");
+  size_t rem = API_TREE_MAX;
+  bool budget_hit = false;
+  Json *arr = json_new_container(JSON_ARRAY, tools->n, &rem, &budget_hit);
+  if (!arr)
+    return osmos_fail(err, "tools: %s", budget_hit ? "json: past its memory budget" : "out of memory");
   for (size_t i = 0; i < tools->n; i++)
   {
-    json_puts(&b, i ? ", " : "");
-    if (json_get(tools->item[i], "function"))
-      json_dump(&b, tools->item[i]);
+    const Json *it = tools->item[i];
+    if (!it || it->type != JSON_OBJECT)
+      return json_free(arr), osmos_fail(err, "tools: each an object");
+    const Json *ty = json_get(it, "type");
+    if (ty && !(ty->type == JSON_STRING && json_eq(ty->s, ty->len, "function")))
+      return json_free(arr), osmos_fail(err, "tools: function tools only");
+    const Json *fn = json_get(it, "function");
+    if (fn)
+    {
+      const Json *nm = fn->type == JSON_OBJECT ? json_get(fn, "name") : NULL;
+      if (fn->type != JSON_OBJECT || !nm || nm->type != JSON_STRING || !nm->len)
+        return json_free(arr), osmos_fail(err, "tools: function must be an object with a non-empty name");
+      arr->item[i] = json_clone_within(it, &rem, &budget_hit);
+    }
     else
-      json_puts(&b, "{\"type\": \"function\", \"function\": "), json_dump(&b, tools->item[i]), json_puts(&b, "}");
+    {
+      const Json *nm = json_get(it, "name");
+      if (!nm || nm->type != JSON_STRING || !nm->len)
+        return json_free(arr), osmos_fail(err, "tools: each tool needs a non-empty name");
+      Json *wrap = json_new_container(JSON_OBJECT, 2, &rem, &budget_hit);
+      if (wrap)
+      {
+        wrap->key[0] = json_dup_key("type", 4, &rem, &budget_hit), wrap->klen[0] = 4;
+        wrap->item[0] = wrap->key[0] ? json_new_string("function", 8, &rem, &budget_hit) : NULL;
+        if (wrap->item[0])
+          wrap->n = 1;
+        else
+          free(wrap->key[0]), wrap->key[0] = NULL;
+        if (wrap->n == 1)
+        {
+          wrap->key[1] = json_dup_key("function", 8, &rem, &budget_hit), wrap->klen[1] = 8;
+          wrap->item[1] = wrap->key[1] ? json_clone_within(it, &rem, &budget_hit) : NULL;
+          if (wrap->item[1])
+            wrap->n = 2;
+          else
+            free(wrap->key[1]), wrap->key[1] = NULL;
+        }
+        if (wrap->n != 2)
+          json_free(wrap), wrap = NULL;
+      }
+      arr->item[i] = wrap;
+    }
+    if (!arr->item[i])
+      return json_free(arr), osmos_fail(err, "tools: %s", budget_hit ? "json: past its memory budget" : "out of memory");
+    arr->n = i + 1;
   }
-  json_puts(&b, "]");
-  char jerr[OSMOS_ERR] = "";
-  Json *t = b.oom ? NULL : json_parse_within(b.p, b.n, API_TREE_MAX, NULL, jerr);
-  free(b.p);
-  if (!t)
-    return osmos_fail(err, "tools: %s", jerr[0] ? jerr : "out of memory");
-  *out = t;
+  *out = arr;
   return true;
 }
 
@@ -56,16 +93,17 @@ bool request_tools(const Json *body, Json **out, char err[OSMOS_ERR])
 bool request_format(const Json *body, JsonBuf *out, char err[OSMOS_ERR])
 {
   const Json *rf = json_get(body, "response_format");
-  const char *type = json_str(rf, "type");
-  if (!rf || rf->type == JSON_NULL || (type && !strcmp(type, "text")))
+  const Json *tv = json_get(rf, "type");
+  const bool has_t = tv && tv->type == JSON_STRING;
+  if (!rf || rf->type == JSON_NULL || (has_t && json_eq(tv->s, tv->len, "text")))
     return true;
-  if (type && !strcmp(type, "json_object"))
+  if (has_t && json_eq(tv->s, tv->len, "json_object"))
     return json_puts(out, "{\"type\": \"object\"}"), !out->oom || osmos_fail(err, "out of memory");
-  const Json *schema = type && !strcmp(type, "json_schema") ? json_get(json_get(rf, "json_schema"), "schema") : NULL;
+  const bool is_js = has_t && json_eq(tv->s, tv->len, "json_schema");
+  const Json *schema = is_js ? json_get(json_get(rf, "json_schema"), "schema") : NULL;
   if (!schema || schema->type != JSON_OBJECT)
-    return osmos_fail(err, "%s", type && !strcmp(type, "json_schema") ? "response_format: json_schema needs its schema (an "
-                                                                    "object)"
-                                                                  : "response_format: text, json_object or json_schema");
+    return osmos_fail(err, "%s", is_js ? "response_format: json_schema needs its schema (an object)"
+                                       : "response_format: text, json_object or json_schema");
   return json_dump(out, schema), !out->oom || osmos_fail(err, "out of memory");
 }
 
@@ -117,14 +155,51 @@ static const char *const kFields[] = {
     "model",          "user",            "parallel_tool_calls", "metadata", "store",
 };
 
-static bool fields_known(const Json *body, char *err)
+bool request_field_known(const char *name)
+{
+  if (!name)
+    return false;
+  for (size_t k = 0; k < sizeof kFields / sizeof *kFields; k++)
+    if (!strcmp(name, kFields[k]))
+      return true;
+  return false;
+}
+
+/* an unknown field the operator named in ignore_fields (or "*"): dropped unread, said once a name on stderr (the
+   first API_IGNORE_MAX names; past them silently) */
+static bool ignored(const ApiIgnore *ig, const char *key, size_t klen)
+{
+  bool hit = ig && ig->any;
+  for (unsigned i = 0; ig && !hit && i < ig->n; i++)
+    hit = json_eq(key, klen, ig->name[i]);
+  if (!hit)
+    return false;
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static char said[API_IGNORE_MAX][API_IGNORE_NAME];
+  static unsigned n_said;
+  bool new_name = true;
+  pthread_mutex_lock(&mu);
+  for (unsigned i = 0; new_name && i < n_said; i++)
+    new_name = strncmp(said[i], key, API_IGNORE_NAME - 1) != 0;
+  if (new_name && n_said < API_IGNORE_MAX)
+  {
+    snprintf(said[n_said++], API_IGNORE_NAME, "%.*s", (int)(klen < API_IGNORE_NAME - 1 ? klen : API_IGNORE_NAME - 1), key);
+    fprintf(stderr, "osmos-api: a request's field %.63s ignored (osmos.json ignore_fields)\n", said[n_said - 1]);
+  }
+  pthread_mutex_unlock(&mu);
+  return true;
+}
+
+static bool fields_known(const Json *body, const ApiIgnore *ig, char *err)
 {
   for (size_t i = 0; i < body->n; i++)
   {
+    if (memchr(body->key[i], '\0', body->klen[i]))
+      return osmos_fail(err, "a request field name holds a NUL byte");
     bool known = false;
     for (size_t k = 0; !known && k < sizeof kFields / sizeof *kFields; k++)
-      known = !strcmp(body->key[i], kFields[k]);
-    if (!known)
+      known = json_eq(body->key[i], body->klen[i], kFields[k]);
+    if (!known && !ignored(ig, body->key[i], body->klen[i]))
       return osmos_fail(err, "%.64s: a field osmos does not take (refused, not ignored)", body->key[i]);
   }
   const Json *store = json_get(body, "store");
@@ -134,20 +209,25 @@ static bool fields_known(const Json *body, char *err)
 }
 
 bool request_read(const Json *body, const Dialect *d, bool fill_orphans, bool preserve_default, double temperature,
-                  double top_p, unsigned top_k, Request *r, char err[OSMOS_ERR])
+                  double top_p, unsigned top_k, const ApiIgnore *ignore, Request *r, char err[OSMOS_ERR])
 {
   memset(r, 0, sizeof *r);
   if (!body || body->type != JSON_OBJECT)
     return osmos_fail(err, "the body: a JSON object");
-  if (!fields_known(body, err))
+  if (!fields_known(body, ignore, err))
     return false;
   r->preserve = true, r->preserve_default = preserve_default;
   const Json *msgs = json_get(body, "messages");
   if (!msgs || msgs->type != JSON_ARRAY || !msgs->n)
     return osmos_fail(err, "messages: a non-empty list is needed");
   for (size_t i = 0; i < msgs->n; i++)
+  {
     if (msgs->item[i]->type != JSON_OBJECT)
       return osmos_fail(err, "messages: each an object");
+    const Json *rv = json_get(msgs->item[i], "role");
+    if (rv && rv->type == JSON_STRING && memchr(rv->s, '\0', rv->len))
+      return osmos_fail(err, "messages: a role holds a NUL byte");
+  }
   /* sampling - as asked, else the pack's (temperature 0 greedy); reject subnormal non-zero floats that strtof flags */
   r->temperature = temperature, r->top_p = top_p;
   if (!number(json_get(body, "temperature"), 0, false, 100, &r->temperature) ||
@@ -187,25 +267,24 @@ bool request_read(const Json *body, const Dialect *d, bool fill_orphans, bool pr
     return osmos_fail(err, "logprobs: log-probabilities are not built");
   const Json *tl = json_get(body, "tools");
   const bool no_tools = !tl || tl->type == JSON_NULL || (tl->type == JSON_ARRAY && !tl->n);
-  if (choice && !(choice->type == JSON_STRING && !strcmp(choice->s, "auto")) && choice->type != JSON_NULL &&
-      !(no_tools && choice->type == JSON_STRING && !strcmp(choice->s, "none"))) /* (none with no tools: asks nothing) */
+  if (choice && !(choice->type == JSON_STRING && json_eq(choice->s, choice->len, "auto")) && choice->type != JSON_NULL &&
+      !(no_tools && choice->type == JSON_STRING && json_eq(choice->s, choice->len, "none"))) /* (none with no tools: asks nothing) */
     return osmos_fail(err, "tool_choice: auto only (a forced or a disabled call is not built)");
   const Json *th = json_get(body, "thinking"), *kw = json_get(body, "chat_template_kwargs");
   if (th && th->type != JSON_NULL && th->type != JSON_OBJECT)
     return osmos_fail(err, "thinking: an object (e.g. {\"type\": \"disabled\"})");
-  if (th && th->type == JSON_OBJECT)
-  {
-    const Json *tt = json_get(th, "type");
-    if (tt && tt->type != JSON_NULL && tt->type != JSON_STRING)
-      return osmos_fail(err, "thinking.type: a string");
-  }
+  const Json *tt = th && th->type == JSON_OBJECT ? json_get(th, "type") : NULL;
+  if (tt && tt->type != JSON_NULL && tt->type != JSON_STRING)
+    return osmos_fail(err, "thinking.type: a string");
   if (kw && kw->type != JSON_NULL && kw->type != JSON_OBJECT)
     return osmos_fail(err, "chat_template_kwargs: an object");
   const Json *eff = request_effort(body);
   const Json *et = json_get(kw, "enable_thinking");
+  if (et && et->type != JSON_TRUE && et->type != JSON_FALSE && et->type != JSON_NULL)
+    return osmos_fail(err, "chat_template_kwargs.enable_thinking: true or false");
   r->mode = CHAT_THINKING;
-  if ((et && et->type == JSON_FALSE) || (eff && eff->type == JSON_STRING && !strcmp(eff->s, "none")) ||
-      (th && json_str(th, "type") && !strcmp(json_str(th, "type"), "disabled")))
+  if ((et && et->type == JSON_FALSE) || (eff && eff->type == JSON_STRING && json_eq(eff->s, eff->len, "none")) ||
+      (tt && tt->type == JSON_STRING && json_eq(tt->s, tt->len, "disabled")))
     r->mode = CHAT_PLAIN;
   if (!d->has_format)
   {
@@ -225,7 +304,7 @@ bool request_read(const Json *body, const Dialect *d, bool fill_orphans, bool pr
     return osmos_fail(err, "osmos: an object (its fill_orphans)");
   if (os && os->type == JSON_OBJECT)
     for (size_t i = 0; i < os->n; i++)
-      if (strcmp(os->key[i], "fill_orphans"))
+      if (!json_eq(os->key[i], os->klen[i], "fill_orphans"))
         return osmos_fail(err, "osmos.%.64s: a key osmos does not take (fill_orphans)", os->key[i]);
   if (fo && fo->type != JSON_TRUE && fo->type != JSON_FALSE && fo->type != JSON_NULL)
     return osmos_fail(err, "osmos.fill_orphans: true or false");

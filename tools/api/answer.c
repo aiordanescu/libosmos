@@ -35,25 +35,48 @@ bool answer_take(Answer *s, const Tokenizer *t, int32_t id)
   return true;
 }
 
+static bool ensure_chunk_head(Answer *s)
+{
+  if (s->chunk_head.n)
+    return !s->chunk_head.oom;
+  json_puts(&s->chunk_head, "data: {\"id\": \"");
+  json_puts(&s->chunk_head, s->id);
+  json_puts(&s->chunk_head, "\", \"object\": \"chat.completion.chunk\"");
+  char t[64];
+  snprintf(t, sizeof t, ", \"created\": %lld, \"model\": ", s->created);
+  json_puts(&s->chunk_head, t);
+  json_dump_string(&s->chunk_head, s->model, strlen(s->model));
+  json_puts(&s->chunk_head, ", \"choices\": [{\"index\": 0, \"delta\": ");
+  return !s->chunk_head.oom;
+}
+
+void answer_free(Answer *s)
+{
+  free(s->text.p), free(s->shape.p), free(s->chunk_head.p), free(s->scratch.p);
+  s->text.p = s->shape.p = s->chunk_head.p = s->scratch.p = NULL;
+}
+
 /* a chunk: its delta (a JSON object's text), its finish_reason (NULL: null), more top-level fields (", ..." or "") */
 bool answer_chunk(Answer *s, const char *delta, const char *finish, const char *extra)
 {
   if (s->gone || !s->stream)
     return !s->gone;
-  JsonBuf b = {0};
-  json_puts(&b, "{\"id\": \""), json_puts(&b, s->id), json_puts(&b, "\", \"object\": \"chat.completion.chunk\"");
-  char t[64];
-  snprintf(t, sizeof t, ", \"created\": %lld, \"model\": ", s->created);
-  json_puts(&b, t), json_dump_string(&b, s->model, strlen(s->model));
-  json_puts(&b, ", \"choices\": [{\"index\": 0, \"delta\": "), json_puts(&b, delta);
-  json_puts(&b, ", \"finish_reason\": ");
+  if (!ensure_chunk_head(s))
+    return s->gone = s->oom = true, false;
+  s->scratch.n = 0;
+  s->scratch.oom = false;
+  json_put(&s->scratch, s->chunk_head.p, s->chunk_head.n);
+  json_puts(&s->scratch, delta);
+  json_puts(&s->scratch, ", \"finish_reason\": ");
   if (finish)
-    json_dump_string(&b, finish, strlen(finish));
+    json_dump_string(&s->scratch, finish, strlen(finish));
   else
-    json_puts(&b, "null");
-  json_puts(&b, "}]"), json_puts(&b, extra), json_puts(&b, "}");
-  s->gone = b.oom || !http_stream_event(s->fd, b.p, b.n);
-  free(b.p);
+    json_puts(&s->scratch, "null");
+  json_puts(&s->scratch, "}]"), json_puts(&s->scratch, extra), json_puts(&s->scratch, "}\n\n");
+  if (s->scratch.oom)
+    s->gone = s->oom = true;
+  else
+    s->gone = !http_stream_raw(s->fd, s->scratch.p, s->scratch.n);
   return !s->gone;
 }
 
@@ -62,23 +85,32 @@ static void delta(Answer *s, const char *p, size_t n)
   if (!n)
     return;
   s->begun = true;
-  JsonBuf b = {0};
-  json_puts(&b, s->phase == PHASE_REASONING ? "{\"reasoning_content\": " : "{\"content\": ");
-  json_dump_string(&b, p, n), json_puts(&b, "}");
-  if (b.oom)
+  if (s->gone || !s->stream)
+    return;
+  if (!ensure_chunk_head(s))
+  {
+    s->gone = s->oom = true;
+    return;
+  }
+  s->scratch.n = 0;
+  s->scratch.oom = false;
+  json_put(&s->scratch, s->chunk_head.p, s->chunk_head.n);
+  json_puts(&s->scratch, s->phase == PHASE_REASONING ? "{\"reasoning_content\": " : "{\"content\": ");
+  json_dump_string(&s->scratch, p, n);
+  json_puts(&s->scratch, "}, \"finish_reason\": null}]}\n\n");
+  if (s->scratch.oom)
     s->gone = s->oom = true;
   else
-    answer_chunk(s, b.p, NULL, "");
-  free(b.p);
+    s->gone = !http_stream_raw(s->fd, s->scratch.p, s->scratch.n);
 }
 
 /* the bytes at p's end that could still begin a marker, or end inside a character, and the whitespace before them
    (trims) */
-static size_t held(const char *p, size_t n, const char *const *marks, int nm, bool trims)
+static size_t held(const char *p, size_t n, const char *const *marks, const size_t *mlen, int nm, bool trims)
 {
   size_t keep = 0;
   for (int m = 0; m < nm; m++)
-    for (size_t k = strlen(marks[m]) - 1; k; k--)
+    for (size_t k = mlen[m] ? mlen[m] - 1 : 0; k; k--)
       if (k <= n && !memcmp(p + n - k, marks[m], k))
       {
         keep = k > keep ? k : keep;
@@ -126,28 +158,29 @@ void answer_advance(Answer *s)
     const size_t n = s->text.n - s->sent;
     const char *own = s->phase == PHASE_REASONING ? s->d->think_end : s->d->block_end ? s->d->block_end : s->d->calls_open;
     const char *marks[2 + DIALECT_REFUSED_MAX] = {own, s->d->eos}; /* the phase's own end first: it wins a tie */
+    size_t mlen[2 + DIALECT_REFUSED_MAX] = {strlen(own), strlen(s->d->eos)};
     int nm = 2;
     for (int k = 0; s->d->refused[k]; k++)
       if (strcmp(s->d->refused[k], marks[0]) && strcmp(s->d->refused[k], marks[1]))
-        marks[nm++] = s->d->refused[k];
+        marks[nm] = s->d->refused[k], mlen[nm] = strlen(marks[nm]), nm++;
     const char *at = NULL;
     int which = 0;
     for (int m = 0; m < nm; m++)
     {
-      const char *q = memmem(p, n, marks[m], strlen(marks[m]));
+      const char *q = memmem(p, n, marks[m], mlen[m]);
       if (q && (!at || q < at))
         at = q, which = m;
     }
     if (!at)
     {
-      const size_t out = n - held(p, n, marks, nm, s->d->trims);
+      const size_t out = n - held(p, n, marks, mlen, nm, s->d->trims);
       delta(s, said, out);
       s->sent += out;
       return;
     }
     size_t e = (size_t)(at - p);
     if (which >= 2) /* a refused text: what before it could still begin a marker never streams either */
-      e -= held(p, e, marks, nm, false);
+      e -= held(p, e, marks, mlen, nm, false);
     if (s->d->trims)
       e -= qchat_space_trail(p, e);
     delta(s, said, e);
@@ -169,18 +202,30 @@ void answer_flush(Answer *s)
     return;
   size_t n = s->text.n - s->sent;
   const size_t eos = strlen(s->d->eos);
-  if (n >= eos && !memcmp(s->text.p + s->text.n - eos, s->d->eos, eos))
+  if (n >= eos && !memcmp(s->shape.p + s->text.n - eos, s->d->eos, eos))
     n -= eos;
   if (s->phase == PHASE_DONE)
     s->phase = s->cut;
-  if (s->d->header) /* a block-shaped turn: the open block's rest, in its field (the loose message's) */
+  if (s->d->header) /* a block-shaped turn: every remaining thinking/text block, in its field (ichat_loose's) */
   {
-    if (!s->boundary)
+    const size_t end_n = strlen(s->d->block_end), limit = s->sent + n;
+    while (s->sent < limit)
     {
-      const char *e = memmem(s->shape.p + s->sent, n, s->d->block_end, strlen(s->d->block_end));
-      const size_t r = e ? (size_t)(e - (s->shape.p + s->sent)) : n;
+      if (s->boundary)
+      {
+        DialectField field;
+        const long h = s->d->header(s->shape.p + s->sent, limit - s->sent, &field);
+        if (h <= 0 || (field != DIALECT_REASONING && field != DIALECT_CONTENT))
+          break;
+        s->phase = field == DIALECT_REASONING ? PHASE_REASONING : PHASE_CONTENT;
+        s->sent += (size_t)h, s->boundary = false;
+      }
+      const char *e = memmem(s->shape.p + s->sent, limit - s->sent, s->d->block_end, end_n);
+      const size_t r = e ? (size_t)(e - (s->shape.p + s->sent)) : limit - s->sent;
       delta(s, s->text.p + s->sent, r);
-      s->sent += r;
+      s->sent += r + (e ? end_n : 0);
+      if (e)
+        s->boundary = true;
     }
     return;
   }

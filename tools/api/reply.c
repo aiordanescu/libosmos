@@ -47,9 +47,18 @@ static bool closed(int fd)
   return k == 0 || (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
 }
 
+static int64_t now_ms(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 /* the run's tokens since `seen` as text; false when the run is done (and all of it read) */
 bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
 {
+  if (!s->last_emit_ms)
+    s->last_emit_ms = now_ms();
   bool ping = false, pp_prog = false;
   char pp_via[16] = "none";
   unsigned pp_reused = 0, pp_done = 0, pp_total = 0;
@@ -70,14 +79,23 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
         break;
       }
     }
-    if (s->stream && !s->gone && ++s->idle * WAIT_MS > s->keepalive_ms)
+    int64_t wait_ms = WAIT_MS;
+    if (s->stream && !s->gone)
     {
-      ping = true; /* written below, the lock let go: a slow client never holds the engine's appends */
-      break;
+      const int64_t elapsed = now_ms() - s->last_emit_ms;
+      if (elapsed >= (int64_t)s->keepalive_ms)
+      {
+        ping = true; /* written below, the lock let go: a slow client never holds the engine's appends */
+        break;
+      }
+      const int64_t rem = (int64_t)s->keepalive_ms - elapsed;
+      if (rem < wait_ms)
+        wait_ms = rem > 0 ? rem : 1;
     }
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    t.tv_nsec += WAIT_MS * 1000000L;
+    t.tv_sec += wait_ms / 1000;
+    t.tv_nsec += (wait_ms % 1000) * 1000000L;
     t.tv_sec += t.tv_nsec / 1000000000L, t.tv_nsec %= 1000000000L;
     pthread_cond_timedwait(&r->cv, &r->mu, &t);
     if (*seen == r->n && !r->done && !s->gone && closed(s->fd))
@@ -96,32 +114,39 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
     *seen = to;
     return !done;
   }
-  int32_t *tok = to > from ? malloc((to - from) * sizeof *tok) : NULL;
+  int32_t stk[64];
+  const size_t count = to - from;
+  int32_t *tok = count == 0 ? NULL : count <= sizeof stk / sizeof *stk ? stk : malloc(count * sizeof *tok);
   if (tok)
-    memcpy(tok, r->tok + from, (to - from) * sizeof *tok);
-  const bool done = r->done && (tok || to == from);
+    memcpy(tok, r->tok + from, count * sizeof *tok);
+  const bool done = r->done && (tok || count == 0);
   pthread_mutex_unlock(&r->mu);
-  if (to > from)
-    s->idle = 0;
+  const int64_t now = (count || pp_prog || ping || (!done && !s->stream)) ? now_ms() : 0;
+  if (count)
+    s->last_emit_ms = now;
   if (pp_prog)
   {
     char msg[160];
     snprintf(msg, sizeof msg, "osmos-prefill via=%s reused=%u done=%u total=%u ms=%.0f", pp_via, pp_reused, pp_done,
              pp_total, pp_ms);
-    s->idle = 0, s->gone = s->gone || !http_stream_comment_text(s->fd, msg);
+    s->last_emit_ms = now, s->gone = s->gone || !http_stream_comment_text(s->fd, msg);
   }
   else if (ping)
-    s->idle = 0, s->gone = s->gone || !http_stream_comment(s->fd);
-  if (to > from && !tok)
+    s->last_emit_ms = now, s->gone = s->gone || !http_stream_comment(s->fd);
+  if (count && !tok)
     return s->gone = s->oom = true, false; /* out of memory: given up as a client gone */
-  for (size_t i = 0; i < to - from; i++)
+  for (size_t i = 0; i < count; i++)
     if (!answer_take(s, a->tok, tok[i]))
-      return free(tok), s->gone = s->oom = true, false; /* out of memory: given up as a client gone */
-  free(tok);
+      return (tok != stk ? free(tok) : (void)0), s->gone = s->oom = true, false; /* out of memory: given up */
+  if (tok != stk)
+    free(tok);
   *seen = to;
-  if (!done && !s->stream && !s->gone && closed(s->fd))
-    s->gone = true; /* a whole answer writes nothing until its end: its client's leaving looked for as tokens land too,
-                       not only in a pause */
+  if (!done && !s->stream && !s->gone && now - s->last_closed_ms >= 100)
+  {
+    s->last_closed_ms = now;
+    if (closed(s->fd))
+      s->gone = true; /* a whole answer writes nothing until its end: check client disconnect periodically */
+  }
   return !done;
 }
 
@@ -171,7 +196,7 @@ Json *reply_message(const Answer *s, const Request *rq, long long rid, bool *par
   size_t n = s->text.n;
   const char *eos_text = s->d->eos, *think_end = s->d->think_end;
   const size_t eos = strlen(eos_text);
-  if (n >= eos && !memcmp(p + n - eos, eos_text, eos))
+  if (n >= eos && !memcmp(sh + n - eos, eos_text, eos))
     n -= eos;
   const char *end = mode == CHAT_THINKING ? memmem(sh, n, think_end, strlen(think_end)) : NULL;
   size_t rn = mode != CHAT_THINKING ? 0 : end ? (size_t)(end - sh) : n;

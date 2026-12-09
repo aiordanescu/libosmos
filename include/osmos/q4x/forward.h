@@ -16,7 +16,7 @@
    the engine's), each a DeltaNet layer's S a slot */
 #define Q4X_MAX_BACK 8
 /* the MTP head's most drafts a round */
-#define Q4X_MTP_BLOCK 5
+#define Q4X_MTP_BLOCK 8
 /* the MTP head's draft scored over the vocabulary's first ids alone (BPE's order: the frequent first). a draft is a
    proposal: the answer's bits are the verify step's, whatever the drafts */
 #define Q4X_MTP_VOCAB 65536

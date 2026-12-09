@@ -60,13 +60,18 @@ typedef struct Conv
   /* the last user turn's point (GEN mark=, osmos-api's): where a turn after a new user message leaves this prompt,
      the template dropping the reasoning since */
   Point user;
+  OsmosSeq **read_seqs; /* reusable scratch array for read_piece (owned by Conv, freed in conv_destroy) */
+  uint32_t read_seqs_cap;
   char err[OSMOS_ERR];
 } Conv;
 
 
 double now_ms(void);
 void out(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void out_q(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void out_flush(void);
 bool ids_push(Ids *a, int32_t x);
+bool ids_push_n(Ids *a, const int32_t *src, uint32_t k);
 bool server_eos(const Server *sv, int32_t t);
 bool server_answer(Server *sv, const OsmosSampling *samp, const Ids *held, const int32_t *extra, uint32_t n, uint32_t row, int32_t *pick,
                    char err[OSMOS_ERR]);

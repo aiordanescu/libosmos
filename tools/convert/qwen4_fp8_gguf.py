@@ -52,7 +52,7 @@ from collections import defaultdict
 import numpy as np
 
 DEFAULT_REPO = "Qwen/Qwen4-35B-A3B-FP8"
-DEFAULT_REV = "4d35041fcd017a5608bd83bb65388757919d029c"
+DEFAULT_REV = "96ea0a8503cae69ab63ba4710bce595e50d2998e"
 MODEL_FILENAME = "Qwen4-35B-A3B-FP8.gguf"
 ENGRAM_FILENAME = "Qwen4-35B-A3B-engram-FP8.gguf_file"
 ENGRAM_TENSOR = "per_layer_token_embd.weight"

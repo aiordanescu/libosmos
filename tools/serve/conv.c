@@ -25,6 +25,16 @@ void out(const char *fmt, ...)
   fflush(stdout);
 }
 
+void out_q(const char *fmt, ...)
+{
+  va_list a;
+  va_start(a, fmt);
+  vprintf(fmt, a);
+  va_end(a);
+}
+
+void out_flush(void) { fflush(stdout); }
+
 bool ids_push(Ids *a, int32_t x)
 {
   if (a->n == a->cap)
@@ -36,6 +46,28 @@ bool ids_push(Ids *a, int32_t x)
     a->v = v, a->cap = cap;
   }
   a->v[a->n++] = x;
+  return true;
+}
+
+bool ids_push_n(Ids *a, const int32_t *src, uint32_t k)
+{
+  if (!k)
+    return true;
+  if (k > UINT32_MAX - a->n)
+    return false;
+  const uint32_t need = a->n + k;
+  if (need > a->cap)
+  {
+    uint32_t cap = a->cap ? a->cap : 4096;
+    while (cap < need)
+      cap = cap > UINT32_MAX / 2 ? need : cap * 2;
+    int32_t *v = realloc(a->v, (size_t)cap * sizeof *v);
+    if (!v)
+      return false;
+    a->v = v, a->cap = cap;
+  }
+  memcpy(a->v + a->n, src, (size_t)k * sizeof *src);
+  a->n = need;
   return true;
 }
 
@@ -71,7 +103,7 @@ bool conv_create(Conv *c, const Server *sv)
 void conv_destroy(Conv *c)
 {
   oseq_destroy(c->s);
-  free(c->held.v), free(c->prompt.buf), free(c->user.buf);
+  free(c->held.v), free(c->prompt.buf), free(c->user.buf), free(c->read_seqs);
   memset(c, 0, sizeof *c);
 }
 
@@ -137,14 +169,26 @@ static bool go_back(Conv *c, const Server *sv, Point *pt, bool *loaded)
    turn's earlier answer (decoded, not a prompt's bits) read again from there, never continued on, so a turn's
    answer is the bits of its prompt read whole. with no point (failed save or n==1): fail closed by falling back to
    user point or restarting so decoded-math state is never continued on */
-static bool back_to_prompt(Conv *c, const Server *sv)
+static bool back_to_prompt(Conv *c, const Server *sv, const char **via)
 {
+  *via = NULL;
   if (!osmos_reads_apart(sv->e) || c->held.n <= c->prompt_len)
     return true;
+  bool loaded = false;
   if (c->prompt.n)
-    return go_back(c, sv, &c->prompt, NULL);
+  {
+    const bool ok = go_back(c, sv, &c->prompt, &loaded);
+    if (ok && loaded)
+      *via = "prompt-point";
+    return ok;
+  }
   if (c->user.n && c->user.n <= c->prompt_len)
-    return go_back(c, sv, &c->user, NULL);
+  {
+    const bool ok = go_back(c, sv, &c->user, &loaded);
+    if (ok && loaded)
+      *via = "user-point";
+    return ok;
+  }
   return conv_restart(c, sv);
 }
 
@@ -271,7 +315,8 @@ uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t 
 
 bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
 {
-  if (!back_to_prompt(c, sv)) /* a decoded answer read again, never continued on */
+  const char *back_via = NULL;
+  if (!back_to_prompt(c, sv, &back_via)) /* a decoded answer read again, never continued on */
     return false;
   const uint32_t k = common(&c->held, p, n - 1);
   enum { LOC_NONE, LOC_HELD, LOC_ROLL, LOC_POINT } loc = LOC_NONE;
@@ -288,11 +333,12 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
       loc = LOC_POINT, local = pt->n;
   }
   uint32_t slot_len = 0;
-  const bool better_slot = sv->slots && slots_find(sv->slots, p, n - 1, local, &slot_len) >= 0;
+  const int64_t better_id = sv->slots ? slots_find(sv->slots, p, n - 1, local, &slot_len) : -1;
+  const bool better_slot = better_id >= 0;
   if (!better_slot && loc != LOC_NONE)
   {
     if (loc == LOC_HELD)
-      return c->via = "held", true;
+      return c->via = back_via ? back_via : "held", true;
     if (loc == LOC_ROLL && oseq_rollback(c->s, c->held.n - k))
     {
       c->via = "rollback";
@@ -314,7 +360,11 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
     }
   }
   const uint32_t prev_held = c->held.n, prev_prompt = c->prompt.n, prev_user = c->user.n;
+  if (sv->slots && better_id >= 0)
+    slots_pin(sv->slots, better_id);
   conv_set_aside(c, sv);
+  if (sv->slots)
+    slots_pin(sv->slots, -1);
   uint32_t len = 0;
   const int64_t id = sv->slots ? slots_find(sv->slots, p, n - 1, 0, &len) : -1;
   c->via = "none";
@@ -336,9 +386,8 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
     out("NOTE slots: a kept conversation of %u tokens not taken back (%s%s)\n", len, serr, c->err);
     return c->via = "none", conv_restart(c, sv);
   }
-  for (uint32_t i = 0; i < len; i++)
-    if (!ids_push(&c->held, p[i]))
-      return osmos_fail(c->err, "out of memory (a kept conversation's tokens)"), false;
+  if (!ids_push_n(&c->held, p, len))
+    return osmos_fail(c->err, "out of memory (a kept conversation's tokens)"), false;
   c->prompt_len = len;
   /* kept as its prompt's point left it (conv_set_aside): that point again, taken back - a turn taken back at exactly
      that point reads on with no stop past held.n, so without it its next turn would find nothing to go back to */
@@ -355,17 +404,19 @@ static bool read_piece(Conv *c, const Server *sv, const int32_t *p, uint32_t k, 
 {
   if (!k)
     return true;
-  OsmosSeq **seqs = calloc(k, sizeof *seqs);
-  if (!seqs)
-    return osmos_fail(c->err, "out of memory"), false;
-  for (uint32_t i = 0; i < k; i++)
-    seqs[i] = c->s;
-  const uint32_t at = c->held.n;
-  const bool ok = osmos_read(sv->e, seqs, p + at, k, c->err); /* a prompt's: its large steps' math at any size */
-  free(seqs);
-  for (uint32_t i = 0; ok && i < k; i++)
-    if (!ids_push(&c->held, p[at + i]))
+  if (k > c->read_seqs_cap)
+  {
+    OsmosSeq **ns = realloc(c->read_seqs, (size_t)k * sizeof *ns);
+    if (!ns)
       return osmos_fail(c->err, "out of memory"), false;
+    c->read_seqs = ns, c->read_seqs_cap = k;
+  }
+  for (uint32_t i = 0; i < k; i++)
+    c->read_seqs[i] = c->s;
+  const uint32_t at = c->held.n;
+  const bool ok = osmos_read(sv->e, c->read_seqs, p + at, k, c->err); /* a prompt's: its large steps' math at any size */
+  if (ok && !ids_push_n(&c->held, p + at, k))
+    return osmos_fail(c->err, "out of memory"), false;
   if (!ok)
     return false;
   c->prompt_len = c->held.n;

@@ -66,6 +66,7 @@
    --stats: the forward's read counters on stderr at exit (the reads it waited on, their time; the guess's).
    --serve: maya's, taken and ignored. maya's penalty and thinking keys are refused, named */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <float.h>
 #include <limits.h>
@@ -77,6 +78,7 @@
 
 #include "serve.h"
 #include "osmos/mem/kv_pool.h"
+#include "osmos/model/fnv.h"
 #include "osmos/run/fit.h"
 #include "osmos/model/gguf.h"
 #include "osmos/run/gpu.h"
@@ -228,25 +230,104 @@ static uint64_t hint_str(uint64_t h, const char *s)
   return hint_mix(h, s ? s : "", s ? strlen(s) + 1 : 1);
 }
 
-/* the sized build's hint's file (build.c): beside the model, named by build-affecting options alone (version, model
-   size/mtime, model/aux paths, lanes, and build OsmosOptions - never argv[0] or runtime-only flags like --eos or
-   --slot-*) */
+static int cmp_strp(const void *a, const void *b)
+{
+  return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* hash a file's full stat identity (size, dev, ino, mtime sec+nsec); for a directory, its sorted regular entries too */
+static uint64_t hint_path_stat(uint64_t h, const char *path)
+{
+  if (!path || !path[0])
+    return h;
+  h = fnv_file(path, h);
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode))
+    return h;
+  DIR *d = opendir(path);
+  if (!d)
+    return h;
+  char **names = NULL;
+  size_t n = 0, cap = 0;
+  for (struct dirent *de; (de = readdir(d));)
+  {
+    if (de->d_name[0] == '.')
+      continue;
+    if (n == cap)
+    {
+      const size_t nc = cap ? cap * 2 : 16;
+      char **p = realloc(names, nc * sizeof *p);
+      if (!p)
+        break;
+      names = p, cap = nc;
+    }
+    if (!(names[n] = strdup(de->d_name)))
+      break;
+    n++;
+  }
+  closedir(d);
+  if (n > 1)
+    qsort(names, n, sizeof *names, cmp_strp);
+  char sub[4096];
+  for (size_t i = 0; i < n; i++)
+  {
+    const int w = snprintf(sub, sizeof sub, "%s/%s", path, names[i]);
+    if (w > 0 && (size_t)w < sizeof sub)
+      h = fnv_file(sub, h);
+    free(names[i]);
+  }
+  free(names);
+  return h;
+}
+
+/* hash sibling shards (-00002-of-NNNNN.gguf .. -NNNNN-of-NNNNN.gguf) when model follows llama.cpp shard naming */
+static uint64_t hint_model_shards(uint64_t h, const char *first)
+{
+  h = hint_path_stat(h, first);
+  const char *tag = strstr(first, "-00001-of-");
+  if (!tag)
+    return h;
+  char *end = NULL;
+  const unsigned long total = strtoul(tag + 10, &end, 10);
+  if (!end || end == tag + 10 || total < 2 || total > 1000)
+    return h;
+  const size_t pre = (size_t)(tag - first);
+  const int digits = (int)(end - (tag + 10));
+  char sib[4096];
+  for (unsigned long i = 2; i <= total; i++)
+  {
+    const int w = snprintf(sib, sizeof sib, "%.*s-%05lu-of-%0*lu%s", (int)pre, first, i, digits, total, end);
+    if (w > 0 && (size_t)w < sizeof sib)
+      h = fnv_file(sib, h);
+  }
+  return h;
+}
+
+/* the sized build's hint's file (build.c): beside the model, named by build-affecting options alone (version, full
+   file metadata of all shards and aux files, model/aux paths, lanes, and build OsmosOptions - never argv[0] or
+   runtime-only flags like --eos or --slot-*) */
 static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOptions *o, int lanes)
 {
   struct stat st;
   if (stat(files->model, &st))
     return;
-  uint64_t h = 1469598103934665603ull;
-  char head[96];
-  snprintf(head, sizeof head, "%s %lld %lld", OSMOS_VERSION, (long long)st.st_size, (long long)st.st_mtime);
-  h = hint_str(h, head);
+  uint64_t h = FNV_SEED;
+  h = hint_str(h, OSMOS_VERSION);
+  h = hint_model_shards(h, files->model);
   h = hint_str(h, files->model);
   h = hint_str(h, files->table);
+  h = hint_path_stat(h, files->table);
   h = hint_str(h, files->overlay);
+  h = hint_path_stat(h, files->overlay);
   h = hint_str(h, files->lsa);
+  h = hint_path_stat(h, files->lsa);
   h = hint_str(h, o->picks);
+  h = hint_path_stat(h, o->picks);
   h = hint_str(h, o->drafter);
+  if (o->drafter && strcmp(o->drafter, "inline") != 0)
+    h = hint_path_stat(h, o->drafter);
   h = hint_str(h, o->npu);
+  h = hint_path_stat(h, o->npu);
   h = hint_str(h, o->rope_stages);
   uint32_t share_bits = 0;
   memcpy(&share_bits, &o->npu_share, sizeof share_bits);
@@ -262,7 +343,15 @@ static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOption
     uint32_t cd_bits = 0;
     memcpy(&cd_bits, &cd, sizeof cd_bits);
     const uint64_t recur_nums[] = {o->recur_passes, cd_bits, (uint64_t)cd_first};
-    h = hint_mix(hint_str(h, o->recur), recur_nums, sizeof recur_nums);
+    h = hint_mix(hint_path_stat(hint_str(h, o->recur), o->recur), recur_nums, sizeof recur_nums);
+    const size_t rl = strlen(o->recur);
+    if (rl > 12 && !strcmp(o->recur + rl - 12, ".safetensors"))
+    {
+      char sidecar[4096];
+      const int sw = snprintf(sidecar, sizeof sidecar, "%.*s.json", (int)(rl - 12), o->recur);
+      if (sw > 0 && (size_t)sw < sizeof sidecar)
+        h = fnv_file(sidecar, h);
+    }
     if (o->recur_prompt_split) /* (its own builds: a hint apart from the Uniform one's) */
     {
       const uint64_t split[] = {1};
@@ -270,8 +359,10 @@ static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOption
     }
   }
   const char *slash = strrchr(files->model, '/');
-  snprintf(sv->fit_hint, sizeof sv->fit_hint, "%.*s/.osmos-fit-%016llx", slash ? (int)(slash - files->model) : 1,
-           slash ? files->model : ".", (unsigned long long)h);
+  const int w = snprintf(sv->fit_hint, sizeof sv->fit_hint, "%.*s/.osmos-fit-%016llx",
+                         slash ? (int)(slash - files->model) : 1, slash ? files->model : ".", (unsigned long long)h);
+  if (w <= 0 || (size_t)w >= sizeof sv->fit_hint)
+    sv->fit_hint[0] = '\0';
 }
 
 int main(int argc, char **argv)
@@ -417,8 +508,13 @@ int main(int argc, char **argv)
   sv.draft_max = (uint32_t)draft_max;
   sv.draft_cum = (float)draft_cum;
   double budget = 0; /* 0: sized to this GPU (build.c) */
-  if (budget_arg && strcmp(budget_arg, "auto") && (!parse_num(budget_arg, 0, 0, 1e6, &budget) || !(budget > 0)))
-    return die("--budget takes a positive finite GiB or auto");
+  uint64_t budget_bytes = 0;
+  if (budget_arg && strcmp(budget_arg, "auto"))
+  {
+    if (!parse_num(budget_arg, 0, 0, 1e6, &budget) || !(budget > 0) ||
+        !(budget_bytes = (uint64_t)(budget * (double)(1ull << 30))))
+      return die("--budget takes a positive finite GiB (at least 1 byte) or auto");
+  }
   if (fill_arg && !fill_of(fill_arg, &sv.ram_kept))
     return die("--fill takes GiB of RAM to keep free, 0 or more");
   if (!fill_arg)
@@ -431,8 +527,13 @@ int main(int argc, char **argv)
   if (kv_tok_arg && !kv_tokens_parse(kv_tok_arg, &kv_tok))
     return die("--kv-tokens takes auto or a token count from 512 to 4294967295: N, Nk or Nm");
   double kv_gb = 0;
-  if (kv_gb_arg && (!parse_num(kv_gb_arg, 0, 0, 1e6, &kv_gb) || !(kv_gb > 0)))
-    return die("--kv-gb takes a positive number of GiB");
+  uint64_t kv_bytes = 0;
+  if (kv_gb_arg)
+  {
+    if (!parse_num(kv_gb_arg, 0, 0, 1e6, &kv_gb) || !(kv_gb > 0) ||
+        !(kv_bytes = (uint64_t)(kv_gb * (double)(1ull << 30))))
+      return die("--kv-gb takes a positive number of GiB (at least 1 byte)");
+  }
   if (kv_tok_arg && kv_gb_arg)
     return die("--kv-tokens and --kv-gb cannot both be given");
   if (!parse_eos(eos_arg ? eos_arg : "1", sv.eos, &sv.n_eos))
@@ -478,7 +579,7 @@ int main(int argc, char **argv)
   const uint32_t auto_kv = (uint64_t)sv.max_ctx >= min_auto ? sv.max_ctx : (uint32_t)min_auto;
   const OsmosOptions o = {.max_ctx = sv.max_ctx,
                           .max_tokens = sv.max_tokens,
-                          .budget = (uint64_t)(budget * (double)(1ull << 30)),
+                          .budget = budget_bytes,
                           .picks = picks,
                           .no_guess = no_guess,
                           .drafter = dspark,
@@ -491,8 +592,8 @@ int main(int argc, char **argv)
                           .profile = profile,
                           .rope_stages = rope_stages,
                           .no_int8 = no_int8,
-                          .kv_tokens = kv_gb > 0 ? 0u : (kv_tok ? kv_tok : auto_kv),
-                          .kv_bytes = kv_gb > 0 ? (uint64_t)(kv_gb * (double)(1ull << 30)) : 0u,
+                          .kv_tokens = kv_bytes ? 0u : (kv_tok ? kv_tok : auto_kv),
+                          .kv_bytes = kv_bytes,
                           .keep = keep == fx.experts ? 0u : keep,
                           .no_draft_depth = no_draft_depth,
                           .recur = recur,

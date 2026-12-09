@@ -18,67 +18,118 @@ static Json *copy(const Json *j, bool *oom)
 {
   if (!j)
     return NULL;
-  Json *c = calloc(1, sizeof *c);
+  size_t rem = SIZE_MAX;
+  Json *c = json_clone_within(j, &rem, NULL);
   if (!c)
-    return *oom = true, NULL;
-  *c = (Json){.type = j->type, .len = j->len, .f = j->f};
-  bool ok = !j->s || (c->s = malloc(j->len + 1));
-  if (ok && j->s)
-    memcpy(c->s, j->s, j->len + 1);
-  if (ok && j->n)
-    ok = (c->item = calloc(j->n, sizeof *c->item)) && (!j->key || ((c->key = calloc(j->n, sizeof *c->key)) &&
-                                                                  (c->klen = malloc(j->n * sizeof *c->klen))));
-  for (size_t i = 0; ok && i < j->n; c->n = ++i)
-  {
-    ok = (c->item[i] = copy(j->item[i], oom)) != NULL;
-    if (ok && j->key)
-      ok = (c->key[i] = malloc(j->klen[i] + 1)) != NULL;
-    if (ok && j->key)
-      memcpy(c->key[i], j->key[i], j->klen[i] + 1), c->klen[i] = j->klen[i];
-  }
-  if (!ok)
-    return json_free(c), *oom = true, NULL;
+    *oom = true;
   return c;
 }
 
-/* a part element's text string: bare JSON_STRING (Qwen4/LFM3/Hy4) or {"text": "..."} */
-static Json *part_str(Json *item)
+/* the string leaves a template joins from a content array element: bare JSON_STRING (Qwen4/LFM3/Hy4), {"text": ...},
+   or - output true, Hy4's tool message alone - its {"output": "..." | [...]} in the text's place. every other template
+   renders "text" whatever else a part holds, so each reading is defused (defuse_parts): the joined string defused must
+   be the one a template renders */
+static void collect_leaves(Json *item, bool output, JsonBuf *all, Json ***leaves, size_t *n, size_t *cap, bool *oom)
+{
+  if (!item || *oom)
+    return;
+  if (item->type == JSON_STRING)
+  {
+    if (*n == *cap)
+    {
+      const size_t nc = *cap ? *cap * 2 : 16;
+      Json **p = realloc(*leaves, nc * sizeof *p);
+      if (!p)
+      {
+        *oom = true;
+        return;
+      }
+      *leaves = p, *cap = nc;
+    }
+    (*leaves)[(*n)++] = item;
+    json_put(all, item->s, item->len);
+    return;
+  }
+  if (item->type == JSON_OBJECT)
+  {
+    Json *out = output ? (Json *)json_get(item, "output") : NULL;
+    if (out)
+    {
+      if (out->type == JSON_STRING)
+        collect_leaves(out, false, all, leaves, n, cap, oom);
+      else if (out->type == JSON_ARRAY)
+        for (size_t i = 0; i < out->n; i++)
+          collect_leaves(out->item[i], false, all, leaves, n, cap, oom);
+      return;
+    }
+    Json *txt = (Json *)json_get(item, "text");
+    if (txt && txt->type == JSON_STRING)
+      collect_leaves(txt, false, all, leaves, n, cap, oom);
+  }
+}
+
+static size_t count_leaves(const Json *item, bool output, bool join_str)
 {
   if (!item)
-    return NULL;
+    return 0;
   if (item->type == JSON_STRING)
-    return item;
-  Json *x = (Json *)json_get(item, "text");
-  return x && x->type == JSON_STRING ? x : NULL;
+    return join_str ? 1 : 0;
+  if (item->type == JSON_OBJECT)
+  {
+    const Json *out = output ? json_get(item, "output") : NULL;
+    if (out)
+    {
+      if (out->type == JSON_STRING)
+        return 1;
+      if (out->type == JSON_ARRAY)
+      {
+        size_t total = 0;
+        for (size_t i = 0; i < out->n; i++)
+          total += count_leaves(out->item[i], false, true);
+        return total;
+      }
+      return 0;
+    }
+    const Json *txt = json_get(item, "text");
+    return txt && txt->type == JSON_STRING ? 1 : 0;
+  }
+  return 0;
+}
+
+static bool has_output(const Json *arr)
+{
+  for (size_t i = 0; i < arr->n; i++)
+    if (arr->item[i]->type == JSON_OBJECT && json_get(arr->item[i], "output"))
+      return true;
+  return false;
 }
 
 /* an array's text parts' strings as one (a template joins them with nothing between), defused, the bytes written back:
    a special token's text cut across two parts is text too. fails closed via *oom */
-static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
+static size_t defuse_parts_as(Json *arr, bool output, const Tokenizer *t, bool *oom)
 {
   JsonBuf all = {0};
-  size_t parts = 0, changed = 0;
+  Json **leaves = NULL;
+  size_t parts = 0, cap = 0, changed = 0;
   for (size_t i = 0; i < arr->n; i++)
-  {
-    Json *x = part_str(arr->item[i]);
-    if (x)
-      json_put(&all, x->s, x->len), parts++;
-  }
-  if (all.oom)
-    return free(all.p), *oom = true, (size_t)0;
+    collect_leaves(arr->item[i], output, &all, &leaves, &parts, &cap, oom);
+  if (all.oom || *oom)
+    return free(all.p), free(leaves), *oom = true, (size_t)0;
   if (parts > 1)
   {
     changed = tokenizer_defuse(t, all.p, all.n);
     size_t at = 0;
-    for (size_t i = 0; i < arr->n; i++)
-    {
-      Json *x = part_str(arr->item[i]);
-      if (x)
-        memcpy(x->s, all.p + at, x->len), at += x->len;
-    }
+    for (size_t i = 0; i < parts; i++)
+      memcpy(leaves[i]->s, all.p + at, leaves[i]->len), at += leaves[i]->len;
   }
-  free(all.p);
+  free(all.p), free(leaves);
   return changed;
+}
+
+static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
+{
+  const size_t changed = defuse_parts_as(arr, false, t, oom);
+  return changed + (!*oom && has_output(arr) ? defuse_parts_as(arr, true, t, oom) : 0);
 }
 
 /* j's strings and keys defused in place (tokenizer_defuse), the bytes changed. a call's "arguments" as a JSON string
@@ -129,12 +180,11 @@ static bool needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool j
     return tokenizer_has_special(t, j->s, j->len);
   if (j->type == JSON_ARRAY)
   {
-    size_t parts = 0;
+    size_t parts = 0, as_output = 0;
     for (size_t i = 0; i < j->n; i++)
     {
-      const Json *it = j->item[i];
-      const Json *x = it && it->type == JSON_STRING ? (join_str ? it : NULL) : json_get(it, "text");
-      if (x && x->type == JSON_STRING && ++parts > 1)
+      parts += count_leaves(j->item[i], false, join_str), as_output += count_leaves(j->item[i], true, join_str);
+      if (parts > 1 || as_output > 1)
         return true;
     }
   }
@@ -148,7 +198,8 @@ static bool needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool j
     const bool child_call =
         j->type == JSON_ARRAY ? in_call : (j->key && (!strcmp(j->key[i], "tool_calls") || (in_call && !strcmp(j->key[i], "function"))));
     const bool child_join =
-        j->key && (!strcmp(j->key[i], "content") || !strcmp(j->key[i], "reasoning_content") || !strcmp(j->key[i], "reasoning"));
+        j->key && (!strcmp(j->key[i], "content") || !strcmp(j->key[i], "output") ||
+                   !strcmp(j->key[i], "reasoning_content") || !strcmp(j->key[i], "reasoning"));
     if (needs_defuse(v, t, child_call, child_join))
       return true;
   }
@@ -200,29 +251,32 @@ static int32_t *prompt_ids(Api *a, const Request *rq, size_t *n, char err[OSMOS_
 
 /* where a turn after a new user message leaves this prompt, when the template then drops its latest reasoning
    (Dialect.drops): the tokens this prompt shares with its next turn rendered (one more user message) - a point
-   osmos-serve keeps (GEN mark=). 0: none, or no shorter than the prompt's own point (n - 1) */
+   osmos-serve keeps (GEN mark=). 0: none, or no shorter than the prompt's own point (n - 1).
+   borrows rq->messages' children via a shallow array wrapper (SCOPE.md: caller owns children, never freed here) */
 static unsigned next_mark(Api *a, const Request *rq, const int32_t *ids, size_t n)
 {
-  if (!a->d->drops || !a->d->drops(rq))
+  if (!a->d->drops || !a->d->drops(rq) || !rq->messages || rq->messages->type != JSON_ARRAY)
     return 0;
-  JsonBuf b = {0};
-  json_dump(&b, rq->messages);
-  char jerr[OSMOS_ERR] = "", err[OSMOS_ERR] = "";
-  Json *next = NULL;
-  if (!b.oom && b.n > 1 && b.p[b.n - 1] == ']')
-  {
-    b.n--;
-    json_puts(&b, ", {\"role\": \"user\", \"content\": \"next\"}]");
-    next = b.oom ? NULL : json_parse_within(b.p, b.n, API_TREE_MAX, NULL, jerr);
-  }
-  free(b.p);
-  if (!next)
+  const size_t mn = rq->messages->n;
+  Json **items = malloc((mn + 1) * sizeof *items);
+  if (!items)
     return 0;
+  if (mn)
+    memcpy(items, rq->messages->item, mn * sizeof *items);
+  Json role_v = {.type = JSON_STRING, .s = (char *)"user", .len = 4};
+  Json cont_v = {.type = JSON_STRING, .s = (char *)"next", .len = 4};
+  char *keys[2] = {(char *)"role", (char *)"content"};
+  size_t klens[2] = {4, 7};
+  Json *vals[2] = {&role_v, &cont_v};
+  Json user_msg = {.type = JSON_OBJECT, .n = 2, .key = keys, .klen = klens, .item = vals};
+  items[mn] = &user_msg;
+  Json next = {.type = JSON_ARRAY, .n = mn + 1, .item = items};
   Request nx = *rq;
-  nx.messages = next, nx.branch = NULL;
+  nx.messages = &next, nx.branch = NULL;
+  char err[OSMOS_ERR] = "";
   size_t m = 0;
   int32_t *nid = prompt_ids(a, &nx, &m, err);
-  json_free(next);
+  free(items);
   size_t k = 0;
   while (nid && k < m && k < n && nid[k] == ids[k])
     k++;
@@ -288,7 +342,8 @@ void api_chat(Api *a, Http *h)
     return;
   }
   Request rq;
-  const bool ok = request_read(body, a->d, a->fill_orphans, a->preserve_thinking, a->temperature, a->top_p, a->top_k, &rq, err);
+  const bool ok = request_read(body, a->d, a->fill_orphans, a->preserve_thinking, a->temperature, a->top_p, a->top_k, &a->ignore, &rq,
+                               err);
   json_free(body);
   if (!ok)
   {
@@ -313,12 +368,13 @@ void api_chat(Api *a, Http *h)
         snprintf(err, sizeof err, "the prompt is %zu tokens: the context is %u", n, ctx);
       free(ids), ids = NULL, over = true;
     }
-    else if (rq.max_tokens && n + rq.max_tokens > lim)
-      rq.max_tokens = (unsigned)(lim - n); /* past the limit: as many as it leaves (finish "length") */
+    else if ((rq.max_tokens && n + rq.max_tokens > lim) || (!rq.max_tokens && kvt && kvt < ctx))
+      rq.max_tokens = (unsigned)(lim - n); /* past the limit (or unbounded under a smaller KV pool): finish "length" */
   }
   const Sampling samp = {rq.temperature, rq.top_p, rq.seed, rq.top_k};
-  const uint64_t phash = ids && rq.loop.has_assistant ? prompt_hash_ids(ids, n, &samp) : 0;
   Run *r = ids ? engine_run(&a->engine, ids, n, rq.max_tokens, next_mark(a, &rq, ids, n), &samp, err) : NULL;
+  /* hash prompt after dispatching GEN so prefill starts immediately in osmos-serve while we record loop state */
+  const uint64_t phash = r && rq.loop.has_assistant ? prompt_hash_ids(ids, n, &samp) : 0;
   if (ids && !r)
   {
     if (!strcmp(err, "out of memory"))
@@ -423,7 +479,7 @@ void api_chat(Api *a, Http *h)
       reply_whole(&s, r, m, n);
     json_free(m);
   }
-  free(s.text.p), free(s.shape.p);
+  answer_free(&s);
   request_free(&rq);
   engine_release(&a->engine, r);
 }

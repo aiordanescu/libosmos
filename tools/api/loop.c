@@ -100,27 +100,18 @@ static void assistant_text(const Json *m, JsonBuf *b)
     }
 }
 
-/* a turn's parts the text run compares: its normalized text, its calls' identities and their results (each in order;
-   empty for a turn without calls, a missing result marked) */
-typedef struct TextTurn
+static void turn_calls_results(const Json *ms, size_t i, JsonBuf *calls, JsonBuf *results)
 {
-  JsonBuf text, calls, results;
-} TextTurn;
-
-static void text_turn(const Json *ms, size_t i, TextTurn *t)
-{
-  *t = (TextTurn){{0}, {0}, {0}};
-  assistant_text(ms->item[i], &t->text);
   const Json *c = calls_of(ms->item[i]);
   for (size_t q = 0; c && q < c->n; q++)
   {
-    json_put(&t->calls, "\x1f", 1), identity(c->item[q], &t->calls);
+    json_put(calls, "\x1f", 1), identity(c->item[q], calls);
     const Json *r = result_of(ms, i, q);
-    json_put(&t->results, "\x1f", 1);
+    json_put(results, "\x1f", 1);
     if (r)
-      json_dump_with(&t->results, r, kCanon);
+      json_dump_with(results, r, kCanon);
     else
-      json_put(&t->results, "\x1d", 1);
+      json_put(results, "\x1d", 1);
   }
 }
 
@@ -128,82 +119,108 @@ static bool buf_same(const JsonBuf *a, const JsonBuf *b)
 {
   return !a->oom && !b->oom && a->n == b->n && (!a->n || !memcmp(a->p, b->p, a->n));
 }
-static bool turn_oom(const TextTurn *t) { return t->text.oom || t->calls.oom || t->results.oom; }
-static void turn_free(TextTurn *t) { free(t->text.p), free(t->calls.p), free(t->results.p); }
 
 /* consecutive trailing assistant turns with identical normalized non-empty content and, for turns with calls, the
    same calls or the same results: the same words before the same failure with new arguments (#47: a write timing out
    each time) is a loop; the same preamble before calls that each return something new ("Let me check.") is progress */
 static unsigned assistant_text_run(const Json *ms)
 {
-  TextTurn want = {{0}, {0}, {0}};
+  JsonBuf want_text = {0}, want_calls = {0}, want_results = {0};
+  size_t want_i = 0;
+  bool want_has_cr = false;
   unsigned run = 0;
   for (size_t i = ms->n; i-- > 0;)
   {
     if (!is_role(ms->item[i], "assistant"))
       continue;
-    TextTurn cur;
-    text_turn(ms, i, &cur);
+    JsonBuf cur_text = {0};
+    assistant_text(ms->item[i], &cur_text);
     if (!run)
     {
-      if (!cur.text.n || turn_oom(&cur))
+      if (!cur_text.n || cur_text.oom)
       {
-        turn_free(&cur);
+        free(cur_text.p);
         break;
       }
-      want = cur, run = 1;
+      want_text = cur_text, want_i = i, run = 1;
       continue;
     }
-    const bool same = !turn_oom(&cur) && buf_same(&cur.text, &want.text) &&
-                      (buf_same(&cur.calls, &want.calls) || buf_same(&cur.results, &want.results));
-    turn_free(&cur);
+    const bool text_same = buf_same(&cur_text, &want_text);
+    free(cur_text.p);
+    if (!text_same)
+      break;
+    if (!want_has_cr)
+      turn_calls_results(ms, want_i, &want_calls, &want_results), want_has_cr = true;
+    JsonBuf cur_calls = {0}, cur_results = {0};
+    turn_calls_results(ms, i, &cur_calls, &cur_results);
+    const bool same = !want_calls.oom && !want_results.oom && !cur_calls.oom && !cur_results.oom &&
+                      (buf_same(&cur_calls, &want_calls) || buf_same(&cur_results, &want_results));
+    free(cur_calls.p), free(cur_results.p);
     if (same)
       run++;
     else
       break;
   }
-  turn_free(&want);
+  free(want_text.p), free(want_calls.p), free(want_results.p);
   return run;
+}
+
+static bool dump_turn_results(const Json *ms, size_t i, const Json *c, JsonBuf *out)
+{
+  bool all_res = true;
+  for (size_t q = 0; q < c->n; q++)
+  {
+    const Json *r = result_of(ms, i, q);
+    if (r)
+      json_dump_with(out, r, kCanon);
+    else
+      all_res = false;
+    json_put(out, "\x1e", 1);
+  }
+  return all_res;
 }
 
 /* whole-turn multi-call batch repeat run: each tool-calling assistant turn's (calls[], results[]) compared as a unit */
 static unsigned unchanged_turn_run(const Json *ms)
 {
-  JsonBuf want = {0};
+  JsonBuf want_calls = {0}, want_res = {0};
+  const Json *want_c = NULL;
+  size_t want_i = 0;
+  bool want_res_ready = false, want_has_res = false;
   unsigned run = 0;
-  bool want_has_res = false;
   for (size_t i = ms->n; i-- > 0;)
   {
     const Json *c = calls_of(ms->item[i]);
     if (!c)
       continue;
-    JsonBuf cur = {0};
-    bool all_res = true;
+    if (run && c->n != want_c->n)
+      break;
+    JsonBuf cur_calls = {0};
     for (size_t q = 0; q < c->n; q++)
-    {
-      identity(c->item[q], &cur);
-      json_put(&cur, "\x1f", 1);
-      const Json *r = result_of(ms, i, q);
-      if (r)
-        json_dump_with(&cur, r, kCanon);
-      else
-        all_res = false;
-      json_put(&cur, "\x1e", 1);
-    }
+      identity(c->item[q], &cur_calls), json_put(&cur_calls, "\x1f", 1);
     if (!run)
     {
-      want = cur, want_has_res = all_res, run = 1;
+      want_calls = cur_calls, want_c = c, want_i = i, run = 1;
       continue;
     }
-    const bool same = want_has_res && all_res && !cur.oom && !want.oom && cur.n == want.n &&
-                      !memcmp(cur.p, want.p, cur.n);
-    free(cur.p);
+    const bool calls_same = buf_same(&cur_calls, &want_calls);
+    free(cur_calls.p);
+    if (!calls_same)
+      break;
+    if (!want_res_ready)
+      want_has_res = dump_turn_results(ms, want_i, want_c, &want_res), want_res_ready = true;
+    if (!want_has_res || want_res.oom)
+      break;
+    JsonBuf cur_res = {0};
+    const bool all_res = dump_turn_results(ms, i, c, &cur_res);
+    const bool same = all_res && buf_same(&cur_res, &want_res);
+    free(cur_res.p);
     if (same)
       run++;
     else
       break;
   }
-  free(want.p);
+  free(want_calls.p), free(want_res.p);
   return run;
 }
 
@@ -211,7 +228,9 @@ static unsigned unchanged_turn_run(const Json *ms)
    identity and its result the same as the one after it had */
 static unsigned unchanged_run(const Json *ms)
 {
-  JsonBuf want = {0}, wres = {0}; /* the last call's identity and result */
+  JsonBuf want = {0}, wres = {0}; /* the last call's identity and lazily dumped result */
+  const Json *want_r = NULL;
+  bool wres_ready = false;
   unsigned run = 0;
   bool done = false;
   for (size_t i = ms->n; !done && i-- > 0;)
@@ -219,18 +238,36 @@ static unsigned unchanged_run(const Json *ms)
     const Json *c = calls_of(ms->item[i]);
     for (size_t j = c ? c->n : 0; !done && j-- > 0;)
     {
-      JsonBuf id = {0}, res = {0};
+      JsonBuf id = {0};
       identity(c->item[j], &id);
-      const Json *r = result_of(ms, i, j);
-      if (r)
-        json_dump_with(&res, r, kCanon);
       if (!run)
       {
-        want = id, wres = res, run = 1;
+        want = id, want_r = result_of(ms, i, j), run = 1;
         continue;
       }
-      const bool same = r && buf_same(&id, &want) && buf_same(&res, &wres);
-      free(id.p), free(res.p);
+      const bool id_same = buf_same(&id, &want);
+      free(id.p);
+      if (!id_same)
+      {
+        done = true;
+        break;
+      }
+      if (!wres_ready)
+      {
+        if (want_r)
+          json_dump_with(&wres, want_r, kCanon);
+        wres_ready = true;
+      }
+      const Json *r = result_of(ms, i, j);
+      if (!r || !want_r || wres.oom)
+      {
+        done = true;
+        break;
+      }
+      JsonBuf res = {0};
+      json_dump_with(&res, r, kCanon);
+      const bool same = buf_same(&res, &wres);
+      free(res.p);
       if (same)
         run++;
       else
@@ -313,7 +350,7 @@ void loop_read(const Json *ms, Loop *l)
       for (size_t q = 0; q < c->n && q < 256; q++)
       {
         const char *cid = json_str(c->item[q], "id");
-        if (!answered[q] && (!rid || !cid ? !rid : !strcmp(rid, cid))) /* no ids: results take calls in order */
+        if (!answered[q] && (!rid || !cid ? true : !strcmp(rid, cid))) /* no ids: results take calls in order */
         {
           answered[q] = found = true;
           break;
@@ -365,7 +402,7 @@ bool loop_fill(const Json *body, JsonBuf *out)
         for (size_t q = 0; q < c->n && q < 256; q++)
         {
           const char *cid = json_str(c->item[q], "id");
-          if (!used[q] && (!rid || !cid ? !rid : !strcmp(rid, cid)))
+          if (!used[q] && (!rid || !cid ? true : !strcmp(rid, cid)))
           {
             used[q] = true;
             break;
