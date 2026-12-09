@@ -17,6 +17,7 @@
 #include "osmos/vision/vision.h"
 
 #define IMAGE_BYTES_MAX (512ull << 20) /* an image file's bytes at most (osmos-api's own cap is its request body's) */
+#define IMAGE_PIXELS_MAX (1ull << 26)   /* an image's own pixels at most (osmos-api's API_IMAGE_PIXELS): 8192 x 8192 */
 
 typedef struct Encoder
 {
@@ -110,8 +111,7 @@ bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint6
     return osmos_fail(err, "out of memory");
   /* tokens merged rows at most: smart_resize's max_pixels (a merged row is merge x merge patches of patch^2 pixels:
      32 x 32 on qwen3vl) - a larger image resized down to it, as Qwen's processor does with its max_pixels */
-  const OsmosVisionOpts o = {mmproj, OSMOS_VISION_QWEN_MIN_PIXELS, (uint64_t)tokens * 1024u,
-                             OSMOS_VISION_QWEN_MAX_PIXELS};
+  const OsmosVisionOpts o = {mmproj, OSMOS_VISION_QWEN_MIN_PIXELS, (uint64_t)tokens * 1024u, IMAGE_PIXELS_MAX};
   if (!(c->ledger = ledger_create(ram_kept, err)) || !(c->v = osmos_vision_create(&o, c->ledger, err)))
   {
     ledger_destroy(c->ledger), free(c);

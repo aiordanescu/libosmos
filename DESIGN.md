@@ -9448,8 +9448,8 @@ continuation span.
 
 **osmos-api**: osmos.json's `vision` (`rows`, caps `max_images`, `max_bytes`, `max_pixels`; `fetch_urls` false only)
 starts osmos-serve with the source. each `image_url` in a user message: a `data:` URL, strict base64, image/png or
-image/jpeg whose bytes say the same, width x height from its header within the cap (Qwen3-VL's processor's 16,777,216
-pixels by default), named by its bytes' 64-bit FNV-1a; written to a 0700 directory of the server's own for the IMG,
+image/jpeg whose bytes say the same, width x height from its header within the cap (67,108,864 pixels by default:
+8192 x 8192; first Qwen3-VL's processor's 16,777,216 - its resize bound, which refused an 18 MP photo end to end), named by its bytes' 64-bit FNV-1a; written to a 0700 directory of the server's own for the IMG,
 removed once answered. the dialects render the template's placeholder (`<|vision_start|><|image_pad|><|vision_end|>`,
 `chat_qwen.c` and `chat_qwen4.c` byte for byte with their references: the fixtures regenerated with image cases), the
 API repeats each image's one pad to its rows and sends `img=`. refused by name, the engine never asked: an image on a
@@ -9606,6 +9606,10 @@ PR 2 stacked on PR 1: the encoder above is the `ImageSource` PR 1 left as its se
 - **the installer:** `--vision` lays the pack's projector out beside its shards and names it in osmos.json
   (`vision.mmproj`); `packs.json`'s `mmproj` on the four Qwen packs (Qwen4-35B-A3B q4 and fp8, Qwen3.8-Flash-Next
   iq3_xxs and q4_k_xl), the pins PR 2 added. a pack without one refuses `--vision` by name.
+- **an image's own size:** osmos-api's default cap on an image's pixels is 8192 x 8192 (67,108,864; 192 MiB of RGB
+  decoded), and the encoder's the same. PR 1 had set it to Qwen's `longest_edge` (16,777,216), but that is the size
+  smart_resize resizes to, not a size the processor refuses: end to end, an 18 MP camera photo (5184 x 3456) was
+  refused where llama.cpp resized it. now it is resized to the token cap like any other.
 - **the ledger with the encoder loaded** (`test_engine_ledger_gpu`, the Flash-Next vision pack): the encoder made
   first on its own ledger, then the build; HIP's bytes are the two ledgers' at every step, a real picture encoded and its
   rows read at the pads, and everything given back.

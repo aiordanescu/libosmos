@@ -1942,7 +1942,7 @@ class QwenVision(Served, unittest.TestCase):
         self.refused([image_part(data_url(b"GIF89a" + b"\0" * 20, "image/gif"))], "image/png or image/jpeg")
         self.refused([image_part(data_url(b"GIF89a" + b"\0" * 20))], "not the png")
         self.refused([image_part(data_url(jpeg(8, 8)))], "not the png")
-        self.refused([image_part(data_url(png(5000, 5000)))], "past 16777216")
+        self.refused([image_part(data_url(png(9000, 8000)))], "past 67108864")
         self.refused([image_part(data_url(png(0, 8)))], "no pixels")
         self.refused([image_part(data_url(png(8, 8, b"x" * 5000)))], "past 4096 bytes")
         self.refused([{"type": "image_url"}], "without a URL")
@@ -1980,7 +1980,7 @@ class QwenVisionEncoder(QwenVision):
         self.assertNotIn("--vision-rows", argv)
         got = json.loads(self.get("/v1/models")[1])["data"][0]
         self.assertEqual(got["architecture"], {"input_modalities": ["text", "image"], "output_modalities": ["text"]})
-        self.assertEqual(got["osmos"]["vision"], {"max_images": 64, "max_pixels": 16777216, "tokens": 256})
+        self.assertEqual(got["osmos"]["vision"], {"max_images": 64, "max_pixels": 67108864, "tokens": 256})
 
 
 class VisionConfig(unittest.TestCase):
