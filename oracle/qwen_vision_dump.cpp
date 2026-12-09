@@ -51,13 +51,22 @@ int main(int argc, char** argv) {
   std::vector<std::string> images;
   std::string prompt;
   {
-    std::ifstream f(argv[3]);
-    std::string line;
-    bool in_prompt = false;
-    while (std::getline(f, line)) {
-      if (in_prompt) prompt += (prompt.empty() ? "" : "\n") + line;
-      else if (line.rfind("image ", 0) == 0) images.push_back(line.substr(6));
-      else if (line == "prompt") in_prompt = true;
+    // the prompt: the file after its "prompt" line, verbatim - its last newlines kept (a line-by-line join dropped
+    // the final one: "</think>\n\n" read as "</think>\n", the first answer token's row then off the template's)
+    std::ifstream f(argv[3], std::ios::binary);
+    std::stringstream all;
+    all << f.rdbuf();
+    const std::string s = all.str();
+    size_t at = 0;
+    while (at < s.size()) {
+      const size_t nl = s.find('\n', at);
+      const std::string line = s.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+      at = nl == std::string::npos ? s.size() : nl + 1;
+      if (line == "prompt") {
+        prompt = s.substr(at);
+        break;
+      }
+      if (line.rfind("image ", 0) == 0) images.push_back(line.substr(6));
     }
     if (prompt.empty()) die("no prompt in the case file");
   }
