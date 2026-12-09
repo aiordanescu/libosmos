@@ -137,14 +137,26 @@ static bool go_back(Conv *c, const Server *sv, Point *pt, bool *loaded)
    turn's earlier answer (decoded, not a prompt's bits) read again from there, never continued on, so a turn's
    answer is the bits of its prompt read whole. with no point (failed save or n==1): fail closed by falling back to
    user point or restarting so decoded-math state is never continued on */
-static bool back_to_prompt(Conv *c, const Server *sv)
+static bool back_to_prompt(Conv *c, const Server *sv, const char **via)
 {
+  *via = NULL;
   if (!osmos_reads_apart(sv->e) || c->held.n <= c->prompt_len)
     return true;
+  bool loaded = false;
   if (c->prompt.n)
-    return go_back(c, sv, &c->prompt, NULL);
+  {
+    const bool ok = go_back(c, sv, &c->prompt, &loaded);
+    if (ok && loaded)
+      *via = "prompt-point";
+    return ok;
+  }
   if (c->user.n && c->user.n <= c->prompt_len)
-    return go_back(c, sv, &c->user, NULL);
+  {
+    const bool ok = go_back(c, sv, &c->user, &loaded);
+    if (ok && loaded)
+      *via = "user-point";
+    return ok;
+  }
   return conv_restart(c, sv);
 }
 
@@ -271,7 +283,8 @@ uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t 
 
 bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
 {
-  if (!back_to_prompt(c, sv)) /* a decoded answer read again, never continued on */
+  const char *back_via = NULL;
+  if (!back_to_prompt(c, sv, &back_via)) /* a decoded answer read again, never continued on */
     return false;
   const uint32_t k = common(&c->held, p, n - 1);
   enum { LOC_NONE, LOC_HELD, LOC_ROLL, LOC_POINT } loc = LOC_NONE;
@@ -288,11 +301,12 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
       loc = LOC_POINT, local = pt->n;
   }
   uint32_t slot_len = 0;
-  const bool better_slot = sv->slots && slots_find(sv->slots, p, n - 1, local, &slot_len) >= 0;
+  const int64_t better_id = sv->slots ? slots_find(sv->slots, p, n - 1, local, &slot_len) : -1;
+  const bool better_slot = better_id >= 0;
   if (!better_slot && loc != LOC_NONE)
   {
     if (loc == LOC_HELD)
-      return c->via = "held", true;
+      return c->via = back_via ? back_via : "held", true;
     if (loc == LOC_ROLL && oseq_rollback(c->s, c->held.n - k))
     {
       c->via = "rollback";
@@ -314,7 +328,11 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
     }
   }
   const uint32_t prev_held = c->held.n, prev_prompt = c->prompt.n, prev_user = c->user.n;
+  if (sv->slots && better_id >= 0)
+    slots_pin(sv->slots, better_id);
   conv_set_aside(c, sv);
+  if (sv->slots)
+    slots_pin(sv->slots, -1);
   uint32_t len = 0;
   const int64_t id = sv->slots ? slots_find(sv->slots, p, n - 1, 0, &len) : -1;
   c->via = "none";

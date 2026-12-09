@@ -199,6 +199,9 @@ static void *reader(void *arg)
 {
   Engine *e = arg;
   FILE *f = fdopen(e->out_fd, "r");
+  if (!f && e->out_fd >= 0)
+    close(e->out_fd);
+  e->out_fd = -1;
   char *l = NULL;
   size_t cap = 0;
   ssize_t n;
@@ -249,13 +252,23 @@ bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR])
   if (e->pid == 0)
   {
     prctl(PR_SET_PDEATHSIG, SIGTERM); /* this server gone (rig's stop): the engine with it */
-    dup2(in[0], STDIN_FILENO), dup2(out[1], STDOUT_FILENO);
+    if (out[1] == STDIN_FILENO)
+    {
+      const int moved = fcntl(out[1], F_DUPFD_CLOEXEC, 3);
+      if (moved < 0)
+        _exit(127);
+      out[1] = moved;
+    }
+    if (in[0] == STDIN_FILENO ? fcntl(STDIN_FILENO, F_SETFD, 0) < 0 : dup2(in[0], STDIN_FILENO) < 0)
+      _exit(127);
+    if (out[1] == STDOUT_FILENO ? fcntl(STDOUT_FILENO, F_SETFD, 0) < 0 : dup2(out[1], STDOUT_FILENO) < 0)
+      _exit(127);
     execv(argv[0], argv);
     fprintf(stderr, "osmos-api: %s: %s\n", argv[0], strerror(errno));
     _exit(127);
   }
   close(in[0]), close(out[1]);
-  e->in_fd = in[1], e->out_fd = out[0];
+  e->in_fd = in[1], e->out_fd = out[0], e->reader_started = false;
   signal(SIGPIPE, SIG_IGN); /* a write to a closed connection or a dead child: an error, not the end */
   if (pthread_create(&e->reader, NULL, reader, e))
   {
@@ -267,6 +280,7 @@ bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR])
     pthread_mutex_destroy(&e->mu), pthread_mutex_destroy(&e->wmu), pthread_cond_destroy(&e->ready_cv);
     return osmos_fail(err, "the engine's reader did not start"), false;
   }
+  e->reader_started = true;
   return true;
 }
 
@@ -425,13 +439,8 @@ bool engine_quit(Engine *e, int wait_s)
   pthread_mutex_lock(&e->mu);
   const bool ready = e->ready, dead = e->dead;
   pthread_mutex_unlock(&e->mu);
-  if (dead)
-  {
-    (void)waitpid(e->pid, NULL, WNOHANG);
-    return true;
-  }
   pthread_mutex_lock(&e->wmu);
-  if (ready && e->in_fd >= 0)
+  if (ready && !dead && e->in_fd >= 0)
   {
     const char q[] = "QUIT\n";
     for (size_t at = 0; at < 5;)
@@ -448,18 +457,37 @@ bool engine_quit(Engine *e, int wait_s)
   if (e->in_fd >= 0)
     close(e->in_fd), e->in_fd = -1; /* its stdin's end: a QUIT too, should the line not have gone */
   pthread_mutex_unlock(&e->wmu);
-  if (!ready)
+  if (!ready && !dead && e->pid > 0)
     kill(e->pid, SIGTERM);
-  const int limit = ready ? wait_s * 10 : 30;
-  for (int i = 0; i < limit; i++)
+  bool clean = true;
+  if (e->pid > 0)
   {
-    int st;
-    if (waitpid(e->pid, &st, WNOHANG) == e->pid)
-      return true;
-    usleep(100 * 1000);
+    const int limit = dead ? 30 : ready ? wait_s * 10 : 30;
+    bool reaped = false;
+    for (int i = 0; i < limit; i++)
+    {
+      int st;
+      const pid_t w = waitpid(e->pid, &st, WNOHANG);
+      if (w == e->pid || (w < 0 && errno == ECHILD))
+      {
+        reaped = true;
+        break;
+      }
+      usleep(100 * 1000);
+    }
+    if (!reaped)
+    {
+      kill(e->pid, SIGKILL);
+      while (waitpid(e->pid, NULL, 0) < 0 && errno == EINTR)
+        ;
+      clean = false;
+    }
+    e->pid = 0;
   }
-  kill(e->pid, SIGKILL);
-  while (waitpid(e->pid, NULL, 0) < 0 && errno == EINTR)
-    ;
-  return false;
+  if (e->reader_started)
+  {
+    pthread_join(e->reader, NULL);
+    e->reader_started = false;
+  }
+  return clean;
 }

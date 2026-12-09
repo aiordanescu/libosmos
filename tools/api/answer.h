@@ -32,7 +32,7 @@ typedef struct Answer
   bool boundary; /* a block-shaped dialect's: the next bytes a block's header (its field theirs to say) */
   bool gone; /* the client stopped reading or local OOM aborted the stream */
   bool oom;  /* local OOM caused gone (fail closed) */
-  uint32_t idle; /* a stream's waits with nothing new since its last bytes (a keep-alive comment past KEEPALIVE_MS) */
+  int64_t last_emit_ms; /* monotonic ms of stream open or last token/comment (keep-alive past keepalive_ms) */
   unsigned pp_seen; /* latest PP sequence emitted to the SSE stream */
   const Loop *loop; /* the request's loop signals: beside the answer's usage, its header */
   bool sampled;     /* the answer drawn - its seed in x-osmos-seed (sent again, the same answer) */

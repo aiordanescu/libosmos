@@ -13,8 +13,11 @@
 static bool blank(const Json *s)
 {
   for (size_t i = 0; i < s->len; i++)
-    if (!strchr(" \t\r\n", s->s[i]))
+  {
+    const char c = s->s[i];
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
       return false;
+  }
   return true;
 }
 
@@ -45,7 +48,7 @@ static bool object(JsonBuf *b, const Json *o, const char *key, Writer fn, char *
   for (size_t i = 0; i < o->n; i++)
   {
     json_puts(b, i ? ", " : ""), json_dump_string(b, o->key[i], o->klen[i]), json_puts(b, ": ");
-    if (!strcmp(o->key[i], key) ? !fn(b, o->item[i], err) : (json_dump(b, o->item[i]), false))
+    if (json_eq(o->key[i], o->klen[i], key) ? !fn(b, o->item[i], err) : (json_dump(b, o->item[i]), false))
       return false;
   }
   return json_puts(b, "}"), true;
@@ -74,16 +77,18 @@ static bool calls(JsonBuf *b, const Json *list, char *err)
   return json_puts(b, "]"), true;
 }
 
-/* a message written back: role "developer" as "system", `reasoning` as reasoning_content (unless that is given too),
-   its calls' arguments objects */
+/* a message written back: role "developer" as "system", `reasoning` as reasoning_content (unless a non-null,
+   non-empty reasoning_content is given too), its calls' arguments objects */
 static bool message(JsonBuf *b, const Json *m, char *err)
 {
-  const bool has_rc = json_get(m, "reasoning_content") != NULL;
+  const Json *rc = json_get(m, "reasoning_content");
+  const bool has_rc = rc && rc->type != JSON_NULL && !(rc->type == JSON_STRING && !rc->len);
+  const bool drop_rc = !has_rc && rc && json_get(m, "reasoning") != NULL;
   json_puts(b, "{");
   for (size_t i = 0, k = 0; i < m->n; i++)
   {
-    const bool reasoning = !strcmp(m->key[i], "reasoning");
-    if (reasoning && has_rc)
+    const bool reasoning = json_eq(m->key[i], m->klen[i], "reasoning");
+    if ((reasoning && has_rc) || (drop_rc && json_eq(m->key[i], m->klen[i], "reasoning_content")))
       continue;
     json_puts(b, k++ ? ", " : "");
     if (reasoning)
@@ -91,9 +96,10 @@ static bool message(JsonBuf *b, const Json *m, char *err)
     else
       json_dump_string(b, m->key[i], m->klen[i]);
     json_puts(b, ": ");
-    if (!strcmp(m->key[i], "role") && m->item[i]->type == JSON_STRING && !strcmp(m->item[i]->s, "developer"))
+    if (json_eq(m->key[i], m->klen[i], "role") && m->item[i]->type == JSON_STRING &&
+        json_eq(m->item[i]->s, m->item[i]->len, "developer"))
       json_puts(b, "\"system\"");
-    else if (!strcmp(m->key[i], "tool_calls") ? !calls(b, m->item[i], err) : (json_dump(b, m->item[i]), false))
+    else if (json_eq(m->key[i], m->klen[i], "tool_calls") ? !calls(b, m->item[i], err) : (json_dump(b, m->item[i]), false))
       return false;
   }
   return json_puts(b, "}"), true;

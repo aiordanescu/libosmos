@@ -146,7 +146,7 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
   memcpy(h->method, head, mlen), h->method[mlen] = 0;
   memcpy(h->path, sp1 + 1, plen), h->path[plen] = 0;
   size_t length = 0;
-  bool has_length = false, has_te = false, has_origin = false, cont = false;
+  bool has_length = false, has_te = false, has_origin = false, has_host = false, cont = false;
   for (char *l = (char *)rl_end + 2; l < end;)
   {
     char *le = memmem(l, (size_t)(end + 2 - l), "\r\n", 2);
@@ -198,8 +198,9 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
         v++;
       while (e > v && (e[-1] == ' ' || e[-1] == '\t'))
         e--;
-      if ((size_t)(e - v) >= sizeof h->host || h->host[0])
+      if (has_host || (size_t)(e - v) >= sizeof h->host)
         return free(head), osmos_fail(err, "a Host header too long, or two"), 400;
+      has_host = true;
       memcpy(h->host, v, (size_t)(e - v)), h->host[e - v] = 0;
     }
     else if (!strncasecmp(l, "Access-Control-Request-Headers:", 31))
@@ -210,8 +211,15 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
       while (e > v && (e[-1] == ' ' || e[-1] == '\t'))
         e--;
       const size_t rn = (size_t)(e - v);
-      if (rn < sizeof h->req_headers && valid_header_list(v, rn))
-        memcpy(h->req_headers, v, rn), h->req_headers[rn] = 0;
+      if (rn && valid_header_list(v, rn))
+      {
+        const size_t cur = strlen(h->req_headers);
+        if (!cur && rn < sizeof h->req_headers)
+          memcpy(h->req_headers, v, rn), h->req_headers[rn] = 0;
+        else if (cur && cur + 2 + rn < sizeof h->req_headers)
+          memcpy(h->req_headers + cur, ", ", 2), memcpy(h->req_headers + cur + 2, v, rn),
+              h->req_headers[cur + 2 + rn] = 0;
+      }
     }
     else if (!strncasecmp(l, "Expect:", 7))
     {
@@ -432,7 +440,7 @@ bool http_send_head(const Http *h, int status, const char *type, size_t n, const
 
 bool http_preflight(const Http *h)
 {
-  char t[1024];
+  char t[1536];
   const char *hdrs = h->req_headers[0] ? h->req_headers : "Content-Type, Authorization";
   const int k = snprintf(t, sizeof t,
                          "HTTP/1.1 204 No Content\r\n%sAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"

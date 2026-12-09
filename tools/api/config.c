@@ -7,6 +7,7 @@
 #include "osmos/mem/kv_pool.h"
 #include "osmos/run/engine.h" /* (OSMOS_MAX_LANES: osmos-serve's lanes at most) */
 #include "config.h"
+#include "request.h"
 #include "osmos/err.h"
 
 /* osmos.json read whole and checked: a field of the wrong type, or one this reader does not know, refused by name
@@ -70,20 +71,22 @@ static bool slots(Config *c, const Json *v, char *err)
       return fail(err, "a key slots does not take (keep, dir, cap, gb, ram_gb, min, days)", name);
     const bool count = !strcmp(k, "cap") || !strcmp(k, "min");
     const bool zero_ok = !strcmp(k, "ram_gb") || !strcmp(k, "days");
+    const double lo = !strcmp(k, "gb") ? 0.001 : zero_ok ? 0.0 : 1.0;
+    const double hi = !strcmp(k, "min") ? 1e9 : !strcmp(k, "days") ? 1e5 : 1e6;
     if (zero_ok)
     {
       if (x->type != JSON_INT && x->type != JSON_FLOAT)
         return fail(err, "a number, 0 or more", name);
       d = x->type == JSON_INT ? atof(x->s) : x->f;
-      if (!isfinite(d) || !(d >= 0) || d > 1e7)
-        return fail(err, "a number, 0 or more", name);
+      if (!isfinite(d) || !(d >= lo) || d > hi)
+        return fail(err, "a number in range", name);
       if (!strcmp(k, "ram_gb"))
         c->slot_ram_gb_set = true;
       else
         c->slot_days_set = true;
     }
-    else if ((count && x->type != JSON_INT) || !num(x, &d, name, err) || d > 1e7)
-      return fail(err, count ? "a whole count above 0" : "a number above 0", name);
+    else if ((count && x->type != JSON_INT) || !num(x, &d, name, err) || !(d >= lo) || d > hi)
+      return fail(err, count ? "a whole count in range" : "a number in range", name);
     *at = d;
   }
   return true;
@@ -162,7 +165,7 @@ static bool ignore_fields(Config *c, const Json *v, char *err)
     const Json *x = v->item[i];
     if (x->type != JSON_STRING || !x->len || x->len >= API_IGNORE_NAME)
       return fail(err, "each a field name (1 to 63 characters) or \"*\"", "ignore_fields");
-    if (!strcmp(x->s, "*"))
+    if (x->len == 1 && x->s[0] == '*')
     {
       c->ignore.any = true;
       continue;
@@ -174,6 +177,8 @@ static bool ignore_fields(Config *c, const Json *v, char *err)
             ch == '-' || ch == '.'))
         return fail(err, "each a field name of letters, digits, '_', '-' or '.', or \"*\"", "ignore_fields");
     }
+    if (request_field_known(x->s))
+      return fail(err, "a known field osmos-api handles (cannot be ignored by name)", "ignore_fields");
     memcpy(c->ignore.name[c->ignore.n++], x->s, x->len + 1);
   }
   return true;
@@ -397,15 +402,16 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     const char *flag;
     double v;
     bool set;
-  } slot_nums[] = {{"--slot-cap", c->slot_cap, c->slot_cap > 0},
-                   {"--slot-gb", c->slot_gb, c->slot_gb > 0},
-                   {"--slot-ram-gb", c->slot_ram_gb, c->slot_ram_gb_set || c->slot_ram_gb > 0},
-                   {"--slot-min", c->slot_min, c->slot_min > 0},
-                   {"--slot-days", c->slot_days, c->slot_days_set || c->slot_days > 0}};
+    bool whole;
+  } slot_nums[] = {{"--slot-cap", c->slot_cap, c->slot_cap > 0, true},
+                   {"--slot-gb", c->slot_gb, c->slot_gb > 0, false},
+                   {"--slot-ram-gb", c->slot_ram_gb, c->slot_ram_gb_set || c->slot_ram_gb > 0, false},
+                   {"--slot-min", c->slot_min, c->slot_min > 0, true},
+                   {"--slot-days", c->slot_days, c->slot_days_set || c->slot_days > 0, false}};
   for (size_t i = 0; ok && i < sizeof slot_nums / sizeof *slot_nums; i++)
     if (slot_nums[i].set)
     {
-      snprintf(c->num[7 + i], sizeof c->num[7 + i], "%g", slot_nums[i].v);
+      snprintf(c->num[7 + i], sizeof c->num[7 + i], slot_nums[i].whole ? "%.0f" : "%g", slot_nums[i].v);
       ok = push2(argv, &n, (char *)slot_nums[i].flag, c->num[7 + i]);
     }
   if (ok && c->rope_stages[0])

@@ -48,6 +48,19 @@ void gen_free(Gen *g)
   g->ids = NULL, g->n = 0;
 }
 
+/* scan remaining space-delimited tokens for rid=<r> so an early field error can still report a framed ERR <rid> */
+static void scan_rid_rest(char *save, Gen *g)
+{
+  if (g->has_rid || !save)
+    return;
+  for (char *t = strtok_r(NULL, " ", &save); t; t = strtok_r(NULL, " ", &save))
+    if (!strncmp(t, "rid=", 4) && gen_rid(t + 4, &g->rid))
+    {
+      g->has_rid = true;
+      return;
+    }
+}
+
 bool gen_parse(char *line, Gen *g, char *why, size_t wn)
 {
   memset(g, 0, sizeof *g);
@@ -58,7 +71,7 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
   if (!tok)
     return snprintf(why, wn, "expected: GEN <max_new> [keys] <id,id,...>"), false;
   if (!whole(tok, (unsigned long long)INT64_MAX, &v))
-    return snprintf(why, wn, "GEN's max_new not a whole number (%.24s)", tok), false;
+    return scan_rid_rest(save, g), snprintf(why, wn, "GEN's max_new not a whole number (%.24s)", tok), false;
   g->max_new = (long long)v;
   for (tok = strtok_r(NULL, " ", &save); tok; tok = strtok_r(NULL, " ", &save))
   {
@@ -83,10 +96,11 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
     else if (!strcmp(tok, "top_k")) /* 0: every token */
       ok = whole(x, UINT32_MAX, &v), g->samp.top_k = (uint32_t)v;
     else
-      return snprintf(why, wn, "the key '%s' is not this engine's (rid, spec, mark, temp, top_p, top_k, seed)", tok),
+      return scan_rid_rest(save, g),
+             snprintf(why, wn, "the key '%s' is not this engine's (rid, spec, mark, temp, top_p, top_k, seed)", tok),
              false;
     if (!ok)
-      return snprintf(why, wn, "%s= not a whole value of its range (%.24s)", tok, x), false;
+      return scan_rid_rest(save, g), snprintf(why, wn, "%s= not a whole value of its range (%.24s)", tok, x), false;
   }
   if (!(g->samp.temperature >= 0 && g->samp.temperature < 1e30f) || !(g->samp.top_p > 0 && g->samp.top_p <= 1))
     return snprintf(why, wn, "temp= finite and at least 0, top_p= in (0, 1]"), false;

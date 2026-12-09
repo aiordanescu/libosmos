@@ -104,6 +104,7 @@ typedef struct Engine
   bool spec;          /* a drafter: GEN spec=1 */
   EngineMetrics metrics;
   pthread_t reader;
+  bool reader_started;
 } Engine;
 
 bool engine_start(Engine *e, char *const argv[], bool spec, char err[OSMOS_ERR]);
@@ -134,7 +135,7 @@ typedef struct Http
   size_t body_n;
   char origin[256];      /* the Origin header's value ("" none: a local client's; one past it refused - a browser's) */
   char host[256];        /* the Host header's value ("" none) */
-  char req_headers[256]; /* validated Access-Control-Request-Headers for CORS preflight */
+  char req_headers[512]; /* validated Access-Control-Request-Headers for CORS preflight */
   char cors[512];        /* an allowed origin's (--allow-origin) CORS header lines, every response's: "" none */
 } Http;
 

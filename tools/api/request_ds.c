@@ -17,7 +17,7 @@ static int effort_of(const Json *v, char *err)
     const char *names[] = {"minimal", "low", "medium", "high", "xhigh", "max"};
     const int budget[] = {50, 50, 75, 75, 100, 100};
     for (int i = 0; i < 6; i++)
-      if (!strcmp(v->s, names[i]))
+      if (json_eq(v->s, v->len, names[i]))
         return budget[i];
     return osmos_fail(err, "reasoning_effort: minimal, low, medium, high, xhigh, max, none or 1-100"), -1;
   }
@@ -32,23 +32,30 @@ static int effort_of(const Json *v, char *err)
    and a response format's schema (JSON text, rf) given in place of its own */
 static void message(JsonBuf *b, const Json *m, const Json *tools, const JsonBuf *rf)
 {
-  const char *role = json_str(m, "role");
-  const bool has_rc = json_get(m, "reasoning_content") != NULL;
+  const Json *rv = json_get(m, "role");
+  const Json *rc = json_get(m, "reasoning_content");
+  const bool has_rc = rc && rc->type != JSON_NULL && !(rc->type == JSON_STRING && !rc->len);
+  const bool drop_rc = !has_rc && rc && json_get(m, "reasoning") != NULL;
   json_puts(b, "{\"role\": ");
-  if (role && !strcmp(role, "developer"))
-    role = "system";
-  json_dump_string(b, role ? role : "", role ? strlen(role) : 0);
+  if (rv && rv->type == JSON_STRING && json_eq(rv->s, rv->len, "developer"))
+    json_puts(b, "\"system\"");
+  else if (rv && rv->type == JSON_STRING)
+    json_dump_string(b, rv->s, rv->len);
+  else
+    json_puts(b, "\"\"");
   for (size_t i = 0; i < m->n; i++)
   {
     const char *k = m->key[i];
-    if (!strcmp(k, "role") || (!strcmp(k, "reasoning") && has_rc) || (tools && !strcmp(k, "tools")) ||
-        (rf && !strcmp(k, "response_format")))
+    const size_t kl = m->klen[i];
+    if (json_eq(k, kl, "role") || (json_eq(k, kl, "reasoning") && has_rc) ||
+        (drop_rc && json_eq(k, kl, "reasoning_content")) || (tools && json_eq(k, kl, "tools")) ||
+        (rf && json_eq(k, kl, "response_format")))
       continue;
     json_puts(b, ", ");
-    if (!strcmp(k, "reasoning"))
+    if (json_eq(k, kl, "reasoning"))
       json_puts(b, "\"reasoning_content\"");
     else
-      json_dump_string(b, k, m->klen[i]);
+      json_dump_string(b, k, kl);
     json_puts(b, ": "), json_dump(b, m->item[i]);
   }
   if (tools)
@@ -60,8 +67,8 @@ static void message(JsonBuf *b, const Json *m, const Json *tools, const JsonBuf 
 
 static bool system_role(const Json *m)
 {
-  const char *r = json_str(m, "role");
-  return r && (!strcmp(r, "system") || !strcmp(r, "developer"));
+  const Json *rv = json_get(m, "role");
+  return rv && rv->type == JSON_STRING && (json_eq(rv->s, rv->len, "system") || json_eq(rv->s, rv->len, "developer"));
 }
 
 bool request_ds(const Json *body, Request *r, char err[OSMOS_ERR])
@@ -100,6 +107,10 @@ bool request_ds(const Json *body, Request *r, char err[OSMOS_ERR])
   free(b.p);
   if (!r->messages)
     return osmos_fail(err, "%s", jerr[0] ? jerr : "out of memory");
-  r->effort = r->mode == CHAT_PLAIN ? 75 : effort_of(request_effort(body), err);
+  const Json *eff = request_effort(body);
+  const bool eff_none = eff && eff->type == JSON_STRING && json_eq(eff->s, eff->len, "none");
+  if (eff && eff->type != JSON_NULL && !eff_none && effort_of(eff, err) < 0)
+    return false;
+  r->effort = r->mode == CHAT_PLAIN ? 75 : effort_of(eff, err);
   return r->effort >= 0;
 }

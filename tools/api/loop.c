@@ -313,7 +313,7 @@ void loop_read(const Json *ms, Loop *l)
       for (size_t q = 0; q < c->n && q < 256; q++)
       {
         const char *cid = json_str(c->item[q], "id");
-        if (!answered[q] && (!rid || !cid ? !rid : !strcmp(rid, cid))) /* no ids: results take calls in order */
+        if (!answered[q] && (!rid || !cid ? true : !strcmp(rid, cid))) /* no ids: results take calls in order */
         {
           answered[q] = found = true;
           break;
@@ -365,7 +365,7 @@ bool loop_fill(const Json *body, JsonBuf *out)
         for (size_t q = 0; q < c->n && q < 256; q++)
         {
           const char *cid = json_str(c->item[q], "id");
-          if (!used[q] && (!rid || !cid ? !rid : !strcmp(rid, cid)))
+          if (!used[q] && (!rid || !cid ? true : !strcmp(rid, cid)))
           {
             used[q] = true;
             break;

@@ -45,6 +45,10 @@ int main(void)
   assert(!parses("GEN 4 rid=7z 1", &g, why) && !g.has_rid);
   assert(!parses("GEN 4 rid=7 temp=1e-45 1", &g, why) && g.has_rid && g.rid == 7);
   assert(!parses("GEN 4 rid=9 foo=1 1", &g, why) && g.has_rid && g.rid == 9);
+  /* 0.27.1 (S2): valid rid= AFTER an early field error must still populate has_rid + rid so framed ERR carries rid */
+  assert(!parses("GEN 4 spec=2 rid=11 1", &g, why) && g.has_rid && g.rid == 11);
+  assert(!parses("GEN bad rid=12 1", &g, why) && g.has_rid && g.rid == 12);
+  assert(!parses("GEN 4 foo=1 rid=13 1", &g, why) && g.has_rid && g.rid == 13);
   gen_free(&g);
   printf("  a GEN's every number whole: %zu malformed lines refused, each saying why\n", sizeof bad / sizeof *bad);
   printf("[test_gen] ok\n");

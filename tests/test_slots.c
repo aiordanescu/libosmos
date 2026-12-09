@@ -463,6 +463,25 @@ int main(void)
   slots_destroy(s);
   printf("  slots_room: overflow-safe check near UINT64_MAX\n");
 
+  /* 0.27.1 (S5): slots_pin protects a chosen folder slot from self-eviction when conv_set_aside writes another */
+  clear();
+  SlotsOptions pin_o = opts(dir, 1, 1.0 * STATE / (1u << 30), 0, 7);
+  pin_o.ram_bytes = 0; /* every put straight to folder */
+  assert((s = slots_create(&pin_o, err)));
+  put(s, 1, N, STATE, true);
+  assert(slots_in_dir(s) == 1);
+  int32_t *cp1 = conv(1, N), *cp2 = conv(2, N);
+  int64_t pid = slots_find(s, cp1, N, 0, &len);
+  assert(pid >= 0 && len == N);
+  slots_pin(s, pid);
+  put(s, 2, N, STATE, true); /* cap is 1*STATE; without pin, slot 1 would be evicted! */
+  assert(slots_find(s, cp1, N, 0, &len) >= 0 && len == N);
+  assert(slots_find(s, cp2, N, 0, &len) >= 0 && len == N);
+  slots_pin(s, -1);
+  free(cp1), free(cp2);
+  slots_destroy(s);
+  printf("  slots_pin: pinned folder slot protected from self-eviction during swap\n");
+
   char cmd[600];
   snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
   assert(system(cmd) == 0);

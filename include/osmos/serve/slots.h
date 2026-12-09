@@ -44,6 +44,8 @@ typedef bool (*SlotsLoad)(void *ctx, uint64_t bytes, StateSource src, void *src_
 bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t bytes, SlotsSave save, void *ctx,
                       bool *kept, char err[OSMOS_ERR]);
 int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t *len);
+/* protect entry id from LRU eviction (and bump its recency) during a swap; id < 0 clears the pin */
+void slots_pin(Slots *s, int64_t id);
 /* conversation id given to load in pieces of at most STATE_CHUNK (the folder's read from its file, RAM's from
    memory), then gone from the store (its files removed) whether or not load took it */
 bool slots_take_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err[OSMOS_ERR]);

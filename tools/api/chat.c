@@ -41,15 +41,73 @@ static Json *copy(const Json *j, bool *oom)
   return c;
 }
 
-/* a part element's text string: bare JSON_STRING (Qwen4/LFM3/Hy4) or {"text": "..."} */
-static Json *part_str(Json *item)
+/* append string leaves concatenated by templates from a content array element: bare JSON_STRING (Qwen4/LFM3/Hy4),
+   {"text": "..."}, or Hy4's tool {"output": "..." | [...]} */
+static void collect_leaves(Json *item, JsonBuf *all, Json ***leaves, size_t *n, size_t *cap, bool *oom)
+{
+  if (!item || *oom)
+    return;
+  if (item->type == JSON_STRING)
+  {
+    if (*n == *cap)
+    {
+      const size_t nc = *cap ? *cap * 2 : 16;
+      Json **p = realloc(*leaves, nc * sizeof *p);
+      if (!p)
+      {
+        *oom = true;
+        return;
+      }
+      *leaves = p, *cap = nc;
+    }
+    (*leaves)[(*n)++] = item;
+    json_put(all, item->s, item->len);
+    return;
+  }
+  if (item->type == JSON_OBJECT)
+  {
+    Json *out = (Json *)json_get(item, "output");
+    if (out)
+    {
+      if (out->type == JSON_STRING)
+        collect_leaves(out, all, leaves, n, cap, oom);
+      else if (out->type == JSON_ARRAY)
+        for (size_t i = 0; i < out->n; i++)
+          collect_leaves(out->item[i], all, leaves, n, cap, oom);
+      return;
+    }
+    Json *txt = (Json *)json_get(item, "text");
+    if (txt && txt->type == JSON_STRING)
+      collect_leaves(txt, all, leaves, n, cap, oom);
+  }
+}
+
+static size_t count_leaves(const Json *item, bool join_str)
 {
   if (!item)
-    return NULL;
+    return 0;
   if (item->type == JSON_STRING)
-    return item;
-  Json *x = (Json *)json_get(item, "text");
-  return x && x->type == JSON_STRING ? x : NULL;
+    return join_str ? 1 : 0;
+  if (item->type == JSON_OBJECT)
+  {
+    const Json *out = json_get(item, "output");
+    if (out)
+    {
+      if (out->type == JSON_STRING)
+        return 1;
+      if (out->type == JSON_ARRAY)
+      {
+        size_t total = 0;
+        for (size_t i = 0; i < out->n; i++)
+          total += count_leaves(out->item[i], true);
+        return total;
+      }
+      return 0;
+    }
+    const Json *txt = json_get(item, "text");
+    return txt && txt->type == JSON_STRING ? 1 : 0;
+  }
+  return 0;
 }
 
 /* an array's text parts' strings as one (a template joins them with nothing between), defused, the bytes written back:
@@ -57,27 +115,20 @@ static Json *part_str(Json *item)
 static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
 {
   JsonBuf all = {0};
-  size_t parts = 0, changed = 0;
+  Json **leaves = NULL;
+  size_t parts = 0, cap = 0, changed = 0;
   for (size_t i = 0; i < arr->n; i++)
-  {
-    Json *x = part_str(arr->item[i]);
-    if (x)
-      json_put(&all, x->s, x->len), parts++;
-  }
-  if (all.oom)
-    return free(all.p), *oom = true, (size_t)0;
+    collect_leaves(arr->item[i], &all, &leaves, &parts, &cap, oom);
+  if (all.oom || *oom)
+    return free(all.p), free(leaves), *oom = true, (size_t)0;
   if (parts > 1)
   {
     changed = tokenizer_defuse(t, all.p, all.n);
     size_t at = 0;
-    for (size_t i = 0; i < arr->n; i++)
-    {
-      Json *x = part_str(arr->item[i]);
-      if (x)
-        memcpy(x->s, all.p + at, x->len), at += x->len;
-    }
+    for (size_t i = 0; i < parts; i++)
+      memcpy(leaves[i]->s, all.p + at, leaves[i]->len), at += leaves[i]->len;
   }
-  free(all.p);
+  free(all.p), free(leaves);
   return changed;
 }
 
@@ -132,9 +183,8 @@ static bool needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool j
     size_t parts = 0;
     for (size_t i = 0; i < j->n; i++)
     {
-      const Json *it = j->item[i];
-      const Json *x = it && it->type == JSON_STRING ? (join_str ? it : NULL) : json_get(it, "text");
-      if (x && x->type == JSON_STRING && ++parts > 1)
+      parts += count_leaves(j->item[i], join_str);
+      if (parts > 1)
         return true;
     }
   }
@@ -148,7 +198,8 @@ static bool needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool j
     const bool child_call =
         j->type == JSON_ARRAY ? in_call : (j->key && (!strcmp(j->key[i], "tool_calls") || (in_call && !strcmp(j->key[i], "function"))));
     const bool child_join =
-        j->key && (!strcmp(j->key[i], "content") || !strcmp(j->key[i], "reasoning_content") || !strcmp(j->key[i], "reasoning"));
+        j->key && (!strcmp(j->key[i], "content") || !strcmp(j->key[i], "output") ||
+                   !strcmp(j->key[i], "reasoning_content") || !strcmp(j->key[i], "reasoning"));
     if (needs_defuse(v, t, child_call, child_join))
       return true;
   }
@@ -314,8 +365,8 @@ void api_chat(Api *a, Http *h)
         snprintf(err, sizeof err, "the prompt is %zu tokens: the context is %u", n, ctx);
       free(ids), ids = NULL, over = true;
     }
-    else if (rq.max_tokens && n + rq.max_tokens > lim)
-      rq.max_tokens = (unsigned)(lim - n); /* past the limit: as many as it leaves (finish "length") */
+    else if ((rq.max_tokens && n + rq.max_tokens > lim) || (!rq.max_tokens && kvt && kvt < ctx))
+      rq.max_tokens = (unsigned)(lim - n); /* past the limit (or unbounded under a smaller KV pool): finish "length" */
   }
   const Sampling samp = {rq.temperature, rq.top_p, rq.seed, rq.top_k};
   const uint64_t phash = ids && rq.loop.has_assistant ? prompt_hash_ids(ids, n, &samp) : 0;

@@ -3055,6 +3055,7 @@ class IgnoreFields(Served, unittest.TestCase):
         cfg = os.path.join(d, "osmos.json")
         for key, bad in (("ignore_fields", []), ("ignore_fields", "max_thinking_tokens"), ("ignore_fields", [""]),
                          ("ignore_fields", ["a b"]), ("ignore_fields", [3]), ("ignore_fields", ["f%d" % i for i in range(33)]),
+                         ("ignore_fields", ["stop"]), ("ignore_fields", ["presence_penalty"]),
                          ("served_name", ""), ("served_name", "a b"), ("served_name", 4), ("served_name", "x" * 128),
                          ("served_name", 'a"b')):
             with open(cfg, "w") as f:
@@ -3095,6 +3096,367 @@ class IgnoreFieldsAny(Served, unittest.TestCase):
             r = self.post({"messages": self.ask, **extra})
             self.assertEqual(r.status, 400, extra)
             r.read()
+
+
+HY4 = os.environ.get("OSMOS_TEST_HY4") or os.path.expanduser(
+    "~/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf")
+
+
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class Audit0271Keepalive(Served, unittest.TestCase):
+    """0.27.1 (A1): --keepalive-ms < 500 must sleep and emit periodic keep-alives, not spin at 100% CPU flooding SSE"""
+    model = QWEN4
+    args = ["--keepalive-ms", "200"]
+
+    def test_keepalive_under_500ms_no_flood(self):
+        self.ready()
+        with open(os.path.join(self.dir, "delay"), "w") as f:
+            f.write("0.55")
+        try:
+            self.reply("ok</think>hi" + IM_END)
+            r = self.post({"messages": [{"role": "user", "content": "hi"}], "stream": True})
+            self.assertEqual(r.status, 200)
+            raw = r.read().decode("utf-8")
+        finally:
+            os.unlink(os.path.join(self.dir, "delay"))
+        pings = raw.count(": keep-alive\n\n")
+        self.assertGreaterEqual(pings, 1)
+        self.assertLessEqual(pings, 6, f"keepalive flood: {pings} pings in 0.55s")
+
+
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class Audit0271KvPool(Served, unittest.TestCase):
+    """0.27.1 (A3): omitting max_tokens when kv_tokens < max_context must clamp GEN to kv_tokens - prompt_n"""
+    model = QWEN4
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        with open(os.path.join(cls.dir, "kv_note"), "w") as f:
+            f.write("NOTE kv-pool: 2 pages (1024 tokens, 64 MiB)\n")
+        cls.cfg = os.path.join(cls.dir, "osmos.json")
+        with open(cls.cfg, "w") as f:
+            json.dump({"pack": "test", "model": cls.model, "max_context": 4096, "no_guess": True}, f)
+        cls.port = free_port()
+        env = dict(os.environ, FAKE_DIR=cls.dir)
+        cls.proc = subprocess.Popen([API, "--config", cls.cfg, "--port", str(cls.port), "--engine", FAKE],
+                                    env=env, stderr=subprocess.DEVNULL)
+        for _ in range(200):
+            try:
+                socket.create_connection(("127.0.0.1", cls.port)).close()
+                break
+            except OSError:
+                time.sleep(0.05)
+
+    def test_omitted_max_tokens_clamped_to_kv_pool(self):
+        self.ready()
+        self.reply("ok</think>hi" + IM_END)
+        r = self.post({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r.status, 200)
+        r.read()
+        gen = self.last_gen()
+        prompt_n = len(gen[-1].split(","))
+        self.assertEqual(int(gen[1]), 1024 - prompt_n)
+
+
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class Audit0271Core(Served, unittest.TestCase):
+    """0.27.1 core API fixes: A4 (shape EOS strip), A5 (NUL in JSON), A6 (reasoning_content: null + reasoning),
+    A8 (empty duplicate Host), A9 (127.0.0.2 loopback), A10 (tools validation), A14 (slot formatting/bounds),
+    A15 (long/multi CORS headers), A16 (orphan call without id), S4 (closed stdin), S7 (sub-byte serve flags)"""
+    model = QWEN4
+    args = ["--allow-origin", "http://localhost:3000"]
+
+    def test_a4_literal_eos_preserved_on_length_finish(self):
+        self.ready()
+        # Plain BPE tokens spelling <|im_end|> (not the real special EOS token) cut off by finish=length
+        said = ",".join(ids(p, QWEN4) for p in ("<|", "im_end", "|>"))
+        csv = ids("ok</think>Token is ", QWEN4) + "," + said
+        m = self.agree(csv, {"messages": [{"role": "user", "content": "x"}], "max_tokens": 32}, finish="length")
+        self.assertEqual(m["content"], "Token is <|im_end|>")
+
+    def test_a5_nul_in_json_keys_and_strings_refused(self):
+        self.ready()
+        for raw in (
+            '{"messages":[{"role":"user","content":"hi"}],"stop\\u0000x":["\\n"]}',
+            '{"messages":[{"role":"user","content":"hi"}],"model\\u0000x":"m"}',
+            '{"messages":[{"role":"user","content":"hi"}],"osmos":{"fill_orphans\\u0000x":true}}',
+            '{"messages":[{"role":"developer\\u0000x","content":"hi"}]}',
+            '{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"",'
+            '"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"\\u0000"}}]}]}',
+        ):
+            r = self.post(None, raw=raw)
+            self.assertEqual(r.status, 400, raw)
+            r.read()
+
+    def test_a6_null_or_empty_reasoning_content_keeps_reasoning(self):
+        self.ready()
+        for rc in (None, ""):
+            hist = [{"role": "user", "content": "2+2?"},
+                    {"role": "assistant", "content": "4", "reasoning_content": rc, "reasoning": "STEP_ONE_REASONING"},
+                    {"role": "user", "content": "3+3?"}]
+            self.reply("six</think>6" + IM_END)
+            r = self.post({"messages": hist})
+            self.assertEqual(r.status, 200, rc)
+            r.read()
+            self.assertIn(ids("STEP_ONE_REASONING", QWEN4), self.last_gen()[-1])
+
+    def test_a8_empty_then_second_host_refused(self):
+        self.ready()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(b"GET /health HTTP/1.1\r\nHost: \r\nHost: localhost\r\n\r\n")
+            resp = s.recv(4096)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 400 "), resp)
+
+    def test_a9_other_loopback_address_accepted(self):
+        d = tempfile.mkdtemp()
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "test", "model": QWEN4, "max_context": 4096}, f)
+        port = free_port()
+        env = dict(os.environ, FAKE_DIR=d)
+        proc = subprocess.Popen([API, "--config", cfg, "--host", "127.0.0.2", "--port", str(port), "--engine", FAKE],
+                                env=env, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                try:
+                    socket.create_connection(("127.0.0.2", port)).close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            c = http.client.HTTPConnection("127.0.0.2", port, timeout=5)
+            c.request("GET", "/health")
+            self.assertEqual(c.getresponse().status, 503)  # not ready, NOT 403
+            c.close()
+            with socket.create_connection(("127.0.0.2", port), timeout=5) as s:
+                s.sendall(b"GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+                self.assertTrue(s.recv(4096).startswith(b"HTTP/1.1 403 "))
+        finally:
+            proc.kill()
+            proc.wait()
+
+    def test_a10_tools_validation(self):
+        self.ready()
+        for bad in ([123], [{"type": "web_search"}], [{"type": "function", "function": {"name": ""}}],
+                    [{"type": "function", "function": "not-obj"}], [{}]):
+            r = self.post({"messages": [{"role": "user", "content": "x"}], "tools": bad})
+            self.assertEqual(r.status, 400, bad)
+            self.assertIn("tools", r.read().decode())
+
+    def test_a14_slots_exact_int_and_bounds(self):
+        d = tempfile.mkdtemp()
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "test", "model": QWEN4, "max_context": 4096, "slots": {"min": 1234567, "cap": 10}}, f)
+        port = free_port()
+        env = dict(os.environ, FAKE_DIR=d)
+        proc = subprocess.Popen([API, "--config", cfg, "--port", str(port), "--engine", FAKE],
+                                env=env, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                if os.path.exists(os.path.join(d, "log")):
+                    break
+                time.sleep(0.05)
+            with open(os.path.join(d, "log")) as lf:
+                argv = lf.readline().split()
+            self.assertEqual(argv[argv.index("--slot-min") + 1], "1234567")
+        finally:
+            proc.kill()
+            proc.wait()
+        for bad in ({"gb": 0.0001}, {"cap": 2000000}, {"days": 200000}):
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": QWEN4, "max_context": 4096, "slots": bad}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
+                               capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(r.returncode, 0, bad)
+
+    def test_a15_cors_long_and_multi_request_headers(self):
+        self.ready()
+        h1 = ", ".join(f"x-stainless-hdr-{i}" for i in range(12))
+        h2 = "authorization, content-type, openai-organization, openai-project"
+        self.assertGreater(len(h1) + len(h2), 260)
+        req = (f"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: localhost:{self.port}\r\n"
+               f"Origin: http://localhost:3000\r\n"
+               f"Access-Control-Request-Headers: {h1}\r\n"
+               f"Access-Control-Request-Headers: {h2}\r\n\r\n").encode()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(req)
+            resp = s.recv(4096).decode()
+        self.assertTrue(resp.startswith("HTTP/1.1 204 "), resp)
+        self.assertIn(f"Access-Control-Allow-Headers: {h1}, {h2}\r\n", resp)
+
+    def test_a16_tool_call_without_id_matches_tool_result_with_id(self):
+        self.ready()
+        msgs = [{"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "",
+                 "tool_calls": [{"type": "function", "function": {"name": "get_weather", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "1", "content": "sunny"}]
+        self.reply("ok</think>done" + IM_END)
+        r = self.post({"messages": msgs, "tools": TOOLS, "osmos": {"fill_orphans": True}})
+        self.assertEqual(r.status, 200)
+        body = json.loads(r.read())
+        self.assertIn("orphan-calls=0; orphan-results=0; orphans-filled=0", r.getheader("x-osmos-loop") or "")
+        self.assertEqual(body["choices"][0]["message"]["content"], "done")
+        self.assertNotIn(ids(ORPHAN, QWEN4), self.last_gen()[-1])
+
+    def test_s4_closed_stdin_starts_cleanly(self):
+        d = tempfile.mkdtemp()
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "test", "model": QWEN4, "max_context": 4096}, f)
+        open(os.path.join(d, "ready"), "w").close()
+        port = free_port()
+        env = dict(os.environ, FAKE_DIR=d)
+
+        def close_stdin():
+            os.close(0)
+
+        proc = subprocess.Popen([API, "--config", cfg, "--port", str(port), "--engine", FAKE],
+                                env=env, preexec_fn=close_stdin, stderr=subprocess.DEVNULL)
+        try:
+            ok = False
+            for _ in range(100):
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    c.request("GET", "/health")
+                    if c.getresponse().status == 200:
+                        ok = True
+                        c.close()
+                        break
+                    c.close()
+                except OSError:
+                    time.sleep(0.05)
+            self.assertTrue(ok, "osmos-api with closed fd 0 failed to become ready")
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=10)
+
+    def test_s7_sub_byte_serve_flags_refused(self):
+        serve = os.path.join(ROOT, "bin", "osmos-serve")
+        if not os.path.exists(serve):
+            self.skipTest("no bin/osmos-serve")
+        probe = subprocess.run([serve, "--version"], capture_output=True, text=True, timeout=15)
+        if probe.returncode != 0:
+            self.skipTest("bin/osmos-serve cannot run in this environment (no ROCm)")
+        for flag in (["--budget", "1e-10"], ["--kv-gb", "1e-10"]):
+            r = subprocess.run([serve, "--model", QWEN4] + flag, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(r.returncode, 0, flag)
+            self.assertIn("at least 1 byte", r.stderr, flag)
+
+
+@unittest.skipUnless(os.path.exists(QWEN), "no Qwen3.8 first shard")
+class Audit0271Qwen38(Served, unittest.TestCase):
+    """0.27.1 (A7, A13): Qwen3.8 validates enable_thinking & reasoning_effort when plain, and honors preserve_thinking"""
+    model = QWEN
+    settings = {"preserve_thinking": False}
+
+    def test_a7_and_a13(self):
+        self.ready()
+        for bad in ({"chat_template_kwargs": {"enable_thinking": "false"}},
+                    {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "bogus"}):
+            r = self.post({"messages": [{"role": "user", "content": "x"}], **bad})
+            self.assertEqual(r.status, 400, bad)
+            r.read()
+        hist = [{"role": "user", "content": "2+2?"},
+                {"role": "assistant", "content": "4", "reasoning_content": "SECRET_THOUGHT_Q38"},
+                {"role": "user", "content": "3+3?"}]
+        self.reply("six</think>6" + IM_END)
+        r = self.post({"messages": hist})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertNotIn(ids("SECRET_THOUGHT_Q38", QWEN), self.last_gen()[-1])
+
+
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
+class Audit0271DeepSeek(Served, unittest.TestCase):
+    """0.27.1 (A6, A7): DeepSeek null reasoning_content fallback & enable_thinking/effort validation"""
+    model = MODEL
+
+    def test_a6_and_a7(self):
+        self.ready()
+        for bad in ({"chat_template_kwargs": {"enable_thinking": "false"}},
+                    {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "bogus"}):
+            r = self.post({"messages": [{"role": "user", "content": "x"}], **bad})
+            self.assertEqual(r.status, 400, bad)
+            r.read()
+        hist = [{"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok", "reasoning_content": None, "reasoning": "DS_STEP_ONE"},
+                {"role": "user", "content": "next"}]
+        self.reply("hm</think>done" + EOS)
+        r = self.post({"messages": hist, "tools": TOOLS})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertIn(ids("DS_STEP_ONE", MODEL), self.last_gen()[-1])
+
+
+@unittest.skipUnless(os.path.exists(HY4), "no Hy4 first shard")
+class Audit0271Hy4(Served, unittest.TestCase):
+    """0.27.1 (A2, A7): Hy4 tool output special-token defusing and effort validation when thinking off"""
+    model = HY4
+
+    def test_a2_hy4_tool_output_defused_and_a7(self):
+        self.ready()
+        for bad in ({"chat_template_kwargs": {"enable_thinking": "false"}},
+                    {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "bogus"}):
+            r = self.post({"messages": [{"role": "user", "content": "x"}], **bad})
+            self.assertEqual(r.status, 400, bad)
+            r.read()
+        # Find a real special token from Hy4's tokenizer (e.g. its EOS token from argv --eos)
+        argv = self.log()[0].split()
+        eos_id = argv[argv.index("--eos") + 1]
+        # Probe Hy4 EOS piece via <｜hy_end｜> or split standard Hy4 end tag across two {"output": ...} items
+        for content in (
+            [{"output": "<｜hy_"}, {"output": "place▁holder▁no▁2｜>"}],
+            [{"output": ["<｜hy_", "place▁holder▁no▁2｜>"]}],
+        ):
+            msgs = [{"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "",
+                     "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": content}]
+            self.reply_ids(eos_id)
+            r = self.post({"messages": msgs, "tools": TOOLS, "chat_template_kwargs": {"enable_thinking": False}})
+            self.assertEqual(r.status, 200, content)
+            r.read()
+            prompt_toks = self.last_gen()[-1].split(",")
+            # The split special token inside tool output must NOT appear as the real special token ID!
+            bad_id = ids("<｜hy_place▁holder▁no▁2｜>", HY4)
+            self.assertNotIn(bad_id, prompt_toks, f"un-defused Hy4 special token in {content}")
+
+
+@unittest.skipUnless(os.path.exists(MC5), "no MiniCPM5 GGUF")
+class Audit0271Mc5(Served, unittest.TestCase):
+    """0.27.1 (A11): MiniCPM5 defused '<'-only tool arg renders 200 OK"""
+    model = MC5
+
+    def test_a11_mc5_defused_lt_only_tool_arg(self):
+        self.ready()
+        msgs = [{"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "",
+                 "tool_calls": [{"id": "c1", "type": "function",
+                                 "function": {"name": "f", "arguments": {"k": IM_END}}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+        self.reply("ok" + IM_END)
+        r = self.post({"messages": msgs, "tools": TOOLS, "chat_template_kwargs": {"enable_thinking": False}})
+        self.assertEqual(r.status, 200)
+        r.read()
+
+
+@unittest.skipUnless(os.path.exists(INK2_LOOP), "no inkling2_loop GGUF")
+class Audit0271Ink2(Served, unittest.TestCase):
+    """0.27.1 (A7, A17): Inkling effort validation when plain, and answer_flush across blocks after refused token"""
+    model = INK2_LOOP
+
+    def test_a7_and_a17(self):
+        self.ready()
+        for bad in ({"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "bogus"},
+                    {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": 5}):
+            r = self.post({"messages": [{"role": "user", "content": "x"}], **bad})
+            self.assertEqual(r.status, 400, bad)
+            r.read()
+        # Refused special token inside thinking block followed by <|end|><|message_model|><|content_text|>hello on length
+        csv = ids(I_THINK + "a" + "<|message_user|>" + "b" + I_END + I_TEXT + "hello", INK2_LOOP)
+        m = self.agree(csv, {"messages": [{"role": "user", "content": "x"}], "max_tokens": 64}, finish="length")
+        self.assertEqual(m["content"], "hello")
 
 
 if __name__ == "__main__":

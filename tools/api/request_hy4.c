@@ -17,10 +17,13 @@ bool request_hy4(const Json *body, Request *r, char err[OSMOS_ERR])
     return osmos_fail(err, "reasoning_effort: the template's names (no_think, high, max) or none");
   if (pt && pt->type != JSON_TRUE && pt->type != JSON_FALSE && pt->type != JSON_NULL)
     return osmos_fail(err, "chat_template_kwargs.preserved_thinking: true or false");
-  if (eff && eff->type == JSON_STRING && !strcmp(eff->s, "no_think"))
-    r->mode = CHAT_PLAIN;
-  if (eff && eff->type == JSON_STRING && r->mode == CHAT_THINKING)
-    memcpy(r->level, eff->s, eff->len + 1);
+  if (eff && eff->type == JSON_STRING)
+  {
+    if (json_eq(eff->s, eff->len, "no_think"))
+      r->mode = CHAT_PLAIN;
+    else if (!json_eq(eff->s, eff->len, "none"))
+      memcpy(r->level, eff->s, eff->len + 1);
+  }
   r->preserve_given = pt && pt->type != JSON_NULL, r->preserve = pt && pt->type == JSON_TRUE;
   if (!request_messages(msgs, &r->messages, err))
     return false;

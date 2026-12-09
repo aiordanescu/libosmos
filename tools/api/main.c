@@ -59,16 +59,20 @@ static int die(const char *why)
 static Api api;
 static bool loopback; /* bound to a loopback address: a Host not its names refused (DNS rebinding) */
 static int port_bound;
+static char host_bound[64];
 static pthread_mutex_t conns_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t conns_cv;
 static int conns;
 
-/* a Host one of this loopback server's names - localhost, 127.0.0.1, [::1] (case aside) - with its port or none */
+/* a Host one of this loopback server's names - localhost, 127.0.0.1, [::1], or the bound address (case aside) - with
+   its port or none */
 static bool host_ours(const char *host)
 {
-  static const char *const names[] = {"localhost", "127.0.0.1", "[::1]"};
+  const char *names[4] = {"localhost", "127.0.0.1", "[::1]", host_bound[0] ? host_bound : NULL};
   for (size_t i = 0; i < sizeof names / sizeof *names; i++)
   {
+    if (!names[i])
+      continue;
     const size_t n = strlen(names[i]);
     if (strncasecmp(host, names[i], n))
       continue;
@@ -425,6 +429,7 @@ int main(int argc, char **argv)
   const int max_conns = c.parallel > 1 ? (int)c.parallel + 16 : API_CONNS;
   const int lfd = listen_on(host, port, max_conns);
   loopback = !strncmp(host, "127.", 4), port_bound = port;
+  snprintf(host_bound, sizeof host_bound, "%s", host);
   if (lfd < 0)
   {
     char why[256];

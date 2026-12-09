@@ -16,9 +16,16 @@ bool request_qwen(const Json *body, Request *r, char err[OSMOS_ERR])
     return osmos_fail(err, "reasoning_effort: low, medium, high, xhigh or none");
   if (pt && pt->type != JSON_TRUE && pt->type != JSON_FALSE && pt->type != JSON_NULL)
     return osmos_fail(err, "chat_template_kwargs.preserve_thinking: true or false");
-  if (eff && eff->type == JSON_STRING && r->mode == CHAT_THINKING)
-    memcpy(r->level, eff->s, eff->len + 1);
-  r->preserve = !pt || pt->type != JSON_FALSE;
+  if (eff && eff->type == JSON_STRING)
+  {
+    if (r->mode == CHAT_THINKING)
+      memcpy(r->level, eff->s, eff->len + 1);
+    else if (!json_eq(eff->s, eff->len, "none") && !json_eq(eff->s, eff->len, "low") &&
+             !json_eq(eff->s, eff->len, "medium") && !json_eq(eff->s, eff->len, "high") &&
+             !json_eq(eff->s, eff->len, "xhigh"))
+      return osmos_fail(err, "reasoning_effort: low, medium, high, xhigh or none");
+  }
+  r->preserve = pt && pt->type != JSON_NULL ? pt->type == JSON_TRUE : r->preserve_default;
   if (!request_messages(msgs, &r->messages, err))
     return false;
   return request_tools(body, &r->tools, err);
@@ -41,7 +48,7 @@ bool request_qwen4(const Json *body, Request *r, char err[OSMOS_ERR])
     return osmos_fail(err, "reasoning_effort: xhigh, high, medium, low, minimal, off or none");
   if (eff && eff->type == JSON_STRING)
   {
-    const bool off = !strcmp(eff->s, "off") || !strcmp(eff->s, "none");
+    const bool off = json_eq(eff->s, eff->len, "off") || json_eq(eff->s, eff->len, "none");
     if (off)
     {
       if (et && et->type == JSON_TRUE)
@@ -53,8 +60,11 @@ bool request_qwen4(const Json *body, Request *r, char err[OSMOS_ERR])
     {
       if (r->mode == CHAT_PLAIN)
         return osmos_fail(err, "conflict thinking settings: thinking disabled with reasoning_effort=%s", eff->s);
-      const char *word = !strcmp(eff->s, "medium") ? "high" : !strcmp(eff->s, "minimal") ? "low" : eff->s;
-      snprintf(r->level, sizeof r->level, "%s", word);
+      const char *word = json_eq(eff->s, eff->len, "medium") ? "high" : json_eq(eff->s, eff->len, "minimal") ? "low" : NULL;
+      if (word)
+        snprintf(r->level, sizeof r->level, "%s", word);
+      else
+        memcpy(r->level, eff->s, eff->len + 1);
     }
   }
   r->preserve = pt && pt->type != JSON_NULL ? pt->type == JSON_TRUE : r->preserve_default;

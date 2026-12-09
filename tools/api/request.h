@@ -1,8 +1,16 @@
 #pragma once
 #include <stdbool.h>
+#include <string.h>
 
 #include "api.h"
 #include "loop.h"
+
+/* exact match of a JSON string/key (length-checked so embedded NUL never aliases a shorter literal) */
+static inline bool json_eq(const char *s, size_t len, const char *lit)
+{
+  const size_t n = strlen(lit);
+  return s && len == n && !memcmp(s, lit, n);
+}
 
 struct Dialect;
 
@@ -33,6 +41,7 @@ bool request_read(const Json *body, const struct Dialect *d, bool fill_orphans, 
                   double temperature, double top_p, unsigned top_k, const struct ApiIgnore *ignore, Request *r,
                   char err[OSMOS_ERR]);
 void request_free(Request *r);
+bool request_field_known(const char *name);
 
 /* shared by the readers: the effort asked (reasoning_effort, else chat_template_kwargs'), a failure, the tools as
    OpenAI function tools (each in its {"type": "function", "function"} wrapper; NULL: none) */

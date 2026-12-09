@@ -14,7 +14,7 @@ bool request_mc5(const Json *body, Request *r, char err[OSMOS_ERR])
 {
   const Json *msgs = json_get(body, "messages"), *eff = request_effort(body);
   if (eff && eff->type != JSON_NULL &&
-      (eff->type != JSON_STRING || (strcmp(eff->s, "none") != 0 && strcmp(eff->s, "high") != 0)))
+      (eff->type != JSON_STRING || (!json_eq(eff->s, eff->len, "none") && !json_eq(eff->s, eff->len, "high"))))
     return osmos_fail(err, "reasoning_effort: MiniCPM5's template has no effort levels (high: thinking on, none: off)");
   if (!request_messages(msgs, &r->messages, err))
     return false;

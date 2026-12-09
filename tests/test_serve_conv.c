@@ -362,6 +362,63 @@ int main(void)
   }
   g_window = 0;
 
+  /* 10) 0.27.1 (S6): osmos_reads_apart back_to_prompt must report via="prompt-point"/"user-point", not "held" */
+  assert(conv_restart(&c, &sv));
+  int32_t vp[20];
+  for (int i = 0; i < 20; i++)
+    vp[i] = 3000 + i;
+  assert(conv_continue(&c, &sv, vp, 20));
+  assert(conv_read(&c, &sv, vp, 20, 20, 10, false, &row));
+  append_decoded(&c, 3999);
+  int32_t vp2[25];
+  memcpy(vp2, vp, 20 * sizeof(int32_t));
+  for (int i = 20; i < 25; i++)
+    vp2[i] = 3999 + i - 20;
+  assert(conv_continue(&c, &sv, vp2, 25));
+  assert(c.held.n == 19 && !strcmp(c.via, "prompt-point"));
+  /* Same with prompt.n cleared (user-point fallback): via must be "user-point" */
+  assert(conv_read(&c, &sv, vp2, 6, 25, 10, false, &row));
+  append_decoded(&c, 4999);
+  c.prompt.n = 0;
+  int32_t vp3[28];
+  memcpy(vp3, vp2, 25 * sizeof(int32_t));
+  vp3[25] = 4999, vp3[26] = 5000, vp3[27] = 5001;
+  assert(conv_continue(&c, &sv, vp3, 28));
+  assert(c.held.n == 10 && !strcmp(c.via, "user-point"));
+
+  /* 11) 0.27.1 (S5): conv_continue must pin matched disk slot so conv_set_aside cannot self-evict it */
+  char sdir[] = "/tmp/osmos-test-conv-pin-XXXXXX";
+  assert(mkdtemp(sdir));
+  const uint64_t sb = oseq_state_bytes(c.s);
+  SlotsOptions dso = {sdir, 1, 0, (double)sb / (double)(1ull << 30), 16, 0, 77};
+  Slots *dsl = slots_create(&dso, err);
+  assert(dsl);
+  Server dsv = {.e = &eng, .slots = dsl, .max_tokens = 64, .max_ctx = 4096};
+  Conv dc;
+  assert(conv_create(&dc, &dsv));
+  int32_t da[30], db[30];
+  for (int i = 0; i < 30; i++)
+    da[i] = 6000 + i, db[i] = 7000 + i;
+  assert(conv_continue(&dc, &dsv, da, 30));
+  assert(conv_read(&dc, &dsv, da, 30, 30, 0, false, &row));
+  conv_set_aside(&dc, &dsv);
+  assert(slots_in_dir(dsl) == 1);
+  assert(conv_restart(&dc, &dsv));
+  assert(conv_continue(&dc, &dsv, db, 30));
+  assert(conv_read(&dc, &dsv, db, 30, 30, 0, false, &row));
+  /* Switching back to da: folder cap is 1*sb, so saving db would evict da unless da is pinned! */
+  int32_t da2[35];
+  memcpy(da2, da, 30 * sizeof(int32_t));
+  for (int i = 30; i < 35; i++)
+    da2[i] = 6000 + i;
+  assert(conv_continue(&dc, &dsv, da2, 35));
+  assert(dc.held.n == 29 && !strcmp(dc.via, "slot"));
+  conv_destroy(&dc);
+  slots_destroy(dsl);
+  char rmcmd[128];
+  snprintf(rmcmd, sizeof rmcmd, "rm -rf %s", sdir);
+  assert(system(rmcmd) == 0);
+
   conv_destroy(&c);
   slots_destroy(sl);
   printf("[test_serve_conv] ok\n");

@@ -116,6 +116,14 @@ static const char *hy4_effort(const Request *r) { return r->mode == CHAT_PLAIN ?
 
 static bool hy4_render(const Request *r, JsonBuf *out, char err[OSMOS_ERR])
 {
+  if (r->mode == CHAT_PLAIN && r->level[0])
+  {
+    bool ok = false;
+    for (int i = 0; i < HCHAT_EFFORTS && hy4_t.efforts[i][0]; i++)
+      ok = ok || !strcmp(hy4_t.efforts[i], r->level);
+    if (!ok)
+      return osmos_fail(err, "reasoning_effort error : %.64s, not one the template names", r->level);
+  }
   return hchat_render(r->messages, r->tools, hy4_effort(r), r->preserve_given ? r->preserve : -1, &hy4_t, out, err);
 }
 

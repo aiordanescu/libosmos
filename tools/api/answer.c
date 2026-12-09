@@ -169,18 +169,30 @@ void answer_flush(Answer *s)
     return;
   size_t n = s->text.n - s->sent;
   const size_t eos = strlen(s->d->eos);
-  if (n >= eos && !memcmp(s->text.p + s->text.n - eos, s->d->eos, eos))
+  if (n >= eos && !memcmp(s->shape.p + s->text.n - eos, s->d->eos, eos))
     n -= eos;
   if (s->phase == PHASE_DONE)
     s->phase = s->cut;
-  if (s->d->header) /* a block-shaped turn: the open block's rest, in its field (the loose message's) */
+  if (s->d->header) /* a block-shaped turn: every remaining thinking/text block, in its field (ichat_loose's) */
   {
-    if (!s->boundary)
+    const size_t end_n = strlen(s->d->block_end), limit = s->sent + n;
+    while (s->sent < limit)
     {
-      const char *e = memmem(s->shape.p + s->sent, n, s->d->block_end, strlen(s->d->block_end));
-      const size_t r = e ? (size_t)(e - (s->shape.p + s->sent)) : n;
+      if (s->boundary)
+      {
+        DialectField field;
+        const long h = s->d->header(s->shape.p + s->sent, limit - s->sent, &field);
+        if (h <= 0 || (field != DIALECT_REASONING && field != DIALECT_CONTENT))
+          break;
+        s->phase = field == DIALECT_REASONING ? PHASE_REASONING : PHASE_CONTENT;
+        s->sent += (size_t)h, s->boundary = false;
+      }
+      const char *e = memmem(s->shape.p + s->sent, limit - s->sent, s->d->block_end, end_n);
+      const size_t r = e ? (size_t)(e - (s->shape.p + s->sent)) : limit - s->sent;
       delta(s, s->text.p + s->sent, r);
-      s->sent += r;
+      s->sent += r + (e ? end_n : 0);
+      if (e)
+        s->boundary = true;
     }
     return;
   }

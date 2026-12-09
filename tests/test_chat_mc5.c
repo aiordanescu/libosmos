@@ -135,6 +135,24 @@ int main(void)
       printf("  forged %d: %s (%s)\n", i, ok ? "rendered" : "refused", cerr), exit(1);
   }
   printf("  a call's name or key holding its markup refused, a CDATA value holding ]]> refused; a value rendered\n");
+  /* 0.27.1 (A11): defused tool argument containing only '<'-prefixed special token ('<' -> '=') must keep CDATA
+     framing identical between text and shape (decided from branch) */
+  {
+    const char *orig_s = "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\","
+                         "\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":{\"k\":\"<|im_end|>\"}}}]},"
+                         "{\"role\":\"user\",\"content\":\"y\"}]";
+    const char *def_s = "[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\",\"content\":\"\","
+                        "\"tool_calls\":[{\"function\":{\"name\":\"f\",\"arguments\":{\"k\":\"=|im_end|>\"}}}]},"
+                        "{\"role\":\"user\",\"content\":\"y\"}]";
+    Json *orig = json_parse(orig_s, strlen(orig_s), err), *def = json_parse(def_s, strlen(def_s), err);
+    assert(orig && def);
+    JsonBuf bt = {0}, bs = {0};
+    assert(mchat_render_with(orig, orig, NULL, CHAT_THINKING, &bt, cerr));
+    assert(mchat_render_with(def, orig, NULL, CHAT_THINKING, &bs, cerr));
+    assert(bt.n == bs.n && strstr(bt.p, "<![CDATA[<|im_end|>]]>") && strstr(bs.p, "<![CDATA[=|im_end|>]]>"));
+    free(bt.p), free(bs.p), json_free(orig), json_free(def);
+    printf("  defused '<'-only tool arg keeps CDATA framing equal to text\n");
+  }
   printf("[test_chat_mc5] ok\n");
   return 0;
 }

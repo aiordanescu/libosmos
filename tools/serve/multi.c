@@ -14,7 +14,8 @@
 #include "osmos/mem/kv_pool.h"
 #include "osmos/err.h"
 
-#define SERVE_LINE_MAX (16u << 20) /* max stdin command line bytes (~1M token GEN + headroom) */
+#define SERVE_LINE_MIN (16u << 20) /* floor for stdin command line bytes (~1M token GEN + headroom) */
+#define SERVE_LINE_CAP (256u << 20) /* ceiling for --max-context up to 16M tokens */
 #define SERVE_WAIT_MAX 4096        /* max queued waiting requests */
 
 typedef struct LineEv
@@ -554,9 +555,9 @@ static void turn(void *scope)
     }
 }
 
-/* bounded stdin line read: rejects lines past SERVE_LINE_MAX and embedded NUL bytes instead of OOM or truncation.
+/* bounded stdin line read: rejects lines past line_max and embedded NUL bytes instead of OOM or truncation.
    returns length >= 0 on a line, -1 on EOF, -2 on OOM */
-static ssize_t read_bounded_line(FILE *f, char **buf, size_t *cap, bool *too_long, bool *has_nul)
+static ssize_t read_bounded_line(FILE *f, char **buf, size_t *cap, size_t line_max, bool *too_long, bool *has_nul)
 {
   *too_long = false, *has_nul = false;
   size_t len = 0;
@@ -581,7 +582,7 @@ static ssize_t read_bounded_line(FILE *f, char **buf, size_t *cap, bool *too_lon
       *has_nul = true;
     if (*too_long)
       continue;
-    if (len >= SERVE_LINE_MAX)
+    if (len >= line_max)
     {
       *too_long = true;
       continue;
@@ -589,8 +590,8 @@ static ssize_t read_bounded_line(FILE *f, char **buf, size_t *cap, bool *too_lon
     if (len + 1 >= *cap)
     {
       size_t nc = *cap ? *cap * 2 : 4096;
-      if (nc > SERVE_LINE_MAX + 1)
-        nc = SERVE_LINE_MAX + 1;
+      if (nc > line_max + 1)
+        nc = line_max + 1;
       char *nb = realloc(*buf, nc);
       if (!nb)
         return -2;
@@ -603,6 +604,33 @@ static ssize_t read_bounded_line(FILE *f, char **buf, size_t *cap, bool *too_lon
   if (*buf)
     (*buf)[len] = 0;
   return (ssize_t)len;
+}
+
+/* extract rid=<digits> from a GEN prefix even if the rest of the line overflowed or held a NUL */
+static bool extract_gen_rid(const char *buf, size_t len, long long *rid)
+{
+  if (!buf || len < 8 || memcmp(buf, "GEN ", 4) != 0)
+    return false;
+  const size_t scan = len < 512 ? len : 512;
+  for (size_t i = 4; i < scan;)
+  {
+    while (i < scan && buf[i] == ' ')
+      i++;
+    size_t s = i;
+    while (i < scan && buf[i] != ' ' && buf[i] != '\0' && buf[i] != '\r')
+      i++;
+    if (i - s > 4 && !memcmp(buf + s, "rid=", 4) && i - s < 28)
+    {
+      char num[32];
+      const size_t nl = i - s - 4;
+      memcpy(num, buf + s + 4, nl), num[nl] = 0;
+      if (gen_rid(num, rid))
+        return true;
+    }
+    if (i < scan && buf[i] == '\0')
+      break;
+  }
+  return false;
 }
 
 static bool post_line(Multi *m, const char *text)
@@ -628,14 +656,23 @@ static bool post_line(Multi *m, const char *text)
 static void *reader(void *arg)
 {
   Multi *m = arg;
+  const size_t need = (size_t)m->sv->max_ctx * 12 + 4096;
+  const size_t line_max = need > SERVE_LINE_CAP ? SERVE_LINE_CAP : need > SERVE_LINE_MIN ? need : SERVE_LINE_MIN;
   char *buf = NULL;
   size_t cap = 0;
   bool quit_sent = false, too_long = false, has_nul = false;
-  for (ssize_t len; (len = read_bounded_line(stdin, &buf, &cap, &too_long, &has_nul)) >= 0;)
+  for (ssize_t len; (len = read_bounded_line(stdin, &buf, &cap, line_max, &too_long, &has_nul)) >= 0;)
   {
     if (too_long || has_nul)
     {
-      if (!post_line(m, too_long ? "\x01ERR command line past maximum length" : "\x01ERR NUL byte in command line"))
+      const char *why = too_long ? "command line past maximum length" : "NUL byte in command line";
+      long long rid = 0;
+      char msg[128];
+      if (m->framed && extract_gen_rid(buf, (size_t)len, &rid))
+        snprintf(msg, sizeof msg, "\x01ERR %lld %s", rid, why);
+      else
+        snprintf(msg, sizeof msg, "\x01ERR %s", why);
+      if (!post_line(m, msg))
         break;
       continue;
     }
