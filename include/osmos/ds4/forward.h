@@ -12,6 +12,7 @@
 #include "osmos/gpu/kept.h"
 #include "osmos/model/state_io.h"
 #include "osmos/model/weights.h"
+#include "osmos/recur/recur.h"
 #include "osmos/run/probe.h"
 
 /* a batch's sub-batches of MM_MAX_TOKENS: each layer runs them all before the next, so the experts it streams are
@@ -52,6 +53,7 @@ typedef struct ForwardOptions
   uint32_t kv_tokens;    /* shared compressed-KV + indexer pool capacity in tokens (0: max_ctx) */
   uint32_t keep;         /* a pruned build (below: "keep"): each layer's keep most-picked experts the router's alone; 0
                             every expert */
+  RecurOptions recur;    /* a recurrent-depth adapter (osmos/recur/recur.h): its path and passes - {0}: none */
 } ForwardOptions;
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);
@@ -63,6 +65,7 @@ void forward_probe(Forward *f, OsmosProbe fn, void *arg);
 uint64_t forward_kv_bytes(const Forward *f);
 uint32_t forward_kv_pages(const Forward *f);
 uint32_t forward_kv_used(const Forward *f);
+const char *forward_recur_line(const Forward *f); /* the looped adapter's load line (recur_line), "" none */
 bool forward_kv_full(const Forward *f);
 void forward_kv_shuffle(Forward *f, uint64_t seed);
 

@@ -73,6 +73,17 @@ typedef struct OsmosOptions
   bool no_draft_depth; /* Qwen's MTP head's drafts a round under the floors alone, not by their cost
                           (osmos-serve's --no-draft-depth, osmos.json's "draft_depth": false: an A/B's; the others
                           refuse it) */
+  /* a recurrent-depth ("looped") adapter (osmos/recur/recur.h; osmos-serve's --recur, --recur-passes, --recur-cd,
+     --recur-cd-ref, --recur-prompt-split): its path (NULL: none), the core's passes T (1: the stock model, the adapter
+     checked), LoopCD-Hidden's omega (0: off) and its reference (false: the pass before the last, true: the first),
+     Prompt-Split (a prompt's rows every pass with the bridges off, the coda reading the first pass's exit; the
+     generated rows' bridges on - Loop4-HC's; the family then reads apart). DeepSeek-V4.1 takes it (R5-A), Qwen4 and
+     Qwen3.8-Flash-Next too (alesha-v3, Loop4-HC); the other families refuse it */
+  const char *recur;
+  uint32_t recur_passes;
+  float recur_cd;
+  bool recur_cd_first;
+  bool recur_prompt_split;
 } OsmosOptions;
 
 /*
@@ -110,6 +121,7 @@ typedef struct OsmosStats
   uint32_t kv_page_tokens;       /* tokens per KV page (KV_PAGE_TOKENS) */
   uint32_t keep, keep_of;        /* the experts a layer kept (OsmosOptions' keep, as built) of a layer's: 0, 0 where
                                     none are pruned */
+  char recur[256];               /* the looped adapter as built (recur_line): "" without one, or at T = 1 */
 } OsmosStats;
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR]);

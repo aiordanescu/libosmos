@@ -668,6 +668,319 @@ def read_tensors(path):
 PATCH_KV = {"general.abliterated_by": "Huihui.ai", "general.encrypt_type": "xor"}  # the real patch's (no architecture)
 
 
+class Recur(unittest.TestCase):
+    """a pack's looped adapter, opt-in (--recur; DeepSeek's R5-A): its checkpoint's six files fetched at the pinned commit,
+    laid out as the checkpoint's own tree under <pack>/recur/, osmos.json's recur object naming it with the checkpoint's
+    passes and omega"""
+
+    NAMES = ["loop.json", "entry.safetensors", "core/adapter_config.json", "core/adapter.safetensors",
+             "coda/adapter_config.json", "coda/adapter.safetensors"]
+
+    def test_real(self):
+        m = manifest.load(REAL)
+        r5a = m["recur"]["r5a"]
+        self.assertEqual(r5a["format"], "r5a")
+        self.assertEqual(r5a["since"], "0.27.0")
+        self.assertEqual((r5a["default"], sorted(r5a["checkpoints"])),
+                         ("v41-000060", ["r5a-000250", "r5a-000300", "v41-000060"]))
+        r5a_rev, v41_rev = "fd4a69459657a8198257ce1c171ab2e52b606562", "832ac223f41c95ecef5dd46530cb4558cb9f662e"
+        # each checkpoint's omega and passes, the commit it is pinned at, its megabytes (v41-000060's coda: 2 layers of 4)
+        for ck, (cd, passes, rev, mb) in {"r5a-000250": (0.3, 2, r5a_rev, 141), "r5a-000300": (0, 2, r5a_rev, 141),
+                                          "v41-000060": (0, 2, v41_rev, 125)}.items():
+            c = r5a["checkpoints"][ck]
+            self.assertEqual((c["cd"], c["passes"]), (cd, passes), ck)
+            self.assertEqual([m["files"][f]["path"] for f in c["files"]], [f"checkpoints/{ck}/{n}" for n in self.NAMES])
+            self.assertEqual({m["files"][f]["repo"] for f in c["files"]}, {"sliderforthewin/Looped-DeepSeek-V4.1-Flash"})
+            self.assertEqual({m["files"][f]["revision"] for f in c["files"]}, {rev}, ck)
+            self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
+        self.assertEqual(m["packs"]["osmos-evo-1017"]["recur"], "r5a")
+        self.assertEqual(m["packs"]["osmos-evo-1017-fast"]["recur"], "r5a")
+        self.assertEqual(osmos_install.needed(m, ["ud-iq1_s"], False, recur=None), osmos_install.needed(m, ["ud-iq1_s"], False))
+        ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={})
+        self.assertEqual(ids[-6:], r5a["checkpoints"]["v41-000060"]["files"])  # (the default: v41-000060, omega 0)
+        for df in m["packs"]["osmos-evo-1017"]["drafter"]:  # (DSpark beside the adapter: its taps outside the core)
+            self.assertIn(df, ids)
+        self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017-fast"], False, recur={}), ids)
+        ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={"checkpoint": "r5a-000300"})
+        self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000300"]["files"])  # (the one before it, on request)
+
+    def test_real_qwen4(self):
+        """Qwen4's alesha-v3 adapters: Jason Titus's (the default, T 3) and xupremix's (T 2), each a checkpoint and its
+        sidecar at its repo's top, pinned; both Qwen4 packs name them"""
+        m = manifest.load(REAL)
+        v3 = m["recur"]["alesha-v3-qwen4"]
+        self.assertEqual((v3["format"], v3["default"], sorted(v3["checkpoints"])), ("alesha-v3", "titus", ["titus", "xupremix"]))
+        for ck, (repo, rev, names, passes, mb) in {
+                "titus": ("sliderforthewin/Looped-Qwen4-35B-A3B", "7b08957d6bf36562a825e3c248285c37f6c361b6",
+                          ["ckpt_best_alesha_v3.safetensors", "ckpt_best_alesha_v3.json"], 3, 104),
+                "xupremix": ("xupremix/Looped-Qwen4-35B-A3B", "563e1c1591295459db4050ba9937d5b64eacfbcc",
+                             ["ckpt_final.safetensors", "ckpt_final.json"], 2, 218)}.items():
+            c = v3["checkpoints"][ck]
+            self.assertEqual((c["root"], c["passes"], c["cd"]), ("", passes, 0), ck)
+            self.assertEqual([m["files"][f]["path"] for f in c["files"]], names, ck)
+            self.assertEqual({(m["files"][f]["repo"], m["files"][f]["revision"]) for f in c["files"]}, {(repo, rev)}, ck)
+            self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
+            self.assertEqual(manifest.recur_checkpoint(v3, c, m), names[0], ck)
+        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"):
+            self.assertEqual(m["packs"][pid]["recur"], ["alesha-v3-qwen4", "loop4hc"], pid)
+            self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
+            self.assertTrue(manifest.drafter_beside(m["packs"][pid], {}), pid)  # (its inline MTP head beside the adapter)
+
+    def test_real_qwen38(self):
+        """Qwen3.8-Flash-Next's alesha-v3 adapters: Jason Titus's merged one (the default, T 2) and alesha-pro's (T 2),
+        each a checkpoint and its sidecar at its repo's top, pinned; both Qwen3.8 packs name them"""
+        m = manifest.load(REAL)
+        v3 = m["recur"]["alesha-v3-qwen38"]
+        self.assertEqual((v3["format"], v3["default"], sorted(v3["checkpoints"])), ("alesha-v3", "titus", ["alesha", "titus"]))
+        for ck, (repo, rev) in {
+                "titus": ("sliderforthewin/Looped-Qwen3.8-Flash-Next", "a54edcdd16e8336bb41bb128c9a1451f8b56bc1b"),
+                "alesha": ("alesha-pro/Looped-Qwen3.8-Flash-Next", "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec")}.items():
+            c = v3["checkpoints"][ck]
+            self.assertEqual((c["root"], c["passes"], c["cd"]), ("", 2, 0), ck)
+            self.assertEqual([m["files"][f]["path"] for f in c["files"]], ["ckpt_final.safetensors", "ckpt_final.json"], ck)
+            self.assertEqual({(m["files"][f]["repo"], m["files"][f]["revision"]) for f in c["files"]}, {(repo, rev)}, ck)
+            self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, 280, ck)
+            self.assertTrue(all(len(m["files"][f]["sha256"]) == 64 for f in c["files"]), ck)
+            self.assertEqual(manifest.recur_checkpoint(v3, c, m), "ckpt_final.safetensors", ck)
+        for pid in ("qwen38-ud-iq3_xxs", "qwen38-ud-q4_k_xl"):
+            self.assertEqual(m["packs"][pid]["recur"], "alesha-v3-qwen38", pid)
+            self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
+            self.assertEqual(osmos_install.needed(m, [pid], False, recur={"checkpoint": "alesha"})[-2:],
+                             v3["checkpoints"]["alesha"]["files"])
+
+    def test_v3_laid_out(self):
+        """an alesha-v3 checkpoint laid out as its two files under <pack>/recur/, osmos.json's recur path the
+        .safetensors (the loader tells the format by its sidecar); a checkpoint without its sidecar refused"""
+        with tempfile.TemporaryDirectory() as d:
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")
+            os.makedirs(have)
+            shard = os.path.join(have, "M-00001-of-00001.gguf")
+            gguf(shard, 1, 1, b"w" * 500)
+            files = {"s": entry(shard)}
+            for n in ("ckpt.safetensors", "ckpt.json", "other.json"):
+                p = os.path.join(have, n)
+                put(p, n.encode())
+                files[n] = dict(entry(p), path=n)
+            ck = {"root": "", "passes": 3, "cd": 0, "files": ["ckpt.safetensors", "ckpt.json"]}
+            m = {"version": 1, "rig": RIG_PIN, "files": files,
+                 "recur": {"v": {"title": "t", "format": "alesha-v3", "since": "999.0.0", "default": "a",
+                                 "checkpoints": {"a": ck}}},
+                 "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [],
+                                 "overlay": None, "recur": "v", "rig": ROW, "settings": {"max_context": 4096}}}}
+            out = layout.lay(m, "p", models, [have], False, False, None, recur={})
+            pack = os.path.join(models, "p")
+            self.assertEqual(layout.read_config(out)["recur"],
+                             {"path": os.path.join(pack, "recur", "ckpt.safetensors"), "passes": 3, "cd": 0})
+            self.assertEqual(open(os.path.join(pack, "recur", "ckpt.json"), "rb").read(), b"ckpt.json")
+            for bad in (["ckpt.safetensors"], ["ckpt.safetensors", "other.json"]):
+                with self.assertRaisesRegex(manifest.ManifestError, "alesha-v3's"):
+                    manifest.check(dict(m, recur={"v": dict(m["recur"]["v"], checkpoints={"a": dict(ck, files=bad)})}))
+
+    def fixture(self, d):
+        have, models = os.path.join(d, "have"), os.path.join(d, "models")
+        os.makedirs(have)
+        shard = os.path.join(have, "M-00001-of-00001.gguf")
+        gguf(shard, 1, 1, b"w" * 500)
+        dr = os.path.join(have, "draft.bin")
+        put(dr, b"draft" * 16)
+        files, cks = {"s": entry(shard), "dr": entry(dr)}, {}
+        for ck, (passes, cd) in {"c250": (2, 0.3), "c300": (2, 0)}.items():
+            ids = []
+            for n in self.NAMES:
+                p = os.path.join(have, f"{ck}-" + n.replace("/", "-"))
+                put(p, (ck + n).encode())
+                fid = f"{ck}-{n}"
+                files[fid] = dict(entry(p), path=f"checkpoints/{ck}/{n}")
+                ids.append(fid)
+            cks[ck] = {"root": f"checkpoints/{ck}/", "passes": passes, "cd": cd, "files": ids}
+        m = {"version": 1, "rig": RIG_PIN, "files": files,
+             "recur": {"r": {"title": "t", "format": "r5a", "since": "999.0.0", "default": "c250", "checkpoints": cks}},
+             "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": ["dr"], "overlay": None,
+                             "recur": "r", "rig": ROW, "settings": {"max_context": 4096}},
+                       "q": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [], "overlay": None,
+                             "rig": dict(ROW, id="q"), "settings": {"max_context": 4096}}}}
+        return have, models, manifest.check(m)
+
+    def test_laid_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            have, models, m = self.fixture(d)
+            out = layout.lay(m, "p", models, [have], False, False, None)   # (no --recur: none; drafter kept)
+            cfg0 = layout.read_config(out)
+            self.assertNotIn("recur", cfg0)
+            self.assertIn("drafter", cfg0)
+            self.assertFalse(os.path.exists(os.path.join(models, "p", "recur")))
+            out = layout.lay(m, "p", models, [have], False, False, None, recur={})
+            cfg, pack = layout.read_config(out), os.path.join(models, "p")
+            self.assertEqual(cfg["recur"], {"path": os.path.join(pack, "recur"), "passes": 2, "cd": 0.3})
+            self.assertEqual(cfg["drafter"], cfg0["drafter"])  # (DSpark beside the adapter: its taps outside the core)
+            self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur={}))
+            self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur=None))
+            for kind, beside in (("dspark", True), ("inline", True), ("mtp", True), ("dfly", False), ("dflash", False)):
+                self.assertEqual(manifest.drafter_beside({"drafter_kind": kind}, {}), beside, kind)  # (DSpark & Qwen MTP)
+                self.assertTrue(manifest.drafter_beside({"drafter_kind": kind}, None), kind)
+            for n in self.NAMES:
+                self.assertEqual(open(os.path.join(pack, "recur", n), "rb").read(), b"c250" + n.encode(), n)
+            out = layout.lay(m, "p", models, [have], False, False, None,   # (the full-precision checkpoint, T 3)
+                             recur={"checkpoint": "c300", "passes": 3})
+            self.assertEqual(layout.read_config(out)["recur"], {"path": os.path.join(pack, "recur"), "passes": 3, "cd": 0})
+            self.assertEqual(open(os.path.join(pack, "recur", "loop.json"), "rb").read(), b"c300loop.json")
+            out = layout.lay(m, "p", models, [have], False, False, None, recur={"cd": 0.5})
+            self.assertEqual(layout.read_config(out)["recur"]["cd"], 0.5)
+            with self.assertRaisesRegex(layout.LayoutError, "no recur"):
+                layout.lay(m, "q", models, [have], False, False, None, recur={})
+            with self.assertRaisesRegex(layout.LayoutError, "c9"):
+                layout.lay(m, "p", models, [have], False, False, None, recur={"checkpoint": "c9"})
+            with self.assertRaisesRegex(layout.LayoutError, "passes"):
+                layout.lay(m, "p", models, [have], False, False, None, recur={"passes": 9})
+
+    def test_asked(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, _, m = self.fixture(d)
+            ask = lambda *argv: osmos_install.recur_ask(m, osmos_install.parser().parse_args(list(argv)))  # noqa: E731
+            self.assertIsNone(ask("p"))
+            self.assertEqual(ask("p", "--recur"), {"checkpoint": None, "passes": None, "cd": None, "prompt_split": None})
+            self.assertEqual(ask("p", "--recur", "c300", "--recur-passes", "3", "--recur-cd", "0.25"),
+                             {"checkpoint": "c300", "passes": 3, "cd": 0.25, "prompt_split": None})
+            for argv, why in ((("p", "--recur-passes", "2"), "nothing without"), (("p", "--recur-cd", "0.3"), "nothing without"),
+                              (("p", "--recur-prompt-split"), "nothing without"),
+                              (("p", "--recur", "--recur-prompt-split"), "Prompt-Split: not r5a's"),
+                              (("q", "--recur"), "no recur"), (("p", "--recur", "c9"), "c9"),
+                              (("--recur",), "pack"), (("--recur", "p"), "pack"),
+                              (("p", "--recur", "--rig"), "999.0.0")):  # (a release past this checkout's)
+                with self.assertRaisesRegex(SystemExit, why, msg=argv):
+                    ask(*argv)
+            self.assertIsNotNone(ask("p", "--recur", "--rig", "--rig-dev"))
+            with self.assertRaisesRegex(SystemExit, "--recur --npu p: a looped core"):  # (T 2: no NPU beside it)
+                ask("p", "--recur", "--npu")
+            self.assertEqual(ask("p", "--recur", "--recur-passes", "1", "--npu")["passes"], 1)  # (T 1: the stock model)
+            for bad in ("0", "9", "x"):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    osmos_install.recur_passes(bad)
+            for bad in ("nan", "inf", "x"):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    osmos_install.recur_cd(bad)
+
+    def test_manifest_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, _, m = self.fixture(d)
+            for edit, why in ((lambda x: x["packs"]["p"].update(recur="nope"), "not an adapter"),
+                              (lambda x: x["recur"]["r"].update(default="nope"), "default"),
+                              (lambda x: x["recur"]["r"].update(format="v3"), "format"),
+                              (lambda x: x["recur"]["r"].update(since="soon"), "since"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(passes=9), "passes"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(cd="0.3"), "cd"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(root="other/"), "not under"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(files=["nope"]), "published file"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"]["files"].pop(0), "no loop.json"),
+                              (lambda x: x["recur"]["r"]["checkpoints"]["c250"].update(prompt_split=True), "not r5a's")):
+                bad = json.loads(json.dumps(m))
+                edit(bad)
+                with self.assertRaisesRegex(manifest.ManifestError, why):
+                    manifest.check(bad)
+
+
+class RecurLoop4HC(unittest.TestCase):
+    """Qwen4-35B-A3B's second looped adapter (--recur loop4hc; 0xBakeer's Loop4-HC v3.0) beside alesha-v3's (the packs'
+    default): a checkpoint is one .safetensors and the .json beside it, at the repo's top and its pinned commit, laid
+    out under <pack>/recur/ with osmos.json's recur path the .safetensors; Prompt-Split (--recur-prompt-split) the
+    format's alone; a pack's adapters a list, their checkpoints' ids apart"""
+
+    REV = "4799cbc439b405d1bed9a0762da4fbe05c8da6c2"
+    STEM = "loop4hc_v30_qwen4_35b_zero_lora_"
+
+    def test_real(self):
+        m = manifest.load(REAL)
+        l = m["recur"]["loop4hc"]
+        self.assertEqual((l["format"], l["default"], sorted(l["checkpoints"])),
+                         ("loop4hc", "loop4hc", ["loop4hc", "loop4hc-bf16"]))
+        for ck, kind, mb in (("loop4hc", "fp32", 69), ("loop4hc-bf16", "bf16", 34)):  # (the card's: 69.64, 34.82 MB)
+            c = l["checkpoints"][ck]
+            self.assertEqual((c["root"], c["passes"], c["cd"], c["cd_ref"], c.get("prompt_split", False)),
+                             ("", 3, 0, "first", False), ck)
+            self.assertEqual([m["files"][f]["path"] for f in c["files"]],
+                             [self.STEM + kind + ".safetensors", self.STEM + kind + ".json"])
+            self.assertEqual(manifest.recur_checkpoint(l, c, m), self.STEM + kind + ".safetensors")
+            self.assertEqual({(m["files"][f]["repo"], m["files"][f]["revision"]) for f in c["files"]},
+                             {("0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B", self.REV)})
+            self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
+        self.assertEqual(m["files"]["loop4hc-v30-fp32"]["sha256"],  # (the card's own table)
+                         "9f0f2f9bed59464da6517f306fb074369ce13741924af9cb97b3595462e99214")
+        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"):
+            p, want = m["packs"][pid], {"checkpoint": "loop4hc"}
+            self.assertEqual(manifest.pack_adapters(p), ["alesha-v3-qwen4", "loop4hc"])
+            self.assertEqual(osmos_install.needed(m, [pid], False, recur=want)[-2:], l["checkpoints"]["loop4hc"]["files"])
+            self.assertEqual(manifest.recur_choice(m, p, want)[2:], (3, 0, False, "loop4hc"))
+            self.assertEqual(manifest.recur_choice(m, p, dict(want, prompt_split=True))[4], True)
+            self.assertEqual(manifest.recur_choice(m, p, {})[0], "titus")  # (the pack's default: its first adapter's)
+            with self.assertRaisesRegex(manifest.ManifestError, "not alesha-v3's"):
+                manifest.recur_choice(m, p, {"prompt_split": True})
+        with self.assertRaisesRegex(manifest.ManifestError, "Prompt-Split: not r5a's"):
+            manifest.recur_choice(m, m["packs"]["osmos-evo-1017"], {"prompt_split": True})
+
+    def fixture(self, d):
+        have, models = os.path.join(d, "have"), os.path.join(d, "models")
+        os.makedirs(have)
+        shard = os.path.join(have, "M-00001-of-00001.gguf")
+        gguf(shard, 1, 1, b"w" * 500)
+        files, cks = {"s": entry(shard)}, {}
+        for ck in ("fp32", "bf16"):
+            ids = []
+            for ext in (".safetensors", ".json"):
+                p = os.path.join(have, self.STEM + ck + ext)
+                put(p, (ck + ext).encode())
+                files[ck + ext] = dict(entry(p), path=self.STEM + ck + ext)
+                ids.append(ck + ext)
+            cks[ck] = {"root": "", "passes": 3, "cd": 0, "cd_ref": "first", "files": ids}
+        m = {"version": 1, "rig": RIG_PIN, "files": files,
+             "recur": {"h": {"title": "t", "format": "loop4hc", "since": "999.0.0", "default": "fp32", "checkpoints": cks}},
+             "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [], "overlay": None,
+                             "recur": "h", "rig": ROW, "settings": {"max_context": 4096}}}}
+        return have, models, manifest.check(m)
+
+    def test_laid_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            have, models, m = self.fixture(d)
+            pack = os.path.join(models, "p")
+            out = layout.lay(m, "p", models, [have], False, False, None, recur={})
+            st = os.path.join(pack, "recur", self.STEM + "fp32.safetensors")
+            self.assertEqual(layout.read_config(out)["recur"], {"path": st, "passes": 3, "cd": 0, "cd_ref": "first"})
+            self.assertEqual(open(st[:-len(".safetensors")] + ".json", "rb").read(), b"fp32.json")  # (its sidecar beside it)
+            out = layout.lay(m, "p", models, [have], False, False, None,
+                             recur={"checkpoint": "bf16", "prompt_split": True, "cd": 0.15})
+            self.assertEqual(layout.read_config(out)["recur"],
+                             {"path": os.path.join(pack, "recur", self.STEM + "bf16.safetensors"), "passes": 3, "cd": 0.15,
+                              "cd_ref": "first", "prompt_split": True})
+
+    def test_asked(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, _, m = self.fixture(d)
+            ask = lambda *argv: osmos_install.recur_ask(m, osmos_install.parser().parse_args(list(argv)))  # noqa: E731
+            self.assertEqual(ask("p", "--recur", "--recur-prompt-split"),
+                             {"checkpoint": None, "passes": None, "cd": None, "prompt_split": True})
+            self.assertEqual(ask("p", "--recur", "bf16")["prompt_split"], None)
+
+    def test_manifest_checks(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, _, m = self.fixture(d)
+            for edit, why in ((lambda x: x["recur"]["h"]["checkpoints"]["fp32"]["files"].pop(1), "its .json beside it"),
+                              (lambda x: x["recur"]["h"]["checkpoints"]["fp32"]["files"].append("bf16.json"),
+                               "its .json beside it"),
+                              (lambda x: x["files"]["fp32.json"].update(path=self.STEM + "bf16.json"), "its .json beside it"),
+                              (lambda x: x["packs"]["p"].update(recur=["h", "h"]), "not apart"),
+                              (lambda x: x["packs"]["p"].update(recur=[]), "a list of them"),
+                              (lambda x: x["packs"]["p"].update(recur=["h", 7]), "a list of them"),
+                              (lambda x: x["recur"]["h"]["checkpoints"]["fp32"].update(prompt_split="yes"), "true or false"),
+                              (lambda x: x["recur"]["h"]["checkpoints"]["fp32"].update(cd_ref="last"), "prev or first"),
+                              (lambda x: x["recur"]["h"]["checkpoints"]["fp32"].update(root="x"), "root")):
+                bad = json.loads(json.dumps(m))
+                edit(bad)
+                with self.assertRaisesRegex(manifest.ManifestError, why):
+                    manifest.check(bad)
+            ok = json.loads(json.dumps(m))
+            ok["recur"]["h"]["checkpoints"]["fp32"]["prompt_split"] = True  # (the format's: taken)
+            manifest.check(ok)
+
+
 class Overlay(unittest.TestCase):
     KEY = b"k3y-text-of-the-patch"
 

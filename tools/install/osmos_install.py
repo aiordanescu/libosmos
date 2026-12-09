@@ -3,14 +3,16 @@
 
     tools/install/osmos_install.py --list
     tools/install/osmos_install.py ud-iq1_s [ud-iq1_m] [--models DIR] [--have DIR ...] [--trust-size]
-                                   [--abliterated] [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
+                                   [--abliterated] [--recur [CHECKPOINT] [--recur-passes T] [--recur-cd OMEGA]
+                                    [--recur-prompt-split]]
+                                   [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
     tools/install/osmos_install.py --doctor [--models DIR]
 
 the packs and their files: packs.json beside this (every file pinned to a commit and its SHA-256). each file taken
 from the user's own (--have: any file of its bytes and hash under those directories, renamed or not) or downloaded
 at its commit and checked; the engine built from this checkout; each pack laid out under --models (its shards, the
 Engram table as its slot, the picks, the drafter - DSpark's directory, or Qwen's MTP head - the overlay if
---abliterated, osmos.json). then --rig registers it
+--abliterated, a looped adapter if --recur, osmos.json). then --rig registers it
 in rig (~/.rig: a row rig launches, the default model only when asked; rig itself installed first when it is
 not here - its install.sh at the manifest's pinned release, checked by SHA-256), --serve starts osmos-api. design: DESIGN.md,
 "the installer"."""
@@ -90,7 +92,7 @@ def inputs(m, fid, made=lambda fid: False):
     return [d["patch"], d["key"]] + d["model"]
 
 
-def needed(m, pids, abliterated, made=lambda fid: False):
+def needed(m, pids, abliterated, made=lambda fid: False, recur=None):
     ids = []
     for pid in pids:
         p = m["packs"][pid]
@@ -99,10 +101,13 @@ def needed(m, pids, abliterated, made=lambda fid: False):
         ids += [p["table"]["file"]] if p.get("table") else []
         ids += [p["engram"]] if p.get("engram") else []
         ids += [p["picks"]] if p.get("picks") else []
-        ids += p.get("drafter") or []
+        if manifest.drafter_beside(p, recur):
+            ids += p.get("drafter") or []
         ids += [p["lsa"]] if p.get("lsa") else []
         if abliterated and p.get("overlay"):
             ids += inputs(m, p["overlay"])
+        if recur is not None:
+            ids += manifest.recur_choice(m, p, recur)[1]["files"]
     return list(dict.fromkeys(ids))
 
 
@@ -166,6 +171,57 @@ def ctx_length(v):
     return n
 
 
+def recur_passes(v):
+    """--recur-passes: the core's passes, a whole count within manifest.RECUR_PASSES (1: the stock model's bits)"""
+    lo, hi = manifest.RECUR_PASSES
+    try:
+        n = int(v)
+    except ValueError:
+        n = 0
+    if not lo <= n <= hi:
+        raise argparse.ArgumentTypeError(f"{v}: a whole count of passes from {lo} to {hi} (1: the stock model)")
+    return n
+
+
+def recur_cd(v):
+    """--recur-cd: LoopCD-Hidden's omega, a finite number (0: off)"""
+    try:
+        x = float(v)
+    except ValueError:
+        x = float("nan")
+    if not abs(x) < 1e6:
+        raise argparse.ArgumentTypeError(f"{v}: a number (LoopCD-Hidden's omega; 0 off)")
+    return x
+
+
+def recur_ask(m, a):
+    """--recur's request ({checkpoint, passes, cd, prompt_split}, each or None for the pack's own), or None without
+    --recur - refused before anything is fetched: a pack with no adapter, a checkpoint it has not, Prompt-Split for an
+    adapter without it, an adapter the release --rig builds lacks, the NPU beside a looped core (T 2 or more:
+    osmos-serve's builds refuse it)"""
+    if a.recur is None:
+        if a.recur_passes is not None or a.recur_cd is not None or a.recur_prompt_split:
+            raise SystemExit("--recur-passes, --recur-cd and --recur-prompt-split are nothing without --recur")
+        return None
+    if not a.packs:
+        raise SystemExit("--recur needs a pack name (put the pack before --recur, e.g. osmos_install.py osmos-evo-1017 --recur [CHECKPOINT])")
+    want = {"checkpoint": a.recur or None, "passes": a.recur_passes, "cd": a.recur_cd,
+            "prompt_split": True if a.recur_prompt_split else None}
+    for pid in a.packs:
+        try:
+            _, _, passes, _, _, lid = manifest.recur_choice(m, m["packs"][pid], want)
+        except manifest.ManifestError as x:
+            raise SystemExit(f"--recur {pid}: {x}")
+        if getattr(a, "npu", False) and passes > 1:
+            raise SystemExit(f"--recur --npu {pid}: a looped core (T {passes}) runs on the GPU alone - the NPU's share of "
+                             "the experts is not run under it; --npu without --recur, or --recur-passes 1")
+        since = m["recur"][lid]["since"]
+        if a.rig and not a.rig_dev and tuple(map(int, own_version().split("."))) < tuple(map(int, since.split("."))):
+            raise SystemExit(f"--recur --rig {pid}: osmos {since} is the first release that runs the adapter (this is "
+                             f"{own_version()}); --rig-dev registers this checkout's own")
+    return want
+
+
 def parser():
     ap = argparse.ArgumentParser(description="osmos-install: a pack from a stock Strix Halo, or from files you have")
     ap.add_argument("packs", nargs="*")
@@ -177,6 +233,21 @@ def parser():
     ap.add_argument("--trust-size", action="store_true",
                     help="take your large files by bytes alone (small ones are hashed still)")
     ap.add_argument("--abliterated", action="store_true", help="the abliteration overlay (huihui-ai), opt-in")
+    ap.add_argument("--recur", nargs="?", const="", default=None, metavar="CHECKPOINT",
+                    help="the pack's looped adapter (opt-in): its checkpoint fetched and osmos.json's recur set. "
+                         "DeepSeek-V4.1's R5-A (~126 MB): v41-000060, T 2, LoopCD off by default (the coda's adapters "
+                         "on layers 36-37 alone: reasoning that closes where r5a-000300's sometimes never did), or "
+                         "r5a-000300 (T 2, LoopCD off; ~141 MB), or r5a-000250 "
+                         "(T 2, omega 0.3: tuned for sushi's STQ packs, word salad on these packs, #1). Qwen4-35B-A3B's: "
+                         "the pack's first adapter's default, or loop4hc (0xBakeer's Loop4-HC v3.0, FP32 ~70 MB, T 3, "
+                         "LoopCD off) or loop4hc-bf16 (~35 MB)")
+    ap.add_argument("--recur-passes", type=recur_passes, default=None, metavar="T",
+                    help="--recur's passes of the core, 1 to 8 (the checkpoint's own by default: 2)")
+    ap.add_argument("--recur-cd", type=recur_cd, default=None, metavar="OMEGA",
+                    help="--recur's LoopCD-Hidden omega (the checkpoint's own by default; 0 off)")
+    ap.add_argument("--recur-prompt-split", action="store_true",
+                    help="--recur's Prompt-Split (Loop4-HC's): a prompt read with every pass's bridges off, the "
+                         "answer's tokens bridged (Uniform, every token bridged, by default)")
     ap.add_argument("--npu", action="store_true",
                     help="the NPU beside the GPU for prompts (0.7.0, opt-in): its kernels fetched, osmos built with it")
     ap.add_argument("--ctx", type=ctx_length, default=None,
@@ -289,18 +360,25 @@ def run():
         print(f"  {old}: now {manifest.pack_id(m, old)}")
     a.packs = list(dict.fromkeys(manifest.pack_id(m, p) for p in a.packs))
     if a.list or not a.packs:
+        if not a.list and (a.recur is not None or a.recur_passes is not None or a.recur_cd is not None or a.recur_prompt_split):
+            recur_ask(m, a)
         for pid, p in m["packs"].items():
             print(f"{pid:12s} {p['title']}")
             if p.get("quality"):  # 0.6.6's reference (DESIGN.md): the distance from the model's own weights
                 qd = p["quality"]
                 print(f"{'':12s} quality: KL {qd.get('wiki_kld', '-')} on Wiki text, {qd.get('agent_kld', '-')} on agent "
                       f"traces (0 the model's own weights; lower is closer)")
+            for lid in manifest.pack_adapters(p):  # (its looped adapters, opt-in)
+                l = m["recur"][lid]
+                print(f"{'':12s} --recur: a looped adapter ({l['format']}), T {l['checkpoints'][l['default']]['passes']} "
+                      f"({' | '.join(l['checkpoints'])})")
         return 0
     for pid in a.packs:
         if pid not in m["packs"]:
             raise SystemExit(f"no pack {pid!r}: --list names them")
     if a.rig:
         rig_rooms(m, a.packs, a.ctx)
+    recur = recur_ask(m, a)
     print("the machine:")
     if not (check(host.gpu()) & check(host.gpu_memory(gpu_need(m, a.packs)))):
         raise SystemExit("not a machine osmos runs on as it is: the lines above say why")
@@ -312,9 +390,12 @@ def run():
                 raise SystemExit(f"--npu: pack {pid} has no NPU kernels (the GPU alone runs it)")
     print("the files:")
     made = lambda fid: layout.made(m, fid, a.models, a.have, a.trust_size)  # noqa: E731
-    ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made) +
+    ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made, recur) +
                              ([m["packs"][p]["npu"] for p in a.packs] if a.npu else [])))
     found, fetch_ids = plan(m, ids, a.have, a.trust_size)
+    for pid in a.packs if recur is not None else []:
+        ck, _, passes, cd, split, _ = manifest.recur_choice(m, m["packs"][pid], recur)
+        print(f"  recur  {pid}: {ck}, {passes} passes, LoopCD omega {cd:g}{', Prompt-Split' if split else ''}")
     if not check(host.disk(a.models, fetch_bytes(m, fetch_ids, a.models))):
         raise SystemExit("not enough disk")
     if not check(host.tools(bool(fetch_ids), not a.no_build)):
@@ -329,7 +410,7 @@ def run():
     cfgs = []
     for pid in a.packs:
         print(f"the pack {pid}:")
-        cfgs.append(layout.lay(m, pid, a.models, a.have, a.trust_size, a.abliterated, get, found, npu=a.npu, ctx=a.ctx))
+        cfgs.append(layout.lay(m, pid, a.models, a.have, a.trust_size, a.abliterated, get, found, npu=a.npu, ctx=a.ctx, recur=recur))
         print(f"  {cfgs[-1]}")
     if a.rig:
         print("rig:")

@@ -173,9 +173,11 @@ def _npu(tar, out):
     os.rename(tmp, out)
 
 
-def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None):
+def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None, recur=None):
     """the pack's folder made; the path of its osmos.json. npu: its NPU kernels unpacked and named (0.7.0). ctx: the
-    context length (--ctx, 0.7.3) in place of the pack's max_context - osmos.json's, so osmos-api and rig's row agree"""
+    context length (--ctx, 0.7.3) in place of the pack's max_context - osmos.json's, so osmos-api and rig's row agree.
+    recur: {checkpoint, passes, cd, prompt_split} (--recur; each or None for the pack's own): the looped adapter's
+    checkpoint laid out under <pack>/recur/ and osmos.json's recur object naming it (its folder, or its .safetensors)"""
     pack = m["packs"][pid]
     out = os.path.join(models, pid)
     os.makedirs(out, exist_ok=True)
@@ -197,20 +199,21 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         src, _ = _resolve(m, pack["picks"], have, trust_size, fetch, found)
         cfg["picks"] = os.path.join(out, "osmos-picks.bin")
         _link(src, cfg["picks"])
-    if pack.get("drafter_kind") == "inline":  # inline MTP head in the model's shard (osmos-serve --dspark inline)
-        cfg["drafter"] = "inline"
-    elif pack.get("drafter") and pack.get("drafter_kind", "dspark") in ("mtp", "dfly", "dflash"):  # one file: osmos.json names it
-        fid = pack["drafter"][0]
-        src, _ = _resolve(m, fid, have, trust_size, fetch, found)
-        cfg["drafter"] = os.path.join(out, os.path.basename(m["files"][fid]["path"]))
-        _link(src, cfg["drafter"])
-    elif pack.get("drafter"):
-        d = os.path.join(out, "dspark")
-        os.makedirs(d, exist_ok=True)
-        for fid in pack["drafter"]:
+    if manifest.drafter_beside(pack, recur):  # (with --recur: a drafter this build runs beside the adapter, or none)
+        if pack.get("drafter_kind") == "inline":  # inline MTP head in the model's shard (osmos-serve --dspark inline)
+            cfg["drafter"] = "inline"
+        elif pack.get("drafter") and pack.get("drafter_kind", "dspark") in ("mtp", "dfly", "dflash"):  # one file: osmos.json names it
+            fid = pack["drafter"][0]
             src, _ = _resolve(m, fid, have, trust_size, fetch, found)
-            _link(src, os.path.join(d, os.path.basename(m["files"][fid]["path"])))
-        cfg["drafter"] = d
+            cfg["drafter"] = os.path.join(out, os.path.basename(m["files"][fid]["path"]))
+            _link(src, cfg["drafter"])
+        elif pack.get("drafter"):
+            d = os.path.join(out, "dspark")
+            os.makedirs(d, exist_ok=True)
+            for fid in pack["drafter"]:
+                src, _ = _resolve(m, fid, have, trust_size, fetch, found)
+                _link(src, os.path.join(d, os.path.basename(m["files"][fid]["path"])))
+            cfg["drafter"] = d
     if pack.get("lsa"):  # latent sparse attention's maps: osmos.json names them (osmos-serve --lsa)
         src, _ = _resolve(m, pack["lsa"], have, trust_size, fetch, found)
         cfg["lsa"] = os.path.join(out, os.path.basename(m["files"][pack["lsa"]]["path"]))
@@ -229,6 +232,23 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         src, _ = _resolve(m, pack["npu"], have, trust_size, fetch, found)
         cfg["npu"] = os.path.join(out, "npu")
         _npu(src, cfg["npu"])
+    if recur is not None:
+        try:
+            _, c, passes, cd, split, lid = manifest.recur_choice(m, pack, recur)
+        except manifest.ManifestError as x:
+            raise LayoutError(f"pack {pid}: {x}")
+        d = os.path.join(out, "recur")
+        for fid in c["files"]:  # (the checkpoint's own tree: R5-A's loop.json, entry.safetensors, core/, coda/;
+            src, _ = _resolve(m, fid, have, trust_size, fetch, found)  # alesha-v3's checkpoint and its sidecar)
+            dst = os.path.join(d, m["files"][fid]["path"][len(c["root"]):])
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            _link(src, dst)
+        ck = manifest.recur_checkpoint(m["recur"][lid], c, m)  # (osmos-serve --recur: the directory, or the file)
+        cfg["recur"] = {"path": os.path.join(d, ck) if ck else d, "passes": passes, "cd": cd}
+        if c.get("cd_ref"):  # (the adapter's own LoopCD reference: Loop4-HC's the first pass's exit)
+            cfg["recur"]["cd_ref"] = c["cd_ref"]
+        if split:
+            cfg["recur"]["prompt_split"] = True
     cfg.update(pack["settings"])
     if ctx:
         cfg["max_context"] = ctx

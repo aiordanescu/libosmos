@@ -2,7 +2,8 @@
 // through its ledger - what the library's own code holds from HIP and HSA (alloc_count.h: the linker's --wrap) the
 // ledger's count, byte for byte, after osmos_create, with sequences, after a step and a drafted round, after a
 // sequence's destroy; and after osmos_destroy and osmos_close nothing held at all. every family's pack (a name: that
-// pack alone); 77 if none here.
+// pack alone), and DeepSeek's (with DSpark beside it too), Qwen4's and Qwen3.8's with a looped adapter at T = 2 (the
+// recur module's buffers its own record's; Qwen4's Loop4-HC with Prompt-Split: its bridges and history); 77 if none here.
 #include <hip/hip_runtime.h>
 
 #include <cstdio>
@@ -29,6 +30,8 @@ struct Pack {
   const char* drafter;  // under $HOME, or NULL
   bool smallest;        // the smallest build (every expert streamed): a pack past this machine's memory whole
   bool need_drafter;    // skip if drafter is absent (avoids duplicating the base pack without it)
+  const char* recur;    // under $HOME: a looped adapter run at T = 2 (skipped when absent), or NULL
+  bool prompt_split;    // the adapter's Prompt-Split on (Loop4-HC's)
 };
 
 static const Pack kPacks[] = {
@@ -43,10 +46,29 @@ static const Pack kPacks[] = {
      nullptr, true},
     {"qwen38-ud-iq3_xxs", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf", nullptr,
      "/Models/qwen38/DFlash2/dflash2-Q8_0.gguf", true},
+    // and with Jason Titus's alesha-v3 adapter at T = 2 (bridges and LoRAs on the GPU), drafted by its MTP head (the
+    // loop refuses DFlash2's taps)
+    {"qwen38-ud-iq3_xxs-recur", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+     nullptr, "/Models/osmos/qwen38-ud-iq3_xxs/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", true, false,
+     "/osmos-recur-adapters/qwen38/titus/ckpt_final.safetensors"},
     {"hy4-flash", "/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf", nullptr,
      "/Models/osmos/hy4-flash/model-00148-of-00148.safetensors", true},
     {"osmos-evo", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf", nullptr, nullptr,
      false},
+    {"osmos-evo-recur", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf", nullptr,
+     nullptr, false, false, "/Models/looped-dsv41/checkpoints/v41-000060"},
+    // and with DSpark beside it (its taps, layers 37-39, past the core): the drafted round's buffers too
+    {"osmos-evo-recur-dspark", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf",
+     nullptr, "/Models/osmos/osmos-evo/dspark", false, true, "/Models/looped-dsv41/checkpoints/v41-000060"},
+    // Qwen4-35B-A3B (UD-IQ4_XS, the q4x family) stock and with Jason Titus's alesha-v3 adapter (its bridges on the GPU)
+    {"qwen4-iq4xs", "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", nullptr, nullptr, false},
+    {"qwen4-iq4xs-recur", "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", nullptr, nullptr,
+     false, false, "/osmos-recur-adapters/titus/ckpt_best_alesha_v3.safetensors"},
+    {"qwen4-iq4xs-recur-x", "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", nullptr, nullptr,
+     false, false, "/osmos-recur-adapters/xupremix/ckpt_final.safetensors"},  // (its LoRAs on the GPU too)
+    // and with Loop4-HC v3.0 at T = 2, Prompt-Split: its bridges' weights, gates and history its record's
+    {"qwen4-iq4xs-recur-l4hc", "/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", nullptr,
+     nullptr, false, false, "/osmos-recur-adapters/loop4hc/loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors", true},
     {"coder27", "/Models/coder390-halo/models/osmos-vibes-nvfp4.gguf", nullptr, nullptr,
      false},  // (the 27B: no pack ships it, the engine still builds it)
 };
@@ -69,9 +91,35 @@ static void same(const char* pack, const char* when, const Osmos* e, uint64_t ou
   CHECK(lib == led);
 }
 
+static std::string resolve_model(const Pack& p) {
+  std::string m = home(p.model);
+  if (!access(m.c_str(), R_OK)) return m;
+  if (!std::strncmp(p.name, "qwen4-", 6)) {
+    if (const char* ev = std::getenv("OSMOS_TEST_QWEN4")) return ev;
+    std::string fb = home("/Models/qwen4-35b-a3b/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf");
+    if (!access(fb.c_str(), R_OK)) return fb;
+  }
+  return m;
+}
+
+static std::string resolve_recur(const Pack& p) {
+  if (!p.recur) return {};
+  std::string r = home(p.recur);
+  if (!access(r.c_str(), R_OK)) return r;
+  static const char kPref[] = "/osmos-recur-adapters/";
+  if (!std::strncmp(p.recur, kPref, sizeof(kPref) - 1)) {
+    const char* rel = p.recur + (sizeof(kPref) - 1);
+    if (const char* ev = std::getenv("OSMOS_TEST_RECUR")) return std::string(ev) + "/" + rel;
+    std::string fb = home("/Models/looped-qwen4/") + rel;
+    if (!access(fb.c_str(), R_OK)) return fb;
+  }
+  return r;
+}
+
 static bool one(const Pack& p) {
-  const std::string model = home(p.model), lsa = home(p.lsa), drafter = home(p.drafter);
-  if (access(model.c_str(), R_OK) || (p.need_drafter && (!p.drafter || access(drafter.c_str(), R_OK))))
+  const std::string model = resolve_model(p), lsa = home(p.lsa), drafter = home(p.drafter), recur = resolve_recur(p);
+  if (access(model.c_str(), R_OK) || (p.need_drafter && (!p.drafter || access(drafter.c_str(), R_OK))) ||
+      (p.recur && access(recur.c_str(), R_OK)))
     return std::printf("  %s: no pack, skipped\n", p.name), false;
   const uint64_t before = alloc_count::held();
   char err[OSMOS_ERR] = "";
@@ -82,6 +130,7 @@ static bool one(const Pack& p) {
   OsmosOptions o = small_pack_options(m, 4096);
   if (p.drafter && !access(drafter.c_str(), R_OK)) o.drafter = drafter.c_str();
   if (p.smallest) o.budget = 1;
+  if (p.recur) o.recur = recur.c_str(), o.recur_passes = 2, o.recur_prompt_split = p.prompt_split;
   Osmos* e = nullptr;
   if (!std::strcmp(osmos_facts(m).family, "deepseek41")) {
     // DeepSeek's budget its resident experts' alone (phase 4's one meaning): sized as its engine test sizes it

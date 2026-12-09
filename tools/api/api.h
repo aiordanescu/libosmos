@@ -172,6 +172,10 @@ typedef struct Api
   const struct Dialect *d; /* the model family's chat */
   char model[128];
   char pack[64];      /* osmos.json's pack (GET /v1/models: osmos.pack) */
+  char recur[64];     /* osmos.json's recur: the adapter's name, its path's last part ("": none) - GET /v1/models'
+                         osmos.recur, /metrics' osmos_recur_info */
+  unsigned recur_passes;
+  bool recur_prompt_split; /* its mode: Prompt-Split, else Uniform (every row bridged) */
   bool has_quant;     /* quant read: its headers all there (else the fields left out, the engine the gate) */
   QuantReport quant;  /* the served weights as stored (GET /v1/models: quantization, osmos.bpw, osmos.engram) */
   int32_t eos;

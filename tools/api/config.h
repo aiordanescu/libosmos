@@ -4,7 +4,7 @@
 
 #include "api.h"
 
-#define CONFIG_ARGS_MAX 64 /* config_argv's every flag and its NULL */
+#define CONFIG_ARGS_MAX 96 /* config_argv's every flag and its NULL */
 
 /* a pack's osmos.json (the installer's: tools/install/layout.py) - what the engine is started with */
 typedef struct Config
@@ -42,7 +42,14 @@ typedef struct Config
   char slot_dir[PATH_MAX];
   double slot_cap, slot_gb, slot_ram_gb, slot_min, slot_days;
   bool stats; /* osmos-serve's --stats (the engine's counters at its end: a bench's) */
-  char num[14][32]; /* config_argv's numbers as text */
+  /* osmos-serve's --recur, --recur-passes, --recur-cd, --recur-cd-ref, --recur-prompt-split (the recur object: a
+     looped adapter): recur "" none */
+  char recur[PATH_MAX];
+  unsigned recur_passes;
+  double recur_cd;
+  bool recur_cd_first;
+  bool recur_prompt_split;
+  char num[16][32]; /* config_argv's numbers as text */
   char eng[PATH_MAX];
 } Config;
 

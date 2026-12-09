@@ -192,7 +192,7 @@ bool q4x_mix(Q4xForward *f, const GgufTensor *norm, const GgufTensor *down, cons
          (!inject || inject_of(f, inject, inj_row0, n, hc, hd)) && down_up(f, down, up, n, hc, D, r, ready);
 }
 
-bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
+bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot, uint32_t n)
 {
   const Q4xGeometry *g = &f->w->geo;
   const Q4xLayer *L = &f->w->layer[l];
@@ -227,7 +227,10 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
         {dev_at(f, L->beta, 0), vh, b->x16, b->be, vh},
         {dev_at(f, L->alpha, alpha_row0), vh, b->x16, b->al, vh},
     };
-    ok = mm_batch(TY(L->qkv), D, parts, 4, n, NULL) &&
+    ok = mm_batch(TY(L->qkv), D, parts, 4, n, NULL) && q4x_lora(f, Q4X_SITE_LIN_QKV, b->mixed, D, n, b->qkv, ch) &&
+         q4x_lora(f, Q4X_SITE_LIN_Z, b->mixed, D, n, b->z, in) &&
+         q4x_lora(f, Q4X_SITE_LIN_A, b->mixed, D, n, b->al, vh) &&
+         q4x_lora(f, Q4X_SITE_LIN_B, b->mixed, D, n, b->be, vh) &&
          (prep_gates || q4x_ssm_gates(b->al, b->be, q4x_fv(f, L->dt), q4x_fv(f, L->a), n, vh, b->g, b->b, NULL));
   }
   else
@@ -236,10 +239,14 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
     ok = ok &&
          mat2_at(f, L->alpha, alpha_row0, vh, b->al, vh, L->beta, 0, vh, b->be, vh, D, b->mixed, D, n,
                  !side_gates && ready) &&
+         q4x_lora(f, Q4X_SITE_LIN_A, b->mixed, D, n, b->al, vh) &&
+         q4x_lora(f, Q4X_SITE_LIN_B, b->mixed, D, n, b->be, vh) &&
          (prep_gates || q4x_ssm_gates(b->al, b->be, q4x_fv(f, L->dt), q4x_fv(f, L->a), n, vh, b->g, b->b, f->st));
     f->st = NULL;
     ok = ok && (!side_gates || hipEventRecord(f->e_gates, f->s2) == hipSuccess) &&
-         mat2_at(f, L->qkv, 0, ch, b->qkv, ch, L->gate, gate_row0, in, b->z, in, D, b->mixed, D, n, ready);
+         mat2_at(f, L->qkv, 0, ch, b->qkv, ch, L->gate, gate_row0, in, b->z, in, D, b->mixed, D, n, ready) &&
+         q4x_lora(f, Q4X_SITE_LIN_QKV, b->mixed, D, n, b->qkv, ch) &&
+         q4x_lora(f, Q4X_SITE_LIN_Z, b->mixed, D, n, b->z, in);
   }
   const bool fuse_norm = dim == Q4X_SSM_STATE && (runs >= 4 || max_tok <= 8);
   if (fused_prep)
@@ -251,11 +258,11 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
       const Q4xSeq *s = r[i].s;
       const uint64_t t0 = r[i].t0;
       pr[i] = (Q4xSsmPrepRun){b->qkv + t0 * ch, prep_gates ? b->al + t0 * vh : NULL,
-                              prep_gates ? b->be + t0 * vh : NULL, s->conv[l], b->cv + t0 * ch,
+                              prep_gates ? b->be + t0 * vh : NULL, s->conv[slot], b->cv + t0 * ch,
                               b->qkn + t0 * 2 * kh * dim, prep_gates ? b->g + t0 * vh : NULL,
                               prep_gates ? b->b + t0 * vh : NULL, r[i].n, s->cur};
       dr[i] = (Q4xDeltaNormRun){b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, fuse_norm ? b->z + t0 * in : NULL,
-                                b->qkn + t0 * 2 * kh * dim, s->ssm[l], (fuse_norm ? b->fo : b->ro) + t0 * in, r[i].n,
+                                b->qkn + t0 * 2 * kh * dim, s->ssm[slot], (fuse_norm ? b->fo : b->ro) + t0 * in, r[i].n,
                                 s->cur, (uint32_t)t0};
     }
     ok = ok &&
@@ -275,8 +282,8 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
     {
       const Q4xSeq *s = r[i].s;
       const uint64_t t0 = r[i].t0;
-      cr[i] = (Q4xConvRun){b->qkv + t0 * ch, s->conv[l], b->cv + t0 * ch, r[i].n, s->cur};
-      dr[i] = (Q4xDeltaRun){b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, b->qkn + t0 * 2 * kh * dim, s->ssm[l],
+      cr[i] = (Q4xConvRun){b->qkv + t0 * ch, s->conv[slot], b->cv + t0 * ch, r[i].n, s->cur};
+      dr[i] = (Q4xDeltaRun){b->cv + t0 * ch, b->g + t0 * vh, b->b + t0 * vh, b->qkn + t0 * 2 * kh * dim, s->ssm[slot],
                             b->ro + t0 * in, r[i].n, s->cur};
     }
     ok = ok && q4x_conv_runs(cr, runs, ch, (uint32_t)g->ssm_conv, 1, q4x_fv(f, L->conv), Q4X_SLOTS, NULL) &&
@@ -287,7 +294,8 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t
          ((fused_prep && fuse_norm) ||
           q4x_gated_norm(b->ro, q4x_fv(f, L->ssm_norm), b->z, n, vh, (uint32_t)g->ssm_state, g->rms_eps, b->fo,
                          q4x_side(f, n, in, &sd), NULL)) &&
-         q4x_mat(f, L->ssm_out, D, in, b->fo, in, n, b->out, D, ready);
+         q4x_mat(f, L->ssm_out, D, in, b->fo, in, n, b->out, D, ready) &&
+         q4x_lora(f, Q4X_SITE_LIN_OUT, b->fo, in, n, b->out, D);
 }
 
 /* QSA's keys: the step's raw indexer keys (b.ikr, from b.mixed), each run's blocks it completes pooled into its own
@@ -426,6 +434,9 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
     ok = ok && q4x_mat(f, L->q, 2 * q, D, b->mixed, D, n, b->qf, 2 * q, ready) &&
          q4x_mat2(f, L->k, kv, b->kr, kv, L->v, kv, b->vr, kv, D, b->mixed, D, n, ready);
   }
+  ok = ok && q4x_lora(f, Q4X_SITE_ATTN_Q, b->mixed, D, n, b->qf, 2 * q) &&
+       q4x_lora(f, Q4X_SITE_ATTN_K, b->mixed, D, n, b->kr, kv) &&
+       q4x_lora(f, Q4X_SITE_ATTN_V, b->mixed, D, n, b->vr, kv);
   ok = ok && runs_kv(f, L, c, runs, heads) &&
        (side_ix || (runs_ix_keys(f, L, c, runs, n, ready, ixk_batched) &&
                     (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed, ready && !split_dense,
@@ -456,7 +467,8 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                            .overflow = all ? all->overflow : NULL,
                            .x16_row0 = (uint32_t)ts};
     return ok && attn_core_run(f->attn, &st_d, NULL) && attn_core_run(f->attn, &st_s, NULL) &&
-           q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready);
+           q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready) &&
+           q4x_lora(f, Q4X_SITE_ATTN_O, b->ao, q, n, b->out, D);
   }
   AttnStep st[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++) /* each run over its own cache and picks, its output at its rows */
@@ -478,7 +490,8 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                        .x16_row0 = (uint32_t)t0};
   }
   return ok && attn_core_run_many(f->attn, st, runs, NULL) &&
-         q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready);
+         q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready) &&
+         q4x_lora(f, Q4X_SITE_ATTN_O, b->ao, q, n, b->out, D);
 }
 
 /* the cache rows alone (the MTP head's seeding): k and v of b.mixed's tokens, k normed and roped; the indexer's keys */

@@ -8816,3 +8816,571 @@ faster on short prompts. Two `q4x`-only bottlenecks accounted for the entire gap
 - `agent_bench` (`4×8`, `98,757` prompt tok, `32/32` `drafted == plain`): `qwen4-q4` **117.2 s** drafted / **136.8 s** plain (`p50/p95` TTFT `0.96 / 11.80 s`, turn done `10.29 / 21.23 s`); `qwen4-fp8` **138.5 s** / **169.0 s** (`0.85 / 12.52 s`, `12.63 / 24.29 s`); `qwen38` **186.4 s** / **215.9 s** (`2.10 / 21.06 s`, `13.51 / 35.67 s`).
 - `throughput_bench` (`S=1/2/4/8`, SSD slots, `32/32` bit-exact): `qwen4-q4` drafted **75.7 / 103.9 / 131.0 / 151.0 tok/s** (`112.9 s` `S=8` wall), plain **47.7 / 72.3 / 102.2 / 124.2**; `qwen4-fp8` drafted **52.8 / 73.6 / 98.6 / 116.7 tok/s** (`134.5 s` `S=8` wall), plain **29.6 / 48.2 / 73.7 / 93.6**.
 - Non-regression: live `decode_bench --against v0.26.0` on `osmos1.7b` and `minicpm5` confirmed **0 hash diffs**.
+
+### 0.27.0: the recur module - recurrent-depth ("looped") adapters (design, 2026-12-06)
+
+the operator's, with the maintainer's ask on #93: #93's `--loop` ran one adapter (R5-A) on one family (DeepSeek) inside
+`src/ds4`; a looped adapter is a tuning any model can gain, and three formats are published (R5-A for DeepSeek-V4.1,
+alesha-v3 and Loop4-HC v3.0 for Qwen4-35B-A3B and Qwen3.8-Flash-Next). so a core module, opt-in, with DeepSeek moved
+onto it first and no bit of its output moved; the q4x family is the next (its own change). libosmos already runs a
+native looped model (Inkling-2-Mini, "0.12.0") with the same slot formula, so the shape is the tree's own.
+
+**the families and adapters on it** (each its own section below):
+
+| model (family) | format | adapters | the installer's default | section |
+|---|---|---|---|---|
+| DeepSeek-V4.1-Flash-1017 (`deepseek41`) | R5-A | Jason Titus's v41-000060 (r5a-000300, r5a-000250) | T 2 (DSpark drafts beside it) | this one, "R5-A on DeepSeek-V4.1-Flash-1017", "DSpark beside the loop on DeepSeek" |
+| Qwen4-35B-A3B (`qwen4exp`) | alesha-v3 | Jason Titus's `ckpt_best_alesha_v3`, xupremix's `ckpt_final` | Titus's, T 3 | "Qwen4-35B-A3B on recur" |
+| Qwen4-35B-A3B (`qwen4exp`) | Loop4-HC v3.0 | 0xBakeer's FP32 and BF16 exports | T 3, Uniform (`--recur-prompt-split`) | "Loop4-HC v3.0 on Qwen4-35B-A3B" |
+| Qwen3.8-Flash-Next (`qwen4exp`) | alesha-v3 | Jason Titus's merge `ckpt_final`, alesha-pro's `ckpt_final` | Titus's, T 2 | "Qwen3.8-Flash-Next on recur" |
+
+one loader a format, one schedule, one runtime: a format's bridges are kinds of the one spec (R5-A's entry, alesha-v3's
+gated entry and mixers, Loop4-HC's depth-attention entry and mixers over a history), and a family's forward calls the
+same hooks whichever it runs. at T = 1, or without an adapter, every family is its stock forward bit for bit.
+
+**the name**: `recur` ("recurrent-depth adapters"): `osmos.loop`, `x-osmos-loop` and `osmos_loop_stuck_total` are
+osmos-api's repetition detector, and "depth" is context depth everywhere here. user docs say "looped" beside it.
+
+**one description, per-format loaders** (`osmos/recur/spec.h`): adapter authors publish in their own formats and keep
+doing so, so nothing is re-exported: each format has a loader that fills one `RecurSpec` - the core, the passes it was
+trained for, its bridges (a kind, the layer it runs at, before or after it, its per-pass parts), its LoRAs (a layer, the
+family's site, rank, groups, scale, core or coda), LoopCD's defaults, the files its identity hashes - and everything
+after the loader sees the spec alone. the format is told by a fixed rule list (a directory with loop.json: R5-A; a
+safetensors checkpoint whose sidecar says `"version": 3`: alesha-v3, `"loop4-hc-..."`: Loop4-HC; #93's move read R5-A
+alone, the q4x change below added the other two); anything else is refused with the rules in the error. **every key
+allowlisted**: each key of a format's files is used, checked against the model, or listed as informational with why it
+is safe to skip (R5-A's `entry`, `*_sha256`, `source`, `zero_gates`; adapter_config.json's trainer notes); any other is
+refused by name (`loop.json: zero_gate: not a key this build reads (format sushi-dsv41-loop-v1)`) - #93 read the keys it
+knew and ignored the rest. every tensor gets one role, every role is filled once, shapes come from the model's sites.
+
+**the family's side** (`RecurModel`, `RecurSite`): the sites it can adapt under canonical names (DeepSeek's eight:
+`attn.q_a`, `attn.kv`, `attn.q_b`, `attn.o_a` in o_groups groups, `attn.o_b`, `shexp.gate`, `shexp.up`, `shexp.down`),
+their shapes from its geometry, rows in a fused output and a row layout where it has them (Qwen's), and its rule for
+a repeatable core (DeepSeek: #93's - no KV source, Engram or compressed KV from inside the core, the candidate blocks'
+source and the decoder skip's first layer before it). R5-A's loader maps its target names (`wq_a`, ..., `shexp_w2`)
+onto those sites.
+
+**the schedule** (`osmos/recur/schedule.h`): #93's visit order and slots, model-free - pass 0 to the core's end, the
+core again a pass at a time, the coda; a visit's slot its layer's on pass 0, else n_layers + (pass - 1) core + layer -
+core_start (Inkling-2-Mini's `n_layers + (passes - 1) core`). each visit carries what the module does around it:
+`RECUR_IN_ENTRY` / `_MIXER` / `_CD` before the layer, `RECUR_OUT_ANCHOR` / `_CD_REF` / `_EXIT` / `_MIXER` after, whether
+its LoRAs are on, whether h changes across its end (`edge`: nothing fused across). `test_recur_schedule` checks every
+core of every model to 24 layers, DeepSeek's 40 and 64, at T 2 .. 8, against #93's `ds4_loop_visit` / `ds4_loop_slot`.
+
+**the runtime and the hooks** (`osmos/recur/recur.h`): `recur_make` reads and checks the adapter, and at T >= 2 puts
+it on the GPU through the build's ledger (F32: each LoRA a site of a layer, the bridges' parts, the sub-batches'
+anchors with the family's aux state beside them, LoopCD's reference) - before the experts, which take what is left; at
+T = 1 it drops it (no module, the family's stock layers). a family's forward iterates `recur_schedule_of` in place of
+its layers, indexes per-sequence state by the visit's slot, calls `recur_in` before a visit's input and `recur_out`
+after its output, `recur_lora` after each adapted projection (`recur_lora_on` tells a fused fast path to step aside),
+and folds `recur_identity` into its own. `RecurHooks.flush` makes h whole before a bridge reads it (Qwen's pending MoE
+output; DeepSeek has none: its fusion is off at edges); `RecurRows.prompt_row` is Prompt-Split's per-row flag (unused
+by R5-A).
+
+**the kernels** (`osmos/gpu/recur_ops.h`, `kernels/recur.hip`): #93's three, renamed, the same code -
+`recur_lora_add` (any power-of-two rank to 256, F32 rows or mm.h's tiled x16, groups), `recur_entry_r5a`, `recur_cd`.
+`src/recur/ref.c` is each on the CPU in its kernel's summation order: `recur_lora_add` and `recur_cd` are the C
+reference's bits on the GPU; the entry is within rel L2 6e-9 of it (its `tanhf` each library's, its output's
+cancellation aside), on the adapter's own weights (`test_recur_ops_gpu`).
+
+**DeepSeek on it**: `hip_ds4_recur.c` holds the forward's side - the visit (`f->next`, `f->ring` the slot, `f->visit`),
+the entry's f_pre mix as the anchor's aux, the probes. #93's forward edits stay as they were (the visits loop, the next
+layer for the guess and the read ahead, the window ring, no fused hc dot at a pass's last core layer). the module's
+GPU bytes count in the forward's fixed part (`built()`), as #93's did in its own records, so the experts' room is
+the same; its identity is #93's hash in #93's order.
+
+**guarantees, and how each is held**: opt-in; no adapter, or T = 1, is the stock forward's launches (no module made)
+and identity (`test_recur_ds4_golden`: T = 1's lines and identity the stock config's); a malformed adapter is refused
+by name (`test_recur_r5a`); a row's bits are its own whatever it is batched with (every kernel sums a row in a fixed
+order: `test_recur_ops_gpu`'s alone / batched cases; the golden's 1, 4 and 8 streams); #93's output is unchanged
+(`test_recur_ds4_golden`, below). a drafter beside an adapter: its taps outside the core run, a core layer's are
+refused by name (below, "DSpark beside the loop").
+
+**#93's outputs, written down before the move** (`tests/gpu/test_recur_ds4_golden.hip`): on #93 rebased onto 0.25.2,
+before any of this, greedy ids and every step's logits hashed for the stock forward, T = 1 with v41-000060, T = 2, T =
+3 with LoopCD 0.3 (prev and first): eight short prompts alone, four and eight batched, a 5,066-token prompt read in
+chunks of 4096 and of 1500, a state saved and loaded into another sequence, a mark loaded back, a held second turn -
+125 lines (`~/osmos-oracle/recur-ds4-golden/golden.txt`). in the run that wrote them T = 1 was the stock config's
+every line and identity, and one, four and eight streams the same bits a prompt, at every config. on the module's
+build every line is the same (`test_recur_ds4_golden`: 125 of 125, identities included), and so is the server's side
+(osmos-serve, greedy: the four configs' ids at one and four lanes, a turn after its conversation was set aside to a
+slot and taken back the ids of one held in a lane, a drafter beside the adapter refused by name). the move found one
+bug of its own before it landed: the runtime recorded two locals' addresses as a LoRA's buffers, so a looped
+engine's teardown freed the wrong pointers and the next build failed - `test_engine_ledger_gpu` now builds
+osmos-evo-1017 with the adapter at T = 2 and checks every byte given back.
+
+**speed** (quick, not by the measuring protocol: osmos-serve greedy, one stream, `--budget auto`, one process a config
+after a warm-up, 3 runs of 256 decoded tokens and of a ~5K-token prompt read cold; the box's platform profile as it
+was, `performance`; a small osmos-serve driver, not in the tree):
+
+| | decode tok/s (min .. max) | prompt tok/s | decode vs stock |
+|---|---|---|---|
+| stock | 17.0 (16.6 .. 17.4) | 528 | 1 |
+| T = 2, v41-000060 | 12.1 (11.9 .. 12.4) | 344 | 0.71x |
+| T = 3, v41-000060 | 9.0 (8.6 .. 9.1) | 238 | 0.53x |
+
+the reads alone would give 40/52 = 0.77x and 40/64 = 0.63x; the rest is the entry, the LoRAs and the experts' reads
+of the core's layers again (their membrane hits the same). #93 measured 12.4 at T = 2 against 19.6 stock on its own
+build and budget (0.63x); not the same run, so not compared further.
+
+**not in #93's move** (DSpark beside DeepSeek's loop, alesha-v3, and Loop4-HC on the q4x family came after it: the sections below): per-request passes
+(needs row compaction and mode-tagged cache keys), an installer-written
+`recur.json` naming the format (the rule list tells the three apart), the membrane's "wanted again n_layers visits on"
+guess counted in visits.
+
+#### Qwen4-35B-A3B on recur: alesha-v3, Jason Titus's adapter first (design, 2026-12-06)
+
+the module's second family and second format: the q4x forward (Qwen4-35B-A3B, Qwen3.8-Flash-Next) runs alesha-v3
+adapters - Jason Titus's `ckpt_best_alesha_v3` ([sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B):
+an entry and four mixers, every LoRA zero) first, xupremix's `ckpt_final` ([xupremix/Looped-Qwen4-35B-A3B](https://huggingface.co/xupremix/Looped-Qwen4-35B-A3B):
+a mixer a core layer and LoRAs on 13 sites) after. the reference math is loopedqwen-next's `loop_math.py` (MIT).
+
+**the formats read** (`src/recur/fmt_v3.c`, `fmt_v3_map.c`, `fmt_l4hc.c`, `keys.c`): a `.safetensors` checkpoint whose
+sidecar says `"version": 3` is alesha-v3's, `"loop4-hc-..."` Loop4-HC v3.0's; both read into the one `RecurSpec`, on
+qwen4exp models alone (a DeepSeek model refuses them by arch). every sidecar key used, checked, informational with why,
+or refused by name (`mixer_source` other than `core_exit`, `mode` other than `gated_workspace`, `loop_cd_rms_match`
+false, `per_pass_conditioning` false); the loop's keys under `loop_config` when it is there (the reference's
+`from_dict`). every tensor one role, shaped by the model's site on the layer's kind, F32 or BF16 (Titus: 730 tensors,
+5 bridges, 202 LoRAs; xupremix: 854, 17, 210; Loop4-HC FP32 and BF16: 76, 5). `osmos/recur/fold.h` puts them in the
+kernels' layouts on the host: A and B transposed, each pass's gates folded (`base + pass[slot] + rem[slot]`, tanh by
+the form; `slot` clamped to `min(rows - 1, max_trained_passes - 2)`), a LoRA's B gated by its pass and an all-zero B
+skipped (all 342 of Titus's at T 3).
+
+**the family's side** (`osmos/q4x/recur.h`): the 13 sites under canonical names with widths from the geometry
+(`lin.qkv`, `lin.z`, `lin.a`, `lin.b`, `lin.out` on Gated DeltaNet layers; `attn.q`, `attn.k`, `attn.v`, `attn.o` on
+QSA layers; `moe.router`, `shexp.gate`, `shexp.up`, `shexp.down` on every layer - `RecurSite.kinds`, each layer's
+kind in `RecurModel.kind`); the value heads: the GGUF holds them tiled (llama.cpp's converter; the kernels pair value
+head h with key head h % key heads), an HF checkpoint grouped, so `lin.qkv`'s V rows, `lin.z`'s, `lin.a`'s and
+`lin.b`'s rows and `lin.out`'s inputs carry a permutation (`RecurSite.perm`, applied by the fold - moves only). a core
+is repeatable when it does not hold the Engram's layer (its n-gram history is one ring a sequence).
+
+**the forward on the schedule** (`hip_q4x_step.c`, `hip_q4x_recur.c`): the step iterates the module's visits in place
+of its layers; a visit runs its layer's weights over its state slot. per slot now, up to `Q4X_MAX_STATES`
+(`Q4X_MAX_LAYERS + 7 x 32`): each sequence's DeltaNet state and conv history (`Q4X_SLOTS` snapshots each: rollback
+moves one `cur` for every ring and trims the KV pool, as before), its QSA indexer ring, and the attention slots' paged
+KV and pooled-key slabs - every slot's slabs under the sequence's one page table, so admission, the tiers and
+trimming are the pool's as they were, a page wider. a state's parts and a mark's loop over slots (`MAX_PARTS` grows
+with them); the identity folds the module's. the module is made before the KV pool and the experts (`kv_bytes` turns
+into tokens in the forward now, a page every attention slot's). h is whole only at a mixer's norm: a layer's MoE output
+waits in `b.out` / `b.inj` for the next layer's fused combine, so `RecurHooks.flush` combines it first wherever the
+module reads or writes h (the same bits: combine-then-norm is the fused launch's). no adapter, or T = 1: every visit
+its layer, every slot its layer's - the stock launches. refused by name: a DFlash2 drafter beside a looped core (its
+taps a layer's one visit), the NPU. the MTP head reads the final residual: it drafts as before.
+
+**gate 0** (`tools/convert/recur_zero_gates.py`): a copy of an adapter with every bridge gate zero makes each bridge
+the references' short circuit (the entry the anchor itself, a mixer nothing), so at any T each pass is pass 0 again in
+its own slots and the coda reads what T = 1 gives it. `test_recur_q4x_golden` holds such a copy of Titus's at T = 2
+and 3, and of Loop4-HC's at T = 3, to the stock bits, every workload - the schedule, the slots, the rings, rollback,
+save and mark parts and the paged slabs proven before any bridge's arithmetic ran.
+
+**the bridges** (`src/recur/hip_recur_gated.c`, `kernels/recur_v3.hip`): each bridge's weights folded and uploaded once,
+its gates a pass; the entry before core_start on passes >= 1 (`s` the last pass's exit in h, `anchor` the prelude's
+end), each mixer before its core layer on passes >= 1 from the pass before's core exit (kept by `RECUR_OUT_EXIT`), F32,
+no BLAS, a launch of `RECUR_BRIDGE_ROWS` (512) rows at a time - a row's sums are its own, so the launches' sizes move no
+bit, and the GPU is the C reference's bits (`test_recur_bridges_gpu`, 62 cases on the references' fixtures). LoopCD:
+alesha-v3's global RMS a token's hc streams, Titus's `per_stream` a stream's.
+
+**guarantees, and how each is held**: the stock forward and T = 1 (with Titus's adapter) are the bits written by the
+build before the q4x forward took the module, every workload, and T = 1's identity is stock's
+(`test_recur_q4x_golden`); 1, 4 and 8 streams, a prompt in two chunk sizes, a loaded state, a mark and a rollback are
+the same bits at every config, looped ones included; MTP drafted == plain, stock and looped, and a turn set aside to a
+slot and taken back == one held in a lane (osmos-serve, `bench`'s `serve_golden_q4x.py`); a looped build's states are
+not a stock build's (its identity). T = 1 is always the stock model: xupremix's card's "T=1 (coda on)" row is not
+offered.
+
+**speed** (quick: osmos-serve greedy, one stream, one process a config after a warm-up, 3 runs of 256 decoded tokens
+and of a ~5K-token prompt read cold; UD-IQ4_XS, every expert resident):
+
+| | decode tok/s (min .. max) | with the MTP head | prompt tok/s | decode vs stock |
+|---|---|---|---|---|
+| stock | 54.1 (54.0 .. 54.1) | 82.5 | 1748 | 1 |
+| T = 2, Titus | 37.7 (37.3 .. 37.7) | 59.3 | 1199 | 0.70x |
+| T = 3, Titus | 28.8 (28.8 .. 28.9) | 46.6 | 917 | 0.53x |
+
+the visits alone would give 40/56 = 0.71x and 40/72 = 0.56x: the bridges (an entry and four mixers a pass, F32,
+fixed order) cost little past the core's layers run again. prompt reads scale the same way.
+
+**not in this change**: per-request passes, a DFlash2 drafter or the NPU beside a looped core, LoopCD on thinking
+tokens alone (xupremix's `loop_cd_thinking`: refused with an omega). Loop4-HC's depth-attention bridges and
+Prompt-Split are the next section.
+
+#### Loop4-HC v3.0 on Qwen4-35B-A3B: depth attention and Prompt-Split (2026-12-06)
+
+0xBakeer's [Loop4-HC v3.0](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B) (Apache-2.0) loops Qwen4's
+layers 12-27 with bridges that attend over depth instead of a fixed gate: the **entry** before each extra pass p is
+attention over `[anchor, rms_match(s_0, anchor) .. s_{p-1}]` (the anchor and every earlier pass's core exit), each
+**mixer** after layers 15, 19, 23 and 27 attends over that layer's own outputs on the passes before. Query and keys
+are per-stream projections to 64 of the RMS-normalized candidates, plus a per-pass query offset and per-candidate
+biases; the attended state feeds a rank-128 low-rank delta, then a tanh-gated combine. No LoRA (the zero-LoRA export:
+every rank 0). Two exports, FP32 and BF16, 76 tensors each. The reference's loop is `vllm_loop4hc`'s
+`modeling_loop4hc_qwen4.py`; `tests/gpu/test_recur_hist_gpu` replays it on the host and holds the module to it.
+
+**the module's side**: the loader, the fold and the kernel (`fmt_l4hc.c`, `fold.c`, `kernels/recur_hc.hip`,
+`ref_hist.c`) came with the q4x formats; this adds what runs them. The schedule keeps each **history layer**'s output
+on passes 0 .. T - 2 (`RECUR_OUT_HIST`: a mixer's layer, and the core's last, whose outputs are the entry's
+candidates), after the layer's mixer. The runtime's depth-attention part (`src/recur/hip_recur_hist.c`) folds and
+uploads the bridges once per T (weights once, each pass's gates, query offset and candidate biases), and keeps each
+sub-batch's history: taps x (T - 1) rows a token beside the anchor - for Qwen4 at T = 3, 4 x 2 = 8 rows of 32 KiB a
+token. The bridges launch over at most `MM_MAX_TOKENS` rows at a time (a row's sums are its own), so their scratch is
+a matmul sub-batch's whatever the step's size. At Qwen4's 4,096-token step and T = 3, by the buffers' sizes: the bridges 64 MiB (the FP32 export's values, BF16's
+widened), the history 1 GiB, the bridges' scratch 273 MiB, the anchor 128 MiB (LoopCD's reference another 128) -
+about 1.5 GiB, counted by the build's ledger before the experts (`test_engine_ledger_gpu qwen4-iq4xs-recur-l4hc`: every byte
+counted and given back).
+
+**Prompt-Split**: the reference's second mode (`LOOP4HC_PROMPT_SPLIT=1`, "T_prompt = 1 -> T_gen = T"): a prefill
+row still runs every pass (its later passes' caches filled) but with the bridges off - its entry the anchor, its
+mixers nothing - and the coda reads its first pass's exit; a decode row is bridged. Here a prompt's rows are a read
+step's (`osmos_read`; the q4x forward's `reading`), a decode or a draft's verify is bridged. Under Prompt-Split the
+engine **reads apart** (`OsmosFamily.apart`), so osmos-serve keeps a conversation's state at its prompt's end and
+reads a turn's earlier answer again as the prompt's: the reference prefills a whole conversation with the bridges
+off, and so does this. A prompt row's later passes start from the anchor and read caches of prompt rows alone, so
+they repeat the first pass bit for bit, and its coda's input is pass 0's exit by the mask anyway (`RECUR_IN_SPLIT`,
+after LoopCD): a fresh prompt's last row - its first token's logits - is the stock model's bits, and so is every
+turn's through osmos-serve, which reads the conversation again from its prompt's end. A Prompt-Split build's
+identity is apart from its Uniform one (`recur_identity`), so states and slots do not cross modes. `osmos-serve
+--recur-prompt-split`, osmos.json's `"recur": {"prompt_split": true}`; refused by name for R5-A.
+
+The flags are per row (`RecurRows.prompt_row`): a sub-batch of prompt rows only launches no bridge (the copies the
+masks give), one of none launches them unmasked, a mixed one hands the kernels a flag a row. This engine's steps are
+whole: a read or a decode.
+
+**LoopCD-Hidden**: the reference's, per stream against pass 0's exit (`recur_cd` over rows of d, R5-A's kernel);
+LoopCD against the pass before the last is refused on Loop4-HC by name (the option's default is R5-A's), and the
+installer writes `"cd_ref": "first"` for it. The card's omega for reasoning is 0.15; the pack's default is off.
+
+**checks** (the Strix Halo box, Qwen4-35B-A3B UD-IQ4_XS):
+- `test_recur_hist_gpu`: the real adapter through `recur_make` on Qwen4's shape, its schedule run over a stand-in
+  forward (each layer one fmaf of h), against a host replay of `vllm_loop4hc`'s loop made of the C reference's ops -
+  bit for bit, T 2, 3 and 4, LoopCD off and on, Uniform and Prompt-Split with every, no and some rows a prompt's; a
+  prompt row the stock forward's bits, every other moved; each row alone the same; a 2,051-row step's rows the bits
+  of their own steps. A mutant runtime (a mixer reading the exits' history, not its own layer's) fails it.
+- `test_recur_bridges_gpu` (the kernels against the C reference and the reference modules): 62 cases, the real FP32
+  and BF16 exports' entry and mixers among them.
+- `test_recur_q4x_golden`: the golden file's lines the same bits (the stock forward, Titus at T = 1, the gate-0 Titus
+  and Loop4-HC copies at T = 2 and 3 - Loop4-HC's now through its real kernels with zero gates); Loop4-HC at T = 1
+  with Prompt-Split asked the stock bits and identity; at T = 3, Uniform and Prompt-Split, LoopCD off and 0.15: one,
+  four and eight streams the same bits, a 5,719-token prompt read in chunks of 4,096 and of 1,500 the same, a saved
+  and loaded state, a mark and a rollback continuing as the sequence did; Prompt-Split's every prompt's last row the
+  stock bits and first token, Uniform's moved; a config's saved state refused by the next config's engine, each a mode
+  apart.
+- osmos-serve (greedy; MTP inline): drafted == plain in both modes (the head drafting); one, four and eight lanes the
+  same ids; a turn taken back from its slot == the turn held in a lane, both modes; Prompt-Split: every prompt's first
+  token the stock one's, and a held second turn == the conversation read whole by a new server; with `--no-int8` the
+  engine reads apart under Prompt-Split alone (with the int8 decode on, every Qwen4 build does).
+- `make tests`, `make asan`, `make tsan` (57 each), `make api-test`, the installer's tests; every commit builds and
+  passes the host tests; `make gpu-tests`: 52 pass, 70 skip (their packs not on the box), 0 fail.
+
+**speed** (quick: osmos-serve greedy, one stream, no drafting, one process a config after a warm-up, 3 runs of 256
+decoded tokens and of a ~5K-token prompt read cold):
+
+| | decode tok/s (min .. max) | prompt tok/s (min .. max) | vs stock (decode, prompt) |
+|---|---|---|---|
+| stock | 54.1 (54.1 .. 54.1) | 1,732 (1,720 .. 1,732) | 1, 1 |
+| Uniform, T = 3 | 25.4 (25.4 .. 25.4) | 807 (807 .. 808) | 0.47x, 0.47x |
+| Prompt-Split, T = 3 | 25.4 (25.4 .. 25.4) | 966 (966 .. 966) | 0.47x, 0.56x |
+
+the layers' reads alone would give 40/72 = 0.56x; the rest is the bridges (at T = 3 a decode step runs ten depth
+attentions, each of a handful of blocks at one row: latency, not bandwidth) and the extra passes' states. A
+Prompt-Split prompt launches no bridge, so it reads ~1.2x Uniform's; its decode is Uniform's.
+
+**the bridges' kernels, fast (2026-12-08)**: the speed above was the bridges' latency. `attn_kernel` ran one block a
+row-stream - 4 workgroups for a decode row, each query sum a 512-step run of loads that did not overlap - and the
+shared low-rank product (`kernels/recur_v3.hip`, alesha-v3's too) a block a chunk, each a long run of loads. Both now
+have a fast path with every value the same bits (the C reference unchanged; #93's `e1d9af2` did the same for R5-A's
+LoRA kernels): `stats_kernel` (m_j, u_j: the same runs and tree), `qk_kernel` (q and every k_j - a thread holds a
+value's four parts side by side, row i feeding part i % 4, which is each part's run in i order; the projections staged
+through LDS a whole float4 row at a time, the next stage's loads in flight; a decode step's tile chosen by its rows, a
+prefill tile of 32 rows sharing every load) and `mix_kernel` (logits, softmax, s, the normalized inputs); the low-rank
+product's parts the same way (`part_fast_kernel`: a value's parts side by side, a decode row over column groups x
+chunks) and its B product with the chunks' sums folded in (`b_fast_kernel`). The scales and q/k live in scratch the
+low-rank product has not written yet: no memory beyond `recur_bridge_scratch`'s (the ledger's numbers unchanged).
+Other shapes keep the old kernels. `tools/bench/recur_hc_bench` (Loop4-HC's shapes, each call's bits against the C
+reference), ms:
+
+| rows | Loop4-HC T=3 step (10 calls), before | after | alesha-v3 entry / mixer, before | after |
+|---|---:|---:|---|---|
+| 1 | 4.54 | 0.78 | 0.172 / 0.164 | 0.059 / 0.039 |
+| 4 | 10.34 | 0.86 | 0.241 / 0.231 | 0.063 / 0.040 |
+| 8 | 17.98 | 1.02 | 0.333 / 0.321 | 0.070 / 0.044 |
+| 2048 | 420.3 | 119.3 | 22.8 / 12.3 | 9.2 / 5.6 |
+
+End to end (osmos-api over osmos-serve, 512-token greedy answers, ~2.3K and ~37K prompts; tok/s): Uniform T=3
+without MTP decodes 25.0 -> 29.8, with MTP 40.6 -> 50.5 (code) and 32.7 -> 40.1 (prose); its prompts 837 -> 959
+(~2.3K) and 764 -> 860 (~37K). Prompt-Split's prompts launch no bridge and read as before; its decode moves as
+Uniform's. alesha-v3 (Titus) T=3 without MTP 28.3 -> 30.4. MTP acceptance unchanged.
+
+**not in this change**: copying a prompt's first-pass states into its later passes' slots in place of running them
+(under Prompt-Split, read apart, they are the same bits: a prompt step could cost about a stock one); the depth
+attention's decode launches batched across bridges; per-request passes or mode; quality (the card's).
+
+#### Qwen3.8-Flash-Next on recur: alesha-pro's adapter and Jason Titus's merge of it (design, 2026-12-07)
+
+the q4x forward's other model, the same code: Qwen3.8-Flash-Next is qwen4exp at `D = 2560`, 48 layers (36 Gated
+DeltaNet, 12 QSA), 48 value heads over 16 key heads, 512 experts (top 10), the shared expert 640 wide; its adapters'
+core is `[16, 32)` (4 of the core's 16 layers QSA), coda LoRAs on 32-39. two published alesha-v3 checkpoints, both
+863 F32 tensors: alesha-pro's `ckpt_final` ([alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next),
+MIT: SFT then GSPO RLVR, trained at T 4, run at T 2 on its card) and Jason Titus's merge of it with a direct-answer
+tuning ([sliderforthewin/Looped-Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next),
+MIT, from [jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next): T 2). nothing in the loader,
+the fold, the kernels or the forward was Qwen4's alone; this change adds the checks, the tests and the installer's
+entries.
+
+**read**: an entry and 16 mixers (17 bridges), 210 LoRAs (140 on the core's 13 sites - 12 Gated DeltaNet layers x 9,
+4 QSA layers x 8 - and 70 on the coda's), pass slots 0 .. 6, trained 4 (alesha-pro's) and 2 (Titus's); none all zero.
+their 9 `dflash_bridges.*` tensors (a DFlash2 drafter's bridges at layers 25, 35, 45: no drafter here taps a looped
+core) are accepted unused by name, and said: osmos-serve's load line (`recur_line`, `OsmosStats.recur`) is
+`NOTE recur: ckpt_final.safetensors (alesha-v3): core [16, 32), T 2 (trained 2), 17 bridges, 210 LoRAs (0 all zero,
+skipped), 9 tensors unused (dflash_bridges.*), 651.1 MiB`.
+
+**gate 0 with trained LoRAs**: `recur_zero_gates.py --loras` zeroes every `lora_b` as well as the 102 gates, so each
+LoRA is all zero and skipped and a pass is pass 0 again in its own slots: the stock bits at T 2 and 3.
+
+**guarantees, and how each is held** (`test_recur_q38_golden`: `test_recur_q4x_golden`'s workloads on this model, its
+golden file written by the build before the q4x forward took the module, UD-IQ3_XXS with every expert resident): the
+stock forward on this branch, T 1 with either adapter (identity stock's too) and gate 0 (alesha-pro's at T 2 and 3,
+Titus's at T 2) are those 25 lines' bits; alesha-pro's adapter at T 2, 3, 4 and Titus's at T 2, 3 are bit-same at 1, 4
+and 8 streams, across two prompt chunkings, a loaded state, a mark and a rollback (their 125 lines held after);
+osmos-serve: MTP drafted == plain (gate 0, Titus T 2, alesha-pro T 2), 4 lanes == 1 lane, a set-aside turn == the
+held one, gate 0's ids stock's; `test_engine_ledger_gpu qwen38-ud-iq3_xxs-recur` every byte back. refused by name as
+on Qwen4: a DFlash2 drafter or the NPU beside a looped core (the installer refuses `--recur` with `--npu` at T 2 or
+more before fetching anything).
+
+**memory** (osmos-serve as `qwen38-ud-iq3_xxs` runs it: 512K, its MTP head, `--parallel 4`): a looped core's 4 QSA
+layers are paged KV slabs again per extra pass - the KV pool is 7.72 GiB stock, 10.09 at T 2, 12.47 at T 3 - and the
+adapter on the GPU is 651 MiB at T 2 (698 at T 3); the 12 DeltaNet layers' states per pass are a sequence's own.
+`--budget auto` sizes every build to the GPU and keeps 8 GiB of RAM free, looped ones included (94.9 GiB at T 2, 93.3
+at T 3, against 96.8 stock). with 16 GiB or more of the machine left for other work and every expert resident: stock
+at `--budget 86`, T 2 at 84, T 3 at 82.
+
+**speed** (quick: osmos-serve greedy, one stream, one process a config after a warm-up, 3 runs of 256 decoded tokens
+and of a ~5K-token prompt read cold; UD-IQ3_XXS, every expert resident, `--budget auto`):
+
+| | decode tok/s (min .. max) | with the MTP head | prompt tok/s | decode vs stock |
+|---|---|---|---|---|
+| stock | 31.3 (31.3 .. 31.4) | 73.8 | 1025 | 1 |
+| T = 2, Titus | 17.4 (17.4 .. 17.5) | 46.9 | 645 | 0.56x |
+| T = 2, alesha-pro | 17.4 (17.4 .. 17.4) | 47.7 | 645 | 0.56x |
+
+the visits alone would give 48/64 = 0.75x: here the 210 LoRAs (F32, fixed order, every site of the core's layers and
+the coda's) cost as much again - Titus's Qwen4 adapter, whose LoRAs are all zero, ran at 0.70x. prompts lose less
+(0.63x).
+
+**not in this change**: a pass count per request, LoRAs folded into the base weights, a DFlash2 drafter or the NPU
+beside a looped core, LoopCD on thinking tokens alone (alesha-pro's `loop_cd_thinking`: refused with an omega), the
+1M context with an adapter (not measured).
+
+#### DSpark beside the loop on DeepSeek: a drafter's taps outside the core (design, 2026-12-06)
+
+#93 refused any drafter beside a loop adapter (`hip_ds4_loop.c`, then `hip_ds4_recur.c`: "its taps a layer's one
+visit; a looped core visits it T times"), every tap alike. DSpark taps the streams' mean entering layers 37, 38 and 39
+(its `dspark.json` targets; DESIGN.md's drafter section), and R5-A's core is [24, 36): those layers are in the coda,
+one visit a token at T = 1 or T = 3 alike. so the refusal now names what it was about:
+
+**the rule** (`recur_taps_ok`, `osmos/recur/schedule.h`): a tap on a layer outside the core is taken at that layer's
+one visit, where the stock forward has it - `layer_in` takes it after the visit's module input (the coda has none but
+LoopCD's, at layer core_end, which DSpark does not tap), as it does without an adapter. a tap on a core layer is
+refused by name at build (the layer, the core, T): a core layer is visited T times and which visit a drafter was
+trained for is not defined (Talus reads the last, `loop_tap_pass`). nothing in this tree taps a core: no rule is
+written for a case no drafter meets.
+
+**why the bits hold**: drafts only propose. a round's verify is an ordinary step of the looped model over the draft
+rows, every kernel (the module's too) sums a row in a fixed order, so a kept row's logits are the plain decode's at
+that position; a rejected draft's rows are rolled back (`oseq_rollback`: every slot's window ring by position, as
+the stock forward's) and the drafter seeded from the kept rows. what the loop does change is the states that reach
+layers 37-39: DSpark was trained on the stock trunk's, so its acceptance can fall, never the output.
+
+**tests**: `test_recur_schedule` (taps outside the core taken, each core layer's refused by name, T 2 .. 8, the
+stock schedule any), `test_recur_ds4_draft` (DSpark drafting with osmos-serve's rounds - `oseq_draft_all`, one verify
+step for every sequence, the rejected rows rolled back, `oseq_seed_all` - at stock, T 2, T 3 and T 3 with LoopCD
+0.3: greedy ids and every kept row's logits hashed, one stream, four and eight together, a state saved and a mark
+taken right after a round's rejected drafts went back and each continued drafted, a 6-token rollback read again
+drafted, a held second turn - the golden file's lines, written by #93's plain forward; T 3 without LoopCD, which the
+file does not have, the same engine's plain decode), `test_engine_ledger_gpu osmos-evo-recur-dspark` (every byte
+back), `test_recur_ds4_golden` (125/125, unchanged). osmos-serve: DSpark drafted == plain at stock, T 2, T 3 and
+T 3 + LoopCD over four lanes, the ids #93's plain build gave; a set-aside turn drafted, the held one's ids (a small
+driver, out of tree).
+
+**speed and acceptance** (quick, not by the measuring protocol: osmos-serve greedy, one stream, `--budget 90`, one
+process a config after a warm-up, 3 runs of 384 decoded tokens, three chat-rendered asks for long answers - an
+explainer, a story, code; every run its full 384; v41-000060, LoopCD off; rounds = produced - 1 - accepted, the share
+with none accepted read off the token stream's bursts):
+
+| | decode tok/s | with DSpark | DSpark's gain | accepted a round | of drafted | rounds with none |
+|---|---|---|---|---|---|---|
+| stock | 16.6 | 23.1 | 1.39x | 1.64 | 56% | 29% |
+| T = 2 | 11.3 | 16.9 | 1.50x | 1.67 | 57% | 29% |
+| T = 3 | 8.6 | 13.6 | 1.58x | 1.55 | 54% | 31% |
+
+the drafter keeps its acceptance under the loop: T = 2 the stock trunk's, T = 3 a little under (1.55 against 1.64 a
+round), although DSpark was trained on the stock trunk's states at layers 37-39. it gains more there because a
+looped verify step costs more, and a draft accepted saves one. a looped T = 2 with DSpark decodes as fast as stock
+without it.
+
+On this `0.26.0` + optimized-`recur` build (`decode_bench.py`, 2K/128, 32K ctx, `performance`, `v41-000060`, 100%
+`drafted == plain` bit-exact): `osmos-evo-1017` T = 2 decodes **20.3 / 31.9 / 40.1** drafted vs 13.0 / 21.3 / 34.4
+tok/s plain (`S=1/2/4`); `osmos-evo-1017-fast` (`keep=271`, wholly resident) T = 2 decodes **23.6 / 35.2 / 45.2**
+drafted vs 15.3 / 24.8 / 37.2 tok/s plain (`S=1/2/4`, matching unpruned stock drafted at `S=4`); and `keep=271`
+T = 3 decodes **18.6 / 29.0** drafted vs 12.3 / 20.0 tok/s plain (`S=1/2`).
+
+#### R5-A on DeepSeek-V4.1-Flash-1017: #93's loop, the module's first (design, 2026-12-02)
+
+(the options here were #93's `--loop` names before the module took them over: `--recur`, `--recur-passes`, `--recur-cd`,
+`--recur-cd-ref`, osmos.json's `recur`; the files named are the module's now.)
+
+the operator's: sliderforthewin's [Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash)
+(R5-A, a recurrent-depth adapter of the stock model) served by the DeepSeek family, its math jasontitus's
+[dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval) (MIT: `vllm_loop/DESIGN.md`, `dsv41_loop/math_ops.py`,
+`plugin.py` - the vLLM plugin this follows, op for op). nothing of the model changes; the adapter is ~126 MB of F32
+(v41-000060, the default; an r5a checkpoint ~141 MB).
+
+**the schedule** (`recur_schedule`, `fwd_visit`): the prelude (layers 0-23) once, the core (24-35) T times, the coda
+(36-39) - n_layers + (T - 1) x 12 visits, every sub-batch through a visit before the next, as through a layer.
+
+- pass 0 is the stock core. before pass p >= 1, the **WorkspaceEntry** mixes the 4 streams with the anchor (the
+  streams after layer 23: `out = a + tanh(gs) (s_hat - a) + gm ((cat(s/rms s, a/rms a) A) B)`, `s_hat = s/rms(s)
+  rms(a) / rms(s/rms s)`, eps 1e-6), its slot `min(p, trained - 1)`; zero gates the anchor itself (copied, the
+  reference's short circuit). every pass enters layer 24 with the anchor's pre mix (layer 23's FFN pre), the coda with
+  the last pass's.
+- a pass p >= 1's core layer has its own window ring (the schedule's slot: n_layers + (p - 1) 12 + l - 24) - the
+  reference's per-pass 128-token SWA caches; a sequence keeps n_layers + (T - 1) 12 rings, saved, marked and loaded
+  with the rest. the core reads the prelude's compressed KV and indexer keys (layer 20's: `ds4_recur.c` refuses a core
+  layer that is a KV source, Engram's, or reads a source in or past the core) and writes nothing else.
+- index-source layers 24, 28, 32 run their indexer again on each pass, on the pass's adapted latent (the reference's
+  "refined qr") - nothing to add: `select_rows` runs at each visit of an index source.
+- **LoRA** (rank 16, scale alpha / rank 2.0, F32: `recur_lora_add`) at 8 sites: wq_a and wkv onto their outputs before
+  the norms (input attn_x), wq_b onto the heads' queries before RoPE (input the normed latent), wo_a a group at a time
+  onto its o_lora (input wo_a's own x16), wo_b onto the attention's output, the shared expert's w1 / w3 before the
+  SwiGLU and w2 onto its output (input the SwiGLU's). on core layers for p >= 1, on the coda when T > 1 - the coda
+  layers the adapter's `coda` lists: 36-39 in the r5a checkpoints, 36-37 in v41-000060, whose layers 38-39 are the
+  stock ones (the author's change for a reasoning that closes; measured below).
+- **LoopCD-Hidden** (`--recur-cd omega`, 0 off): `pushed = f + omega (f - r)`, `out = pushed rms(f) / rms(pushed)` on
+  the streams before layer 36, r the streams after pass T - 2 (`prev`) or pass 0 (`first`). T >= 2 alone.
+- **T = 1 is the stock forward**: the adapter read and checked, then dropped - `f->recur` NULL, `n_visits = n_rings =
+  n_layers`, `fwd_visit(v)` = layer v, ring v, no site adapted, `next` = l + 1 - the same launches in the same order,
+  the identity (`forward_identity`) unchanged.
+
+**what moved for every model**: the step's loop is over visits, not layers; the next layer (the decode's guess, a
+prompt's read ahead, `layer_out`'s fused next hc dot) is `f->next`, not `l + 1`; the attention's window ring is
+`f->ring`, not `ring[l]`. without a loop each is the old value.
+
+**the boundaries**: `layer_out` does not fuse the next visit's hc dot at layer 35 when looped (the entry or LoopCD
+changes the streams between). the decoder skip's reach counts the loop's visits past dec: (n_visits - 1 - dec)
+(window - 1) + 1. the expert membrane sees layer 24 visited again after 35 - a visit like any other (a different
+layer from the last), its holds released at the next; its "wanted again n_layers visits on" is a guess about reuse, not
+a correctness rule (a follow-up: n_visits there).
+
+**where the bits are not the reference's**: the streams are F32 (the reference's BF16 rounds the entry, LoopCD and
+every delta once to the anchor's dtype - osmos keeps F32 throughout, as its stock forward does); wo_a's adapter reads
+wo_a's own input (rotated back, FP8-rounded, f16 - osmos's stock path), the reference's an unquantized BF16 copy of
+it (`requires_unquantized_input`); every sum is F32 in a fixed order (`recur.hip`: a token's bits the same alone
+or batched). against `math_ops.py` in F32 on the CPU, at the adapter's own weights: the entry 9.7e-9 rel L2, LoopCD
+7.9e-8, the 8 sites 3.7e-7 .. 1.1e-6 (`tests/gpu/test_recur_ops_gpu.hip`, cases `tools/convert/recur_cases.py`).
+
+**refused, named**: a drafter with a loop (its taps are a layer's one visit), a forward of fewer than every layer,
+passes outside 1 .. 8, a non-finite omega, `control: true` (adapters on pass 0: not implemented),
+`delta_rms_match: true` (the reference's other entry - `tanh(gm)` times the delta scaled to the anchor's rms: not
+implemented; false or left out is the entry above, `gm` times the delta, and v41-000060 says false), a
+`coda_lora_layers` that is not the count of `coda`'s layers (v41-000060's 2), any adapter `recur_spec_open` does not
+map whole (every tensor one role, 488 of 488 on r5a-000300, r5a-000250, r5a-000225, r4bp-000200, 428 of 428 on
+v41-000060 - its coda 60 tensors, 2 layers of 30, not 120), and the option on any other family (`OSMOS_TAKES_RECUR`).
+
+**memory**: T = 2 adds the adapter (~126 MB, v41-000060; ~141 MB an r5a checkpoint), an anchor a sub-batch (step x 4
+x 5120 F32: 168 MB at 2,048 tokens), the same again for LoopCD's reference when omega is not 0, and 12 window rings a
+sequence (~1.1 MB each at a 2,048-token step). taken before the experts' budget, as the drafter's is.
+
+**options**: `osmos-serve --recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]`; osmos.json
+`"recur": {"path": ..., "passes": T, "cd": omega, "cd_ref": "prev"|"first"}`. the default here is
+`checkpoints/v41-000060`, T 2, omega 0. how it got there: the adapter card's recipe for a low-bit base,
+`checkpoints/r5a-000250`, T 2, omega 0.3, was tuned on sushi's STQ-1.75bpw packs and degrades into word salad on
+osmos-evo-1017 (below), so the first default was `r5a-000300`, T 2, omega 0 (the card's full-precision recipe); on
+this ~2-bit pack r5a-000300's reasoning sometimes never closes on a casual first turn under an agent's system prompt;
+v41-000060 - the author's newer checkpoint, the coda's LoRAs on layers 36-37 alone - closed every run measured
+(below). the card's main setting for v41-000060 is T 3, omega 0.3, reference prev, with T 2, omega 0 its
+lower-latency one: T 2, omega 0 is the default here (12.4 tok/s against ~9 at T 3 in the runs below; omega 0.3 was
+r5a-000250's word salad on this pack, and 15 short runs at T 3 do not clear it for long generations).
+
+**the installer**: `osmos_install.py osmos-evo-1017 --recur [v41-000060|r5a-000300|r5a-000250] [--recur-passes T] [--recur-cd omega]`
+(opt-in, ~126 MB; an r5a checkpoint ~141 MB). `packs.json` pins the adapter's three checkpoints file by file
+(`sliderforthewin/Looped-DeepSeek-V4.1-Flash`: v41-000060 at commit 832ac22, SHA-256s the Hub's, its three safetensors'
+also its loop.json's own; the r5a two at commit fd4a694, SHA-256s the Hub's and `SHA256SUMS`'s); a pack names its
+`recur` adapter, the manifest's `recur` gives each checkpoint's files, passes and omega (and its `format`: `r5a`) - v41-000060, T 2, omega 0 by default;
+r5a-000300 (T 2, omega 0: the default before it) and r5a-000250 (T 2, omega 0.3: the card's STQ recipe) on request.
+The checkpoint is laid out as its own tree under `<pack>/recur/` and osmos.json gets
+`"recur": {"path", "passes", "cd"}`; a run without `--recur` writes osmos.json without it. `--recur --rig` is refused until
+the release rig builds is one that runs the module (`recur.<id>.since`: 0.27.0); `--rig-dev` registers this checkout's own.
+
+**stage 2: on the model** (Strix Halo gfx1151, 128 GB; the osmos-evo-1017 pack; drafter off; one model loaded;
+`osmos-api` with `reasoning_effort: "high"`; the code before its rebase onto 0.22.2, which changed only the installer):
+
+- `test_ds4_loop_gpu` (now `test_recur_ops_gpu`) on the GPU: every op the same bits in place, alone and batched, and against `math_ops.py` as
+  above.
+- **gate 0, the reference's**: an adapter copy with the entry's `gs`/`gm` and every `lora_b` zeroed (so the entry is
+  the anchor and every delta 0), T = 2, temperature 0, 1,500 tokens: the token ids T = 1's (`--loop-passes 1`) one for
+  one (8,031 characters, past 512 rows). the per-pass rings, positions, the ring's wrap past 128, the indexer's re-run,
+  the entry's short circuit and the visit schedule do not move a token when the adapter adds nothing.
+- prompts of 1.2K, 6K and 20K tokens, and a 3-turn chat on held sequences, at T = 2: coherent, so not a cache,
+  position or prefix-reuse edge.
+- **checkpoints at T = 2, omega 0** (an essay at temperature 1.0, seeds 3, 4, 5, 800 tokens; "How many ways are there
+  to tile a 3x8 rectangle with 2x1 dominoes? Work it out carefully and give the final number." at temperature 0, 3,000
+  tokens; one run each):
+
+  | | essays | the domino prompt (answer 153) |
+  |---|---|---|
+  | T = 1 | clean | 153, 2,981 completion tokens (7,249 reasoning characters) |
+  | r5a-000300 | clean | 153, 2,271 completion tokens (5,745): -24% |
+  | r5a-000225 | one odd seam in seed 3's reasoning | 153, but the answer ran into the 3,000-token cap |
+  | r5a-000250 | seed 3's reasoning drifts into made-up facts | not finished (the run was stopped) |
+
+- **r5a-000250 with omega 0.3** (the card's STQ recipe; this branch's first default): an essay at temperature 1.0,
+  seed 3, turns to word salad within ~150 tokens, the same bits on a rerun; seed 4 is clean. with omega 0, or with the
+  core and coda `lora_b` zeroed, both are clean: the salad needs the LoRA and LoopCD together. every LoRA site, the
+  entry, LoopCD and the indexer's selection were checked against the vLLM plugin, the trainer
+  (`jasontitus/mlx-stq-trainer`) and [beamivalice/sushi#280](https://github.com/beamivalice/sushi/pull/280): the same
+  semantics. the card tuned that pair on another quantization (STQ 1.75 bpw); osmos-evo-1017 is IQ2_XXS / Q2_K experts with
+  Q5_K attention. why it breaks here was not found.
+
+**v41-000060 and the reasoning that never closes** (2026-12-05; Strix Halo gfx1151, 128 GB; the osmos-evo-1017 pack;
+drafter off; a 128k context; `osmos-api`, one request at a time, not streamed; the build before this change's two
+loader checks, which move nothing in the forward of an adapter they accept):
+
+- **the fault**: with r5a-000300 at T = 2, omega 0, a casual first turn (a greeting) under a coding agent's system
+  prompt and tools sometimes reasons to the token limit and never closes (`</think>` does not come, no answer); without
+  the loop the same request always closes. the request is published, unedited, with its seeds
+  ([the repro](https://gist.github.com/aiordanescu/a63ee09d2d90018534726819a15851ab); upstream:
+  [jasontitus/dsv41-loop-eval#3](https://github.com/jasontitus/dsv41-loop-eval/issues/3)): 2,972 prompt tokens,
+  `reasoning_effort: "medium"`, temperature 1.0, top_p 1.0, max_tokens 4,000.
+- **the same request, the adapter alone changed** (turn 1 on seeds 1-15, turn 2 - the reply and one more casual
+  message - on seeds 1-6; one run each, seed 6 twice):
+
+  | | r5a-000300, T 2 | v41-000060, T 2 | v41-000060, T 3, omega 0.3 | no loop (turn 1: seeds 1-9) |
+  |---|---|---|---|---|
+  | turn 1: never closed (`length` at 4,000 tokens) | 1 of 15 (seed 6) | 0 of 15 | 0 of 15 | 0 of 9 |
+  | turn 1: closed past 1,000 tokens | 1 of 15 (seed 14: 2,717) | 0 of 15 | 0 of 15 | 0 of 9 |
+  | turn 1: completion tokens, least / median / most | 17 / 120 / 4,000 | 10 / 30 / 82 | 9 / 22 / 172 | 9 / 47 / 103 |
+  | turn 1, seed 6 | `length`, 4,000 tokens, no answer | `stop`, 34 tokens; the same bytes on a rerun | `stop`, 9 tokens | `stop`, 9 tokens |
+  | turn 2: completion tokens | 47-342, all closed | 39-113, all closed | not run | 51-140, all closed |
+  | decode in these runs | 12.1 tok/s | 12.4 tok/s | ~9 tok/s | 19.6 tok/s |
+
+  v41-000060's 37 runs (22 at T 2, 15 at T 3) have none past 172 tokens; the longest reasoning among them is 333
+  characters and reads as ordinary. the T 3, omega 0.3 column is the card's main setting, run once on turn 1: no word
+  salad in these 15 short runs (r5a-000250 with omega 0.3 gave it on this pack within ~150 tokens of an essay).
+- **what the adapter changes**: its loop.json is r5a-000300's but for `coda` and `adapters.coda.layers` ([36, 37], not
+  [36, 37, 38, 39]), `coda_lora_layers: 2`, `delta_rms_match: false` and the source and hash fields; its coda file is
+  half the size (15,702,312 bytes, 60 tensors). the loader took it before this change (`coda` against
+  `adapters.coda.layers`, an adapter on the layers that have tensors); the change is the two keys checked and the
+  test's coda the checkpoint's own.
+- **not run again**: the live agent session (streamed, a fresh random seed a run, max_tokens 32,768), which failed 2 of
+  2 with r5a-000300, and a longer 5.4K-token agent prompt that failed 3 of 3 with it - so "cleared" is this request
+  on these seeds, not every agent turn. the speeds are these short runs' decode as served, not a benchmark by the
+  measuring protocol. no eval was run on v41-000060 here (the card's are its author's, at full precision); the
+  essays and the domino prompt of stage 2 were not repeated with it. the GPU tests were not rerun for this change
+  (it touches the config reader, the installer and the host test; no kernel, no forward).
+
+**not measured** (when #93 was written; the module's golden test has since measured T = 1 against no adapter, a
+saved-and-loaded state's continuation and four and eight streams at T = 2 and 3, bit for bit): the fingerprint tests
+(`test_lane_gpu`, `test_drafter_gpu`, `test_model_gpu`, `test_batch_gpu`, `test_longctx_gpu`, which need the UD-IQ1_M
+pack) with an adapter; KL against T = 1; speed by the measuring protocol (decode and prompt tok/s at T = 1, 2, 3 - T = 2 adds 12 of
+40 layers' reads, so ~0.75x of stock decode was the expectation; the short runs above gave 12.4 against 19.6 tok/s,
+0.63x); any eval past the prompts above. one prompt at temperature 0 (the essay) reasons without closing at T = 2 with
+r5a-000300 ("Final. Ok. Let's write." to the token limit); whether T = 1 does the same on it, and whether v41-000060
+does, is not checked. LoopCD applies to every row here; sushi applies it only to thinking requests.

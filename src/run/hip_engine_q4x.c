@@ -119,21 +119,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   }
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Q4xOptions' 0, every
      expert resident) */
-  uint32_t kv_tokens = o->kv_tokens;
-  if (o->kv_bytes)
-  {
-    const Q4xGeometry *g = &m->w->geo;
-    const uint64_t kv_slab = (uint64_t)KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
-    const uint64_t ix_slab = g->ix_ratio ? (uint64_t)(KV_PAGE_TOKENS / (uint32_t)g->ix_ratio) * Q4X_IX_DIM * 4u : 0;
-    uint64_t page_b = 0;
-    for (int l = 0; l < g->n_layers; l++)
-      if (!g->recurrent[l])
-        page_b += 2 * kv_slab + ix_slab;
-    if (e->mtp)
-      page_b += 2 * kv_slab + ix_slab;
-    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
-      return e_destroy(e), NULL;
-  }
+  /* (kv_bytes: the forward's to turn into tokens - a looped adapter's extra attention slots are a page's too) */
   const uint32_t step = osmos_step_tokens(o, Q4X_STEP_TOKENS);
   const Q4xOptions qo = {.max_ctx = o->max_ctx,
                          .max_tokens = step,
@@ -145,7 +131,10 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .npu_share = o->npu_share > 0 ? o->npu_share : OSMOS_NPU_SHARE_QWEN,
                          .no_int8 = o->no_int8,
                          .no_draft_depth = o->no_draft_depth,
-                         .kv_tokens = kv_tokens};
+                         .kv_tokens = o->kv_tokens,
+                         .kv_bytes = o->kv_bytes,
+                         .recur = {o->recur, o->recur_passes, o->recur_cd, o->recur_cd_first,
+                                   o->recur_prompt_split}};
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
   const uint32_t whole_r = OSMOS_LOGIT_ROWS < step ? OSMOS_LOGIT_ROWS : step;
@@ -162,6 +151,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->budget = q4x_forward_bytes(f), s->draft_passes = ((const Eng *)p)->draft_passes;
   s->kv_bytes = q4x_forward_kv_bytes(f), s->kv_pages = q4x_forward_kv_pages(f);
   s->kv_used = q4x_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
+  snprintf(s->recur, sizeof s->recur, "%s", q4x_forward_recur_line(f));
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run, at their rows), Q4X_MAX_RUNS at a time; a
@@ -178,7 +168,12 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 
 static void e_kept(const void *p, KeptView *k) { q4x_kept_view(((const Eng *)p)->f, k); }
 
-static bool e_apart(const void *p) { return q4x_forward_int8(((const Eng *)p)->f); }
+/* (the int8 decode on: a prompt's read f16; Prompt-Split: a prompt's rows unbridged - either a prompt's math apart) */
+static bool e_apart(const void *p)
+{
+  const Q4xForward *f = ((const Eng *)p)->f;
+  return q4x_forward_int8(f) || q4x_forward_split(f);
+}
 static bool e_whole(const void *p) { return q4x_forward_whole(((const Eng *)p)->f); }
 static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
 
@@ -236,14 +231,15 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 
 const OsmosFamily osmos_q4x = {
     "qwen4exp",
-    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_STREAM_NGRAM | OSMOS_TAKES_NPU |
-        OSMOS_TAKES_DRAFT_DEPTH, /* its options (engine_impl.h) */
+    /* its options (engine_impl.h) */
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_STREAM_NGRAM | OSMOS_TAKES_NPU | OSMOS_TAKES_DRAFT_DEPTH |
+        OSMOS_TAKES_RECUR,
     m_open,     m_close,       e_create, e_destroy, e_identity, e_stats,
     e_step,     e_kept,      e_block,  s_create,  s_destroy, s_reset,  s_prompt,   s_rollback,
     s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,
     false, /* f16 alone: its small and large steps one math (the same bits on every path) */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark the states a later token changes (q4x_seq_mark_save) */
-    e_apart,  /* the int8 decode on: a decode's experts int8, a prompt's read f16 at any size - apart */
+    e_apart,  /* the int8 decode on (a prompt's read f16 at any size) or Prompt-Split (its rows unbridged) - apart */
     e_whole,
     e_round_tokens,
     e_kv_full,

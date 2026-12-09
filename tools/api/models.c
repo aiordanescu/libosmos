@@ -68,6 +68,13 @@ void api_models(Api *a, Http *h)
     json_dump_string(&b, a->quant.engram.types, strlen(a->quant.engram.types));
     json_puts(&b, ", "), bpw(&b, &a->quant.engram), json_puts(&b, "}");
   }
+  if (a->recur[0]) /* the looped adapter it runs (osmos.json's recur) */
+  {
+    json_puts(&b, ", \"recur\": {\"adapter\": "), json_dump_string(&b, a->recur, strlen(a->recur));
+    snprintf(t, sizeof t, ", \"passes\": %u, \"prompt_split\": %s}", a->recur_passes,
+             a->recur_prompt_split ? "true" : "false");
+    json_puts(&b, t);
+  }
   json_puts(&b, "}}]}");
   if (!b.oom)
     http_send(h, 200, "application/json", b.p, b.n);

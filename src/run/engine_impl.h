@@ -43,6 +43,7 @@ enum
   OSMOS_TAKES_ROPE_STAGES = 1u << 8,
   OSMOS_TAKES_KEEP = 1u << 9,
   OSMOS_TAKES_DRAFT_DEPTH = 1u << 10,
+  OSMOS_TAKES_RECUR = 1u << 11,
 };
 
 typedef struct OsmosFamily
@@ -85,7 +86,8 @@ typedef struct OsmosFamily
   bool (*mark_save)(const void *seq, void *out, uint64_t bytes, char err[OSMOS_ERR]);
   bool (*mark_load)(void *seq, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
   bool (*apart)(const void *eng); /* or NULL: whether this engine reads apart though its family need not (Qwen's,
-                                     Inkling's: their int8 decode on) - read then honored, a prompt's math at any size */
+                                     Inkling's: their int8 decode on; Qwen's Prompt-Split) - read then honored, a
+                                     prompt's math at any size */
   bool (*whole)(const void *eng); /* or NULL: !facts.streams (every routed expert resident in GPU memory) */
   uint32_t (*round_tokens)(const void *eng); /* or NULL: facts.round_tokens (decode round's most tokens) */
   bool (*kv_full)(const void *eng); /* true iff the last step/load/draft failed due to shared KV pool exhaustion */

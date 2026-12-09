@@ -77,6 +77,7 @@ Useful installer flags:
 - `--have <dir>`: reuse local GGUFs you already downloaded (matched by SHA-256).
 - `--abliterated`: overlay huihui-ai's abliteration without modifying stock shards (DeepSeek & Qwen3.8).
 - `--npu`: enable optional XDNA 2 NPU prompt acceleration beside the GPU (`osmos-evo-1017`, `qwen38-ud-iq3_xxs`, `osmos1.7b`).
+- `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: install and wire a recurrent-depth ("looped") adapter (`v0.27.0`: DeepSeek-V4.1 R5-A, Qwen4-35B-A3B `titus`/`xupremix`/`loop4hc`, Qwen3.8 `titus`/`alesha`) alongside compatible drafters (DSpark / MTP).
 - `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) under `~/.local/share/osmos/<version>` (manage upgrades with `--upgrade`, `--rollback`, `--versions`, `--prune`).
 
 </details>
@@ -339,6 +340,24 @@ Evaluated end-to-end through `osmos-api` at shipped defaults (**0 HTTP/engine er
 
 Every stream bit-exact across `S=1..8` and plain vs drafted at a given `keep`; `keep` off is bit-exact with `osmos-evo-1017`. The full model is a restart away: the same files stream unpruned. The coder's column was measured on PR #99's branch (`0.25.2` and its commits), the same harness.
 
+---
+
+### 7. Recurrent-depth ("looped") adapters: `recur` (`v0.27.0`)
+
+Opt-in looped adapters (`--recur <path> --recur-passes T`, PRs #93, #104–#107 by [@aiordanescu](https://github.com/aiordanescu)) repeat a model's core layers `T` times through bridge modules + F32 LoRAs with per-pass state slots, exact rollback, and full drafting (DeepSeek DSpark, Qwen4 inline MTP, Qwen3.8 shared MTP). Measured on Strix Halo (`decode_bench`, 2K/128, 32K ctx, `performance`, **0 hash diffs across `S=1..4` and `drafted == plain`**):
+
+| Pack + Adapter | Install flag | Plain `S=1 / S=4` | Drafted `S=1 / S=4` | Draft Acc (`S=1 / S=4`) |
+| --- | --- | ---: | ---: | ---: |
+| `qwen4-35b-a3b-q4` + Titus (`alesha-v3`, `T=3`) | `--recur titus` | `25.7 / 68.4` | **40.5 / 101.3 tok/s** | `85.7% / 89.2%` |
+| `qwen4-35b-a3b-q4` + Loop4-HC v3.0 Uniform (`T=3`) | `--recur loop4hc` | `26.9 / 57.2` | **39.8 / 75.8 tok/s** | `81.7% / 80.6%` |
+| `qwen4-35b-a3b-q4` + Loop4-HC v3.0 Prompt-Split (`T=3`) | `--recur loop4hc --recur-prompt-split` | `26.5 / 56.8` | **41.5 / 75.8 tok/s** | `83.6% / 82.5%` |
+| `qwen38-ud-iq3_xxs` + Titus (`alesha-v3`, `T=2`) | `--recur titus` | `21.5 / 47.0` | **37.2 / 64.5 tok/s** | `84.1% / 81.2%` |
+| `qwen38-ud-iq3_xxs` + Titus (`alesha-v3`, `T=3`) | `--recur titus --recur-passes 3` | `16.4 / 37.0` | **23.4 / 50.3 tok/s** | `70.8% / 78.3%` |
+| `osmos-evo-1017` + R5-A `v41-000060` (`T=2`) | `--recur` | `13.0 / 34.4` | **20.3 / 40.1 tok/s** | DSpark (`1.67` acc/rd) |
+| `osmos-evo-1017-fast` (`keep=271`) + R5-A (`T=2`) | `--recur` | `15.3 / 37.2` | **23.6 / 45.2 tok/s** | DSpark |
+
+`T = 1` and gate-zeroed adapters match the stock forward **0-ULP bit for bit**.
+
 ## How it works
 
 - **Unified paged GPU KV cache (`v0.22.0`, `docs/unified-kv.md`):** all six model families (`ink2`, `q4x`, `lfm3`, `hy4`, `ds4`, `mc5`) and their full-context MTP/DFly2/DSpark drafters share one `KvPool` (`512`-token pages) sized to `max_context` by default (configurable via `--kv-tokens` / `--kv-gb` / `osmos.json`). Active lanes allocate pages on demand and return tail pages on rollback or O(1) lightweight `mark_load`. Under pool pressure, `osmos-serve` runs a 4-tier manager: (1) LRU `IDLE` eviction into `Slots`, (2) strict FIFO admission + prefill pacing, (3) lossless `READING` preemption, and (4) clean single-lane refusal (`ERR <rid> KV cache pool full`) keeping sibling streams bit-exact.
@@ -348,6 +367,7 @@ Every stream bit-exact across `S=1..8` and plain vs drafted at a given `keep`; `
 - **Qwen's MTP head drafts by cost (`v0.26.1`, PR #109):** each round keeps a draft only while it raises the expected tokens per unit of the round's cost (a verified row, a head step; the head's confidences calibrated), after Talus's cost-table depth ([nsbradley88/talus-public](https://github.com/nsbradley88/talus-public), MIT). Same answers bit for bit; Qwen4-35B-A3B decode +8% (code 95.0, prose 73.1 tok/s on UD-IQ4_XS), Qwen3.8-Flash-Next prose +15%. `--no-draft-depth` (`"draft_depth": false`) restores the floors alone.
 - **Bit-exact unified int8 decode (`kernels/q8.h`, `kernels/lane.h`):** every MoE family decodes routed experts at any batch size through one int8 `v_dot4` kernel with fixed-order scaling (identical bits on GPU and AVX-512 CPU lane). Dense matmuls run on matrix cores with f16 activations and F32 sums.
 - **Batched multi-lane serving & drafting:** `osmos-serve --parallel N` batches active lanes through paged `attn_core_run_many` and per-family multi-run kernels. Ink2, Hy4, DS4, and MiniCPM5 draft all active lanes in one batched pass (`oseq_draft_all`) with deterministic confidence-ranked draft allocation (`draft_rank_alloc`).
+- **Recurrent-depth ("looped") adapters (`v0.27.0`, PRs #93, #104–#107; `--recur <path> --recur-passes T`):** an adapter run on the stock model - the core layers T times through a bridge, F32 LoRA on the looped core and the coda, each pass its own state slots, optional LoopCD-Hidden (`--recur-cd omega`); one in-memory adapter spec read from each format by its loader (every key and tensor allowlisted), one schedule, shared kernels, small per-family hooks. DeepSeek-V4.1-Flash-1017 with R5-A first: `osmos_install.py osmos-evo-1017 --recur` lays out `v41-000060` (coda adapters on layers 36-37 alone), T 2, LoopCD off; DSpark drafts beside it (its taps, layers 37-39, are past the core; a drafter tap on a core layer is refused by name). Qwen4-35B-A3B with alesha-v3: `osmos_install.py qwen4-35b-a3b-q4 --recur` lays out Jason Titus's `ckpt_best_alesha_v3` (T 3; `--recur xupremix` for xupremix's `ckpt_final`, T 2), each core pass its own DeltaNet state and paged KV slabs. Qwen4-35B-A3B with 0xBakeer's Loop4-HC v3.0 (depth-attention bridges over the passes): `osmos_install.py qwen4-35b-a3b-q4 --recur loop4hc` lays out the FP32 export, T 3, Uniform (every token bridged) or `--recur-prompt-split` (a prompt read with the bridges off, its first token the stock model's, the answer bridged). Qwen3.8-Flash-Next too: `osmos_install.py qwen38-ud-iq3_xxs --recur` lays out Jason Titus's merged `ckpt_final` (T 2; `--recur alesha` for alesha-pro's). `T = 1` is the stock forward bit for bit (DESIGN.md, "the recur module").
 - **Compact caches & exact rollback:** FP8/FP4 MLA caches (DeepSeek: ~0.9 KB/token), Q8_0 MLA (Hy4: ~11 KB/token), Q8_0 KV (Qwen: ~7.7 GiB/512K; Mini: ~17 GiB/1M), Q4_0 KV + LSA maps (`osmos1.7b`), with exact state rollback for rejected drafts (including DeltaNet recurrence and conv tails).
 
 See [DESIGN.md](DESIGN.md) for every measurement, kernel derivation, and reverted experiment, and [CHANGELOG.md](CHANGELOG.md) for release notes.
@@ -411,6 +431,8 @@ Generate token files for any pack with `bin/osmos-api --tokenize --model <first 
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT): quant formats, IQ grid tables, and `qwen4exp` reference.
 - [DeepSeek](https://github.com/deepseek-ai), [Qwen](https://huggingface.co/Qwen), [OpenBMB](https://huggingface.co/openbmb) (MiniCPM5-15B-A2.5B & DSpark, Apache 2.0), [Thinking Machines](https://huggingface.co/thinkingmachines) (Inkling-2, Apache 2.0), [Liquid AI](https://huggingface.co/LiquidAI) (LFM3-1.7B, LFM Open License v1.0), [osmos1.7b](https://huggingface.co/mrsirg97-rgb/osmos1.7b), [Tencent](https://huggingface.co/tencent) & [AngelSlim](https://huggingface.co/AngelSlim) (Hy4-flash & DFly2): models and modeling references.
 - [vLLM](https://github.com/vllm-project/vllm) (Apache 2.0): DFly2 speculator reference.
+- [jasontitus/dsv41-loop-eval](https://github.com/jasontitus/dsv41-loop-eval) (MIT): R5-A's reference math (`math_ops.py`) and vLLM plugin; [sliderforthewin/Looped-DeepSeek-V4.1-Flash](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash): Jason Titus's R5-A adapter, the recur module's first.
+- [jasontitus/loopedqwen-next](https://github.com/jasontitus/loopedqwen-next) (MIT): alesha-v3's reference math (`loop_math.py`); [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B): Jason Titus's alesha-v3 adapter for Qwen4-35B-A3B; [xupremix/Looped-Qwen4-35B-A3B](https://huggingface.co/xupremix/Looped-Qwen4-35B-A3B): xupremix's; [0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B](https://huggingface.co/0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B) (Apache-2.0): 0xBakeer's Loop4-HC v3.0, its reference modules (`loop4hc/modules.py`) and vLLM plugin (`vllm-loop4hc`): the depth-attention bridges, Prompt-Split and LoopCD-Hidden the recur module runs; [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (MIT): alesha-pro's alesha-v3 adapter for Qwen3.8-Flash-Next (and the format's name); [sliderforthewin/Looped-Qwen3.8-Flash-Next](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next) (MIT): Jason Titus's merge of it.
 - [unsloth](https://huggingface.co/unsloth), [PG-19](https://huggingface.co/datasets/deepmind/pg19) (Apache 2.0), [eaddario/imatrix-calibration](https://huggingface.co/datasets/eaddario/imatrix-calibration) (MIT), [huihui-ai](https://huggingface.co/huihui-ai), [ISTA-DASLab](https://huggingface.co/ISTA-DASLab): quants, calibration datasets, overlays, and GSQ-RCO.
 
 ## Contributing and license
