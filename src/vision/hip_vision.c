@@ -120,10 +120,10 @@ static bool weights(OsmosVision *v, const Mmproj *m, char *err)
     big = m->g->tensors[i].bytes > big ? m->g->tensors[i].bytes : big;
   uint8_t *tmp = malloc(big);
   const Gguf *g = m->g;
-  int *fds = malloc((g->n_files ? g->n_files : 1) * sizeof *fds);
+  int *fds = malloc((size_t)(g->n_files > 0 ? g->n_files : 1) * sizeof *fds);
   if (!tmp || !fds)
     return free(tmp), free(fds), osmos_fail(err, "the weights' host buffer: out of memory");
-  for (size_t i = 0; i < g->n_files; i++)
+  for (int i = 0; i < g->n_files; i++)
     fds[i] = -1;
   bool ok = upload_patch(v, m, fds, (float *)tmp, err) && upload(v, g, fds, m->patch_b, &v->patch_b, tmp, err) &&
             upload(v, g, fds, m->pos, &v->pos, tmp, err) && upload(v, g, fds, m->post_w, &v->post_w, tmp, err) &&
@@ -141,7 +141,7 @@ static bool weights(OsmosVision *v, const Mmproj *m, char *err)
          upload(v, g, fds, s->up_w, &d->up_w, tmp, err) && upload(v, g, fds, s->up_b, &d->up_b, tmp, err) &&
          upload_down(v, g, fds, s->down_w, &d->down_w, tmp, err) && upload(v, g, fds, s->down_b, &d->down_b, tmp, err);
   }
-  for (size_t i = 0; i < g->n_files; i++)
+  for (int i = 0; i < g->n_files; i++)
     if (fds[i] >= 0)
       close(fds[i]);
   free(fds);
@@ -286,18 +286,40 @@ static bool block(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_t gw, ch
       "rope");
   RUN(vit_attn(v->q16, v->k16, v->vt16, n, n_pad, s->n_head, s->head_dim, scale, v->x16, v->overflow, v->stream),
       "attention");
-  RUN(mm_tokens_x16(QTYPE_BF16, L->out_w, e, v->a, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_out");
-  RUN(vit_residual(v->h, v->a, NULL, L->out_b, n, e, v->stream), "residual");
-  RUN(vit_layernorm(v->h, n, e, L->ln2_w, L->ln2_b, s->eps, NULL, v->x16, 1, v->overflow, v->stream), "ln2");
-  RUN(mm_tokens_x16(QTYPE_BF16, L->up_w, s->n_ff, v->t, s->n_ff, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "up");
-  /* down's input in two parts (the activation's f16 and its remainder's), the two products summed: the encoder's
-     sink-driven tokens move with f16's rounding of it (DESIGN.md, "the vision encoder") */
-  RUN(vit_bias_act(v->t, n, s->n_ff, s->n_ff, L->up_b, VIT_GELU_TANH, v->x16, v->x16_lo, v->ffp, v->overflow,
-                   v->stream),
-      "gelu");
-  RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->a, e, NULL, 0, NULL, 0, v->ffp, v->x16, n, v->stream), "down");
-  RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->t, e, NULL, 0, NULL, 0, v->ffp, v->x16_lo, n, v->stream), "down");
-  RUN(vit_residual(v->h, v->a, v->t, L->down_b, n, e, v->stream), "residual");
+  if (e < 2048 && e % 64 == 0)
+    RUN(vit_out_residual(L->out_w, e, e, v->x16, n, L->out_b, v->h, v->stream), "attn_out");
+  else
+  {
+    RUN(mm_tokens_x16(QTYPE_BF16, L->out_w, e, v->a, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_out");
+    RUN(vit_residual(v->h, v->a, NULL, L->out_b, n, e, v->stream), "residual");
+  }
+  /* up + bias + GELU fused into dual-part f16 (x16, x16_lo) when Short<kBF16> applies (zero intermediate v->t write;
+     ln2 stages its tiled f16 into v->t which is strictly larger than whole(n,16)*e*2 for all n >= 4);
+     down fuses both parts into one weight read + bias + residual (DESIGN.md, "the vision encoder") */
+  if (e < 2048 && e % 64 == 0 && s->n_ff % VIT_TILE == 0 &&
+      (uint64_t)whole(n, VIT_TILE) * e * 2 <= (uint64_t)n * (3 * e > s->n_ff ? 3 * e : s->n_ff) * F)
+  {
+    RUN(vit_layernorm(v->h, n, e, L->ln2_w, L->ln2_b, s->eps, NULL, v->t, 1, v->overflow, v->stream), "ln2");
+    RUN(vit_up_bias_act(L->up_w, s->n_ff, e, v->t, n, L->up_b, VIT_GELU_TANH, v->x16, v->x16_lo, v->ffp, v->overflow,
+                        v->stream),
+        "up_gelu");
+  }
+  else
+  {
+    RUN(vit_layernorm(v->h, n, e, L->ln2_w, L->ln2_b, s->eps, NULL, v->x16, 1, v->overflow, v->stream), "ln2");
+    RUN(mm_tokens_x16(QTYPE_BF16, L->up_w, s->n_ff, v->t, s->n_ff, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "up");
+    RUN(vit_bias_act(v->t, n, s->n_ff, s->n_ff, L->up_b, VIT_GELU_TANH, v->x16, v->x16_lo, v->ffp, v->overflow,
+                     v->stream),
+        "gelu");
+  }
+  if (e % VIT_TILE == 0 && v->ffp >= 2048 && v->ffp % 128 == 0)
+    RUN(vit_down_residual(L->down_w, e, v->ffp, v->x16, v->x16_lo, n, L->down_b, v->h, v->stream), "down");
+  else
+  {
+    RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->a, e, NULL, 0, NULL, 0, v->ffp, v->x16, n, v->stream), "down");
+    RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->t, e, NULL, 0, NULL, 0, v->ffp, v->x16_lo, n, v->stream), "down");
+    RUN(vit_residual(v->h, v->a, v->t, L->down_b, n, e, v->stream), "residual");
+  }
   return ok;
 }
 
@@ -319,7 +341,8 @@ bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t 
   uint8_t *p = v->pin;
   float *ppx = (float *)p, *pwt = (float *)(p + px + (uint64_t)n * 16), *pcos = (float *)(p + px + (uint64_t)n * 32);
   int32_t *ptaps = (int32_t *)(p + px);
-  memcpy(ppx, patches, px);
+  if (patches != ppx)
+    memcpy(ppx, patches, px);
   qwen3vl_pos_taps(gh, gw, mg, s->pos_side, ptaps, pwt);
   qwen3vl_rope_tables(s->head_dim, MMPROJ_ROPE_THETA, n_pos, pcos, (float *)((uint8_t *)pcos + tb));
   bool ok = osmos_hip(hipMemsetAsync(v->overflow, 0, 4, v->stream), err, "the overflow flag") &&
@@ -377,13 +400,12 @@ bool osmos_vision_encode(OsmosVision *v, const uint8_t *bytes, size_t len, Osmos
   VisionImage *im = vision_image_decode(bytes, len, v->o.max_source_pixels, err), *sized = NULL;
   const uint32_t factor = v->s.patch * v->s.merge;
   uint32_t h = 0, w = 0;
-  float *patches = NULL;
+  /* write patches directly into pinned staging buffer (v->pin) to avoid a second full-image malloc + memcpy */
+  float *patches = (float *)v->pin;
   bool ok = im && qwen3vl_smart_resize(im->height, im->width, factor, v->o.min_pixels, v->o.max_pixels, &h, &w, err) &&
             (sized = vision_image_resize(im, w, h, err)) &&
-            ((patches = malloc((uint64_t)h * w * 3 * F)) || osmos_fail(err, "vision: the patches' memory")) &&
             qwen3vl_patches(sized, v->s.patch, v->s.merge, v->s.mean, v->s.std, patches, err) &&
             osmos_vision_encode_patches(v, patches, h / v->s.patch, w / v->s.patch, NULL, out, err);
-  free(patches);
   vision_image_destroy(sized);
   vision_image_destroy(im);
   return ok;

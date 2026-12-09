@@ -18,12 +18,87 @@
 
 #define IMAGE_BYTES_MAX (512ull << 20) /* an image file's bytes at most (osmos-api's own cap is its request body's) */
 #define IMAGE_PIXELS_MAX (1ull << 26)   /* an image's own pixels at most (osmos-api's API_IMAGE_PIXELS): 8192 x 8192 */
+#define CACHE_BYTES_MAX (128ull << 20)  /* bounded LRU encoded-row cache for repeat multi-turn image prompts */
+#define CACHE_SLOTS_MAX 32u
+
+typedef struct RowCacheEntry
+{
+  uint64_t hash;     /* primary 64-bit FNV-1a (FNV_SEED) */
+  uint64_t hash2;    /* secondary 64-bit FNV-1a (alternate seed) for collision safety */
+  size_t src_len;    /* raw image byte length */
+  uint32_t t, h, w;
+  uint32_t n_tokens, n_embd;
+  size_t row_bytes;
+  float *rows;       /* owned by Encoder (SCOPE.md: freed on eviction or encoder_destroy) */
+  uint64_t tick;     /* LRU access timestamp */
+} RowCacheEntry;
 
 typedef struct Encoder
 {
   OsmosLedger *ledger; /* the encoder's own: its every byte, all of it given back at destroy */
   OsmosVision *v;
+  RowCacheEntry cache[CACHE_SLOTS_MAX];
+  uint32_t cache_n;
+  size_t cache_bytes;
+  uint64_t cache_tick;
 } Encoder;
+
+static void cache_drop(Encoder *c, uint32_t idx)
+{
+  free(c->cache[idx].rows);
+  c->cache_bytes -= c->cache[idx].row_bytes;
+  c->cache[idx] = c->cache[--c->cache_n];
+}
+
+static bool cache_get(Encoder *c, uint64_t hash, uint64_t hash2, size_t src_len, uint32_t embd, OsmosImage *im,
+                      float **rows)
+{
+  for (uint32_t i = 0; i < c->cache_n; i++)
+  {
+    RowCacheEntry *e = &c->cache[i];
+    if (e->hash == hash && e->hash2 == hash2 && e->src_len == src_len && e->n_embd == embd)
+    {
+      float *copy = malloc(e->row_bytes);
+      if (!copy)
+        return false;
+      memcpy(copy, e->rows, e->row_bytes);
+      e->tick = ++c->cache_tick;
+      *im = (OsmosImage){e->t, e->h, e->w, e->n_tokens, e->n_embd, copy};
+      *rows = copy;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void cache_put(Encoder *c, uint64_t hash, uint64_t hash2, size_t src_len, const OsmosImage *im)
+{
+  const size_t row_bytes = (size_t)im->rows * im->embd * sizeof(float);
+  if (!row_bytes || row_bytes > CACHE_BYTES_MAX)
+    return;
+  for (uint32_t i = 0; i < c->cache_n;)
+  {
+    if (c->cache[i].hash == hash && c->cache[i].hash2 == hash2 && c->cache[i].src_len == src_len)
+      cache_drop(c, i);
+    else
+      i++;
+  }
+  float *copy = malloc(row_bytes);
+  if (!copy)
+    return;
+  memcpy(copy, im->data, row_bytes);
+  while (c->cache_n && (c->cache_n >= CACHE_SLOTS_MAX || c->cache_bytes + row_bytes > CACHE_BYTES_MAX))
+  {
+    uint32_t lru = 0;
+    for (uint32_t i = 1; i < c->cache_n; i++)
+      if (c->cache[i].tick < c->cache[lru].tick)
+        lru = i;
+    cache_drop(c, lru);
+  }
+  c->cache[c->cache_n++] =
+      (RowCacheEntry){hash, hash2, src_len, im->t, im->h, im->w, im->rows, im->embd, row_bytes, copy, ++c->cache_tick};
+  c->cache_bytes += row_bytes;
+}
 
 /* the file at path whole (*n its bytes, malloc'd), or NULL with why */
 static uint8_t *slurp(const char *path, size_t *n, char err[OSMOS_ERR])
@@ -79,6 +154,9 @@ static bool encoder_encode(void *ctx, const char *path, uint64_t hash, uint32_t 
   if (fnv(b, n, FNV_SEED) != hash)
     return free(b), osmos_fail(err, "the image's bytes are not its hash's (%016llx: their 64-bit FNV-1a)",
                                (unsigned long long)hash);
+  const uint64_t hash2 = fnv(b, n, FNV_SEED ^ 0x9e3779b97f4a7c15ull);
+  if (cache_get(c, hash, hash2, n, embd, im, rows))
+    return free(b), true;
   OsmosVisionEmbeds e = {0};
   const bool ok = osmos_vision_encode(c->v, b, n, &e, err);
   free(b);
@@ -89,12 +167,16 @@ static bool encoder_encode(void *ctx, const char *path, uint64_t hash, uint32_t 
                                                          "grid's", e.n_embd, embd);
   *im = (OsmosImage){e.t, e.h, e.w, e.n_tokens, e.n_embd, e.rows};
   *rows = e.rows;
+  cache_put(c, hash, hash2, n, im);
   return true;
 }
 
 static void encoder_destroy(void *ctx)
 {
   Encoder *c = ctx;
+  for (uint32_t i = 0; i < c->cache_n; i++)
+    free(c->cache[i].rows);
+  c->cache_n = 0, c->cache_bytes = 0;
   osmos_vision_destroy(c->v);
   const uint64_t left = ledger_taken(c->ledger);
   if (left)

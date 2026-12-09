@@ -1,6 +1,7 @@
 /* osmos/vision/qwen3vl.h: the Qwen-VL processor's size, patches and the encoder's host tables */
 #include <math.h>
 
+#include "osmos/cpu/par.h"
 #include "osmos/vision/qwen3vl.h"
 
 bool qwen3vl_smart_resize(uint32_t height, uint32_t width, uint32_t factor, uint64_t min_pixels, uint64_t max_pixels,
@@ -31,6 +32,40 @@ bool qwen3vl_smart_resize(uint32_t height, uint32_t width, uint32_t factor, uint
   return true;
 }
 
+typedef struct PatchesCtx
+{
+  const VisionImage *im;
+  uint32_t patch, merge, gw, p2, k;
+  uint64_t row_stride;
+  float lut[3][256];
+  float *out;
+} PatchesCtx;
+
+static void patches_rows(void *p, uint64_t r0, uint64_t r1)
+{
+  const PatchesCtx *c = p;
+  for (uint64_t i = r0; i < r1; i++)
+  {
+    uint32_t row, col;
+    qwen3vl_patch_at((uint32_t)i, c->gw, c->merge, &row, &col);
+    float *o0 = c->out + i * c->k;
+    float *o1 = o0 + c->p2;
+    float *o2 = o1 + c->p2;
+    const uint8_t *base = c->im->rgb + (uint64_t)row * c->patch * c->row_stride + (uint64_t)col * c->patch * 3;
+    for (uint32_t py = 0; py < c->patch; py++, base += c->row_stride)
+    {
+      const uint8_t *sp = base;
+      float *r0p = o0 + (size_t)py * c->patch, *r1p = o1 + (size_t)py * c->patch, *r2p = o2 + (size_t)py * c->patch;
+      for (uint32_t px = 0; px < c->patch; px++, sp += 3)
+      {
+        r0p[px] = c->lut[0][sp[0]];
+        r1p[px] = c->lut[1][sp[1]];
+        r2p[px] = c->lut[2][sp[2]];
+      }
+    }
+  }
+}
+
 bool qwen3vl_patches(const VisionImage *im, uint32_t patch, uint32_t merge, const float mean[3], const float std[3],
                      float *out, char err[OSMOS_ERR])
 {
@@ -38,23 +73,22 @@ bool qwen3vl_patches(const VisionImage *im, uint32_t patch, uint32_t merge, cons
   if (!im || !im->rgb || !patch || !merge || im->width % side || im->height % side)
     return osmos_fail(err, "patches: image %ux%u not whole %u-pixel blocks", im ? im->width : 0, im ? im->height : 0,
                       side);
-  float m[3], s[3];
+  PatchesCtx ctx = {.im = im,
+                    .patch = patch,
+                    .merge = merge,
+                    .gw = im->width / patch,
+                    .p2 = patch * patch,
+                    .k = 3 * patch * patch,
+                    .row_stride = (uint64_t)im->width * 3,
+                    .out = out};
   for (int c = 0; c < 3; c++)
-    m[c] = mean[c] * 255.0f, s[c] = std[c] * 255.0f;
-  const uint32_t gw = im->width / patch, gh = im->height / patch, k = 3 * patch * patch;
-  for (uint32_t i = 0; i < gh * gw; i++)
   {
-    uint32_t row, col;
-    qwen3vl_patch_at(i, gw, merge, &row, &col);
-    float *o = out + (uint64_t)i * k;
-    for (uint32_t c = 0; c < 3; c++)
-      for (uint32_t py = 0; py < patch; py++)
-        for (uint32_t px = 0; px < patch; px++)
-        {
-          const uint64_t at = ((uint64_t)(row * patch + py) * im->width + col * patch + px) * 3 + c;
-          o[(c * patch + py) * patch + px] = ((float)im->rgb[at] - m[c]) / s[c];
-        }
+    const float m = mean[c] * 255.0f, s = std[c] * 255.0f;
+    for (int v = 0; v < 256; v++)
+      ctx.lut[c][v] = ((float)v - m) / s;
   }
+  const uint64_t n = (uint64_t)(im->height / patch) * ctx.gw;
+  cpu_par_rows(n, n >= 2048 ? 512 : n, patches_rows, &ctx);
   return true;
 }
 

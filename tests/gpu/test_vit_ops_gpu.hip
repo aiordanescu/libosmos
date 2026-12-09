@@ -14,7 +14,9 @@
 #include "mm.h"
 
 extern "C" {
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/vit_ops.h"
+#include "osmos/model/qtype.h"
 }
 
 #define CHECK(x)                                                                 \
@@ -170,6 +172,116 @@ static void residual() {
   (void) hipFree(dh), (void) hipFree(dy), (void) hipFree(dy2), (void) hipFree(db);
 }
 
+static std::vector<uint16_t> bf16_weights(uint32_t rows, uint32_t cols, float scale) {
+  std::vector<uint16_t> w((size_t) rows * cols);
+  for (auto& v : w) {
+    const float f = noise(scale);
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    v = (uint16_t) (u >> 16);
+  }
+  return w;
+}
+
+static std::vector<_Float16> tiled_x16(uint32_t n, uint32_t cols, float scale, std::vector<_Float16>* lo_out) {
+  const uint32_t rows = whole(n, 16);
+  std::vector<_Float16> hi((size_t) rows * cols, (_Float16) 0.0f);
+  if (lo_out) lo_out->assign((size_t) rows * cols, (_Float16) 0.0f);
+  for (uint32_t t = 0; t < n; t++)
+    for (uint32_t c = 0; c < cols; c++) {
+      const float v = noise(scale);
+      const _Float16 h = (_Float16) v;
+      const uint64_t off = mm::x16_at(t, c, cols);
+      hi[off] = h;
+      if (lo_out) (*lo_out)[off] = (_Float16) (v - (float) h);
+    }
+  return hi;
+}
+
+static void fused_bf16() {
+  // 1. vit_out_residual vs mm_tokens_x16 + vit_residual (n=13 partial tile, n=272 multi-BN block)
+  for (uint32_t n : {13u, 272u}) {
+    const uint32_t rows = 128, cols = 192;
+    auto w = bf16_weights(rows, cols, 0.25f);
+    auto x = tiled_x16(n, cols, 2.0f, nullptr);
+    std::vector<float> h0((size_t) n * rows), b(rows);
+    for (auto& v : h0) v = noise(5.0f);
+    for (auto& v : b) v = noise(0.5f);
+    uint16_t* dw = dev(w);
+    _Float16* dx = dev(x);
+    float *dh_ref = dev(h0), *dh_got = dev(h0), *db = dev(b), *dy = (float*) zeros((size_t) n * rows * 4);
+    CHECK(mm_tokens_x16(QTYPE_BF16, dw, rows, dy, rows, nullptr, 0, nullptr, 0, cols, dx, n, nullptr));
+    CHECK(vit_residual(dh_ref, dy, nullptr, db, n, rows, nullptr));
+    CHECK(vit_out_residual(dw, rows, cols, dx, n, db, dh_got, nullptr));
+    auto r = host(dh_ref, (size_t) n * rows), g = host(dh_got, (size_t) n * rows);
+    CHECK(std::memcmp(r.data(), g.data(), r.size() * 4) == 0);
+    // also NULL bias
+    float* dh_nb_ref = dev(h0);
+    float* dh_nb_got = dev(h0);
+    CHECK(vit_residual(dh_nb_ref, dy, nullptr, nullptr, n, rows, nullptr));
+    CHECK(vit_out_residual(dw, rows, cols, dx, n, nullptr, dh_nb_got, nullptr));
+    auto rnb = host(dh_nb_ref, (size_t) n * rows), gnb = host(dh_nb_got, (size_t) n * rows);
+    CHECK(std::memcmp(rnb.data(), gnb.data(), rnb.size() * 4) == 0);
+    (void) hipFree(dw), (void) hipFree(dx), (void) hipFree(dh_ref), (void) hipFree(dh_got), (void) hipFree(db),
+        (void) hipFree(dy), (void) hipFree(dh_nb_ref), (void) hipFree(dh_nb_got);
+  }
+  // 2. vit_up_bias_act vs mm_tokens_x16 + vit_bias_act (rows=144 padded to xts=256, both GELU modes)
+  for (uint32_t n : {13u, 272u}) {
+    const uint32_t rows = 144, cols = 128, xts = 256, npad = whole(n, 16);
+    auto w = bf16_weights(rows, cols, 0.25f);
+    auto x = tiled_x16(n, cols, 2.0f, nullptr);
+    std::vector<float> b(rows);
+    for (auto& v : b) v = noise(0.5f);
+    uint16_t* dw = dev(w);
+    _Float16* dx = dev(x);
+    float *db = dev(b), *dy = (float*) zeros((size_t) n * rows * 4);
+    const size_t ob = (size_t) npad * xts * 2;
+    _Float16 *rhi = (_Float16*) zeros(ob), *rlo = (_Float16*) zeros(ob);
+    _Float16 *ghi = (_Float16*) zeros(ob), *glo = (_Float16*) zeros(ob);
+    int32_t *ov_r = (int32_t*) zeros(4), *ov_g = (int32_t*) zeros(4);
+    CHECK(mm_tokens_x16(QTYPE_BF16, dw, rows, dy, rows, nullptr, 0, nullptr, 0, cols, dx, n, nullptr));
+    for (int a = 0; a < 2; a++) {
+      const VitAct act = a ? VIT_GELU_ERF : VIT_GELU_TANH;
+      (void) hipMemset(rhi, 0x7b, ob), (void) hipMemset(rlo, 0x7b, ob);
+      (void) hipMemset(ghi, 0x7b, ob), (void) hipMemset(glo, 0x7b, ob);
+      CHECK(vit_bias_act(dy, n, rows, rows, db, act, rhi, rlo, xts, ov_r, nullptr));
+      CHECK(vit_up_bias_act(dw, rows, cols, dx, n, db, act, ghi, glo, xts, ov_g, nullptr));
+      auto rh = host(rhi, (size_t) npad * xts), gh = host(ghi, (size_t) npad * xts);
+      auto rl = host(rlo, (size_t) npad * xts), gl = host(glo, (size_t) npad * xts);
+      CHECK(std::memcmp(rh.data(), gh.data(), ob) == 0);
+      CHECK(std::memcmp(rl.data(), gl.data(), ob) == 0);
+      CHECK(host(ov_r, 1)[0] == 0 && host(ov_g, 1)[0] == 0);
+    }
+    (void) hipFree(dw), (void) hipFree(dx), (void) hipFree(db), (void) hipFree(dy), (void) hipFree(rhi),
+        (void) hipFree(rlo), (void) hipFree(ghi), (void) hipFree(glo), (void) hipFree(ov_r), (void) hipFree(ov_g);
+  }
+  // 3. vit_down_residual vs two mm_tokens_x16 + vit_residual (Tuned<kBF16> Shape<128,8,8>: cols=2176 and Qwen3-VL's 4352)
+  for (uint32_t cols : {2176u, 4352u}) {
+    for (uint32_t n : {13u, 140u}) {
+      const uint32_t rows = 128;
+      auto w = bf16_weights(rows, cols, 0.1f);
+      std::vector<_Float16> xlo;
+      auto xhi = tiled_x16(n, cols, 2.0f, &xlo);
+      std::vector<float> h0((size_t) n * rows), b(rows);
+      for (auto& v : h0) v = noise(5.0f);
+      for (auto& v : b) v = noise(0.5f);
+      uint16_t* dw = dev(w);
+      _Float16 *dxh = dev(xhi), *dxl = dev(xlo);
+      float *dh_ref = dev(h0), *dh_got = dev(h0), *db = dev(b);
+      float *dy1 = (float*) zeros((size_t) n * rows * 4), *dy2 = (float*) zeros((size_t) n * rows * 4);
+      CHECK(mm_tokens_x16(QTYPE_BF16, dw, rows, dy1, rows, nullptr, 0, nullptr, 0, cols, dxh, n, nullptr));
+      CHECK(mm_tokens_x16(QTYPE_BF16, dw, rows, dy2, rows, nullptr, 0, nullptr, 0, cols, dxl, n, nullptr));
+      CHECK(vit_residual(dh_ref, dy1, dy2, db, n, rows, nullptr));
+      CHECK(vit_down_residual(dw, rows, cols, dxh, dxl, n, db, dh_got, nullptr));
+      auto r = host(dh_ref, (size_t) n * rows), g = host(dh_got, (size_t) n * rows);
+      CHECK(std::memcmp(r.data(), g.data(), r.size() * 4) == 0);
+      (void) hipFree(dw), (void) hipFree(dxh), (void) hipFree(dxl), (void) hipFree(dh_ref), (void) hipFree(dh_got),
+          (void) hipFree(db), (void) hipFree(dy1), (void) hipFree(dy2);
+    }
+  }
+  std::printf("  fused BF16 (out+res, up+gelu, down+res): bit for bit against mm_tokens_x16 + vit_residual/bias_act\n");
+}
+
 // the rotary and the tiles, then the attention on them, against double over the same f16 operands
 static void attention(uint32_t n, uint32_t heads, uint32_t hd, uint32_t gw) {
   const uint32_t dim = heads * hd, n_pad = whole(n, VIT_QUERIES), hdp = whole(hd, 16), quarter = hd / 4;
@@ -268,6 +380,7 @@ int main() {
   layernorm();
   bias_act();
   residual();
+  fused_bf16();
   attention(64, 2, 72, 8);
   attention(100, 4, 72, 10);
   attention(336, 2, 72, 24);
@@ -275,6 +388,9 @@ int main() {
   CHECK(!vit_attn(nullptr, nullptr, nullptr, 1, 64, 1, 72, 1.0f, nullptr, nullptr, nullptr));
   CHECK(!vit_qkv_rope(nullptr, nullptr, 10, 60, 1, 72, 2, 2, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                       nullptr));
+  CHECK(!vit_out_residual(nullptr, 64, 64, nullptr, 1, nullptr, nullptr, nullptr));
+  CHECK(!vit_up_bias_act(nullptr, 64, 64, nullptr, 1, nullptr, VIT_GELU_TANH, nullptr, nullptr, 64, nullptr, nullptr));
+  CHECK(!vit_down_residual(nullptr, 64, 128, nullptr, nullptr, 1, nullptr, nullptr, nullptr));
   std::printf("[test_vit_ops_gpu] ok\n");
   return 0;
 }

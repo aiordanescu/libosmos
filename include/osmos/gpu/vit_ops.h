@@ -54,6 +54,20 @@ bool vit_qkv_rope(const float *qkv, const float *b, uint32_t n, uint32_t n_pad, 
    head_dim; rows to a whole VIT_TILE past n zero) */
 bool vit_attn(const void *q16, const void *k16, const void *vt16, uint32_t n, uint32_t n_pad, uint32_t heads,
               uint32_t head_dim, float scale, void *x16, int32_t *overflow, void *stream);
+/* fused BF16 attn_out matmul + bias + residual (cols < 2048, cols % 64 == 0, mm's Short<kBF16> order):
+   h[t][r] += (w * x16)[t][r] + b[r] (bit-exact with mm_tokens_x16 + vit_residual) */
+bool vit_out_residual(const void *w, uint32_t rows, uint32_t cols, const void *x16, uint32_t n, const float *b,
+                      float *h, void *stream);
+/* fused BF16 ffn_up matmul + bias + GELU + dual-part tiled f16 output (cols < 2048, cols % 64 == 0, Short<kBF16>):
+   (x16, x16_lo) = act((w * x16_in) + b) (bit-exact with mm_tokens_x16 + vit_bias_act, zero F32 intermediate write) */
+bool vit_up_bias_act(const void *w, uint32_t rows, uint32_t cols, const void *x16_in, uint32_t n, const float *b,
+                     VitAct act, void *x16_out, void *x16_lo, uint32_t xts, int32_t *overflow, void *stream);
+/* fused BF16 ffn_down dual-input matmul + bias + residual:
+   h[t][r] += ((w * x16)[t][r] + (w * x16_lo)[t][r]) + b[r], reading w (rows x cols BF16, rows % 16 == 0,
+   cols % 128 == 0) once and summing in mm's Shape<128, 8, 8> partition order (bit-exact with two mm_tokens_x16
+   calls + vit_residual) */
+bool vit_down_residual(const void *w, uint32_t rows, uint32_t cols, const void *x16, const void *x16_lo, uint32_t n,
+                       const float *b, float *h, void *stream);
 /* y[t][c] += b[c] */
 bool vit_bias(float *y, const float *b, uint32_t n, uint32_t dim, void *stream);
 

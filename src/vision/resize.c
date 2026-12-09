@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "osmos/cpu/par.h"
 #include "osmos/vision/image.h"
 
 enum
@@ -78,30 +79,87 @@ static bool taps_make(int in, int out, Taps *t)
   return true;
 }
 
-static uint8_t clip8(int32_t v)
+static inline uint8_t clip8(int32_t v)
 {
   v >>= kBits;
   return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v;
 }
 
-/* along a row (step 3: a pixel) or a column (step 3 width: a row), n lines of channels values each */
-static void pass(const uint8_t *src, uint8_t *dst, const Taps *t, int out, size_t lines, size_t in_line,
-                 size_t out_line, size_t step, size_t along)
+typedef struct PassHCtx
 {
-  for (size_t l = 0; l < lines; l++)
-    for (int xx = 0; xx < out; xx++)
+  const uint8_t *src;
+  uint8_t *dst;
+  const Taps *t;
+  int out;
+  size_t in_line, out_line;
+} PassHCtx;
+
+/* horizontal RGB pass: loads each tap weight once across all 3 channels (identical int32 sum order) */
+static void pass_h_rows(void *p, uint64_t r0, uint64_t r1)
+{
+  const PassHCtx *c = p;
+  const int32_t half = 1 << (kBits - 1);
+  for (uint64_t l = r0; l < r1; l++)
+  {
+    const uint8_t *srow = c->src + l * c->in_line;
+    uint8_t *drow = c->dst + l * c->out_line;
+    for (int xx = 0; xx < c->out; xx++)
     {
-      const int xmin = t->bounds[xx * 2], xcnt = t->bounds[xx * 2 + 1];
-      const int32_t *k = t->weight + (size_t)xx * t->ksize;
-      for (size_t c = 0; c < along; c++)
+      const int xmin = c->t->bounds[xx * 2], xcnt = c->t->bounds[xx * 2 + 1];
+      const int32_t *k = c->t->weight + (size_t)xx * c->t->ksize;
+      const uint8_t *sp = srow + (size_t)xmin * 3;
+      int32_t s0 = half, s1 = half, s2 = half;
+      for (int x = 0; x < xcnt; x++, sp += 3)
       {
-        int32_t s = 1 << (kBits - 1);
-        const uint8_t *p = src + l * in_line + (size_t)xmin * step + c;
-        for (int x = 0; x < xcnt; x++, p += step)
-          s += *p * k[x];
-        dst[l * out_line + (size_t)xx * step + c] = clip8(s);
+        const int32_t w = k[x];
+        s0 += (int32_t)sp[0] * w;
+        s1 += (int32_t)sp[1] * w;
+        s2 += (int32_t)sp[2] * w;
       }
+      drow[(size_t)xx * 3 + 0] = clip8(s0);
+      drow[(size_t)xx * 3 + 1] = clip8(s1);
+      drow[(size_t)xx * 3 + 2] = clip8(s2);
     }
+  }
+}
+
+typedef struct PassVCtx
+{
+  const uint8_t *src;
+  uint8_t *dst;
+  const Taps *t;
+  size_t row_bytes;
+} PassVCtx;
+
+/* vertical pass tiled in L1-resident sequential strips so every tap scans contiguous cache lines */
+#define VERT_TILE 128
+static void pass_v_rows(void *p, uint64_t r0, uint64_t r1)
+{
+  const PassVCtx *c = p;
+  const int32_t half = 1 << (kBits - 1);
+  int32_t acc[VERT_TILE];
+  for (uint64_t yy = r0; yy < r1; yy++)
+  {
+    const int ymin = c->t->bounds[yy * 2], ycnt = c->t->bounds[yy * 2 + 1];
+    const int32_t *k = c->t->weight + (size_t)yy * c->t->ksize;
+    uint8_t *drow = c->dst + (size_t)yy * c->row_bytes;
+    for (size_t c0 = 0; c0 < c->row_bytes; c0 += VERT_TILE)
+    {
+      const size_t cn = c->row_bytes - c0 < VERT_TILE ? c->row_bytes - c0 : VERT_TILE;
+      for (size_t j = 0; j < cn; j++)
+        acc[j] = half;
+      for (int y = 0; y < ycnt; y++)
+      {
+        const int32_t w = k[y];
+        const uint8_t *srow = c->src + (size_t)(ymin + y) * c->row_bytes + c0;
+        for (size_t j = 0; j < cn; j++)
+          acc[j] += (int32_t)srow[j] * w;
+      }
+      uint8_t *dp = drow + c0;
+      for (size_t j = 0; j < cn; j++)
+        dp[j] = clip8(acc[j]);
+    }
+  }
 }
 
 VisionImage *vision_image_resize(const VisionImage *src, uint32_t width, uint32_t height, char err[OSMOS_ERR])
@@ -134,11 +192,17 @@ VisionImage *vision_image_resize(const VisionImage *src, uint32_t width, uint32_
   if (horizontal)
   {
     uint8_t *to = vertical ? mid : dst->rgb;
-    pass(from, to, &th, (int)width, src->height, (size_t)src->width * 3, (size_t)width * 3, 3, 3);
+    PassHCtx hc = {from, to, &th, (int)width, (size_t)src->width * 3, (size_t)width * 3};
+    const uint64_t least_h = (uint64_t)width * src->height >= 512ull * 512 ? 128 : src->height;
+    cpu_par_rows(src->height, least_h, pass_h_rows, &hc);
     from = to;
   }
-  if (vertical) /* a column at a time over each row's values: rows apart by a row, `along` the row's values */
-    pass(from, dst->rgb, &tv, (int)height, 1, 0, 0, (size_t)width * 3, (size_t)width * 3);
+  if (vertical)
+  {
+    PassVCtx vc = {from, dst->rgb, &tv, (size_t)width * 3};
+    const uint64_t least_v = (uint64_t)width * height >= 512ull * 512 ? 128 : height;
+    cpu_par_rows(height, least_v, pass_v_rows, &vc);
+  }
   taps_free(&th), taps_free(&tv), free(mid);
   return dst;
 }
