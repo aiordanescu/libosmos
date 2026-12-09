@@ -121,8 +121,8 @@ def make_multi_stream(mode):
 
     # MoE models (drafted decode_bench.py, bit-exact across 1/4/8 streams)
     labels_f = [
-        "MiniCPM5\n15B · 32K",
         "Qwen4-Q4\n35B Q4 · 32K",
+        "MiniCPM5\n15B · 32K",
         "Qwen4-FP8\n35B FP8 · 32K",
         "Qwen3.8\n177B · 32K*",
         "Ink2-Mini\n26B · 1M",
@@ -130,9 +130,9 @@ def make_multi_stream(mode):
         "Hy4-flash\n220B · 1M",
         "Ink2-Small\n512K q8",
     ]
-    s1_f = [99.4, 71.2, 44.0, 37.9, 35.5, 26.5, 18.4, 14.7]
-    s4_f = [197.2, 175.2, 118.6, 91.6, 73.1, 50.6, 44.2, 26.9]
-    s8_f = [254.6, 243.4, 168.7, 120.6, 97.9, 63.5, 52.1, 19.9]
+    s1_f = [97.5, 99.4, 62.0, 37.9, 35.5, 26.5, 18.4, 14.7]
+    s4_f = [208.8, 197.2, 151.3, 91.6, 73.1, 50.6, 44.2, 26.9]
+    s8_f = [296.8, 254.6, 199.4, 120.6, 97.9, 63.5, 52.1, 19.9]
 
     x = np.arange(len(labels_f))
     w = 0.255
@@ -144,7 +144,7 @@ def make_multi_stream(mode):
     ax1.set_xticks(x)
     ax1.set_xticklabels(labels_f, fontsize=9.1, fontweight="medium")
     ax1.set_ylabel("Aggregate Decode Throughput (tok/s)", fontsize=10, fontweight="semibold", labelpad=8)
-    ax1.set_ylim(0, 286)
+    ax1.set_ylim(0, 336)
     ax1.set_title("MoE Models (Speculative Drafted)", fontsize=10.5, fontweight="semibold", pad=10, color=t["fg"])
 
     for bars in (b1, b4, b8):
@@ -191,7 +191,7 @@ def make_multi_stream(mode):
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance) · decode_bench.py (2K prompt / 128 decode, 0 hash diffs; MiniCPM5: v0.25.2, Qwen4-Q4, Qwen4-FP8 & Qwen3.8: v0.26.1)  ·  "
+        "AMD Strix Halo 128 GB (performance) · decode_bench.py (2K prompt / 128 decode, 0 hash diffs; MiniCPM5: v0.25.2, Qwen3.8: v0.26.1, Qwen4-Q4 & Qwen4-FP8: v0.27.1)  ·  "
         "*Qwen3.8 @ 512K S=4 reaches 84.1 tok/s; Ink2-Small peaks at S=4 due to SSD streaming",
         ha="center", va="bottom", fontsize=7.6, color=t["muted"],
     )
@@ -445,12 +445,12 @@ def make_session_speed(mode):
     style_ax(ax, t, "x")
 
     rows = [
+        ("Qwen4-Q4 (35B)",   "Qwen4-Q4",  120.8, "120.8 tok/s  ·  1M · T=1.0 (126.6 greedy) · inline MTP"),
         ("osmos1.7b (1.7B)", "osmos1.7b",  91.9, "91.9 tok/s   ·  256K · plain (LSA)"),
         ("Ink2-Mini (26B)",  "Ink2-Mini",  81.1, "81.1 tok/s   ·  1M · T=1.0 · q8 KV · drafted"),
+        ("Qwen4-FP8 (35B)",  "Qwen4-FP8",  77.6, "77.6 tok/s   ·  1M · lossless FP8 (82.8 greedy) · inline MTP"),
         ("MiniCPM5 (15B)",   "MiniCPM5",   74.3, "74.3 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
-        ("Qwen4-Q4 (35B)",   "Qwen4-Q4",   71.8, "71.8 tok/s   ·  1M · Q4_K_M · SSD BF16 Engram · inline MTP"),
         ("Qwen3.8 (177B)",   "Qwen3.8",    69.6, "69.6 tok/s   ·  512K · 100% resident · MTP"),
-        ("Qwen4-FP8 (35B)",  "Qwen4-FP8",  48.3, "48.3 tok/s   ·  1M · lossless FP8 · SSD BF16 Engram · inline MTP"),
         ("DeepSeek (768B)",  "DeepSeek",   42.8, "42.8 tok/s   ·  1M · greedy (41.5 sampled) · DSpark"),
         ("Hy4-flash (220B)", "Hy4-flash",  35.7, "35.7 tok/s   ·  1M · DFly2 drafter"),
         ("Ink2-Small (512K)","Ink2-Small", 33.1, "33.1 tok/s   ·  512K · T=1.0 · q8 KV · drafted"),
@@ -465,7 +465,7 @@ def make_session_speed(mode):
 
     ax.set_yticks(y)
     ax.set_yticklabels(packs, fontsize=9.6, fontweight="semibold")
-    ax.set_xlim(0, 152)
+    ax.set_xlim(0, 224)
     ax.set_xlabel("Median Decode Speed (tok/s)", fontsize=10, fontweight="semibold", labelpad=7)
     ax.set_title(
         "Single-Stream Coding Session Decode Speed (osmos-api Replay)",
@@ -481,7 +481,7 @@ def make_session_speed(mode):
 
     fig.text(
         0.5, 0.018,
-        "tools/serve/session_bench.py --fast · real multi-turn rig coding session · MiniCPM5 v0.25.2 · Qwen4-Q4, Qwen4-FP8 & Qwen3.8 v0.26.1 · 100% drafted == plain bit-exact, 0 loops",
+        "tools/serve/session_bench.py --fast · real multi-turn rig coding session · MiniCPM5 v0.25.2 · Qwen3.8 v0.26.1 · Qwen4-Q4 & Qwen4-FP8 v0.27.1 · 100% drafted == plain bit-exact, 0 loops",
         ha="center", va="bottom", fontsize=7.9, color=t["muted"],
     )
 

@@ -63,7 +63,7 @@ Every command below builds `libosmos`, downloads the pinned pack (SHA-256 verifi
 | `ud-iq1_s` / `ud-iq1_m` / `ud-iq2_xxs` | 122 / 140 / 165 GB + 203 GB Engram | 1M | stock unsloth DeepSeek quants (speed -> closest to BF16) |
 | `qwen38-ud-iq3_xxs` | 84 GB + 3 GB MTP head | 512K | Qwen3.8, 100% resident in GPU memory (`qwen38-ud-q4_k_xl`: 111 GB, SSD n-gram) |
 | `qwen4-35b-a3b-fp8` | 39.8 GB (lossless `FP8_128` + verbatim BF16, inline MTP) + 41.0 GB BF16 Engram (SSD-streamed) | 1M | **lossless-weights Qwen4** (`rig`: `qwen4`): the official FP8 checkpoint's weights bit-for-bit + BF16 Engram, Wiki10K PPL 6.3784, 57.8 GiB resident @ 1M (51 GiB free) |
-| `qwen4-35b-a3b-q4` | 23.7 GB (`UD-Q4_K_M`, inline MTP) + 41.0 GB BF16 Engram (SSD-streamed) | 1M | fast Qwen4 (`rig`: `qwen4-s`; alias: `qwen4-35b-a3b`): 71–243 tok/s drafted, 39.1 GiB resident @ 1M |
+| `qwen4-35b-a3b-q4` | 23.7 GB (`UD-Q4_K_M`, inline MTP) + 41.0 GB BF16 Engram (SSD-streamed) | 1M | fast Qwen4 (`rig`: `qwen4-s`; alias: `qwen4-35b-a3b`): 98–297 tok/s drafted, 39.1 GiB resident @ 1M |
 | `osmos-evo-inkling` | 158 GB (UD-IQ1_S + 55.5 GB delta) + 1.3 GB drafter | 512K | Inkling-2-Small (IQ2_S/IQ3_XXS down, Q5_K attn/head, Q8 KV) |
 | `hy4-flash` | 92 GB (~79 GiB resident) + 63 GB Engram + 1.7 GB DFly2 | 1M | Tencent Hy4-flash 220B (~11B active), AngelSlim Q3_K |
 | `osmos-evo-hy4` | 156 GB (AngelSlim Q3_K + 83.9 GB delta) + 1.7 GB DFly2 | 1M | Hy4-flash closer to its release (KL -24%) and faster plain: Q6_K dense/head, IQ4_XS experts |
@@ -113,9 +113,9 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 
 ---
 
-## Benchmarks (`osmos 0.26.1`)
+## Benchmarks (`osmos 0.27.1`)
 
-Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`, 128 GB LPDDR5X, 2 TB PCIe 4.0 NVMe, `performance` profile; `qwen4-35b-a3b-q4`, `qwen4-35b-a3b-fp8`, and `qwen38-ud-iq3_xxs` measured on `v0.26.1`, `osmos-evo-1017-fast` on `v0.26.0`, `minicpm5` on `v0.25.2`, prior packs on `v0.22.0`–`v0.25.0`; release version tagged inline per row). Every multi-stream and single-stream benchmark hashes every output token: **0 hash diffs** across 1–8 streams and drafted vs plain (and 0 hash diffs against prior releases across all unchanged packs; Qwen's `v0.26.1` 4-wave QSA attention shifts layer-3 output by `2.68e-5` rel L2 with lower/matched WikiText-2 PPL, and `minicpm5` moved dense decode projections onto f16 WMMA `mm` in `v0.25.2` to match prefill).
+Measured on one **AMD Strix Halo** (Ryzen AI MAX+ 395, Radeon 8060S / `gfx1151`, 128 GB LPDDR5X, 2 TB PCIe 4.0 NVMe, `performance` profile; `qwen4-35b-a3b-q4` and `qwen4-35b-a3b-fp8` drafted scaling/agents/throughput/session measured on `v0.27.1` with Qwen's `2026-12-07` MTP head and `Q4X_MTP_BLOCK=8`, `qwen38-ud-iq3_xxs` and Qwen4 depth sweeps on `v0.26.1`, `osmos-evo-1017-fast` on `v0.26.0`, `minicpm5` on `v0.25.2`, prior packs on `v0.22.0`–`v0.25.0`; release version tagged inline per row). Every multi-stream and single-stream benchmark hashes every output token: **0 hash diffs** across 1–8 streams, drafted vs plain, and `v0.27.1` vs `v0.26.1` across every Qwen4 and Qwen3.8 benchmark (and 0 hash diffs against prior releases across all unchanged packs; Qwen's `v0.26.1` 4-wave QSA attention shifts layer-3 output by `2.68e-5` rel L2 with lower/matched WikiText-2 PPL, and `minicpm5` moved dense decode projections onto f16 WMMA `mm` in `v0.25.2` to match prefill).
 
 ### 1. Unified Paged KV Cache (`v0.22.0`): Multi-Agent Speedup at Full 512K–1M Context
 
@@ -195,9 +195,9 @@ Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prom
 | Pack | Context | Plain: 1 / 2 / 4 / 8 streams | Drafted: 1 / 2 / 4 / 8 streams |
 | --- | ---: | ---: | ---: |
 | `osmos1.7b` (no drafter) | 32K | 101.0 / 196.1 / 360.8 / **544.6 tok/s (5.39×)** | — |
+| `qwen4-35b-a3b-q4` (`0.27.1`) | 32K | 47.1 / 79.4 / 127.1 / **193.5 tok/s (4.11×)** | 97.5 / 143.8 / 208.8 / **296.8 tok/s (3.04×)** |
 | `minicpm5` (`0.25.2`) | 32K | 66.0 / 99.7 / 145.3 / **196.2 tok/s (2.97×)** | 99.4 / 130.3 / 197.2 / **254.6 tok/s (2.56×)** |
-| `qwen4-35b-a3b-q4` (`0.26.1`) | 32K | 47.1 / 78.5 / 127.6 / **192.7 tok/s (4.09×)** | 71.2 / 114.9 / 175.2 / **243.4 tok/s (3.42×)** |
-| `qwen4-35b-a3b-fp8` (`0.26.1`) | 32K | 29.5 / 51.9 / 85.4 / **132.5 tok/s (4.49×)** | 44.0 / 74.5 / 118.6 / **168.7 tok/s (3.84×)** |
+| `qwen4-35b-a3b-fp8` (`0.27.1`) | 32K | 29.4 / 51.7 / 85.3 / **132.0 tok/s (4.48×)** | 62.0 / 96.6 / 151.3 / **199.4 tok/s (3.21×)** |
 | `qwen38-ud-iq3_xxs` (`0.26.1`) | 32K (512K S=4) | 30.3 / 51.5 / 65.9 (64.3) / **98.6 tok/s (3.25×)** | 37.9 / 73.3 / 91.6 (**84.1**) / **120.6 tok/s (3.18×)** |
 | `inkling-2-mini` (`0.22.0`) | **1M** | 28.9 / — / 58.1 / **81.9 tok/s (2.84×)** | 35.5 / — / 73.1 / **97.9 tok/s (2.76×)** |
 | `inkling-2-mini-liberated` | 32K | 29.2 / 42.3 / 65.2 / **86.2 tok/s (2.95×)** | 34.4 / 50.0 / 79.6 / **103.3 tok/s (3.00×)** |
@@ -208,11 +208,11 @@ Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prom
 
 #### 4 concurrent coding agents × 8 turns (`tools/serve/agent_bench.py`, 98,757 prompt tokens, 32/32 turns answered, 28/28 in-place)
 
-| Metric | `osmos1.7b` | `minicpm5` (`0.25.2`) | `qwen4-35b-a3b-q4` (`0.26.1`) | `qwen4-35b-a3b-fp8` (`0.26.1`) | `inkling-2-mini` (`0.22.0`) | `qwen38-ud-iq3_xxs` (`0.26.1`) | `hy4-flash` | `osmos-evo-1017` |
+| Metric | `osmos1.7b` | `qwen4-35b-a3b-q4` (`0.27.1`) | `minicpm5` (`0.25.2`) | `qwen4-35b-a3b-fp8` (`0.27.1`) | `inkling-2-mini` (`0.22.0`) | `qwen38-ud-iq3_xxs` (`0.26.1`) | `hy4-flash` | `osmos-evo-1017` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Wall time (all 32 turns) | **75.5 s** | **101.7 s** | **117.2 s** | **138.5 s** | **151.2 s** | **186.4 s** | **359.0 s** | **453.7 s** |
-| First token, p50 / p95 | **0.82 / 5.63 s** | **0.67 / 10.44 s** | **0.96 / 11.80 s** | **0.85 / 12.52 s** | **1.73 / 18.74 s** | **2.10 / 21.06 s** | **3.91 / 54.08 s** | **7.85 / 53.33 s** |
-| Turn done, p50 / p95 | **6.03 / 10.66 s** | **7.88 / 20.81 s** | **10.29 / 21.23 s** | **12.63 / 24.29 s** | **12.37 / 34.09 s** | **13.51 / 35.67 s** | **35.55 / 83.83 s** | **50.10 / 84.03 s** |
+| Wall time (all 32 turns) | **75.5 s** | **101.4 s** | **101.7 s** | **114.4 s** | **151.2 s** | **186.4 s** | **359.0 s** | **453.7 s** |
+| First token, p50 / p95 | **0.82 / 5.63 s** | **0.98 / 11.81 s** | **0.67 / 10.44 s** | **0.88 / 11.27 s** | **1.73 / 18.74 s** | **2.10 / 21.06 s** | **3.91 / 54.08 s** | **7.85 / 53.33 s** |
+| Turn done, p50 / p95 | **6.03 / 10.66 s** | **8.84 / 19.94 s** | **7.88 / 20.81 s** | **9.97 / 21.35 s** | **12.37 / 34.09 s** | **13.51 / 35.67 s** | **35.55 / 83.83 s** | **50.10 / 84.03 s** |
 
 #### Multi-conversation throughput with SSD slot swaps (`tools/serve/throughput_bench.py`)
 
@@ -220,8 +220,8 @@ Aggregate post-prefill decode throughput (`tools/serve/decode_bench.py`, 2K prom
 | --- | ---: | ---: | ---: |
 | `osmos1.7b` (`0.22.0`, 256K) | — | 96.5 / 172.1 / 277.6 / **363.9 tok/s** | **45.3 s** |
 | `minicpm5` (`0.25.2`) | **119.0** / 128.6 / 152.8 / **186.8 tok/s** | 65.5 / 90.5 / 110.9 / **137.9 tok/s** | **91.5 s** |
-| `qwen4-35b-a3b-q4` (`0.26.1`) | **75.7** / 103.9 / 131.0 / **151.0 tok/s** | 47.7 / 72.3 / 102.2 / **124.2 tok/s** | **112.9 s** |
-| `qwen4-35b-a3b-fp8` (`0.26.1`) | **52.8** / 73.6 / 98.6 / **116.7 tok/s** | 29.6 / 48.2 / 73.7 / **93.6 tok/s** | **134.5 s** |
+| `qwen4-35b-a3b-q4` (`0.27.1`) | **151.2** / 159.8 / 177.1 / **178.3 tok/s** | 47.8 / 72.4 / 102.4 / **126.0 tok/s** | **95.6 s** |
+| `qwen4-35b-a3b-fp8` (`0.27.1`) | **103.3** / 111.5 / 136.8 / **155.1 tok/s** | 29.5 / 48.4 / 73.6 / **93.9 tok/s** | **106.7 s** |
 | `qwen38-ud-iq3_xxs` | **76.1** / 64.8 / 72.3 / **75.7 tok/s** | 30.7 / 34.4 / 39.6 / **56.7 tok/s** | **178.8 s** |
 | `inkling-2-mini` | 37.6 / 39.4 / 52.5 / **57.4 tok/s** | 28.9 / 32.4 / 43.8 / **52.4 tok/s** | **166.4 s** |
 | `osmos-evo-1017` | 32.6 / **37.4** / 34.2 / 33.4 tok/s | 17.8 / 24.2 / 30.1 / **34.6 tok/s** | 519.8 s |
@@ -245,12 +245,12 @@ Replaying a real multi-turn coding session step-by-step through `osmos-api` (`to
 
 | Pack | Shipped mode | Median decode (drafted / plain) | Wall (`--fast`) | GPU Memory (flat) | Baseline check |
 | --- | --- | ---: | ---: | ---: | --- |
+| `qwen4-35b-a3b-q4` (`0.27.1`) | T=1.0, 1M, streamed BF16 Engram, inline MTP | **120.8** / 47.6 plain (`126.6` greedy) tok/s | **12.6 s** (`12.2 s` greedy) | 26.0 GiB | 8/8 exact (`0.26.1`) |
 | `osmos1.7b` | T=0.1, top\_k=50 | **91.9** tok/s (`92.5` greedy) | **10.5 s** | 6.3 GiB | 8/8 exact (`session-180`) |
 | `inkling-2-mini` | T=1.0, kv\_q8 | **81.1** tok/s (`86.7` greedy) | **29.2 s** | 30.8 GiB | 8/8 exact (`session-180`) |
+| `qwen4-35b-a3b-fp8` (`0.27.1`) | T=1.0, 1M, lossless FP8 + BF16 Engram, inline MTP | **77.6** / 29.9 plain (`82.8` greedy) tok/s | **16.6 s** (`15.3 s` greedy) | 28.3 GiB | 8/8 exact (`0.26.1`) |
 | `minicpm5` (`0.25.2`) | T=1.0, 512K Q8\_0 | **74.3** / 62.8 plain tok/s | **14.6 s** | 14.0 GiB | 8/8 `drafted == plain` |
-| `qwen4-35b-a3b-q4` (`0.26.1`) | greedy, 1M, streamed BF16 Engram, inline MTP | **71.8** / 47.7 plain tok/s | **14.8 s** | 26.0 GiB | 8/8 `drafted == plain` |
 | `qwen38-ud-iq3_xxs` (`0.26.1`) | greedy, 512K, MTP | **69.6** / 31.0 plain tok/s | **25.8 s** | 52.5 GiB | 8/8 `drafted == plain` |
-| `qwen4-35b-a3b-fp8` (`0.26.1`) | greedy, 1M, lossless FP8 + BF16 Engram, inline MTP | **48.3** / 29.8 plain tok/s | **20.0 s** | 28.3 GiB | 8/8 `drafted == plain` |
 | `osmos-evo-1017` (`0.25.0`) | T=1.0, 1M | **41.5** sampled / **42.8** greedy tok/s | **72.6 / 70.8 s** | 17.6 GiB | 8/8 exact (`session-180`) |
 | `hy4-flash` (`0.25.0`) | greedy, 1M | **35.7** / 18.2 plain tok/s | **38.1 s** | 27.1 GiB | 8/8 exact (`session-180`) |
 | `osmos-evo-hy4` (`0.22.3`, low-power) | greedy, 1M | **31.2** / 19.2 plain tok/s (`hy4-flash` same run: 34.0 / 17.7) | **47.8 s** | 26.0 GiB | 8/8 `drafted == plain` |
