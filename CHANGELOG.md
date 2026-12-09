@@ -46,6 +46,14 @@ contract, q4x's injection and IMRoPE, osmos-api's `image_url`) consumes the rows
   image's bytes checked against the hash it is named by); osmos.json `"vision": {"mmproj": ..., "tokens": ...}`;
   `GET /v1/models` says the server takes images (`architecture.input_modalities`, `osmos.vision`). `--vision-rows`
   stays the oracle's. DESIGN.md, "image input wired".
+- **Measured end to end** (both models, osmos-api, base64 `data:` URLs, against llama.cpp with the same GGUF and
+  mmproj): the same prompt tokens on all 11 images and the same first word of every answer; image and text requests at
+  1/2/4/8 at once each the bytes they give alone; a repeated image a prefix hit; 13 bad requests each a 4xx; text decode
+  hashes v0.26.1's. An image's own pixels capped at 8192 x 8192 (Qwen's 16.7 MP is its resize bound, and refused an 18
+  MP photo).
+- **`oracle/qwen_vision_dump.cpp`** reads its prompt verbatim (it dropped the last newline: the oracle's prompts ended
+  `</think>\n`, which was PR 1's Flash-Next first-token question); `QWEN_VISION_ROWS` gives llama.cpp another encoder's
+  rows.
 - **Tests:** `test_vision_image` (formats, refusals, torchvision's resize bytes), `test_vision_qwen3vl`
   (transformers' sizes, taps and rotary bits), `test_vision_mmproj` (the file checked whole, each departure refused by
   name), `test_vit_ops_gpu` (each step against double, twice the same bits), `test_vision_gpu` (the ledger counts
