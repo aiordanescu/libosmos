@@ -8817,7 +8817,7 @@ faster on short prompts. Two `q4x`-only bottlenecks accounted for the entire gap
 - `throughput_bench` (`S=1/2/4/8`, SSD slots, `32/32` bit-exact): `qwen4-q4` drafted **75.7 / 103.9 / 131.0 / 151.0 tok/s** (`112.9 s` `S=8` wall), plain **47.7 / 72.3 / 102.2 / 124.2**; `qwen4-fp8` drafted **52.8 / 73.6 / 98.6 / 116.7 tok/s** (`134.5 s` `S=8` wall), plain **29.6 / 48.2 / 73.7 / 93.6**.
 - Non-regression: live `decode_bench --against v0.26.0` on `osmos1.7b` and `minicpm5` confirmed **0 hash diffs**.
 
-### unreleased: the recur module - recurrent-depth ("looped") adapters (design, 2026-12-06)
+### 0.27.0: the recur module - recurrent-depth ("looped") adapters (design, 2026-12-06)
 
 the operator's, with the maintainer's ask on #93: #93's `--loop` ran one adapter (R5-A) on one family (DeepSeek) inside
 `src/ds4`; a looped adapter is a tuning any model can gain, and three formats are published (R5-A for DeepSeek-V4.1,

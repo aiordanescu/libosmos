@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased: the recur module - recurrent-depth ("looped") adapters on DeepSeek-V4.1-Flash-1017, Qwen4-35B-A3B and Qwen3.8-Flash-Next
+## [0.27.0]: the recur module — recurrent-depth ("looped") adapters on DeepSeek-V4.1, Qwen4-35B-A3B, and Qwen3.8-Flash-Next
+
+Built by [@aiordanescu](https://github.com/aiordanescu) across PRs [#93](https://github.com/mrsirg97-rgb/libosmos/pull/93) (base `recur` module & DeepSeek-V4.1 R5-A), [#104](https://github.com/mrsirg97-rgb/libosmos/pull/104) (DeepSeek DSpark beside `--recur`), [#105](https://github.com/mrsirg97-rgb/libosmos/pull/105) (Qwen4-35B-A3B `alesha-v3`), [#106](https://github.com/mrsirg97-rgb/libosmos/pull/106) (Loop4-HC v3.0 & fast wide bridge kernels), and [#107](https://github.com/mrsirg97-rgb/libosmos/pull/107) (Qwen3.8-Flash-Next `alesha-v3`).
 
 A core, opt-in module runs a recurrent-depth adapter on a stock model: the prelude once, the core T times (each pass
 after the first entered through a bridge, its layers adapted by LoRA, its own state slots), then the coda. One
@@ -106,6 +108,13 @@ family on it - #93's `--loop`, reworked into the module with no bit of its outpu
   gate 0 the same bits; looped configs bit-same across streams, chunks, saved states, marks, rollbacks),
   `test_engine_ledger_gpu qwen38-ud-iq3_xxs-recur`, `test_install` (`test_real_qwen38`). At 512K with `--parallel 4`:
   the KV pool 10.09 GiB at T 2 (7.72 stock); speed at T 2 0.56x stock decode (its 210 LoRAs on top of the visits).
+- **Combined `v0.27.0` release verification (AMD Strix Halo `gfx1151`, `performance`, `decode_bench` 2K/128, 32K ctx,
+  cost-depth MTP / DSpark, 0 hash diffs across `S=1,4` & `drafted == plain`):**
+  - `qwen4-35b-a3b-q4` + Titus `T=3`: plain `25.7 / 68.4`, drafted **40.5 / 101.3 tok/s** (`85.7% / 89.2%` acc).
+  - `qwen4-35b-a3b-q4` + Loop4-HC v3.0 Uniform `T=3`: plain `26.9 / 57.2`, drafted **39.8 / 75.8 tok/s** (`81.7% / 80.6%` acc).
+  - `qwen4-35b-a3b-q4` + Loop4-HC v3.0 `--recur-prompt-split` `T=3`: plain `26.5 / 56.8`, drafted **41.5 / 75.8 tok/s** (`83.6% / 82.5%` acc).
+  - `qwen38-ud-iq3_xxs` + Titus `T=2`: plain `21.5 / 47.0`, drafted **37.2 / 64.5 tok/s** (`84.1% / 81.2%` acc); `T=3`: plain `16.4 / 37.0`, drafted **23.4 / 50.3 tok/s** (`70.8% / 78.3%` acc).
+  - `osmos-evo-1017` + R5-A `v41-000060` + DSpark: `test_recur_ds4_draft` 0-ULP `drafted == plain` across `stock` (`2.01` acc/round), `T=2` (`2.09`), `T=3` (`1.88`), `T=3 + LoopCD` (`1.95`), and `keep=48 + T=2` (`3.23`, `84.4%`); byte-exact ledger (`0` bytes leaked across `osmos-evo-recur-dspark`, `qwen4-iq4xs-recur*`, `qwen38-ud-iq3_xxs-recur`).
 
 ## [0.26.1]: Qwen4 & Qwen3.8 long-context prefill (+10–35%) and cost-depth MTP drafting (+8–15%)
 
