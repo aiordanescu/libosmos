@@ -18,7 +18,13 @@ struct Tokenizer
   uint8_t *type;
   char **text;     /* each token's text (its own copies) */
   int32_t *special; /* the special tokens, the longest text first (ties: the lower id) */
+  size_t *special_len; /* cached strlen(text[special[k]]) */
   int32_t n_special;
+  uint32_t spec_off[257]; /* CSR offsets into spec_by_lead by first byte (longest-first within each bucket) */
+  int32_t *spec_by_lead;  /* indices k into t->special[] grouped by (unsigned char)text[special[k]][0] */
+  uint8_t lead_mask[256]; /* 1 iff at least one non-empty special token begins with byte b */
+  bool has_single_lead;   /* true iff all non-empty special tokens share single_lead (fast memchr path) */
+  unsigned char single_lead;
   size_t (*split)(const uint32_t *cp, size_t n, size_t *cuts); /* the pre-tokenizer's (pretok.h) */
   bool ignore_merges; /* a pre-token the vocabulary holds whole taken so (lfm2: its tokenizer.json's ignore_merges) */
 };
@@ -98,6 +104,42 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   if (ok)
   {
     qsort_r(t->special, (size_t)t->n_special, sizeof *t->special, longest_first, t);
+    t->special_len = t->n_special ? calloc((size_t)t->n_special, sizeof *t->special_len) : NULL;
+    t->spec_by_lead = t->n_special ? malloc((size_t)t->n_special * sizeof *t->spec_by_lead) : NULL;
+    if (t->n_special && (!t->special_len || !t->spec_by_lead))
+      ok = fail(err, "out of memory");
+    else
+    {
+      uint32_t counts[256] = {0};
+      int n_leads = 0;
+      unsigned char only_lead = 0;
+      for (int32_t k = 0; k < t->n_special; k++)
+      {
+        const char *x = t->text[t->special[k]];
+        const size_t xl = strlen(x);
+        t->special_len[k] = xl;
+        if (!xl)
+          continue;
+        const unsigned char lead = (unsigned char)x[0];
+        if (!t->lead_mask[lead])
+          t->lead_mask[lead] = 1, only_lead = lead, n_leads++;
+        counts[lead]++;
+      }
+      t->has_single_lead = n_leads == 1;
+      t->single_lead = only_lead;
+      uint32_t cur[256];
+      uint32_t sum = 0;
+      for (int b = 0; b < 256; b++)
+        t->spec_off[b] = cur[b] = sum, sum += counts[b];
+      t->spec_off[256] = sum;
+      for (int32_t k = 0; k < t->n_special; k++)
+      {
+        if (!t->special_len[k])
+          continue;
+        const unsigned char lead = (unsigned char)t->text[t->special[k]][0];
+        t->spec_by_lead[cur[lead]++] = k;
+      }
+    }
   }
   if (!ok)
   {
@@ -113,7 +155,7 @@ void tokenizer_destroy(Tokenizer *t)
     return;
   for (int32_t i = 0; t->text && i < t->n; i++)
     free(t->text[i]);
-  free(t->text), free(t->type), free(t->special);
+  free(t->text), free(t->type), free(t->special), free(t->special_len), free(t->spec_by_lead);
   bpe_destroy(t->bpe);
   free(t);
 }
@@ -124,6 +166,57 @@ typedef struct Frag /* a stretch of the text: raw (id < 0) or a special token's 
   int32_t id;
 } Frag;
 
+/* mark every special token k that appears anywhere in s[0..len) via a single lead-byte scan */
+static void scan_present_specials(const Tokenizer *t, const char *s, size_t len, bool parse_special, uint8_t *present)
+{
+  if (!t->n_special || !len)
+    return;
+  if (t->has_single_lead)
+  {
+    const uint32_t lo = t->spec_off[t->single_lead], hi = t->spec_off[t->single_lead + 1];
+    const char *end = s + len;
+    for (const char *p = memchr(s, t->single_lead, len); p; p = memchr(p + 1, t->single_lead, (size_t)(end - (p + 1))))
+    {
+      const size_t rem = (size_t)(end - p);
+      for (uint32_t j = lo; j < hi; j++)
+      {
+        const int32_t k = t->spec_by_lead[j];
+        if (present[k])
+          continue;
+        const int32_t id = t->special[k];
+        if (!parse_special && t->type[id] != TYPE_USER)
+          continue;
+        const size_t xl = t->special_len[k];
+        const char *x = t->text[id];
+        if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
+          present[k] = 1;
+      }
+    }
+    return;
+  }
+  for (size_t i = 0; i < len; i++)
+  {
+    const unsigned char b = (unsigned char)s[i];
+    if (!t->lead_mask[b])
+      continue;
+    const size_t rem = len - i;
+    const char *p = s + i;
+    for (uint32_t j = t->spec_off[b], hi = t->spec_off[b + 1]; j < hi; j++)
+    {
+      const int32_t k = t->spec_by_lead[j];
+      if (present[k])
+        continue;
+      const int32_t id = t->special[k];
+      if (!parse_special && t->type[id] != TYPE_USER)
+        continue;
+      const size_t xl = t->special_len[k];
+      const char *x = t->text[id];
+      if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
+        present[k] = 1;
+    }
+  }
+}
+
 /* the text's fragments: each eligible special token, the longest first, cut out of the raw ones left to right */
 static Frag *partition(const Tokenizer *t, const char *s, size_t len, bool parse_special, size_t *n_out)
 {
@@ -132,15 +225,20 @@ static Frag *partition(const Tokenizer *t, const char *s, size_t len, bool parse
   if (!f)
     return NULL;
   f[0] = (Frag){0, len, -1};
+  uint8_t stk[1024];
+  uint8_t *present = (size_t)t->n_special <= sizeof stk ? stk : calloc((size_t)t->n_special, 1);
+  if (!present)
+    return free(f), NULL;
+  if (present == stk && t->n_special)
+    memset(stk, 0, (size_t)t->n_special);
+  scan_present_specials(t, s, len, parse_special, present);
   for (int32_t k = 0; k < t->n_special; k++)
   {
+    if (!present[k])
+      continue;
     const int32_t id = t->special[k];
-    if (!parse_special && t->type[id] != TYPE_USER)
-      continue;
     const char *x = t->text[id];
-    const size_t xl = strlen(x);
-    if (!xl)
-      continue;
+    const size_t xl = t->special_len[k];
     for (size_t i = 0; i < n; i++)
     {
       if (f[i].id >= 0 || f[i].len < xl)
@@ -152,7 +250,7 @@ static Frag *partition(const Tokenizer *t, const char *s, size_t len, bool parse
       {
         Frag *g = realloc(f, (cap *= 2) * sizeof *f);
         if (!g)
-          return free(f), NULL;
+          return (present != stk ? free(present) : (void)0), free(f), NULL;
         f = g;
       }
       const size_t at = (size_t)(hit - s), end = f[i].off + f[i].len;
@@ -169,6 +267,8 @@ static Frag *partition(const Tokenizer *t, const char *s, size_t len, bool parse
       i = w - 1;
     }
   }
+  if (present != stk)
+    free(present);
   *n_out = n;
   return f;
 }
@@ -252,25 +352,54 @@ int64_t tokenizer_encode(const Tokenizer *t, const char *text, size_t len, bool 
 
 bool tokenizer_has_special(const Tokenizer *t, const char *s, size_t len)
 {
-  if (!t || !s || !len)
+  if (!t || !s || !len || !t->n_special)
     return false;
-  for (int32_t k = 0; k < t->n_special; k++)
+  if (t->has_single_lead)
   {
-    const char *x = t->text[t->special[k]];
-    const size_t xl = strlen(x);
-    if (xl && xl <= len && memmem(s, len, x, xl))
-      return true;
+    const uint32_t lo = t->spec_off[t->single_lead], hi = t->spec_off[t->single_lead + 1];
+    const char *end = s + len;
+    for (const char *p = memchr(s, t->single_lead, len); p; p = memchr(p + 1, t->single_lead, (size_t)(end - (p + 1))))
+    {
+      const size_t rem = (size_t)(end - p);
+      for (uint32_t j = lo; j < hi; j++)
+      {
+        const int32_t k = t->spec_by_lead[j];
+        const size_t xl = t->special_len[k];
+        const char *x = t->text[t->special[k]];
+        if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
+          return true;
+      }
+    }
+    return false;
+  }
+  for (size_t i = 0; i < len; i++)
+  {
+    const unsigned char b = (unsigned char)s[i];
+    if (!t->lead_mask[b])
+      continue;
+    const size_t rem = len - i;
+    const char *p = s + i;
+    for (uint32_t j = t->spec_off[b], hi = t->spec_off[b + 1]; j < hi; j++)
+    {
+      const int32_t k = t->spec_by_lead[j];
+      const size_t xl = t->special_len[k];
+      const char *x = t->text[t->special[k]];
+      if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
+        return true;
+    }
   }
   return false;
 }
 
 size_t tokenizer_defuse(const Tokenizer *t, char *s, size_t len)
 {
+  if (!tokenizer_has_special(t, s, len))
+    return 0;
   size_t changed = 0;
-  for (int32_t k = 0; t && s && k < t->n_special; k++)
+  for (int32_t k = 0; k < t->n_special; k++)
   {
     const char *x = t->text[t->special[k]];
-    const size_t xl = strlen(x);
+    const size_t xl = t->special_len[k];
     for (char *at = xl ? memmem(s, len, x, xl) : NULL; at; at = memmem(at, len - (size_t)(at - s), x, xl))
     {
       const unsigned char lead = (unsigned char)at[0];

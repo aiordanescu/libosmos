@@ -124,6 +124,7 @@ unsigned engine_kv_tokens(Engine *e);
 void engine_metrics(Engine *e, EngineMetrics *out);
 void engine_note_stuck(Engine *e);
 bool engine_quit(Engine *e, int wait_s);
+void engine_destroy(Engine *e);
 
 /* a connection's request: its method, path, body */
 typedef struct Http
@@ -156,6 +157,7 @@ bool http_send_head(const Http *h, int status, const char *type, size_t n, const
 /* a CORS preflight's answer (OPTIONS from an allowed origin): 204, the methods and headers a page may send */
 bool http_preflight(const Http *h);
 bool http_stream_open_h(const Http *h, const char *head);
+bool http_stream_raw(int fd, const char *data, size_t n);
 bool http_stream_event(int fd, const char *data, size_t n);
 /* an SSE comment (": keep-alive"), every client's to pass over: a long prompt's read not silent */
 bool http_stream_comment(int fd);

@@ -43,13 +43,11 @@ bool request_ink2(const Json *body, Request *r, char err[OSMOS_ERR])
     eff = &off;
   if (eff && eff->type != JSON_NULL)
   {
-    JsonBuf b = {0};
-    char jerr[OSMOS_ERR] = "";
-    json_dump(&b, eff);
-    r->effort_value = b.oom ? NULL : json_parse_within(b.p, b.n, API_TREE_MAX, NULL, jerr);
-    free(b.p);
+    size_t rem = API_TREE_MAX;
+    bool budget_hit = false;
+    r->effort_value = json_clone_within(eff, &rem, &budget_hit);
     if (!r->effort_value)
-      return osmos_fail(err, "out of memory");
+      return osmos_fail(err, "%s", budget_hit ? "json: past its memory budget" : "out of memory");
   }
   if (!request_messages(msgs, &r->messages, err))
     return false;

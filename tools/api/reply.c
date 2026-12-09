@@ -114,32 +114,39 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
     *seen = to;
     return !done;
   }
-  int32_t *tok = to > from ? malloc((to - from) * sizeof *tok) : NULL;
+  int32_t stk[64];
+  const size_t count = to - from;
+  int32_t *tok = count == 0 ? NULL : count <= sizeof stk / sizeof *stk ? stk : malloc(count * sizeof *tok);
   if (tok)
-    memcpy(tok, r->tok + from, (to - from) * sizeof *tok);
-  const bool done = r->done && (tok || to == from);
+    memcpy(tok, r->tok + from, count * sizeof *tok);
+  const bool done = r->done && (tok || count == 0);
   pthread_mutex_unlock(&r->mu);
-  if (to > from)
-    s->last_emit_ms = now_ms();
+  const int64_t now = (count || pp_prog || ping || (!done && !s->stream)) ? now_ms() : 0;
+  if (count)
+    s->last_emit_ms = now;
   if (pp_prog)
   {
     char msg[160];
     snprintf(msg, sizeof msg, "osmos-prefill via=%s reused=%u done=%u total=%u ms=%.0f", pp_via, pp_reused, pp_done,
              pp_total, pp_ms);
-    s->last_emit_ms = now_ms(), s->gone = s->gone || !http_stream_comment_text(s->fd, msg);
+    s->last_emit_ms = now, s->gone = s->gone || !http_stream_comment_text(s->fd, msg);
   }
   else if (ping)
-    s->last_emit_ms = now_ms(), s->gone = s->gone || !http_stream_comment(s->fd);
-  if (to > from && !tok)
+    s->last_emit_ms = now, s->gone = s->gone || !http_stream_comment(s->fd);
+  if (count && !tok)
     return s->gone = s->oom = true, false; /* out of memory: given up as a client gone */
-  for (size_t i = 0; i < to - from; i++)
+  for (size_t i = 0; i < count; i++)
     if (!answer_take(s, a->tok, tok[i]))
-      return free(tok), s->gone = s->oom = true, false; /* out of memory: given up as a client gone */
-  free(tok);
+      return (tok != stk ? free(tok) : (void)0), s->gone = s->oom = true, false; /* out of memory: given up */
+  if (tok != stk)
+    free(tok);
   *seen = to;
-  if (!done && !s->stream && !s->gone && closed(s->fd))
-    s->gone = true; /* a whole answer writes nothing until its end: its client's leaving looked for as tokens land too,
-                       not only in a pause */
+  if (!done && !s->stream && !s->gone && now - s->last_closed_ms >= 100)
+  {
+    s->last_closed_ms = now;
+    if (closed(s->fd))
+      s->gone = true; /* a whole answer writes nothing until its end: check client disconnect periodically */
+  }
   return !done;
 }
 

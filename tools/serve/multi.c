@@ -3,10 +3,12 @@
    in one osmos_batch: a decode step, each token's bits its own) or a piece of one prompt (a step of max_tokens,
    alone: a prompt's step) - never both in one step, so neither changes the other's bits. pieces and rounds take turns;
    a prompt whole in one piece goes ahead of the longer reads (multi.h; the rounds: round.c) */
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "libevt/runtime/context.h"
 #include "multi.h"
@@ -85,18 +87,32 @@ void lane_tok(const Multi *m, const Lane *ln, int32_t tok)
     out("T %d\n", tok);
 }
 
-void lane_finish(Multi *m, Lane *ln, const char *why)
+void lane_tok_q(const Multi *m, const Lane *ln, int32_t tok)
+{
+  if (m->framed)
+    out_q("T %lld %d\n", ln->g.rid, tok);
+  else
+    out_q("T %d\n", tok);
+}
+
+void lane_finish_q(Multi *m, Lane *ln, const char *why)
 {
   const double prompt_ms = ln->st == ANSWERING ? ln->t1 - ln->t0 : now_ms() - ln->t0;
   const double decode_ms = ln->st == ANSWERING ? now_ms() - ln->t1 : 0.0;
   if (m->framed)
-    out("DONE %lld %lld %u %.1f %.1f %s %lld %lld %u 0 0\n", ln->g.rid, ln->produced, ln->g.n, prompt_ms, decode_ms,
-        why, ln->accepted, ln->drafted, ln->reused);
+    out_q("DONE %lld %lld %u %.1f %.1f %s %lld %lld %u 0 0\n", ln->g.rid, ln->produced, ln->g.n, prompt_ms, decode_ms,
+          why, ln->accepted, ln->drafted, ln->reused);
   else
-    out("DONE %lld %u %.1f %.1f %s %lld %lld %u 0 0\n", ln->produced, ln->g.n, prompt_ms, decode_ms, why,
-        ln->accepted, ln->drafted, ln->reused);
+    out_q("DONE %lld %u %.1f %.1f %s %lld %lld %u 0 0\n", ln->produced, ln->g.n, prompt_ms, decode_ms, why,
+          ln->accepted, ln->drafted, ln->reused);
   free(ln->g.ids);
   ln->g.ids = NULL, ln->st = IDLE;
+}
+
+void lane_finish(Multi *m, Lane *ln, const char *why)
+{
+  lane_finish_q(m, ln, why);
+  out_flush();
 }
 
 void lane_fail(Multi *m, Lane *ln)
@@ -404,7 +420,7 @@ static void on_line(void *scope)
   Multi *m = ev->m;
   char *line = ev->line;
   free(ev);
-  if (!strncmp(line, "\x01ERR ", 5))
+  if (!strncmp(line, "\x01" "ERR ", 5))
     out("ERR %s\n", line + 5);
   else if (!strcmp(line, "QUIT"))
   {
@@ -555,18 +571,67 @@ static void turn(void *scope)
     }
 }
 
-/* bounded stdin line read: rejects lines past line_max and embedded NUL bytes instead of OOM or truncation.
+typedef struct StdinBuf
+{
+  int fd;
+  char data[65536];
+  size_t pos, len;
+  bool eof;
+} StdinBuf;
+
+/* buffered chunked stdin line read: rejects lines past line_max and embedded NUL bytes instead of OOM or truncation.
    returns length >= 0 on a line, -1 on EOF, -2 on OOM */
-static ssize_t read_bounded_line(FILE *f, char **buf, size_t *cap, size_t line_max, bool *too_long, bool *has_nul)
+static ssize_t read_bounded_line(StdinBuf *in, char **buf, size_t *cap, size_t line_max, bool *too_long, bool *has_nul)
 {
   *too_long = false, *has_nul = false;
   size_t len = 0;
   for (;;)
   {
-    const int ch = getc_unlocked(f);
-    if (ch == EOF)
-      break;
-    if (ch == '\n')
+    if (in->pos == in->len)
+    {
+      if (in->eof)
+        break;
+      ssize_t k;
+      do
+        k = read(in->fd, in->data, sizeof in->data);
+      while (k < 0 && errno == EINTR);
+      if (k <= 0)
+      {
+        in->eof = true;
+        break;
+      }
+      in->pos = 0, in->len = (size_t)k;
+    }
+    const char *p = in->data + in->pos;
+    const size_t avail = in->len - in->pos;
+    const char *nl = memchr(p, '\n', avail);
+    const size_t seg = nl ? (size_t)(nl - p) : avail;
+    if (seg && memchr(p, '\0', seg))
+      *has_nul = true;
+    if (!*too_long && seg)
+    {
+      const size_t room = line_max - len;
+      const size_t take = seg > room ? room : seg;
+      if (seg > room)
+        *too_long = true;
+      if (take)
+      {
+        if (len + take + 1 > *cap)
+        {
+          size_t nc = *cap ? *cap : 4096;
+          while (nc < len + take + 1)
+            nc = nc > (line_max + 1) / 2 ? line_max + 1 : nc * 2;
+          char *nb = realloc(*buf, nc);
+          if (!nb)
+            return -2;
+          *buf = nb, *cap = nc;
+        }
+        memcpy(*buf + len, p, take);
+        len += take;
+      }
+    }
+    in->pos += seg + (nl ? 1 : 0);
+    if (nl)
     {
       if (!*buf)
       {
@@ -578,31 +643,17 @@ static ssize_t read_bounded_line(FILE *f, char **buf, size_t *cap, size_t line_m
       (*buf)[len] = 0;
       return (ssize_t)len;
     }
-    if (ch == 0)
-      *has_nul = true;
-    if (*too_long)
-      continue;
-    if (len >= line_max)
-    {
-      *too_long = true;
-      continue;
-    }
-    if (len + 1 >= *cap)
-    {
-      size_t nc = *cap ? *cap * 2 : 4096;
-      if (nc > line_max + 1)
-        nc = line_max + 1;
-      char *nb = realloc(*buf, nc);
-      if (!nb)
-        return -2;
-      *buf = nb, *cap = nc;
-    }
-    (*buf)[len++] = (char)ch;
   }
   if (!len && !*too_long && !*has_nul)
     return -1;
-  if (*buf)
-    (*buf)[len] = 0;
+  if (!*buf)
+  {
+    *buf = malloc(256);
+    if (!*buf)
+      return -2;
+    *cap = 256;
+  }
+  (*buf)[len] = 0;
   return (ssize_t)len;
 }
 
@@ -633,15 +684,19 @@ static bool extract_gen_rid(const char *buf, size_t len, long long *rid)
   return false;
 }
 
-static bool post_line(Multi *m, const char *text)
+/* takes ownership of owned_line (SCOPE.md: freed here on error, or by on_line / ev_drain_pending once queued) */
+static bool post_line_own(Multi *m, char *owned_line)
 {
+  if (!owned_line)
+    return false;
   LineEv *ev = calloc(1, sizeof *ev);
   Context *ctx = ev ? context_create(ev, on_line) : NULL;
-  if (!ctx || !(ev->m = m, ev->line = strdup(text)))
+  if (!ctx)
   {
-    free(ev ? ev->line : NULL), free(ev), context_destroy(ctx);
+    free(owned_line), free(ev), context_destroy(ctx);
     return false;
   }
+  ev->m = m, ev->line = owned_line;
   ev_track(ev);
   if (!engine_add(m->evt, ctx, PRIO_LINE))
   {
@@ -652,16 +707,26 @@ static bool post_line(Multi *m, const char *text)
   return true;
 }
 
+static bool post_line(Multi *m, const char *text) { return post_line_own(m, strdup(text)); }
+
 /* stdin's lines, each an event; its end (or an error/OOM) stops the engine */
 static void *reader(void *arg)
 {
   Multi *m = arg;
   const size_t need = (size_t)m->sv->max_ctx * 12 + 4096;
   const size_t line_max = need > SERVE_LINE_CAP ? SERVE_LINE_CAP : need > SERVE_LINE_MIN ? need : SERVE_LINE_MIN;
+  StdinBuf *in = calloc(1, sizeof *in);
+  if (!in)
+  {
+    if (!post_line(m, "QUIT"))
+      engine_stop(m->evt);
+    return NULL;
+  }
+  in->fd = STDIN_FILENO;
   char *buf = NULL;
   size_t cap = 0;
   bool quit_sent = false, too_long = false, has_nul = false;
-  for (ssize_t len; (len = read_bounded_line(stdin, &buf, &cap, line_max, &too_long, &has_nul)) >= 0;)
+  for (ssize_t len; (len = read_bounded_line(in, &buf, &cap, line_max, &too_long, &has_nul)) >= 0;)
   {
     if (too_long || has_nul)
     {
@@ -669,18 +734,28 @@ static void *reader(void *arg)
       long long rid = 0;
       char msg[128];
       if (m->framed && extract_gen_rid(buf, (size_t)len, &rid))
-        snprintf(msg, sizeof msg, "\x01ERR %lld %s", rid, why);
+        snprintf(msg, sizeof msg, "\x01" "ERR %lld %s", rid, why);
       else
-        snprintf(msg, sizeof msg, "\x01ERR %s", why);
+        snprintf(msg, sizeof msg, "\x01" "ERR %s", why);
       if (!post_line(m, msg))
         break;
       continue;
     }
     while (len && buf[len - 1] == '\r')
       buf[--len] = 0;
-    if (!post_line(m, buf))
+    const bool is_quit = !strcmp(buf, "QUIT");
+    bool ok;
+    if ((size_t)len >= 4096) /* large GEN line: hand off buffer ownership directly (zero strdup copy) */
+    {
+      char *owned = buf;
+      buf = NULL, cap = 0;
+      ok = post_line_own(m, owned);
+    }
+    else
+      ok = post_line(m, buf);
+    if (!ok)
       break;
-    if (!strcmp(buf, "QUIT"))
+    if (is_quit)
     {
       quit_sent = true;
       break;
@@ -689,11 +764,13 @@ static void *reader(void *arg)
   if (!quit_sent && !post_line(m, "QUIT"))
     engine_stop(m->evt);
   free(buf);
+  free(in);
   return NULL;
 }
 
 int serve_multi(Server *sv, Conv *lanes, int n, bool framed)
 {
+  (void)setvbuf(stdout, NULL, _IOFBF, 65536); /* coalesce multi-token writes per flush into one pipe syscall */
   Multi m = {sv, calloc((size_t)n, sizeof(Lane)), n, framed, engine_create(NULL, NULL, 0), NULL, 0, 0, false, false, 0, 0};
   if (!m.lane || !m.evt || (uint32_t)n > sv->round_tokens)
   {

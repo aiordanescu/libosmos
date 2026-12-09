@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -176,7 +177,7 @@ static volatile sig_atomic_t stopping; /* SIGTERM / SIGINT: the engine QUIT, the
 
 static void on_stop(int sig) { (void)sig, stopping = 1; }
 
-static void drain_conns(int wait_s)
+static bool drain_conns(int wait_s)
 {
   struct timespec dl;
   clock_gettime(CLOCK_MONOTONIC, &dl);
@@ -185,13 +186,17 @@ static void drain_conns(int wait_s)
   while (conns > 0)
     if (pthread_cond_timedwait(&conns_cv, &conns_mu, &dl) == ETIMEDOUT)
       break;
+  const bool drained = conns == 0;
   pthread_mutex_unlock(&conns_mu);
+  return drained;
 }
 
 static void *connection(void *arg)
 {
   Http h = {.fd = (int)(intptr_t)arg};
+  const int one = 1;
   const struct timeval idle = {API_IDLE_S, 0}, stall = {API_STALL_S, 0};
+  (void)setsockopt(h.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); /* no Nagle wait on SSE/small replies */
   (void)setsockopt(h.fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof idle); /* http_read's recv: a timeout an error */
   (void)setsockopt(h.fd, SOL_SOCKET, SO_SNDTIMEO, &stall, sizeof stall); /* send_all's send: a timeout a failure */
   answer(&h);
@@ -214,6 +219,7 @@ static int listen_on(const char *host, int port, int backlog)
   if (fd < 0 || setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) ||
       bind(fd, (struct sockaddr *)&a, sizeof a) || listen(fd, backlog))
     return fd >= 0 ? close(fd), -1 : -1;
+  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
   return fd;
 }
 
@@ -421,11 +427,11 @@ int main(int argc, char **argv)
     return die(err);
   api.eos = tokenizer_find(api.tok, api.d->eos);
   if (api.eos < 0)
-    return snprintf(err, sizeof err, "the tokenizer has no %s", api.d->eos), die(err);
+    return tokenizer_destroy(api.tok), snprintf(err, sizeof err, "the tokenizer has no %s", api.d->eos), die(err);
   osmos_clear(err);
   char *args[CONFIG_ARGS_MAX]; /* osmos-serve's rule: no end before an answer past the dialect's think_end */
   if (!config_argv(&c, engine_arg ? engine_arg : engine, api.eos, api.d->answer_after, args, err))
-    return die(err);
+    return tokenizer_destroy(api.tok), die(err);
   const int max_conns = c.parallel > 1 ? (int)c.parallel + 16 : API_CONNS;
   const int lfd = listen_on(host, port, max_conns);
   loopback = !strncmp(host, "127.", 4), port_bound = port;
@@ -437,11 +443,11 @@ int main(int argc, char **argv)
                               : errno == EACCES   ? "port %d on %s: not permitted (a port under 1024 needs root)"
                                                   : "could not listen on port %d on %s (--host an IPv4 address, --port)",
              port, host);
-    return die(why);
+    return tokenizer_destroy(api.tok), die(why);
   }
   osmos_clear(err);
   if (!engine_start(&api.engine, args, c.drafter[0] != 0, err))
-    return die(err);
+    return close(lfd), tokenizer_destroy(api.tok), die(err);
   fprintf(stderr, "osmos-api: %s on %s:%d (the engine loading)\n", api.model, host, port);
   struct sigaction sa = {.sa_handler = on_stop}; /* no SA_RESTART: poll wakes */
   sigemptyset(&sa.sa_mask);
@@ -454,7 +460,13 @@ int main(int argc, char **argv)
       close(lfd); /* no new connections; the engine's conversations set aside and written before the end */
       fprintf(stderr, "osmos-api: stopping: the engine's conversations set aside\n");
       const bool clean = engine_quit(&api.engine, API_QUIT_S);
-      drain_conns(2);
+      if (drain_conns(2))
+      {
+        engine_destroy(&api.engine);
+        tokenizer_destroy(api.tok), api.tok = NULL;
+        pthread_mutex_destroy(&api.seen_mu);
+        pthread_cond_destroy(&conns_cv);
+      }
       fprintf(stderr, "osmos-api: %s\n", clean ? "the engine ended" : "the engine killed (it did not end in time)");
       return clean ? 0 : 1;
     }
@@ -495,7 +507,14 @@ int main(int argc, char **argv)
     if (dead)
     {
       close(lfd);
-      drain_conns(2);
+      (void)engine_quit(&api.engine, 2);
+      if (drain_conns(2))
+      {
+        engine_destroy(&api.engine);
+        tokenizer_destroy(api.tok), api.tok = NULL;
+        pthread_mutex_destroy(&api.seen_mu);
+        pthread_cond_destroy(&conns_cv);
+      }
       return die("the engine exited: this server with it");
     }
   }

@@ -17,23 +17,25 @@ typedef struct Entry
   int32_t pos;
 } Entry;
 
-/* a greedy lane's token printed and its end judged before it is fed: false when the lane is done */
+/* an answering lane's pending token printed and its end judged before it is fed (both greedy and drafting lanes:
+   emits the already-sampled first/bonus token immediately instead of holding it through the next draft+verify round).
+   false when the lane is done */
 static bool greedy_goes_on(Multi *m, Lane *ln)
 {
-  lane_tok(m, ln, ln->t), ln->produced++;
+  lane_tok_q(m, ln, ln->t), ln->produced++;
   if (server_eos(m->sv, ln->t))
-    return lane_finish(m, ln, "stop"), false;
+    return lane_finish_q(m, ln, "stop"), false;
   if (ln->produced >= ln->limit || (uint32_t)oseq_position(ln->c.s) + 1 >= m->sv->max_ctx)
-    return lane_finish(m, ln, "length"), false;
+    return lane_finish_q(m, ln, "length"), false;
   return true;
 }
 
-/* a drafting lane's k drafts cut to its own room (its --draft-max, limit and context) */
+/* a drafting lane's k drafts cut to its own room (its --draft-max, limit and context); called after ln->t is emitted */
 static int lane_cap(Multi *m, Lane *ln, int k)
 {
   if (m->sv->draft_max && k > (int)m->sv->draft_max) /* --draft-max: the verify's rows a lane */
     k = (int)m->sv->draft_max;
-  const long long left = ln->limit - ln->produced - 1;
+  const long long left = ln->limit - ln->produced;
   if (k > left)
     k = left > 0 ? (int)left : 0;
   const uint32_t pos = (uint32_t)oseq_position(ln->c.s);
@@ -48,8 +50,8 @@ typedef struct Settle
   const char *end;
 } Settle;
 
-/* phase 1 of settling a drafting lane after verify: print its token and accepted drafts, roll back rejected tails,
-   and report kept count so all surviving drafting lanes can seed together via one oseq_seed_all call */
+/* phase 1 of settling a drafting lane after verify: print accepted drafts (toks[0] == ln->t was already emitted in
+   lanes_of), roll back rejected tails, and report kept count so all surviving drafting lanes can seed together */
 static bool settle_prepare(Multi *m, const Entry *e, const int32_t *toks, const int32_t *picks, Settle *st)
 {
   Lane *ln = e->ln;
@@ -58,12 +60,12 @@ static bool settle_prepare(Multi *m, const Entry *e, const int32_t *toks, const 
   while (acc < e->k && pk[acc] == dr[acc])
     acc++;
   ln->drafted += e->k, ln->accepted += acc;
-  int printed = 0;
+  int printed = 1; /* toks[e->off + 0] (ln->t) was emitted and counted in lanes_of (non-EOS, under limit/max_ctx) */
   const char *end = NULL;
-  for (int i = 0; i <= acc && !end; i++, printed++)
+  for (int i = 1; i <= acc && !end; i++, printed++)
   {
     const int32_t x = toks[e->off + i];
-    lane_tok(m, ln, x), ln->produced++;
+    lane_tok_q(m, ln, x), ln->produced++;
     end = server_eos(m->sv, x) ? "stop" : ln->produced >= ln->limit ? "length" : NULL;
   }
   int keep = end ? printed - 1 : acc + 1;
@@ -83,22 +85,21 @@ static bool settle_prepare(Multi *m, const Entry *e, const int32_t *toks, const 
 static void settle_finish(Multi *m, const Entry *e, const Settle *st, const int32_t *toks, const int32_t *picks)
 {
   Lane *ln = e->ln;
-  for (int i = 0; i < st->keep; i++)
-    if (!ids_push(&ln->c.held, toks[e->off + i]))
-    {
-      osmos_fail(ln->c.err, "out of memory");
-      lane_fail(m, ln);
-      return;
-    }
+  if (!ids_push_n(&ln->c.held, toks + e->off, (uint32_t)st->keep))
+  {
+    osmos_fail(ln->c.err, "out of memory");
+    lane_fail(m, ln);
+    return;
+  }
   ln->t = picks[e->off + st->acc];
   if (st->end)
-    lane_finish(m, ln, st->end);
+    lane_finish_q(m, ln, st->end);
   else if ((uint32_t)oseq_position(ln->c.s) + 1 >= m->sv->max_ctx) /* the context's last position: its pick printed,
                                                                       not fed - a greedy lane's last (a drafted answer
                                                                       never a token short of the plain one) */
   {
-    lane_tok(m, ln, ln->t), ln->produced++;
-    lane_finish(m, ln, server_eos(m->sv, ln->t) ? "stop" : "length");
+    lane_tok_q(m, ln, ln->t), ln->produced++;
+    lane_finish_q(m, ln, server_eos(m->sv, ln->t) ? "stop" : "length");
   }
 }
 
@@ -172,18 +173,12 @@ static int lanes_of(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (
     Lane *ln = &m->lane[i];
     if (ln->st != ANSWERING)
       continue;
-    if (!ln->g.spec && !greedy_goes_on(m, ln))
+    if (!greedy_goes_on(m, ln))
       continue;
-    if (ln->g.spec && (server_eos(m->sv, ln->t) || ln->produced + 1 >= ln->limit ||
-                       (uint32_t)oseq_position(ln->c.s) + 1 >= m->sv->max_ctx)) /* its last token: printed and the
-        lane finished, not fed (greedy_goes_on's) - its verify's rollback past a block's close would be refused */
-    {
-      greedy_goes_on(m, ln);
-      continue;
-    }
     k[n] = 0, go[n] = ln;
     n++;
   }
+  out_flush(); /* deliver every lane's already-sampled token / DONE before starting GPU draft or verify */
   const int slack = (int)m->sv->round_tokens - n;
   const uint32_t pt = multi_kv_page_tokens(m), block = osmos_block(m->sv->e);
   uint32_t need1 = 0;
@@ -420,6 +415,7 @@ void round_all(Multi *m)
     else if (st[j].keep > 0)
       seed_j[ns] = j, seed_s[ns] = ln->c.s, seed_from[ns] = in[j].pos, seed_to[ns] = in[j].pos + st[j].keep, ns++;
   }
+  out_flush(); /* flush all accepted draft tokens in one write before GPU drafter seeding runs */
   /* one batch refused (one lane's sequence, or a GPU call): each lane again on its own, so only the lanes that still
      refuse fail (a seed rewrites its positions' rows and cursor, so one seeded twice is the same) */
   char serr[OSMOS_ERR];
@@ -442,4 +438,5 @@ void round_all(Multi *m)
     else
       ln->t = picks[in[j].off];
   }
+  out_flush();
 }

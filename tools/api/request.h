@@ -48,6 +48,12 @@ bool request_field_known(const char *name);
 const Json *request_effort(const Json *body);
 bool request_tools(const Json *body, Json **out, char err[OSMOS_ERR]);
 bool request_format(const Json *body, JsonBuf *out, char err[OSMOS_ERR]);
+/* direct owned deep clone of a Json tree within *rem bytes (NULL on OOM or budget exhaustion; *oom_budget set true on
+   budget exhaustion, false on OOM) - avoids serialize+reparse round-trips while keeping strict single ownership */
+Json *json_clone_within(const Json *j, size_t *rem, bool *budget_hit);
+Json *json_new_string(const char *s, size_t len, size_t *rem, bool *budget_hit);
+Json *json_new_container(JsonType type, size_t n, size_t *rem, bool *budget_hit);
+char *json_dup_key(const char *s, size_t len, size_t *rem, bool *budget_hit);
 /* the messages as Qwen's and Inkling's templates take them (request_messages.c): `reasoning` as reasoning_content,
    a call's arguments given as a JSON string parsed into an object - *out owned, NULL with why on a refusal */
 bool request_messages(const Json *msgs, Json **out, char err[OSMOS_ERR]);

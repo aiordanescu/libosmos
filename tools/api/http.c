@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +7,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <time.h>
 
 #include "api.h"
@@ -19,10 +21,39 @@ static bool send_all(int fd, const char *p, size_t n)
 {
   while (n)
   {
-    const ssize_t k = send(fd, p, n, MSG_NOSIGNAL);
+    ssize_t k;
+    do
+      k = send(fd, p, n, MSG_NOSIGNAL);
+    while (k < 0 && errno == EINTR);
     if (k <= 0)
       return false;
     p += k, n -= (size_t)k;
+  }
+  return true;
+}
+
+static bool send_iov(int fd, struct iovec *iov, int iovcnt)
+{
+  int i = 0;
+  while (i < iovcnt)
+  {
+    if (!iov[i].iov_len)
+    {
+      i++;
+      continue;
+    }
+    struct msghdr msg = {.msg_iov = iov + i, .msg_iovlen = (size_t)(iovcnt - i)};
+    ssize_t k;
+    do
+      k = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    while (k < 0 && errno == EINTR);
+    if (k <= 0)
+      return false;
+    size_t sent = (size_t)k;
+    while (i < iovcnt && sent >= iov[i].iov_len)
+      sent -= iov[i].iov_len, i++;
+    if (i < iovcnt && sent)
+      iov[i].iov_base = (char *)iov[i].iov_base + sent, iov[i].iov_len -= sent;
   }
   return true;
 }
@@ -426,7 +457,10 @@ bool http_send_h(const Http *h, int status, const char *type, const char *body, 
   const int k = snprintf(t, sizeof t,
                          "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n%s%s\r\n",
                          status, reason(status), type, n, h->cors, head ? head : "");
-  return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k) && send_all(h->fd, body, n);
+  if (k <= 0 || (size_t)k >= sizeof t)
+    return false;
+  struct iovec iov[2] = {{t, (size_t)k}, {(void *)body, n}};
+  return send_iov(h->fd, iov, n ? 2 : 1);
 }
 
 bool http_send_head(const Http *h, int status, const char *type, size_t n, const char *head)
@@ -458,14 +492,18 @@ bool http_stream_open_h(const Http *h, const char *head)
   return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k);
 }
 
+bool http_stream_raw(int fd, const char *data, size_t n) { return send_all(fd, data, n); }
+
 bool http_stream_event(int fd, const char *data, size_t n)
 {
-  return send_all(fd, "data: ", 6) && send_all(fd, data, n) && send_all(fd, "\n\n", 2);
+  struct iovec iov[3] = {{"data: ", 6}, {(void *)data, n}, {"\n\n", 2}};
+  return send_iov(fd, iov, 3);
 }
 
 bool http_stream_comment_text(int fd, const char *text)
 {
-  return send_all(fd, ": ", 2) && send_all(fd, text, strlen(text)) && send_all(fd, "\n\n", 2);
+  struct iovec iov[3] = {{": ", 2}, {(void *)text, strlen(text)}, {"\n\n", 2}};
+  return send_iov(fd, iov, 3);
 }
 
 bool http_stream_comment(int fd) { return http_stream_comment_text(fd, "keep-alive"); }

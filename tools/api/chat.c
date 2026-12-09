@@ -18,26 +18,10 @@ static Json *copy(const Json *j, bool *oom)
 {
   if (!j)
     return NULL;
-  Json *c = calloc(1, sizeof *c);
+  size_t rem = SIZE_MAX;
+  Json *c = json_clone_within(j, &rem, NULL);
   if (!c)
-    return *oom = true, NULL;
-  *c = (Json){.type = j->type, .len = j->len, .f = j->f};
-  bool ok = !j->s || (c->s = malloc(j->len + 1));
-  if (ok && j->s)
-    memcpy(c->s, j->s, j->len + 1);
-  if (ok && j->n)
-    ok = (c->item = calloc(j->n, sizeof *c->item)) && (!j->key || ((c->key = calloc(j->n, sizeof *c->key)) &&
-                                                                  (c->klen = malloc(j->n * sizeof *c->klen))));
-  for (size_t i = 0; ok && i < j->n; c->n = ++i)
-  {
-    ok = (c->item[i] = copy(j->item[i], oom)) != NULL;
-    if (ok && j->key)
-      ok = (c->key[i] = malloc(j->klen[i] + 1)) != NULL;
-    if (ok && j->key)
-      memcpy(c->key[i], j->key[i], j->klen[i] + 1), c->klen[i] = j->klen[i];
-  }
-  if (!ok)
-    return json_free(c), *oom = true, NULL;
+    *oom = true;
   return c;
 }
 
@@ -251,29 +235,32 @@ static int32_t *prompt_ids(Api *a, const Request *rq, size_t *n, char err[OSMOS_
 
 /* where a turn after a new user message leaves this prompt, when the template then drops its latest reasoning
    (Dialect.drops): the tokens this prompt shares with its next turn rendered (one more user message) - a point
-   osmos-serve keeps (GEN mark=). 0: none, or no shorter than the prompt's own point (n - 1) */
+   osmos-serve keeps (GEN mark=). 0: none, or no shorter than the prompt's own point (n - 1).
+   borrows rq->messages' children via a shallow array wrapper (SCOPE.md: caller owns children, never freed here) */
 static unsigned next_mark(Api *a, const Request *rq, const int32_t *ids, size_t n)
 {
-  if (!a->d->drops || !a->d->drops(rq))
+  if (!a->d->drops || !a->d->drops(rq) || !rq->messages || rq->messages->type != JSON_ARRAY)
     return 0;
-  JsonBuf b = {0};
-  json_dump(&b, rq->messages);
-  char jerr[OSMOS_ERR] = "", err[OSMOS_ERR] = "";
-  Json *next = NULL;
-  if (!b.oom && b.n > 1 && b.p[b.n - 1] == ']')
-  {
-    b.n--;
-    json_puts(&b, ", {\"role\": \"user\", \"content\": \"next\"}]");
-    next = b.oom ? NULL : json_parse_within(b.p, b.n, API_TREE_MAX, NULL, jerr);
-  }
-  free(b.p);
-  if (!next)
+  const size_t mn = rq->messages->n;
+  Json **items = malloc((mn + 1) * sizeof *items);
+  if (!items)
     return 0;
+  if (mn)
+    memcpy(items, rq->messages->item, mn * sizeof *items);
+  Json role_v = {.type = JSON_STRING, .s = (char *)"user", .len = 4};
+  Json cont_v = {.type = JSON_STRING, .s = (char *)"next", .len = 4};
+  char *keys[2] = {(char *)"role", (char *)"content"};
+  size_t klens[2] = {4, 7};
+  Json *vals[2] = {&role_v, &cont_v};
+  Json user_msg = {.type = JSON_OBJECT, .n = 2, .key = keys, .klen = klens, .item = vals};
+  items[mn] = &user_msg;
+  Json next = {.type = JSON_ARRAY, .n = mn + 1, .item = items};
   Request nx = *rq;
-  nx.messages = next, nx.branch = NULL;
+  nx.messages = &next, nx.branch = NULL;
+  char err[OSMOS_ERR] = "";
   size_t m = 0;
   int32_t *nid = prompt_ids(a, &nx, &m, err);
-  json_free(next);
+  free(items);
   size_t k = 0;
   while (nid && k < m && k < n && nid[k] == ids[k])
     k++;
@@ -369,8 +356,9 @@ void api_chat(Api *a, Http *h)
       rq.max_tokens = (unsigned)(lim - n); /* past the limit (or unbounded under a smaller KV pool): finish "length" */
   }
   const Sampling samp = {rq.temperature, rq.top_p, rq.seed, rq.top_k};
-  const uint64_t phash = ids && rq.loop.has_assistant ? prompt_hash_ids(ids, n, &samp) : 0;
   Run *r = ids ? engine_run(&a->engine, ids, n, rq.max_tokens, next_mark(a, &rq, ids, n), &samp, err) : NULL;
+  /* hash prompt after dispatching GEN so prefill starts immediately in osmos-serve while we record loop state */
+  const uint64_t phash = r && rq.loop.has_assistant ? prompt_hash_ids(ids, n, &samp) : 0;
   if (ids && !r)
   {
     if (!strcmp(err, "out of memory"))
@@ -475,7 +463,7 @@ void api_chat(Api *a, Http *h)
       reply_whole(&s, r, m, n);
     json_free(m);
   }
-  free(s.text.p), free(s.shape.p);
+  answer_free(&s);
   request_free(&rq);
   engine_release(&a->engine, r);
 }

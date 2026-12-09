@@ -30,42 +30,60 @@ bool request_tools(const Json *body, Json **out, char err[OSMOS_ERR])
     return osmos_fail(err, "tools: an array");
   if (!tools->n)
     return true;
-  JsonBuf b = {0};
-  json_puts(&b, "[");
+  size_t rem = API_TREE_MAX;
+  bool budget_hit = false;
+  Json *arr = json_new_container(JSON_ARRAY, tools->n, &rem, &budget_hit);
+  if (!arr)
+    return osmos_fail(err, "tools: %s", budget_hit ? "json: past its memory budget" : "out of memory");
   for (size_t i = 0; i < tools->n; i++)
   {
     const Json *it = tools->item[i];
     if (!it || it->type != JSON_OBJECT)
-      return free(b.p), osmos_fail(err, "tools: each an object");
+      return json_free(arr), osmos_fail(err, "tools: each an object");
     const Json *ty = json_get(it, "type");
     if (ty && !(ty->type == JSON_STRING && json_eq(ty->s, ty->len, "function")))
-      return free(b.p), osmos_fail(err, "tools: function tools only");
+      return json_free(arr), osmos_fail(err, "tools: function tools only");
     const Json *fn = json_get(it, "function");
     if (fn)
     {
       const Json *nm = fn->type == JSON_OBJECT ? json_get(fn, "name") : NULL;
       if (fn->type != JSON_OBJECT || !nm || nm->type != JSON_STRING || !nm->len)
-        return free(b.p), osmos_fail(err, "tools: function must be an object with a non-empty name");
+        return json_free(arr), osmos_fail(err, "tools: function must be an object with a non-empty name");
+      arr->item[i] = json_clone_within(it, &rem, &budget_hit);
     }
     else
     {
       const Json *nm = json_get(it, "name");
       if (!nm || nm->type != JSON_STRING || !nm->len)
-        return free(b.p), osmos_fail(err, "tools: each tool needs a non-empty name");
+        return json_free(arr), osmos_fail(err, "tools: each tool needs a non-empty name");
+      Json *wrap = json_new_container(JSON_OBJECT, 2, &rem, &budget_hit);
+      if (wrap)
+      {
+        wrap->key[0] = json_dup_key("type", 4, &rem, &budget_hit), wrap->klen[0] = 4;
+        wrap->item[0] = wrap->key[0] ? json_new_string("function", 8, &rem, &budget_hit) : NULL;
+        if (wrap->item[0])
+          wrap->n = 1;
+        else
+          free(wrap->key[0]), wrap->key[0] = NULL;
+        if (wrap->n == 1)
+        {
+          wrap->key[1] = json_dup_key("function", 8, &rem, &budget_hit), wrap->klen[1] = 8;
+          wrap->item[1] = wrap->key[1] ? json_clone_within(it, &rem, &budget_hit) : NULL;
+          if (wrap->item[1])
+            wrap->n = 2;
+          else
+            free(wrap->key[1]), wrap->key[1] = NULL;
+        }
+        if (wrap->n != 2)
+          json_free(wrap), wrap = NULL;
+      }
+      arr->item[i] = wrap;
     }
-    json_puts(&b, i ? ", " : "");
-    if (fn)
-      json_dump(&b, it);
-    else
-      json_puts(&b, "{\"type\": \"function\", \"function\": "), json_dump(&b, it), json_puts(&b, "}");
+    if (!arr->item[i])
+      return json_free(arr), osmos_fail(err, "tools: %s", budget_hit ? "json: past its memory budget" : "out of memory");
+    arr->n = i + 1;
   }
-  json_puts(&b, "]");
-  char jerr[OSMOS_ERR] = "";
-  Json *t = b.oom ? NULL : json_parse_within(b.p, b.n, API_TREE_MAX, NULL, jerr);
-  free(b.p);
-  if (!t)
-    return osmos_fail(err, "tools: %s", jerr[0] ? jerr : "out of memory");
-  *out = t;
+  *out = arr;
   return true;
 }
 

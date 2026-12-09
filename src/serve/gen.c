@@ -113,17 +113,37 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
     cap += *c == ',';
   if (!(g->ids = malloc((size_t)cap * sizeof *g->ids)))
     return snprintf(why, wn, "out of memory"), false;
-  for (char *c = tok;;) /* each id whole, one comma between two: none empty, none after the last */
+  for (const char *c = tok;;) /* each id whole, one comma between two: none empty, none after the last */
   {
-    char *comma = strchr(c, ',');
-    if (comma)
-      *comma = 0;
-    if (!whole(c, INT32_MAX, &v))
-      return gen_free(g), snprintf(why, wn, "a GEN's id not a whole token id (%.24s)", c), false;
-    g->ids[g->n++] = (int32_t)v;
-    if (!comma)
+    const char *s = c;
+    if (*c < '0' || *c > '9')
+    {
+      const char *comma = strchr(s, ',');
+      const int bad_len = comma && comma - s < 24 ? (int)(comma - s) : 24;
+      return gen_free(g), snprintf(why, wn, "a GEN's id not a whole token id (%.*s)", bad_len, s), false;
+    }
+    unsigned long long x = 0;
+    while (*c >= '0' && *c <= '9')
+    {
+      x = x * 10 + (unsigned long long)(*c - '0');
+      if (x > INT32_MAX)
+      {
+        const char *comma = strchr(s, ',');
+        const int bad_len = comma && comma - s < 24 ? (int)(comma - s) : 24;
+        return gen_free(g), snprintf(why, wn, "a GEN's id not a whole token id (%.*s)", bad_len, s), false;
+      }
+      c++;
+    }
+    if (*c && *c != ',')
+    {
+      const char *comma = strchr(s, ',');
+      const int bad_len = comma && comma - s < 24 ? (int)(comma - s) : 24;
+      return gen_free(g), snprintf(why, wn, "a GEN's id not a whole token id (%.*s)", bad_len, s), false;
+    }
+    g->ids[g->n++] = (int32_t)x;
+    if (!*c)
       break;
-    c = comma + 1;
+    c++;
   }
   return true;
 }
