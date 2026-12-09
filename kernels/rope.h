@@ -7,6 +7,12 @@ extern "C" {
 #include "osmos/gpu/q4x_ops.h"
 }
 
+// pair i's rotary position: the cell's (pos, a text token's) or, with a table, the token's row of it (mpos: its
+// (t, h, w), the axis rope.axis[i]'s - interleaved M-RoPE: an image's rows, the text after them)
+__device__ inline float rope_at(const Q4xRope& r, const int32_t* mpos, float pos, uint32_t i) {
+  return mpos ? (float) mpos[r.axis[i]] : pos;
+}
+
 __device__ inline void rope_cs(const Q4xRope& r, float pos, uint32_t i, float* c, float* s) {
   if (r.theta == Q4X_THETA_HF) {  // transformers': the angle pos x inv_freq; YaRN's mix of it and its 1 / factor
     const float inv = r.inv_freq[i];  // (q4x_rope's, on the host: compute_default_rope_parameters' inv_freq)

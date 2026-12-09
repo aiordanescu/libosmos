@@ -17,17 +17,23 @@ static bool copy(void *to, const void *from, uint64_t bytes)
   return hipMemcpyAsync(to, from, bytes, hipMemcpyDeviceToDevice, NULL) == hipSuccess;
 }
 
-/* the head's input rows into b.h: tokens (on the device in b.tok) and h (m.hin), n of them */
+/* the head's tokens' embeddings into m.emb: tokens on the device in b.tok, n of them */
+static bool head_emb(Q4xForward *f, uint32_t n)
+{
+  const GgufTensor *e = f->w->embed;
+  return q4x_rows(e->type, q4x_dev(f, e), e->bytes / e->dims[1], (uint32_t)f->w->geo.n_embd, f->b.tok, n, f->m.emb,
+                  NULL);
+}
+
+/* the head's input rows into b.h from m.emb (its tokens') and h (m.hin), n of them */
 static bool head_in(Q4xForward *f, uint32_t n)
 {
   const Q4xGeometry *g = &f->w->geo;
   const Q4xMtp *mtp = f->mtp;
-  const GgufTensor *e = f->w->embed;
   Q4xBuf *b = &f->b;
   Q4xMtpBuf *m = &f->m;
   const uint32_t hc = (uint32_t)g->hc, D = (uint32_t)g->n_embd;
-  return q4x_rows(e->type, q4x_dev(f, e), e->bytes / e->dims[1], D, b->tok, n, m->emb, NULL) &&
-         q4x_hc_norm(m->emb, (const float *)q4x_dev(f, mtp->enorm), n, 1, D, g->rms_eps, b->x, NULL, NULL) &&
+  return q4x_hc_norm(m->emb, (const float *)q4x_dev(f, mtp->enorm), n, 1, D, g->rms_eps, b->x, NULL, NULL) &&
          q4x_hc_norm(m->hin, (const float *)q4x_dev(f, mtp->hnorm), n, hc, D, g->rms_eps, m->hn, NULL, NULL) &&
          q4x_join(b->x, m->hn, n, hc, D, m->join, NULL) &&
          q4x_mat(f, mtp->eh_proj, D, 2 * D, m->join, 2 * D, n * hc, b->h, D, false);
@@ -99,6 +105,28 @@ static bool own_rows(Q4xForward *f, Q4xSeq *s, int32_t from)
          zero_ring(s->mixr, Q4X_IX_RING(r), z0, b);
 }
 
+/* a seed's image rows (its step's, b.vrow) over their tokens' embeddings in m.emb: the head reads an image's position as
+   the main model did (its row, not the image token's embedding) - each sequence's rows from .. to - 1 at m.emb's rows
+   from the seed's offset */
+static bool seed_rows(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, const int32_t *to, uint32_t n)
+{
+  const uint64_t D = (uint64_t)f->w->geo.n_embd;
+  uint64_t off = 0;
+  for (uint32_t i = 0; i < n; off += (uint64_t)(to[i] - from[i]), i++)
+    for (uint32_t k = 0; k < f->n_vspan; k++)
+    { /* the span's tokens' positions in this sequence (its step's tokens step_t0 .. at step_pos0 ..) */
+      const Q4xVspan *v = &f->vspan[k];
+      if (v->t < s[i]->step_t0 || v->t >= s[i]->step_t0 + s[i]->step_n)
+        continue;
+      const int64_t p0 = s[i]->step_pos0 + (int64_t)(v->t - s[i]->step_t0), p1 = p0 + v->n;
+      const int64_t a = p0 > from[i] ? p0 : from[i], b = p1 < to[i] ? p1 : to[i];
+      if (a < b && hipMemcpyAsync(f->m.emb + (off + (uint64_t)(a - from[i])) * D, f->b.vrow + (v->row + (a - p0)) * D,
+                                  (uint64_t)(b - a) * D * sizeof(float), hipMemcpyDeviceToDevice, NULL) != hipSuccess)
+        return false;
+    }
+  return true;
+}
+
 bool q4x_mtp_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, const int32_t *to, uint32_t runs,
                       char err[OSMOS_ERR])
 {
@@ -162,12 +190,14 @@ bool q4x_mtp_seed_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, cons
       ok = copy(hin, rows + (uint64_t)(at - 1) * hd, n * hd * F);
     else if (ok)
       ok = first_h(f, todo_s[i], todo_from[i], hin) && (n == 1 || copy(hin + hd, rows, (n - 1) * hd * F));
+    const int32_t *mp = todo_s[i]->step_mpos; /* its step's table (the step's cells' rows from step_pos0) */
     c[i] = (Q4xCache){f->mkc_pool, f->mvc_pool, f->mixk_pool, todo_s[i]->mixr, todo_s[i]->kv.d_pages, todo_from[i], off,
-                      n};
+                      n, mp ? mp + (uint64_t)at * MROPE_AXES : NULL};
     off += n;
   }
   ok = ok && hipMemcpyAsync(f->b.tok, f->b.pin_tok, total * 4, hipMemcpyHostToDevice, NULL) == hipSuccess &&
-       q4x_pin_sent(f) && head_in(f, (uint32_t)total) &&
+       q4x_pin_sent(f) && head_emb(f, (uint32_t)total) && seed_rows(f, todo_s, todo_from, todo_to, ntodo) &&
+       head_in(f, (uint32_t)total) &&
        q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, NULL, (uint32_t)total, false) &&
        q4x_attention_kv(f, L, c, ntodo, (uint32_t)total);
   bool pend_touched = false;
@@ -197,6 +227,41 @@ bool q4x_mtp_seed(Q4xForward *f, Q4xSeq *s, int32_t from, int32_t to, char err[O
   return q4x_mtp_seed_all(f, &s, &from, &to, 1, err);
 }
 
+/* a draft step's rotary tables (a vision build's): sequence i's draft token at cell pos[i] and its pooled block's
+   members before it - below the sequence's position its ring's, from it the text after it (drafts are text) - into
+   b.dpos, c[i].mpos its row; none (NULL) for a sequence whose cells are each at themselves */
+static bool draft_tables(Q4xForward *f, Q4xSeq *const *s, const int32_t *pos, uint32_t n, Q4xCache *c)
+{
+  if (!f->vision)
+    return true;
+  const uint32_t ratio = f->w->geo.ix_ratio > 0 ? (uint32_t)f->w->geo.ix_ratio : 1;
+  MropePos *pin = (MropePos *)f->b.pin_dpos;
+  uint64_t at = 0;
+  bool any = false;
+  if (!q4x_pin_wait(f))
+    return false;
+  for (uint32_t i = 0; i < n; i++)
+  {
+    const uint32_t back = (uint32_t)pos[i] % ratio;
+    const int32_t c0 = pos[i] - (int32_t)back, text = mrope_text(&s[i]->mring, s[i]->pos);
+    for (uint32_t k = 0; k <= back; k++)
+    {
+      const int32_t cell = c0 + (int32_t)k;
+      if (cell < s[i]->pos)
+        mrope_cells(&s[i]->mring, cell, 1, pin + at + k);
+      else
+        for (int a = 0; a < MROPE_AXES; a++)
+          pin[at + k][a] = text + (cell - s[i]->pos);
+    }
+    if (!mrope_plain(pin + at, c0, back + 1))
+      c[i].mpos = f->b.dpos + (at + back) * MROPE_AXES, any = true;
+    at += back + 1;
+  }
+  return !any || (hipMemcpyAsync(f->b.dpos, f->b.pin_dpos, at * MROPE_AXES * 4, hipMemcpyHostToDevice, NULL) ==
+                      hipSuccess &&
+                  q4x_pin_sent(f));
+}
+
 /* a draft step for n sequences, row i sequence s[i]'s at position pos[i] from token tok[i] and m.hin's row i: each
    one's greatest token and its probability; m.hin's rows then the head's own residuals (each one's next h) */
 static bool step(Q4xForward *f, Q4xSeq *const *s, const int32_t *tok, const int32_t *pos, uint32_t n, int32_t *id,
@@ -211,9 +276,9 @@ static bool step(Q4xForward *f, Q4xSeq *const *s, const int32_t *tok, const int3
   const uint32_t dv = Q4X_MTP_VOCAB < V ? Q4X_MTP_VOCAB : V; /* the draft's shortlist: the vocabulary's first rows */
   Q4xCache c[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < n; i++)
-    c[i] = (Q4xCache){f->mkc_pool, f->mvc_pool, f->mixk_pool, s[i]->mixr, s[i]->kv.d_pages, pos[i], i, 1};
+    c[i] = (Q4xCache){f->mkc_pool, f->mvc_pool, f->mixk_pool, s[i]->mixr, s[i]->kv.d_pages, pos[i], i, 1, NULL};
   const bool ok =
-      tokens_in(f, tok, n) && head_in(f, n) &&
+      tokens_in(f, tok, n) && draft_tables(f, s, pos, n, c) && head_emb(f, n) && head_in(f, n) &&
       q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, false) &&
       q4x_attention(f, L, c, n, n) && /* each block's output into b.h in the next mixer's norm launch */
       q4x_mix(f, L->hc_ffn_norm, L->hc_ffn_down, L->hc_ffn_up, L->hc_ffn_inject, n, true) &&

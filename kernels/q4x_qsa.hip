@@ -27,7 +27,7 @@ constexpr uint32_t kBlockedFrom = 32;
 
 // a block of kDim threads, x its value d: x normed (its L2 over the block) times w, then its first rope.dim rotated in
 // pairs (i, i + dim / 2) at position pos - q4x_qk's rotation (rope_cs: the running product, YaRN's where it has it)
-__device__ float norm_rope(float x, const float* w, float eps, float pos, const Q4xRope& rope) {
+__device__ float norm_rope(float x, const float* w, float eps, float pos, const int32_t* mpos, const Q4xRope& rope) {
   __shared__ float lds[kDim], y[kDim];
   const uint32_t d = threadIdx.x;
   const float r = 1.0f / sqrtf(block_sum<kDim>(x * x, lds) / (float) kDim + eps);
@@ -38,7 +38,7 @@ __device__ float norm_rope(float x, const float* w, float eps, float pos, const 
   if (d < rope.dim) {
     const uint32_t i = d % half;
     float c, s;
-    rope_cs(rope, pos, i, &c, &s);
+    rope_cs(rope, rope_at(rope, mpos, pos, i), i, &c, &s);
     const float x0 = y[i], x1 = y[i + half];
     v = d < half ? x0 * c - x1 * s : x0 * s + x1 * c;
   }
@@ -47,18 +47,19 @@ __device__ float norm_rope(float x, const float* w, float eps, float pos, const 
 
 // a block a (head, token)
 __global__ __launch_bounds__(kDim) void ix_q_kernel(const float* x, uint32_t n_tok, uint32_t heads, Q4xRope rope,
-                                                    const float* w, float eps, int32_t pos0, float* q) {
+                                                    const float* w, float eps, int32_t pos0, const int32_t* mpos,
+                                                    float* q) {
   const uint32_t h = blockIdx.x;
   for (uint32_t t = blockIdx.y; t < n_tok; t += gridDim.y) {
     const uint64_t i = ((uint64_t) t * heads + h) * kDim + threadIdx.x;
-    q[i] = norm_rope(x[i], w, eps, (float) (pos0 + (int32_t) t), rope);
+    q[i] = norm_rope(x[i], w, eps, (float) (pos0 + (int32_t) t), mpos ? mpos + (uint64_t) t * 3 : nullptr, rope);
   }
 }
 
 // a block a pooled block j: its members summed in order, times 1 / ratio, normed and rotated at its first
-__device__ inline void ix_pool_body(uint32_t j, const float* raw, int32_t pos0, uint32_t ratio, const float* ring,
-                                    uint32_t ring_rows, const Q4xRope& rope, const float* w, float eps, float* pooled,
-                                    const int32_t* bt, uint32_t bpp) {
+__device__ inline void ix_pool_body(uint32_t j, const float* raw, int32_t pos0, const int32_t* mpos, uint32_t ratio,
+                                    const float* ring, uint32_t ring_rows, const Q4xRope& rope, const float* w,
+                                    float eps, float* pooled, const int32_t* bt, uint32_t bpp) {
   const uint32_t d = threadIdx.x;
   float sum = 0.0f;
   for (uint32_t m = 0; m < ratio; m++) {
@@ -67,14 +68,16 @@ __device__ inline void ix_pool_body(uint32_t j, const float* raw, int32_t pos0, 
   }
   const float mean = sum * (1.0f / (float) ratio);
   const uint32_t pj = bt ? (uint32_t) bt[j / bpp] * bpp + (j % bpp) : j;
-  pooled[(uint64_t) pj * kDim + d] = norm_rope(mean, w, eps, (float) (ratio * j), rope);
+  const int32_t first = (int32_t) (ratio * j); /* the block's first member: its position (mpos' rows from pos0 back) */
+  pooled[(uint64_t) pj * kDim + d] =
+      norm_rope(mean, w, eps, (float) first, mpos ? mpos + (int64_t) (first - pos0) * 3 : nullptr, rope);
 }
 
-__global__ __launch_bounds__(kDim) void ix_pool_kernel(const float* raw, int32_t pos0, uint32_t ratio,
-                                                       const float* ring, uint32_t ring_rows, uint32_t j0,
-                                                       Q4xRope rope, const float* w, float eps, float* pooled,
-                                                       const int32_t* bt, uint32_t bpp) {
-  ix_pool_body(j0 + blockIdx.x, raw, pos0, ratio, ring, ring_rows, rope, w, eps, pooled, bt, bpp);
+__global__ __launch_bounds__(kDim) void ix_pool_kernel(const float* raw, int32_t pos0, const int32_t* mpos,
+                                                       uint32_t ratio, const float* ring, uint32_t ring_rows,
+                                                       uint32_t j0, Q4xRope rope, const float* w, float eps,
+                                                       float* pooled, const int32_t* bt, uint32_t bpp) {
+  ix_pool_body(j0 + blockIdx.x, raw, pos0, mpos, ratio, ring, ring_rows, rope, w, eps, pooled, bt, bpp);
 }
 
 // a block a step's token t0 + blockIdx.x: its raw key into the ring
@@ -112,7 +115,8 @@ __global__ __launch_bounds__(kDim) void ix_q_runs_kernel(IxQBatch<N> b, uint32_t
   const uint32_t h = blockIdx.x;
   for (uint32_t t = blockIdx.y; t < run.n_tok; t += gridDim.y) {
     const uint64_t i = ((uint64_t) t * heads + h) * kDim + threadIdx.x;
-    run.q[i] = norm_rope(run.x[i], w, eps, (float) (run.pos0 + (int32_t) t), rope);
+    run.q[i] = norm_rope(run.x[i], w, eps, (float) (run.pos0 + (int32_t) t),
+                         run.mpos ? run.mpos + (uint64_t) t * 3 : nullptr, rope);
   }
 }
 
@@ -124,7 +128,8 @@ __global__ __launch_bounds__(kDim) void ix_pool_runs_kernel(IxPoolBatch<N> b, ui
   const uint32_t j = j0 + blockIdx.x;
   if (j >= j1) return;
   const uint32_t bpp = run.page_size ? run.page_size / ratio : 0;
-  ix_pool_body(j, run.raw, run.pos0, ratio, run.ring, ring_rows, rope, w, eps, run.pooled, run.block_table, bpp);
+  ix_pool_body(j, run.raw, run.pos0, run.mpos, ratio, run.ring, ring_rows, rope, w, eps, run.pooled, run.block_table,
+               bpp);
 }
 
 template <uint32_t N>
@@ -486,8 +491,8 @@ static bool ix_pool_one(const Q4xIxPoolRun& r, uint32_t ratio, uint32_t ring_row
   const uint32_t j0 = (uint32_t) r.pos0 / ratio, j1 = ((uint32_t) r.pos0 + r.n_tok) / ratio;
   const uint32_t bpp = r.page_size ? r.page_size / ratio : 0;
   if (j1 > j0) {
-    ix_pool_kernel<<<j1 - j0, kDim, 0, st(stream)>>>(r.raw, r.pos0, ratio, r.ring, ring_rows, j0, *rope, norm, eps,
-                                                     r.pooled, r.block_table, bpp);
+    ix_pool_kernel<<<j1 - j0, kDim, 0, st(stream)>>>(r.raw, r.pos0, r.mpos, ratio, r.ring, ring_rows, j0, *rope, norm,
+                                                     eps, r.pooled, r.block_table, bpp);
     if (!ok()) return false;
   }
   const uint32_t t0 = r.n_tok > ring_rows ? r.n_tok - ring_rows : 0;
@@ -547,11 +552,17 @@ static bool ix_pick_one(const Q4xIxPickRun& r, uint32_t heads, uint32_t ratio, u
   return true;
 }
 
+static bool ix_q_one(const float* x, uint32_t n_tok, uint32_t heads, const Q4xRope* rope, const float* norm, float eps,
+                     int32_t pos0, const int32_t* mpos, float* q, void* stream) {
+  if (!x || !norm || !q || !n_tok || !heads || !rope_ok(rope) || pos0 < 0) return false;
+  ix_q_kernel<<<dim3(heads, launches::grid_y(n_tok)), kDim, 0, st(stream)>>>(x, n_tok, heads, *rope, norm, eps, pos0,
+                                                                            mpos, q);
+  return ok();
+}
+
 extern "C" bool q4x_ix_q(const float* x, uint32_t n_tok, uint32_t heads, const Q4xRope* rope, const float* norm,
                          float eps, int32_t pos0, float* q, void* stream) {
-  if (!x || !norm || !q || !n_tok || !heads || !rope_ok(rope) || pos0 < 0) return false;
-  ix_q_kernel<<<dim3(heads, launches::grid_y(n_tok)), kDim, 0, st(stream)>>>(x, n_tok, heads, *rope, norm, eps, pos0, q);
-  return ok();
+  return ix_q_one(x, n_tok, heads, rope, norm, eps, pos0, nullptr, q, stream);
 }
 
 extern "C" bool q4x_ix_q_runs(const Q4xIxQRun* runs, uint32_t n_runs, uint32_t heads, const Q4xRope* rope,
@@ -560,12 +571,12 @@ extern "C" bool q4x_ix_q_runs(const Q4xIxQRun* runs, uint32_t n_runs, uint32_t h
   for (uint32_t i = 0; i < n_runs; i++)
     if (!runs[i].x || !runs[i].q || !runs[i].n_tok || runs[i].pos0 < 0) return false;
   if (n_runs == 1)
-    return q4x_ix_q(runs[0].x, runs[0].n_tok, heads, rope, norm, eps, runs[0].pos0, runs[0].q, stream);
+    return ix_q_one(runs[0].x, runs[0].n_tok, heads, rope, norm, eps, runs[0].pos0, runs[0].mpos, runs[0].q, stream);
   const hipStream_t s = st(stream);
   for (uint32_t r0 = 0; r0 < n_runs; r0 += Q4X_IX_RUNS_MAX) {
     const uint32_t m = n_runs - r0 < Q4X_IX_RUNS_MAX ? n_runs - r0 : Q4X_IX_RUNS_MAX;
-    const bool ok_l = m == 1   ? q4x_ix_q(runs[r0].x, runs[r0].n_tok, heads, rope, norm, eps, runs[r0].pos0,
-                                          runs[r0].q, stream)
+    const bool ok_l = m == 1   ? ix_q_one(runs[r0].x, runs[r0].n_tok, heads, rope, norm, eps, runs[r0].pos0,
+                                          runs[r0].mpos, runs[r0].q, stream)
                       : m <= 8 ? launch_ix_q_n<8>(runs + r0, m, heads, *rope, norm, eps, s)
                                : launch_ix_q_n<Q4X_IX_RUNS_MAX>(runs + r0, m, heads, *rope, norm, eps, s);
     if (!ok_l) return false;

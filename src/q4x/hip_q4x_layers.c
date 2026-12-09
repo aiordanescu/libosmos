@@ -310,7 +310,7 @@ static bool runs_ix_keys(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
   for (uint32_t i = 0; i < runs; i++)
     pr[i] = (Q4xIxPoolRun){.raw = b->ikr + (uint64_t)c[i].t0 * Q4X_IX_DIM, .ring = c[i].ixr, .pooled = c[i].ixk,
                            .n_tok = c[i].n, .pos0 = c[i].pos, .block_table = c[i].block_table,
-                           .page_size = KV_PAGE_TOKENS};
+                           .page_size = KV_PAGE_TOKENS, .mpos = c[i].mpos};
   return (proj_done || q4x_mat(f, L->ix_k, Q4X_IX_DIM, D, b->mixed, D, n, b->ikr, Q4X_IX_DIM, ready)) &&
          q4x_ix_pool_runs(pr, runs, ratio, Q4X_IX_RING(ratio), &f->rope, q4x_fv(f, L->ix_k_norm), g->rms_eps, f->st);
 }
@@ -329,7 +329,7 @@ static bool runs_ix_pick(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
   for (uint32_t i = 0; i < runs; i++)
   {
     const uint64_t t0 = c[i].t0;
-    qr[i] = (Q4xIxQRun){b->iqr + t0 * ixq, b->iq + t0 * ixq, c[i].n, c[i].pos};
+    qr[i] = (Q4xIxQRun){b->iqr + t0 * ixq, b->iq + t0 * ixq, c[i].n, c[i].pos, c[i].mpos};
     pkr[i] = (Q4xIxPickRun){.q = b->iq + t0 * ixq, .pooled = c[i].ixk, .sel = b->sel + t0 * blocks,
                             .npick = b->npick + t0, .n_tok = c[i].n, .pos0 = c[i].pos,
                             .block_table = c[i].block_table, .page_size = KV_PAGE_TOKENS};
@@ -353,7 +353,7 @@ static bool runs_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_
   {
     const uint64_t t0 = c[i].t0;
     qr[i] = (Q4xQkRun){b->qf + t0 * 2 * q, b->kr + t0 * kv, b->q + t0 * q, b->gt + t0 * q, b->kq + t0 * kv, c[i].n,
-                       c[i].pos};
+                       c[i].pos, c[i].mpos};
     pr[i] = (Q4xKvPutRun){.k = b->kq + t0 * kv, .v = b->vr + t0 * kv, .kc = c[i].kc, .vc = c[i].vc, .n_tok = c[i].n,
                           .pos0 = c[i].pos, .block_table = c[i].block_table, .page_size = KV_PAGE_TOKENS};
   }
@@ -393,6 +393,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
     c_sp.t0 = 0;
     c_sp.n = c[0].n - split_dense;
     c_sp.pos = c[0].pos + (int32_t)split_dense;
+    c_sp.mpos = c[0].mpos ? c[0].mpos + (uint64_t)split_dense * MROPE_AXES : NULL;
     pick_c = &c_sp, pick_runs = 1, pick_n = c_sp.n, pick_mixed = b->mixed + ((uint64_t)c[0].t0 + split_dense) * D;
   }
   /* the indexer (its keys and picks from b.mixed, read by the attention alone): a small step's on s2 beside q, k, v and

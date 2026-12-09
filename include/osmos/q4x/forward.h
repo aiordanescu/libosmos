@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "osmos/gpu/kept.h"
+#include "osmos/model/mrope.h"
 #include "osmos/model/state_io.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/probe.h"
@@ -59,7 +60,17 @@ typedef struct Q4xOptions
   bool no_draft_depth; /* the MTP head's drafts a round under the floors alone, not by their cost (Q4X_MTP_DEPTH) */
   uint64_t kv_bytes;  /* or the pool's bytes at most (0: kv_tokens): its whole pages, a page every attention slot's */
   RecurOptions recur; /* a recurrent-depth ("looped") adapter (osmos/recur/recur.h): its path and passes - {0}: none */
+  bool vision; /* steps take image rows (q4x_step_spans): their rotary tables' and rows' buffers made with it */
 } Q4xOptions;
+
+/* a step's image rows (osmos/run/engine.h's OsmosSpan): the step's tokens t .. t + n - 1 take rows [n][n_embd] F32
+   (an image's from its row `from`) in place of their embeddings, at their grid's rotary positions (mrope_run) */
+typedef struct Q4xSpan
+{
+  uint32_t t, n, from;
+  MropeGrid grid;
+  const float *rows;
+} Q4xSpan;
 
 Q4xForward *q4x_forward_create(const Q4xWeights *w, const Q4xMtp *mtp, uint32_t max_ctx, uint32_t max_tokens,
                                char err[OSMOS_ERR]);
@@ -105,6 +116,10 @@ bool q4x_forward_int8(const Q4xForward *f);
 bool q4x_forward_split(const Q4xForward *f);
 bool q4x_step(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
               uint32_t row0, char err[OSMOS_ERR]);
+bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
+                    uint32_t row0, const Q4xSpan *spans, uint32_t n_spans, char err[OSMOS_ERR]);
+bool q4x_vision(const Q4xGeometry *g, uint8_t *axis);
+void q4x_seq_positions(const Q4xSeq *s, int32_t c0, uint32_t n, MropePos *out);
 bool q4x_batch(Q4xForward *f, Q4xSeq *s, const int32_t *tokens, uint32_t n, uint32_t row0, char err[OSMOS_ERR]);
 const float *q4x_logits(const Q4xForward *f);
 bool q4x_kept(const Q4xForward *f, uint32_t row);
@@ -210,6 +225,22 @@ q4x_step
   false after its work began (a GPU call failed, an activation past f16's range): its sequences' DeltaNet and n-gram
   rings part written, so each is refused from then on - every step, rollback, save and draft - until a state is
   loaded into it (or another sequence is made), never read on from a half-written state.
+
+q4x_step_spans
+  q4x_step with image rows (a forward made with vision): each span's tokens take its rows at the embedding, their n-gram
+  rows the model's image token's (ple.image_token_id, else its EOS: llama.cpp's for an embedding's), and every token of
+  a run whose positions are not text's alone (an image in it or before it) is rotated at its (t, h, w) - interleaved
+  M-RoPE on the attention's q and k, the QSA indexer's q and its pooled keys (a block's at its first member's). a
+  sequence's last cells' positions are its state's (Q4xSeq.mring: saved, loaded, marked, rolled back with it), and the
+  MTP head's seed reads the step's rows and positions back. no span: q4x_step, the same bits (no table: each token at
+  its cell). refused before any work: spans without vision, a span past its run, its positions refused (mrope_run).
+
+q4x_vision
+  whether the model takes image rows: its rotation's sections all interleaved M-RoPE's t, h and w (mrope_imrope: axis,
+  rope_dim / 2 of them or NULL, each pair's), its QSA block within a position ring's reach (mrope_fits).
+
+q4x_seq_positions
+  cells c0 .. c0 + n - 1's rotary positions (each within the last MROPE_RING below the position): a test's window.
 
 q4x_batch
   q4x_step of one sequence: n tokens (1 .. max_tokens) of it at its next positions; the logits of every one of them

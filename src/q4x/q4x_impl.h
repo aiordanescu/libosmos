@@ -18,6 +18,7 @@
 #include "osmos/model/moe_route.h"
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/model/mrope.h"
 #include "osmos/q4x/recur.h"
 #include "osmos/recur/recur.h"
 
@@ -55,6 +56,12 @@ typedef struct Q4xBuf
   int32_t *pin_rows, *pin_tok, *pin_overflow;                         /* their pinned host copies */
   float *logits;
   int32_t *slot; /* host, [max_tokens]: a row's logits slot (its own row), or -1 - its last step's (osmos/gpu/kept.h) */
+  /* a vision build's (Q4xOptions' vision; NULL without): a step's rotary tables, each run's cells from its first
+     pooled block's first member (Q4X_POS_ROWS rows of (t, h, w)) and their pinned copy; a draft step's alike
+     (Q4X_MAX_RUNS runs, a block's members each); the step's image rows ([max_tokens][n_embd], at the step's token
+     rows: the MTP head's seed reads them back) */
+  int32_t *mpos, *pin_mpos, *dpos, *pin_dpos;
+  float *vrow;
 } Q4xBuf; /* its buffers the forward's record's: never freed as an array of its first pointers */
 
 /* the MTP head's buffers (with a head): a step's hidden rows, a draft's inputs and logits */
@@ -77,6 +84,14 @@ typedef struct Q4xMtpBuf
 typedef DfBuf Q4xDfBuf; /* the drafter's buffers: the DFlash2 core's (dflash_core.h) */
 
 #define Q4X_SIDE_STEP 64 /* a step this small or smaller: the second stream (decode, multi-lane verify) */
+/* a step's rotary table's rows: its tokens and each run's members of its first pooled block before its position */
+#define Q4X_POS_ROWS(f) ((uint64_t)(f)->max_tokens + (uint64_t)Q4X_MAX_RUNS * (uint32_t)(f)->w->geo.ix_ratio)
+
+/* a step's image rows (a vision build's): its tokens t .. t + n - 1, b.vrow's rows from row */
+typedef struct Q4xVspan
+{
+  uint32_t t, n, row;
+} Q4xVspan;
 #define Q4X_ROW_BUFS 96 /* b's buffers at most (hip_q4x_make.c's table) */
 #define Q4X_ROW_THREADS 64 /* stream_ngram's readers */
 
@@ -166,6 +181,13 @@ struct Q4xForward
   uint32_t ple_n;
   hipEvent_t ple_copied;
   uint32_t side_spin; /* q4x_forward_side_spin: a delay before the shared expert, on s2 (0: none) */
+  /* a vision build (Q4xOptions' vision): the last step's image rows in b.vrow (n_vspan of them, Q4X_MAX_RUNS at
+     most a run: a seed's from them) */
+  bool vision;
+  Q4xVspan *vspan;
+  uint32_t n_vspan;
+  int32_t *vtok;    /* host [max_tokens]: a step's tokens as its n-gram layer reads them (an image row's the image token) */
+  MropeSpan *mspan; /* host [max_tokens]: a run's spans as mrope_run reads them */
   /* a step past MM_MAX_TOKENS (hip_q4x_step.c): b's buffers a token a row (each one's field and row bytes), moved to a
      sub-batch's rows; and its runs' sequences at a sub-batch's start (their rings' cur and positions moved on) */
   struct
@@ -203,6 +225,8 @@ struct Q4xSeq
   Q4xForward *f;
   int32_t pos;
   int32_t prompt_end; /* q4x_seq_prompt's: no logits for its tokens before prompt_end - 1 (0: none) */
+  MropeRing mring; /* its last cells' rotary positions (osmos/model/mrope.h: text's (c, c, c) while no image came) */
+  const int32_t *step_mpos; /* its last step's table at cell step_pos0 (b.mpos), or NULL: text's (the seed's) */
   float *ssm[Q4X_MAX_STATES], *conv[Q4X_MAX_STATES]; /* a DeltaNet slot's S and conv history, Q4X_SLOTS each */
   float *ixr[Q4X_MAX_STATES];                        /* an attention slot's raw indexer keys' O(1) ring */
   KvSeqPages kv;                                     /* shared KV pool page table (target QSA + MTP head) */
@@ -302,6 +326,7 @@ typedef struct Q4xRun
 {
   Q4xSeq *s;
   uint32_t t0, n;
+  const int32_t *mpos; /* its rotary table at its first token's cell (q4x_ops.h's), or NULL: text's */
 } Q4xRun;
 typedef struct Q4xCache
 {
@@ -310,6 +335,7 @@ typedef struct Q4xCache
   const int32_t *block_table; /* sequence's device physical page table */
   int32_t pos;
   uint32_t t0, n;
+  const int32_t *mpos; /* its run's (Q4xRun's) */
 } Q4xCache;
 /* the blocks with a sequence's own: the step's n tokens through the weights at once, each run's through its own */
 bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot, uint32_t n);

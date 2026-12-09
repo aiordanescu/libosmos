@@ -32,6 +32,7 @@ struct Pack {
   bool need_drafter;    // skip if drafter is absent (avoids duplicating the base pack without it)
   const char* recur;    // under $HOME: a looped adapter run at T = 2 (skipped when absent), or NULL
   bool prompt_split;    // the adapter's Prompt-Split on (Loop4-HC's)
+  bool vision;          // a build that takes image rows (OsmosOptions' vision): its tables and rows' buffers counted
 };
 
 static const Pack kPacks[] = {
@@ -51,6 +52,8 @@ static const Pack kPacks[] = {
     {"qwen38-ud-iq3_xxs-recur", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
      nullptr, "/Models/osmos/qwen38-ud-iq3_xxs/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", true, false,
      "/osmos-recur-adapters/qwen38/titus/ckpt_final.safetensors"},
+    {"qwen38-ud-iq3_xxs-vision", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+     nullptr, nullptr, true, false, nullptr, false, true},
     {"hy4-flash", "/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf", nullptr,
      "/Models/osmos/hy4-flash/model-00148-of-00148.safetensors", true},
     {"osmos-evo", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf", nullptr, nullptr,
@@ -131,6 +134,7 @@ static bool one(const Pack& p) {
   if (p.drafter && !access(drafter.c_str(), R_OK)) o.drafter = drafter.c_str();
   if (p.smallest) o.budget = 1;
   if (p.recur) o.recur = recur.c_str(), o.recur_passes = 2, o.recur_prompt_split = p.prompt_split;
+  o.vision = p.vision;
   Osmos* e = nullptr;
   if (!std::strcmp(osmos_facts(m).family, "deepseek41")) {
     // DeepSeek's budget its resident experts' alone (phase 4's one meaning): sized as its engine test sizes it
@@ -157,6 +161,14 @@ static bool one(const Pack& p) {
   CHECK(oseq_prompt(s[0], kN));
   CHECK(osmos_batch(e, ss, t.data(), kN, err));
   same(p.name, "a prompt read", e, opened);
+  if (p.vision) {  // an image's rows read (2 x 2 of them, zeros): the step's tables and rows the build's own
+    const uint32_t embd = osmos_facts(m).embd;
+    std::vector<float> rows(4ull * embd, 0.0f);
+    const OsmosImage im = {1, 2, 2, 4, embd, rows.data()};
+    const OsmosSpan sp = {1, 4, 0, &im};
+    CHECK(osmos_read_spans(e, ss, t.data(), 6, &sp, 1, err));
+    same(p.name, "an image read", e, opened);
+  }
   if (osmos_block(e)) {  // a drafted round: the seed and a draft
     int32_t y = 0;
     CHECK(osmos_greedy(e, kN - 1, 1, &y, err));
