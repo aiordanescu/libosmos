@@ -1942,6 +1942,8 @@ class QwenVision(Served, unittest.TestCase):
         self.refused([image_part(data_url(b"GIF89a" + b"\0" * 20, "image/gif"))], "image/png or image/jpeg")
         self.refused([image_part(data_url(b"GIF89a" + b"\0" * 20))], "not the png")
         self.refused([image_part(data_url(jpeg(8, 8)))], "not the png")
+        self.refused([image_part(data_url(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 12) + b"IHDR" + b"\0" * 16))],
+                     "not the png")
         self.refused([image_part(data_url(png(9000, 8000)))], "past 67108864")
         self.refused([image_part(data_url(png(0, 8)))], "no pixels")
         self.refused([image_part(data_url(png(8, 8, b"x" * 5000)))], "past 4096 bytes")
@@ -1949,6 +1951,27 @@ class QwenVision(Served, unittest.TestCase):
         self.refused([image_part(ok)], "in a assistant message", role="assistant")
         self.refused([{"type": "text", "text": "sys"}, image_part(ok)], "in a system message", role="system")
         self.refused([image_part(ok)] * 70, "more than 64 images")
+
+    def test_duplicate_image_deduped(self):
+        self.ready()
+        self.reply("hm\n</think>\n\nSame." + IM_END)
+        b = png(48, 32)
+        h = fnv64(b)
+        before_imgs = sum(1 for l in self.log() if l.startswith("IMG "))
+        r = self.post({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "compare "}, image_part(data_url(b)),
+            {"type": "text", "text": " and "}, image_part(data_url(b))]}]})
+        self.assertEqual(r.status, 200, r.read())
+        r.read()
+        log = self.log()
+        sent = [l for l in log if l.startswith("IMG ")]
+        self.assertEqual(len(sent) - before_imgs, 1)  # identical bytes sent via IMG once
+        gen = self.gens()[-1].split()
+        img = [x for x in gen if x.startswith("img=")][0][4:].split(",")
+        self.assertEqual([x.split(":")[1] for x in img], [h, h])
+        toks = [int(x) for x in gen[-1].split(",")]
+        pad = int(ids("<|image_pad|>", QWEN))
+        self.assertEqual(toks.count(pad), 8)  # 4 + 4
 
     def test_engine_refuses_the_image(self):
         self.ready()

@@ -459,7 +459,7 @@ int main(int argc, char **argv)
   osmos_clear(err);
   char *args[CONFIG_ARGS_MAX]; /* osmos-serve's rule: no end before an answer past the dialect's think_end */
   if (!config_argv(&c, engine_arg ? engine_arg : engine, api.eos, api.d->answer_after, args, err))
-    return tokenizer_destroy(api.tok), die(err);
+    return api_vision_cleanup(&api.vision), tokenizer_destroy(api.tok), die(err);
   const int max_conns = c.parallel > 1 ? (int)c.parallel + 16 : API_CONNS;
   const int lfd = listen_on(host, port, max_conns);
   loopback = !strncmp(host, "127.", 4), port_bound = port;
@@ -471,11 +471,11 @@ int main(int argc, char **argv)
                               : errno == EACCES   ? "port %d on %s: not permitted (a port under 1024 needs root)"
                                                   : "could not listen on port %d on %s (--host an IPv4 address, --port)",
              port, host);
-    return tokenizer_destroy(api.tok), die(why);
+    return api_vision_cleanup(&api.vision), tokenizer_destroy(api.tok), die(why);
   }
   osmos_clear(err);
   if (!engine_start(&api.engine, args, c.drafter[0] != 0, err))
-    return close(lfd), tokenizer_destroy(api.tok), die(err);
+    return close(lfd), api_vision_cleanup(&api.vision), tokenizer_destroy(api.tok), die(err);
   fprintf(stderr, "osmos-api: %s on %s:%d (the engine loading)\n", api.model, host, port);
   struct sigaction sa = {.sa_handler = on_stop}; /* no SA_RESTART: poll wakes */
   sigemptyset(&sa.sa_mask);
@@ -491,6 +491,7 @@ int main(int argc, char **argv)
       if (drain_conns(2))
       {
         engine_destroy(&api.engine);
+        api_vision_cleanup(&api.vision);
         tokenizer_destroy(api.tok), api.tok = NULL;
         pthread_mutex_destroy(&api.seen_mu);
         pthread_cond_destroy(&conns_cv);
@@ -539,6 +540,7 @@ int main(int argc, char **argv)
       if (drain_conns(2))
       {
         engine_destroy(&api.engine);
+        api_vision_cleanup(&api.vision);
         tokenizer_destroy(api.tok), api.tok = NULL;
         pthread_mutex_destroy(&api.seen_mu);
         pthread_cond_destroy(&conns_cv);

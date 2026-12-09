@@ -48,6 +48,7 @@ typedef struct ApiImages
 bool api_images_read(const ApiVision *cfg, const Json *messages, ApiImages *out, char err[OSMOS_ERR]);
 void api_images_free(ApiImages *im);
 bool api_image_file(const ApiVision *cfg, const ApiImage *im, char path[PATH_MAX], char err[OSMOS_ERR]);
+void api_vision_cleanup(ApiVision *cfg);
 
 /*
 api_images_read

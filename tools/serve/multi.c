@@ -467,10 +467,11 @@ static void on_line(void *scope)
   else if (!strcmp(line, "QUIT"))
   {
     stop(m, true, 0, true);
+    images_drop_all(&m->sv->img);
     engine_stop(m->evt);
   }
   else if (!strcmp(line, "STOP"))
-    stop(m, true, 0, m->framed);
+    stop(m, true, 0, m->framed), images_drop_all(&m->sv->img);
   else if (!strncmp(line, "STOP ", 5))
   {
     long long rid = 0;
@@ -797,7 +798,8 @@ int serve_multi(Server *sv, Conv *lanes, int n, bool framed)
   }
   for (int i = 0; i < n; i++)
     m.lane[i].c = lanes[i];
-  sv->img.cap_max = (uint32_t)n * GEN_IMAGES_MAX; /* a request's images, every lane's */
+  /* room for every lane plus osmos-api's queued connections (parallel + 16) staging images before GEN */
+  sv->img.cap_max = ((uint32_t)n + 16u) * GEN_IMAGES_MAX;
   if (framed)
     out("READY %u stop multi=%d\n", sv->max_ctx, n);
   else

@@ -149,3 +149,10 @@ void images_drop(Images *s, long long rid)
     if (s->v[i].rid == rid)
       drop_at(s, i--);
 }
+
+void images_drop_all(Images *s)
+{
+  for (uint32_t i = 0; i < s->n; i++)
+    free(s->v[i].rows);
+  s->n = 0;
+}

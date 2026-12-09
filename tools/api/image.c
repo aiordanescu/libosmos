@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #include "image.h"
 
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -76,7 +78,7 @@ static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t
 static const char *format_of(const uint8_t *b, size_t n, uint32_t *w, uint32_t *h)
 {
   static const uint8_t png[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
-  if (n >= 24 && !memcmp(b, png, 8) && !memcmp(b + 12, "IHDR", 4))
+  if (n >= 24 && !memcmp(b, png, 8) && be32(b + 8) == 13 && !memcmp(b + 12, "IHDR", 4))
     return *w = be32(b + 16), *h = be32(b + 20), "png";
   if (n < 4 || b[0] != 0xff || b[1] != 0xd8)
     return NULL;
@@ -182,16 +184,41 @@ bool api_image_file(const ApiVision *cfg, const ApiImage *im, char path[PATH_MAX
 {
   if (snprintf(path, PATH_MAX, "%s/%016llx-XXXXXX", cfg->dir, (unsigned long long)im->hash) >= PATH_MAX)
     return osmos_fail(err, "the images' directory's path too long");
-  const int fd = mkstemp(path);
+  const int fd = mkostemp(path, O_CLOEXEC);
   if (fd < 0)
     return osmos_fail(err, "an image's file not made (the images' directory)");
   size_t at = 0;
   while (at < im->n)
   {
     const ssize_t k = write(fd, im->bytes + at, im->n - at);
+    if (k < 0 && errno == EINTR)
+      continue;
     if (k <= 0)
       return close(fd), unlink(path), osmos_fail(err, "an image's file not written");
     at += (size_t)k;
   }
   return close(fd) == 0 || (unlink(path), osmos_fail(err, "an image's file not written"));
+}
+
+/* remove the private image staging directory (and any leftover files) on shutdown / startup failure (SCOPE.md) */
+void api_vision_cleanup(ApiVision *cfg)
+{
+  if (!cfg || !cfg->dir[0])
+    return;
+  DIR *d = opendir(cfg->dir);
+  if (d)
+  {
+    struct dirent *e;
+    while ((e = readdir(d)))
+    {
+      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+        continue;
+      char p[PATH_MAX];
+      if (snprintf(p, sizeof p, "%s/%s", cfg->dir, e->d_name) < (int)sizeof p)
+        (void)unlink(p);
+    }
+    closedir(d);
+  }
+  (void)rmdir(cfg->dir);
+  cfg->dir[0] = 0;
 }

@@ -55,6 +55,7 @@ bool images_give(Images *s, long long rid, uint64_t hash, const char *path, uint
                  char err[OSMOS_ERR]);
 bool images_take(Images *s, long long rid, Gen *g, char err[OSMOS_ERR]);
 void images_drop(Images *s, long long rid);
+void images_drop_all(Images *s);
 void images_destroy(Images *s);
 
 typedef struct Server

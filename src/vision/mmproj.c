@@ -47,6 +47,8 @@ static bool shape(GgufMeta *m, MmprojShape *s)
       if (deep[i])
         return meta_fail(m, "clip.vision.is_deepstack_layers", "a deepstack layer: not supported");
   }
+  if (!isfinite(s->eps))
+    return meta_fail(m, "clip.vision.attention.layer_norm_epsilon", "not finite");
   for (int c = 0; c < 3; c++)
     if (!(s->std[c] > 0))
       return meta_fail(m, "clip.vision.image_std", "not positive");
@@ -100,7 +102,7 @@ static bool tensors(Claim *c)
   if (!pos || pos->n_dims != 2)
     return osmos_fail(c->err, "v.position_embd.weight: %s", pos ? "of another number of dims" : "missing");
   const uint32_t side = (uint32_t)sqrt((double)pos->dims[1]);
-  if (!side || (uint64_t)side * side != pos->dims[1])
+  if (!side || side > 1024 || (uint64_t)side * side != pos->dims[1])
     return osmos_fail(c->err, "v.position_embd.weight: %llu rows, not a square grid", (unsigned long long)pos->dims[1]);
   s->pos_side = side;
   const uint64_t pd[4] = {s->patch, s->patch, 3, s->n_embd};
@@ -108,8 +110,8 @@ static bool tensors(Claim *c)
   if (!(m->patch_w0 = gguf_claim_tensor(m->g, c->taken, "v.patch_embd.weight", pd, 4, 0, F32_ONLY, c->err)) ||
       !(m->patch_w1 = gguf_claim_tensor(m->g, c->taken, "v.patch_embd.weight.1", pd, 4, 0, F32_ONLY, c->err)) ||
       !(m->patch_b = vec(c, "v.patch_embd.bias", s->n_embd)) ||
-      !(m->pos = gguf_claim_tensor(m->g, c->taken, "v.position_embd.weight", (uint64_t[]){s->n_embd, side * side}, 2, 0,
-                                   F32_ONLY, c->err)))
+      !(m->pos = gguf_claim_tensor(m->g, c->taken, "v.position_embd.weight",
+                                   (uint64_t[]){s->n_embd, (uint64_t)side * side}, 2, 0, F32_ONLY, c->err)))
     return false;
   for (uint32_t i = 0; i < s->n_layer; i++)
     if (!layer(c, i))

@@ -350,20 +350,39 @@ static int32_t *with_images(Api *a, int32_t *ids, size_t *n, unsigned *mark, Api
     return free(ids), NULL;
   for (size_t k = 0; k < im->n; k++)
   {
-    char path[PATH_MAX];
+    size_t dup = k;
+    for (size_t j = 0; j < k; j++)
+      if (im->v[j].hash == im->v[k].hash && im->v[j].n == im->v[k].n &&
+          !memcmp(im->v[j].bytes, im->v[k].bytes, im->v[k].n))
+      {
+        dup = j;
+        break;
+      }
     unsigned grid[3];
-    if (!api_image_file(&a->vision, &im->v[k], path, err))
-      return free(ids), NULL;
-    const bool ok = engine_image(&a->engine, *run, im->v[k].hash, path, grid, err);
-    unlink(path);
-    if (!ok)
-      return *refused = true, free(ids), NULL;
+    if (dup < k)
+      grid[0] = im->v[dup].t, grid[1] = im->v[dup].h, grid[2] = im->v[dup].w;
+    else
+    {
+      char path[PATH_MAX];
+      if (!api_image_file(&a->vision, &im->v[k], path, err))
+        return free(ids), NULL;
+      const bool ok = engine_image(&a->engine, *run, im->v[k].hash, path, grid, err);
+      unlink(path);
+      if (!ok)
+      {
+        if (engine_ready(&a->engine, NULL) && strcmp(err, "out of memory"))
+          *refused = true;
+        return free(ids), NULL;
+      }
+    }
     im->v[k].t = grid[0], im->v[k].h = grid[1], im->v[k].w = grid[2];
     const uint64_t r = (uint64_t)grid[0] * grid[1] * grid[2];
-    if (!r || r > UINT32_MAX)
+    if (!r || r > UINT32_MAX || rows > (size_t)UINT32_MAX - (size_t)r)
       return *refused = true, free(ids), osmos_fail(err, "an image's grid from the engine has no rows"), NULL;
     rows += (size_t)r;
   }
+  if (*n - pads > (size_t)UINT32_MAX - rows)
+    return *refused = true, free(ids), osmos_fail(err, "the prompt with images exceeds maximum length"), NULL;
   int32_t *out = malloc((*n - pads + rows) * sizeof *out);
   *at = calloc(im->n, sizeof **at);
   if (!out || !*at)
