@@ -9582,5 +9582,31 @@ most). attention and matmuls take about equal parts at 1,024 tokens (~9 TFLOP a 
 the ledger holds 1.17 GB at the 1,024-token cap, 1.98 GB at 4,096 (`test_vision_gpu`: every byte HIP gave the encoder
 in the ledger, all of it back at destroy).
 
-**not here**: video (t > 1), deepstack projectors, the request path (PR 1), the encoder on CUDA (its softmax rows are
-RDNA's WMMA layout: kept out of cuda.mk), a pack laying the mmproj out (pinned in packs.json, its use with PR 1).
+**not here**: video (t > 1), deepstack projectors, the encoder on CUDA (its softmax rows are RDNA's WMMA layout: kept
+out of cuda.mk). the request path and the packs' projectors: below, "image input wired".
+
+### unreleased: image input wired - the native encoder as osmos-serve's image source (2026-12-08)
+
+PR 2 stacked on PR 1: the encoder above is the `ImageSource` PR 1 left as its seam (`tools/serve/images.c`), so an
+`image_url` in a chat request goes bytes -> `src/vision` on the GPU -> rows -> q4x at the pads, in one server.
+
+- **osmos-serve `--vision <mmproj>` (`tools/serve/vision.c`):** the projector read once at the start, before the
+  engine's build, in a ledger of its own - the build's sizing (`--budget auto`, `--fill`) then reads the room the
+  encoder left, and its every byte is counted and given back at the end. `--vision-tokens N` (64 .. 16,384, 1,024 by
+  default: Talus's, ~0.4 s an image) is smart_resize's `max_pixels` in merged rows; a larger image is resized down to
+  it, as Qwen's processor does. the projector's width must be the model's (`OsmosFacts.embd`), or the start is refused
+  (another model's mmproj). an IMG's file is read whole and its bytes' FNV-1a must be the hash it is named by, or the
+  IMG is refused: the hash keys the rows in every prefix and slot, so it is never taken on trust. an encode allocates
+  nothing on the GPU and runs on the engine's thread between steps, on its own stream. `--vision-rows` stays, the
+  oracle's (mtmd's rows kept by hash); the two are one image source or the other.
+- **osmos-api:** osmos.json `"vision": {"mmproj": <path>, "tokens": N, ...}` beside PR 1's caps; `rows` the
+  alternative, one of the two. `GET /v1/models` with vision on says so: `architecture.input_modalities`
+  (`["text", "image"]`, OpenRouter's field) and `osmos.vision` (`max_images`, `max_pixels`, `tokens`); a text-only
+  server's entry is as before.
+- **the installer:** `--vision` lays the pack's projector out beside its shards and names it in osmos.json
+  (`vision.mmproj`); `packs.json`'s `mmproj` on the four Qwen packs (Qwen4-35B-A3B q4 and fp8, Qwen3.8-Flash-Next
+  iq3_xxs and q4_k_xl), the pins PR 2 added. a pack without one refuses `--vision` by name.
+- **the ledger with the encoder loaded** (`test_engine_ledger_gpu`, the Flash-Next vision pack): the encoder made
+  first on its own ledger, then the build; HIP's bytes are the two ledgers' at every step, a real picture encoded and its
+  rows read at the pads, and everything given back.
+

@@ -464,6 +464,7 @@
       "shards": ["qwen38-iq3xxs-1", "qwen38-iq3xxs-2", "qwen38-iq3xxs-3", "qwen38-iq3xxs-4"], "gpu_gib": 40,
       "recur": "alesha-v3-qwen38",
       "table": null, "picks": null, "drafter": ["qwen38-mtp"], "drafter_kind": "mtp", "overlay": "abl-qwen38-ud-iq3_xxs", "npu": "npu-qwen",
+      "mmproj": "qwen38-mmproj-bf16",
       "rig": {"id": "qwen3.8-flash-next", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "medium", "xhigh"], "effort": "xhigh",
               "aliases": ["qwen"]},
       "settings": {"max_context": 524288, "max_tokens": 4096}
@@ -473,6 +474,7 @@
       "shards": ["qwen38-q4kxl-1", "qwen38-q4kxl-2", "qwen38-q4kxl-3", "qwen38-q4kxl-4"],
       "recur": "alesha-v3-qwen38",
       "table": null, "picks": null, "drafter": ["qwen38-mtp"], "drafter_kind": "mtp", "overlay": "abl-qwen38-ud-q4_k_xl",
+      "mmproj": "qwen38-mmproj-bf16",
       "rig": {"id": "qwen3.8-flash-next-l", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "medium", "xhigh"], "effort": "xhigh",
               "aliases": ["qwen-l"]},
       "settings": {"max_context": 524288, "max_tokens": 4096, "stream_ngram": true}
@@ -544,6 +546,7 @@
       "shards": ["qwen4-35b-q4km-1"], "gpu_gib": 22,
       "recur": ["alesha-v3-qwen4", "loop4hc"],
       "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "overlay": null,
+      "mmproj": "qwen4-35b-mmproj-bf16",
       "rig": {"id": "qwen4-35b-a3b-q4", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4-s", "qwen4-q4", "qwen4-35b-a3b"]},
       "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
     },
@@ -552,6 +555,7 @@
       "shards": ["qwen4-35b-fp8"], "gpu_gib": 30,
       "recur": ["alesha-v3-qwen4", "loop4hc"],
       "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "overlay": null,
+      "mmproj": "qwen4-35b-mmproj-bf16",
       "rig": {"id": "qwen4-35b-a3b-fp8", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4", "qwen4-fp8"]},
       "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
     }

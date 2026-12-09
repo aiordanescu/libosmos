@@ -1967,6 +1967,47 @@ class QwenVision(Served, unittest.TestCase):
 
 
 @unittest.skipUnless(os.path.exists(QWEN), "no Qwen3.8 first shard")
+class QwenVisionEncoder(QwenVision):
+    """the same requests with the projector as the image source (osmos.json's vision.mmproj): osmos-serve given
+    --vision and --vision-tokens, never --vision-rows; GET /v1/models says the server takes images, and its caps"""
+    settings = {"vision": {"mmproj": "/nonexistent-mmproj.gguf", "tokens": 256, "max_bytes": 4096}}
+
+    def test_0_argv(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertEqual(argv[argv.index("--vision") + 1], "/nonexistent-mmproj.gguf")
+        self.assertEqual(argv[argv.index("--vision-tokens") + 1], "256")
+        self.assertNotIn("--vision-rows", argv)
+        got = json.loads(self.get("/v1/models")[1])["data"][0]
+        self.assertEqual(got["architecture"], {"input_modalities": ["text", "image"], "output_modalities": ["text"]})
+        self.assertEqual(got["osmos"]["vision"], {"max_images": 64, "max_pixels": 16777216, "tokens": 256})
+
+
+class VisionConfig(unittest.TestCase):
+    """osmos.json's vision refused before the engine starts: two image sources or none, tokens out of 64 .. 16384,
+    tokens without the encoder"""
+
+    def refused(self, vision, why):
+        d = tempfile.mkdtemp()
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "vision": vision}, f)
+        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0, vision)
+        self.assertIn(why, r.stderr, vision)
+
+    def test_refused(self):
+        self.refused({"mmproj": "/m.gguf", "rows": "/r"}, "one image source")
+        self.refused({"max_images": 2}, "one image source")
+        self.refused({"mmproj": "/m.gguf", "tokens": 32}, "64 to 16384")
+        self.refused({"mmproj": "/m.gguf", "tokens": 20000}, "64 to 16384")
+        self.refused({"mmproj": "/m.gguf", "tokens": "1024"}, "64 to 16384")
+        self.refused({"rows": "/r", "tokens": 1024}, "vision.tokens")
+        self.refused({"mmproj": ""}, "vision.mmproj")
+
+
+@unittest.skipUnless(os.path.exists(QWEN), "no Qwen3.8 first shard")
 class QwenNoVision(Served, unittest.TestCase):
     """a server without vision: an image refused by name, the engine never asked (and never given --vision-rows)"""
     model = QWEN
@@ -1975,6 +2016,10 @@ class QwenNoVision(Served, unittest.TestCase):
         self.ready()
         argv = self.log()[0].split()
         self.assertNotIn("--vision-rows", argv)
+        self.assertNotIn("--vision", argv)
+        got = json.loads(self.get("/v1/models")[1])["data"][0]
+        self.assertNotIn("architecture", got)  # (text alone: the entry as before)
+        self.assertNotIn("vision", got["osmos"])
         r = self.post({"messages": [{"role": "user", "content": [image_part(data_url(png(8, 8)))]}]})
         self.assertEqual(r.status, 400)
         self.assertIn("reads text alone", r.read().decode())

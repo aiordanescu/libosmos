@@ -11,6 +11,9 @@
 //        positions), rows.txt (the prompt rows whose logits are kept: its text tokens'), gen.txt (the greedy tokens),
 //        logits.f32 ([rows.txt's rows, then each greedy token's][n_vocab] F32: a greedy token's row the logits after it)
 //   QWEN_VISION_KV=q8_0: the cache in Q8_0 (keys and values; flash attention), as osmos keeps it
+//   QWEN_VISION_ROWS=<dir>: each image's rows <dir>/img<k>.f32 (another encoder's: osmos-vision's, transformers', of
+//              the grid mtmd makes) in place of mtmd's - llama.cpp's forward on the rows the engine reads (the rows
+//              written to out are those)
 //
 // build: g++ -std=c++17 -O2 oracle/qwen_vision_dump.cpp -I<llama.cpp>/include -I<llama.cpp>/ggml/include
 //        -I<llama.cpp>/tools/mtmd -L<llama.cpp>/build-hip/bin -lmtmd -lllama -lggml -lggml-base
@@ -127,6 +130,15 @@ int main(int argc, char** argv) {
     const size_t n = mtmd_image_tokens_get_n_tokens(it);
     const int embd = llama_model_n_embd_inp(model);
     const float* e = mtmd_get_output_embd(mctx);
+    std::vector<float> given;  // QWEN_VISION_ROWS: another encoder's rows of this grid
+    if (const char* rd = std::getenv("QWEN_VISION_ROWS")) {
+      const std::string f = std::string(rd) + "/img" + std::to_string(n_img) + ".f32";
+      std::ifstream in(f, std::ios::binary | std::ios::ate);
+      if (!in || (size_t) in.tellg() != n * embd * sizeof(float)) die("QWEN_VISION_ROWS: an image's rows not its grid's");
+      given.resize(n * embd);
+      in.seekg(0).read((char*) given.data(), (std::streamsize) (given.size() * sizeof(float)));
+      e = given.data();
+    }
     std::vector<mtmd_decoder_pos> rel(n);
     mtmd_helper_image_get_decoder_pos(it, 0, rel.data());
     uint32_t gt = 0, gh = 0, gw = 0;

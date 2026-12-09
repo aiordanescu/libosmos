@@ -15,11 +15,12 @@
    size.longest_edge, 16,777,216 - 4096 x 4096) */
 #define API_IMAGE_PIXELS 16777216ull
 
-/* osmos.json's vision: a server that takes images (rows: osmos-serve's --vision-rows), its caps */
+/* osmos.json's vision: a server that takes images (its source: osmos-serve's --vision or --vision-rows), its caps */
 typedef struct ApiVision
 {
   bool on;
-  char rows[PATH_MAX];  /* osmos-serve's image source (its rows directory) */
+  char rows[PATH_MAX];  /* osmos-serve's image source (the projector, or the rows' directory) */
+  unsigned tokens;      /* the encoder's merged rows an image at most (0: rows kept, their own size) */
   unsigned max_images;  /* a request's images at most (GEN_IMAGES_MAX unless given lower) */
   size_t max_bytes;     /* an image's bytes at most (the body's own unless given lower) */
   uint64_t max_pixels;  /* an image's width x height at most (Qwen3-VL's processor's longest_edge unless given) */

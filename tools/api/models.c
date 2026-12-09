@@ -1,5 +1,7 @@
 /* GET /v1/models: the pack's one model - its id, what its weights are as stored (issue #88: a client tells a Q4 pack
-   from an FP8 one), and once the engine is up its context */
+   from an FP8 one), once the engine is up its context, and with vision on the image input it takes (OpenRouter's
+   architecture.input_modalities, and osmos' caps: a client tells a server that reads pictures from one that
+   does not) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +56,9 @@ void api_models(Api *a, Http *h)
   json_puts(&b, t);
   if (a->has_quant)
     json_puts(&b, ", \"quantization\": "), json_dump_string(&b, a->quant.weights.types, strlen(a->quant.weights.types));
+  if (a->vision.on)
+    json_puts(&b, ", \"architecture\": {\"input_modalities\": [\"text\", \"image\"], "
+                  "\"output_modalities\": [\"text\"]}");
   if (ready)
     snprintf(t, sizeof t, ", \"context_length\": %u", ctx), json_puts(&b, t);
   json_puts(&b, ready ? ", \"osmos\": {\"ready\": true, \"pack\": " : ", \"osmos\": {\"ready\": false, \"pack\": ");
@@ -74,6 +79,15 @@ void api_models(Api *a, Http *h)
     snprintf(t, sizeof t, ", \"passes\": %u, \"prompt_split\": %s}", a->recur_passes,
              a->recur_prompt_split ? "true" : "false");
     json_puts(&b, t);
+  }
+  if (a->vision.on)
+  {
+    snprintf(t, sizeof t, ", \"vision\": {\"max_images\": %u, \"max_pixels\": %llu", a->vision.max_images,
+             (unsigned long long)a->vision.max_pixels);
+    json_puts(&b, t);
+    if (a->vision.tokens)
+      snprintf(t, sizeof t, ", \"tokens\": %u", a->vision.tokens), json_puts(&b, t);
+    json_puts(&b, "}");
   }
   json_puts(&b, "}}]}");
   if (!b.oom)

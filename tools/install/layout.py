@@ -1,5 +1,6 @@
 """a pack laid out: <models>/<pack>/ - its shards linked by their names, the Engram table as its shard slot, the
-picks profile, the drafter (dspark/; an MTP head its one GGUF beside the shards), the overlay if asked, osmos.json. each file the user's (found by userfiles) or
+picks profile, the drafter (dspark/; an MTP head its one GGUF beside the shards), the overlay if asked, the vision
+projector if asked (--vision: osmos.json's vision.mmproj), osmos.json. each file the user's (found by userfiles) or
 fetched at its pinned commit (`fetch(entry) -> path`); ours not yet published and not found: refused.
 
 a table's stamp: one the installer fetched is stamped in place; a user's of another stamp than the slot is copied
@@ -173,11 +174,13 @@ def _npu(tar, out):
     os.rename(tmp, out)
 
 
-def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None, recur=None):
+def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None, recur=None, vision=False):
     """the pack's folder made; the path of its osmos.json. npu: its NPU kernels unpacked and named (0.7.0). ctx: the
     context length (--ctx, 0.7.3) in place of the pack's max_context - osmos.json's, so osmos-api and rig's row agree.
     recur: {checkpoint, passes, cd, prompt_split} (--recur; each or None for the pack's own): the looped adapter's
-    checkpoint laid out under <pack>/recur/ and osmos.json's recur object naming it (its folder, or its .safetensors)"""
+    checkpoint laid out under <pack>/recur/ and osmos.json's recur object naming it (its folder, or its .safetensors).
+    vision: its projector (mmproj) linked beside the shards and osmos.json's vision naming it - image input, osmos-serve's
+    native encoder (--vision)"""
     pack = m["packs"][pid]
     out = os.path.join(models, pid)
     os.makedirs(out, exist_ok=True)
@@ -249,6 +252,13 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
             cfg["recur"]["cd_ref"] = c["cd_ref"]
         if split:
             cfg["recur"]["prompt_split"] = True
+    if vision:
+        if not pack.get("mmproj"):
+            raise LayoutError(f"pack {pid} has no vision projector (mmproj): it reads text alone")
+        src, _ = _resolve(m, pack["mmproj"], have, trust_size, fetch, found)
+        mm = os.path.join(out, os.path.basename(m["files"][pack["mmproj"]]["path"]))
+        _link(src, mm)
+        cfg["vision"] = {"mmproj": mm}
     cfg.update(pack["settings"])
     if ctx:
         cfg["max_context"] = ctx

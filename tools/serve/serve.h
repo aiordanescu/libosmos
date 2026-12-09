@@ -19,8 +19,9 @@ typedef struct Ids
   uint32_t n, cap;
 } Ids;
 
-/* where an IMG's rows come from (images.c: the encoder seam - the rows directory's here, a native encoder's next): the
-   image at path, its bytes' hash, as embd-wide rows and their grid (*rows malloc'd, im->data them); false with why */
+/* where an IMG's rows come from (the encoder seam: images.c's rows directory, an encoder's rows kept - the oracle's;
+   vision.c's native encoder): the image at path, its bytes' hash, as embd-wide rows and their grid (*rows malloc'd,
+   im->data them); false with why */
 typedef struct ImageSource
 {
   void *ctx;
@@ -46,6 +47,10 @@ typedef struct Images
 } Images;
 
 bool images_rows_dir(ImageSource *src, const char *dir, char err[OSMOS_ERR]);
+/* the native encoder (vision.c, --vision): the projector at mmproj on the GPU, tokens merged rows an image at most, in
+   a ledger of its own (ram_kept: --fill's), its rows embd wide or refused; *held its ledger's bytes */
+bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint64_t ram_kept, uint32_t embd,
+                    uint64_t *held, char err[OSMOS_ERR]);
 bool images_give(Images *s, long long rid, uint64_t hash, const char *path, uint32_t embd, OsmosImage *im,
                  char err[OSMOS_ERR]);
 bool images_take(Images *s, long long rid, Gen *g, char err[OSMOS_ERR]);
@@ -67,7 +72,7 @@ typedef struct Server
   int32_t eos[SERVE_MAX_EOS];
   int n_eos;
   AnswerRule answer; /* --answer-after's: no end before a turn's answer has begun (blank NULL: off) */
-  Images img;        /* images given and their source (--vision-rows): the engine built with vision when one is */
+  Images img;        /* images given, their source (--vision or --vision-rows): the build takes vision with one */
   uint32_t embd;     /* an image row's width (OsmosFacts' embd) */
 } Server;
 

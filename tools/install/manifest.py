@@ -7,7 +7,8 @@ NPU kernels): release (its tag, vX.Y.Z), path (the asset's name), bytes, sha256 
 default; mtp: one GGUF, the model's MTP head; dfly: one safetensors, Hy4-flash's DFly2 as its release ships it; dflash:
 one GGUF, a block drafter (llama.cpp's architecture dflash: MiniCPM5's DSpark)), overlay (a file id or null), lsa (optional: a file id - latent sparse
 attention's maps, osmos.json's "lsa"), npu (optional: a release asset's id,
-a tarball of the NPU's kernels - a directory a format and kind), rig (its row's: max_tokens, reserve, efforts, effort -
+a tarball of the NPU's kernels - a directory a format and kind), mmproj (optional: a file id - the model's vision
+projector, laid out with --vision: osmos.json's vision.mmproj, osmos-serve's --vision), rig (its row's: max_tokens, reserve, efforts, effort -
 one of them - and aliases), settings, gpu_gib (optional: its engine's smallest build - every expert streamed,
 before a conversation, measured - the installer's need; without, host.GPU_GIB_MEASURED). aliases (optional): {an old pack id: the pack it names now} - osmos-evo-a,
 osmos-evo since 0.7.6.
@@ -289,7 +290,7 @@ def check(m):
                 raise ManifestError(f"pack {pid}: table slot {t.get('slot')!r} is not [no, count] with no <= count")
             if "stamp" not in m["files"][t["file"]]:
                 raise ManifestError(f"pack {pid}: table {t['file']} has no published stamp")
-        for k in ("picks", "overlay", "lsa", "engram"):
+        for k in ("picks", "overlay", "lsa", "engram", "mmproj"):
             if p.get(k) is not None:
                 _ref(m, pid, k, p[k])
         if p.get("table") is not None and p.get("engram") is not None:
