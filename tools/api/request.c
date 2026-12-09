@@ -117,14 +117,39 @@ static const char *const kFields[] = {
     "model",          "user",            "parallel_tool_calls", "metadata", "store",
 };
 
-static bool fields_known(const Json *body, char *err)
+/* an unknown field the operator named in ignore_fields (or "*"): dropped unread, said once a name on stderr (the
+   first API_IGNORE_MAX names; past them silently) */
+static bool ignored(const ApiIgnore *ig, const char *key)
+{
+  bool hit = ig && ig->any;
+  for (unsigned i = 0; ig && !hit && i < ig->n; i++)
+    hit = !strcmp(ig->name[i], key);
+  if (!hit)
+    return false;
+  static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+  static char said[API_IGNORE_MAX][API_IGNORE_NAME];
+  static unsigned n_said;
+  bool new_name = true;
+  pthread_mutex_lock(&mu);
+  for (unsigned i = 0; new_name && i < n_said; i++)
+    new_name = strncmp(said[i], key, API_IGNORE_NAME - 1) != 0;
+  if (new_name && n_said < API_IGNORE_MAX)
+  {
+    snprintf(said[n_said++], API_IGNORE_NAME, "%s", key);
+    fprintf(stderr, "osmos-api: a request's field %.63s ignored (osmos.json ignore_fields)\n", key);
+  }
+  pthread_mutex_unlock(&mu);
+  return true;
+}
+
+static bool fields_known(const Json *body, const ApiIgnore *ig, char *err)
 {
   for (size_t i = 0; i < body->n; i++)
   {
     bool known = false;
     for (size_t k = 0; !known && k < sizeof kFields / sizeof *kFields; k++)
       known = !strcmp(body->key[i], kFields[k]);
-    if (!known)
+    if (!known && !ignored(ig, body->key[i]))
       return osmos_fail(err, "%.64s: a field osmos does not take (refused, not ignored)", body->key[i]);
   }
   const Json *store = json_get(body, "store");
@@ -134,12 +159,12 @@ static bool fields_known(const Json *body, char *err)
 }
 
 bool request_read(const Json *body, const Dialect *d, bool fill_orphans, bool preserve_default, double temperature,
-                  double top_p, unsigned top_k, Request *r, char err[OSMOS_ERR])
+                  double top_p, unsigned top_k, const ApiIgnore *ignore, Request *r, char err[OSMOS_ERR])
 {
   memset(r, 0, sizeof *r);
   if (!body || body->type != JSON_OBJECT)
     return osmos_fail(err, "the body: a JSON object");
-  if (!fields_known(body, err))
+  if (!fields_known(body, ignore, err))
     return false;
   r->preserve = true, r->preserve_default = preserve_default;
   const Json *msgs = json_get(body, "messages");

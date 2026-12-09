@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]: osmos-api `served_name` and `ignore_fields`
+
+- **`served_name`** (osmos.json): the id `GET /v1/models` lists and every reply's `model` names, in place of
+  `osmos-<pack>` - for a server that replaces another behind clients that list models and keep the id (Open WebUI's
+  saved chats); printable ASCII, no space or quote, under 128 bytes. Requests still name any model.
+- **`ignore_fields`** (osmos.json): request fields osmos-api does not know, named by the operator, dropped unread instead
+  of refused (`["max_thinking_tokens"]`: LiteLLM's `extra_body` on every request of a route; `["*"]`: every unknown
+  field), each name said once on stderr. A field osmos-api knows keeps its meaning and refusals (`stop`, `n`, the
+  penalties, `logprobs`, a forced `tool_choice`); without the setting every unknown field is refused as before.
+- **Tests:** `tests/api` `IgnoreFields` (served id in the list, the whole answer and the stream; named fields dropped
+  with the prompt unchanged; a misspelt or unnamed one refused; each bad setting refused by name), `IgnoreFieldsAny`.
+
 ## [0.27.0]: the recur module — recurrent-depth ("looped") adapters on DeepSeek-V4.1, Qwen4-35B-A3B, and Qwen3.8-Flash-Next
 
 Built by [@aiordanescu](https://github.com/aiordanescu) across PRs [#93](https://github.com/mrsirg97-rgb/libosmos/pull/93) (base `recur` module & DeepSeek-V4.1 R5-A), [#104](https://github.com/mrsirg97-rgb/libosmos/pull/104) (DeepSeek DSpark beside `--recur`), [#105](https://github.com/mrsirg97-rgb/libosmos/pull/105) (Qwen4-35B-A3B `alesha-v3`), [#106](https://github.com/mrsirg97-rgb/libosmos/pull/106) (Loop4-HC v3.0 & fast wide bridge kernels), and [#107](https://github.com/mrsirg97-rgb/libosmos/pull/107) (Qwen3.8-Flash-Next `alesha-v3`).

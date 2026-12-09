@@ -288,7 +288,8 @@ void api_chat(Api *a, Http *h)
     return;
   }
   Request rq;
-  const bool ok = request_read(body, a->d, a->fill_orphans, a->preserve_thinking, a->temperature, a->top_p, a->top_k, &rq, err);
+  const bool ok = request_read(body, a->d, a->fill_orphans, a->preserve_thinking, a->temperature, a->top_p, a->top_k, &a->ignore, &rq,
+                               err);
   json_free(body);
   if (!ok)
   {

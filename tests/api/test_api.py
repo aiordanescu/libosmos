@@ -3010,5 +3010,92 @@ class ApiLfm3Hardening(Served, unittest.TestCase):
         r.read()
 
 
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class IgnoreFields(Served, unittest.TestCase):
+    """osmos.json's ignore_fields: the unknown request fields an operator names dropped unread (a gateway's own, e.g.
+    LiteLLM's max_thinking_tokens), the prompt the same as without them; any other unknown field still refused; and
+    served_name: the id GET /v1/models lists and the replies name (another server's, the one clients already use)"""
+    model = QWEN4
+    settings = {"served_name": "Qwen4-35B-A3B", "ignore_fields": ["max_thinking_tokens", "prompt_cache_key"]}
+    ask = [{"role": "user", "content": "2+2?"}]
+
+    def test_0_served_name(self):
+        self.assertEqual(json.loads(self.get("/v1/models")[1])["data"][0]["id"], "Qwen4-35B-A3B")
+        self.ready()
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "model": "anything"})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(json.loads(r.read())["model"], "Qwen4-35B-A3B")
+        self.reply("hm</think>4" + IM_END)
+        ev = self.stream({"messages": self.ask})
+        self.assertEqual({e["model"] for e in ev}, {"Qwen4-35B-A3B"})
+
+    def test_1_named_ones_dropped_unread(self):
+        self.ready()
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "max_tokens": 50})
+        self.assertEqual(r.status, 200)
+        plain, _ = self.last_gen(), r.read()
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "max_tokens": 50, "max_thinking_tokens": 16384, "prompt_cache_key": "s1"})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], "4")
+        self.assertEqual(self.last_gen()[-1], plain[-1])  # the same prompt (the request ids apart)
+        self.assertEqual(self.last_gen()[1], plain[1])
+
+    def test_2_others_refused(self):
+        self.ready()
+        for extra in ({"cache_prompt": True}, {"max_thinking_token": 1}):  # (a misspelt one too)
+            r = self.post({"messages": self.ask, **extra})
+            self.assertEqual(r.status, 400, extra)
+            self.assertIn(next(iter(extra)), json.loads(r.read())["error"]["message"])
+
+    def test_3_refused_settings(self):
+        d = tempfile.mkdtemp()
+        cfg = os.path.join(d, "osmos.json")
+        for key, bad in (("ignore_fields", []), ("ignore_fields", "max_thinking_tokens"), ("ignore_fields", [""]),
+                         ("ignore_fields", ["a b"]), ("ignore_fields", [3]), ("ignore_fields", ["f%d" % i for i in range(33)]),
+                         ("served_name", ""), ("served_name", "a b"), ("served_name", 4), ("served_name", "x" * 128),
+                         ("served_name", 'a"b')):
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": QWEN4, "max_context": 4096, key: bad}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, (key, bad))
+            self.assertIn(key, r.stderr, (key, bad))
+            self.assertNotIn("not a setting", r.stderr, (key, bad))  # refused for its value, the key known
+
+
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class IgnoreFieldsAny(Served, unittest.TestCase):
+    """ignore_fields ["*"]: every field osmos-api does not know dropped unread; the fields it knows keep their meaning
+    and refusals (stop, n, the penalties, a forced tool call); no served_name: osmos-<pack> as before"""
+    model = QWEN4
+    settings = {"ignore_fields": ["*"]}
+    ask = [{"role": "user", "content": "2+2?"}]
+
+    def test_0_any_unknown_dropped(self):
+        self.assertEqual(json.loads(self.get("/v1/models")[1])["data"][0]["id"], "osmos-test")
+        self.ready()
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "max_tokens": 50})
+        self.assertEqual(r.status, 200)
+        plain, _ = self.last_gen(), r.read()
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "max_tokens": 50, "cache_prompt": True, "min_p": 0.05, "x_y": {"z": 1}})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertEqual(self.last_gen()[-1], plain[-1])  # the same prompt (the request ids apart)
+        self.assertEqual(self.last_gen()[1], plain[1])
+
+    def test_1_known_ones_keep_their_refusals(self):
+        self.ready()
+        for extra in ({"stop": ["\n"]}, {"n": 2}, {"presence_penalty": 1.5}, {"logprobs": True},
+                      {"tools": TOOLS, "tool_choice": "required"}):
+            r = self.post({"messages": self.ask, **extra})
+            self.assertEqual(r.status, 400, extra)
+            r.read()
+
+
 if __name__ == "__main__":
     sys.exit(not unittest.main(exit=False, verbosity=2).result.wasSuccessful())
