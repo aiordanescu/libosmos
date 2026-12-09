@@ -657,33 +657,6 @@ static ssize_t read_bounded_line(StdinBuf *in, char **buf, size_t *cap, size_t l
   return (ssize_t)len;
 }
 
-/* extract rid=<digits> from a GEN prefix even if the rest of the line overflowed or held a NUL */
-static bool extract_gen_rid(const char *buf, size_t len, long long *rid)
-{
-  if (!buf || len < 8 || memcmp(buf, "GEN ", 4) != 0)
-    return false;
-  const size_t scan = len < 512 ? len : 512;
-  for (size_t i = 4; i < scan;)
-  {
-    while (i < scan && buf[i] == ' ')
-      i++;
-    size_t s = i;
-    while (i < scan && buf[i] != ' ' && buf[i] != '\0' && buf[i] != '\r')
-      i++;
-    if (i - s > 4 && !memcmp(buf + s, "rid=", 4) && i - s < 28)
-    {
-      char num[32];
-      const size_t nl = i - s - 4;
-      memcpy(num, buf + s + 4, nl), num[nl] = 0;
-      if (gen_rid(num, rid))
-        return true;
-    }
-    if (i < scan && buf[i] == '\0')
-      break;
-  }
-  return false;
-}
-
 /* takes ownership of owned_line (SCOPE.md: freed here on error, or by on_line / ev_drain_pending once queued) */
 static bool post_line_own(Multi *m, char *owned_line)
 {
@@ -733,7 +706,7 @@ static void *reader(void *arg)
       const char *why = too_long ? "command line past maximum length" : "NUL byte in command line";
       long long rid = 0;
       char msg[128];
-      if (m->framed && extract_gen_rid(buf, (size_t)len, &rid))
+      if (m->framed && gen_line_rid(buf, (size_t)len, &rid))
         snprintf(msg, sizeof msg, "\x01" "ERR %lld %s", rid, why);
       else
         snprintf(msg, sizeof msg, "\x01" "ERR %s", why);

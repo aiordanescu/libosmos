@@ -482,6 +482,19 @@ int main(void)
   slots_destroy(s);
   printf("  slots_pin: pinned folder slot protected from self-eviction during swap\n");
 
+  /* a put the trim drops alone (no folder, RAM's one conversation pinned): not kept, so said */
+  SlotsOptions ram1 = opts(NULL, 1, 4.0 * STATE / (1u << 30), 0, 7);
+  assert((s = slots_create(&ram1, err)));
+  put(s, 1, N, STATE, true);
+  int32_t *cr1 = conv(1, N), *cr2 = conv(2, N);
+  slots_pin(s, slots_find(s, cr1, N, 0, &len));
+  put(s, 2, N, STATE, false);
+  assert(slots_find(s, cr1, N, 0, &len) >= 0 && slots_find(s, cr2, N, 0, &len) < 0 && slots_in_ram(s) == 1);
+  slots_pin(s, -1);
+  free(cr1), free(cr2);
+  slots_destroy(s);
+  printf("  slots_pin: a put dropped by its own trim reported not kept\n");
+
   char cmd[600];
   snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
   assert(system(cmd) == 0);

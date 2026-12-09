@@ -301,11 +301,8 @@ static void *reader(void *arg)
           while (nc < acc_n + seg + 1)
             nc *= 2;
           char *na = realloc(acc, nc);
-          if (!na)
-          {
-            acc_n = 0;
-            break;
-          }
+          if (!na) /* a line cut: its tail never read as a line of its own (a DONE lost, its run held) */
+            goto lost;
           acc = na, acc_cap = nc;
         }
         memcpy(acc + acc_n, rbuf + pos, seg), acc_n += seg;
@@ -321,11 +318,8 @@ static void *reader(void *arg)
           while (nc < acc_n + seg + 1)
             nc *= 2;
           char *na = realloc(acc, nc);
-          if (!na)
-          {
-            acc_n = 0, pos = (size_t)(nl - rbuf) + 1;
-            continue;
-          }
+          if (!na) /* a line cut: its tail never read as a line of its own (a DONE lost, its run held) */
+            goto lost;
           acc = na, acc_cap = nc;
         }
         memcpy(acc + acc_n, rbuf + pos, seg), acc[acc_n + seg] = 0;
@@ -354,6 +348,14 @@ static void *reader(void *arg)
     }
     if (batch_n)
       flush_tokens(e, batch_rid, batch_tok, batch_n), batch_n = 0;
+  }
+  if (false)
+  {
+  lost: /* out of memory for a line: the engine's every run ended (fail closed) - the same as the engine gone */
+    if (batch_n)
+      flush_tokens(e, batch_rid, batch_tok, batch_n), batch_n = 0;
+    acc_n = 0;
+    fprintf(stderr, "osmos-api: out of memory reading the engine's lines\n");
   }
   if (acc_n && acc)
   {

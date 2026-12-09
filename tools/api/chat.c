@@ -25,9 +25,11 @@ static Json *copy(const Json *j, bool *oom)
   return c;
 }
 
-/* append string leaves concatenated by templates from a content array element: bare JSON_STRING (Qwen4/LFM3/Hy4),
-   {"text": "..."}, or Hy4's tool {"output": "..." | [...]} */
-static void collect_leaves(Json *item, JsonBuf *all, Json ***leaves, size_t *n, size_t *cap, bool *oom)
+/* the string leaves a template joins from a content array element: bare JSON_STRING (Qwen4/LFM3/Hy4), {"text": ...},
+   or - output true, Hy4's tool message alone - its {"output": "..." | [...]} in the text's place. every other template
+   renders "text" whatever else a part holds, so each reading is defused (defuse_parts): the joined string defused must
+   be the one a template renders */
+static void collect_leaves(Json *item, bool output, JsonBuf *all, Json ***leaves, size_t *n, size_t *cap, bool *oom)
 {
   if (!item || *oom)
     return;
@@ -50,23 +52,23 @@ static void collect_leaves(Json *item, JsonBuf *all, Json ***leaves, size_t *n, 
   }
   if (item->type == JSON_OBJECT)
   {
-    Json *out = (Json *)json_get(item, "output");
+    Json *out = output ? (Json *)json_get(item, "output") : NULL;
     if (out)
     {
       if (out->type == JSON_STRING)
-        collect_leaves(out, all, leaves, n, cap, oom);
+        collect_leaves(out, false, all, leaves, n, cap, oom);
       else if (out->type == JSON_ARRAY)
         for (size_t i = 0; i < out->n; i++)
-          collect_leaves(out->item[i], all, leaves, n, cap, oom);
+          collect_leaves(out->item[i], false, all, leaves, n, cap, oom);
       return;
     }
     Json *txt = (Json *)json_get(item, "text");
     if (txt && txt->type == JSON_STRING)
-      collect_leaves(txt, all, leaves, n, cap, oom);
+      collect_leaves(txt, false, all, leaves, n, cap, oom);
   }
 }
 
-static size_t count_leaves(const Json *item, bool join_str)
+static size_t count_leaves(const Json *item, bool output, bool join_str)
 {
   if (!item)
     return 0;
@@ -74,7 +76,7 @@ static size_t count_leaves(const Json *item, bool join_str)
     return join_str ? 1 : 0;
   if (item->type == JSON_OBJECT)
   {
-    const Json *out = json_get(item, "output");
+    const Json *out = output ? json_get(item, "output") : NULL;
     if (out)
     {
       if (out->type == JSON_STRING)
@@ -83,7 +85,7 @@ static size_t count_leaves(const Json *item, bool join_str)
       {
         size_t total = 0;
         for (size_t i = 0; i < out->n; i++)
-          total += count_leaves(out->item[i], true);
+          total += count_leaves(out->item[i], false, true);
         return total;
       }
       return 0;
@@ -94,15 +96,23 @@ static size_t count_leaves(const Json *item, bool join_str)
   return 0;
 }
 
+static bool has_output(const Json *arr)
+{
+  for (size_t i = 0; i < arr->n; i++)
+    if (arr->item[i]->type == JSON_OBJECT && json_get(arr->item[i], "output"))
+      return true;
+  return false;
+}
+
 /* an array's text parts' strings as one (a template joins them with nothing between), defused, the bytes written back:
    a special token's text cut across two parts is text too. fails closed via *oom */
-static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
+static size_t defuse_parts_as(Json *arr, bool output, const Tokenizer *t, bool *oom)
 {
   JsonBuf all = {0};
   Json **leaves = NULL;
   size_t parts = 0, cap = 0, changed = 0;
   for (size_t i = 0; i < arr->n; i++)
-    collect_leaves(arr->item[i], &all, &leaves, &parts, &cap, oom);
+    collect_leaves(arr->item[i], output, &all, &leaves, &parts, &cap, oom);
   if (all.oom || *oom)
     return free(all.p), free(leaves), *oom = true, (size_t)0;
   if (parts > 1)
@@ -114,6 +124,12 @@ static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
   }
   free(all.p), free(leaves);
   return changed;
+}
+
+static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
+{
+  const size_t changed = defuse_parts_as(arr, false, t, oom);
+  return changed + (!*oom && has_output(arr) ? defuse_parts_as(arr, true, t, oom) : 0);
 }
 
 /* j's strings and keys defused in place (tokenizer_defuse), the bytes changed. a call's "arguments" as a JSON string
@@ -164,11 +180,11 @@ static bool needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool j
     return tokenizer_has_special(t, j->s, j->len);
   if (j->type == JSON_ARRAY)
   {
-    size_t parts = 0;
+    size_t parts = 0, as_output = 0;
     for (size_t i = 0; i < j->n; i++)
     {
-      parts += count_leaves(j->item[i], join_str);
-      if (parts > 1)
+      parts += count_leaves(j->item[i], false, join_str), as_output += count_leaves(j->item[i], true, join_str);
+      if (parts > 1 || as_output > 1)
         return true;
     }
   }

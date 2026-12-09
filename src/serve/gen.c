@@ -42,6 +42,32 @@ bool gen_rid(const char *s, long long *rid)
   return true;
 }
 
+bool gen_line_rid(const char *buf, size_t len, long long *rid)
+{
+  if (!buf || len < 8 || memcmp(buf, "GEN ", 4) != 0)
+    return false;
+  const size_t scan = len < 512 ? len : 512;
+  for (size_t i = 4; i < scan;)
+  {
+    while (i < scan && buf[i] == ' ')
+      i++;
+    size_t s = i;
+    while (i < scan && buf[i] != ' ' && buf[i] != '\0' && buf[i] != '\r')
+      i++;
+    if (i - s > 4 && !memcmp(buf + s, "rid=", 4) && i - s < 28)
+    {
+      char num[32];
+      const size_t nl = i - s - 4;
+      memcpy(num, buf + s + 4, nl), num[nl] = 0;
+      if (gen_rid(num, rid))
+        return true;
+    }
+    if (i < scan && (buf[i] == '\0' || buf[i] == '\r')) /* a stopper the token scan does not step past */
+      break;
+  }
+  return false;
+}
+
 void gen_free(Gen *g)
 {
   free(g->ids);

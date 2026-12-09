@@ -86,8 +86,10 @@ bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_
       }
     return slots_fail(err, "a conversation could not be written to the folder");
   }
-  if (kept)
-    *kept = true;
+  for (uint32_t i = 0; kept && i < s->n; i++) /* kept: still held (RAM or folder) - the trim may have dropped it alone,
+                                                  every other RAM conversation pinned */
+    if (!strcmp(s->e[i].name, e.name))
+      *kept = true;
   return true;
 }
 
