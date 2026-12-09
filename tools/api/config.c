@@ -184,12 +184,14 @@ static bool ignore_fields(Config *c, const Json *v, char *err)
   return true;
 }
 
-/* osmos.json's vision object: rows (a path: the image source's directory), max_images / max_bytes / max_pixels (whole
-   counts above 0); fetch_urls false alone (no URL is fetched here: no TLS client) - another key refused */
+/* osmos.json's vision object: the image source - mmproj (the model's projector: osmos-serve's native encoder,
+   --vision; tokens its merged rows an image at most, 64 .. 16384) or rows (an encoder's rows kept by hash: the
+   oracle's directory, --vision-rows), one of them; max_images / max_bytes / max_pixels (whole counts above 0);
+   fetch_urls false alone (no URL is fetched here: no TLS client) - another key refused */
 static bool vision(Config *c, const Json *v, char *err)
 {
   if (v->type != JSON_OBJECT)
-    return fail(err, "an object (rows, max_images, max_bytes, max_pixels, fetch_urls)", "vision");
+    return fail(err, "an object (mmproj or rows, tokens, max_images, max_bytes, max_pixels, fetch_urls)", "vision");
   for (size_t i = 0; i < v->n; i++)
   {
     const char *k = v->key[i];
@@ -200,6 +202,20 @@ static bool vision(Config *c, const Json *v, char *err)
     {
       if (!str(x, c->vision_rows, sizeof c->vision_rows, name, err))
         return false;
+      continue;
+    }
+    if (!strcmp(k, "mmproj"))
+    {
+      if (!str(x, c->vision_mmproj, sizeof c->vision_mmproj, name, err))
+        return false;
+      continue;
+    }
+    if (!strcmp(k, "tokens"))
+    {
+      double t = 0;
+      if (x->type != JSON_INT || !num(x, &t, name, err) || t < 64 || t > 16384)
+        return fail(err, "an image's merged rows at most, 64 to 16384", name);
+      c->vision_tokens = (unsigned)t;
       continue;
     }
     if (!strcmp(k, "fetch_urls"))
@@ -213,12 +229,16 @@ static bool vision(Config *c, const Json *v, char *err)
                  : !strcmp(k, "max_pixels") ? &c->vision_max_pixels
                                             : NULL;
     if (!at)
-      return fail(err, "a key vision does not take (rows, max_images, max_bytes, max_pixels, fetch_urls)", name);
+      return fail(err, "a key vision does not take (mmproj, rows, tokens, max_images, max_bytes, max_pixels, "
+                       "fetch_urls)", name);
     if (x->type != JSON_INT || !num(x, at, name, err) || *at > 1e12)
       return fail(err, "a whole count above 0", name);
   }
-  if (!c->vision_rows[0])
-    return fail(err, "rows: the image source's directory (an encoder's rows, by each image's hash)", "vision");
+  if (!c->vision_rows[0] == !c->vision_mmproj[0])
+    return fail(err, "one image source: mmproj (the model's projector, encoded here) or rows (an encoder's rows by "
+                     "each image's hash)", "vision");
+  if (c->vision_tokens && !c->vision_mmproj[0])
+    return fail(err, "the encoder's (mmproj): rows kept come at their own size", "vision.tokens");
   return true;
 }
 
@@ -458,6 +478,13 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push2(argv, &n, "--rope-stages", c->rope_stages);
   if (ok && c->vision_rows[0])
     ok = push2(argv, &n, "--vision-rows", c->vision_rows);
+  if (ok && c->vision_mmproj[0])
+    ok = push2(argv, &n, "--vision", c->vision_mmproj);
+  if (ok && c->vision_tokens)
+  {
+    snprintf(c->num[15], sizeof c->num[15], "%u", c->vision_tokens);
+    ok = push2(argv, &n, "--vision-tokens", c->num[15]);
+  }
   if (ok && c->npu[0])
     ok = push2(argv, &n, "--npu", c->npu);
   if (ok && c->npu[0] && c->npu_share > 0)

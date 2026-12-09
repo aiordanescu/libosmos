@@ -5,7 +5,8 @@
                      [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] [--no-guess]
                      [--stream-ngram] [--kv-q8] [--no-int8] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text>]
                      [--profile] [--rope-stages <from:factor,...>] [--npu <dir> [--npu-share S]] [--stats]
-                     [--no-fit-hint] [--draft-max N] [--keep N] [--no-draft-depth] [--vision-rows <dir>]
+                     [--no-fit-hint] [--draft-max N] [--keep N] [--no-draft-depth]
+                     [--vision <mmproj> [--vision-tokens N] | --vision-rows <dir>]
                      [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]
                       [--recur-prompt-split]]
                      [--no-slots | --slot-cap N --slot-dir <dir> --slot-gb GB --slot-min N --slot-ram-gb GB
@@ -65,11 +66,16 @@
    most-picked experts the router's alone and the only ones read (osmos/run/engine.h's keep) - one model for a given
    N, on any machine. the build's NOTE says how many a layer it kept. the default every expert.
    --stats: the forward's read counters on stderr at exit (the reads it waited on, their time; the guess's).
-   --vision-rows: images taken (OsmosOptions' vision: a family that takes none refuses it, by name), their rows an
-   encoder's kept in <dir>/<hash>.rows (images.c: the image source - the native encoder's place next). IMG gives a
-   request's image (its bytes' 64-bit FNV-1a: its identity) and answers its grid; the GEN's img= says where each
-   image's rows lie in its prompt (as many placeholder tokens as the grid's rows). a conversation keeps an image row
-   by its image's hash (gen_key), so a repeated picture is a prefix hit and another of its size is not.
+   --vision: images taken (OsmosOptions' vision: a family that takes none refuses it, by name), each encoded on the GPU
+   by the native encoder (vision.c, src/vision) from the model's projector, <mmproj> (its mmproj-BF16.gguf: rows the
+   model's width, or refused) - read once here, before the build, in a ledger of its own (the build sized around it);
+   --vision-tokens its merged rows an image at most (1024 by default, 64 .. 16384: smart_resize's max_pixels, 32 x 32
+   pixels a row; a larger image resized down to it, as Qwen's processor does). --vision-rows instead: an encoder's
+   rows kept in <dir>/<hash>.rows (images.c: the oracle's - llama.cpp mtmd's rows, the tests'). IMG gives a request's
+   image (its bytes' 64-bit FNV-1a: its identity - --vision refuses bytes that are not their hash's) and answers its
+   grid; the GEN's img= says where each image's rows lie in its prompt (as many placeholder tokens as the grid's
+   rows). a conversation keeps an image row by its image's hash (gen_key), so a repeated picture is a prefix hit and
+   another of its size is not.
    --serve: maya's, taken and ignored. maya's penalty and thinking keys are refused, named */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -98,7 +104,7 @@ static const char kUsage[] =
     "       [--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8]\n"
     "       [--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text|#id>]\n"
     "       [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F]\n"
-    "       [--keep N] [--no-draft-depth] [--vision-rows <dir>]\n"
+    "       [--keep N] [--no-draft-depth] [--vision <mmproj> [--vision-tokens N] | --vision-rows <dir>]\n"
     "       [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first] [--recur-prompt-split]]\n"
     "       [--no-slots | --slot-dir <dir> --slot-cap N --slot-gb GB --slot-ram-gb GB --slot-min N --slot-days D]\n"
     "       [--stats] [--serve] [--version] [--help]\n";
@@ -312,7 +318,8 @@ static uint64_t hint_model_shards(uint64_t h, const char *first)
 /* the sized build's hint's file (build.c): beside the model, named by build-affecting options alone (version, full
    file metadata of all shards and aux files, model/aux paths, lanes, and build OsmosOptions - never argv[0] or
    runtime-only flags like --eos or --slot-*) */
-static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOptions *o, int lanes)
+static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOptions *o, int lanes, const char *mmproj,
+                          uint32_t vision_tokens)
 {
   struct stat st;
   if (stat(files->model, &st))
@@ -364,6 +371,8 @@ static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOption
       h = hint_mix(h, split, sizeof split);
     }
   }
+  if (mmproj) /* (the encoder's memory beside the build: another room) */
+    h = hint_mix(hint_path_stat(hint_str(h, mmproj), mmproj), &vision_tokens, sizeof vision_tokens);
   const char *slash = strrchr(files->model, '/');
   const int w = snprintf(sv->fit_hint, sizeof sv->fit_hint, "%.*s/.osmos-fit-%016llx",
                          slash ? (int)(slash - files->model) : 1, slash ? files->model : ".", (unsigned long long)h);
@@ -383,7 +392,7 @@ int main(int argc, char **argv)
   const char *draft_max_arg = NULL, *draft_cum_arg = NULL;
   const char *recur = NULL, *recur_passes_arg = NULL, *recur_cd_arg = NULL, *cd_ref = NULL;
   const char *slot_dir = NULL, *slot_cap_arg = NULL, *slot_gb_arg = NULL, *slot_ram_arg = NULL, *slot_min_arg = NULL,
-             *slot_days_arg = NULL, *keep_arg = NULL, *vision_rows = NULL;
+             *slot_days_arg = NULL, *keep_arg = NULL, *vision_rows = NULL, *mmproj = NULL, *vision_tok_arg = NULL;
   for (int i = 1; i < argc; i++)
   {
     const char *a = argv[i];
@@ -423,7 +432,8 @@ int main(int argc, char **argv)
              !strcmp(a, "--recur-cd-ref") ||
              !strcmp(a, "--slot-dir") || !strcmp(a, "--slot-cap") || !strcmp(a, "--slot-gb") ||
              !strcmp(a, "--slot-ram-gb") || !strcmp(a, "--slot-min") || !strcmp(a, "--slot-days") ||
-             !strcmp(a, "--keep") || !strcmp(a, "--vision-rows"))
+             !strcmp(a, "--keep") || !strcmp(a, "--vision-rows") || !strcmp(a, "--vision") ||
+             !strcmp(a, "--vision-tokens"))
     {
       if (i + 1 >= argc)
       {
@@ -464,6 +474,8 @@ int main(int argc, char **argv)
       else if (!strcmp(a, "--slot-days")) slot_days_arg = v;
       else if (!strcmp(a, "--keep")) keep_arg = v;
       else if (!strcmp(a, "--vision-rows")) vision_rows = v;
+      else if (!strcmp(a, "--vision")) mmproj = v;
+      else if (!strcmp(a, "--vision-tokens")) vision_tok_arg = v;
     }
     else
     {
@@ -512,6 +524,14 @@ int main(int argc, char **argv)
     return die("--recur-cd, --recur-cd-ref and --recur-prompt-split are nothing without --recur");
   if (cd_ref && strcmp(cd_ref, "prev") && strcmp(cd_ref, "first"))
     return die("--recur-cd-ref takes prev or first");
+  if (mmproj && vision_rows)
+    return die("--vision and --vision-rows: one image source (the encoder, or its rows kept)");
+  uint32_t vision_tokens = 1024; /* (Talus's cap: ~0.4 s an image on gfx1151, 1.2 GB in the encoder's ledger) */
+  if (!parse_u32(vision_tok_arg, 1024, 64, 16384, &vision_tokens))
+    return die("--vision-tokens takes an image's merged rows at most, 64 to 16384");
+  if (vision_tok_arg && !mmproj)
+    return die("--vision-tokens is nothing without --vision (the projector)");
+  const bool vision = mmproj || vision_rows;
   sv.draft_max = (uint32_t)draft_max;
   sv.draft_cum = (float)draft_cum;
   double budget = 0; /* 0: sized to this GPU (build.c) */
@@ -579,13 +599,19 @@ int main(int argc, char **argv)
     rc = die(err);
     goto cleanup;
   }
-  if (vision_rows && !fx.vision)
+  if (vision && !fx.vision)
   {
     snprintf(err, sizeof err, "%s: an option it does not take: vision (image rows)", fx.family);
     rc = die(err);
     goto cleanup;
   }
   if (vision_rows && !images_rows_dir(&sv.img.src, vision_rows, err))
+  {
+    rc = die(err);
+    goto cleanup;
+  }
+  uint64_t enc_held = 0; /* the encoder first: the build's sizing reads the room it left */
+  if (mmproj && !images_encoder(&sv.img.src, mmproj, vision_tokens, sv.ram_kept, fx.embd, &enc_held, err))
   {
     rc = die(err);
     goto cleanup;
@@ -620,9 +646,9 @@ int main(int argc, char **argv)
                           .recur_cd = (float)recur_cd,
                           .recur_cd_first = cd_ref && !strcmp(cd_ref, "first"),
                           .recur_prompt_split = recur_prompt_split,
-                          .vision = vision_rows != NULL};
+                          .vision = vision};
   if (!no_fit_hint)
-    fit_hint_path(&sv, &files, &o, lanes);
+    fit_hint_path(&sv, &files, &o, lanes, mmproj, mmproj ? vision_tokens : 0);
   conv = calloc((size_t)lanes, sizeof *conv);
   if (!conv)
   {
@@ -650,6 +676,9 @@ int main(int argc, char **argv)
   }
   if (vision_rows)
     out("NOTE vision: image rows %u wide, from %s\n", sv.embd, vision_rows);
+  if (mmproj)
+    out("NOTE vision: the encoder from %s, rows %u wide, %u an image at most, %.2f GiB in its ledger\n", mmproj,
+        sv.embd, vision_tokens, (double)enc_held / (double)(1ull << 30));
   if (osmos_reads_apart(sv.e)) /* (a client's - a test's - what a next turn reuses: its prompt's point, not its answer) */
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
   if (!no_slots && !open_slots(&sv, model, &sf, err))

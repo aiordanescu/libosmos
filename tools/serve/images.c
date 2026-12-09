@@ -77,7 +77,8 @@ bool images_give(Images *s, long long rid, uint64_t hash, const char *path, uint
                  char err[OSMOS_ERR])
 {
   if (!s->src.encode)
-    return osmos_fail(err, "IMG: this engine takes no images (started without an image source: --vision-rows)");
+    return osmos_fail(err, "IMG: this engine takes no images (started without an image source: --vision or "
+                           "--vision-rows)");
   uint32_t mine = 0;
   for (uint32_t i = 0; i < s->n; i++)
     if (s->v[i].rid == rid && s->v[i].hash == hash) /* given again: the one before replaced */

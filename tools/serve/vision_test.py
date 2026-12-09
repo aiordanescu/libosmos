@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """tools/serve/vision_test.py - images through osmos-serve (DESIGN.md, "image input"): IMG gives each image (its rows the
-image source's: --vision-rows, an encoder's rows kept by each image's hash), GEN's img= places them. over the oracle's
-cases (oracle/qwen_vision_dump.cpp's ids.txt, images.txt) and the rows directory oracle/vision_rows.py makes:
+image source's: --vision-rows, an encoder's rows kept by each image's hash - or --mmproj, the native encoder, osmos-serve
+--vision), GEN's img= places them. over the oracle's cases (oracle/qwen_vision_dump.cpp's ids.txt, images.txt) and the
+rows directory oracle/vision_rows.py makes (with --mmproj each image's placeholders as many as its IMG's grid says:
+the encoder's size, not the oracle's):
 
   pieces    each case read whole (--max-tokens 4096) and in pieces of 64 (its images cut): the same greedy tokens
   prefix    a case again after the others (its conversation set aside: a slot, kept by its keys) and again at once
             (held): its prompt reused but its last token, the same tokens; then the same text with another image of the
             same grid (its own hash): reused no further than the image's first row - then the first again, its tokens
   lanes     --parallel 4: two image cases and two text prompts at once - each the tokens it has alone
-  refusals  an image named but not given, an IMG of an image the source has no rows of, a GEN whose image rows are
-            not one placeholder, IMG without its rid on a --parallel engine - each an ERR, the engine going on
+  refusals  an image named but not given, an IMG of an image the source has no rows of (the encoder: bytes not their
+            hash's), a GEN whose image rows are not one placeholder, IMG without its rid on a --parallel engine (the
+            encoder: a file not an image) - each an ERR, the engine going on
 
-    python tools/serve/vision_test.py --model <first shard> --rows <rows dir> --cases <oracle model dir>
-        --images <the cases' images dir> [--exe bin/osmos-serve] [--max-new 24]
+    python tools/serve/vision_test.py --model <first shard> (--rows <rows dir> | --mmproj <projector>)
+        --cases <oracle model dir> --images <the cases' images dir> [--exe bin/osmos-serve] [--max-new 24]
 
 exit 0: every check passed; 1: a check failed; 2: the engine did not start.
 """
@@ -66,6 +69,20 @@ def give(e, imgs):
     return rows
 
 
+def regrid(cases, rows):
+    """each case's prompt with each image's placeholders as many as rows[png] (its IMG's grid: the encoder's)"""
+    out = {}
+    for n, (ids, imgs) in cases.items():
+        new, at2, last = [], [], 0
+        for at, k, png, h in imgs:
+            new += ids[last:at]
+            at2.append((len(new), rows[png], png, h))
+            new += [ids[at]] * rows[png]
+            last = at + k
+        out[n] = (new + ids[last:], at2)
+    return out
+
+
 def ask(e, ids, imgs, max_new):
     extra = " img=" + ",".join(f"{at}:{h}" for at, _, _, h in imgs) if imgs else ""
     return e.gen(ids, max_new, 0, extra)
@@ -74,7 +91,9 @@ def ask(e, ids, imgs, max_new):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("--rows", required=True)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--rows")
+    src.add_argument("--mmproj", help="the native encoder's projector (osmos-serve --vision)")
     ap.add_argument("--cases", required=True)
     ap.add_argument("--images", required=True)
     ap.add_argument("--exe", default="bin/osmos-serve")
@@ -87,8 +106,17 @@ def main():
     cases = {n: c for n, c in cases.items() if c[1]}
     import tempfile
     slots = tempfile.mkdtemp(prefix="osmos-vision-slots-")
-    base = ["--model", a.model, "--max-context", "16384", "--slot-dir", slots, "--slot-min", "16", "--vision-rows",
-            a.rows] + a.extra.split()
+    base = ["--model", a.model, "--max-context", "16384", "--slot-dir", slots, "--slot-min", "16"] + \
+        (["--vision-rows", a.rows] if a.rows else ["--vision", a.mmproj]) + a.extra.split()
+    if a.mmproj:  # the encoder's grids: each image given once, its placeholders as many as its rows
+        e = Engine(a.exe, base)
+        grid = {}
+        for n, (ids, imgs) in cases.items():
+            for (at, k, png, h), r in zip(imgs, give(e, imgs)):
+                grid[png] = r
+        e.quit()
+        check(f"the encoder's grids: {sorted(set(grid.values()))} rows", all(r > 0 for r in grid.values()))
+        cases = regrid(cases, grid)
     alone = {}
     print("pieces: each case whole, then in pieces of 64 (its images cut)", flush=True)
     for step in ("4096", "64"):
@@ -131,6 +159,11 @@ def main():
             img_line(e, None, "00000000deadbeef", imgs[0][2])
             f = e.p.stdout.readline().strip()
             check(f"an image the source has no rows of: ERR ({f[:60]})", f.startswith("ERR"))
+            if a.mmproj:
+                txt = os.path.join(a.images, n0 + ".case")
+                img_line(e, None, fnv(open(txt, "rb").read()), txt)
+                f = e.p.stdout.readline().strip()
+                check(f"a file not an image: ERR ({f[:70]})", f.startswith("ERR"))
             give(e, imgs)
             bad = list(ids)
             bad[imgs[0][0] + 1] = bad[imgs[0][0] - 1]

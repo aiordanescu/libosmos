@@ -39,8 +39,13 @@ contract, q4x's injection and IMRoPE, osmos-api's `image_url`) consumes the rows
 - **Speed (gfx1151):** 22 ms (70 tokens), 83 ms (300), 416 ms (1,024), 3.67 s (4,056) - 8-13x mtmd on 16 CPU threads.
 - **Memory:** ~0.9 GB of weights; 1.17 GB in the ledger at a 1,024-token cap, 1.98 GB at 4,096; nothing allocated by
   an encode.
-- **Installer:** both projectors pinned in `packs.json` (`qwen4-35b-mmproj-bf16`, `qwen38-mmproj-bf16`), laid out by
-  a pack once PR 1 wires vision into the server.
+- **Installer:** both projectors pinned in `packs.json` (`qwen4-35b-mmproj-bf16`, `qwen38-mmproj-bf16`), named by the
+  four Qwen packs (`mmproj`); `osmos_install.py <pack> --vision` lays the projector out and names it in osmos.json.
+- **Wired into the request path (stacked on PR 1):** `osmos-serve --vision <mmproj> [--vision-tokens N]` (the encoder
+  as PR 1's `ImageSource`, made before the build in a ledger of its own, 1,024 merged rows an image by default, an
+  image's bytes checked against the hash it is named by); osmos.json `"vision": {"mmproj": ..., "tokens": ...}`;
+  `GET /v1/models` says the server takes images (`architecture.input_modalities`, `osmos.vision`). `--vision-rows`
+  stays the oracle's. DESIGN.md, "image input wired".
 - **Tests:** `test_vision_image` (formats, refusals, torchvision's resize bytes), `test_vision_qwen3vl`
   (transformers' sizes, taps and rotary bits), `test_vision_mmproj` (the file checked whole, each departure refused by
   name), `test_vit_ops_gpu` (each step against double, twice the same bits), `test_vision_gpu` (the ledger counts

@@ -279,12 +279,13 @@ static bool vision_of(Api *a, const Config *c, char err[OSMOS_ERR])
 {
   ApiVision *v = &a->vision;
   v->pad = a->d->image_pad ? tokenizer_find(a->tok, a->d->image_pad) : -1;
-  if (!c->vision_rows[0])
+  if (!c->vision_rows[0] && !c->vision_mmproj[0])
     return true;
   if (v->pad < 0)
     return osmos_fail(err, "osmos.json: vision: this model's chat takes no images (no image placeholder)");
   v->on = true;
-  snprintf(v->rows, sizeof v->rows, "%s", c->vision_rows);
+  snprintf(v->rows, sizeof v->rows, "%s", c->vision_mmproj[0] ? c->vision_mmproj : c->vision_rows);
+  v->tokens = c->vision_mmproj[0] ? (c->vision_tokens ? c->vision_tokens : 1024) : 0;
   v->max_images = c->vision_max_images > 0 && c->vision_max_images < GEN_IMAGES_MAX ? (unsigned)c->vision_max_images
                                                                                     : GEN_IMAGES_MAX;
   v->max_bytes = c->vision_max_bytes > 0 && c->vision_max_bytes < API_BODY_MAX ? (size_t)c->vision_max_bytes
