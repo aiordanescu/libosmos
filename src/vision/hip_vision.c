@@ -392,6 +392,17 @@ bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t 
   return true;
 }
 
+/* smart_resize's size within the scratch: it can land past max_pixels (transformers' own: a thin side raised to the
+   factor, both sides rounded up to min_pixels) - refused here, before the patches are written into v->pin (sized to
+   max_n patches at create), not after */
+static bool resized_fits(const OsmosVision *v, uint32_t h, uint32_t w, char err[OSMOS_ERR])
+{
+  const uint32_t gh = h / v->s.patch, gw = w / v->s.patch;
+  return ((uint64_t)gh * gw <= v->max_n && gh <= v->max_pos && gw <= v->max_pos) ||
+         osmos_fail(err, "vision: an image resized to %ux%u: %ux%u patches, past the encoder's %u (side %u at most; "
+                         "its max_pixels, --vision-tokens)", w, h, gw, gh, v->max_n, v->max_pos);
+}
+
 bool osmos_vision_encode(OsmosVision *v, const uint8_t *bytes, size_t len, OsmosVisionEmbeds *out,
                          char err[OSMOS_ERR])
 {
@@ -403,7 +414,7 @@ bool osmos_vision_encode(OsmosVision *v, const uint8_t *bytes, size_t len, Osmos
   /* write patches directly into pinned staging buffer (v->pin) to avoid a second full-image malloc + memcpy */
   float *patches = (float *)v->pin;
   bool ok = im && qwen3vl_smart_resize(im->height, im->width, factor, v->o.min_pixels, v->o.max_pixels, &h, &w, err) &&
-            (sized = vision_image_resize(im, w, h, err)) &&
+            resized_fits(v, h, w, err) && (sized = vision_image_resize(im, w, h, err)) &&
             qwen3vl_patches(sized, v->s.patch, v->s.merge, v->s.mean, v->s.std, patches, err) &&
             osmos_vision_encode_patches(v, patches, h / v->s.patch, w / v->s.patch, NULL, out, err);
   vision_image_destroy(sized);

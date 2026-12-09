@@ -164,6 +164,28 @@ int main() {
   free(huge.b);
   std::printf("  refused: WebP by name, an 80M-pixel header unread, half a file, an odd patch grid\n");
 
+  // smart_resize past max_pixels (64 tokens: min_pixels = max_pixels, its ceil rounding 330x200 up to 352x224, 308
+  // patches against 256): refused before a patch is written into the scratch sized for 256 - an image that fits still
+  // read. a second encoder, its ledger's own and given back
+  {
+    OsmosVisionOpts so = {path, OSMOS_VISION_QWEN_MIN_PIXELS, OSMOS_VISION_QWEN_MIN_PIXELS, 1ull << 26};
+    OsmosVision* sv = osmos_vision_create(&so, l, err);
+    CHECK(sv);
+    uint32_t sh = 0, sw = 0;
+    CHECK(qwen3vl_smart_resize(200, 330, 32, so.min_pixels, so.max_pixels, &sh, &sw, err) &&
+          (uint64_t) sh * sw > so.max_pixels);
+    Bytes over = picture(330, 200), fits = picture(256, 256);
+    OsmosVisionEmbeds s1 = {};
+    err[0] = 0;
+    CHECK(!osmos_vision_encode(sv, over.b, over.len, &s1, err) && std::strstr(err, "resized to") && !s1.rows);
+    CHECK(osmos_vision_encode(sv, fits.b, fits.len, &s1, err) && s1.n_tokens == 64);
+    osmos_vision_embeds_free(&s1);
+    free(over.b), free(fits.b);
+    osmos_vision_destroy(sv);
+    std::printf("  64 tokens: a 330x200 png resized past max_pixels (%ux%u) refused before its patches, 256x256 read\n",
+                sw, sh);
+  }
+
   const char* ref = std::getenv("OSMOS_TEST_VISION_REF");
   if (ref) reference(v, ref);
   osmos_vision_embeds_free(&e1), osmos_vision_embeds_free(&e2);
