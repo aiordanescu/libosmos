@@ -10,6 +10,8 @@ the encoder's size, not the oracle's):
             (held): its prompt reused but its last token, the same tokens; then the same text with another image of the
             same grid (its own hash): reused no further than the image's first row - then the first again, its tokens
   lanes     --parallel 4: two image cases and two text prompts at once - each the tokens it has alone
+  identity  (--mmproj) a conversation kept by one encoder (its projector, its --vision-tokens) found again by a restart
+            with the same, never by one with another token cap: a slot's image rows its source's
   refusals  an image named but not given, an IMG of an image the source has no rows of (the encoder: bytes not their
             hash's), a GEN whose image rows are not one placeholder, IMG without its rid on a --parallel engine (the
             encoder: a file not an image) - each an ERR, the engine going on
@@ -88,6 +90,32 @@ def ask(e, ids, imgs, max_new):
     return e.gen(ids, max_new, 0, extra)
 
 
+def identity(exe, model, mmproj, extra):
+    """a slot's identity its image source's: the same encoder finds a kept conversation again, another token cap none"""
+    import re
+    import tempfile
+    d = tempfile.mkdtemp(prefix="osmos-vision-identity-")
+    base = ["--model", model, "--max-context", "4096", "--slot-dir", d, "--slot-min", "16"] + extra
+
+    def kept(flags):
+        e = Engine(exe, base + flags)
+        m = [re.search(r"slots: (\d+) conversations kept", n) for n in e.notes]
+        e.quit()
+        m = [x for x in m if x]
+        return int(m[-1].group(1)) if m else -1
+
+    e = Engine(exe, base + ["--vision", mmproj])
+    r = e.gen([0] + list(range(1000, 1063)), 4)
+    e.quit()
+    check(f"identity: a text conversation kept by an encoder's engine ({len(r.get('tokens', []))} tokens)",
+          "err" not in r)
+    same, other = kept(["--vision", mmproj]), kept(["--vision", mmproj, "--vision-tokens", "512"])
+    check(f"identity: the same encoder finds it again ({same} kept)", same >= 1)
+    check(f"identity: another token cap finds none ({other} kept)", other == 0)
+    again = kept(["--vision", mmproj])
+    check(f"identity: ... and leaves it for the first ({again} kept)", again >= 1)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -108,6 +136,9 @@ def main():
     slots = tempfile.mkdtemp(prefix="osmos-vision-slots-")
     base = ["--model", a.model, "--max-context", "16384", "--slot-dir", slots, "--slot-min", "16"] + \
         (["--vision-rows", a.rows] if a.rows else ["--vision", a.mmproj]) + a.extra.split()
+    if a.mmproj:
+        print("identity: a slot's image source", flush=True)
+        identity(a.exe, a.model, a.mmproj, a.extra.split())
     if a.mmproj:  # the encoder's grids: each image given once, its placeholders as many as its rows
         e = Engine(a.exe, base)
         grid = {}

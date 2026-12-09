@@ -187,7 +187,8 @@ static int die(const char *what)
   return 2;
 }
 
-static bool open_slots(Server *sv, const char *model, const SlotFlags *sf, char err[OSMOS_ERR])
+/* identity: the slots' (the model's, osmos_identity - and with images, their source's: vision_id below) */
+static bool open_slots(Server *sv, const char *model, const SlotFlags *sf, uint64_t identity, char err[OSMOS_ERR])
 {
   char dflt[4096];
   const char *slash = strrchr(model, '/');
@@ -196,7 +197,7 @@ static bool open_slots(Server *sv, const char *model, const SlotFlags *sf, char 
   const uint64_t avail = fit_ram_available(), room = avail > sv->ram_kept ? avail - sv->ram_kept : 0;
   const double cap_gb = sf->ram_gb; /* lower only: the room above --fill's is the most */
   const uint64_t ram = cap_gb >= 0 && (uint64_t)(cap_gb * (double)(1ull << 30)) < room ? (uint64_t)(cap_gb * (double)(1ull << 30)) : room;
-  const SlotsOptions so = {dir, (uint32_t)sf->cap, ram, sf->gb, (uint32_t)sf->min, sf->days, osmos_identity(sv->e)};
+  const SlotsOptions so = {dir, (uint32_t)sf->cap, ram, sf->gb, (uint32_t)sf->min, sf->days, identity};
   char serr[OSMOS_ERR] = "";
   if (!(sv->slots = slots_create(&so, serr)))
     return osmos_fail(err, "%s", serr);
@@ -318,6 +319,17 @@ static uint64_t hint_model_shards(uint64_t h, const char *first)
 /* the sized build's hint's file (build.c): beside the model, named by build-affecting options alone (version, full
    file metadata of all shards and aux files, model/aux paths, lanes, and build OsmosOptions - never argv[0] or
    runtime-only flags like --eos or --slot-*) */
+/* a slot's image rows are its image source's: the projector (its file's stat) and its token cap, or the rows
+   directory - another source's rows never reused. none (text alone): 0, the slots' identity the model's as before */
+static uint64_t vision_id(const char *mmproj, uint32_t tokens, const char *rows)
+{
+  if (!mmproj && !rows)
+    return 0;
+  const char *path = mmproj ? mmproj : rows;
+  uint64_t h = hint_path_stat(hint_str(hint_str(FNV_SEED, mmproj ? "mmproj" : "rows"), path), path);
+  return mmproj ? hint_mix(h, &tokens, sizeof tokens) : h;
+}
+
 static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOptions *o, int lanes, const char *mmproj,
                           uint32_t vision_tokens)
 {
@@ -681,7 +693,8 @@ int main(int argc, char **argv)
         sv.embd, vision_tokens, (double)enc_held / (double)(1ull << 30));
   if (osmos_reads_apart(sv.e)) /* (a client's - a test's - what a next turn reuses: its prompt's point, not its answer) */
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
-  if (!no_slots && !open_slots(&sv, model, &sf, err))
+  const uint64_t vid = vision_id(mmproj, vision_tokens, vision_rows), mid = osmos_identity(sv.e);
+  if (!no_slots && !open_slots(&sv, model, &sf, vid ? hint_mix(mid, &vid, sizeof vid) : mid, err))
   {
     rc = die(err);
     goto cleanup;

@@ -66,6 +66,8 @@ const char *mrope_run(const MropeRing *r, int32_t pos, uint32_t back, uint32_t n
       for (int a = 1; a < MROPE_AXES; a++)
         if (prev[a] - g[a] != origin)
           return "an image span continuing a cell not its image's row before";
+      if (origin < 0) /* (a cell its image's row before by its axes' differences, but past position 0) */
+        return "an image span continuing a cell not its image's row before";
     }
     else
       origin = pos + (int32_t)t == 0 ? 0 : after(t ? run[t - 1] : cell(r, pos - 1));

@@ -135,6 +135,14 @@ static void refusals(const Case *c)
   assert(mrope_run(&ring, 0, 0, c->n, sp, 1, out));            /* its rows past its grid's */
   sp[0] = (MropeSpan){0, 1, 1, im->grid};
   assert(mrope_run(&ring, 0, 0, 1, sp, 1, out));               /* a continuation at cell 0 */
+  { /* a continuation whose cell before matches its image's row before on every axis but sits below it: a 3x2x2
+       grid's row 7 is (1, 1, 1), text's cell 0 (0, 0, 0) - its origin -1, refused */
+    MropeRing r0 = {0};
+    const MropePos z = {0, 0, 0};
+    mrope_keep(&r0, 0, &z, 1);
+    const MropeSpan neg = {0, 1, 8, {3, 2, 2}};
+    assert(mrope_run(&r0, 1, 0, 1, &neg, 1, out));
+  }
   assert(!mrope_run(&ring, 0, 0, 3, NULL, 0, out));
   mrope_keep(&ring, 0, out, 3);                                /* text 0, 1, 2 */
   sp[0] = (MropeSpan){0, 1, 2, {1, 2, 2}};                     /* row 2 (0, 1, 0) after (2, 2, 2): not its row 1 */
