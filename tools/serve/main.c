@@ -5,16 +5,17 @@
                      [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] [--no-guess]
                      [--stream-ngram] [--kv-q8] [--no-int8] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text>]
                      [--profile] [--rope-stages <from:factor,...>] [--npu <dir> [--npu-share S]] [--stats]
-                     [--no-fit-hint] [--draft-max N] [--keep N] [--no-draft-depth]
+                     [--no-fit-hint] [--draft-max N] [--keep N] [--no-draft-depth] [--vision-rows <dir>]
                      [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]
                       [--recur-prompt-split]]
                      [--no-slots | --slot-cap N --slot-dir <dir> --slot-gb GB --slot-min N --slot-ram-gb GB
                       --slot-days D] [--serve]
      osmos-serve --version
 
-   in:  GEN <max_new> [rid=<r>] [spec=<0|1>] [mark=<n>] [temp=<t>] [top_p=<p>] [top_k=<k>] [seed=<s>] <id,id,...>
-        STOP [<rid>]   QUIT
-   out: READY <max_ctx> stop[ multi=N] / T [<rid>] <token> / PP [<rid>] <done> <total> <ms> <tok/s> <reused> /
+   in:  GEN <max_new> [rid=<r>] [spec=<0|1>] [mark=<n>] [temp=<t>] [top_p=<p>] [top_k=<k>] [seed=<s>]
+            [img=<at>:<hash>,...] <id,id,...>
+        IMG [rid=<r>] <hash> <path>   STOP [<rid>]   QUIT
+   out: READY <max_ctx> stop[ multi=N] / IMG [<rid>] <hash> <t> <h> <w> / T [<rid>] <token> / PP [<rid>] <done> <total> <ms> <tok/s> <reused> /
         DONE [<rid>] <produced> <prompt> <prompt_ms> <decode_ms> <finish> <accepted> <drafted> <reused> 0 0 /
         ERR [<rid>] <reason> / NOTE <text> (before READY, `NOTE reads apart: ...` where the family's prompt and decode
         are two maths: a next turn then reuses its prompt's point, its earlier answer read again)
@@ -64,6 +65,11 @@
    most-picked experts the router's alone and the only ones read (osmos/run/engine.h's keep) - one model for a given
    N, on any machine. the build's NOTE says how many a layer it kept. the default every expert.
    --stats: the forward's read counters on stderr at exit (the reads it waited on, their time; the guess's).
+   --vision-rows: images taken (OsmosOptions' vision: a family that takes none refuses it, by name), their rows an
+   encoder's kept in <dir>/<hash>.rows (images.c: the image source - the native encoder's place next). IMG gives a
+   request's image (its bytes' 64-bit FNV-1a: its identity) and answers its grid; the GEN's img= says where each
+   image's rows lie in its prompt (as many placeholder tokens as the grid's rows). a conversation keeps an image row
+   by its image's hash (gen_key), so a repeated picture is a prefix hit and another of its size is not.
    --serve: maya's, taken and ignored. maya's penalty and thinking keys are refused, named */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -92,8 +98,8 @@ static const char kUsage[] =
     "       [--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8]\n"
     "       [--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text|#id>]\n"
     "       [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F]\n"
-    "       [--keep N] [--no-draft-depth] [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]\n"
-    "        [--recur-prompt-split]]\n"
+    "       [--keep N] [--no-draft-depth] [--vision-rows <dir>]\n"
+    "       [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first] [--recur-prompt-split]]\n"
     "       [--no-slots | --slot-dir <dir> --slot-cap N --slot-gb GB --slot-ram-gb GB --slot-min N --slot-days D]\n"
     "       [--stats] [--serve] [--version] [--help]\n";
 
@@ -334,7 +340,7 @@ static void fit_hint_path(Server *sv, const OsmosFiles *files, const OsmosOption
   const uint64_t nums[] = {(uint64_t)lanes,     o->max_ctx,     o->max_tokens, o->fill,
                            o->kv_tokens,        o->kv_bytes,    share_bits,    (uint64_t)o->no_guess,
                            (uint64_t)o->stream_ngram, (uint64_t)o->kv_q8, (uint64_t)o->profile, (uint64_t)o->no_int8,
-                           o->keep};
+                           o->keep, (uint64_t)o->vision};
   h = hint_mix(h, nums, sizeof nums);
   if (o->recur) /* a looped adapter is GPU memory beside the build's (none: the hint's name as before) */
   {
@@ -377,7 +383,7 @@ int main(int argc, char **argv)
   const char *draft_max_arg = NULL, *draft_cum_arg = NULL;
   const char *recur = NULL, *recur_passes_arg = NULL, *recur_cd_arg = NULL, *cd_ref = NULL;
   const char *slot_dir = NULL, *slot_cap_arg = NULL, *slot_gb_arg = NULL, *slot_ram_arg = NULL, *slot_min_arg = NULL,
-             *slot_days_arg = NULL, *keep_arg = NULL;
+             *slot_days_arg = NULL, *keep_arg = NULL, *vision_rows = NULL;
   for (int i = 1; i < argc; i++)
   {
     const char *a = argv[i];
@@ -417,7 +423,7 @@ int main(int argc, char **argv)
              !strcmp(a, "--recur-cd-ref") ||
              !strcmp(a, "--slot-dir") || !strcmp(a, "--slot-cap") || !strcmp(a, "--slot-gb") ||
              !strcmp(a, "--slot-ram-gb") || !strcmp(a, "--slot-min") || !strcmp(a, "--slot-days") ||
-             !strcmp(a, "--keep"))
+             !strcmp(a, "--keep") || !strcmp(a, "--vision-rows"))
     {
       if (i + 1 >= argc)
       {
@@ -457,6 +463,7 @@ int main(int argc, char **argv)
       else if (!strcmp(a, "--slot-min")) slot_min_arg = v;
       else if (!strcmp(a, "--slot-days")) slot_days_arg = v;
       else if (!strcmp(a, "--keep")) keep_arg = v;
+      else if (!strcmp(a, "--vision-rows")) vision_rows = v;
     }
     else
     {
@@ -572,6 +579,18 @@ int main(int argc, char **argv)
     rc = die(err);
     goto cleanup;
   }
+  if (vision_rows && !fx.vision)
+  {
+    snprintf(err, sizeof err, "%s: an option it does not take: vision (image rows)", fx.family);
+    rc = die(err);
+    goto cleanup;
+  }
+  if (vision_rows && !images_rows_dir(&sv.img.src, vision_rows, err))
+  {
+    rc = die(err);
+    goto cleanup;
+  }
+  sv.embd = fx.embd;
   sv.round_tokens = fx.round_tokens;
   sv.window = fx.seed_window;
   /* Option A default: shared pool holds max_ctx tokens (at least one page per lane for small --max-context) */
@@ -600,7 +619,8 @@ int main(int argc, char **argv)
                           .recur_passes = recur_passes,
                           .recur_cd = (float)recur_cd,
                           .recur_cd_first = cd_ref && !strcmp(cd_ref, "first"),
-                          .recur_prompt_split = recur_prompt_split};
+                          .recur_prompt_split = recur_prompt_split,
+                          .vision = vision_rows != NULL};
   if (!no_fit_hint)
     fit_hint_path(&sv, &files, &o, lanes);
   conv = calloc((size_t)lanes, sizeof *conv);
@@ -628,6 +648,8 @@ int main(int argc, char **argv)
     if (kst.recur[0]) /* (the looped adapter's load line: what it runs, what it holds unused) */
       out("NOTE recur: %s\n", kst.recur);
   }
+  if (vision_rows)
+    out("NOTE vision: image rows %u wide, from %s\n", sv.embd, vision_rows);
   if (osmos_reads_apart(sv.e)) /* (a client's - a test's - what a next turn reuses: its prompt's point, not its answer) */
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
   if (!no_slots && !open_slots(&sv, model, &sf, err))
@@ -660,5 +682,6 @@ cleanup:
     serve_unbuild(&sv, conv, lanes), free(conv);
   osmos_close(m);
   answer_rule_destroy(&sv.answer);
+  images_destroy(&sv.img);
   return rc;
 }
