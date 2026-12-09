@@ -9393,3 +9393,120 @@ does, is not checked. LoopCD applies to every row here; sushi applies it only to
   - `agent_bench` (`4×8`, `98,757` prompt tok, `32/32` exact vs `v0.26.1`): `qwen4-q4` **101.4 s** drafted / **136.6 s** plain (`p50/p95` TTFT `0.98 / 11.81 s`, turn done `8.84 / 19.94 s`, **−13.5%** wall); `qwen4-fp8` **114.4 s** drafted / **169.1 s** plain (`0.88 / 11.27 s`, `9.97 / 21.35 s`, **−17.4%** wall — beating `v0.26.1` Q4's `117.2 s`).
   - `throughput_bench` (`S=1/2/4/8`, SSD slots, `kv_tokens=65536`, `32/32` exact vs `v0.26.1`): `qwen4-q4` drafted **151.2 / 159.8 / 177.1 / 178.3 tok/s** (`95.6 s` `S=8` wall, **−15.3%**, `91–96%` acc), plain **47.8 / 72.4 / 102.4 / 126.0**; `qwen4-fp8` drafted **103.3 / 111.5 / 136.8 / 155.1 tok/s** (`106.7 s` `S=8` wall, **−20.7%**, `91–96%` acc — beating `v0.26.1` Q4 at every stream count), plain **29.5 / 48.4 / 73.6 / 93.9**.
 - **`osmos-api` & `osmos-serve` hardening, hot-path streamlining, and `SCOPE.md` memory safety:** Landed PR #117 (`served_name` + `ignore_fields` in `osmos.json`), 25 correctness fixes across `tools/api/` and `tools/serve/`, and a full latency + single-owner lifetime pass: early first/bonus-token emission before draft+verify (`−64.5 ms` live TTFT on Q4 `decode_bench`), coalesced 64 KiB `stdout` + buffered zero-copy `StdinBuf` (`multi.c`), `TCP_NODELAY` + vectored `sendmsg` + zero-alloc pre-formatted SSE chunking (`http.c`, `answer.c`, `engine.c`), 256-bucket CSR lead-byte special-token index (`src/text/tokenizer.c`), contiguous ASCII copy (`src/text/json.c`), direct owned `Json` tree builders (`request*.c`), lazy canonical dump in `loop.c`, and deterministic `engine_destroy()`/`drain_conns()` teardown. Zero-model latency micro-benchmark: **13.7×** faster SSE streaming (`5.61 → 0.41 ms` for `256×8` tokens) and **−27–30%** on 220 KB–850 KB coding requests (`34.32 → 25.10 ms`); verified with **0 bytes leaked** under ASan+LSan+UBSan (`make asan` + all 200 `test_api.py` + SIGTERM exit check) and **0 data races** under TSan (`make tsan` + 8-worker concurrent `osmos-api` stress).
+
+### unreleased: image input - the vision contract, q4x first (design + measured, 2026-12-08, issue #112)
+
+**the ask.** Qwen4-35B-A3B and Qwen3.8-Flash-Next are natively multimodal (their projector `qwen3vl_merger`,
+unsloth's `mmproj-BF16.gguf`); osmos read text alone. the design is kva19's, from Talus
+([nsbradley88/talus-public#7](https://github.com/nsbradley88/talus-public/pull/7): rows placed at the image pads, their
+2-D M-RoPE positions, the image's bytes' hash in the conversation's identity, an unusable image refused); the split is
+the operator's: this part the contract and q4x as its first implementation, the next (`src/vision/`, a native HIP
+`qwen3vl` + `qwen3vl_merger` encoder reading the mmproj) the rows' source. mtmd and Hugging Face are the oracles here,
+never dependencies.
+
+**the interface between the two** (osmos/run/engine.h): an encoder makes, per image, `OsmosImage` - F32 rows
+`[rows][embd]` (`embd` the model's `n_embd`: 2,048 Qwen4, 2,560 Flash-Next, after the merger) in raster order of the
+merged grid `(t, h, w)`, `rows = t h w`. the engine takes exactly that: `OsmosSpan {at, n, from, image}` - a step's
+tokens `at .. at + n - 1` (one sequence's) take the image's rows `from .. from + n - 1`. nothing else crosses: no
+pixels, no preprocessing, no projector in the engine.
+
+**the contract** (engine.h, "vision"): `OsmosOptions.vision` builds the step's tables and rows' buffers (a family that
+takes none refuses it by name: `OSMOS_TAKES_VISION`, as keep's); `OsmosFacts.vision` / `embd` say it before a build;
+`osmos_read_spans` / `osmos_batch_spans` are `osmos_read` / `osmos_batch` with spans, checked before any work (spans
+in order, apart, within one sequence's run, rows the model's width, a grid its rows, a continuation after its row). a
+step without spans is the old call: the family's `step`, not `step_spans` - the text path does not change.
+
+**positions** (osmos/model/mrope.h, a pure C module): a text token sits one past the greatest axis of the cell before
+it (text's `(c, c, c)` while no image came); an image's row r of `(t, h, w)` at its origin + `(r / hw, r / w % h,
+r % w)`, the origin the text position at its first row - Qwen-VL's `get_rope_index`, llama.cpp's mtmd. a cell's
+position is a function of the cells before it, so a sequence keeps only its last `MROPE_RING` (32) cells' - enough
+for a pooled block's members before its position (3) past a rollback's reach (8). an image cut between steps goes on
+as a continuation (`from > 0`), its origin read back from the cell before. held to transformers' own
+`Qwen3_5Model.get_rope_index` (test_mrope: 7 prompts, read whole and in runs of every size from 1, the ring after)
+and to llama.cpp's mtmd decoder positions (test_q4x_vision_gpu: every token of every case).
+
+**q4x** (the first implementation): interleaved M-RoPE (`mrope_imrope`: sections 11 / 11 / 10, pair i's axis
+`i % 3` here - transformers' `recomposition_frequencies`, llama.cpp's `is_imrope`) on every rotation that reads a
+position: the attention's q and k (and the fused cache write), the QSA indexer's q, and its pooled keys - a block's at
+its first member's position (llama.cpp's `new_pool_pos`, Talus's). a run carries a table only when its cells are not
+text's alone (`mpos` NULL: `pos0 + t` as ever - the kernels' text arithmetic unchanged). the rows go over the
+embedding before the hyper-connection streams; the n-gram layer hashes the model's image token for them
+(`ple.image_token_id`, llama.cpp's for an embedding). the ring is the state's (version 5), the mark's, a rollback's
+(nothing to undo: the cells below the position never change). the MTP head's seed reads the step's image rows (its
+embedding input, as vLLM's MTP reads `inputs_embeds`) and the step's table; its drafts sit at the text positions after.
+DFlash2 keeps cell positions (its drafts are proposals; the verify is exact). a vision build's buffers, the ledger's:
+the step's tables (`Q4X_POS_ROWS` x 3 int32, pinned beside), a draft step's, and the step's image rows
+(`max_tokens x n_embd` F32: 32 MiB on Qwen4, 40 on Flash-Next at 4,096 tokens).
+
+**osmos-serve**: `IMG [rid=] <hash> <path>` gives a request's image, answered with its grid; the rows come from an
+image source (tools/serve/images.c's seam: here `--vision-rows <dir>`, an encoder's rows kept by hash - the oracle's;
+the native encoder next). `GEN ... img=<at>:<hash>,...` names where each image's rows lie (as many placeholder tokens
+as its rows). a conversation holds an image row as `gen_key(hash, row)` - a negative key from the image's hash and the
+row - so the prefix cache, the points and the slots compare images by content: a repeated image is a hit even though
+an encoder is not bit-reproducible, and another image of the same size is not. a piece that cuts an image reads a
+continuation span.
+
+**osmos-api**: osmos.json's `vision` (`rows`, caps `max_images`, `max_bytes`, `max_pixels`; `fetch_urls` false only)
+starts osmos-serve with the source. each `image_url` in a user message: a `data:` URL, strict base64, image/png or
+image/jpeg whose bytes say the same, width x height from its header within the cap (Qwen3-VL's processor's 16,777,216
+pixels by default), named by its bytes' 64-bit FNV-1a; written to a 0700 directory of the server's own for the IMG,
+removed once answered. the dialects render the template's placeholder (`<|vision_start|><|image_pad|><|vision_end|>`,
+`chat_qwen.c` and `chat_qwen4.c` byte for byte with their references: the fixtures regenerated with image cases), the
+API repeats each image's one pad to its rows and sends `img=`. refused by name, the engine never asked: an image on a
+server without vision, outside a user message, an http(s) URL (no TLS client here), bad base64, a format not taken or
+not the URL's, past a cap, more pads than images, an image the source refuses (its run STOPped: the given images
+dropped).
+
+**recur** (#93, #104-#107, being rebased for 0.27.0): the rows enter at the embedding, before any layer; recur's
+visits run the layers on `b.h` as they do on text, each visit's attention built from the same runs - so each takes
+the run's table (`Q4xCache.mpos` beside its slot's pools). when both land the merge is the cache's initializer and
+`q4x_step`'s embedding call; the positions are per sequence, not per visit.
+
+**measured** (the Strix Halo box, 2026-12-08; llama.cpp master `a4e5552` with mtmd, its cache Q8_0 as osmos keeps
+it; Qwen4-35B-A3B UD-IQ4_XS, Qwen3.8-Flash-Next UD-IQ3_XXS; three image prompts - a square, a wide and a tall and a
+square in one prompt, 230-412 tokens - and one of text alone, `oracle/vision_cases.py`):
+- the positions: every token of every case llama.cpp's mtmd's own, and transformers' `get_rope_index` cut at every
+  place (test_mrope); the rotations: each pair at its axis' position the text path's bits there, plain and YaRN, the
+  pooled keys at their block's first member's alone (test_q4x_imrope_gpu).
+- the logits against llama.cpp's (the text rows after the first image, then llama.cpp's greedy answer fed back), KL
+  a row; beside them llama.cpp against itself with its cache F16, not Q8_0 - how far a reference moves on its own:
+
+| model, case | KL mean | KL median | greatest token the same | llama.cpp Q8_0 vs F16: KL mean | rows zeroed: KL mean |
+|---|---:|---:|---:|---:|---:|
+| Qwen4, square | 5.0e-2 | 8.8e-3 | 95.7% | 4.7e-2 | 6.2e-1 |
+| Qwen4, wide | 1.1e-1 | 9.7e-3 | 91.5% | 6.5e-2 | 1.5 |
+| Qwen4, tall + square | 1.6e-1 | 2.8e-2 | 86.6% | 9.1e-2 | 1.3 |
+| Qwen4, text alone | 7.0e-2 | 1.0e-2 | 93.5% | 7.6e-2 | - |
+| Flash-Next, square | 1.8e-2 | 2.8e-4 | 97.8% | 4.2e-3 | 3.2e-1 |
+| Flash-Next, wide | 1.3e-2 | 3.7e-4 | 96.8% | 5.8e-3 | 1.1 |
+| Flash-Next, tall + square | 2.1e-2 | 1.6e-3 | 100% | 3.9e-2 | 7.3e-1 |
+| Flash-Next, text alone | 1.3e-3 | 6.5e-5 | 100% | 4.8e-4 | - |
+
+  the image prompts sit where the text prompt sits against llama.cpp, within 0.5 - 4x of llama.cpp's own spread on a
+  cache change; a case's mean is set by a few rows where two tokens nearly tie (Qwen4's text prompt: mean 7.0e-2,
+  median 1.0e-2), so the test holds the text path's bar (test_q4x_forward_gpu's 5e-2, 90%) on the median and the
+  agreement of every image case's rows pooled: Qwen4 1.6e-2 and 90.6% (160 rows), Flash-Next 7.1e-4 and 98.4% (124);
+  each case nearer than its rows zeroed. the positions flattened to text's (each image row its own text position):
+  Qwen4 8.1e-2 / 1.5e-1 / 3.0e-1, Flash-Next 1.9e-2 / 2.2e-2 / 2.2e-2 - these rows move little with an image's
+  positions, which is why the positions are held exactly, above, not through the logits.
+- greedy answers: Qwen4's square and wide token for token llama.cpp's ("The image displays a red circle with the white
+  digit 7 on it.", "The word written in the image is **OSMOS**, and it is in **yellow** text."), its two-image one
+  the same content phrased otherwise; Flash-Next's two-image one llama.cpp's. on the wide and the square Flash-Next's
+  first answer token is not: llama.cpp's last prompt row is a near tie on the wide (0.245 / 0.242 / 0.193, its first
+  flipping with llama.cpp's own cache type) and osmos takes the third (the turn's end); on the square osmos puts 0.66 on a second `</think>`
+  where llama.cpp puts 0.22 - more than llama.cpp moves on its own there - then answers as llama.cpp does. every other
+  row of those prompts within the spread above; an open question for the encoder's part, on real photographs.
+- the bits: each case read whole, in pieces of 97 (its images cut: continuation spans), 4 and 8 lanes in one step
+  beside a text lane, a state saved mid-image and loaded, a mark mid-image gone back to, a rollback into an image -
+  every one the one read's last row and greedy rows; the MTP head drafted the bits of plain greedy (48 tokens, 56-77%
+  of drafts taken). osmos-serve (tools/serve/vision_test.py): pieces of 64 the tokens read whole; a case taken back
+  from its slot and held, all but its last token reused; the same text with another image of the same grid reused no
+  further than the image's first row; four lanes (two image prompts, two text) each its tokens alone.
+- the text path: decode_bench against upstream 0.26.1 (81f22876), both models, 2,048-token prompts, 64 tokens,
+  S = 1 / 2 / 4 / 8, plain and drafted - every stream's hash the base build's, this branch as built and as a vision
+  build (`--vision-rows`) on text. a vision build holds its tables and rows in the ledger (test_engine_ledger_gpu:
+  Flash-Next's vision build, an image read, every byte counted and given back).
+
+**not in it**: the encoder (the next part); video and audio (refused by name); fetching image URLs; images in
+system, assistant and tool messages (the API refuses them: a template that reorders tool results would move them);
+M-RoPE in DFlash2's own attention.
