@@ -33,7 +33,7 @@ __device__ inline uint64_t ld64(const uint8_t* p) {
 struct Codes {
   int w[kWords];
   int delta[4];  // 0: none (the IQ2s), else +-1 (the IQ1s)
-  int s21[2];    // a half's 2s + 1 (IQ3_XXS's 2 (2s + 1): its quarter as the eighth's); Q2_K's 8 sc
+  int s21[2];    // a half's 2s + 1 (IQ3_XXS's 2 (2s + 1): its quarter as the eighth's; IQ3_S's 8 (2s + 1)); Q2_K's 8 sc
   float d;
   int m8[2];     // Q2_K's: a half's 8 m, against dmin
   float dmin;
@@ -145,6 +145,18 @@ template <> __device__ inline void codes<quant::kIQ3_XXS>(const uint8_t* b, int 
     c.delta[k] = 0;
   }
   c.s21[0] = c.s21[1] = 2 * (2 * (int) (aux >> 28) + 1);
+  c.d = quant::f16(quant::ld16(b));
+}
+
+// IQ3_S: a chunk's two grid entries (9-bit indices) signed by its sign byte, the 32's scale (2s + 1) - 8 (2s + 1)
+// eighths
+template <> __device__ inline void codes<quant::kIQ3_S>(const uint8_t* b, int j, Codes& c) {
+  for (int k = 0; k < 4; k++) {
+    const int kk = 4 * j + k;
+    signed8(quant::iq3s_grid(b, kk), b[quant::kIq3sSigns + kk], c.w[2 * k], c.w[2 * k + 1]);
+    c.delta[k] = 0;
+  }
+  c.s21[0] = c.s21[1] = 8 * quant::iq3s_s21(b, j);
   c.d = quant::f16(quant::ld16(b));
 }
 

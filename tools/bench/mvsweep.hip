@@ -114,6 +114,8 @@ static void sweep(bool experts) {
   if (experts) {
     SWEEP_G(quant::kIQ4_NL, NT, "IQ4_NL", 2560, 640);
     SWEEP_G(quant::kIQ3_XXS, NT, "IQ3_XXS", 640, 2560);
+    SWEEP_G(quant::kIQ3_S, NT, "IQ3_S", 512, 2048);  // Qwen4 GSQ-RCO's gate / up and down
+    SWEEP_G(quant::kIQ3_S, NT, "IQ3_S", 2048, 512);
     SWEEP_G(quant::kIQ2_S, NT, "IQ2_S", 640, 2560);
     SWEEP_G(quant::kIQ4_XS, NT, "IQ4_XS", 2560, 640);
     SWEEP_G(quant::kQ2_0, NT, "Q2_0", 640, 2560);

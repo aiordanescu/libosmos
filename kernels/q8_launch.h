@@ -8,7 +8,7 @@
 
 // every type the lane takes: q8.h's codes<T> (the table's QTYPE_Q8 rows: test_qtype_gpu holds the two equal)
 #define Q8_TYPES(X)                                                                                              \
-  X(kIQ2_XXS) X(kIQ2_XS) X(kIQ1_M) X(kIQ1_S) X(kIQ2_S) X(kIQ3_XXS) X(kQ2_K) X(kQ3_K) X(kQ4_K) X(kQ4_0) X(kQ5_1) \
+  X(kIQ2_XXS) X(kIQ2_XS) X(kIQ1_M) X(kIQ1_S) X(kIQ2_S) X(kIQ3_XXS) X(kIQ3_S) X(kQ2_K) X(kQ3_K) X(kQ4_K) X(kQ4_0) X(kQ5_1) \
   X(kQ8_0) X(kQ5_K) X(kQ6_K) X(kIQ4_NL) X(kIQ4_XS) X(kMXFP4) X(kNVFP4) X(kQ2_0)
 
 namespace q8 {

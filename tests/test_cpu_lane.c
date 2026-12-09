@@ -129,6 +129,7 @@ int main(void)
   check(QTYPE_IQ2_XS, QTYPE_IQ2_XXS, 3, NULL);
   check(QTYPE_IQ1_M, QTYPE_IQ2_XS, 8, NULL);
   check(QTYPE_IQ3_XXS, QTYPE_Q2_K, 4, NULL); /* UD-IQ2_XXS's down types */
+  check(QTYPE_IQ3_S, QTYPE_IQ3_S, 4, NULL);  /* GSQ-RCO's */
   /* pinned: up to 8 of the cores this process may run on (any machine's - a CI runner's few, Strix Halo's 32) */
   cpu_set_t mine;
   int pins[8], n_pins = 0;

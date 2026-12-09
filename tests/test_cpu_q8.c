@@ -84,6 +84,16 @@ static void halves(uint32_t type, const uint8_t *b, int j, const int8_t *q, floa
         v[i] = (sg >> i) & 1 ? -(int)(uint8_t)(gr >> (8 * i)) : (int)(uint8_t)(gr >> (8 * i));
       *d = f16(ld16(b)), s21[h] = 2 * (2 * (int)(aux >> 28) + 1); /* d (0.5 + s) 0.5: 2 (2s + 1) eighths */
     }
+    else if (type == QTYPE_IQ3_S) /* gguf-py's IQ3_S: d, qs[64], qh[8] (a bit an index), signs[32], scales[4] */
+    {
+      const uint8_t *qq = b + 2 + 2 * k;
+      const uint32_t i0 = qq[0] | ((b[66 + j] >> (2 * c)) & 1) << 8, i1 = qq[1] | ((b[66 + j] >> (2 * c + 1)) & 1) << 8;
+      const uint64_t gr = (uint64_t)kIq3sGrid[i0] | (uint64_t)kIq3sGrid[i1] << 32;
+      const uint8_t sg = b[74 + k];
+      for (int i = 0; i < 8; i++)
+        v[i] = (sg >> i) & 1 ? -(int)(uint8_t)(gr >> (8 * i)) : (int)(uint8_t)(gr >> (8 * i));
+      *d = f16(ld16(b)), s21[h] = 8 * (2 * ((b[106 + j / 2] >> (4 * (j % 2))) & 0x0F) + 1); /* d (1 + 2s): 8 (2s + 1) eighths */
+    }
     else if (type == QTYPE_IQ1_S) /* gguf-py's IQ1_S: d, qs[32], qh u16[8] (3 index bits an 8, s in 12-14, sign 15) */
     {
       const uint32_t qh = ld16(b + 34 + 2 * (k / 4));
@@ -227,7 +237,7 @@ int main(void)
   assert(!cpu_q8_rows(13, x, QK, 0, 1, q, d, 1, y, 1)); /* Q5_K: not the contract's */
   assert(!cpu_q8_rows(16, x, 128, 0, 1, q, d, 1, y, 1) && !cpu_q8_rows(16, x, QK, 2, 1, q, d, 1, y, 1));
   assert(!cpu_q8_rows(16, x, QK, 0, 1, q, d, 0, y, 1) && !cpu_q8_rows(16, NULL, QK, 0, 1, q, d, 1, y, 1));
-  const uint32_t types[] = {QTYPE_IQ2_XXS, QTYPE_IQ2_XS, QTYPE_IQ1_M, QTYPE_IQ1_S, QTYPE_IQ2_S, QTYPE_IQ3_XXS, QTYPE_Q2_K};
+  const uint32_t types[] = {QTYPE_IQ2_XXS, QTYPE_IQ2_XS, QTYPE_IQ1_M, QTYPE_IQ1_S, QTYPE_IQ2_S, QTYPE_IQ3_XXS, QTYPE_IQ3_S, QTYPE_Q2_K};
   for (size_t i = 0; i < sizeof types / sizeof types[0]; i++)
   {
     check(types[i], 512);  /* 16 lanes, a full vector a step */

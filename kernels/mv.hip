@@ -39,6 +39,7 @@ constexpr Tune tune(quant::Type t, int nt) {
     case quant::kQ2_K:  // not measured: Q2_0's
     case quant::kNVFP4:  // not measured: Q2_0's (a 64-value block too)
     case quant::kIQ3_XXS:
+    case quant::kIQ3_S:
     case quant::kIQ4_XS: return {2, 2}; /* 4 for IQ3_XXS and IQ4_XS at 4 tokens, but a group shares one R */
     default: return {1, 1};
   }
@@ -236,6 +237,7 @@ constexpr Tune tune_group1(quant::Type t, bool short_row) {
     case quant::kIQ4_NL:
     case quant::kQ4_0:  // not measured: IQ4_NL's
     case quant::kIQ3_XXS:
+    case quant::kIQ3_S:
     case quant::kIQ4_XS:
     case quant::kQ2_0:
     case quant::kNVFP4:
@@ -305,6 +307,7 @@ extern "C" bool mv_group_tok(uint32_t type, const void* const* w, const int32_t*
     case quant::kIQ4_NL: return group_tok<quant::kIQ4_NL>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
     case quant::kQ4_0: return group_tok<quant::kQ4_0>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
     case quant::kIQ3_XXS: return group_tok<quant::kIQ3_XXS>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
+    case quant::kIQ3_S: return group_tok<quant::kIQ3_S>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
     case quant::kQ3_K: return group_tok<quant::kQ3_K>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
     case quant::kQ2_K: return group_tok<quant::kQ2_K>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
     case quant::kIQ4_XS: return group_tok<quant::kIQ4_XS>(w, cnt, xrow, n, max_cnt, rows, cols, x, xs, y, ys, s);
@@ -339,6 +342,7 @@ extern "C" bool mv_group(uint32_t type, const void* const* w, uint32_t n, uint32
     case quant::kMXFP8: return group<quant::kMXFP8>(w, n, rows, cols, x, x_mat, x_div, y, s);
     case quant::kFP8_128: return group<quant::kFP8_128>(w, n, rows, cols, x, x_mat, x_div, y, s);
     case quant::kIQ3_XXS: return group<quant::kIQ3_XXS>(w, n, rows, cols, x, x_mat, x_div, y, s);
+    case quant::kIQ3_S: return group<quant::kIQ3_S>(w, n, rows, cols, x, x_mat, x_div, y, s);
     case quant::kQ3_K: return group<quant::kQ3_K>(w, n, rows, cols, x, x_mat, x_div, y, s);
     case quant::kQ2_K: return group<quant::kQ2_K>(w, n, rows, cols, x, x_mat, x_div, y, s);
     case quant::kIQ4_XS: return group<quant::kIQ4_XS>(w, n, rows, cols, x, x_mat, x_div, y, s);
@@ -377,6 +381,7 @@ extern "C" bool mv_strided(uint32_t type, const void* w, uint32_t rows, uint32_t
     case quant::kMXFP8: return by_tokens<quant::kMXFP8>(w, rows, cols, x, xs, n_tok, y, ys, s);
     case quant::kFP8_128: return by_tokens<quant::kFP8_128>(w, rows, cols, x, xs, n_tok, y, ys, s);
     case quant::kIQ3_XXS: return by_tokens<quant::kIQ3_XXS>(w, rows, cols, x, xs, n_tok, y, ys, s);
+    case quant::kIQ3_S: return by_tokens<quant::kIQ3_S>(w, rows, cols, x, xs, n_tok, y, ys, s);
     case quant::kQ3_K: return by_tokens<quant::kQ3_K>(w, rows, cols, x, xs, n_tok, y, ys, s);
     case quant::kQ2_K: return by_tokens<quant::kQ2_K>(w, rows, cols, x, xs, n_tok, y, ys, s);
     case quant::kIQ4_XS: return by_tokens<quant::kIQ4_XS>(w, rows, cols, x, xs, n_tok, y, ys, s);
