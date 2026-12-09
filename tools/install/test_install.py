@@ -73,7 +73,7 @@ class Manifest(unittest.TestCase):
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
-                                           "qwen4-35b-a3b-fp8"})  # 0.6.10: one Qwen context, 512K - no 1M pack
+                                           "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs"})  # 0.6.10: one Qwen context, 512K - no 1M pack
         v = m["packs"]["osmos1.7b"]  # 0.10.0: LFM3's, its LSA maps beside it; 0.17.1: v-r15 (Q8_0), 256K; 0.21.0: npu-lfm3
         self.assertEqual((v["shards"], v["lsa"], v["npu"]), (["osmos1.7b-q8_0"], "osmos1.7b-lsa", "npu-lfm3"))
         for nid in ("npu-ds", "npu-qwen", "npu-lfm3"):
@@ -109,7 +109,8 @@ class Manifest(unittest.TestCase):
                    "inkling-2-mini-liberated": (1.0, None, None), "inkling-2-mini-liberated-s": (1.0, None, None),
                    "minicpm5": (1.0, 0.95, None),  # (0.23.0: its card's thinking mode - the pack thinks by default)
                    "qwen4-35b-a3b-q4": (1.0, 0.95, 20),  # (0.24.0; 0.25.1: renamed -q4, streamed BF16 Engram, inline MTP)
-                   "qwen4-35b-a3b-fp8": (1.0, 0.95, 20)}  # (0.25.1: lossless FP8_128 + BF16 + streamed BF16 Engram)
+                   "qwen4-35b-a3b-fp8": (1.0, 0.95, 20),  # (0.25.1: lossless FP8_128 + BF16 + streamed BF16 Engram)
+                   "qwen4-35b-a3b-gsq-iq3xxs": (1.0, 0.95, 20)}  # (ISTA-DASLab's GSQ-RCO: Qwen4's card's sampling)
         for pid, (t, p, k) in release.items():
             st = m["packs"][pid]["settings"]
             self.assertEqual((st.get("temperature"), st.get("top_p"), st.get("top_k")), (t, p, k), pid)
@@ -153,6 +154,16 @@ class Manifest(unittest.TestCase):
         self.assertEqual({pid: p["mmproj"] for pid, p in m["packs"].items() if p.get("mmproj")},
                          {"qwen4-35b-a3b-q4": "qwen4-35b-mmproj-bf16", "qwen4-35b-a3b-fp8": "qwen4-35b-mmproj-bf16",
                           "qwen38-ud-iq3_xxs": "qwen38-mmproj-bf16", "qwen38-ud-q4_k_xl": "qwen38-mmproj-bf16"})
+        gsq = m["packs"]["qwen4-35b-a3b-gsq-iq3xxs"]  # ISTA-DASLab's GSQ-RCO IQ3_XXS: IQ1_M .. IQ3_S experts, the same Engram
+        self.assertEqual((gsq["shards"], gsq["engram"], gsq["table"], gsq["drafter"], gsq["drafter_kind"], gsq["overlay"]),
+                         (["qwen4-35b-gsq-iq3xxs-1"], "qwen4-35b-engram-bf16", None, [], "inline", None))
+        self.assertEqual(gsq["settings"], q4_settings)
+        self.assertEqual((gsq["rig"]["efforts"], gsq["rig"]["effort"], gsq["rig"]["aliases"]),
+                         (["none", "low", "high", "xhigh"], "high", ["qwen4-gsq", "qwen4-iq3xxs"]))
+        g1 = m["files"]["qwen4-35b-gsq-iq3xxs-1"]
+        self.assertEqual((g1["repo"], g1["revision"], g1["sha256"]), ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                         "5ad37d0645bfce69cab202c1077fad1243e25bed",
+                         "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"))
         h = m["packs"]["hy4-flash"]  # 0.11.0: AngelSlim's Q3_K (the Engram table its shard 2), Tencent's own DFly2
         self.assertEqual((h["drafter"], h["drafter_kind"], h["table"]), (["hy4-dfly2"], "dfly", None))
         self.assertEqual({m["files"][f]["repo"] for f in h["shards"]}, {"AngelSlim/Hy4-flash-GGUF"})
@@ -763,7 +774,7 @@ class Recur(unittest.TestCase):
             self.assertEqual({(m["files"][f]["repo"], m["files"][f]["revision"]) for f in c["files"]}, {(repo, rev)}, ck)
             self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
             self.assertEqual(manifest.recur_checkpoint(v3, c, m), names[0], ck)
-        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"):
+        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs"):
             self.assertEqual(m["packs"][pid]["recur"], ["alesha-v3-qwen4", "loop4hc"], pid)
             self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
             self.assertTrue(manifest.drafter_beside(m["packs"][pid], {}), pid)  # (its inline MTP head beside the adapter)
@@ -947,7 +958,7 @@ class RecurLoop4HC(unittest.TestCase):
             self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
         self.assertEqual(m["files"]["loop4hc-v30-fp32"]["sha256"],  # (the card's own table)
                          "9f0f2f9bed59464da6517f306fb074369ce13741924af9cb97b3595462e99214")
-        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"):
+        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs"):
             p, want = m["packs"][pid], {"checkpoint": "loop4hc"}
             self.assertEqual(manifest.pack_adapters(p), ["alesha-v3-qwen4", "loop4hc"])
             self.assertEqual(osmos_install.needed(m, [pid], False, recur=want)[-2:], l["checkpoints"]["loop4hc"]["files"])
@@ -1823,7 +1834,7 @@ class Rig(unittest.TestCase):
                        "inkling-2-mini-liberated": "inkling-2-mini-liberated",
                        "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s",
                        "minicpm5": "minicpm5", "qwen4-35b-a3b-q4": "qwen4-35b-a3b-q4",
-                       "qwen4-35b-a3b-fp8": "qwen4-35b-a3b-fp8"})
+                       "qwen4-35b-a3b-fp8": "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-a3b-gsq-iq3xxs"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'
 
