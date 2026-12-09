@@ -10,6 +10,8 @@
 typedef struct Config
 {
   char pack[64];
+  char served_name[128]; /* GET /v1/models' id and the replies' model (served_name): "" osmos-<pack> */
+  ApiIgnore ignore;      /* ignore_fields: unknown request fields dropped unread (api.h) */
   char model[PATH_MAX], engram[PATH_MAX], picks[PATH_MAX], drafter[PATH_MAX], overlay[PATH_MAX], lsa[PATH_MAX]; /* "" when none */
   double budget_gib, drafted_budget_gib; /* a fixed budget, plain and drafting; 0: sized to the GPU (auto) */
   bool fill_set;  /* fill_gib given: osmos-serve's --fill (the RAM kept free); else its own 8 GiB */

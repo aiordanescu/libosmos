@@ -383,7 +383,11 @@ int main(int argc, char **argv)
       return die("--keepalive-ms: a whole number of milliseconds, 100 to 600000");
     api.keepalive_ms = (uint32_t)v;
   }
-  snprintf(api.model, sizeof api.model, "osmos-%s", c.pack);
+  if (c.served_name[0]) /* (osmos.json's served_name: the id clients already name, e.g. another server's) */
+    snprintf(api.model, sizeof api.model, "%s", c.served_name);
+  else
+    snprintf(api.model, sizeof api.model, "osmos-%s", c.pack);
+  api.ignore = c.ignore;
   snprintf(api.pack, sizeof api.pack, "%s", c.pack);
   if (c.recur[0]) /* (the adapter's name: its path's last part, a trailing slash aside) */
   {

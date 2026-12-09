@@ -24,6 +24,18 @@
    closed */
 #define API_REQUEST_S 10
 #define API_ORIGINS_MAX 16 /* --allow-origin's at most */
+
+/* osmos.json's ignore_fields: request fields osmos-api does not know, named by the operator to be dropped unread
+   instead of refused (a client or a gateway that always sends its own, e.g. LiteLLM's max_thinking_tokens); "*" any
+   field osmos-api does not know. a field osmos-api knows keeps its meaning and its refusals (stop, n, penalties) */
+#define API_IGNORE_MAX 32
+#define API_IGNORE_NAME 64
+typedef struct ApiIgnore
+{
+  bool any;  /* "*": every field osmos-api does not know */
+  unsigned n;
+  char name[API_IGNORE_MAX][API_IGNORE_NAME];
+} ApiIgnore;
 #define API_BODY_S_MB 1
 
 /* a GEN's run: the tokens as they come, then its DONE (or ERR); its owner waits on cv */
@@ -187,6 +199,7 @@ typedef struct Api
   const char *allow[API_ORIGINS_MAX]; /* --allow-origin's: browsers' origins taken (CORS), any other refused */
   uint32_t keepalive_ms; /* a stream's keep-alive comment past this quiet (--keepalive-ms) */
   int n_allow;
+  ApiIgnore ignore; /* osmos.json's ignore_fields: unknown request fields dropped unread, not refused */
   long long started;
   pthread_mutex_t seen_mu;
   PromptSeen seen[API_PROMPT_RING];

@@ -28,8 +28,10 @@ typedef struct Request
   Loop loop; /* the history's loop signals (loop.h): reported beside the answer */
 } Request;
 
+/* ignore: osmos.json's ignore_fields (api.h), the unknown fields dropped unread (NULL: every unknown one refused) */
 bool request_read(const Json *body, const struct Dialect *d, bool fill_orphans, bool preserve_default,
-                  double temperature, double top_p, unsigned top_k, Request *r, char err[OSMOS_ERR]);
+                  double temperature, double top_p, unsigned top_k, const struct ApiIgnore *ignore, Request *r,
+                  char err[OSMOS_ERR]);
 void request_free(Request *r);
 
 /* shared by the readers: the effort asked (reasoning_effort, else chat_template_kwargs'), a failure, the tools as

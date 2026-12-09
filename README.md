@@ -105,6 +105,7 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 **Everyday tuning tips:**
 - **Browser UIs (Open WebUI, etc.):** localhost is locked down against arbitrary web pages by default; pass `--allow-origin http://localhost:3000` when starting `osmos-api`.
 - **Multiple agents at once:** set `"parallel": 4` (or `8`) in your pack's `osmos.json`. In `v0.22.0`, all lanes share one dynamic GPU KV pool (sized to `max_context` by default). To expand or cap the shared pool explicitly, pass `--kv-tokens 1m` or set `"kv_tokens"` / `"kv_gb"` in `osmos.json` (and `--ctx 512k` / `1m` to change context length).
+- **Replacing another server behind existing clients:** `"served_name": "Qwen4-35B-A3B"` in `osmos.json` makes `GET /v1/models` list (and replies name) the id clients already use instead of `osmos-<pack>`. osmos-api refuses a request field it does not know (a misspelt `max_token` would otherwise run unbounded); a gateway or client that always sends its own (LiteLLM's `max_thinking_tokens`, OpenAI SDKs' `prompt_cache_key`) can be named in `"ignore_fields": ["max_thinking_tokens", "prompt_cache_key"]` to be dropped unread, or `["*"]` for every unknown field. Fields osmos-api knows keep their meaning and refusals (`stop`, `n`, penalties, a forced tool call).
 - **Restarting a previously installed pack later:**
   ```sh
   ./bin/osmos-api --config ~/Models/osmos/inkling-2-mini/osmos.json --port 8091

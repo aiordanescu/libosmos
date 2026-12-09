@@ -136,11 +136,58 @@ static bool recur(Config *c, const Json *v, char *err)
   return c->recur[0] && c->recur_passes ? true : fail(err, "path and passes are needed", "recur");
 }
 
+/* osmos.json's served_name: the model's id as clients list and name it (vLLM's --served-model-name) - printable
+   ASCII, no space or quote, under 128 bytes */
+static bool served_name(Config *c, const Json *v, char *err)
+{
+  if (v->type != JSON_STRING || !v->len || v->len >= sizeof c->served_name)
+    return fail(err, "a model id (1 to 127 characters)", "served_name");
+  for (size_t i = 0; i < v->len; i++)
+    if (v->s[i] <= ' ' || v->s[i] > '~' || v->s[i] == '"' || v->s[i] == '\\')
+      return fail(err, "a model id of printable ASCII, no space, quote or backslash", "served_name");
+  memcpy(c->served_name, v->s, v->len + 1);
+  return true;
+}
+
+/* osmos.json's ignore_fields: a list of request field names (each 1 to 63 bytes, [A-Za-z0-9_.-]) or "*" - each an
+   unknown field dropped unread rather than refused; the list at most API_IGNORE_MAX names */
+static bool ignore_fields(Config *c, const Json *v, char *err)
+{
+  if (v->type != JSON_ARRAY || !v->n || v->n > API_IGNORE_MAX)
+    return fail(err, "a list of 1 to 32 request field names, or [\"*\"] (every field osmos-api does not know)",
+                "ignore_fields");
+  memset(&c->ignore, 0, sizeof c->ignore); /* (a key given twice: the last) */
+  for (size_t i = 0; i < v->n; i++)
+  {
+    const Json *x = v->item[i];
+    if (x->type != JSON_STRING || !x->len || x->len >= API_IGNORE_NAME)
+      return fail(err, "each a field name (1 to 63 characters) or \"*\"", "ignore_fields");
+    if (!strcmp(x->s, "*"))
+    {
+      c->ignore.any = true;
+      continue;
+    }
+    for (size_t k = 0; k < x->len; k++)
+    {
+      const char ch = x->s[k];
+      if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' ||
+            ch == '-' || ch == '.'))
+        return fail(err, "each a field name of letters, digits, '_', '-' or '.', or \"*\"", "ignore_fields");
+    }
+    memcpy(c->ignore.name[c->ignore.n++], x->s, x->len + 1);
+  }
+  return true;
+}
+
 static bool field(Config *c, const char *k, const Json *v, char *err)
 {
   double x;
   if (!strcmp(k, "pack"))
     return str(v, c->pack, sizeof c->pack, k, err);
+  if (!strcmp(k, "served_name"))
+    return served_name(c, v, err);
+  if (!strcmp(k, "ignore_fields"))
+    return ignore_fields(c, v, err);
   if (!strcmp(k, "title"))
     return v->type == JSON_STRING || fail(err, "a string", k);
   if (!strcmp(k, "model"))
