@@ -9614,3 +9614,33 @@ PR 2 stacked on PR 1: the encoder above is the `ImageSource` PR 1 left as its se
   first on its own ledger, then the build; HIP's bytes are the two ledgers' at every step, a real picture encoded and its
   rows read at the pads, and everything given back.
 
+**measured end to end** (2026-12-08, the Strix Halo box; Qwen4-35B-A3B UD-IQ4_XS and Qwen3.8-Flash-Next UD-IQ3_XXS, each
+with its pinned mmproj, through osmos-api's `/v1/chat/completions` with base64 `data:` URLs, greedy, thinking off):
+- **against llama.cpp** (llama-server `a4e5552`: the same GGUF and mmproj, 64 .. 1,024 tokens an image, Q8_0 cache), 11
+  images (seven photos - COCO val2017, Qwen-VL's demo, an 18 MP camera photo - a sign, a bar chart, PR 1's square and
+  wide): the prompt's token count the same on every image (the same grids, the same template); every answer's first
+  word the same on both models; the greedy texts part later (word 1 .. 42), as text prompts alone part between the
+  two engines (Qwen4: word 1 .. 27; Flash-Next: 7 .. 67). Both read the sign verbatim and the chart's tallest bar's
+  value.
+- **concurrency**: four image and four text requests, alone, then 2, 4 and 8 at once: every answer byte for byte its
+  own alone, both models.
+- **prefix**: a conversation that repeats its image reuses its history (Qwen4: 543 of 569 tokens, then 906 of 907
+  for the same request again; Flash-Next: 531 of 559, 978 of 979); the same text with another image reuses nothing.
+- **refusals** (13): bad or cut base64, GIF, WebP, JPEG bytes named PNG, a corrupt PNG, a cut JPEG, past the pixel
+  cap, past the byte cap, an http URL, an image in an assistant turn, 65 images, a part without a URL - each a 4xx with
+  its reason, the engine never answering without the picture.
+- **text alone untouched**: `decode_bench` against v0.26.1 (S=1/2/4/8, plain and drafted): every stream's hash the
+  base's, as built and with `--vision` on, both models. `tools/serve/vision_test.py --mmproj` passes on both.
+- **with recur**: a scratch merge with 0.27.0's release branch (Qwen4 + alesha-v3, T = 3) answers the same images and
+  refuses the same requests.
+- **osmos-serve alone** (Qwen4, one lane): an IMG answered in 50 .. 95 ms (read, hashed, decoded, resized, encoded),
+  its 230 .. 412-token prompt read in 0.24 .. 0.40 s.
+
+**PR 1's open question** (Flash-Next's first answer token against llama.cpp's on two of three image prompts) was the
+oracle's: `qwen_vision_dump` joined its case file line by line and dropped the last newline, so every oracle prompt
+ended `</think>\n` where the template has `</think>\n\n`. that last row - the first answer token's - was off the
+template and fragile: llama.cpp's own best token on it moved with its cache type (Q8_0 or F16) and with the encoder
+that made the rows (mtmd's, this encoder's, transformers'), from 0.21 to 0.49 on a second `</think>` on the square.
+read verbatim, the row is decisive in llama.cpp (0.69 .. 0.83 on its token, every cache and row source), and osmos's
+first answer token is llama.cpp's on all four cases (square, wide, and two photos), with mtmd's rows and with this
+encoder's (every image row's greatest token 97.3% / 98.9% the same, KL median 2.0e-4 / 3.2e-4).
