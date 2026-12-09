@@ -121,6 +121,21 @@ RENDER = [
     ([{"role": "user", "content": "  keep outer spaces  \n"}], None, True, None, None),
     ([{"role": "user", "content": ["raw ", {"type": "text", "text": "part"}]}], None, True, None, None),
     ([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}], None, True, None, None),
+    # images (osmos-api's vision): around text, two in a turn, a bare image part, in a later turn, a system's and a
+    # tool's (the encoder renders them in any role)
+    ([{"role": "user", "content": ["look: ", {"type": "image_url", "image_url": {"url": "x"}}, " - what is it?"]}],
+     None, True, None, None),
+    ([{"role": "user", "content": [{"type": "image", "image": "a"}, {"type": "text", "text": "and"},
+                                   {"type": "image_url", "image_url": {"url": "b"}}]}], None, False, None, None),
+    ([{"role": "user", "content": [{"type": "image", "image": "a"}, "first"]},
+      {"role": "assistant", "content": "a cat", "reasoning_content": "it is a cat"},
+      {"role": "user", "content": [{"type": "text", "text": "and this?"}, {"type": "image_url", "image_url": {"url": "c"}}]}],
+     None, True, None, None),
+    ([{"role": "system", "content": [{"type": "text", "text": "see "}, {"type": "image", "image": "s"}]}, U], None, True,
+     None, None),
+    ([U, {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", **call("get_weather", {"city": "Paris"})}]},
+      {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "chart:"}, {"type": "image", "image": "t"}]}],
+     TOOLS, True, None, None),
     ([{"role": "user", "content": [{"type": "video", "video": "x"}]}], None, True, None, None),
     ([{"role": "user", "content": [{"type": "audio", "audio": "x"}]}], None, True, None, None),
     ([{"role": "user", "content": 3}], None, True, None, None),
@@ -178,13 +193,14 @@ PARSE = [
 
 
 def media(messages):
+    """a video or an audio part: rendered by the encoder, refused by osmos (an image osmos renders: its vision)"""
     for m in messages:
         c = m.get("content")
         if isinstance(c, list):
             for p in c:
                 if isinstance(p, dict) and (
-                    p.get("type") in ("image", "image_url", "video", "video_url", "audio", "audio_url")
-                    or any(k in p for k in ("image", "image_url", "video", "video_url", "audio", "audio_url"))
+                    p.get("type") in ("video", "video_url", "audio", "audio_url")
+                    or any(k in p for k in ("video", "video_url", "audio", "audio_url"))
                 ):
                     return True
     return False

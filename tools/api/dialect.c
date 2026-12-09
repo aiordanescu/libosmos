@@ -141,7 +141,7 @@ static bool hy4_drops(const Request *r)
 }
 
 static Dialect hy4_dialect = {"hy_v4_flash", NULL, NULL, NULL, false, hy4_refused, request_hy4, hy4_render, hy4_parse,
-                              hy4_drops, NULL, NULL, NULL, NULL, false, false};
+                              hy4_drops, NULL, NULL, NULL, NULL, false, false, NULL};
 
 /* the hy4 dialect's markers from the model's template, or NULL: not Hy4-flash's template */
 static const Dialect *hy4_of(const char *tmpl)
@@ -157,27 +157,27 @@ static const Dialect *hy4_of(const char *tmpl)
 
 static const Dialect kDialects[] = {
     {"deepseek41", CHAT_EOS, CHAT_THINK_END, CHAT_CALLS_START, false, chat_refused, request_ds, ds_render, ds_parse,
-     ds_drops, CHAT_THINK_END, NULL, NULL, NULL, false, true},
+     ds_drops, CHAT_THINK_END, NULL, NULL, NULL, false, true, NULL},
     {"qwen4exp", QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused, request_qwen, qwen_render, qwen_parse,
-     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, true, false},
+     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, true, false, QCHAT_IMAGE_PAD},
     /* LFM3's (osmos1.7b): ChatML with <think>, Qwen3.5's calls - its template drops reasoning before the last user
        message unless preserve_thinking (the request's, off unless true: the template's default) */
     {"lfm3", LCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, lchat_refused, request_lfm3, lfm3_render, lfm3_parse,
-     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, false, false},
+     qwen_drops, QCHAT_THINK_END, NULL, NULL, NULL, false, false, NULL},
     /* MiniCPM5's: ChatML with <think>, its calls <function name=".."> after the content (the parse cuts there) */
     {"minicpm5_moe", MCHAT_EOS, QCHAT_THINK_END, "<function", true, mchat_refused, request_mc5, mc5_render, mc5_parse,
-     NULL, QCHAT_THINK_END, NULL, NULL, NULL, false, false},
+     NULL, QCHAT_THINK_END, NULL, NULL, NULL, false, false, NULL},
     /* Inkling's turn: blocks, the thinking optional (none at effort 0) - no answer-after (a block's end is every
        block's: the rule would refuse a text block's end of turn) */
     {"inkling2", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
-     NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false},
+     NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false, NULL},
     {"inkling2_loop", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
-     NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false},
+     NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false, NULL},
 };
 
 static const Dialect kQwen4Dialect = {"qwen4exp",  QCHAT_EOS, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused,
                                       request_qwen4, qwen4_render, qwen_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL,
-                                      NULL, true, false};
+                                      NULL, true, false, QCHAT_IMAGE_PAD};
 
 const Dialect *dialect_of(const char *arch, const char *pre, const char *tmpl)
 {

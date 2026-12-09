@@ -75,6 +75,17 @@ RENDER = [
     ([{"role": "user", "content": "\x1c\x85 padded \xa0 "}], None, True, None, None),
     ([{"role": "user", "content": [{"type": "text", "text": "a "}, {"text": "b"}]}], None, True, None, None),
     ([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}], None, True, None, None),
+    # images (osmos-api's vision): around text, two in a turn, a bare image part, in a later turn; a system's refused
+    ([{"role": "user", "content": [{"type": "text", "text": "look: "}, {"type": "image_url", "image_url": {"url": "x"}},
+                                   {"type": "text", "text": " - what is it?"}]}], None, True, None, None),
+    ([{"role": "user", "content": [{"type": "image", "image": "a"}, {"type": "text", "text": "and"},
+                                   {"image_url": {"url": "b"}}]}], None, False, None, None),
+    ([{"role": "user", "content": [{"image": "a"}, {"type": "text", "text": "first"}]},
+      {"role": "assistant", "content": "a cat", "reasoning_content": "it is a cat"},
+      {"role": "user", "content": [{"type": "text", "text": "and this?"}, {"type": "image_url", "image_url": {"url": "c"}}]}],
+     None, True, None, None),
+    ([{"role": "system", "content": [{"type": "text", "text": "see "}, {"type": "image", "image": "s"}]}, U], None, True,
+     None, None),
     ([{"role": "user", "content": [{"type": "video", "video": "x"}]}], None, True, None, None),
     ([{"role": "user", "content": [{"type": "audio"}]}], None, True, None, None),
     ([{"role": "user", "content": 3}], None, True, None, None),
@@ -178,8 +189,9 @@ def main():
 
 
 def media(messages):
+    """a video part: rendered by the template, refused by osmos (an image osmos renders: its vision)"""
     parts = [p for m in messages if isinstance(m.get("content"), list) for p in m["content"]]
-    return any("image" in p or "image_url" in p or "video" in p or p.get("type") in ("image", "video") for p in parts)
+    return any(isinstance(p, dict) and ("video" in p or p.get("type") == "video") for p in parts)
 
 
 def roundtrip(tpl, messages, i, tools, effort):

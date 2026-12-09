@@ -12,6 +12,7 @@
 #include "osmos/text/chat.h"
 #include "osmos/text/json.h"
 #include "osmos/text/tokenizer.h"
+#include "image.h"
 
 #define API_LINGER_MS 2000 /* a refused request's bytes drained this long at most (http_linger) */
 #define API_BODY_MAX (8u << 20) /* a request's body: twice the largest real one - 1M tokens (API_CTX_MAX) x ~3 bytes a
@@ -53,6 +54,8 @@ typedef struct Run
   unsigned pp_held, pp_seq;
   char via[16]; /* prompt reuse source from PP (held, rollback, prompt-point, user-point, slot, none) */
   double prompt_ms, decode_ms;
+  unsigned imgs;          /* IMG answers it has had (engine_image's: each its grid in img_grid) */
+  unsigned img_grid[3];
   struct Run *next;
 } Run;
 
@@ -117,6 +120,17 @@ typedef struct Sampling
 } Sampling;
 Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
                 char err[OSMOS_ERR]);
+/* a run in parts (images first): engine_open its rid; engine_image an IMG for it (its grid answered, or the run ended
+   with why: false); engine_gen its GEN, each image's rows at at[i] (img=) */
+typedef struct GenImg
+{
+  unsigned at;
+  uint64_t hash;
+} GenImg;
+Run *engine_open(Engine *e, char err[OSMOS_ERR]);
+bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned grid[3], char err[OSMOS_ERR]);
+void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
+                const GenImg *img, size_t k);
 void engine_stop(Engine *e, Run *r);
 void engine_release(Engine *e, Run *r);
 bool engine_ready(Engine *e, unsigned *max_ctx);
@@ -203,6 +217,7 @@ typedef struct Api
   uint32_t keepalive_ms; /* a stream's keep-alive comment past this quiet (--keepalive-ms) */
   int n_allow;
   ApiIgnore ignore; /* osmos.json's ignore_fields: unknown request fields dropped unread, not refused */
+  ApiVision vision; /* images taken (osmos.json's vision), their caps and placeholder */
   long long started;
   pthread_mutex_t seen_mu;
   PromptSeen seen[API_PROMPT_RING];

@@ -42,6 +42,8 @@ typedef struct Dialect
                      that takes the pack's: Request.preserve_default) */
   bool has_format; /* true when the template supports response_format (DeepSeek only; others refuse non-text once in
                       request_read) */
+  const char *image_pad; /* its image placeholder token's text (an image part its template renders: one, osmos-api
+                            repeats it to the image's rows), or NULL: no images */
 } Dialect;
 
 /* the dialect of a model family, or NULL (one naming more than DIALECT_REFUSED_MAX refused texts too) - pre the model's

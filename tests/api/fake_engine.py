@@ -2,8 +2,9 @@
 """osmos-serve's protocol, scripted, for osmos-api's tests: READY after FAKE_DIR/ready appears; a GEN answered with
 the ids in FAKE_DIR/reply (its first line; a second line, if any, the finish: stop by default, "exit" to die
 mid-answer), a token every FAKE_DIR/pace seconds (0.01), FAKE_DIR/delay seconds (none) before the first (a long
-prompt's read); a STOP ends its run (cancel). every line in, and the argv,
-logged to FAKE_DIR/log"""
+prompt's read); a STOP ends its run (cancel); an IMG answered with the grid in FAKE_DIR/img_grid ("1 2 2" by
+default), or refused (ERR) when its hash is in FAKE_DIR/img_refuse - its file's bytes' FNV-1a logged beside it (the
+bytes osmos-api wrote). every line in, and the argv, logged to FAKE_DIR/log"""
 import os
 import sys
 import threading
@@ -72,6 +73,31 @@ def answer(rid, prompt_n):
     out(f"DONE {rid} {n} {prompt_n} 12.5 {n * 10.0} {'cancel' if finish == 'hold' else finish} 0 0 0 0 0")
 
 
+def fnv(b):
+    h = 1469598103934665603
+    for x in b:
+        h = ((h ^ x) * 1099511628211) & 0xffffffffffffffff
+    return h
+
+
+def image(line):
+    _, rid, hsh, path = line.split(" ", 3)
+    rid = rid.split("=")[1]
+    try:
+        with open(path, "rb") as f:
+            got = "%016x" % fnv(f.read())
+    except OSError:
+        got = "unread"
+    log(f"IMGFILE {hsh} {got}")
+    rp = os.path.join(D, "img_refuse")
+    if os.path.exists(rp) and hsh in open(rp).read():
+        out(f"ERR {rid} the image source refused it")
+        return
+    gp = os.path.join(D, "img_grid")
+    grid = open(gp).read().strip() if os.path.exists(gp) else "1 2 2"
+    out(f"IMG {rid} {hsh} {grid}")
+
+
 log("ARGV " + " ".join(sys.argv[1:]))
 while not os.path.exists(os.path.join(D, "ready")):
     time.sleep(0.02)
@@ -86,6 +112,8 @@ for line in sys.stdin:
         parts = line.split()
         rid = parts[2].split("=")[1]
         threading.Thread(target=answer, args=(rid, len(parts[-1].split(","))), daemon=True).start()
+    elif line.startswith("IMG "):
+        image(line)
     elif line.startswith("STOP "):
         stopped.add(line.split()[1])
     elif line == "QUIT":
