@@ -194,6 +194,33 @@ AVX512 static INLINE void pair_iq3_xxs(const uint8_t *b, int j, Pair *p)
   p->d = f16(ld16(b));
 }
 
+/* IQ3_S's: a block's 4 chunks each two grid entries (9-bit indices: qs's bytes, qh's bits 2c and 2c + 1 of the block's
+   byte), signed by the chunk's sign byte; both halves 8 (2s + 1) - its whole as the contract's eighth (<= 248: a byte) */
+#define IQ3_S_QH 66
+#define IQ3_S_SIGNS 74
+#define IQ3_S_SCALES 106
+AVX512 static INLINE void pair_iq3_s(const uint8_t *b, int j, Pair *p)
+{
+  uint64_t g[8];
+  uint32_t s21 = 0;
+  for (int blk = 0; blk < 2; blk++)
+  {
+    const uint8_t *q = b + 2 + 8 * (j + blk);
+    const uint32_t qh = b[IQ3_S_QH + j + blk];
+#pragma GCC unroll 4
+    for (int k = 0; k < 4; k++)
+      g[4 * blk + k] = (uint64_t)kIq3sGrid[q[2 * k] | ((qh >> (2 * k)) & 1) << 8] |
+                       (uint64_t)kIq3sGrid[q[2 * k + 1] | ((qh >> (2 * k + 1)) & 1) << 8] << 32;
+    const uint32_t s = (b[IQ3_S_SCALES + (j + blk) / 2] >> (4 * ((j + blk) % 2))) & 0x0F;
+    s21 |= 8 * (2 * s + 1) * 0x0101u << (16 * blk);
+  }
+  p->mag = _mm512_set_epi64((long long)g[7], (long long)g[6], (long long)g[5], (long long)g[4], (long long)g[3],
+                            (long long)g[2], (long long)g[1], (long long)g[0]);
+  p->neg = _cvtu64_mask64(ld64(b + IQ3_S_SIGNS + 4 * j));
+  p->s21 = s21;
+  p->d = f16(ld16(b));
+}
+
 /* Q2_K's: two blocks' 2-bit codes (the same 32 bytes of qs at shifts 2 (j % 4) and 2 (j % 4) + 2), no signs; each
    half's 8 sc and 8 m from its scale byte (bytes 2j .. 2j + 3: block j's halves, then j + 1's), d and dmin */
 #define Q2_K_NIBBLES 0x0F0F0F0Fu
@@ -220,6 +247,7 @@ AVX512 static INLINE void pair_q2_k(const uint8_t *b, int j, Pair *p)
    : (type) == QTYPE_IQ2_S  ? pair_iq2_s(b, j, p)                                                                 \
    : (type) == QTYPE_IQ1_S  ? pair_iq1_s(b, j, p)                                                                 \
    : (type) == QTYPE_IQ3_XXS ? pair_iq3_xxs(b, j, p)                                                              \
+   : (type) == QTYPE_IQ3_S  ? pair_iq3_s(b, j, p)                                                                 \
    : (type) == QTYPE_Q2_K   ? pair_q2_k(b, j, p)                                                                  \
                             : abort())
 
@@ -367,6 +395,7 @@ ROWS_OF(rows_iq1_m, IQ1_M)
 ROWS_OF(rows_iq2_s, IQ2_S)
 ROWS_OF(rows_iq1_s, IQ1_S)
 ROWS_OF(rows_iq3_xxs, IQ3_XXS)
+ROWS_OF(rows_iq3_s, IQ3_S)
 ROWS_OF(rows_q2_k, Q2_K)
 
 typedef void (*rows_fn)(const uint8_t *w, uint32_t cols, uint32_t r0, uint32_t r1, const int8_t *q, const float *d,
@@ -401,6 +430,7 @@ bool cpu_q8_rows(uint32_t type, const void *w, uint32_t cols, uint32_t r0, uint3
   case QTYPE_IQ2_S: fn = rows_iq2_s; break;
   case QTYPE_IQ1_S: fn = rows_iq1_s; break;
   case QTYPE_IQ3_XXS: fn = rows_iq3_xxs; break;
+  case QTYPE_IQ3_S: fn = rows_iq3_s; break;
   case QTYPE_Q2_K: fn = rows_q2_k; break;
   default: return false;
   }

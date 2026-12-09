@@ -21,6 +21,7 @@ enum Type : uint32_t {
   kF32 = QTYPE_F32, kQ8_0 = QTYPE_Q8_0, kQ5_K = QTYPE_Q5_K, kQ6_K = QTYPE_Q6_K, kIQ2_XXS = QTYPE_IQ2_XXS,
   kIQ2_XS = QTYPE_IQ2_XS, kIQ1_S = QTYPE_IQ1_S, kIQ4_NL = QTYPE_IQ4_NL, kIQ2_S = QTYPE_IQ2_S, kIQ1_M = QTYPE_IQ1_M,
   kBF16 = QTYPE_BF16, kMXFP4 = QTYPE_MXFP4, kMXFP8 = QTYPE_MXFP8, kFP8_128 = QTYPE_FP8_128, kIQ3_XXS = QTYPE_IQ3_XXS,
+  kIQ3_S = QTYPE_IQ3_S,
   kIQ4_XS = QTYPE_IQ4_XS, kQ4_0 = QTYPE_Q4_0, kQ2_0 = QTYPE_Q2_0, kQ2_K = QTYPE_Q2_K, kQ4_K = QTYPE_Q4_K,
   kQ3_K = QTYPE_Q3_K, kQ5_1 = QTYPE_Q5_1, kNVFP4 = QTYPE_NVFP4, kF8_E4M3 = QTYPE_F8_E4M3,
   kQ5_KR = 0x100 | kQ5_K,  // Q5_K repacked a 16-row tile at a time (below; not a GGUF's: the forward's, at load)
@@ -40,7 +41,7 @@ template <Type T> struct Block;
 QUANT_BLOCK(Q8_0) QUANT_BLOCK(Q5_K) QUANT_BLOCK(Q6_K) QUANT_BLOCK(IQ2_XXS) QUANT_BLOCK(IQ2_XS) QUANT_BLOCK(IQ4_NL)
 QUANT_BLOCK(IQ1_M) QUANT_BLOCK(MXFP4) QUANT_BLOCK(MXFP8) QUANT_BLOCK(FP8_128) QUANT_BLOCK(IQ1_S) QUANT_BLOCK(IQ2_S)
 QUANT_BLOCK(IQ3_XXS) QUANT_BLOCK(IQ4_XS) QUANT_BLOCK(Q4_0) QUANT_BLOCK(Q2_0) QUANT_BLOCK(Q2_K) QUANT_BLOCK(Q3_K)
-QUANT_BLOCK(Q4_K) QUANT_BLOCK(Q5_1) QUANT_BLOCK(NVFP4)
+QUANT_BLOCK(Q4_K) QUANT_BLOCK(Q5_1) QUANT_BLOCK(NVFP4) QUANT_BLOCK(IQ3_S)
 #undef QUANT_BLOCK
 template <> struct Block<kQ5_KR> { static constexpr int values = kQK, bytes = 180; };  // a row's share of a tile's
 // no block: a chunk of the table's one-value "blocks"
@@ -54,7 +55,7 @@ static_assert(Block<kQ8_0>::values == kQ32 && Block<kIQ4_NL>::values == kQ32 && 
                   Block<kMXFP8>::values == kQ32 && Block<kFP8_128>::values == kQ128 &&
                   Block<kQ5_K>::values == kQK && Block<kQ6_K>::values == kQK && Block<kIQ1_M>::values == kQK &&
                   Block<kIQ2_XXS>::values == kQK && Block<kIQ2_XS>::values == kQK && Block<kIQ1_S>::values == kQK &&
-                  Block<kIQ2_S>::values == kQK && Block<kIQ3_XXS>::values == kQK &&
+                  Block<kIQ2_S>::values == kQK && Block<kIQ3_XXS>::values == kQK && Block<kIQ3_S>::values == kQK &&
                   Block<kIQ4_XS>::values == kQK && Block<kQ4_0>::values == kQ32 && Block<kQ2_0>::values == kQ64 && Block<kQ2_K>::values == kQK && Block<kQ3_K>::values == kQK &&
                   Block<kQ4_K>::values == kQK && Block<kQ5_1>::values == kQ32 && Block<kNVFP4>::values == kQ64,
               "the decoders' block lengths");
@@ -241,6 +242,26 @@ template <> __device__ inline void decode<kIQ3_XXS>(const uint8_t* b, int k, flo
   const uint8_t signs = kKsigns[(aux >> (7 * (k % 4))) & 0x7F];
   for (int j = 0; j < kChunk; j++) {
     const float x = mul(db, (float) (uint8_t) (kIq3xxsGrid[q[j / 4]] >> (8 * (j % 4))));
+    v[j] = (signs >> j) & 1 ? -x : x;
+  }
+}
+
+// IQ3_S: (d * (2s + 1)) * grid * sign, every product exact in F32 (an f16's 11 bits, an odd 1 .. 31, a grid value 1 ..
+// 15: 20 bits). 8 groups of 32: d, qs (64 low index bytes, two a chunk), qh (a byte a group: chunk c's two ninth bits at
+// 2c, 2c + 1), signs (a byte a chunk), scales (a nibble a group)
+constexpr int kIq3sQs = 2, kIq3sQh = 66, kIq3sSigns = 74, kIq3sScales = 106;
+__device__ inline uint64_t iq3s_grid(const uint8_t* b, int k) {
+  const uint32_t qh = b[kIq3sQh + k / 4] >> (2 * (k % 4));
+  const uint8_t* q = b + kIq3sQs + 2 * k;
+  return (uint64_t) kIq3sGrid[q[0] | (qh & 1) << 8] | (uint64_t) kIq3sGrid[q[1] | (qh & 2) << 7] << 32;
+}
+__device__ inline int iq3s_s21(const uint8_t* b, int g) { return 2 * ((b[kIq3sScales + g / 2] >> (4 * (g % 2))) & 0x0F) + 1; }
+template <> __device__ inline void decode<kIQ3_S>(const uint8_t* b, int k, float* v) {
+  const float db = mul(f16(ld16(b)), (float) iq3s_s21(b, k / 4));
+  const uint64_t grid = iq3s_grid(b, k);
+  const uint8_t signs = b[kIq3sSigns + k];
+  for (int j = 0; j < kChunk; j++) {
+    const float x = mul(db, (float) (uint8_t) (grid >> (8 * j)));
     v[j] = (signs >> j) & 1 ? -x : x;
   }
 }
@@ -703,6 +724,11 @@ template <> __device__ inline h8 decode_h<kIQ3_XXS>(const uint8_t* b, int k) {
   return grid_h(grid, db, kSignMasks.m[(aux >> (7 * (k % 4))) & 0x7F]);
 }
 
+template <> __device__ inline h8 decode_h<kIQ3_S>(const uint8_t* b, int k) {
+  const float db = mul(f16(ld16(b)), (float) iq3s_s21(b, k / 4));
+  return grid_h(iq3s_grid(b, k), db, kSignMasks8.m[b[kIq3sSigns + k]]);
+}
+
 template <> __device__ inline h8 decode_h<kIQ2_S>(const uint8_t* b, int k) {
   const int s = (b[74 + k / 4] >> (4 * ((k / 2) % 2))) & 0x0F;
   const float db = mul(mul(f16(ld16(b)), 0.5f + (float) s), 0.25f);
@@ -781,6 +807,11 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
       const uint64_t grid = (uint64_t) kIq3xxsGrid[w & 0xFF] | (uint64_t) kIq3xxsGrid[(w >> 8) & 0xFF] << 32;
       out[i] = grid_h(grid, db, kSignMasks.m[(aux >> (7 * ((k + i) % 4))) & 0x7F]);
     }
+  } else if constexpr (T == kIQ3_S && N > 1) {  // the group's scale and its block's d once
+    static_assert(N == 2 || N == 4, "a run within one group");
+    const float db = mul(f16(ld16(b)), (float) iq3s_s21(b, k / 4));
+    #pragma unroll
+    for (int i = 0; i < N; i++) out[i] = grid_h(iq3s_grid(b, k + i), db, kSignMasks8.m[b[kIq3sSigns + k + i]]);
   } else if constexpr (T == kIQ4_NL && N > 1) {  // the block's d and its 16 code bytes once
     static_assert(N == 2 || N == 4, "a run within one block");
     const float d = f16(ld16(b));

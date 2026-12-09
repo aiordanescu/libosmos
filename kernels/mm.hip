@@ -47,6 +47,9 @@ template <> struct Tuned<quant::kIQ1_S> : Tuned<quant::kIQ1_M> {};   // not meas
 template <> struct Tuned<quant::kIQ2_S> : Tuned<quant::kIQ2_XS> {};  // not measured: the sibling's
 // Qwen3.8's expert types (tools/bench/mmsweep)
 template <> struct Tuned<quant::kIQ3_XXS> { using S = mm::Shape<128, 8, 8>; static constexpr int kMaxCt = 8; };
+// GSQ-RCO's Qwen4 experts (tools/bench/mmsweep: 512 x 2048 gate / up 118 GB/s, 2048 x 512 down 117; IQ3_XXS's 128 x 8 x 8
+// reads the down at 82)
+template <> struct Tuned<quant::kIQ3_S> { using S = mm::Shape<128, 4, 8>; static constexpr int kMaxCt = 8; };
 template <> struct Tuned<quant::kIQ4_NL> { using S = mm::Shape<64, 4, 4>; static constexpr int kMaxCt = 8; };
 template <> struct Tuned<quant::kIQ4_XS> { using S = mm::Shape<64, 4, 4>; static constexpr int kMaxCt = 8; };
 template <> struct Tuned<quant::kQ4_0> : Tuned<quant::kIQ4_NL> {};  // not measured: IQ4_NL's (its layout, its block)
@@ -210,7 +213,7 @@ struct GroupPlan {
   static constexpr bool kRm = T == quant::kQ4_K || T == quant::kQ5_1 || T == quant::kIQ4_XS || T == quant::kQ2_K;
   static constexpr bool kGemm = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kQ5_1 || T == quant::kQ6_K ||
                                 T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kQ4_0 || T == quant::kQ2_0 ||
-                                T == quant::kNVFP4 || T == quant::kIQ3_XXS || T == quant::kQ2_K || T == quant::kQ3_K ||
+                                T == quant::kNVFP4 || T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kQ2_K || T == quant::kQ3_K ||
                                 T == quant::kIQ2_S || T == quant::kIQ1_S || T == quant::kMXFP8 || T == quant::kFP8_128 ||
                                 T == quant::kQ8_0;
 };
@@ -567,6 +570,7 @@ bool run(uint32_t type, const Mats& m, uint32_t cols, const void* x16, uint32_t 
     case quant::kIQ1_S: return launch<quant::kIQ1_S>(m, cols, x16, n, s);
     case quant::kIQ2_S: return launch<quant::kIQ2_S>(m, cols, x16, n, s);
     case quant::kIQ3_XXS: return launch<quant::kIQ3_XXS>(m, cols, x16, n, s);
+    case quant::kIQ3_S: return launch<quant::kIQ3_S>(m, cols, x16, n, s);
     case quant::kQ2_K: return launch<quant::kQ2_K>(m, cols, x16, n, s);
     case quant::kQ3_K: return launch<quant::kQ3_K>(m, cols, x16, n, s);
     case quant::kIQ4_NL: return launch<quant::kIQ4_NL>(m, cols, x16, n, s);
@@ -605,7 +609,7 @@ extern "C" bool mm_fits(uint32_t type, uint32_t rows, uint32_t cols) {
 #define FITS(t) \
   case quant::t: return fits<quant::t>(rows, cols);
     FITS(kQ8_0) FITS(kQ5_K) FITS(kQ5_KR) FITS(kQ6_K) FITS(kIQ1_M) FITS(kIQ2_XXS) FITS(kIQ2_XS) FITS(kIQ1_S)
-    FITS(kIQ2_S) FITS(kIQ3_XXS) FITS(kIQ4_NL) FITS(kQ4_0) FITS(kIQ4_XS) FITS(kQ2_0) FITS(kQ2_K) FITS(kQ3_K) FITS(kQ4_K) FITS(kQ5_1)
+    FITS(kIQ2_S) FITS(kIQ3_XXS) FITS(kIQ3_S) FITS(kIQ4_NL) FITS(kQ4_0) FITS(kIQ4_XS) FITS(kQ2_0) FITS(kQ2_K) FITS(kQ3_K) FITS(kQ4_K) FITS(kQ5_1)
     FITS(kMXFP4) FITS(kMXFP8) FITS(kFP8_128) FITS(kNVFP4) FITS(kBF16) FITS(kBF16R)
 #undef FITS
     default: return false;
@@ -642,7 +646,7 @@ extern "C" uint32_t mm_col_tiles(uint32_t type, uint32_t n) {
 #define TILES(t) \
   case quant::t: return col_tiles<quant::t>(n);
     TILES(kQ8_0) TILES(kQ5_K) TILES(kQ5_KR) TILES(kQ6_K) TILES(kIQ1_M) TILES(kIQ2_XXS) TILES(kIQ2_XS) TILES(kIQ1_S)
-    TILES(kIQ2_S) TILES(kIQ3_XXS) TILES(kIQ4_NL) TILES(kQ4_0) TILES(kIQ4_XS) TILES(kQ2_0) TILES(kQ2_K) TILES(kQ3_K) TILES(kQ4_K) TILES(kQ5_1)
+    TILES(kIQ2_S) TILES(kIQ3_XXS) TILES(kIQ3_S) TILES(kIQ4_NL) TILES(kQ4_0) TILES(kIQ4_XS) TILES(kQ2_0) TILES(kQ2_K) TILES(kQ3_K) TILES(kQ4_K) TILES(kQ5_1)
     TILES(kMXFP4) TILES(kMXFP8) TILES(kFP8_128) TILES(kNVFP4) TILES(kBF16) TILES(kBF16R)
 #undef TILES
     default: return 0;
@@ -830,7 +834,7 @@ extern "C" bool mm_batch(uint32_t type, uint32_t cols, const MmPart* parts, uint
 #define BATCH(t) \
   case quant::t: return batch<quant::t>(p, count, cols, n, s);
     BATCH(kQ8_0) BATCH(kQ5_K) BATCH(kQ5_KR) BATCH(kQ6_K) BATCH(kIQ1_M) BATCH(kIQ2_XXS) BATCH(kIQ2_XS) BATCH(kIQ1_S)
-    BATCH(kIQ2_S) BATCH(kIQ3_XXS) BATCH(kQ2_K) BATCH(kQ3_K) BATCH(kIQ4_NL) BATCH(kQ4_0) BATCH(kIQ4_XS) BATCH(kQ2_0)
+    BATCH(kIQ2_S) BATCH(kIQ3_XXS) BATCH(kIQ3_S) BATCH(kQ2_K) BATCH(kQ3_K) BATCH(kIQ4_NL) BATCH(kQ4_0) BATCH(kIQ4_XS) BATCH(kQ2_0)
     BATCH(kNVFP4) BATCH(kQ4_K) BATCH(kQ5_1) BATCH(kMXFP4) BATCH(kMXFP8) BATCH(kFP8_128) BATCH(kBF16) BATCH(kBF16R)
 #undef BATCH
     default: return false;
@@ -953,7 +957,7 @@ extern "C" bool mm_group(uint32_t type, const void* const* w, const int32_t* cnt
   case quant::t:                                                                                                     \
     return group_launch<quant::t>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
     GROUP(kQ8_0) GROUP(kQ5_K) GROUP(kQ5_KR) GROUP(kQ6_K) GROUP(kIQ1_M) GROUP(kIQ2_XXS) GROUP(kIQ2_XS) GROUP(kIQ1_S)
-    GROUP(kIQ2_S) GROUP(kIQ3_XXS) GROUP(kIQ4_NL) GROUP(kQ4_0) GROUP(kIQ4_XS) GROUP(kQ2_0) GROUP(kQ2_K) GROUP(kQ3_K) GROUP(kQ4_K) GROUP(kQ5_1)
+    GROUP(kIQ2_S) GROUP(kIQ3_XXS) GROUP(kIQ3_S) GROUP(kIQ4_NL) GROUP(kQ4_0) GROUP(kIQ4_XS) GROUP(kQ2_0) GROUP(kQ2_K) GROUP(kQ3_K) GROUP(kQ4_K) GROUP(kQ5_1)
     GROUP(kMXFP4) GROUP(kMXFP8) GROUP(kFP8_128) GROUP(kNVFP4)
 #undef GROUP
     default: return false;

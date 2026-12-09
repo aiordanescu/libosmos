@@ -37,10 +37,10 @@ extern "C" {
 
 constexpr uint32_t kQK = 256, kTok = MV_MAX_TOKENS, kExperts = 2;
 constexpr int kIQ2_XXS = QTYPE_IQ2_XXS, kIQ2_XS = QTYPE_IQ2_XS, kIQ1_M = QTYPE_IQ1_M, kIQ1_S = QTYPE_IQ1_S,
-              kIQ2_S = QTYPE_IQ2_S, kIQ3_XXS = QTYPE_IQ3_XXS, kQ2_K = QTYPE_Q2_K;
+              kIQ2_S = QTYPE_IQ2_S, kIQ3_XXS = QTYPE_IQ3_XXS, kIQ3_S = QTYPE_IQ3_S, kQ2_K = QTYPE_Q2_K;
 
 static uint64_t g_xxs[256], g_xs[512], g_2s[1024], g_1s[2048];
-static uint32_t g_3xxs[256];
+static uint32_t g_3xxs[256], g_3s[512];
 static uint8_t g_signs[128];
 
 static uint32_t rng = 1017;
@@ -96,6 +96,12 @@ static void halves(int type, const uint8_t* b, int j, const int8_t* q, Half& hf)
       const uint8_t sg = g_signs[(aux >> (7 * c)) & 0x7F];
       for (int i = 0; i < 8; i++) v[i] = (sg >> i) & 1 ? -(int) (uint8_t) (gr >> (8 * i)) : (int) (uint8_t) (gr >> (8 * i));
       *d = f16(ld16(b)), s21[h] = 2 * (2 * (int) (aux >> 28) + 1);  // d (0.5 + s) 0.5: 2 (2s + 1) eighths
+    } else if (type == kIQ3_S) {  // gguf-py's IQ3_S: d, qs[64], qh[8] (a bit an index), signs[32], scales[4] (a nibble a 32)
+      const uint32_t i0 = b[2 + 2 * k] | ((b[66 + j] >> (2 * c)) & 1) << 8, i1 = b[3 + 2 * k] | ((b[66 + j] >> (2 * c + 1)) & 1) << 8;
+      const uint64_t gr = (uint64_t) g_3s[i0] | (uint64_t) g_3s[i1] << 32;
+      const uint8_t sg = b[74 + k];
+      for (int i = 0; i < 8; i++) v[i] = (sg >> i) & 1 ? -(int) (uint8_t) (gr >> (8 * i)) : (int) (uint8_t) (gr >> (8 * i));
+      *d = f16(ld16(b)), s21[h] = 8 * (2 * ((b[106 + j / 2] >> (4 * (j % 2))) & 0x0F) + 1);  // d (1 + 2s): 8 (2s + 1) eighths
     } else if (type == kQ2_K) {  // gguf-py's Q2_K: scales[16] (sc low nibble, m high), qs[64], d, dmin
       const int at = 32 * (j / 4) + 8 * c, sh = 2 * (j % 4);
       for (int i = 0; i < 8; i++) v[i] = (b[16 + at + i] >> sh) & 3, hf.xsum[h] += q[8 * c + i];
@@ -272,6 +278,7 @@ int main() {
         hipMemcpyFromSymbol(g_2s, HIP_SYMBOL(kIq2sGrid), sizeof g_2s) == hipSuccess &&
         hipMemcpyFromSymbol(g_1s, HIP_SYMBOL(kIq1sGrid), sizeof g_1s) == hipSuccess &&
         hipMemcpyFromSymbol(g_3xxs, HIP_SYMBOL(kIq3xxsGrid), sizeof g_3xxs) == hipSuccess &&
+        hipMemcpyFromSymbol(g_3s, HIP_SYMBOL(kIq3sGrid), sizeof g_3s) == hipSuccess &&
         hipMemcpyFromSymbol(g_signs, HIP_SYMBOL(kKsigns), sizeof g_signs) == hipSuccess);
   // refusals: a type without the contract (MXFP8: E4M3 codes, no int8 form), cols not whole blocks, no matrices,
   // too many tokens
@@ -287,7 +294,7 @@ int main() {
   for (const char* name : names) experts(g, name);
   gguf_destroy(g);
   // UD-IQ2_XXS's types beside the model's (its down experts' IQ3_XXS and Q2_K): a gate's shape (32 lanes) and a down's (16)
-  for (uint32_t type : {(uint32_t) kIQ3_XXS, (uint32_t) kQ2_K}) {
+  for (uint32_t type : {(uint32_t) kIQ3_XXS, (uint32_t) kQ2_K, (uint32_t) kIQ3_S}) {  // (IQ3_S: GSQ-RCO's experts)
     const char* tn = qtype_info(type)->name;
     char a[64], b[64];
     std::snprintf(a, sizeof a, "random %s, 4096 cols", tn), std::snprintf(b, sizeof b, "random %s, 2048 cols", tn);

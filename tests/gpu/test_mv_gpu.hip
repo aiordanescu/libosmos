@@ -73,6 +73,15 @@ static const Shape kQwenShapes[] = {
   {"output.weight", -1},
 };
 
+// Qwen4-35B-A3B's GSQ-RCO IQ3_XXS (ISTA-DASLab): an expert of each of its routed types - IQ3_S (gate / up, down),
+// IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS - its first shard alone (gguf_header: the second is the n-gram table)
+constexpr const char* kQwen4Gsq = "%s/Models/qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
+static const Shape kQwen4GsqShapes[] = {
+  {"blk.7.ffn_gate_exps.weight", 7},   {"blk.39.ffn_up_exps.weight", 200}, {"blk.0.ffn_down_exps.weight", 7},
+  {"blk.39.ffn_down_exps.weight", 255}, {"blk.1.ffn_gate_exps.weight", 7},  {"blk.0.ffn_gate_exps.weight", 7},
+  {"blk.2.ffn_down_exps.weight", 7},   {"blk.3.ffn_gate_exps.weight", 7},  {"blk.8.ffn_down_exps.weight", 7},
+};
+
 // Qwen3.8-Flash-Next's UD-Q4_K_XL: its expert types (Q4_K gate / up, Q5_1 down; a few layers' gate Q5_K)
 constexpr const char* kQwenQ4 = "%s/Models/qwen38/q4kxl-dl/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf";
 static const Shape kQwenQ4Shapes[] = {
@@ -290,6 +299,14 @@ int main() {
     gguf_destroy(g);
   } else {
     std::printf("  Qwen3.8-Flash-Next UD-Q4_K_XL: not on this machine, its shapes not checked\n");
+  }
+  std::snprintf(qwen, sizeof qwen, kQwen4Gsq, std::getenv("HOME") ? std::getenv("HOME") : "");
+  if ((g = gguf_header(qwen, err))) {
+    std::printf("  Qwen4-35B-A3B GSQ-RCO IQ3_XXS:\n");
+    for (const Shape& s : kQwen4GsqShapes) shape(g, s);
+    gguf_destroy(g);
+  } else {
+    std::printf("  Qwen4-35B-A3B GSQ-RCO IQ3_XXS: not on this machine, its shapes not checked\n");
   }
   std::snprintf(qwen, sizeof qwen, kVibes, std::getenv("HOME") ? std::getenv("HOME") : "");
   if ((g = gguf_create(qwen, err))) {

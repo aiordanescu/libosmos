@@ -135,6 +135,8 @@ int main() {
   gguf_destroy(g);
   synthetic(QTYPE_IQ3_XXS, 512, 4096, "random IQ3_XXS");
   synthetic(QTYPE_IQ3_XXS, 512, 2048, "random IQ3_XXS");
+  synthetic(QTYPE_IQ3_S, 512, 4096, "random IQ3_S");  // GSQ-RCO's experts
+  synthetic(QTYPE_IQ3_S, 512, 2048, "random IQ3_S");
   synthetic(QTYPE_Q2_K, 512, 4096, "random Q2_K");
   synthetic(QTYPE_Q2_K, 512, 2048, "random Q2_K");
   std::printf("[test_cpu_q8_gpu] ok\n");

@@ -20,6 +20,8 @@
 // titus-zero/, l4hc-zero/); a config whose adapter is not there skipped, said. OSMOS_RECUR_GOLDEN_CFGS: the configs
 // to run (comma-separated names; default every one). tests/gpu/test_recur_q38_golden.hip is this test on
 // Qwen3.8-Flash-Next (RECUR_GOLDEN_Q38: its model, golden directory, adapters and configs below).
+// OSMOS_TEST_QWEN4_ENGRAM: an external Engram table (osmos-serve's --engram) for a model whose first shard comes
+// without its table's (ISTA-DASLab's GSQ-RCO builds: the n-gram table shipped apart).
 #include <hip/hip_runtime.h>
 
 #include <dirent.h>
@@ -262,7 +264,7 @@ int main() {
     return std::printf("[%s] skipped: no %s, golden file or GPU\n", GOLDEN_NAME, GOLDEN_MODEL), 77;
   std::printf("[%s] start (%s)\n", GOLDEN_NAME, write ? "writing the golden file" : "against the golden file");
   char err[OSMOS_ERR] = "";
-  OsmosFiles files = {model.c_str(), nullptr, nullptr, nullptr};
+  OsmosFiles files = {model.c_str(), std::getenv("OSMOS_TEST_QWEN4_ENGRAM"), nullptr, nullptr};
   OsmosModel* m = osmos_open(&files, err);
   if (!m) std::fprintf(stderr, "  %s\n", err);
   CHECK(m);

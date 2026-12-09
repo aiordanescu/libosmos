@@ -334,6 +334,10 @@ int main(int argc, char** argv) {
     SHAPES(group, quant::kIQ3_XXS, "IQ3_XXS", 640, 2560);
     SHAPES32(group, quant::kIQ3_XXS, "IQ3_XXS", 640, 2560);
     SHAPES16(group, quant::kIQ3_XXS, "IQ3_XXS", 640, 2560);
+    SHAPES(group, quant::kIQ3_S, "IQ3_S", 512, 2048);  // Qwen4 GSQ-RCO's gate / up and down
+    SHAPES32(group, quant::kIQ3_S, "IQ3_S", 512, 2048);
+    SHAPES16(group, quant::kIQ3_S, "IQ3_S", 512, 2048);
+    SHAPES(group, quant::kIQ3_S, "IQ3_S", 2048, 512);
     SHAPES(group, quant::kIQ2_S, "IQ2_S", 640, 2560);
     SHAPES16(group, quant::kIQ2_S, "IQ2_S", 640, 2560);
     SHAPES(group, quant::kIQ4_XS, "IQ4_XS", 2560, 640);

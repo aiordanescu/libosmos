@@ -44,7 +44,7 @@ struct Ty {
 static const Ty kTypes[] = {
     {"Q2_K", 10, 256, 84},   {"Q3_K", 11, 256, 110},  {"Q4_K", 12, 256, 144},  {"Q5_K", 13, 256, 176},
     {"Q6_K", 14, 256, 210},  {"Q4_0", 2, 32, 18},     {"Q5_1", 7, 32, 24},     {"Q8_0", 8, 32, 34},
-    {"IQ2_XXS", 16, 256, 66}, {"IQ2_XS", 17, 256, 74}, {"IQ2_S", 22, 256, 82}, {"IQ3_XXS", 18, 256, 98},
+    {"IQ2_XXS", 16, 256, 66}, {"IQ2_XS", 17, 256, 74}, {"IQ2_S", 22, 256, 82}, {"IQ3_XXS", 18, 256, 98}, {"IQ3_S", 21, 256, 110},
     {"IQ1_S", 19, 256, 50},  {"IQ1_M", 29, 256, 56},  {"IQ4_NL", 20, 32, 18},  {"IQ4_XS", 23, 256, 136},
     {"MXFP4", 39, 32, 17},   {"NVFP4", 40, 64, 36},   {"Q2_0", 42, 64, 18},
 };
@@ -71,7 +71,7 @@ static void block(const Ty& t, uint8_t* b) {
       for (int k = 0; k < 4; k++) b[48 + 2 * k + 1] = (uint8_t) ((b[48 + 2 * k + 1] & 0x0F) | ((d >> (4 * k)) & 0x0F) << 4);
       break;
     }
-    default: put16(b, small_f16()); break;  // d first: Q4_0, Q8_0, Q2_0, IQ4_NL, IQ4_XS, the IQ2s, IQ3_XXS, IQ1_S
+    default: put16(b, small_f16()); break;  // d first: Q4_0, Q8_0, Q2_0, IQ4_NL, IQ4_XS, the IQ2s, the IQ3s, IQ1_S
   }
 }
 
