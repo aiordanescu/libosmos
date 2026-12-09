@@ -194,8 +194,16 @@ static void run_line(Engine *e, Run *r, const char *what, const char *l)
   double ms, rate, pms, dms;
   char via[16] = "none";
   char finish[16] = "stop";
+  unsigned gt, gh, gw;
   if (!strcmp(what, "T") && sscanf(l, "T %lld %d", &rid, &tok) == 2)
     token(e, r, tok);
+  else if (!strcmp(what, "IMG") && sscanf(l, "IMG %lld %*16s %u %u %u", &rid, &gt, &gh, &gw) == 4)
+  {
+    pthread_mutex_lock(&r->mu);
+    r->img_grid[0] = gt, r->img_grid[1] = gh, r->img_grid[2] = gw, r->imgs++;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+  }
   else if (!strcmp(what, "PP") &&
            sscanf(l, "PP %lld %u %u %lf %lf %u %15s", &rid, &held, &total, &ms, &rate, &reused, via) >= 6)
   {
@@ -512,14 +520,29 @@ static bool append_i32(char *buf, size_t cap, size_t *w, bool comma, int32_t v)
   return true;
 }
 
-Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
-                char err[OSMOS_ERR])
+/* bytes to the child's stdin whole (under wmu); false: its input closed */
+static bool send(Engine *e, const char *msg, size_t w)
+{
+  bool ok = true;
+  pthread_mutex_lock(&e->wmu);
+  ok = e->in_fd >= 0;
+  for (size_t at = 0; ok && at < w;)
+  {
+    ssize_t k;
+    do
+      k = write(e->in_fd, msg + at, w - at);
+    while (k < 0 && errno == EINTR);
+    ok = k > 0, at += k > 0 ? (size_t)k : 0;
+  }
+  pthread_mutex_unlock(&e->wmu);
+  return ok;
+}
+
+Run *engine_open(Engine *e, char err[OSMOS_ERR])
 {
   Run *r = calloc(1, sizeof *r);
-  const size_t cap = 256 + 12 * n;
-  char *msg = malloc(cap);
-  if (!r || !msg)
-    return free(r), free(msg), osmos_fail(err, "out of memory"), NULL;
+  if (!r)
+    return osmos_fail(err, "out of memory"), NULL;
   pthread_mutex_init(&r->mu, NULL);
   pthread_condattr_t cattr;
   pthread_condattr_init(&cattr);
@@ -531,12 +554,43 @@ Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsig
   {
     pthread_mutex_unlock(&e->mu);
     pthread_mutex_destroy(&r->mu), pthread_cond_destroy(&r->cv);
-    return free(r), free(msg), osmos_fail(err, "the engine is not ready"), NULL;
+    return free(r), osmos_fail(err, "the engine is not ready"), NULL;
   }
   r->rid = e->next_rid++;
-  r->next = e->runs, e->runs = r; /* registered before its GEN: no line of it comes unclaimed */
+  r->next = e->runs, e->runs = r; /* registered before its first line: no line of it comes unclaimed */
   e->metrics.running++;
   pthread_mutex_unlock(&e->mu);
+  return r;
+}
+
+bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned grid[3], char err[OSMOS_ERR])
+{
+  char msg[PATH_MAX + 96];
+  const int w = snprintf(msg, sizeof msg, "IMG rid=%lld %016llx %s\n", r->rid, (unsigned long long)hash, path);
+  pthread_mutex_lock(&r->mu);
+  const unsigned before = r->imgs;
+  pthread_mutex_unlock(&r->mu);
+  if (w <= 0 || (size_t)w >= sizeof msg || strchr(path, '\n') || !send(e, msg, (size_t)w))
+    return end(e, r, "error", "the engine's input closed (an image)"), osmos_fail(err, "the engine's input closed");
+  pthread_mutex_lock(&r->mu); /* its answer, or the run's end (an ERR: why) */
+  while (r->imgs == before && !r->done)
+    pthread_cond_wait(&r->cv, &r->mu);
+  const bool ok = r->imgs > before;
+  if (ok)
+    memcpy(grid, r->img_grid, sizeof r->img_grid);
+  else
+    osmos_fail(err, "%s", r->err[0] ? r->err : "the engine refused the image");
+  pthread_mutex_unlock(&r->mu);
+  return ok;
+}
+
+void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
+                const GenImg *img, size_t k)
+{
+  const size_t cap = 256 + 12 * n + 32 * k;
+  char *msg = malloc(cap);
+  if (!msg)
+    return end(e, r, "error", "out of memory");
   size_t w = 0;
   bool fmt_ok = appendf(msg, cap, &w, "GEN %u rid=%lld spec=%d ", max_new, r->rid, e->spec ? 1 : 0);
   if (fmt_ok && mark) /* a point osmos-serve keeps besides the prompt's (its last user turn's) */
@@ -547,26 +601,26 @@ Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsig
     if (fmt_ok && s->top_k)
       fmt_ok = appendf(msg, cap, &w, "top_k=%u ", s->top_k);
   }
+  for (size_t i = 0; fmt_ok && i < k; i++) /* its images' places (each rows its grid's, IMG's answer) */
+    fmt_ok = appendf(msg, cap, &w, "%s%u:%016llx%s", i ? "" : "img=", img[i].at, (unsigned long long)img[i].hash,
+                     i + 1 < k ? "," : " ");
   for (size_t i = 0; fmt_ok && i < n; i++)
     fmt_ok = append_i32(msg, cap, &w, i != 0, ids[i]);
   fmt_ok = fmt_ok && w + 1 < cap;
   if (fmt_ok)
     msg[w++] = '\n';
-  bool ok = fmt_ok;
-  pthread_mutex_lock(&e->wmu);
-  ok = ok && e->in_fd >= 0;
-  for (size_t at = 0; ok && at < w;)
-  {
-    ssize_t k;
-    do
-      k = write(e->in_fd, msg + at, w - at);
-    while (k < 0 && errno == EINTR);
-    ok = k > 0, at += k > 0 ? (size_t)k : 0;
-  }
-  pthread_mutex_unlock(&e->wmu);
+  const bool ok = fmt_ok && send(e, msg, w);
   free(msg);
   if (!ok)
     end(e, r, "error", fmt_ok ? "the engine's input closed" : "GEN message buffer overflow");
+}
+
+Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
+                char err[OSMOS_ERR])
+{
+  Run *r = engine_open(e, err);
+  if (r)
+    engine_gen(e, r, ids, n, max_new, mark, s, NULL, 0);
   return r;
 }
 

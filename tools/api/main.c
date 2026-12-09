@@ -273,6 +273,31 @@ static int parse_port(const char *s)
   return errno || *end || v < 1 || v > 65535 ? -1 : (int)v;
 }
 
+/* osmos.json's vision: images taken, their caps (each its default unless given lower), the dialect's placeholder,
+   a directory of this server's own (0700) their bytes wait in for osmos-serve */
+static bool vision_of(Api *a, const Config *c, char err[OSMOS_ERR])
+{
+  ApiVision *v = &a->vision;
+  v->pad = a->d->image_pad ? tokenizer_find(a->tok, a->d->image_pad) : -1;
+  if (!c->vision_rows[0])
+    return true;
+  if (v->pad < 0)
+    return osmos_fail(err, "osmos.json: vision: this model's chat takes no images (no image placeholder)");
+  v->on = true;
+  snprintf(v->rows, sizeof v->rows, "%s", c->vision_rows);
+  v->max_images = c->vision_max_images > 0 && c->vision_max_images < GEN_IMAGES_MAX ? (unsigned)c->vision_max_images
+                                                                                    : GEN_IMAGES_MAX;
+  v->max_bytes = c->vision_max_bytes > 0 && c->vision_max_bytes < API_BODY_MAX ? (size_t)c->vision_max_bytes
+                                                                               : API_BODY_MAX;
+  v->max_pixels = c->vision_max_pixels > 0 && c->vision_max_pixels < API_IMAGE_PIXELS ? (uint64_t)c->vision_max_pixels
+                                                                                    : API_IMAGE_PIXELS;
+  const char *tmp = getenv("TMPDIR");
+  snprintf(v->dir, sizeof v->dir, "%s/osmos-api-images-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+  if (!mkdtemp(v->dir))
+    return osmos_fail(err, "vision: the images' directory not made under %s", tmp && *tmp ? tmp : "/tmp");
+  return true;
+}
+
 int main(int argc, char **argv)
 {
   bool want_tokenize = false, want_version = false, want_help = false;
@@ -428,6 +453,8 @@ int main(int argc, char **argv)
   api.eos = tokenizer_find(api.tok, api.d->eos);
   if (api.eos < 0)
     return tokenizer_destroy(api.tok), snprintf(err, sizeof err, "the tokenizer has no %s", api.d->eos), die(err);
+  if (!vision_of(&api, &c, err))
+    return tokenizer_destroy(api.tok), die(err);
   osmos_clear(err);
   char *args[CONFIG_ARGS_MAX]; /* osmos-serve's rule: no end before an answer past the dialect's think_end */
   if (!config_argv(&c, engine_arg ? engine_arg : engine, api.eos, api.d->answer_after, args, err))

@@ -11,6 +11,8 @@
 #define QCHAT_EOS "<|im_end|>"
 #define QCHAT_THINK_END "</think>"
 #define QCHAT_CALL_OPEN "<tool_call>"
+#define QCHAT_IMAGE_PAD "<|image_pad|>" /* an image's place: one a picture rendered, as many as its rows read (osmos-api) */
+#define QCHAT_IMAGE "<|vision_start|>" QCHAT_IMAGE_PAD "<|vision_end|>"
 
 bool qchat_render(const Json *messages, const Json *tools, ChatMode mode, const char *effort, bool preserve,
                   JsonBuf *out, char err[OSMOS_ERR]);
@@ -27,8 +29,8 @@ extern const char *const qchat_refused[]; /* special tokens' text a completion c
 
 /*
 Qwen3.8-Flash-Next's chat template (its GGUF's tokenizer.chat_template: Qwen's, with unsloth's fixes), ported byte
-for byte as transformers renders it. text only: an image or a video part refused by name (the template would put a
-vision placeholder in).
+for byte as transformers renders it. an image part its vision placeholder (QCHAT_IMAGE: the template's, add_vision_id
+off), in a system message refused as the template refuses it; a video part refused by name (osmos takes no video).
 
 qchat_render
   messages (a JSON array: role system / developer / user / assistant / tool; content a string, text parts or null;

@@ -51,6 +51,10 @@ typedef struct Config
   double recur_cd;
   bool recur_cd_first;
   bool recur_prompt_split;
+  /* osmos.json's vision (images taken): rows, osmos-serve's --vision-rows (an encoder's rows kept: the image source);
+     max_images / max_bytes / max_pixels its caps, 0 their defaults (image.h's) */
+  char vision_rows[PATH_MAX];
+  double vision_max_images, vision_max_bytes, vision_max_pixels;
   char num[16][32]; /* config_argv's numbers as text */
   char eng[PATH_MAX];
 } Config;

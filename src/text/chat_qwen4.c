@@ -93,10 +93,11 @@ static bool content_to(const Json *c, bool system, JsonBuf *t, char *err)
     if (it->type != JSON_OBJECT)
       return osmos_fail(err, "Unexpected item type in content.");
     const char *type = json_str(it, "type");
-    if (is(type, "image") || is(type, "image_url") || json_get(it, "image") || json_get(it, "image_url"))
-      return osmos_fail(err, "%s",
-                        system ? "System message cannot contain images."
-                               : "an image: osmos reads text only (no vision placeholder rendered)");
+    if (is(type, "image") || is(type, "image_url")) /* (by its type, as encoding_qwen4.py: any role's) */
+    {
+      json_puts(t, QCHAT_IMAGE);
+      continue;
+    }
     if (is(type, "video") || is(type, "video_url") || json_get(it, "video") || json_get(it, "video_url"))
       return osmos_fail(err, "%s",
                         system ? "System message cannot contain videos."
