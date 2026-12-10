@@ -6,6 +6,22 @@ Run frontier-class models locally on a single 128 GB machine — from a **768B D
 
 C, HIP, and a little C++. **No Python at runtime.**
 
+> ### This fork: what it adds to upstream libosmos
+>
+> [aiordanescu/libosmos](https://github.com/aiordanescu/libosmos) branch **`strix`** = upstream's v0.28.1 release
+> ([mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) tag `v0.28.1`, `5664b534`, PR #122) with our
+> open pull requests merged. It is what our Strix Halo box serves its Qwen4-35B-A3B daily driver from (`osmos-api` on
+> `:8081`: ISTA-DASLab's GSQ-RCO IQ3_XXS, Titus's alesha-v3 adapter at T = 3, inline MTP head, vision, 4 lanes). Each
+> feature lands upstream through its own PR; every feature merged into `strix` updates this table in the same push.
+>
+> | Feature | What it does | Measured (Strix Halo) | Upstream |
+> |---|---|---|---|
+> | (none open) | `strix` is v0.28.1 as released: every feature this fork carried is upstream | | |
+>
+> Upstream now (were this fork's rows): IQ3_S and the `qwen4-35b-a3b-gsq-iq3xxs` pack (#119) in v0.28.1; Qwen's
+> 2026-12-07 MTP head (#116) and osmos-api `served_name` / `ignore_fields` (#117) in v0.27.1; image input, the
+> contract (#115) and the native encoder (#114), in v0.28.0.
+
 ### Why `libosmos`?
 
 - **Built for big unified memory + NVMe:** dense layers and hot experts stay in GPU memory while cold experts stream straight from SSD over `O_DIRECT` without stalling active generation.
