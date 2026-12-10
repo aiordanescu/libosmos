@@ -156,10 +156,11 @@ class Manifest(unittest.TestCase):
             self.assertEqual((f["repo"], f["path"], f["bytes"]), (repo, "mmproj-BF16.gguf", size), fid)
         self.assertEqual({pid: p["mmproj"] for pid, p in m["packs"].items() if p.get("mmproj")},
                          {"qwen4-35b-a3b-q4": "qwen4-35b-mmproj-bf16", "qwen4-35b-a3b-fp8": "qwen4-35b-mmproj-bf16",
+                          "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-mmproj-bf16",
                           "qwen38-ud-iq3_xxs": "qwen38-mmproj-bf16", "qwen38-ud-q4_k_xl": "qwen38-mmproj-bf16"})
         gsq = m["packs"]["qwen4-35b-a3b-gsq-iq3xxs"]  # ISTA-DASLab's GSQ-RCO IQ3_XXS: IQ1_M .. IQ3_S experts, the same Engram
-        self.assertEqual((gsq["shards"], gsq["engram"], gsq["table"], gsq["drafter"], gsq["drafter_kind"], gsq["overlay"]),
-                         (["qwen4-35b-gsq-iq3xxs-1"], "qwen4-35b-engram-bf16", None, [], "inline", None))
+        self.assertEqual((gsq["shards"], gsq["gpu_gib"], gsq["engram"], gsq["table"], gsq["drafter"], gsq["drafter_kind"], gsq["overlay"]),
+                         (["qwen4-35b-gsq-iq3xxs-1"], 22, "qwen4-35b-engram-bf16", None, [], "inline", None))
         self.assertEqual(gsq["settings"], q4_settings)
         self.assertEqual((gsq["rig"]["efforts"], gsq["rig"]["effort"], gsq["rig"]["aliases"]),
                          (["none", "low", "high", "xhigh"], "high", ["qwen4-gsq", "qwen4-iq3xxs"]))
@@ -650,6 +651,16 @@ class Layout(unittest.TestCase):
             self.assertEqual(cfg["vision"], {"mmproj": os.path.join(pack, "mmproj-BF16.gguf")})
             self.assertEqual(os.path.realpath(cfg["vision"]["mmproj"]), os.path.realpath(mm))
             self.assertEqual(cfg["max_context"], 4096)
+            # --liberated / --abliterated composes cleanly alongside --vision
+            ov = os.path.join(have, "lib-overlay.gguf")
+            gguf(ov, 1, 1, b"o" * 200)
+            m["files"]["ov"] = entry(ov)
+            m["packs"]["q"]["overlay"] = "ov"
+            manifest.check(m)
+            self.assertEqual(osmos_install.needed(m, ["q"], True, vision=True), ["s1", "ov", "mm"])
+            cfg_lv = layout.read_config(layout.lay(m, "q", models, [have], False, True, None, vision=True))
+            self.assertEqual(cfg_lv["overlay"], os.path.join(pack, "lib-overlay.gguf"))
+            self.assertEqual(cfg_lv["vision"], {"mmproj": os.path.join(pack, "mmproj-BF16.gguf")})
             with self.assertRaisesRegex(layout.LayoutError, "no vision projector"):
                 layout.lay(m, "t", models, [have], False, False, None, vision=True)
             bad = json.loads(json.dumps(m))

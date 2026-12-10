@@ -607,9 +607,10 @@
     },
     "qwen4-35b-a3b-gsq-iq3xxs": {
       "title": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS (ISTA-DASLab, 3.25 bpw: 100.2% of BF16 on its card's five benchmarks) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
-      "shards": ["qwen4-35b-gsq-iq3xxs-1"],
+      "shards": ["qwen4-35b-gsq-iq3xxs-1"], "gpu_gib": 22,
       "recur": ["alesha-v3-qwen4", "loop4hc"],
       "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "overlay": null,
+      "mmproj": "qwen4-35b-mmproj-bf16",
       "rig": {"id": "qwen4-35b-a3b-gsq-iq3xxs", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4-gsq", "qwen4-iq3xxs"]},
       "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
     },

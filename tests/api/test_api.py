@@ -1364,6 +1364,7 @@ class DraftDepth(Served, unittest.TestCase):
     alone, an A/B's); a bool alone, the flag absent unless false"""
     settings = {"draft_depth": False}
 
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
         self.ready()
         self.assertIn("--no-draft-depth", self.log()[0].split())
@@ -1379,6 +1380,7 @@ class DraftDepth(Served, unittest.TestCase):
         self.assertIn("draft_depth", r.stderr)
 
 
+@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class DraftDepthDefault(Served, unittest.TestCase):
     """draft_depth unset (or true): no flag - the head's depth by cost, osmos-serve's default"""
     settings = {"draft_depth": True}
@@ -1393,6 +1395,7 @@ class Keep(Served, unittest.TestCase):
     anything else refused before the engine starts"""
     settings = {"keep": 271}
 
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
         self.ready()
         argv = self.log()[0].split()
@@ -1522,6 +1525,7 @@ class Recur(Served, unittest.TestCase):
     settings = {"recur": {"path": "/models/looped-dsv41/checkpoints/v41-000060/", "passes": 2, "cd": 0.3,
                           "cd_ref": "first"}}
 
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
         self.ready()
         argv = self.log()[0].split()
@@ -1543,6 +1547,7 @@ class Recur(Served, unittest.TestCase):
         Npu.refused(self, {"recur": "/x"}, "recur")
         Npu.refused(self, {"loop": {"dir": "/x", "passes": 2}}, "loop")  # (#93's name, never released: unknown)
 
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_2_models_and_metrics(self):
         self.ready()
         osmos = json.loads(self.get("/v1/models")[1])["data"][0]["osmos"]
@@ -1553,6 +1558,7 @@ class Recur(Served, unittest.TestCase):
         self.assertIn("# TYPE osmos_recur_info gauge", body)
 
 
+@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class RecurMaxArgv(Served, unittest.TestCase):
     """every osmos.json flag set at once (keep + recur + slots + npu + toggles) fits within CONFIG_ARGS_MAX"""
     settings = {
@@ -1572,6 +1578,7 @@ class RecurMaxArgv(Served, unittest.TestCase):
         self.assertIn("--recur-prompt-split", argv)
 
 
+@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class RecurPromptSplit(Served, unittest.TestCase):
     """osmos.json's recur.prompt_split true: osmos-serve's --recur-prompt-split (Loop4-HC's Prompt-Split; the engine
     refuses it for a format without it), the mode said by GET /v1/models and /metrics"""
@@ -3007,6 +3014,7 @@ class LoopAndPrefill(Served, unittest.TestCase):
         self.assertNotIn(": osmos-prefill", raw2)
 
 
+@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class ApiHardening(Served, unittest.TestCase):
     """0.25.0: HTTP framing, subnormal sampling, CORS/Host order, chunked POST, /health methods, /v1/models created,
     nested option validation, CLI validation, and fast shutdown while loading"""
@@ -3106,6 +3114,7 @@ class ApiHardening(Served, unittest.TestCase):
         self.assertIn("--keepalive-ms", h.stdout + h.stderr)
 
 
+@unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
 class ApiKvPoolAndShutdown(Served, unittest.TestCase):
     """0.25.0: KV-pool token limit checked upfront (400 context_length_exceeded), KV full -> 503 Retry-After,
     and SIGTERM while engine is loading exits promptly instead of waiting 120s"""
