@@ -97,7 +97,8 @@ struct Silu {
 #define RUN_MAX 4
 #endif
 template <quant::Type T>
-constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kIQ3_XXS || T == quant::kIQ4_NL ||
+constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kIQ3_XXS || T == quant::kIQ3_S ||
+                       T == quant::kIQ2_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ4_NL ||
                        T == quant::kIQ4_XS || T == quant::kFP8_128 || T == quant::kQ8_0;
 template <quant::Type T, int CPR, int CH>
 constexpr int run_chunks() {

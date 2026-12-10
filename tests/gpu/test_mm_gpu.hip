@@ -87,6 +87,14 @@ constexpr const char* kRef = "%s/Models/ds1017/ref/ds41-experts-mxfp4-00001-of-0
 static const Shape kRefShapes[] = {{"blk.0.ffn_gate_exps.weight", 7}, {"blk.0.ffn_down_exps.weight", 7},
                                    {"blk.4.ffn_up_exps.weight", 300}};
 constexpr const char* kQwenFirst = "%s/Models/qwen38/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf";
+// Qwen4-35B-A3B's GSQ-RCO IQ3_XXS (ISTA-DASLab): an expert of each of its routed types - IQ3_S (gate / up, down),
+// IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS - its first shard alone (gguf_header: the second is the n-gram table)
+constexpr const char* kQwen4Gsq = "%s/Models/qwen4/GSQ-RCO/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
+static const Shape kQwen4GsqShapes[] = {
+  {"blk.7.ffn_gate_exps.weight", 7},   {"blk.39.ffn_up_exps.weight", 200}, {"blk.0.ffn_down_exps.weight", 7},
+  {"blk.39.ffn_down_exps.weight", 255}, {"blk.1.ffn_gate_exps.weight", 7},  {"blk.0.ffn_gate_exps.weight", 7},
+  {"blk.2.ffn_down_exps.weight", 7},   {"blk.3.ffn_gate_exps.weight", 7},  {"blk.8.ffn_down_exps.weight", 7},
+};
 // UD-Q4_K_XL's expert types (Q4_K gate / up, Q5_1 down), from several layers
 static const Shape kQwenQ4Shapes[] = {
     {"blk.0.ffn_gate_exps.weight", 7}, {"blk.30.ffn_gate_exps.weight", 300}, {"blk.47.ffn_up_exps.weight", 11},
@@ -1084,6 +1092,14 @@ int main() {
     gguf_destroy(q);
   } else {
     std::printf("  Qwen3.8 UD-Q4_K_XL's shapes skipped: no %s\n", qpath);
+  }
+  std::snprintf(qpath, sizeof qpath, kQwen4Gsq, std::getenv("HOME") ? std::getenv("HOME") : "");
+  if (Gguf* q = access(qpath, R_OK) ? nullptr : gguf_header(qpath, err)) {
+    std::printf("  Qwen4-35B-A3B GSQ-RCO IQ3_XXS:\n");
+    for (const Shape& sh : kQwen4GsqShapes) shape(q, sh);
+    gguf_destroy(q);
+  } else {
+    std::printf("  Qwen4-35B-A3B GSQ-RCO's shapes skipped: no %s\n", qpath);
   }
   std::snprintf(qpath, sizeof qpath, kVibes, std::getenv("HOME") ? std::getenv("HOME") : "");
   if (Gguf* q = access(qpath, R_OK) ? nullptr : gguf_create(qpath, err)) {

@@ -132,6 +132,7 @@ static void test_async(int fd)
     volatile uint64_t spin = 0; /* the caller's own work meanwhile */
     for (int i = 0; i < 100000; i++)
       spin += (uint64_t)i;
+    (void)spin;
     assert(rowread_wait(r));
     for (uint32_t i = 0; i < N; i++)
       assert(dst[(uint64_t)i * BYTES] == byte_at(off[i]) && dst[(uint64_t)i * BYTES + BYTES - 1] ==

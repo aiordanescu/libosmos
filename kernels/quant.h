@@ -21,6 +21,7 @@ enum Type : uint32_t {
   kF32 = QTYPE_F32, kQ8_0 = QTYPE_Q8_0, kQ5_K = QTYPE_Q5_K, kQ6_K = QTYPE_Q6_K, kIQ2_XXS = QTYPE_IQ2_XXS,
   kIQ2_XS = QTYPE_IQ2_XS, kIQ1_S = QTYPE_IQ1_S, kIQ4_NL = QTYPE_IQ4_NL, kIQ2_S = QTYPE_IQ2_S, kIQ1_M = QTYPE_IQ1_M,
   kBF16 = QTYPE_BF16, kMXFP4 = QTYPE_MXFP4, kMXFP8 = QTYPE_MXFP8, kFP8_128 = QTYPE_FP8_128, kIQ3_XXS = QTYPE_IQ3_XXS,
+  kIQ3_S = QTYPE_IQ3_S,
   kIQ4_XS = QTYPE_IQ4_XS, kQ4_0 = QTYPE_Q4_0, kQ2_0 = QTYPE_Q2_0, kQ2_K = QTYPE_Q2_K, kQ4_K = QTYPE_Q4_K,
   kQ3_K = QTYPE_Q3_K, kQ5_1 = QTYPE_Q5_1, kNVFP4 = QTYPE_NVFP4, kF8_E4M3 = QTYPE_F8_E4M3,
   kQ5_KR = 0x100 | kQ5_K,  // Q5_K repacked a 16-row tile at a time (below; not a GGUF's: the forward's, at load)
@@ -40,7 +41,7 @@ template <Type T> struct Block;
 QUANT_BLOCK(Q8_0) QUANT_BLOCK(Q5_K) QUANT_BLOCK(Q6_K) QUANT_BLOCK(IQ2_XXS) QUANT_BLOCK(IQ2_XS) QUANT_BLOCK(IQ4_NL)
 QUANT_BLOCK(IQ1_M) QUANT_BLOCK(MXFP4) QUANT_BLOCK(MXFP8) QUANT_BLOCK(FP8_128) QUANT_BLOCK(IQ1_S) QUANT_BLOCK(IQ2_S)
 QUANT_BLOCK(IQ3_XXS) QUANT_BLOCK(IQ4_XS) QUANT_BLOCK(Q4_0) QUANT_BLOCK(Q2_0) QUANT_BLOCK(Q2_K) QUANT_BLOCK(Q3_K)
-QUANT_BLOCK(Q4_K) QUANT_BLOCK(Q5_1) QUANT_BLOCK(NVFP4)
+QUANT_BLOCK(Q4_K) QUANT_BLOCK(Q5_1) QUANT_BLOCK(NVFP4) QUANT_BLOCK(IQ3_S)
 #undef QUANT_BLOCK
 template <> struct Block<kQ5_KR> { static constexpr int values = kQK, bytes = 180; };  // a row's share of a tile's
 // no block: a chunk of the table's one-value "blocks"
@@ -54,7 +55,7 @@ static_assert(Block<kQ8_0>::values == kQ32 && Block<kIQ4_NL>::values == kQ32 && 
                   Block<kMXFP8>::values == kQ32 && Block<kFP8_128>::values == kQ128 &&
                   Block<kQ5_K>::values == kQK && Block<kQ6_K>::values == kQK && Block<kIQ1_M>::values == kQK &&
                   Block<kIQ2_XXS>::values == kQK && Block<kIQ2_XS>::values == kQK && Block<kIQ1_S>::values == kQK &&
-                  Block<kIQ2_S>::values == kQK && Block<kIQ3_XXS>::values == kQK &&
+                  Block<kIQ2_S>::values == kQK && Block<kIQ3_XXS>::values == kQK && Block<kIQ3_S>::values == kQK &&
                   Block<kIQ4_XS>::values == kQK && Block<kQ4_0>::values == kQ32 && Block<kQ2_0>::values == kQ64 && Block<kQ2_K>::values == kQK && Block<kQ3_K>::values == kQK &&
                   Block<kQ4_K>::values == kQK && Block<kQ5_1>::values == kQ32 && Block<kNVFP4>::values == kQ64,
               "the decoders' block lengths");
@@ -241,6 +242,26 @@ template <> __device__ inline void decode<kIQ3_XXS>(const uint8_t* b, int k, flo
   const uint8_t signs = kKsigns[(aux >> (7 * (k % 4))) & 0x7F];
   for (int j = 0; j < kChunk; j++) {
     const float x = mul(db, (float) (uint8_t) (kIq3xxsGrid[q[j / 4]] >> (8 * (j % 4))));
+    v[j] = (signs >> j) & 1 ? -x : x;
+  }
+}
+
+// IQ3_S: (d * (2s + 1)) * grid * sign, every product exact in F32 (an f16's 11 bits, an odd 1 .. 31, a grid value 1 ..
+// 15: 20 bits). 8 groups of 32: d, qs (64 low index bytes, two a chunk), qh (a byte a group: chunk c's two ninth bits at
+// 2c, 2c + 1), signs (a byte a chunk), scales (a nibble a group)
+constexpr int kIq3sQs = 2, kIq3sQh = 66, kIq3sSigns = 74, kIq3sScales = 106;
+__device__ inline uint64_t iq3s_grid(const uint8_t* b, int k) {
+  const uint32_t qh = b[kIq3sQh + k / 4] >> (2 * (k % 4));
+  const uint32_t w = ld16(b + kIq3sQs + 2 * k);
+  return (uint64_t) kIq3sGrid[(w & 0xFFu) | (qh & 1u) << 8] | (uint64_t) kIq3sGrid[(w >> 8) | (qh & 2u) << 7] << 32;
+}
+__device__ inline int iq3s_s21(const uint8_t* b, int g) { return 2 * ((b[kIq3sScales + g / 2] >> (4 * (g % 2))) & 0x0F) + 1; }
+template <> __device__ inline void decode<kIQ3_S>(const uint8_t* b, int k, float* v) {
+  const float db = mul(f16(ld16(b)), (float) iq3s_s21(b, k / 4));
+  const uint64_t grid = iq3s_grid(b, k);
+  const uint8_t signs = b[kIq3sSigns + k];
+  for (int j = 0; j < kChunk; j++) {
+    const float x = mul(db, (float) (uint8_t) (grid >> (8 * j)));
     v[j] = (signs >> j) & 1 ? -x : x;
   }
 }
@@ -683,15 +704,22 @@ constexpr SignMasks8 make_sign_masks8() {
 }
 static __constant__ SignMasks8 kSignMasks8 = make_sign_masks8();
 
-// the grid's |values| a chunk rounded to f16, then the signs one xor a pair (iq2_h's, any mask)
-__device__ inline h8 grid_h(uint64_t grid, float db, const uint32_t* mask) {
+// the grid's |values| a chunk rounded to f16, then the signs (db's and the chunk's) one xor a pair (iq2_h's, any mask):
+// a = |db| >= +0 so a * grid never produces -0, allowing fused v_fma_mixlo_f16 / v_fma_mixhi_f16 with 0-ULP exact bits
+__device__ inline h8 grid_h_abs(uint32_t g0, uint32_t g1, float a, uint32_t ds, const uint32_t* mask) {
   h8 h;
-  for (int j = 0; j < kChunk; j++) {
-    float x = mul(db, (float) (uint8_t) (grid >> (8 * j)));
-    osmos_keep(x);  // decode_h's: the product, then f16 - not one fused v_fma_mixlo_f16 (a -0's +0)
-    h[j] = (_Float16) x;
-  }
-  return __builtin_bit_cast(h8, __builtin_bit_cast(u4, h) ^ *(const u4*) mask);
+  #pragma unroll
+  for (int j = 0; j < 4; j++) h[j] = (_Float16) mul(a, (float) ((g0 >> (8 * j)) & 0xFFu));
+  #pragma unroll
+  for (int j = 0; j < 4; j++) h[4 + j] = (_Float16) mul(a, (float) ((g1 >> (8 * j)) & 0xFFu));
+  const u4 m = *(const u4*) mask ^ (u4){ds, ds, ds, ds};
+  return __builtin_bit_cast(h8, __builtin_bit_cast(u4, h) ^ m);
+}
+
+__device__ inline h8 grid_h(uint64_t grid, float db, const uint32_t* mask) {
+  const float a = __builtin_fabsf(db);
+  const uint32_t ds = __float_as_uint(db) >> 31 ? 0x80008000u : 0u;
+  return grid_h_abs((uint32_t) grid, (uint32_t) (grid >> 32), a, ds, mask);
 }
 
 // Qwen3.8's IQ3_XXS and IQ2_S as f16 the same way: decode<T>'s bits (a sign's rounding symmetric), the selects gone
@@ -701,6 +729,11 @@ template <> __device__ inline h8 decode_h<kIQ3_XXS>(const uint8_t* b, int k) {
   const float db = mul(mul(f16(ld16(b)), 0.5f + (float) (aux >> 28)), 0.5f);
   const uint64_t grid = (uint64_t) kIq3xxsGrid[q[0]] | (uint64_t) kIq3xxsGrid[q[1]] << 32;
   return grid_h(grid, db, kSignMasks.m[(aux >> (7 * (k % 4))) & 0x7F]);
+}
+
+template <> __device__ inline h8 decode_h<kIQ3_S>(const uint8_t* b, int k) {
+  const float db = mul(f16(ld16(b)), (float) iq3s_s21(b, k / 4));
+  return grid_h(iq3s_grid(b, k), db, kSignMasks8.m[b[kIq3sSigns + k]]);
 }
 
 template <> __device__ inline h8 decode_h<kIQ2_S>(const uint8_t* b, int k) {
@@ -771,6 +804,8 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
     static_assert(N == 2 || N == 4, "a run within one group");
     const uint32_t aux = ld32(b + 2 + 64 + (k / 4) * 4);
     const float db = mul(mul(f16(ld16(b)), 0.5f + (float) (aux >> 28)), 0.5f);
+    const float a = __builtin_fabsf(db);
+    const uint32_t ds = __float_as_uint(db) >> 31 ? 0x80008000u : 0u;
     const uint8_t* q = b + 2 + (k / 4) * 8 + (k % 4) * 2;
     uint32_t qw[N / 2];
     #pragma unroll
@@ -778,8 +813,71 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
     #pragma unroll
     for (int i = 0; i < N; i++) {
       const uint32_t w = qw[i / 2] >> (16 * (i % 2));
-      const uint64_t grid = (uint64_t) kIq3xxsGrid[w & 0xFF] | (uint64_t) kIq3xxsGrid[(w >> 8) & 0xFF] << 32;
-      out[i] = grid_h(grid, db, kSignMasks.m[(aux >> (7 * ((k + i) % 4))) & 0x7F]);
+      out[i] = grid_h_abs(kIq3xxsGrid[w & 0xFFu], kIq3xxsGrid[(w >> 8) & 0xFFu], a, ds,
+                          kSignMasks.m[(aux >> (7 * ((k + i) % 4))) & 0x7F]);
+    }
+  } else if constexpr (T == kIQ3_S && N > 1) {  // the group's scale, high bits, indices, and signs once
+    static_assert(N == 2 || N == 4, "a run within one group");
+    const float db = mul(f16(ld16(b)), (float) iq3s_s21(b, k / 4));
+    const float a = __builtin_fabsf(db);
+    const uint32_t ds = __float_as_uint(db) >> 31 ? 0x80008000u : 0u;
+    const uint32_t qh = b[kIq3sQh + k / 4] >> (2 * (k % 4));
+    const uint8_t* q = b + kIq3sQs + 2 * k;
+    uint32_t qw[N / 2];
+    #pragma unroll
+    for (int i = 0; i < N / 2; i++) qw[i] = ld32(q + 4 * i);
+    const uint32_t sg = N == 4 ? ld32(b + kIq3sSigns + k) : ld16(b + kIq3sSigns + k);
+    #pragma unroll
+    for (int i = 0; i < N; i++) {
+      const uint32_t w = qw[i / 2] >> (16 * (i % 2));
+      const uint32_t h = qh >> (2 * i);
+      out[i] = grid_h_abs(kIq3sGrid[(w & 0xFFu) | (h & 1u) << 8], kIq3sGrid[((w >> 8) & 0xFFu) | (h & 2u) << 7], a, ds,
+                          kSignMasks8.m[(sg >> (8 * i)) & 0xFFu]);
+    }
+  } else if constexpr (T == kIQ2_S && N > 1) {  // the group's d, scales, high bits, indices, and signs once
+    static_assert(N == 2 || N == 4, "a run within one group");
+    const float d = f16(ld16(b));
+    const uint32_t sc = b[74 + k / 4];
+    const uint32_t ds = __float_as_uint(d) >> 31 ? 0x80008000u : 0u;
+    const uint32_t qh = b[66 + k / 4] >> (2 * (k % 4));
+    const uint32_t qs = N == 4 ? ld32(b + 2 + k) : ld16(b + 2 + k);
+    const uint32_t sg = N == 4 ? ld32(b + 34 + k) : ld16(b + 34 + k);
+    const float a0 = __builtin_fabsf(mul(mul(d, 0.5f + (float) ((sc >> (4 * ((k / 2) % 2))) & 0x0F)), 0.25f));
+    const float a1 = N == 4 ? __builtin_fabsf(mul(mul(d, 0.5f + (float) (sc >> 4)), 0.25f)) : a0;
+    #pragma unroll
+    for (int i = 0; i < N; i++) {
+      const uint64_t grid = kIq2sGrid[((qs >> (8 * i)) & 0xFFu) | ((qh >> (2 * i)) & 0x03u) << 8];
+      out[i] = grid_h_abs((uint32_t) grid, (uint32_t) (grid >> 32), i < 2 ? a0 : a1, ds,
+                          kSignMasks8.m[(sg >> (8 * i)) & 0xFFu]);
+    }
+  } else if constexpr (T == kIQ2_XXS && N > 1) {  // a group's d, aux word, and index bytes once
+    static_assert(N == 2 || N == 4, "a run within one group");
+    const uint8_t* q = b + 2 + (k / 4) * 8;
+    const uint32_t qw = ld32(q), aux = ld32(q + 4);
+    const float db = mul(mul(f16(ld16(b)), 0.5f + (float) (aux >> 28)), 0.25f);
+    const float a = __builtin_fabsf(db);
+    const uint32_t ds = __float_as_uint(db) >> 31 ? 0x80008000u : 0u;
+    #pragma unroll
+    for (int i = 0; i < N; i++) {
+      const uint64_t grid = kIq2xxsGrid[(qw >> (8 * ((k + i) % 4))) & 0xFFu];
+      out[i] = grid_h_abs((uint32_t) grid, (uint32_t) (grid >> 32), a, ds,
+                          kSignMasks.m[(aux >> (7 * ((k + i) % 4))) & 0x7F]);
+    }
+  } else if constexpr (T == kIQ2_XS && N > 1) {  // the group's d, scales, and index words once
+    static_assert(N == 2 || N == 4, "a run within one group");
+    const float d = f16(ld16(b));
+    const uint32_t sc = b[66 + k / 4];
+    const uint32_t ds = __float_as_uint(d) >> 31 ? 0x80008000u : 0u;
+    const float a0 = __builtin_fabsf(mul(mul(d, 0.5f + (float) ((sc >> (4 * ((k / 2) % 2))) & 0x0F)), 0.25f));
+    const float a1 = N == 4 ? __builtin_fabsf(mul(mul(d, 0.5f + (float) (sc >> 4)), 0.25f)) : a0;
+    uint32_t qw[N / 2];
+    #pragma unroll
+    for (int i = 0; i < N / 2; i++) qw[i] = ld32(b + 2 + 2 * k + 4 * i);
+    #pragma unroll
+    for (int i = 0; i < N; i++) {
+      const uint32_t q = (qw[i / 2] >> (16 * (i % 2))) & 0xFFFFu;
+      const uint64_t grid = kIq2xsGrid[q & 511];
+      out[i] = grid_h_abs((uint32_t) grid, (uint32_t) (grid >> 32), i < 2 ? a0 : a1, ds, kSignMasks.m[q >> 9]);
     }
   } else if constexpr (T == kIQ4_NL && N > 1) {  // the block's d and its 16 code bytes once
     static_assert(N == 2 || N == 4, "a run within one block");

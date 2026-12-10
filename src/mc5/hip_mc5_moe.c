@@ -84,7 +84,7 @@ static bool decode_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sid
   *sidx = dt.sidx;
   if (use_q8)
   {
-    const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, ffe);
+    const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, ffe, Q8_ACT_LANE);
     const Q8Experts e = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
                          .wg = dt.wg, .wu = dt.wu, .wd = dt.wd, .cnt = dt.cnt, .xrow = dt.xrow, .xin = dt.gidx,
                          .n = dt.ne, .max_cnt = chunk, .max_entries = f->whole ? route_tok_max_entries(nk, E, chunk) : 0,

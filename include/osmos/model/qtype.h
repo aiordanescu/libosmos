@@ -38,6 +38,7 @@
   X(IQ2_XS, 17, 256, 74, QTYPE_IQ)                                                                 \
   X(IQ3_XXS, 18, 256, 98, QTYPE_IQ)                                                                \
   X(IQ1_S, 19, 256, 50, QTYPE_IQ)                                                                  \
+  X(IQ3_S, 21, 256, 110, QTYPE_IQ)                                                                 \
   X(IQ4_NL, 20, 32, 18, QTYPE_FILE | QTYPE_DECODE | QTYPE_MV | QTYPE_MV_TOK | QTYPE_MM | QTYPE_Q8)                       \
   X(IQ2_S, 22, 256, 82, QTYPE_IQ)                                                                  \
   X(IQ4_XS, 23, 256, 136, QTYPE_FILE | QTYPE_DECODE | QTYPE_MV | QTYPE_MV_TOK | QTYPE_MM | QTYPE_Q8)                       \

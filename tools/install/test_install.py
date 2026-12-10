@@ -69,11 +69,11 @@ class Manifest(unittest.TestCase):
     def test_real(self):
         m = manifest.load(REAL)
         self.assertRegex(m["rig"]["version"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-        self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "qwen38-ud-iq3_xxs",
+        self.assertEqual(set(m["packs"]), {"osmos-evo-1017", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "gsq-rco-coder", "gsq-rco-coder-uncensored", "qwen38-ud-iq3_xxs",
                                            "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b", "osmos-evo-hy4", "hy4-flash",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
-                                           "qwen4-35b-a3b-fp8"})  # 0.6.10: one Qwen context, 512K - no 1M pack
+                                           "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs"})  # 0.6.10: one Qwen context, 512K - no 1M pack
         v = m["packs"]["osmos1.7b"]  # 0.10.0: LFM3's, its LSA maps beside it; 0.17.1: v-r15 (Q8_0), 256K; 0.21.0: npu-lfm3
         self.assertEqual((v["shards"], v["lsa"], v["npu"]), (["osmos1.7b-q8_0"], "osmos1.7b-lsa", "npu-lfm3"))
         for nid in ("npu-ds", "npu-qwen", "npu-lfm3"):
@@ -102,14 +102,16 @@ class Manifest(unittest.TestCase):
         # DeepSeek (kept it); greedy where it did not and drafts faster - Qwen, Hy4-flash; osmos1.7b its card's (free:
         # no drafter). Inkling-2-Small's states none: Mini's 1.0, its family's
         release = {"osmos-evo-1017": (1.0, 1.0, None), "osmos-evo-1017-fast": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
-                   "ud-iq2_xxs": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
+                   "ud-iq2_xxs": (1.0, 1.0, None), "gsq-rco-coder": (1.0, 1.0, None),
+                   "gsq-rco-coder-uncensored": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
                    "qwen38-ud-q4_k_xl": (None, None, None), "osmos-evo-inkling": (1.0, None, None),
                    "osmos1.7b": (0.1, None, 50), "hy4-flash": (None, None, None), "osmos-evo-hy4": (None, None, None),
                    "inkling-2-mini": (1.0, None, None),
                    "inkling-2-mini-liberated": (1.0, None, None), "inkling-2-mini-liberated-s": (1.0, None, None),
                    "minicpm5": (1.0, 0.95, None),  # (0.23.0: its card's thinking mode - the pack thinks by default)
                    "qwen4-35b-a3b-q4": (1.0, 0.95, 20),  # (0.24.0; 0.25.1: renamed -q4, streamed BF16 Engram, inline MTP)
-                   "qwen4-35b-a3b-fp8": (1.0, 0.95, 20)}  # (0.25.1: lossless FP8_128 + BF16 + streamed BF16 Engram)
+                   "qwen4-35b-a3b-fp8": (1.0, 0.95, 20),  # (0.25.1: lossless FP8_128 + BF16 + streamed BF16 Engram)
+                   "qwen4-35b-a3b-gsq-iq3xxs": (1.0, 0.95, 20)}  # (ISTA-DASLab's GSQ-RCO: Qwen4's card's sampling)
         for pid, (t, p, k) in release.items():
             st = m["packs"][pid]["settings"]
             self.assertEqual((st.get("temperature"), st.get("top_p"), st.get("top_k")), (t, p, k), pid)
@@ -136,14 +138,16 @@ class Manifest(unittest.TestCase):
         self.assertEqual({m["files"][f]["repo"] for f in q4["shards"] + [q4["engram"]]},
                          {"unsloth/Qwen4-35B-A3B-GGUF"})
         self.assertEqual(manifest.pack_id(m, "qwen4-35b-a3b"), "qwen4-35b-a3b-q4")
-        q4f = m["packs"]["qwen4-35b-a3b-fp8"]  # 0.25.1: lossless FP8_128 + BF16 + streamed lossless BF16 Engram
+        q4f = m["packs"]["qwen4-35b-a3b-fp8"]  # 0.25.1: lossless FP8_128 + BF16 + streamed lossless BF16 Engram; 0.28.1: kl2 overlay
         self.assertEqual((q4f["shards"], q4f["engram"], q4f["table"], q4f["drafter"], q4f["drafter_kind"], q4f["overlay"]),
-                         (["qwen4-35b-fp8"], "qwen4-35b-engram-bf16", None, [], "inline", None))
+                         (["qwen4-35b-fp8"], "qwen4-35b-engram-bf16", None, [], "inline", "qwen4-35b-fp8-lib-kl2"))
         self.assertEqual(q4f["settings"], q4_settings)
         self.assertEqual((q4f["rig"]["efforts"], q4f["rig"]["effort"], q4f["rig"]["aliases"]),
                          (["none", "low", "high", "xhigh"], "high", ["qwen4", "qwen4-fp8"]))
         self.assertEqual(m["files"]["qwen4-35b-fp8"]["repo"], "mrsirg97-rgb/Qwen4-35B-A3B-FP8-GGUF")
+        self.assertEqual(m["files"]["qwen4-35b-fp8-lib-kl2"]["repo"], "mrsirg97-rgb/Qwen4-35B-A3B-FP8-liberated-kl2")
         self.assertEqual(m["files"][q4f["engram"]]["repo"], "unsloth/Qwen4-35B-A3B-GGUF")
+        self.assertTrue(osmos_install.parser().parse_args(["qwen4-35b-a3b-fp8", "--liberated"]).abliterated)
         # the vision encoder's projectors (src/vision), pinned beside the packs they serve: unsloth's mmproj-BF16.gguf,
         # each Qwen pack's (laid out with --vision)
         for fid, repo, size in (("qwen4-35b-mmproj-bf16", "unsloth/Qwen4-35B-A3B-GGUF", 902822144),
@@ -152,7 +156,18 @@ class Manifest(unittest.TestCase):
             self.assertEqual((f["repo"], f["path"], f["bytes"]), (repo, "mmproj-BF16.gguf", size), fid)
         self.assertEqual({pid: p["mmproj"] for pid, p in m["packs"].items() if p.get("mmproj")},
                          {"qwen4-35b-a3b-q4": "qwen4-35b-mmproj-bf16", "qwen4-35b-a3b-fp8": "qwen4-35b-mmproj-bf16",
+                          "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-mmproj-bf16",
                           "qwen38-ud-iq3_xxs": "qwen38-mmproj-bf16", "qwen38-ud-q4_k_xl": "qwen38-mmproj-bf16"})
+        gsq = m["packs"]["qwen4-35b-a3b-gsq-iq3xxs"]  # ISTA-DASLab's GSQ-RCO IQ3_XXS: IQ1_M .. IQ3_S experts, the same Engram
+        self.assertEqual((gsq["shards"], gsq["gpu_gib"], gsq["engram"], gsq["table"], gsq["drafter"], gsq["drafter_kind"], gsq["overlay"]),
+                         (["qwen4-35b-gsq-iq3xxs-1"], 22, "qwen4-35b-engram-bf16", None, [], "inline", None))
+        self.assertEqual(gsq["settings"], q4_settings)
+        self.assertEqual((gsq["rig"]["efforts"], gsq["rig"]["effort"], gsq["rig"]["aliases"]),
+                         (["none", "low", "high", "xhigh"], "high", ["qwen4-gsq", "qwen4-iq3xxs"]))
+        g1 = m["files"]["qwen4-35b-gsq-iq3xxs-1"]
+        self.assertEqual((g1["repo"], g1["revision"], g1["sha256"]), ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                         "5ad37d0645bfce69cab202c1077fad1243e25bed",
+                         "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"))
         h = m["packs"]["hy4-flash"]  # 0.11.0: AngelSlim's Q3_K (the Engram table its shard 2), Tencent's own DFly2
         self.assertEqual((h["drafter"], h["drafter_kind"], h["table"]), (["hy4-dfly2"], "dfly", None))
         self.assertEqual({m["files"][f]["repo"] for f in h["shards"]}, {"AngelSlim/Hy4-flash-GGUF"})
@@ -207,6 +222,21 @@ class Manifest(unittest.TestCase):
         self.assertEqual(x["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,  # 0.5.7: off is
                                          "temperature": 1.0, "top_p": 1.0})  # fastest (DESIGN.md); 0.15.2 its release's
         self.assertEqual((x["overlay"], x["drafter"]), ("abl-ud-iq2_xxs", ["drafter-bin", "drafter-json"]))
+        for pid, rid, alias in (("gsq-rco-coder", "deepseek-1017-coder", "ds-coder"),
+                                ("gsq-rco-coder-uncensored", "deepseek-1017-coder-uncensored",
+                                 "ds-coder-uncensored")):
+            g = m["packs"][pid]  # GSQ-RCO Coder: 5 shards, every DeepSeek pack's MXFP8 Engram 6 of 6 (as ud-iq2_xxs)
+            self.assertEqual(len(g["shards"]), 5)
+            self.assertEqual(g["table"], {"file": "engram-mxfp8", "slot": [6, 6]})
+            self.assertEqual((g["picks"], g["overlay"]), (None, None))
+            self.assertEqual((g["drafter"], g["npu"]), (["drafter-bin", "drafter-json"], "npu-ds"))
+            self.assertEqual((g["rig"]["id"], g["rig"]["efforts"], g["rig"]["effort"], g["rig"]["aliases"]),
+                             (rid, ["low", "high", "max"], "low", [alias]))  # low: budget 50, the card's (HE-164 155 vs 144 at max)
+            self.assertEqual(g["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,
+                                             "temperature": 1.0, "top_p": 1.0})
+        self.assertNotIn("engram-iq4_nl", m["files"])  # one Engram for every DeepSeek pack: none of its own
+        self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017", "gsq-rco-coder", "gsq-rco-coder-uncensored"],
+                                              False).count("engram-mxfp8"), 1)  # fetched once for them all
         q = m["packs"]["qwen38-ud-iq3_xxs"]
         self.assertEqual(q["drafter_kind"], "mtp")                            # its MTP head: one GGUF
         self.assertEqual((q["table"], q["picks"]), (None, None))                 # resident: no table, no picks
@@ -621,12 +651,49 @@ class Layout(unittest.TestCase):
             self.assertEqual(cfg["vision"], {"mmproj": os.path.join(pack, "mmproj-BF16.gguf")})
             self.assertEqual(os.path.realpath(cfg["vision"]["mmproj"]), os.path.realpath(mm))
             self.assertEqual(cfg["max_context"], 4096)
+            # --liberated / --abliterated composes cleanly alongside --vision
+            ov = os.path.join(have, "lib-overlay.gguf")
+            gguf(ov, 1, 1, b"o" * 200)
+            m["files"]["ov"] = entry(ov)
+            m["packs"]["q"]["overlay"] = "ov"
+            manifest.check(m)
+            self.assertEqual(osmos_install.needed(m, ["q"], True, vision=True), ["s1", "ov", "mm"])
+            cfg_lv = layout.read_config(layout.lay(m, "q", models, [have], False, True, None, vision=True))
+            self.assertEqual(cfg_lv["overlay"], os.path.join(pack, "lib-overlay.gguf"))
+            self.assertEqual(cfg_lv["vision"], {"mmproj": os.path.join(pack, "mmproj-BF16.gguf")})
             with self.assertRaisesRegex(layout.LayoutError, "no vision projector"):
                 layout.lay(m, "t", models, [have], False, False, None, vision=True)
             bad = json.loads(json.dumps(m))
             bad["packs"]["q"]["mmproj"] = "nope"
             with self.assertRaises(manifest.ManifestError):
                 manifest.check(bad)
+
+    def test_66_stamped_table_zero_copy(self):
+        with tempfile.TemporaryDirectory() as d:  # a table already stamped [6, 6]: linked as
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")  # -00006-of-00006, no engram/ copy
+            os.makedirs(have)
+            shards = []
+            for i in (1, 2, 3, 4, 5):
+                p = os.path.join(have, f"M-0000{i}-of-00006.gguf")
+                gguf(p, i, 6, b"w%d" % i * 500)
+                shards.append(p)
+            table = os.path.join(have, "engram.gguf_file")
+            gguf(table, 6, 6, b"t" * 3000)
+            files = {f"s{i}": entry(p) for i, p in enumerate(shards, 1)}
+            files["tab"] = entry(table, stamp=[6, 6])
+            m = {"version": 1, "rig": RIG_PIN, "files": files,
+                 "packs": {"p": {"title": "t", "shards": [f"s{i}" for i in (1, 2, 3, 4, 5)],
+                                 "table": {"file": "tab", "slot": [6, 6]},
+                                 "picks": None, "drafter": [], "overlay": None, "rig": ROW,
+                                 "settings": {"max_context": 1048576}}}}
+            manifest.check(m)
+            layout.lay(m, "p", models, [have], trust_size=False, abliterated=False, fetch=None)
+            pack = os.path.join(models, "p")
+            t6 = os.path.join(pack, "M-00006-of-00006.gguf")
+            self.assertTrue(os.path.islink(t6))
+            self.assertEqual(stamp.read(t6), (6, 6))
+            self.assertEqual(os.path.realpath(t6), os.path.realpath(table))
+            self.assertFalse(os.path.exists(os.path.join(models, "engram")))
 
     def test_missing_unpublished_refused(self):
         with tempfile.TemporaryDirectory() as d:
@@ -763,7 +830,7 @@ class Recur(unittest.TestCase):
             self.assertEqual({(m["files"][f]["repo"], m["files"][f]["revision"]) for f in c["files"]}, {(repo, rev)}, ck)
             self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
             self.assertEqual(manifest.recur_checkpoint(v3, c, m), names[0], ck)
-        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"):
+        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs"):
             self.assertEqual(m["packs"][pid]["recur"], ["alesha-v3-qwen4", "loop4hc"], pid)
             self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
             self.assertTrue(manifest.drafter_beside(m["packs"][pid], {}), pid)  # (its inline MTP head beside the adapter)
@@ -947,7 +1014,7 @@ class RecurLoop4HC(unittest.TestCase):
             self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
         self.assertEqual(m["files"]["loop4hc-v30-fp32"]["sha256"],  # (the card's own table)
                          "9f0f2f9bed59464da6517f306fb074369ce13741924af9cb97b3595462e99214")
-        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8"):
+        for pid in ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs"):
             p, want = m["packs"][pid], {"checkpoint": "loop4hc"}
             self.assertEqual(manifest.pack_adapters(p), ["alesha-v3-qwen4", "loop4hc"])
             self.assertEqual(osmos_install.needed(m, [pid], False, recur=want)[-2:], l["checkpoints"]["loop4hc"]["files"])
@@ -1816,14 +1883,16 @@ class Rig(unittest.TestCase):
         self.assertEqual(ids, {"osmos-evo-1017": "deepseek-1017-evo", "osmos-evo-1017-fast": "deepseek-1017-evo-fast",
                                "ud-iq1_s": "deepseek-1017-ud-s",
                                "ud-iq1_m": "deepseek-1017-ud-m",
-                               "ud-iq2_xxs": "deepseek-1017-ud-l", "qwen38-ud-iq3_xxs": "qwen3.8-flash-next",
+                               "ud-iq2_xxs": "deepseek-1017-ud-l", "gsq-rco-coder": "deepseek-1017-coder",
+                               "gsq-rco-coder-uncensored": "deepseek-1017-coder-uncensored",
+                               "qwen38-ud-iq3_xxs": "qwen3.8-flash-next",
                                "qwen38-ud-q4_k_xl": "qwen3.8-flash-next-l",
                            "osmos-evo-inkling": "inkling-2-small-evo", "osmos1.7b": "osmos1.7b",
                        "osmos-evo-hy4": "hy4-flash-evo", "hy4-flash": "hy4-flash", "inkling-2-mini": "inkling-2-mini",
                        "inkling-2-mini-liberated": "inkling-2-mini-liberated",
                        "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s",
                        "minicpm5": "minicpm5", "qwen4-35b-a3b-q4": "qwen4-35b-a3b-q4",
-                       "qwen4-35b-a3b-fp8": "qwen4-35b-a3b-fp8"})
+                       "qwen4-35b-a3b-fp8": "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-a3b-gsq-iq3xxs"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'
 
