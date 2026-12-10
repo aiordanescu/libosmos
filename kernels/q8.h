@@ -75,20 +75,33 @@ __device__ inline void plain(Codes& c, float d0, float d1, int off, float m0 = 0
   c.dh[0] = d0, c.dh[1] = d1, c.off[0] = c.off[1] = off, c.mh[0] = m0, c.mh[1] = m1;
 }
 
-// 8 unsigned grid bytes signed by 8 sign bits, as two words of int8: (v ^ m) + (m & 1) a byte, m 0xFF where negative
+// 4 unsigned grid bytes signed by 4 sign bits: (v ^ m) + b a byte, b in {0, 1}, m in {0, 0xFF}.
+// 4-bit s4 -> byte flags via carry-free 24-bit multiply (s4 * 0x00204081) & 0x01010101, then v_perm_b32 -> {0, 0xFF}.
+__device__ inline int signed4(uint32_t g, uint32_t s4) {
+#if defined(__HIP__)
+  const uint32_t b = __umul24(s4, 0x00204081u) & 0x01010101u;
+  const uint32_t m = osmos_perm(0u, 0x0000FF00u, b);
+#else
+  const uint32_t b = (s4 * 0x00204081u) & 0x01010101u;
+  const uint32_t m = b * 0xFFu;
+#endif
+  return (int) ((g ^ m) + b);
+}
+
+// 8 unsigned grid bytes signed by 8 sign bits, as two words of int8
 __device__ inline void signed8(uint64_t grid, uint32_t signs, int& lo, int& hi) {
-  uint32_t m0 = 0, m1 = 0;
-  for (int i = 0; i < 4; i++) m0 |= ((signs >> i) & 1u) * (0xFFu << (8 * i)), m1 |= ((signs >> (4 + i)) & 1u) * (0xFFu << (8 * i));
-  lo = (int) (((uint32_t) grid ^ m0) + (m0 & 0x01010101u)), hi = (int) (((uint32_t) (grid >> 32) ^ m1) + (m1 & 0x01010101u));
+  lo = signed4((uint32_t) grid, signs & 0xFu);
+  hi = signed4((uint32_t) (grid >> 32), (signs >> 4) & 0xFu);
 }
 
 template <quant::Type T> __device__ void codes(const uint8_t* b, int j, Codes& c);
 
 template <> __device__ inline void codes<quant::kIQ2_XXS>(const uint8_t* b, int j, Codes& c) {
-  const uint8_t* q = b + 2 + 8 * j;
-  const uint32_t aux = quant::ld32(q + 4);
+  const uint32_t q = quant::ld32(b + 2 + 8 * j);
+  const uint32_t aux = quant::ld32(b + 6 + 8 * j);
+  #pragma unroll
   for (int k = 0; k < 4; k++) {
-    signed8(kIq2xxsGrid[q[k]], kKsigns[(aux >> (7 * k)) & 0x7F], c.w[2 * k], c.w[2 * k + 1]);
+    signed8(kIq2xxsGrid[(q >> (8 * k)) & 0xFFu], kKsigns[(aux >> (7 * k)) & 0x7F], c.w[2 * k], c.w[2 * k + 1]);
     c.delta[k] = 0;
   }
   c.s21[0] = c.s21[1] = 2 * (int) (aux >> 28) + 1;
@@ -96,8 +109,10 @@ template <> __device__ inline void codes<quant::kIQ2_XXS>(const uint8_t* b, int 
 }
 
 template <> __device__ inline void codes<quant::kIQ2_XS>(const uint8_t* b, int j, Codes& c) {
+  const uint32_t q0 = quant::ld32(b + 2 + 8 * j), q1 = quant::ld32(b + 6 + 8 * j);
+  #pragma unroll
   for (int k = 0; k < 4; k++) {
-    const uint32_t q = quant::ld16(b + 2 + 2 * (4 * j + k));
+    const uint32_t q = ((k < 2 ? q0 : q1) >> (16 * (k & 1))) & 0xFFFFu;
     signed8(kIq2xsGrid[q & 511], kKsigns[q >> 9], c.w[2 * k], c.w[2 * k + 1]);
     c.delta[k] = 0;
   }
@@ -110,12 +125,14 @@ template <> __device__ inline void codes<quant::kIQ1_M>(const uint8_t* b, int j,
   const uint64_t sc = *(const uint64_t*) (b + 48);  // (a block is 56 bytes, every one 8-aligned)
   const uint32_t s0 = (uint32_t) sc & 0xFFFF, s1 = (uint32_t) (sc >> 16) & 0xFFFF;
   const uint32_t s2 = (uint32_t) (sc >> 32) & 0xFFFF, s3 = (uint32_t) (sc >> 48);
+  const uint32_t qs = quant::ld32(b + 4 * j);
+  const uint32_t qh = quant::ld16(b + 32 + 2 * j);
+  #pragma unroll
   for (int k = 0; k < 4; k++) {
-    const int kk = 4 * j + k;
-    const uint32_t h = (b[32 + kk / 2] >> (4 * (kk % 2))) & 0x0F;
-    const uint64_t g = kIq1sGrid[b[kk] | (h & 0x07) << 8];
+    const uint32_t h = (qh >> (4 * k)) & 0x0Fu;
+    const uint64_t g = kIq1sGrid[((qs >> (8 * k)) & 0xFFu) | (h & 0x07u) << 8];
     c.w[2 * k] = (int) (uint32_t) g, c.w[2 * k + 1] = (int) (uint32_t) (g >> 32);
-    c.delta[k] = h & 0x08 ? -1 : 1;
+    c.delta[k] = h & 0x08u ? -1 : 1;
   }
   for (int h = 0; h < 2; h++) {
     const int kk = 4 * j + 2 * h;
@@ -125,9 +142,13 @@ template <> __device__ inline void codes<quant::kIQ1_M>(const uint8_t* b, int j,
 }
 
 template <> __device__ inline void codes<quant::kIQ2_S>(const uint8_t* b, int j, Codes& c) {
+  const uint32_t q = quant::ld32(b + 2 + 4 * j);
+  const uint32_t sg = quant::ld32(b + 34 + 4 * j);
+  const uint32_t qh = b[66 + j];
+  #pragma unroll
   for (int k = 0; k < 4; k++) {
-    const int kk = 4 * j + k;
-    signed8(kIq2sGrid[b[2 + kk] | ((b[66 + j] >> (2 * k)) & 0x03) << 8], b[34 + kk], c.w[2 * k], c.w[2 * k + 1]);
+    signed8(kIq2sGrid[((q >> (8 * k)) & 0xFFu) | ((qh >> (2 * k)) & 0x03u) << 8], (sg >> (8 * k)) & 0xFFu,
+            c.w[2 * k], c.w[2 * k + 1]);
     c.delta[k] = 0;
   }
   const uint32_t s = b[74 + j];
@@ -137,11 +158,14 @@ template <> __device__ inline void codes<quant::kIQ2_S>(const uint8_t* b, int j,
 
 // IQ3_XXS: a chunk's two grid entries (4 values each) signed, the 32's scale its quarter's - 2 (2s + 1) eighths
 template <> __device__ inline void codes<quant::kIQ3_XXS>(const uint8_t* b, int j, Codes& c) {
-  const uint8_t* q = b + 2 + 8 * j;
+  const uint32_t q0 = quant::ld32(b + 2 + 8 * j), q1 = quant::ld32(b + 6 + 8 * j);
   const uint32_t aux = quant::ld32(b + 2 + 64 + 4 * j);
+  #pragma unroll
   for (int k = 0; k < 4; k++) {
-    const uint64_t g = (uint64_t) kIq3xxsGrid[q[2 * k]] | (uint64_t) kIq3xxsGrid[q[2 * k + 1]] << 32;
-    signed8(g, kKsigns[(aux >> (7 * k)) & 0x7F], c.w[2 * k], c.w[2 * k + 1]);
+    const uint32_t w = (k < 2 ? q0 : q1) >> (16 * (k & 1));
+    const uint32_t s = kKsigns[(aux >> (7 * k)) & 0x7F];
+    c.w[2 * k] = signed4(kIq3xxsGrid[w & 0xFFu], s & 0xFu);
+    c.w[2 * k + 1] = signed4(kIq3xxsGrid[(w >> 8) & 0xFFu], s >> 4);
     c.delta[k] = 0;
   }
   c.s21[0] = c.s21[1] = 2 * (2 * (int) (aux >> 28) + 1);
@@ -151,9 +175,17 @@ template <> __device__ inline void codes<quant::kIQ3_XXS>(const uint8_t* b, int 
 // IQ3_S: a chunk's two grid entries (9-bit indices) signed by its sign byte, the 32's scale (2s + 1) - 8 (2s + 1)
 // eighths
 template <> __device__ inline void codes<quant::kIQ3_S>(const uint8_t* b, int j, Codes& c) {
+  const uint32_t qh = b[quant::kIq3sQh + j];
+  const uint32_t q0 = quant::ld32(b + quant::kIq3sQs + 8 * j);
+  const uint32_t q1 = quant::ld32(b + quant::kIq3sQs + 8 * j + 4);
+  const uint32_t sg = quant::ld32(b + quant::kIq3sSigns + 4 * j);
+  #pragma unroll
   for (int k = 0; k < 4; k++) {
-    const int kk = 4 * j + k;
-    signed8(quant::iq3s_grid(b, kk), b[quant::kIq3sSigns + kk], c.w[2 * k], c.w[2 * k + 1]);
+    const uint32_t w = (k < 2 ? q0 : q1) >> (16 * (k & 1));
+    const uint32_t h = qh >> (2 * k);
+    const uint32_t s = (sg >> (8 * k)) & 0xFFu;
+    c.w[2 * k] = signed4(kIq3sGrid[(w & 0xFFu) | (h & 1u) << 8], s & 0xFu);
+    c.w[2 * k + 1] = signed4(kIq3sGrid[((w >> 8) & 0xFFu) | (h & 2u) << 7], s >> 4);
     c.delta[k] = 0;
   }
   c.s21[0] = c.s21[1] = 8 * quant::iq3s_s21(b, j);
@@ -172,9 +204,11 @@ template <> __device__ inline void codes<quant::kQ2_K>(const uint8_t* b, int j, 
 
 // IQ1_M's codes with the 32's one scale and one delta sign (qh's u16 j)
 template <> __device__ inline void codes<quant::kIQ1_S>(const uint8_t* b, int j, Codes& c) {
+  const uint32_t qs = quant::ld32(b + 2 + 4 * j);
   const uint32_t h = quant::ld16(b + 34 + 2 * j);
+  #pragma unroll
   for (int k = 0; k < 4; k++) {
-    const uint64_t g = kIq1sGrid[b[2 + 4 * j + k] | ((h >> (3 * k)) & 0x07) << 8];
+    const uint64_t g = kIq1sGrid[((qs >> (8 * k)) & 0xFFu) | ((h >> (3 * k)) & 0x07u) << 8];
     c.w[2 * k] = (int) (uint32_t) g, c.w[2 * k + 1] = (int) (uint32_t) (g >> 32);
     c.delta[k] = h & 0x8000 ? -1 : 1;
   }
@@ -704,8 +738,11 @@ __device__ inline __attribute__((always_inline)) void gate_up_fused_body_16(
       for (int i = 0; i < P; i++) {
         if (t0 + i < NT) {
           const int x[kWords] = {a[i].x, a[i].y, a[i].z, a[i].w, b[i].x, b[i].y, b[i].z, b[i].w};
-          ag[t0 + i] = fmaf(xd[i], block_sum<T>(cg, x), ag[t0 + i]);
-          au[t0 + i] = fmaf(xd[i], block_sum<T>(cu, x), au[t0 + i]);
+          int qsum[4] = {0, 0, 0, 0};
+          if constexpr (kQuarters<T>)
+            for (int k = 0; k < 4; k++) qsum[k] = dot4(0x01010101, x[2 * k + 1], dot4(0x01010101, x[2 * k], 0));
+          ag[t0 + i] = fmaf(xd[i], block_sum<T>(cg, x, qsum), ag[t0 + i]);
+          au[t0 + i] = fmaf(xd[i], block_sum<T>(cu, x, qsum), au[t0 + i]);
         }
       }
     }

@@ -160,13 +160,15 @@ int main() {
         const std::vector<float> capped = run(S, tab, idx, w, x, n, true, cap);
         CHECK(std::memcmp(exact.data(), by.data(), exact.size() * 4) == 0);
         CHECK(std::memcmp(exact.data(), capped.data(), exact.size() * 4) == 0);
+        const bool l16_fused = q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff);
         const bool iq_fused = (S.gate_up == QTYPE_IQ1_M || S.gate_up == QTYPE_IQ2_XXS || S.gate_up == QTYPE_IQ2_XS) &&
                               S.d >= 4096 && !(S.ff % 32) && n <= 2;
-        if (S.gate_up == QTYPE_Q8_0 || iq_fused) {
+        if (l16_fused || iq_fused) {
           const std::vector<float> fused = run(S, tab, idx, w, x, n, true, cap, true);
           CHECK(std::memcmp(exact.data(), fused.data(), exact.size() * 4) == 0);
           // the host's counts (h_cnt runs), the activations rounded in gate / up's kernel and through h
-          if (S.gate_up == QTYPE_Q8_0) CHECK(q8_experts_round_fused(S.gate_up, S.gate_up, S.d, S.ff));
+          if (S.gate_up == QTYPE_Q8_0 || S.gate_up == QTYPE_IQ3_S || S.gate_up == QTYPE_IQ3_XXS)
+            CHECK(l16_fused);
           const std::vector<float> runs_fused = run(S, tab, idx, w, x, n, false, 0, true, true);
           const std::vector<float> runs_h = run(S, tab, idx, w, x, n, false, 0, false, true);
           CHECK(std::memcmp(exact.data(), runs_fused.data(), exact.size() * 4) == 0);

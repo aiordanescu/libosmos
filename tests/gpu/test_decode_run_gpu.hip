@@ -124,6 +124,9 @@ int main() {
   check<quant::kIQ4_XS>("IQ4_XS", {0});
   check<quant::kIQ3_XXS>("IQ3_XXS", {0});
   check<quant::kIQ3_S>("IQ3_S", {0});
+  check<quant::kIQ2_S>("IQ2_S", {0});
+  check<quant::kIQ2_XXS>("IQ2_XXS", {0});
+  check<quant::kIQ2_XS>("IQ2_XS", {0});
   check<quant::kMXFP8>("MXFP8", {});  // every byte random: each E8M0 scale, each E4M3 code (NaN's among them)
   check<quant::kFP8_128>("FP8_128", {});  // random F32 scales + random E4M3 codes (NaNs, subnormals, extremes)
   check<quant::kBF16>("BF16", {});        // random BF16 words (subnormals, extremes, Inf, NaN)
