@@ -83,8 +83,12 @@ static bool content(const Json *c, bool system, JsonBuf *t, char *err)
       return osmos_fail(err, "Unexpected item type in content.");
     const char *type = json_str(it, "type");
     if (json_get(it, "image") || json_get(it, "image_url") || is(type, "image"))
-      return osmos_fail(err, "%s", system ? "System message cannot contain images."
-                                    : "an image: osmos reads text only (no vision placeholder rendered)");
+    {
+      if (system)
+        return osmos_fail(err, "System message cannot contain images.");
+      json_puts(t, QCHAT_IMAGE);
+      continue;
+    }
     if (json_get(it, "video") || is(type, "video"))
       return osmos_fail(err, "%s", system ? "System message cannot contain videos."
                                     : "a video: osmos reads text only (no vision placeholder rendered)");

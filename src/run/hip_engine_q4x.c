@@ -77,8 +77,9 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"qwen4exp", (uint32_t)geo->n_vocab,
                         ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
                         (uint32_t)((geo->n_experts - 1) / geo->n_used), 0, true,
-                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false};
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0};
   facts->seed_window = facts->native_ctx; /* the MTP head's cache: every position seeded, as llama.cpp's process() */
+  facts->vision = q4x_vision(geo, NULL), facts->embd = (uint32_t)geo->n_embd; /* (interleaved M-RoPE: image rows) */
   if (!facts->native_ctx)
     return osmos_fail(err, "qwen4exp.context_length: missing"), m_close(m), NULL;
   return m;
@@ -134,7 +135,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .kv_tokens = o->kv_tokens,
                          .kv_bytes = o->kv_bytes,
                          .recur = {o->recur, o->recur_passes, o->recur_cd, o->recur_cd_first,
-                                   o->recur_prompt_split}};
+                                   o->recur_prompt_split},
+                         .vision = o->vision};
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
   const uint32_t whole_r = OSMOS_LOGIT_ROWS < step ? OSMOS_LOGIT_ROWS : step;
@@ -163,6 +165,26 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
   q4x_forward_reading(((Eng *)p)->f, read); /* (apart's: a prompt's read never int8, at any size) */
   const bool ok = q4x_step(((Eng *)p)->f, (Q4xSeq *const *)run, len, runs, tokens, 0, err);
   q4x_forward_reading(((Eng *)p)->f, false);
+  return ok;
+}
+
+/* e_step with image rows: each span the image's rows from its `from` (the engine checked them) */
+static bool e_step_spans(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens,
+                         bool read, const OsmosSpan *spans, uint32_t n_spans, char err[OSMOS_ERR])
+{
+  Q4xSpan *qs = malloc(n_spans * sizeof *qs);
+  if (!qs)
+    return osmos_fail(err, "out of memory");
+  for (uint32_t k = 0; k < n_spans; k++)
+  {
+    const OsmosImage *im = spans[k].image;
+    qs[k] = (Q4xSpan){spans[k].at, spans[k].n, spans[k].from, {im->t, im->h, im->w},
+                      im->data + (uint64_t)spans[k].from * im->embd};
+  }
+  q4x_forward_reading(((Eng *)p)->f, read);
+  const bool ok = q4x_step_spans(((Eng *)p)->f, (Q4xSeq *const *)run, len, runs, tokens, 0, qs, n_spans, err);
+  q4x_forward_reading(((Eng *)p)->f, false);
+  free(qs);
   return ok;
 }
 
@@ -233,7 +255,7 @@ const OsmosFamily osmos_q4x = {
     "qwen4exp",
     /* its options (engine_impl.h) */
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_STREAM_NGRAM | OSMOS_TAKES_NPU | OSMOS_TAKES_DRAFT_DEPTH |
-        OSMOS_TAKES_RECUR,
+        OSMOS_TAKES_RECUR | OSMOS_TAKES_VISION,
     m_open,     m_close,       e_create, e_destroy, e_identity, e_stats,
     e_step,     e_kept,      e_block,  s_create,  s_destroy, s_reset,  s_prompt,   s_rollback,
     s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,
@@ -246,4 +268,5 @@ const OsmosFamily osmos_q4x = {
     s_pages,
     s_seed_all,
     NULL,
+    e_step_spans, /* image rows (q4x_step_spans: interleaved M-RoPE on the attention and the QSA indexer) */
 };

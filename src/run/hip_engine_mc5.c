@@ -51,7 +51,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   const Mc5Geometry *geo = &m->w->geo;
   /* seed_window: the drafter's context the prompt's last Q4X_DFLASH_WINDOW_MAX positions (its window at most) */
   *facts = (OsmosFacts){"minicpm5_moe", (uint32_t)geo->n_vocab, geo->native_ctx, MC5_LOGIT_ROWS,
-                        Q4X_DFLASH_WINDOW_MAX, true, (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false};
+                        Q4X_DFLASH_WINDOW_MAX, true, (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0};
   return m;
 }
 
@@ -178,4 +178,5 @@ const OsmosFamily osmos_mc5 = {
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark: the position alone */
     NULL,         e_whole,     NULL,        e_kv_full, s_pages,
     s_seed_all,   NULL,
+    NULL, /* no image rows (OSMOS_TAKES_VISION) */
 };

@@ -144,6 +144,15 @@ class Manifest(unittest.TestCase):
                          (["none", "low", "high", "xhigh"], "high", ["qwen4", "qwen4-fp8"]))
         self.assertEqual(m["files"]["qwen4-35b-fp8"]["repo"], "mrsirg97-rgb/Qwen4-35B-A3B-FP8-GGUF")
         self.assertEqual(m["files"][q4f["engram"]]["repo"], "unsloth/Qwen4-35B-A3B-GGUF")
+        # the vision encoder's projectors (src/vision), pinned beside the packs they serve: unsloth's mmproj-BF16.gguf,
+        # each Qwen pack's (laid out with --vision)
+        for fid, repo, size in (("qwen4-35b-mmproj-bf16", "unsloth/Qwen4-35B-A3B-GGUF", 902822144),
+                                ("qwen38-mmproj-bf16", "unsloth/Qwen3.8-Flash-Next-GGUF", 907542944)):
+            f = m["files"][fid]
+            self.assertEqual((f["repo"], f["path"], f["bytes"]), (repo, "mmproj-BF16.gguf", size), fid)
+        self.assertEqual({pid: p["mmproj"] for pid, p in m["packs"].items() if p.get("mmproj")},
+                         {"qwen4-35b-a3b-q4": "qwen4-35b-mmproj-bf16", "qwen4-35b-a3b-fp8": "qwen4-35b-mmproj-bf16",
+                          "qwen38-ud-iq3_xxs": "qwen38-mmproj-bf16", "qwen38-ud-q4_k_xl": "qwen38-mmproj-bf16"})
         h = m["packs"]["hy4-flash"]  # 0.11.0: AngelSlim's Q3_K (the Engram table its shard 2), Tencent's own DFly2
         self.assertEqual((h["drafter"], h["drafter_kind"], h["table"]), (["hy4-dfly2"], "dfly", None))
         self.assertEqual({m["files"][f]["repo"] for f in h["shards"]}, {"AngelSlim/Hy4-flash-GGUF"})
@@ -585,6 +594,39 @@ class Layout(unittest.TestCase):
             bad2["packs"]["q4"]["table"] = {"file": "eng", "slot": [2, 2]}
             with self.assertRaisesRegex(manifest.ManifestError, "table and engram"):
                 manifest.check(bad2)
+
+    def test_vision_pack(self):
+        with tempfile.TemporaryDirectory() as d:          # image input: the projector linked, osmos.json's vision.mmproj
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")
+            os.makedirs(have)
+            shard = os.path.join(have, "q-00001-of-00001.gguf")
+            gguf(shard, 1, 1, b"q" * 600)
+            mm = os.path.join(have, "mmproj-BF16.gguf")
+            gguf(mm, 1, 1, b"m" * 300)
+            m = {"version": 1, "rig": RIG_PIN, "files": {"s1": entry(shard), "mm": entry(mm)},
+                 "packs": {"q": {"title": "t", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
+                                 "overlay": None, "mmproj": "mm", "rig": dict(ROW, id="qv", aliases=["qv"]),
+                                 "settings": {"max_context": 4096}},
+                           "t": {"title": "t", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
+                                 "overlay": None, "rig": dict(ROW, id="tv", aliases=["tv"]), "settings": {}}}}
+            manifest.check(m)
+            self.assertEqual(osmos_install.needed(m, ["q"], False), ["s1"])          # opt-in: not fetched without
+            self.assertEqual(osmos_install.needed(m, ["q"], False, vision=True), ["s1", "mm"])
+            self.assertEqual(osmos_install.needed(m, ["t"], False, vision=True), ["s1"])
+            cfg = layout.read_config(layout.lay(m, "q", models, [have], trust_size=False, abliterated=False, fetch=None))
+            self.assertNotIn("vision", cfg)
+            self.assertFalse(os.path.exists(os.path.join(models, "q", "mmproj-BF16.gguf")))
+            cfg = layout.read_config(layout.lay(m, "q", models, [have], False, False, None, vision=True))
+            pack = os.path.join(models, "q")
+            self.assertEqual(cfg["vision"], {"mmproj": os.path.join(pack, "mmproj-BF16.gguf")})
+            self.assertEqual(os.path.realpath(cfg["vision"]["mmproj"]), os.path.realpath(mm))
+            self.assertEqual(cfg["max_context"], 4096)
+            with self.assertRaisesRegex(layout.LayoutError, "no vision projector"):
+                layout.lay(m, "t", models, [have], False, False, None, vision=True)
+            bad = json.loads(json.dumps(m))
+            bad["packs"]["q"]["mmproj"] = "nope"
+            with self.assertRaises(manifest.ManifestError):
+                manifest.check(bad)
 
     def test_missing_unpublished_refused(self):
         with tempfile.TemporaryDirectory() as d:

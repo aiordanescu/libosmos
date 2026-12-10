@@ -1,0 +1,173 @@
+/* an image's bytes to pixels (osmos/vision/image.h): PNG and JPEG decoded (PNGs written here byte by byte: RGB, gray,
+   RGBA), every other format refused by its name, a size past the bound refused before a pixel is decoded, a corrupt
+   file refused; and the resize, torchvision's bits (oracle/vision_fixtures.py: torchvision 0.29's bicubic antialias
+   resize of the same pattern, its bytes' FNV-1a) */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "osmos/model/fnv.h"
+#include "osmos/vision/image.h"
+#include "png_writer.h"
+
+static void formats(void)
+{
+  static const struct
+  {
+    const char *bytes;
+    size_t len;
+    const char *name;
+  } kMagic[] = {
+      {"\x89PNG\r\n\x1a\n....", 12, "png"}, {"\xff\xd8\xff\xe0", 4, "jpeg"},  {"GIF89a..", 8, "gif"},
+      {"RIFF\0\0\0\0WEBPVP8 ", 16, "webp"},  {"BM......", 8, "bmp"},           {"II*\0....", 8, "tiff"},
+      {"\0\0\0\x18" "ftypheic", 12, "heif"}, {"\0\0\0\x18" "ftypavif", 12, "avif"}, {"qoif....", 8, "qoi"},
+  };
+  for (size_t i = 0; i < sizeof kMagic / sizeof *kMagic; i++)
+  {
+    const char *f = vision_image_format((const uint8_t *)kMagic[i].bytes, kMagic[i].len);
+    assert(f && strcmp(f, kMagic[i].name) == 0);
+    if (i < 2)
+      continue;
+    char err[OSMOS_ERR] = "", want[64];
+    snprintf(want, sizeof want, "image format %s: not supported", kMagic[i].name);
+    assert(!vision_image_decode((const uint8_t *)kMagic[i].bytes, kMagic[i].len, 1ull << 30, err));
+    assert(strstr(err, want));
+  }
+  char err[OSMOS_ERR] = "";
+  assert(!vision_image_format((const uint8_t *)"hello", 5) && !vision_image_format(NULL, 0));
+  assert(!vision_image_decode((const uint8_t *)"hello world", 11, 1ull << 30, err) && strstr(err, "PNG and JPEG"));
+  printf("  formats: PNG and JPEG read; GIF, WebP, BMP, TIFF, HEIF, AVIF, QOI refused by name; unknown bytes refused\n");
+}
+
+static void decode_png(void)
+{
+  enum
+  {
+    W = 5,
+    H = 3
+  };
+  uint8_t rgba[W * H * 4];
+  for (int i = 0; i < W * H * 4; i++)
+    rgba[i] = (uint8_t)(i * 17 + 3);
+  for (int ch = 1; ch <= 4; ch++)
+  {
+    uint8_t px[W * H * 4];
+    for (int i = 0; i < W * H; i++)
+      memcpy(px + i * ch, rgba + i * 4, (size_t)ch);
+    Bytes b = png(W, H, ch, px, 1);
+    char err[OSMOS_ERR] = "";
+    VisionImage *im = vision_image_decode(b.b, b.len, 1000, err);
+    if (!im)
+      printf("  png %d channels: %s\n", ch, err), assert(0);
+    assert(im->width == W && im->height == H);
+    for (int i = 0; i < W * H; i++)
+      for (int c = 0; c < 3; c++) /* gray to all three; alpha dropped */
+        assert(im->rgb[i * 3 + c] == px[i * ch + (ch >= 3 ? c : 0)]);
+    vision_image_destroy(im);
+    free(b.b);
+  }
+  printf("  png: gray, gray + alpha, RGB and RGBA to RGB8 exactly (alpha dropped, as PIL's convert(\"RGB\"))\n");
+}
+
+static void decode_jpeg(void)
+{
+  FILE *f = fopen("tests/fixtures/vision/solid.jpg", "rb");
+  assert(f);
+  uint8_t b[4096];
+  const size_t n = fread(b, 1, sizeof b, f);
+  fclose(f);
+  char err[OSMOS_ERR] = "";
+  VisionImage *im = vision_image_decode(b, n, 1000, err);
+  if (!im)
+    printf("  jpeg: %s\n", err), assert(0);
+  assert(im->width == 24 && im->height == 16);
+  static const int want[3] = {200, 100, 50}; /* PIL's solid color, quality 95 */
+  for (uint32_t i = 0; i < 24 * 16; i++)
+    for (int c = 0; c < 3; c++)
+      assert(abs(im->rgb[i * 3 + c] - want[c]) <= 3);
+  vision_image_destroy(im);
+  assert(!vision_image_decode(b, n, 24 * 16 - 1, err) && strstr(err, "past the"));
+  err[0] = 0;
+  assert(!vision_image_decode(b, n / 2, 1000, err) && err[0]); /* half a file */
+  printf("  jpeg: a solid 24x16 within 3 of its color; a pixel past the bound and half the file refused\n");
+}
+
+static void bounds(void)
+{
+  char err[OSMOS_ERR] = "";
+  Bytes big = png(20000, 10000, 3, NULL, 0); /* the header's claim alone: 200M pixels, no pixel data */
+  assert(!vision_image_decode(big.b, big.len, 1ull << 27, err) && strstr(err, "past the 134217728 allowed"));
+  free(big.b);
+  err[0] = 0;
+  Bytes wide = png(100000, 2, 3, NULL, 0); /* a side past stb's own bound */
+  assert(!vision_image_decode(wide.b, wide.len, 1ull << 40, err) && err[0]);
+  free(wide.b);
+  uint8_t px[4 * 4 * 3] = {0};
+  Bytes b = png(4, 4, 3, px, 1);
+  b.b[b.len - 20] ^= 0x55; /* a byte of the IDAT's data flipped: its checksum no longer the data's */
+  err[0] = 0;
+  VisionImage *im = vision_image_decode(b.b, b.len, 1000, err);
+  vision_image_destroy(im);
+  b.len = 40; /* cut inside IDAT */
+  err[0] = 0;
+  assert(!vision_image_decode(b.b, b.len, 1000, err) && err[0]);
+  free(b.b);
+  printf("  bounds: a 20000x10000 header refused unread, a side past 65536 refused, a cut file refused\n");
+}
+
+static void pattern(VisionImage *im)
+{
+  for (uint32_t y = 0; y < im->height; y++)
+    for (uint32_t x = 0; x < im->width; x++)
+      for (uint32_t c = 0; c < 3; c++)
+        im->rgb[((uint64_t)y * im->width + x) * 3 + c] = (uint8_t)((x * 37 + y * 91 + c * 53 + (x * y) % 13) & 255);
+}
+
+static void resize(void)
+{
+  static const struct
+  {
+    uint32_t iw, ih, ow, oh;
+    uint64_t fnv;
+  } kCases[] = {
+      {37, 23, 32, 64, 0xab332731c01f272dull},   {64, 64, 32, 32, 0xd9b49db018f037b8ull},
+      {50, 40, 100, 40, 0xa2c9f709506a6f8full},  {40, 50, 40, 32, 0xe221b65a59433228ull},
+      {300, 200, 96, 64, 0xd40b19259e3d4679ull}, {31, 17, 31, 17, 0x60601dfe6625c957ull},
+  };
+  for (size_t i = 0; i < sizeof kCases / sizeof *kCases; i++)
+  {
+    char err[OSMOS_ERR] = "";
+    VisionImage *src = vision_image_create(kCases[i].iw, kCases[i].ih, NULL, err);
+    assert(src);
+    pattern(src);
+    VisionImage *dst = vision_image_resize(src, kCases[i].ow, kCases[i].oh, err);
+    assert(dst && dst->width == kCases[i].ow && dst->height == kCases[i].oh);
+    const uint64_t h = fnv(dst->rgb, (uint64_t)dst->width * dst->height * 3, FNV_SEED);
+    if (h != kCases[i].fnv)
+      printf("  resize %ux%u -> %ux%u: not torchvision's bytes\n", kCases[i].iw, kCases[i].ih, kCases[i].ow,
+             kCases[i].oh),
+          assert(0);
+    vision_image_destroy(dst);
+    vision_image_destroy(src);
+  }
+  char err[OSMOS_ERR] = "";
+  VisionImage *src = vision_image_create(8, 8, NULL, err);
+  assert(src && !vision_image_resize(src, 0, 8, err) && strstr(err, "a side of 0"));
+  vision_image_destroy(src);
+  printf("  resize: %zu sizes (down, up, one side, both, the same) torchvision's bytes exactly\n",
+         sizeof kCases / sizeof *kCases);
+}
+
+int main(void)
+{
+  printf("[test_vision_image] start\n");
+  formats();
+  decode_png();
+  decode_jpeg();
+  bounds();
+  resize();
+  printf("[test_vision_image] ok\n");
+  return 0;
+}

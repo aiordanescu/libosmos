@@ -3,7 +3,10 @@
 // ledger's count, byte for byte, after osmos_create, with sequences, after a step and a drafted round, after a
 // sequence's destroy; and after osmos_destroy and osmos_close nothing held at all. every family's pack (a name: that
 // pack alone), and DeepSeek's (with DSpark beside it too), Qwen4's and Qwen3.8's with a looped adapter at T = 2 (the
-// recur module's buffers its own record's; Qwen4's Loop4-HC with Prompt-Split: its bridges and history); 77 if none here.
+// recur module's buffers its own record's; Qwen4's Loop4-HC with Prompt-Split: its bridges and history); 77 if none
+// here. a vision pack with its projector laid out (the installer's --vision): the encoder (src/vision) made first on a
+// ledger of its own, as osmos-serve makes it, its bytes that ledger's beside the engine's, a real image's rows read,
+// and every byte of both given back.
 #include <hip/hip_runtime.h>
 
 #include <cstdio>
@@ -12,6 +15,9 @@
 #include <vector>
 
 #include "alloc_count.h"
+#include "../png_writer.h"
+#include "osmos/mem/ledger.h"
+#include "osmos/vision/vision.h"
 #include "small_packs.h"
 #include "test_fit.h"
 
@@ -32,6 +38,8 @@ struct Pack {
   bool need_drafter;    // skip if drafter is absent (avoids duplicating the base pack without it)
   const char* recur;    // under $HOME: a looped adapter run at T = 2 (skipped when absent), or NULL
   bool prompt_split;    // the adapter's Prompt-Split on (Loop4-HC's)
+  bool vision;          // a build that takes image rows (OsmosOptions' vision): its tables and rows' buffers counted
+  const char* mmproj;   // under $HOME, or NULL: the vision encoder's projector (its rows read, not zeros)
 };
 
 static const Pack kPacks[] = {
@@ -51,6 +59,8 @@ static const Pack kPacks[] = {
     {"qwen38-ud-iq3_xxs-recur", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
      nullptr, "/Models/osmos/qwen38-ud-iq3_xxs/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", true, false,
      "/osmos-recur-adapters/qwen38/titus/ckpt_final.safetensors"},
+    {"qwen38-ud-iq3_xxs-vision", "/Models/osmos/qwen38-ud-iq3_xxs/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+     nullptr, nullptr, true, false, nullptr, false, true, "/Models/osmos/qwen38-ud-iq3_xxs/mmproj-BF16.gguf"},
     {"hy4-flash", "/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf", nullptr,
      "/Models/osmos/hy4-flash/model-00148-of-00148.safetensors", true},
     {"osmos-evo", "/Models/osmos/osmos-evo/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf", nullptr, nullptr,
@@ -84,9 +94,11 @@ static uint64_t held_by(const Osmos* e) {
   return st.held;
 }
 
-// the library's bytes the ledger's, said where they part
+static OsmosLedger* g_enc_ledger;  // the vision encoder's, while one is made (its bytes beside the engine's)
+
+// the library's bytes the ledgers', said where they part
 static void same(const char* pack, const char* when, const Osmos* e, uint64_t outside) {
-  const uint64_t lib = alloc_count::held() - outside, led = held_by(e);
+  const uint64_t lib = alloc_count::held() - outside, led = held_by(e) + ledger_taken(g_enc_ledger);
   std::printf("  %s %s: %.2f MiB held, %.2f MiB counted\n", pack, when, lib / 1048576.0, led / 1048576.0);
   CHECK(lib == led);
 }
@@ -127,10 +139,22 @@ static bool one(const Pack& p) {
   OsmosModel* m = osmos_open(&files, err);
   CHECK(m);
   const uint64_t opened = alloc_count::held();  // (the model's own: not the engine's tree)
+  const std::string mmproj = home(p.mmproj);
+  OsmosVision* enc = nullptr;  // the encoder first, on its own ledger (osmos-serve's order: the build sized around it)
+  if (p.mmproj && !access(mmproj.c_str(), R_OK)) {
+    const OsmosVisionOpts vo = {mmproj.c_str(), OSMOS_VISION_QWEN_MIN_PIXELS, 1024ull * 1024,
+                                OSMOS_VISION_QWEN_MAX_PIXELS};
+    CHECK((g_enc_ledger = ledger_create(0, err)));
+    if (!(enc = osmos_vision_create(&vo, g_enc_ledger, err))) std::fprintf(stderr, "  %s\n", err);
+    CHECK(enc && osmos_vision_n_embd(enc) == osmos_facts(m).embd);
+    CHECK(alloc_count::held() - opened == ledger_taken(g_enc_ledger));
+    std::printf("  %s encoder: %.2f MiB in its ledger\n", p.name, ledger_taken(g_enc_ledger) / 1048576.0);
+  }
   OsmosOptions o = small_pack_options(m, 4096);
   if (p.drafter && !access(drafter.c_str(), R_OK)) o.drafter = drafter.c_str();
   if (p.smallest) o.budget = 1;
   if (p.recur) o.recur = recur.c_str(), o.recur_passes = 2, o.recur_prompt_split = p.prompt_split;
+  o.vision = p.vision;
   Osmos* e = nullptr;
   if (!std::strcmp(osmos_facts(m).family, "deepseek41")) {
     // DeepSeek's budget its resident experts' alone (phase 4's one meaning): sized as its engine test sizes it
@@ -157,6 +181,35 @@ static bool one(const Pack& p) {
   CHECK(oseq_prompt(s[0], kN));
   CHECK(osmos_batch(e, ss, t.data(), kN, err));
   same(p.name, "a prompt read", e, opened);
+  if (p.vision) {  // an image's rows read (2 x 2 of them, zeros): the step's tables and rows the build's own
+    const uint32_t embd = osmos_facts(m).embd;
+    std::vector<float> rows(4ull * embd, 0.0f);
+    const OsmosImage im = {1, 2, 2, 4, embd, rows.data()};
+    const OsmosSpan sp = {1, 4, 0, &im};
+    CHECK(osmos_read_spans(e, ss, t.data(), 6, &sp, 1, err));
+    same(p.name, "an image read", e, opened);
+    if (enc) {  // the encoder's rows of a real picture (a 300 x 200 gradient), read where its placeholders are
+      std::vector<uint8_t> px(300 * 200 * 3);
+      for (size_t i = 0; i < px.size(); i++) px[i] = (uint8_t) (i * 7 + i / 900);
+      Bytes b = png(300, 200, 3, px.data(), 1);
+      OsmosVisionEmbeds v = {};
+      if (!osmos_vision_encode(enc, b.b, b.len, &v, err)) std::fprintf(stderr, "  %s\n", err);
+      CHECK(v.rows && v.n_embd == embd && v.n_tokens == v.t * v.h * v.w);
+      free(b.b);
+      same(p.name, "an image encoded", e, opened);
+      const OsmosImage ie = {v.t, v.h, v.w, v.n_tokens, v.n_embd, v.rows};
+      OsmosSeq* sv = oseq_create(e, err);
+      CHECK(sv);
+      std::vector<int32_t> tv(v.n_tokens + 2, 100);
+      std::vector<OsmosSeq*> sq(tv.size(), sv);
+      const OsmosSpan spv = {1, v.n_tokens, 0, &ie};
+      CHECK(oseq_prompt(sv, (uint32_t) tv.size()));
+      CHECK(osmos_read_spans(e, sq.data(), tv.data(), (uint32_t) tv.size(), &spv, 1, err));
+      same(p.name, "the encoder's rows read", e, opened);
+      oseq_destroy(sv);
+      osmos_vision_embeds_free(&v);
+    }
+  }
   if (osmos_block(e)) {  // a drafted round: the seed and a draft
     int32_t y = 0;
     CHECK(osmos_greedy(e, kN - 1, 1, &y, err));
@@ -172,6 +225,11 @@ static bool one(const Pack& p) {
   same(p.name, "a sequence destroyed", e, opened);
   oseq_destroy(s[0]);
   osmos_destroy(e);
+  if (enc) {
+    osmos_vision_destroy(enc);
+    CHECK(ledger_taken(g_enc_ledger) == 0);
+    ledger_destroy(g_enc_ledger), g_enc_ledger = nullptr;
+  }
   if (alloc_count::held() != opened) alloc_count::say(opened);
   CHECK(alloc_count::held() == opened);  // the engine's whole tree given back
   osmos_close(m);

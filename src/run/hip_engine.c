@@ -72,6 +72,8 @@ OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR])
   if (!engine_named(fam, err, (m->impl = fam->open(files, &m->facts, err)) != NULL))
     return free(m), NULL;
   m->facts.keeps = (fam->takes & OSMOS_TAKES_KEEP) != 0;
+  m->facts.vision = m->facts.vision && (fam->takes & OSMOS_TAKES_VISION) && fam->step_spans;
+  m->facts.embd = m->facts.vision ? m->facts.embd : 0;
   return m;
 }
 
@@ -112,6 +114,7 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
       {o->recur != NULL || o->recur_passes || o->recur_cd != 0.0f || o->recur_cd_first || o->recur_prompt_split,
        OSMOS_TAKES_RECUR,
        "recur (a looped adapter: DeepSeek-V4.1's R5-A, Qwen4's and Qwen3.8's alesha-v3 and Loop4-HC)"},
+      {o->vision, OSMOS_TAKES_VISION, "vision (image rows)"},
   };
   for (size_t i = 0; i < sizeof opt / sizeof *opt; i++)
     if (opt[i].set && !(f->takes & opt[i].bit))
@@ -131,12 +134,15 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
   const char *opt = untaken(m->fam, o);
   if (opt) /* (refused before anything is made, the family named) */
     return engine_named(m->fam, err, osmos_fail(err, "an option it does not take: %s", opt)), NULL;
+  if (o->vision && !m->facts.vision)
+    return engine_named(m->fam, err, osmos_fail(err, "vision: this model's rotation takes no image rows")), NULL;
   Osmos *e = calloc(1, sizeof *e);
   if (!e)
     return osmos_fail(err, "out of memory"), NULL;
   e->fam = m->fam, e->vocab = (uint32_t)m->facts.vocab;
   e->streams = m->facts.streams, e->round_tokens = m->facts.round_tokens;
   e->step_cap = o->max_tokens && (!o->max_ctx || o->max_tokens < o->max_ctx) ? o->max_tokens : o->max_ctx;
+  e->vision = o->vision, e->embd = m->facts.embd;
   if (!(e->row = malloc((size_t)e->vocab * sizeof *e->row)))
     return free(e), osmos_fail(err, "out of memory"), NULL;
   e->ram_kept = o->fill_set ? o->fill : FIT_RAM_FREE;
@@ -204,7 +210,37 @@ void osmos_stats(const Osmos *e, OsmosStats *s)
 
 /* a batch's step, every family's one path: the checks, the runs, the family's step; the rows the kept view reads its
    batch's */
-static bool step(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, bool read, char err[OSMOS_ERR])
+/* a step's spans (osmos/run/engine.h's vision): the engine built with vision, each span within the batch and one
+   sequence's run, in order and apart, its rows its image's and embd wide - why not, or NULL */
+static const char *spans_bad(const Osmos *e, OsmosSeq *const *seqs, uint32_t n, const OsmosSpan *sp, uint32_t k)
+{
+  if (!k)
+    return NULL;
+  if (!e->vision || !e->fam->step_spans)
+    return "image rows: the engine built without vision (OsmosOptions' vision)";
+  if (!sp)
+    return "image spans: none given";
+  for (uint32_t i = 0; i < k; i++)
+  {
+    const OsmosSpan *s = &sp[i];
+    const OsmosImage *im = s->image;
+    if (!s->n || s->at >= n || s->n > n - s->at || (i && s->at < sp[i - 1].at + sp[i - 1].n))
+      return "an image span empty, past the batch, out of order or over another";
+    if (seqs[s->at] != seqs[s->at + s->n - 1])
+      return "an image span over two sequences' tokens";
+    if (!im || !im->data || !im->rows || im->embd != e->embd)
+      return "an image's rows missing or not the model's embedding width";
+    const uint64_t grid = (uint64_t)im->t * im->h * im->w;
+    if ((grid && grid != im->rows) || (!grid && (im->t || im->h || im->w)))
+      return "an image's grid not its rows (t h w)";
+    if ((uint64_t)s->from + s->n > im->rows)
+      return "an image span's rows past its image's";
+  }
+  return NULL;
+}
+
+static bool step_with(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, bool read,
+                      const OsmosSpan *spans, uint32_t n_spans, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */
   if (!e || !seqs || !tokens || !n)
@@ -221,10 +257,14 @@ static bool step(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_
     return false;
   if (osmos_runs(seqs, n, 0, first, len, &runs) < n) /* counted before any step: refused whole */
     return osmos_fail(err, "a batch of more than %d sequences (a step's most: OSMOS_MAX_RUNS)", OSMOS_MAX_RUNS);
+  const char *bad = spans_bad(e, seqs, n, spans, n_spans);
+  if (bad)
+    return osmos_fail(err, "%s", bad);
   void *run[OSMOS_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
     run[r] = seqs[first[r]]->impl;
-  const bool ok = e->fam->step(e->impl, run, len, runs, tokens, read && e->apart, err);
+  const bool ok = n_spans ? e->fam->step_spans(e->impl, run, len, runs, tokens, read && e->apart, spans, n_spans, err)
+                          : e->fam->step(e->impl, run, len, runs, tokens, read && e->apart, err);
   e->kv_refused = !ok && e->fam->kv_full && e->fam->kv_full(e->impl);
   if (!engine_named(e->fam, err, ok))
     return false;
@@ -232,9 +272,26 @@ static bool step(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_
   return true;
 }
 
+static bool step(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, bool read, char err[OSMOS_ERR])
+{
+  return step_with(e, seqs, tokens, n, read, NULL, 0, err);
+}
+
 bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])
 {
   return step(e, seqs, tokens, n, true, err);
+}
+
+bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
+                      uint32_t n_spans, char err[OSMOS_ERR])
+{
+  return step_with(e, seqs, tokens, n, true, spans, n_spans, err);
+}
+
+bool osmos_batch_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
+                       uint32_t n_spans, char err[OSMOS_ERR])
+{
+  return step_with(e, seqs, tokens, n, false, spans, n_spans, err);
 }
 
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }

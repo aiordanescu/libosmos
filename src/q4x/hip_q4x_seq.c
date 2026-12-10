@@ -14,8 +14,9 @@
    position's blocks and its raw keys' ring - then a checksum */
 
 #define STATE_MAGIC 0x53583451u /* "Q4XS" */
-#define STATE_VERSION 4u /* 2: the attention cache in Q8_0; 3: QSA's pooled keys and ring; 4: the MTP head's
-                            cache, indexer and pending h (a forward with a head: its identity says so) */
+#define STATE_VERSION 5u /* 2: the attention cache in Q8_0; 3: QSA's pooled keys and ring; 4: the MTP head's
+                            cache, indexer and pending h (a forward with a head: its identity says so); 5: the last
+                            cells' rotary positions (images: osmos/model/mrope.h) */
 
 typedef struct Header
 {
@@ -24,6 +25,7 @@ typedef struct Header
   int32_t pos, n_last;
   int32_t last[Q4X_MAX_NGRAM];
   int32_t pend_pos, pad; /* the head's pending h's position (-1: none) */
+  MropeRing mring;       /* the last cells' rotary positions */
 } Header;
 
 typedef StatePart Part;
@@ -112,6 +114,7 @@ bool q4x_seq_reset(Q4xSeq *s)
          (hipMemset(s->ssm[k], 0, sb.ssm) == hipSuccess && hipMemset(s->conv[k], 0, sb.conv) == hipSuccess);
   s->pos = 0, s->n_last = 0, s->prompt_end = 0;
   memset(s->last, 0, sizeof s->last);
+  memset(&s->mring, 0, sizeof s->mring), s->step_mpos = NULL;
   s->pend_pos = -1, s->step_n = 0, s->mtp_own = 0; /* the head: nothing pending, no step to seed from */
   s->df_lo = s->df_pos = 0;         /* the drafter: no context */
   s->broken = !ok;                  /* a reset that failed leaves it refused */
@@ -119,6 +122,19 @@ bool q4x_seq_reset(Q4xSeq *s)
 }
 
 uint64_t q4x_seq_state_bytes(const Q4xSeq *s) { return s ? bytes_at(s, s->pos) : 0; }
+
+/* a loaded ring's cells below pos each at positions 0 .. its cell (an image's rows never run ahead of their cells) */
+static bool ring_ok(const MropeRing *r, int32_t pos)
+{
+  const int32_t c0 = pos > MROPE_RING ? pos - MROPE_RING : 0;
+  for (int32_t c = c0; c < pos; c++)
+    for (int a = 0; a < MROPE_AXES; a++)
+      if (r->at[(uint32_t)c % MROPE_RING][a] < 0 || r->at[(uint32_t)c % MROPE_RING][a] > c)
+        return false;
+  return true;
+}
+
+void q4x_seq_positions(const Q4xSeq *s, int32_t c0, uint32_t n, MropePos *out) { mrope_cells(&s->mring, c0, n, out); }
 
 bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
 {
@@ -132,6 +148,7 @@ bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_
   h.n_last = s->n_last < Q4X_MAX_NGRAM ? s->n_last : Q4X_MAX_NGRAM;
   h.pend_pos = s->f->mtp ? s->pend_pos : -1;
   memcpy(h.last, s->last, sizeof h.last); /* the latest Q4X_MAX_NGRAM: what the n-gram layer reads */
+  h.mring = s->mring;
   if (s->f->s2 && !gpu_stream_drain(s->f->s2))
     return osmos_fail(err, "a GPU call failed (before the state's save)");
   Part p[MAX_PARTS];
@@ -164,7 +181,8 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
   const char *bad = state_head_check(h.magic, STATE_MAGIC, h.version, STATE_VERSION, h.identity, q4x_identity(s->f));
   if ((bad = bad ? bad : state_pos_check(h.pos, s->f->max_ctx)))
     return refuse(s, err, bad);
-  if (h.n_last < 0 || h.n_last > Q4X_MAX_NGRAM || h.pend_pos < -1 || h.pend_pos >= h.pos || bytes != bytes_at(s, h.pos))
+  if (h.n_last < 0 || h.n_last > Q4X_MAX_NGRAM || h.pend_pos < -1 || h.pend_pos >= h.pos || bytes != bytes_at(s, h.pos) ||
+      !ring_ok(&h.mring, h.pos))
     return refuse(s, err, "a state whose fields are out of range, or not its position's size");
   if ((bad = state_tokens_check(h.last, h.n_last, (uint32_t)s->f->w->geo.n_vocab))) /* (any loaded) */
     return refuse(s, err, bad);
@@ -184,6 +202,7 @@ bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, ch
   s->mtp_own = s->f->mtp ? h.pos : 0;
   s->df_lo = s->df_pos = s->pos;           /* the drafter's rings are not the state's: its context starts here */
   memcpy(s->last, h.last, sizeof h.last);
+  s->mring = h.mring, s->step_mpos = NULL;
   s->broken = false;
   return true;
 }
@@ -226,6 +245,7 @@ typedef struct MarkHeader
   int32_t pos, n_last;
   int32_t last[Q4X_MAX_NGRAM];
   int32_t pend_pos; /* the head's pending h's (-1: none) */
+  MropeRing mring;  /* the last cells' rotary positions */
 } MarkHeader;
 
 static int mark_parts(const Q4xSeq *s, Part *p)
@@ -268,6 +288,7 @@ bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMO
   h.n_last = s->n_last < Q4X_MAX_NGRAM ? s->n_last : Q4X_MAX_NGRAM;
   h.pend_pos = s->f->mtp ? s->pend_pos : -1;
   memcpy(h.last, s->last, sizeof h.last);
+  h.mring = s->mring;
   memcpy(out, &h, sizeof h);
   Part p[MAX_PARTS];
   const char *why = state_parts_to_host(p, mark_parts(s, p), (uint8_t *)out + sizeof h);
@@ -283,7 +304,7 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
   const char *bad = state_head_check(h.magic, MARK_MAGIC, h.version, STATE_VERSION, h.identity, q4x_identity(s->f));
   if ((bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos))) /* (a mark at or below the sequence's position) */
     return osmos_fail(err, "%s", bad);
-  if (h.n_last < 0 || h.n_last > Q4X_MAX_NGRAM || h.pend_pos < -1 || h.pend_pos >= h.pos ||
+  if (h.n_last < 0 || h.n_last > Q4X_MAX_NGRAM || h.pend_pos < -1 || h.pend_pos >= h.pos || !ring_ok(&h.mring, h.pos) ||
       (bad = state_tokens_check(h.last, h.n_last, (uint32_t)s->f->w->geo.n_vocab)))
     return osmos_fail(err, "%s", bad ? bad : "a mark whose fields are out of range");
   if (s->broken)
@@ -300,6 +321,7 @@ bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   s->pos = h.pos, s->n_last = h.n_last, s->prompt_end = 0;
   memcpy(s->last, h.last, sizeof h.last);
+  s->mring = h.mring, s->step_mpos = NULL;
   s->pend_pos = h.pend_pos < h.pos ? h.pend_pos : -1, s->step_n = 0; /* the head's as at the mark (mark_parts) */
   s->mtp_own = s->mtp_own < h.pos ? s->mtp_own : h.pos;
   s->df_lo = s->df_pos = s->pos; /* the drafter's context starts here */

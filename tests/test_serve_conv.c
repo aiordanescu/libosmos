@@ -165,6 +165,22 @@ bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t
   return true;
 }
 
+/* the last spans' read (osmos_read_spans): its tokens and spans, for the image test (10) */
+static int32_t g_toks[64];
+static OsmosSpan g_sp[8];
+static uint32_t g_n_sp, g_reads;
+
+bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
+                      uint32_t n_spans, char err[OSMOS_ERR])
+{
+  (void)e, (void)err;
+  assert(n <= 64 && n_spans <= 8);
+  memcpy(g_toks, tokens, n * sizeof *tokens), memcpy(g_sp, spans, n_spans * sizeof *spans);
+  g_n_sp = n_spans, g_reads++;
+  seqs[0]->pos += (int32_t)n;
+  return true;
+}
+
 bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
   (void)err;
@@ -179,6 +195,8 @@ bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 }
 
 #include "../tools/serve/conv.c"
+
+#define G(p) (&(Gen){.ids = (int32_t *)(p)}) /* a prompt of tokens alone */
 
 static void append_decoded(Conv *c, int32_t tok)
 {
@@ -205,7 +223,7 @@ int main(void)
     p1[i] = 100 + i;
   uint32_t row = 0;
   assert(conv_continue(&c, &sv, p1, 10));
-  assert(conv_read(&c, &sv, p1, 10, 10, 0, false, &row));
+  assert(conv_read(&c, &sv, G(p1), 10, 10, 0, false, &row));
   assert(c.prompt.n == 9);
   /* Turn 2 with mark == 9 == n - 1 == c.prompt.n (n = 10) */
   int32_t p2[10];
@@ -213,7 +231,7 @@ int main(void)
   p2[9] = 999;
   assert(conv_continue(&c, &sv, p2, 10));
   assert(c.held.n == 9);
-  assert(conv_read(&c, &sv, p2, 1, 10, 9, false, &row));
+  assert(conv_read(&c, &sv, G(p2), 1, 10, 9, false, &row));
   assert(c.prompt.n == 9);
 
   /* 2) user-point reuse at n == user.n + 1 must still keep prompt point and never continue on decoded math */
@@ -222,7 +240,7 @@ int main(void)
   for (int i = 0; i < 20; i++)
     u1[i] = 200 + i;
   assert(conv_continue(&c, &sv, u1, 20));
-  assert(conv_read(&c, &sv, u1, 20, 20, 10, false, &row));
+  assert(conv_read(&c, &sv, G(u1), 20, 20, 10, false, &row));
   assert(c.user.n == 10 && c.prompt.n == 19);
   /* Next prompt diverges at token 10 with length 11 (n == user.n + 1) */
   int32_t u2[11];
@@ -230,7 +248,7 @@ int main(void)
   u2[10] = 777;
   assert(conv_continue(&c, &sv, u2, 11));
   assert(c.held.n == 10 && c.prompt.n == 0);
-  assert(conv_read(&c, &sv, u2, 1, 11, 0, false, &row));
+  assert(conv_read(&c, &sv, G(u2), 1, 11, 0, false, &row));
   append_decoded(&c, 888);
   assert(c.s->decoded_math);
   int32_t u3[14];
@@ -243,7 +261,7 @@ int main(void)
   assert(conv_restart(&c, &sv));
   int32_t s1[1] = {42};
   assert(conv_continue(&c, &sv, s1, 1));
-  assert(conv_read(&c, &sv, s1, 1, 1, 0, false, &row));
+  assert(conv_read(&c, &sv, G(s1), 1, 1, 0, false, &row));
   append_decoded(&c, 43);
   int32_t s2[3] = {42, 43, 44};
   assert(conv_continue(&c, &sv, s2, 3));
@@ -256,7 +274,7 @@ int main(void)
     f1[i] = 300 + i;
   g_fail_mark_save = true;
   assert(conv_continue(&c, &sv, f1, 32));
-  assert(conv_read(&c, &sv, f1, 32, 32, 0, false, &row));
+  assert(conv_read(&c, &sv, G(f1), 32, 32, 0, false, &row));
   g_fail_mark_save = false;
   assert(c.prompt.n == 0);
   append_decoded(&c, 900);
@@ -274,7 +292,7 @@ int main(void)
   for (int i = 0; i < 8; i++)
     tiny[i] = 400 + i;
   assert(conv_continue(&c, &sv, tiny, 8));
-  assert(conv_read(&c, &sv, tiny, 8, 8, 0, false, &row));
+  assert(conv_read(&c, &sv, G(tiny), 8, 8, 0, false, &row));
   append_decoded(&c, 499);
   g_mark_load_calls = 0;
   conv_set_aside(&c, &sv);
@@ -286,13 +304,13 @@ int main(void)
   for (int i = 0; i < 40; i++)
     longp[i] = 500 + i;
   assert(conv_continue(&c, &sv, longp, 40));
-  assert(conv_read(&c, &sv, longp, 40, 40, 0, false, &row));
+  assert(conv_read(&c, &sv, G(longp), 40, 40, 0, false, &row));
   conv_set_aside(&c, &sv);
   assert(slots_in_ram(sl) == 1);
   /* Now lane holds only a 10-token shared prefix of longp */
   assert(conv_restart(&c, &sv));
   assert(conv_continue(&c, &sv, longp, 11));
-  assert(conv_read(&c, &sv, longp, 11, 11, 0, false, &row));
+  assert(conv_read(&c, &sv, G(longp), 11, 11, 0, false, &row));
   assert(c.prompt.n == 10);
   /* Next request wants longp[0..40]: should take the 39-token slot instead of stopping at local 10! */
   int32_t longp2[42];
@@ -307,7 +325,7 @@ int main(void)
   for (int i = 0; i < 24; i++)
     gb[i] = 700 + i;
   assert(conv_continue(&c, &sv, gb, 24));
-  assert(conv_read(&c, &sv, gb, 24, 24, 0, false, &row));
+  assert(conv_read(&c, &sv, G(gb), 24, 24, 0, false, &row));
   int32_t gb2[24];
   memcpy(gb2, gb, 23 * sizeof(int32_t));
   gb2[23] = 799;
@@ -325,7 +343,7 @@ int main(void)
   for (int i = 0; i < 50; i++)
     sp1[i] = 800 + i;
   assert(conv_continue(&c, &sv, sp1, 50));
-  assert(conv_read(&c, &sv, sp1, 50, 50, 0, false, &row));
+  assert(conv_read(&c, &sv, G(sp1), 50, 50, 0, false, &row));
   conv_set_aside(&c, &sv);
   assert(slots_in_ram(sl) >= 1);
   assert(conv_restart(&c, &sv));
@@ -335,7 +353,7 @@ int main(void)
     sp2[i] = 800 + i;
   assert(conv_continue(&c, &sv, sp2, 60));
   assert(c.held.n == 49 && !strcmp(c.via, "slot"));
-  assert(conv_read(&c, &sv, sp2, 11, 60, 0, true, &row));
+  assert(conv_read(&c, &sv, G(sp2), 11, 60, 0, true, &row));
   assert(c.s->seeded);
   append_decoded(&c, 999);
   int32_t sp3[65];
@@ -357,7 +375,7 @@ int main(void)
     assert(conv_restart(&c, &sv));
     assert(conv_continue(&c, &sv, lp, N9));
     g_marks = 0, g_marks_full = 0;
-    assert(conv_read(&c, &sv, lp, N9, N9, with_mark ? M9 : 0, true, &row));
+    assert(conv_read(&c, &sv, G(lp), N9, N9, with_mark ? M9 : 0, true, &row));
     assert(g_marks == 1 + with_mark && g_marks_full == g_marks);
   }
   g_window = 0;
@@ -368,7 +386,7 @@ int main(void)
   for (int i = 0; i < 20; i++)
     vp[i] = 3000 + i;
   assert(conv_continue(&c, &sv, vp, 20));
-  assert(conv_read(&c, &sv, vp, 20, 20, 10, false, &row));
+  assert(conv_read(&c, &sv, G(vp), 20, 20, 10, false, &row));
   append_decoded(&c, 3999);
   int32_t vp2[25];
   memcpy(vp2, vp, 20 * sizeof(int32_t));
@@ -377,7 +395,7 @@ int main(void)
   assert(conv_continue(&c, &sv, vp2, 25));
   assert(c.held.n == 19 && !strcmp(c.via, "prompt-point"));
   /* Same with prompt.n cleared (user-point fallback): via must be "user-point" */
-  assert(conv_read(&c, &sv, vp2, 6, 25, 10, false, &row));
+  assert(conv_read(&c, &sv, G(vp2), 6, 25, 10, false, &row));
   append_decoded(&c, 4999);
   c.prompt.n = 0;
   int32_t vp3[28];
@@ -400,12 +418,12 @@ int main(void)
   for (int i = 0; i < 30; i++)
     da[i] = 6000 + i, db[i] = 7000 + i;
   assert(conv_continue(&dc, &dsv, da, 30));
-  assert(conv_read(&dc, &dsv, da, 30, 30, 0, false, &row));
+  assert(conv_read(&dc, &dsv, G(da), 30, 30, 0, false, &row));
   conv_set_aside(&dc, &dsv);
   assert(slots_in_dir(dsl) == 1);
   assert(conv_restart(&dc, &dsv));
   assert(conv_continue(&dc, &dsv, db, 30));
-  assert(conv_read(&dc, &dsv, db, 30, 30, 0, false, &row));
+  assert(conv_read(&dc, &dsv, G(db), 30, 30, 0, false, &row));
   /* Switching back to da: folder cap is 1*sb, so saving db would evict da unless da is pinned! */
   int32_t da2[35];
   memcpy(da2, da, 30 * sizeof(int32_t));
@@ -418,6 +436,31 @@ int main(void)
   char rmcmd[128];
   snprintf(rmcmd, sizeof rmcmd, "rm -rf %s", sdir);
   assert(system(rmcmd) == 0);
+
+  /* 12) images: a prompt's image rows held as their keys (gen_key: the image's hash and the row), the engine fed its
+         placeholder and its rows - a piece that cuts the image a span from its row there; another image of the same
+         size shares no row of it, the same image every one */
+  {
+    float rows[6 * 2] = {0};
+    int32_t pk[12] = {5, 6, 9, 9, 9, 9, 9, 9, 7, 8, 1, 2};
+    Gen gi = {.ids = pk, .n = 12};
+    GenImage gm = {.at = 2, .hash = 0xabcdefull, .im = {1, 2, 3, 6, 2, rows}};
+    gi.img = &gm, gi.n_img = 1;
+    char why[OSMOS_ERR];
+    assert(gen_keys(&gi, why, sizeof why) && gm.pad == 9 && pk[2] < 0);
+    assert(conv_restart(&c, &sv) && conv_continue(&c, &sv, pk, 12));
+    g_reads = 0;
+    assert(conv_read(&c, &sv, &gi, 5, 12, 0, false, &row)); /* the image cut after its third row */
+    assert(g_n_sp == 1 && g_sp[0].at == 2 && g_sp[0].n == 3 && g_sp[0].from == 0 && g_sp[0].image == &gm.im);
+    assert(g_toks[0] == 5 && g_toks[2] == 9 && g_toks[4] == 9 && c.held.v[2] == pk[2] && c.held.v[4] == gen_key(0xabcdef, 2));
+    assert(conv_read(&c, &sv, &gi, 6, 12, 0, false, &row));
+    assert(g_n_sp == 1 && g_sp[0].at == 0 && g_sp[0].n == 3 && g_sp[0].from == 3 && g_toks[3] == 7 && g_reads == 2);
+    int32_t same[12], other[12];
+    memcpy(same, pk, sizeof pk), memcpy(other, pk, sizeof pk);
+    for (uint32_t r = 0; r < 6; r++)
+      other[2 + r] = gen_key(0x123456ull, r);
+    assert(conv_reach(&c, &sv, same, 12) == 11 && conv_reach(&c, &sv, other, 12) <= 2); /* (never into the image) */
+  }
 
   conv_destroy(&c);
   slots_destroy(sl);

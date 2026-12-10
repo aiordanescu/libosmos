@@ -71,7 +71,66 @@ bool gen_line_rid(const char *buf, size_t len, long long *rid)
 void gen_free(Gen *g)
 {
   free(g->ids);
-  g->ids = NULL, g->n = 0;
+  for (uint32_t i = 0; i < g->n_img; i++)
+    free(g->img[i].rows);
+  free(g->img);
+  g->ids = NULL, g->n = 0, g->img = NULL, g->n_img = 0;
+}
+
+int32_t gen_key(uint64_t hash, uint32_t row)
+{
+  uint64_t x = hash ^ ((uint64_t)row + 1) * 0x9e3779b97f4a7c15ull; /* splitmix64's finalizer: every bit of both */
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+  x ^= x >> 31;
+  return -1 - (int32_t)(x >> 33); /* [-2^31, -1]: never a token's */
+}
+
+bool gen_keys(Gen *g, char *why, size_t wn)
+{
+  for (uint32_t i = 0; i < g->n_img; i++)
+  {
+    GenImage *m = &g->img[i];
+    const uint64_t rows = m->im.rows;
+    if (!rows || m->at >= g->n || rows > g->n - m->at || (i && m->at < g->img[i - 1].at + g->img[i - 1].im.rows))
+      return snprintf(why, wn, "img=: an image's rows out of order, over another's or past the prompt"), false;
+    m->pad = g->ids[m->at];
+    for (uint32_t r = 0; r < rows; r++)
+    {
+      if (g->ids[m->at + r] != m->pad)
+        return snprintf(why, wn, "img=: an image's rows not one placeholder token"), false;
+      g->ids[m->at + r] = gen_key(m->hash, r);
+    }
+  }
+  return true;
+}
+
+/* img=<at>:<hash>[,<at>:<hash>...]: each at a whole token index, each hash 16 hex digits */
+static bool images(char *x, Gen *g)
+{
+  uint32_t n = 1;
+  for (const char *c = x; *c; c++)
+    n += *c == ',';
+  if (n > GEN_IMAGES_MAX || !(g->img = calloc(n, sizeof *g->img)))
+    return false;
+  for (char *c = x;;)
+  {
+    char *comma = strchr(c, ','), *colon = strchr(c, ':');
+    if (comma)
+      *comma = 0;
+    if (!colon || (comma && colon > comma))
+      return false;
+    *colon = 0;
+    unsigned long long at;
+    char *end = NULL;
+    if (!whole(c, UINT32_MAX, &at) || strlen(colon + 1) != 16 || strspn(colon + 1, "0123456789abcdef") != 16)
+      return false;
+    GenImage *m = &g->img[g->n_img++];
+    m->at = (uint32_t)at, m->hash = strtoull(colon + 1, &end, 16);
+    if (!comma)
+      return true;
+    c = comma + 1;
+  }
 }
 
 /* scan remaining space-delimited tokens for rid=<r> so an early field error can still report a framed ERR <rid> */
@@ -121,24 +180,27 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
       ok = whole(x, UINT64_MAX, &v), g->samp.seed = (uint64_t)v;
     else if (!strcmp(tok, "top_k")) /* 0: every token */
       ok = whole(x, UINT32_MAX, &v), g->samp.top_k = (uint32_t)v;
+    else if (!strcmp(tok, "img") && !g->img)
+      ok = images(eq + 1, g);
     else
-      return scan_rid_rest(save, g),
-             snprintf(why, wn, "the key '%s' is not this engine's (rid, spec, mark, temp, top_p, top_k, seed)", tok),
+      return scan_rid_rest(save, g), gen_free(g),
+             snprintf(why, wn, "the key '%s' is not this engine's (rid, spec, mark, temp, top_p, top_k, seed, img)", tok),
              false;
     if (!ok)
-      return scan_rid_rest(save, g), snprintf(why, wn, "%s= not a whole value of its range (%.24s)", tok, x), false;
+      return scan_rid_rest(save, g), gen_free(g), snprintf(why, wn, "%s= not a whole value of its range (%.24s)", tok, x),
+             false;
   }
   if (!(g->samp.temperature >= 0 && g->samp.temperature < 1e30f) || !(g->samp.top_p > 0 && g->samp.top_p <= 1))
-    return snprintf(why, wn, "temp= finite and at least 0, top_p= in (0, 1]"), false;
+    return gen_free(g), snprintf(why, wn, "temp= finite and at least 0, top_p= in (0, 1]"), false;
   if (!tok)
-    return snprintf(why, wn, "a GEN with no ids"), false;
+    return gen_free(g), snprintf(why, wn, "a GEN with no ids"), false;
   if (strtok_r(NULL, " ", &save))
-    return snprintf(why, wn, "a GEN's ids one list (id,id,...), nothing after it"), false;
+    return gen_free(g), snprintf(why, wn, "a GEN's ids one list (id,id,...), nothing after it"), false;
   uint32_t cap = 1;
   for (const char *c = tok; *c; c++)
     cap += *c == ',';
   if (!(g->ids = malloc((size_t)cap * sizeof *g->ids)))
-    return snprintf(why, wn, "out of memory"), false;
+    return gen_free(g), snprintf(why, wn, "out of memory"), false;
   for (const char *c = tok;;) /* each id whole, one comma between two: none empty, none after the last */
   {
     const char *s = c;

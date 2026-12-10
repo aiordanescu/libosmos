@@ -602,6 +602,15 @@ bool q4x_buffers(Q4xForward *f, char *err)
   const AttnCoreDesc ad = attn_desc(f);
   if (!(f->attn = attn_core_create(&ad, b->fa, attn_core_scratch(&ad), err)))
     return false;
+  if (f->vision) /* a vision build's: its rotary tables (a step's, a draft step's) and image rows, their host scratch */
+  {
+    const uint64_t pos = Q4X_POS_ROWS(f) * MROPE_AXES * 4, dpos = (uint64_t)Q4X_MAX_RUNS * (uint32_t)g->ix_ratio * MROPE_AXES * 4;
+    if (!alloc(f, &b->mpos, pos) || !pinned(f, &b->pin_mpos, pos) || !alloc(f, &b->dpos, dpos) ||
+        !pinned(f, &b->pin_dpos, dpos) || !alloc(f, &b->vrow, n * D * F) ||
+        !(f->vspan = calloc(n, sizeof *f->vspan)) || !(f->vtok = calloc(n, sizeof *f->vtok)) ||
+        !(f->mspan = calloc(n, sizeof *f->mspan)))
+      return osmos_fail(err, "memory refused (a vision build's rotary tables and image rows)");
+  }
   return (pinned(f, &b->pin_rows, n * g->ple_heads * 4) && pinned(f, &b->pin_tok, n * 4) &&
           pinned(f, &b->pin_overflow, 4) && !(*b->pin_overflow = 0) && (f->ovf.pin = b->pin_overflow) &&
           (b->slot = malloc(n * sizeof *b->slot)) && memset(b->slot, 0xff, n * sizeof *b->slot)) ||

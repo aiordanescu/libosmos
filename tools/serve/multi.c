@@ -105,8 +105,8 @@ void lane_finish_q(Multi *m, Lane *ln, const char *why)
   else
     out_q("DONE %lld %u %.1f %.1f %s %lld %lld %u 0 0\n", ln->produced, ln->g.n, prompt_ms, decode_ms, why,
           ln->accepted, ln->drafted, ln->reused);
-  free(ln->g.ids);
-  ln->g.ids = NULL, ln->st = IDLE;
+  gen_free(&ln->g);
+  ln->st = IDLE;
 }
 
 void lane_finish(Multi *m, Lane *ln, const char *why)
@@ -121,8 +121,8 @@ void lane_fail(Multi *m, Lane *ln)
     out("ERR %lld %s\n", ln->g.rid, ln->c.err);
   else
     out("ERR %s\n", ln->c.err);
-  free(ln->g.ids);
-  ln->g.ids = NULL, ln->st = IDLE;
+  gen_free(&ln->g);
+  ln->st = IDLE;
   conv_failed(&ln->c, m->sv);
 }
 
@@ -248,7 +248,7 @@ bool multi_preempt_reading(Multi *m, uint64_t after)
     conv_failed(&ln->c, m->sv);
   memmove(m->wait + 1, m->wait, (size_t)m->nwait * sizeof *m->wait);
   m->wait[0] = ln->g, m->nwait++;
-  ln->g.ids = NULL, ln->st = IDLE;
+  ln->g.ids = NULL, ln->g.img = NULL, ln->g.n_img = 0, ln->st = IDLE; /* (the waiting request's now) */
   out("NOTE kv-pool: preempted reading lane %d rid=%lld (%u pages freed, %u free)\n", victim, m->wait[0].rid, had,
       multi_kv_free(m, NULL));
   return true;
@@ -355,7 +355,7 @@ static void stop(Multi *m, bool all, long long rid, bool drop_wait)
         out("DONE %lld 0 %u 0.0 0.0 cancel 0 0 0 0 0\n", m->wait[k].rid, m->wait[k].n);
       else
         out("DONE 0 %u 0.0 0.0 cancel 0 0 0 0 0\n", m->wait[k].n);
-      free(m->wait[k].ids);
+      gen_free(&m->wait[k]);
       memmove(m->wait + k, m->wait + k + 1, (size_t)(--m->nwait - k) * sizeof *m->wait);
     }
     else
@@ -365,13 +365,26 @@ static void stop(Multi *m, bool all, long long rid, bool drop_wait)
 static void gen(Multi *m, char *line)
 {
   Gen g;
-  char why[256];
+  char why[256], ierr[OSMOS_ERR] = "";
   if (!gen_parse(line, &g, why, sizeof why))
   {
     if (m->framed && g.has_rid)
       out("ERR %lld %s\n", g.rid, why);
     else
       out("ERR %s\n", why);
+    if (!m->framed || g.has_rid)
+      images_drop(&m->sv->img, m->framed ? g.rid : -1);
+    return;
+  }
+  /* its images: those its IMG lines gave, taken (the rest of its request's dropped), its prompt's keys theirs */
+  if ((g.n_img || m->sv->img.n) && (!m->framed || g.has_rid) &&
+      (!images_take(&m->sv->img, m->framed ? g.rid : -1, &g, ierr) || !gen_keys(&g, ierr, sizeof ierr)))
+  {
+    if (m->framed)
+      out("ERR %lld %s\n", g.rid, ierr);
+    else
+      out("ERR %s\n", ierr);
+    gen_free(&g);
     return;
   }
   uint32_t total_p = 0;
@@ -389,7 +402,7 @@ static void gen(Multi *m, char *line)
       out("ERR %lld %s\n", g.rid, bad);
     else
       out("ERR %s\n", bad);
-    free(g.ids);
+    gen_free(&g);
     return;
   }
   g.spec = server_spec(m->sv, &g); /* (resolved: the lane's rounds read it as 0 or 1) */
@@ -406,11 +419,40 @@ static void gen(Multi *m, char *line)
         out("ERR %lld %s\n", g.rid, werr);
       else
         out("ERR %s\n", werr);
-      free(g.ids);
+      gen_free(&g);
       return;
     }
     m->wait[m->nwait++] = g;
   }
+}
+
+/* IMG [rid=<r>] <hash> <path>: the image at path (its bytes' 64-bit FNV-1a, 16 hex digits) given for the request's
+   GEN - its rows the image source's - answered IMG [<rid>] <hash> <t> <h> <w> (its grid: rows t h w), or ERR */
+static void img(Multi *m, char *line)
+{
+  char *save = NULL, *a = strtok_r(line + 4, " ", &save), *hash = NULL, *path = NULL;
+  long long rid = -1;
+  bool has_rid = false, ok = a != NULL;
+  if (ok && !strncmp(a, "rid=", 4))
+    ok = has_rid = gen_rid(a + 4, &rid), a = strtok_r(NULL, " ", &save);
+  hash = a, path = a ? strtok_r(NULL, "", &save) : NULL;
+  char err[OSMOS_ERR] = "";
+  OsmosImage im;
+  const char *bad = !ok || !hash || !path || !*path ? "expected: IMG [rid=<r>] <hash> <path>"
+                    : m->framed != has_rid ? (m->framed ? "this engine runs several conversations: IMG needs rid=<id>"
+                                                        : "IMG's rid= is a --parallel engine's")
+                    : strlen(hash) != 16 || strspn(hash, "0123456789abcdef") != 16 ? "IMG's hash: 16 hex digits"
+                                                                                    : NULL;
+  if (!bad && !images_give(&m->sv->img, rid, strtoull(hash, NULL, 16), path, m->sv->embd, &im, err))
+    bad = err;
+  if (bad && has_rid)
+    out("ERR %lld %s\n", rid, bad);
+  else if (bad)
+    out("ERR %s\n", bad);
+  else if (has_rid)
+    out("IMG %lld %s %u %u %u\n", rid, hash, im.t, im.h, im.w);
+  else
+    out("IMG %s %u %u %u\n", hash, im.t, im.h, im.w);
 }
 
 static void on_line(void *scope)
@@ -425,24 +467,27 @@ static void on_line(void *scope)
   else if (!strcmp(line, "QUIT"))
   {
     stop(m, true, 0, true);
+    images_drop_all(&m->sv->img);
     engine_stop(m->evt);
   }
   else if (!strcmp(line, "STOP"))
-    stop(m, true, 0, m->framed);
+    stop(m, true, 0, m->framed), images_drop_all(&m->sv->img);
   else if (!strncmp(line, "STOP ", 5))
   {
     long long rid = 0;
     if (!m->framed)
       stop(m, true, 0, false);
     else if (gen_rid(line + 5, &rid)) /* (whole: "STOP 7x" refused, not 7) */
-      stop(m, false, rid, true);
+      stop(m, false, rid, true), images_drop(&m->sv->img, rid);
     else
       out("ERR STOP's rid not a whole number (%.24s)\n", line + 5);
   }
   else if (!strncmp(line, "GEN ", 4))
     gen(m, line);
+  else if (!strncmp(line, "IMG ", 4))
+    img(m, line);
   else if (*line)
-    out("ERR unsupported command '%.32s' (GEN, STOP and QUIT)\n", line);
+    out("ERR unsupported command '%.32s' (GEN, IMG, STOP and QUIT)\n", line);
   free(line);
   queue_turn(m);
 }
@@ -512,7 +557,7 @@ static void piece(Multi *m)
   for (;;)
   {
     /* (a refused sub-piece leaves those before it read: the piece goes on from held, never past its end) */
-    if (conv_read(&ln->c, sv, ln->g.ids, end - ln->c.held.n, n, ln->g.mark, ln->g.spec, &row))
+    if (conv_read(&ln->c, sv, &ln->g, end - ln->c.held.n, n, ln->g.mark, ln->g.spec, &row))
       break;
     if (osmos_kv_full(sv->e))
     {
@@ -753,6 +798,8 @@ int serve_multi(Server *sv, Conv *lanes, int n, bool framed)
   }
   for (int i = 0; i < n; i++)
     m.lane[i].c = lanes[i];
+  /* room for every lane plus osmos-api's queued connections (parallel + 16) staging images before GEN */
+  sv->img.cap_max = ((uint32_t)n + 16u) * GEN_IMAGES_MAX;
   if (framed)
     out("READY %u stop multi=%d\n", sv->max_ctx, n);
   else
@@ -769,12 +816,11 @@ int serve_multi(Server *sv, Conv *lanes, int n, bool framed)
   {
     if (m.lane[i].st == READING && !conv_cancel_read(&m.lane[i].c, sv))
       (void)conv_restart(&m.lane[i].c, sv);
-    free(m.lane[i].g.ids);
-    m.lane[i].g.ids = NULL;
+    gen_free(&m.lane[i].g);
     lanes[i] = m.lane[i].c;
   }
   for (int k = 0; k < m.nwait; k++)
-    free(m.wait[k].ids);
+    gen_free(&m.wait[k]);
   engine_destroy(m.evt);
   ev_drain_pending();
   free(m.lane);

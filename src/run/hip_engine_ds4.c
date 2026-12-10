@@ -62,7 +62,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"deepseek41", (uint32_t)geo->n_vocab,
                          ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
                          (uint32_t)((geo->n_experts - 1) / geo->n_used), (uint32_t)geo->window, true,
-                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true};
+                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0};
   if (!facts->native_ctx)
     return osmos_fail(err, "deepseek41.context_length: missing"), m_close(m), NULL;
   return m;
@@ -223,4 +223,5 @@ const OsmosFamily osmos_ds4 = {
     s_pages,
     NULL,
     s_draft_ready,
+    NULL, /* no image rows (OSMOS_TAKES_VISION) */
 };

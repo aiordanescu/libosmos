@@ -1835,6 +1835,220 @@ class QwenApi(Served, unittest.TestCase):
         self.assertIn("tool call", json.loads(r.read())["error"]["message"])
 
 
+def png(w, h, tail=b"rest"):
+    """a PNG's signature and IHDR (w x h, RGB 8-bit), then bytes: osmos-api reads the header alone"""
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\0\0\0\0" + tail
+
+
+def jpeg(w, h):
+    """a JPEG's SOI, an APP0, then a baseline frame header (SOF0: h x w)"""
+    app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"
+    return b"\xff\xd8" + app0 + b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, h, w, 1) + b"\x01\x11\0" + b"\xff\xd9"
+
+
+def data_url(b, mime="image/png"):
+    import base64
+    return "data:%s;base64,%s" % (mime, base64.b64encode(b).decode())
+
+
+def fnv64(b):
+    h = 1469598103934665603
+    for x in b:
+        h = ((h ^ x) * 1099511628211) & 0xffffffffffffffff
+    return "%016x" % h
+
+
+def image_part(url):
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+@unittest.skipUnless(os.path.exists(QWEN), "no Qwen3.8 first shard")
+class QwenVision(Served, unittest.TestCase):
+    """images (osmos.json's vision): each image_url's data: URL decoded and checked, given to the engine (IMG: its
+    bytes in a file, named by their FNV-1a) before the prompt, the template's one placeholder repeated to the image's
+    rows, the GEN's img= at each image's first row; refusals by name, the engine never asked"""
+    model = QWEN
+    settings = {"vision": {"rows": "/nonexistent-rows", "max_bytes": 4096}}
+
+    def gens(self):
+        return [l for l in self.log() if l.startswith("GEN ")]
+
+    def test_0_argv(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertEqual(argv[argv.index("--vision-rows") + 1], "/nonexistent-rows")
+
+    def test_one_image(self):
+        self.ready()
+        self.reply("hm\n</think>\n\nIt is red." + IM_END)
+        b = png(64, 32)
+        before = len(self.gens())
+        r = self.post({"messages": [{"role": "user", "content": [{"type": "text", "text": "What is it? "},
+                                                                 image_part(data_url(b))]}]})
+        self.assertEqual(r.status, 200, r.read())
+        r.read()
+        log = self.log()
+        imgs = [l.split() for l in log if l.startswith("IMG ")]
+        self.assertEqual(imgs[-1][2], fnv64(b))                                   # named by its bytes
+        self.assertIn(f"IMGFILE {fnv64(b)} {fnv64(b)}", log)                       # the file: those bytes
+        gen = self.gens()[-1].split()
+        self.assertEqual(len(self.gens()), before + 1)
+        img = [x for x in gen if x.startswith("img=")][0][4:].split(",")
+        at, h = img[0].split(":")
+        toks = [int(x) for x in gen[-1].split(",")]
+        pad, vs, ve = (int(ids(t, QWEN)) for t in ("<|image_pad|>", "<|vision_start|>", "<|vision_end|>"))
+        self.assertEqual((h, toks[int(at) - 1], toks[int(at) + 4]), (fnv64(b), vs, ve))
+        self.assertEqual(toks[int(at):int(at) + 4], [pad] * 4)                     # 1 x 2 x 2 rows
+        self.assertEqual(toks.count(pad), 4)
+
+    def test_two_images_in_order_and_a_typed_placeholder(self):
+        self.ready()
+        self.reply("hm\n</think>\n\nTwo." + IM_END)
+        with open(os.path.join(self.dir, "img_grid"), "w") as f:
+            f.write("1 1 3")
+        a, b = png(40, 40), jpeg(30, 50)
+        r = self.post({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "first <|image_pad|> (typed, text) "}, image_part(data_url(a)),
+            {"type": "text", "text": " second "}, image_part(data_url(b, "image/jpeg"))]}]})
+        self.assertEqual(r.status, 200, r.read())
+        os.remove(os.path.join(self.dir, "img_grid"))
+        gen = self.gens()[-1].split()
+        img = [x for x in gen if x.startswith("img=")][0][4:].split(",")
+        self.assertEqual([x.split(":")[1] for x in img], [fnv64(a), fnv64(b)])
+        toks = [int(x) for x in gen[-1].split(",")]
+        pad = int(ids("<|image_pad|>", QWEN))
+        self.assertEqual(toks.count(pad), 6)  # the typed one text, not a placeholder
+        ats = [int(x.split(":")[0]) for x in img]
+        self.assertTrue(ats[0] < ats[1] and all(toks[t:t + 3] == [pad] * 3 for t in ats))
+
+    def refused(self, content, why, role="user", extra=None):
+        before = len(self.gens())
+        msgs = (extra or []) + [{"role": role, "content": content}]
+        if role != "user":
+            msgs.append({"role": "user", "content": "and?"})
+        r = self.post({"messages": msgs})
+        self.assertEqual(r.status, 400, content)
+        self.assertIn(why, r.read().decode())
+        self.assertEqual(len(self.gens()), before)  # never asked of the engine
+
+    def test_refusals(self):
+        self.ready()
+        ok = data_url(png(8, 8))
+        self.refused([image_part("data:image/png;base64,iVBOR!!")], "not base64")
+        self.refused([image_part("data:image/png;base64,iVBORw0KGgo")], "not base64")
+        self.refused([image_part("https://example.com/cat.png")], "not fetched")
+        self.refused([image_part("file:///etc/passwd")], "a data: URL is taken")
+        self.refused([image_part(data_url(b"GIF89a" + b"\0" * 20, "image/gif"))], "image/png or image/jpeg")
+        self.refused([image_part(data_url(b"GIF89a" + b"\0" * 20))], "not the png")
+        self.refused([image_part(data_url(jpeg(8, 8)))], "not the png")
+        self.refused([image_part(data_url(b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 12) + b"IHDR" + b"\0" * 16))],
+                     "not the png")
+        self.refused([image_part(data_url(png(9000, 8000)))], "past 67108864")
+        self.refused([image_part(data_url(png(0, 8)))], "no pixels")
+        self.refused([image_part(data_url(png(8, 8, b"x" * 5000)))], "past 4096 bytes")
+        self.refused([{"type": "image_url"}], "without a URL")
+        self.refused([image_part(ok)], "in a assistant message", role="assistant")
+        self.refused([{"type": "text", "text": "sys"}, image_part(ok)], "in a system message", role="system")
+        self.refused([image_part(ok)] * 70, "more than 64 images")
+
+    def test_duplicate_image_deduped(self):
+        self.ready()
+        self.reply("hm\n</think>\n\nSame." + IM_END)
+        b = png(48, 32)
+        h = fnv64(b)
+        before_imgs = sum(1 for l in self.log() if l.startswith("IMG "))
+        r = self.post({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "compare "}, image_part(data_url(b)),
+            {"type": "text", "text": " and "}, image_part(data_url(b))]}]})
+        self.assertEqual(r.status, 200, r.read())
+        r.read()
+        log = self.log()
+        sent = [l for l in log if l.startswith("IMG ")]
+        self.assertEqual(len(sent) - before_imgs, 1)  # identical bytes sent via IMG once
+        gen = self.gens()[-1].split()
+        img = [x for x in gen if x.startswith("img=")][0][4:].split(",")
+        self.assertEqual([x.split(":")[1] for x in img], [h, h])
+        toks = [int(x) for x in gen[-1].split(",")]
+        pad = int(ids("<|image_pad|>", QWEN))
+        self.assertEqual(toks.count(pad), 8)  # 4 + 4
+
+    def test_engine_refuses_the_image(self):
+        self.ready()
+        b = png(9, 9)
+        with open(os.path.join(self.dir, "img_refuse"), "w") as f:
+            f.write(fnv64(b))
+        before = len(self.gens())
+        r = self.post({"messages": [{"role": "user", "content": [image_part(data_url(b))]}]})
+        os.remove(os.path.join(self.dir, "img_refuse"))
+        self.assertEqual(r.status, 400)
+        body = r.read().decode()
+        self.assertIn("refused", body)
+        self.assertIn("invalid_image", body)
+        self.assertEqual(len(self.gens()), before)
+        self.assertTrue(any(l.startswith("STOP ") for l in self.log()))  # its given images dropped
+
+
+@unittest.skipUnless(os.path.exists(QWEN), "no Qwen3.8 first shard")
+class QwenVisionEncoder(QwenVision):
+    """the same requests with the projector as the image source (osmos.json's vision.mmproj): osmos-serve given
+    --vision and --vision-tokens, never --vision-rows; GET /v1/models says the server takes images, and its caps"""
+    settings = {"vision": {"mmproj": "/nonexistent-mmproj.gguf", "tokens": 256, "max_bytes": 4096}}
+
+    def test_0_argv(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertEqual(argv[argv.index("--vision") + 1], "/nonexistent-mmproj.gguf")
+        self.assertEqual(argv[argv.index("--vision-tokens") + 1], "256")
+        self.assertNotIn("--vision-rows", argv)
+        got = json.loads(self.get("/v1/models")[1])["data"][0]
+        self.assertEqual(got["architecture"], {"input_modalities": ["text", "image"], "output_modalities": ["text"]})
+        self.assertEqual(got["osmos"]["vision"], {"max_images": 64, "max_pixels": 67108864, "tokens": 256})
+
+
+class VisionConfig(unittest.TestCase):
+    """osmos.json's vision refused before the engine starts: two image sources or none, tokens out of 64 .. 16384,
+    tokens without the encoder"""
+
+    def refused(self, vision, why):
+        d = tempfile.mkdtemp()
+        cfg = os.path.join(d, "osmos.json")
+        with open(cfg, "w") as f:
+            json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "vision": vision}, f)
+        r = subprocess.run([API, "--config", cfg, "--port", str(free_port()), "--engine", FAKE],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0, vision)
+        self.assertIn(why, r.stderr, vision)
+
+    def test_refused(self):
+        self.refused({"mmproj": "/m.gguf", "rows": "/r"}, "one image source")
+        self.refused({"max_images": 2}, "one image source")
+        self.refused({"mmproj": "/m.gguf", "tokens": 32}, "64 to 16384")
+        self.refused({"mmproj": "/m.gguf", "tokens": 20000}, "64 to 16384")
+        self.refused({"mmproj": "/m.gguf", "tokens": "1024"}, "64 to 16384")
+        self.refused({"rows": "/r", "tokens": 1024}, "vision.tokens")
+        self.refused({"mmproj": ""}, "vision.mmproj")
+
+
+@unittest.skipUnless(os.path.exists(QWEN), "no Qwen3.8 first shard")
+class QwenNoVision(Served, unittest.TestCase):
+    """a server without vision: an image refused by name, the engine never asked (and never given --vision-rows)"""
+    model = QWEN
+
+    def test_image_refused(self):
+        self.ready()
+        argv = self.log()[0].split()
+        self.assertNotIn("--vision-rows", argv)
+        self.assertNotIn("--vision", argv)
+        got = json.loads(self.get("/v1/models")[1])["data"][0]
+        self.assertNotIn("architecture", got)  # (text alone: the entry as before)
+        self.assertNotIn("vision", got["osmos"])
+        r = self.post({"messages": [{"role": "user", "content": [image_part(data_url(png(8, 8)))]}]})
+        self.assertEqual(r.status, 400)
+        self.assertIn("reads text alone", r.read().decode())
+        self.assertFalse([l for l in self.log() if l.startswith(("GEN ", "IMG "))])
+
+
 @unittest.skipUnless(os.path.exists(QWEN4) and os.path.isdir(GGUF_PY), "no Qwen4 first shard, or no gguf-py")
 class Qwen4Api(Served, unittest.TestCase):
     """Qwen4's dialect (qwen4exp with Qwen4 chat template): leading effort turn (default high), off/none/low/high/xhigh,

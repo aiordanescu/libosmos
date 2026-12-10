@@ -56,7 +56,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   /* a decode round's most tokens below every expert's read (a step past it reads them all, as a prompt's) */
   *facts = (OsmosFacts){"inkling2", (uint32_t)geo->n_vocab, geo->native_ctx,
                         (uint32_t)((geo->n_experts - 1) / geo->n_used), geo->native_ctx, true,
-                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false};
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0};
   /* (seed_window: a drafter's context every position - its full layer's attention reads them all) */
   return m;
 }
@@ -319,4 +319,5 @@ const OsmosFamily osmos_ink2 = {
     s_pages,
     NULL,
     NULL,
+    NULL, /* no image rows (OSMOS_TAKES_VISION) */
 };

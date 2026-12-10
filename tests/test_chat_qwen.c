@@ -8,7 +8,7 @@
 
 /* Qwen's chat template against its own (tests/fixtures/chat_qwen.jsonl: jinja2 over the GGUF's template, as
    transformers renders it - tools/gen_chat_fixtures_qwen.py): each chat's prompt byte for byte or its refusal, an
-   image or a video refused here; each completion's parse the same message (its JSON as Python writes it) or its
+   image its vision placeholder as the template's, a video refused here; each completion's parse the same message (its JSON as Python writes it) or its
    refusal - every assistant turn the template renders read back to the message it rendered. */
 
 static char *slurp_line(FILE *f, size_t *n)
@@ -79,7 +79,7 @@ int main(void)
     {
       if (ok || !cerr[0])
         printf("  %s %d: taken, the template refuses: %s\n", render ? "render" : "parse", i,
-               want ? "(an image or a video)" : json_str(c, "error")),
+               want ? "(a video)" : json_str(c, "error")),
             exit(1);
       refused++;
     }

@@ -41,6 +41,8 @@ typedef struct OsmosFacts
   uint32_t experts, experts_used; /* an MoE layer's routed experts and the ones a token takes (keep's bounds); 0, 0
                                      for a dense model */
   bool keeps;                     /* whether this family implements keep (OSMOS_TAKES_KEEP) */
+  bool vision;                    /* whether this model takes image rows (OSMOS_TAKES_VISION, its rotation's axes) */
+  uint32_t embd;                  /* an image row's floats: the model's embedding width (0 without vision) */
 } OsmosFacts;
 
 typedef struct OsmosOptions
@@ -84,6 +86,8 @@ typedef struct OsmosOptions
   float recur_cd;
   bool recur_cd_first;
   bool recur_prompt_split;
+  bool vision; /* a build that takes image rows (below: "vision"): its step's rows' buffers made with it; the others
+                  refuse it */
 } OsmosOptions;
 
 /*
@@ -101,6 +105,43 @@ keep - a pruned build, every MoE family's one contract
   score + bias router: the dead experts' bias -INFINITY); and its own measurement against its own bar before a pack
   sets it (DESIGN.md, "0.26.0").
   implemented: DeepSeek-V4.1 (osmos-evo-1017-fast). the others refuse it until each has its mask and its numbers.
+*/
+
+/* an image as a step reads it (below: "vision"): an encoder's rows, [rows][embd] F32, the merged grid's (t, h, w) in
+   raster order - Qwen-VL's after its merger (qwen3vl_merger: embd the model's n_embd); a grid of 0, 0, 0 none (1-D:
+   each row at a text position) */
+typedef struct OsmosImage
+{
+  uint32_t t, h, w;
+  uint32_t rows, embd;
+  const float *data;
+} OsmosImage;
+
+/* a step's image rows: its tokens at .. at + n - 1 (one sequence's) take the image's rows from .. from + n - 1 in
+   place of their embeddings (from 0: the image begins at `at`; else it goes on from a step before) */
+typedef struct OsmosSpan
+{
+  uint32_t at, n, from;
+  const OsmosImage *image;
+} OsmosSpan;
+
+/*
+vision - image input, every family's one contract
+  OsmosOptions' vision: a build that takes image rows (OsmosFacts' vision, embd: the model's own, known before a build);
+  a family that does not take it refuses it by name (OSMOS_TAKES_VISION), as an engine built without it refuses a
+  step with rows. osmos_read_spans / osmos_batch_spans: osmos_read / osmos_batch with spans - each span's tokens'
+  embeddings the image's rows, their rotary positions the image's (t, h, w) about its origin, the text position its
+  first row would have had (osmos/model/mrope.h: Qwen-VL's get_rope_index, llama.cpp's mtmd); the text after an image
+  goes on at the origin + max(t, h, w). every layer after the embedding runs as it would on tokens - a family's keep,
+  recur, drafter, whatever it is. a sequence's positions are its state's: saved, loaded, marked, rolled back and
+  seeded with it, so a conversation set aside and taken back reads on as the one never set aside. a step with no span
+  is osmos_read / osmos_batch, the same bits (no rotary table: each token at its cell). the tokens at a span's rows are
+  the caller's (the dialect's image pad: a family's n-gram layer hashes them as its reference does). refused, the
+  step untouched: spans out of order, overlapping, past the batch or a sequence's run, rows past the image's or not
+  embd wide, a continuation not after its image's row before.
+  the encoder is not here: rows in, as an encoder made them (osmos-serve's image source).
+  implemented: Qwen4-35B-A3B and Qwen3.8-Flash-Next (q4x: interleaved M-RoPE, sections 11 / 11 / 10, on the
+  attention's and the QSA indexer's q and k).
 */
 
 /* the NPU's default shares: each model's best measured */
@@ -137,6 +178,10 @@ void osmos_stats(const Osmos *e, OsmosStats *s);
 
 bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR]);
 bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR]);
+bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
+                      uint32_t n_spans, char err[OSMOS_ERR]);
+bool osmos_batch_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
+                       uint32_t n_spans, char err[OSMOS_ERR]);
 bool osmos_reads_apart(const Osmos *e);
 bool osmos_whole(const Osmos *e);
 uint32_t osmos_round_tokens(const Osmos *e);

@@ -404,7 +404,7 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
     for (uint32_t r = 0; r < runs; r++)
     {
       const uint64_t o = run[r].off;
-      qr[r] = (Q4xQkRun){qf + o * q, kf + o * kv, f->qr + o * q, NULL, f->kr + o * kv, run[r].len, run[r].s->pos};
+      qr[r] = (Q4xQkRun){qf + o * q, kf + o * kv, f->qr + o * q, NULL, f->kr + o * kv, run[r].len, run[r].s->pos, NULL};
     }
     ok = q4x_qk_runs(qr, runs, H, KV, hd, &f->rope_swa, qn, kn, g->rms_eps, f->st);
   }
@@ -419,7 +419,7 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
         {
           const uint64_t o = run[r].off;
           qr[nr++] = (Q4xQkRun){qf + o * q, kf + o * kv, f->qr + o * q, NULL, f->kr + o * kv, run[r].len,
-                                run[r].s->pos};
+                                run[r].s->pos, NULL};
         }
       if (nr)
         ok = q4x_qk_runs(qr, nr, H, KV, hd, &f->rope_full[stg], qn, kn, g->rms_eps, f->st);

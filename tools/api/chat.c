@@ -2,11 +2,13 @@
    (the chat encoding) and tokenized, its mark found, run on the engine - its answer reply.c's */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 #include "answer.h"
 #include "osmos/text/chat_qwen.h"
 #include "osmos/err.h"
@@ -331,6 +333,82 @@ static unsigned prompt_record(Api *a, uint64_t hash, size_t n)
   return repeats;
 }
 
+/* the request's images given to osmos-serve (each IMG answered with its grid) under a run opened for them, then the
+   prompt's placeholders - the template's own, one an image - each repeated to its image's rows (rows its grid's), at[]
+   where each image's rows begin, *mark moved past the rows before it. NULL with why: placeholders not the images'
+   count, an image osmos-serve refused (*refused: the request's 400), or no memory */
+static int32_t *with_images(Api *a, int32_t *ids, size_t *n, unsigned *mark, ApiImages *im, Run **run, GenImg **at,
+                            bool *refused, char err[OSMOS_ERR])
+{
+  size_t pads = 0, rows = 0;
+  for (size_t i = 0; i < *n; i++)
+    pads += ids[i] == a->vision.pad;
+  if (pads != im->n)
+    return *refused = true, free(ids),
+           osmos_fail(err, "the prompt's image placeholders (%zu) not its images (%zu)", pads, im->n), NULL;
+  if (!(*run = engine_open(&a->engine, err)))
+    return free(ids), NULL;
+  for (size_t k = 0; k < im->n; k++)
+  {
+    size_t dup = k;
+    for (size_t j = 0; j < k; j++)
+      if (im->v[j].hash == im->v[k].hash && im->v[j].n == im->v[k].n &&
+          !memcmp(im->v[j].bytes, im->v[k].bytes, im->v[k].n))
+      {
+        dup = j;
+        break;
+      }
+    unsigned grid[3];
+    if (dup < k)
+      grid[0] = im->v[dup].t, grid[1] = im->v[dup].h, grid[2] = im->v[dup].w;
+    else
+    {
+      char path[PATH_MAX];
+      if (!api_image_file(&a->vision, &im->v[k], path, err))
+        return free(ids), NULL;
+      const bool ok = engine_image(&a->engine, *run, im->v[k].hash, path, grid, err);
+      unlink(path);
+      if (!ok)
+      {
+        if (engine_ready(&a->engine, NULL) && strcmp(err, "out of memory"))
+          *refused = true;
+        return free(ids), NULL;
+      }
+    }
+    im->v[k].t = grid[0], im->v[k].h = grid[1], im->v[k].w = grid[2];
+    const uint64_t r = (uint64_t)grid[0] * grid[1] * grid[2];
+    if (!r || r > UINT32_MAX || rows > (size_t)UINT32_MAX - (size_t)r)
+      return *refused = true, free(ids), osmos_fail(err, "an image's grid from the engine has no rows"), NULL;
+    rows += (size_t)r;
+  }
+  if (*n - pads > (size_t)UINT32_MAX - rows)
+    return *refused = true, free(ids), osmos_fail(err, "the prompt with images exceeds maximum length"), NULL;
+  int32_t *out = malloc((*n - pads + rows) * sizeof *out);
+  *at = calloc(im->n, sizeof **at);
+  if (!out || !*at)
+    return free(out), free(ids), osmos_fail(err, "out of memory"), NULL;
+  size_t w = 0, k = 0;
+  const unsigned m = *mark;
+  for (size_t i = 0; i < *n; i++)
+  {
+    if (ids[i] != a->vision.pad)
+    {
+      out[w++] = ids[i];
+      continue;
+    }
+    const size_t r = (size_t)im->v[k].t * im->v[k].h * im->v[k].w;
+    (*at)[k] = (GenImg){(unsigned)w, im->v[k].hash};
+    if (m && i < m)
+      *mark += (unsigned)(r - 1);
+    for (size_t j = 0; j < r; j++)
+      out[w++] = ids[i];
+    k++;
+  }
+  free(ids);
+  *n = w;
+  return out;
+}
+
 void api_chat(Api *a, Http *h)
 {
   char err[OSMOS_ERR] = "", jerr[OSMOS_ERR] = "";
@@ -350,9 +428,21 @@ void api_chat(Api *a, Http *h)
     http_error(h, 400, err);
     return;
   }
+  ApiImages im;
+  if (!api_images_read(&a->vision, rq.messages, &im, err))
+  {
+    http_error(h, 400, err);
+    request_free(&rq);
+    return;
+  }
   size_t n = 0;
   int32_t *ids = prompt_ids(a, &rq, &n, err);
-  unsigned ctx = 0;
+  unsigned ctx = 0, mark = ids ? next_mark(a, &rq, ids, n) : 0;
+  Run *pre = NULL; /* a run opened for its images: their IMG answers before its prompt's length is known */
+  GenImg *spans = NULL;
+  bool refused = false;
+  if (ids && im.n)
+    ids = with_images(a, ids, &n, &mark, &im, &pre, &spans, &refused, err);
   bool loading = false, over = false, oom = !ids && !strcmp(err, "out of memory");
   if (ids && !engine_ready(&a->engine, &ctx)) /* loading: no context known yet (its 503 below, said as it is) */
     snprintf(err, sizeof err, "the engine is not ready (loading)"), free(ids), ids = NULL, loading = true;
@@ -372,7 +462,9 @@ void api_chat(Api *a, Http *h)
       rq.max_tokens = (unsigned)(lim - n); /* past the limit (or unbounded under a smaller KV pool): finish "length" */
   }
   const Sampling samp = {rq.temperature, rq.top_p, rq.seed, rq.top_k};
-  Run *r = ids ? engine_run(&a->engine, ids, n, rq.max_tokens, next_mark(a, &rq, ids, n), &samp, err) : NULL;
+  Run *r = !ids ? NULL
+           : pre ? (engine_gen(&a->engine, pre, ids, n, rq.max_tokens, mark, &samp, spans, im.n), pre)
+                 : engine_run(&a->engine, ids, n, rq.max_tokens, mark, &samp, err);
   /* hash prompt after dispatching GEN so prefill starts immediately in osmos-serve while we record loop state */
   const uint64_t phash = r && rq.loop.has_assistant ? prompt_hash_ids(ids, n, &samp) : 0;
   if (ids && !r)
@@ -382,10 +474,14 @@ void api_chat(Api *a, Http *h)
     else if (strstr(err, "not ready"))
       loading = true;
   }
-  free(ids);
+  if (pre && !r) /* its images given, no GEN: osmos-serve's dropped (STOP), the run gone */
+    engine_stop(&a->engine, pre), engine_release(&a->engine, pre);
+  free(ids), free(spans), api_images_free(&im);
   if (!r)
   {
-    if (over)
+    if (refused)
+      http_error_code(h, 400, err, "messages", "invalid_image");
+    else if (over)
       http_error_code(h, 400, err, "messages", "context_length_exceeded");
     else if (oom)
       http_error(h, 500, err);

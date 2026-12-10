@@ -48,6 +48,7 @@ void q4x_forward_destroy(Q4xForward *f)
     q4x_free_table(f, f->df->model, f->df_dev);
   df_buffers_free(&f->d);
   free(f->b.slot);
+  free(f->vspan), free(f->vtok), free(f->mspan);
   if (f->s2)
     (void)hipStreamDestroy(f->s2);
   if (f->e_in)
@@ -100,6 +101,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   f->bf16_mm = w->output->type == QTYPE_BF16;
   f->no_int8 = o->no_int8;
   f->draft_depth = !o->no_draft_depth;
+  f->vision = o->vision;
   f->ledger = o->ledger;
   const Q4xDflash *df = o->dflash;
   /* a drafter's: its geometry these weights' (q4x_dflash_create's checks), its codebooks the selector's Q8_0 */
@@ -140,6 +142,10 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   if (!q4x_rope((uint32_t)w->geo.rope_dim, (uint32_t)w->geo.rope_dim / 2, w->geo.rope_base, w->geo.native_ctx, max_ctx, Q4X_THETA_GGML, &f->rope))
     return osmos_fail(err, "no rotation for this context (q4x_rope: past 64 times the native)"), q4x_forward_destroy(f),
            NULL;
+  if (f->vision && !q4x_vision(&w->geo, f->rope.axis))
+    return osmos_fail(err, "vision: the model's rotation not interleaved M-RoPE's t, h and w, or its QSA block past the "
+                           "positions' ring"),
+           q4x_forward_destroy(f), NULL;
   /* a looped adapter: read and checked (its GPU part before the KV pool and the experts, which take what is left), its
      schedule's state slots the pool's and the sequences' */
   if (!q4x_recur_make(f, &o->recur, err))

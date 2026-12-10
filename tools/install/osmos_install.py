@@ -3,7 +3,8 @@
 
     tools/install/osmos_install.py --list
     tools/install/osmos_install.py ud-iq1_s [ud-iq1_m] [--models DIR] [--have DIR ...] [--trust-size]
-                                   [--abliterated] [--recur [CHECKPOINT] [--recur-passes T] [--recur-cd OMEGA]
+                                   [--abliterated] [--vision]
+                                   [--recur [CHECKPOINT] [--recur-passes T] [--recur-cd OMEGA]
                                     [--recur-prompt-split]]
                                    [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
     tools/install/osmos_install.py --doctor [--models DIR]
@@ -12,7 +13,7 @@ the packs and their files: packs.json beside this (every file pinned to a commit
 from the user's own (--have: any file of its bytes and hash under those directories, renamed or not) or downloaded
 at its commit and checked; the engine built from this checkout; each pack laid out under --models (its shards, the
 Engram table as its slot, the picks, the drafter - DSpark's directory, or Qwen's MTP head - the overlay if
---abliterated, a looped adapter if --recur, osmos.json). then --rig registers it
+--abliterated, a looped adapter if --recur, the vision projector if --vision (image input: Qwen4's and Qwen3.8's mmproj), osmos.json). then --rig registers it
 in rig (~/.rig: a row rig launches, the default model only when asked; rig itself installed first when it is
 not here - its install.sh at the manifest's pinned release, checked by SHA-256), --serve starts osmos-api. design: DESIGN.md,
 "the installer"."""
@@ -92,7 +93,7 @@ def inputs(m, fid, made=lambda fid: False):
     return [d["patch"], d["key"]] + d["model"]
 
 
-def needed(m, pids, abliterated, made=lambda fid: False, recur=None):
+def needed(m, pids, abliterated, made=lambda fid: False, recur=None, vision=False):
     ids = []
     for pid in pids:
         p = m["packs"][pid]
@@ -108,6 +109,8 @@ def needed(m, pids, abliterated, made=lambda fid: False, recur=None):
             ids += inputs(m, p["overlay"])
         if recur is not None:
             ids += manifest.recur_choice(m, p, recur)[1]["files"]
+        if vision and p.get("mmproj"):
+            ids += [p["mmproj"]]
     return list(dict.fromkeys(ids))
 
 
@@ -248,6 +251,8 @@ def parser():
     ap.add_argument("--recur-prompt-split", action="store_true",
                     help="--recur's Prompt-Split (Loop4-HC's): a prompt read with every pass's bridges off, the "
                          "answer's tokens bridged (Uniform, every token bridged, by default)")
+    ap.add_argument("--vision", action="store_true",
+                    help="image input (opt-in): the pack's vision projector (mmproj) fetched and named in osmos.json")
     ap.add_argument("--npu", action="store_true",
                     help="the NPU beside the GPU for prompts (0.7.0, opt-in): its kernels fetched, osmos built with it")
     ap.add_argument("--ctx", type=ctx_length, default=None,
@@ -388,9 +393,12 @@ def run():
         for pid in a.packs:
             if not m["packs"][pid].get("npu"):
                 raise SystemExit(f"--npu: pack {pid} has no NPU kernels (the GPU alone runs it)")
+    for pid in a.packs if a.vision else []:
+        if not m["packs"][pid].get("mmproj"):
+            raise SystemExit(f"--vision: pack {pid} has no vision projector (it reads text alone)")
     print("the files:")
     made = lambda fid: layout.made(m, fid, a.models, a.have, a.trust_size)  # noqa: E731
-    ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made, recur) +
+    ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made, recur=recur, vision=a.vision) +
                              ([m["packs"][p]["npu"] for p in a.packs] if a.npu else [])))
     found, fetch_ids = plan(m, ids, a.have, a.trust_size)
     for pid in a.packs if recur is not None else []:
@@ -410,7 +418,8 @@ def run():
     cfgs = []
     for pid in a.packs:
         print(f"the pack {pid}:")
-        cfgs.append(layout.lay(m, pid, a.models, a.have, a.trust_size, a.abliterated, get, found, npu=a.npu, ctx=a.ctx, recur=recur))
+        cfgs.append(layout.lay(m, pid, a.models, a.have, a.trust_size, a.abliterated, get, found, npu=a.npu, ctx=a.ctx,
+                               recur=recur, vision=a.vision))
         print(f"  {cfgs[-1]}")
     if a.rig:
         print("rig:")

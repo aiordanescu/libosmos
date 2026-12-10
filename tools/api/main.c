@@ -273,6 +273,32 @@ static int parse_port(const char *s)
   return errno || *end || v < 1 || v > 65535 ? -1 : (int)v;
 }
 
+/* osmos.json's vision: images taken, their caps (each its default unless given lower), the dialect's placeholder,
+   a directory of this server's own (0700) their bytes wait in for osmos-serve */
+static bool vision_of(Api *a, const Config *c, char err[OSMOS_ERR])
+{
+  ApiVision *v = &a->vision;
+  v->pad = a->d->image_pad ? tokenizer_find(a->tok, a->d->image_pad) : -1;
+  if (!c->vision_rows[0] && !c->vision_mmproj[0])
+    return true;
+  if (v->pad < 0)
+    return osmos_fail(err, "osmos.json: vision: this model's chat takes no images (no image placeholder)");
+  v->on = true;
+  snprintf(v->rows, sizeof v->rows, "%s", c->vision_mmproj[0] ? c->vision_mmproj : c->vision_rows);
+  v->tokens = c->vision_mmproj[0] ? (c->vision_tokens ? c->vision_tokens : 1024) : 0;
+  v->max_images = c->vision_max_images > 0 && c->vision_max_images < GEN_IMAGES_MAX ? (unsigned)c->vision_max_images
+                                                                                    : GEN_IMAGES_MAX;
+  v->max_bytes = c->vision_max_bytes > 0 && c->vision_max_bytes < API_BODY_MAX ? (size_t)c->vision_max_bytes
+                                                                               : API_BODY_MAX;
+  v->max_pixels = c->vision_max_pixels > 0 && c->vision_max_pixels < API_IMAGE_PIXELS ? (uint64_t)c->vision_max_pixels
+                                                                                    : API_IMAGE_PIXELS;
+  const char *tmp = getenv("TMPDIR");
+  snprintf(v->dir, sizeof v->dir, "%s/osmos-api-images-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+  if (!mkdtemp(v->dir))
+    return osmos_fail(err, "vision: the images' directory not made under %s", tmp && *tmp ? tmp : "/tmp");
+  return true;
+}
+
 int main(int argc, char **argv)
 {
   bool want_tokenize = false, want_version = false, want_help = false;
@@ -428,10 +454,12 @@ int main(int argc, char **argv)
   api.eos = tokenizer_find(api.tok, api.d->eos);
   if (api.eos < 0)
     return tokenizer_destroy(api.tok), snprintf(err, sizeof err, "the tokenizer has no %s", api.d->eos), die(err);
+  if (!vision_of(&api, &c, err))
+    return tokenizer_destroy(api.tok), die(err);
   osmos_clear(err);
   char *args[CONFIG_ARGS_MAX]; /* osmos-serve's rule: no end before an answer past the dialect's think_end */
   if (!config_argv(&c, engine_arg ? engine_arg : engine, api.eos, api.d->answer_after, args, err))
-    return tokenizer_destroy(api.tok), die(err);
+    return api_vision_cleanup(&api.vision), tokenizer_destroy(api.tok), die(err);
   const int max_conns = c.parallel > 1 ? (int)c.parallel + 16 : API_CONNS;
   const int lfd = listen_on(host, port, max_conns);
   loopback = !strncmp(host, "127.", 4), port_bound = port;
@@ -443,11 +471,11 @@ int main(int argc, char **argv)
                               : errno == EACCES   ? "port %d on %s: not permitted (a port under 1024 needs root)"
                                                   : "could not listen on port %d on %s (--host an IPv4 address, --port)",
              port, host);
-    return tokenizer_destroy(api.tok), die(why);
+    return api_vision_cleanup(&api.vision), tokenizer_destroy(api.tok), die(why);
   }
   osmos_clear(err);
   if (!engine_start(&api.engine, args, c.drafter[0] != 0, err))
-    return close(lfd), tokenizer_destroy(api.tok), die(err);
+    return close(lfd), api_vision_cleanup(&api.vision), tokenizer_destroy(api.tok), die(err);
   fprintf(stderr, "osmos-api: %s on %s:%d (the engine loading)\n", api.model, host, port);
   struct sigaction sa = {.sa_handler = on_stop}; /* no SA_RESTART: poll wakes */
   sigemptyset(&sa.sa_mask);
@@ -463,6 +491,7 @@ int main(int argc, char **argv)
       if (drain_conns(2))
       {
         engine_destroy(&api.engine);
+        api_vision_cleanup(&api.vision);
         tokenizer_destroy(api.tok), api.tok = NULL;
         pthread_mutex_destroy(&api.seen_mu);
         pthread_cond_destroy(&conns_cv);
@@ -511,6 +540,7 @@ int main(int argc, char **argv)
       if (drain_conns(2))
       {
         engine_destroy(&api.engine);
+        api_vision_cleanup(&api.vision);
         tokenizer_destroy(api.tok), api.tok = NULL;
         pthread_mutex_destroy(&api.seen_mu);
         pthread_cond_destroy(&conns_cv);
