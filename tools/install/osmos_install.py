@@ -3,7 +3,7 @@
 
     tools/install/osmos_install.py --list
     tools/install/osmos_install.py ud-iq1_s [ud-iq1_m] [--models DIR] [--have DIR ...] [--trust-size]
-                                   [--abliterated] [--vision]
+                                   [--abliterated|--liberated] [--vision]
                                    [--recur [CHECKPOINT] [--recur-passes T] [--recur-cd OMEGA]
                                     [--recur-prompt-split]]
                                    [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
@@ -235,7 +235,8 @@ def parser():
                     help="directories of files you already have (more than one, or the flag again: each added)")
     ap.add_argument("--trust-size", action="store_true",
                     help="take your large files by bytes alone (small ones are hashed still)")
-    ap.add_argument("--abliterated", action="store_true", help="the abliteration overlay (huihui-ai), opt-in")
+    ap.add_argument("--abliterated", "--liberated", dest="abliterated", action="store_true",
+                    help="the pack's liberation / abliteration overlay (opt-in: DeepSeek & Qwen3.8 huihui-ai, Qwen4 FP8 kl2)")
     ap.add_argument("--recur", nargs="?", const="", default=None, metavar="CHECKPOINT",
                     help="the pack's looped adapter (opt-in): its checkpoint fetched and osmos.json's recur set. "
                          "DeepSeek-V4.1's R5-A (~126 MB): v41-000060, T 2, LoopCD off by default (the coda's adapters "

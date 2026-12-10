@@ -136,14 +136,16 @@ class Manifest(unittest.TestCase):
         self.assertEqual({m["files"][f]["repo"] for f in q4["shards"] + [q4["engram"]]},
                          {"unsloth/Qwen4-35B-A3B-GGUF"})
         self.assertEqual(manifest.pack_id(m, "qwen4-35b-a3b"), "qwen4-35b-a3b-q4")
-        q4f = m["packs"]["qwen4-35b-a3b-fp8"]  # 0.25.1: lossless FP8_128 + BF16 + streamed lossless BF16 Engram
+        q4f = m["packs"]["qwen4-35b-a3b-fp8"]  # 0.25.1: lossless FP8_128 + BF16 + streamed lossless BF16 Engram; 0.28.1: kl2 overlay
         self.assertEqual((q4f["shards"], q4f["engram"], q4f["table"], q4f["drafter"], q4f["drafter_kind"], q4f["overlay"]),
-                         (["qwen4-35b-fp8"], "qwen4-35b-engram-bf16", None, [], "inline", None))
+                         (["qwen4-35b-fp8"], "qwen4-35b-engram-bf16", None, [], "inline", "qwen4-35b-fp8-lib-kl2"))
         self.assertEqual(q4f["settings"], q4_settings)
         self.assertEqual((q4f["rig"]["efforts"], q4f["rig"]["effort"], q4f["rig"]["aliases"]),
                          (["none", "low", "high", "xhigh"], "high", ["qwen4", "qwen4-fp8"]))
         self.assertEqual(m["files"]["qwen4-35b-fp8"]["repo"], "mrsirg97-rgb/Qwen4-35B-A3B-FP8-GGUF")
+        self.assertEqual(m["files"]["qwen4-35b-fp8-lib-kl2"]["repo"], "mrsirg97-rgb/Qwen4-35B-A3B-FP8-liberated-kl2")
         self.assertEqual(m["files"][q4f["engram"]]["repo"], "unsloth/Qwen4-35B-A3B-GGUF")
+        self.assertTrue(osmos_install.parser().parse_args(["qwen4-35b-a3b-fp8", "--liberated"]).abliterated)
         # the vision encoder's projectors (src/vision), pinned beside the packs they serve: unsloth's mmproj-BF16.gguf,
         # each Qwen pack's (laid out with --vision)
         for fid, repo, size in (("qwen4-35b-mmproj-bf16", "unsloth/Qwen4-35B-A3B-GGUF", 902822144),
