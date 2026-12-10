@@ -43,10 +43,12 @@ THEMES = {
         "models": {
             "osmos1.7b":  "#7C3AED",  # Violet
             "MiniCPM5":   "#DC2626",  # Crimson Red
+            "Qwen4-GSQ":  "#0891B2",  # Vivid Cyan (GSQ-RCO)
             "Qwen4-Q4":   "#B45309",  # Rich Gold/Amber
             "Qwen4-FP8":  "#0D9488",  # Deep Teal (lossless FP8)
             "Ink2-Mini":  "#0284C7",  # Sky Blue
             "Qwen3.8":    "#059669",  # Emerald
+            "DS-GSQ":     "#D97706",  # Warm Amber (DeepSeek GSQ-RCO Coder)
             "DeepSeek":   "#EA580C",  # Orange
             "Hy4-flash":  "#DB2777",  # Rose
             "Ink2-Small": "#4F46E5",  # Indigo
@@ -68,10 +70,12 @@ THEMES = {
         "models": {
             "osmos1.7b":  "#C084FC",  # Soft Violet
             "MiniCPM5":   "#F87171",  # Bright Coral Red
+            "Qwen4-GSQ":  "#22D3EE",  # Bright Cyan (GSQ-RCO)
             "Qwen4-Q4":   "#FACC15",  # Bright Gold
             "Qwen4-FP8":  "#2DD4BF",  # Bright Teal (lossless FP8)
             "Ink2-Mini":  "#38BDF8",  # Sky Cyan
             "Qwen3.8":    "#34D399",  # Mint Emerald
+            "DS-GSQ":     "#F59E0B",  # Bright Amber (DeepSeek GSQ-RCO Coder)
             "DeepSeek":   "#FB923C",  # Bright Orange
             "Hy4-flash":  "#F472B6",  # Bright Rose
             "Ink2-Small": "#818CF8",  # Soft Indigo
@@ -114,46 +118,48 @@ def make_multi_stream(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    fig = plt.figure(figsize=(14.8, 5.3), dpi=200)
-    gs = gridspec.GridSpec(1, 2, width_ratios=[7.4, 1.35], wspace=0.17)
+    fig = plt.figure(figsize=(16.2, 5.45), dpi=200)
+    gs = gridspec.GridSpec(1, 2, width_ratios=[8.8, 1.3], wspace=0.14)
     ax1 = fig.add_subplot(gs[0])
     ax2 = fig.add_subplot(gs[1])
 
     # MoE models (drafted decode_bench.py, bit-exact across 1/4/8 streams)
     labels_f = [
+        "Qwen4-GSQ\n35B GSQ · 32K",
         "Qwen4-Q4\n35B Q4 · 32K",
         "MiniCPM5\n15B · 32K",
         "Qwen4-FP8\n35B FP8 · 32K",
         "Qwen3.8\n177B · 32K*",
         "Ink2-Mini\n26B · 1M",
+        "DS-GSQ\n192e · 32K",
         "DeepSeek\n768B · 32K",
         "Hy4-flash\n220B · 1M",
         "Ink2-Small\n512K q8",
     ]
-    s1_f = [97.5, 99.4, 62.0, 37.9, 35.5, 26.5, 18.4, 14.7]
-    s4_f = [208.8, 197.2, 151.3, 91.6, 73.1, 50.6, 44.2, 26.9]
-    s8_f = [296.8, 254.6, 199.4, 120.6, 97.9, 63.5, 52.1, 19.9]
+    s1_f = [140.3, 98.7, 99.4, 62.0, 40.4, 35.5, 31.1, 26.5, 18.4, 14.7]
+    s4_f = [269.2, 218.7, 197.2, 151.3, 90.6, 73.1, 61.5, 50.6, 44.2, 26.9]
+    s8_f = [356.9, 288.1, 254.6, 199.4, 123.9, 97.9, 73.1, 63.5, 52.1, 19.9]
 
     x = np.arange(len(labels_f))
-    w = 0.255
+    w = 0.26
     b1 = ax1.bar(x - w, s1_f, width=w, color=t["s1"], label="1 stream", zorder=3, edgecolor="none")
     b4 = ax1.bar(x,     s4_f, width=w, color=t["s4"], label="4 streams", zorder=3, edgecolor="none")
     b8 = ax1.bar(x + w, s8_f, width=w, color=t["s8"], label="8 streams", zorder=3, edgecolor="none")
 
     style_ax(ax1, t, "y")
     ax1.set_xticks(x)
-    ax1.set_xticklabels(labels_f, fontsize=9.1, fontweight="medium")
+    ax1.set_xticklabels(labels_f, fontsize=8.6, fontweight="medium")
     ax1.set_ylabel("Aggregate Decode Throughput (tok/s)", fontsize=10, fontweight="semibold", labelpad=8)
-    ax1.set_ylim(0, 336)
+    ax1.set_ylim(0, 404)
     ax1.set_title("MoE Models (Speculative Drafted)", fontsize=10.5, fontweight="semibold", pad=10, color=t["fg"])
 
     for bars in (b1, b4, b8):
         for bar in bars:
             h = bar.get_height()
             ax1.text(
-                bar.get_x() + bar.get_width() / 2, h + 3.2,
+                bar.get_x() + bar.get_width() / 2, h + 4.0,
                 f"{h:.1f}", ha="center", va="bottom",
-                fontsize=7.5, fontweight="semibold", color=t["fg"],
+                fontsize=7.0, fontweight="semibold", color=t["fg"],
             )
 
     # Compact helper (osmos1.7b plain decode_bench.py)
@@ -191,9 +197,9 @@ def make_multi_stream(mode):
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance) · decode_bench.py (2K prompt / 128 decode, 0 hash diffs; MiniCPM5: v0.25.2, Qwen3.8: v0.26.1, Qwen4-Q4 & Qwen4-FP8: v0.27.1)  ·  "
-        "*Qwen3.8 @ 512K S=4 reaches 84.1 tok/s; Ink2-Small peaks at S=4 due to SSD streaming",
-        ha="center", va="bottom", fontsize=7.6, color=t["muted"],
+        "AMD Strix Halo 128 GB (performance) · decode_bench.py (2K prompt / 128 decode, 0 hash diffs; MiniCPM5: v0.25.2, Qwen4-FP8: v0.27.1, Qwen4-GSQ/Q4, Qwen3.8 & DS-GSQ: v0.28.1)  ·  "
+        "*Qwen3.8 @ 512K S=4 reaches 103.3 tok/s; Ink2-Small peaks at S=4",
+        ha="center", va="bottom", fontsize=7.5, color=t["muted"],
     )
 
     fig.subplots_adjust(left=0.065, right=0.985, top=0.78, bottom=0.145)
@@ -208,16 +214,17 @@ def make_depth_scaling(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    # Uniform v0.22.0 / v0.25.2 (MiniCPM5) / v0.26.1 (Qwen4-Q4, Qwen4-FP8 & Qwen3.8) depth sweep
+    # Uniform v0.22.0 / v0.25.2 (MiniCPM5) / v0.26.1 (Qwen4-FP8) / v0.28.1 (Qwen4-GSQ, Qwen4-Q4 & Qwen3.8 32K-128K) depth sweep
     d_base = [4, 16, 32, 64, 128]  # K tokens
 
     pp_v22 = {
         "osmos1.7b":  ([4, 16, 32, 64, 128, 250], [6962.4, 4719.2, 4426.6, 4268.5, 4138.6, 3983.8]),
         "MiniCPM5":   (d_base, [4168.4, 3262.9, 2480.4, 1652.9, 978.5]),
-        "Qwen4-Q4":   (d_base, [2011.4, 1993.2, 1973.8, 1926.5, 1848.7]),
+        "Qwen4-Q4":   (d_base, [2018.5, 1993.8, 1973.5, 1934.5, 1859.6]),
         "Qwen4-FP8":  (d_base, [1962.1, 1956.0, 1938.2, 1901.3, 1825.7]),
+        "Qwen4-GSQ":  (d_base, [1920.8, 1904.1, 1876.4, 1846.0, 1778.4]),
         "Ink2-Mini":  (d_base, [1390.2, 1350.7, 1299.1, 1203.3, 1034.3]),
-        "Qwen3.8":    (d_base, [1153.3, 1144.9, 1079.1, 1122.8, 1068.9]),
+        "Qwen3.8":    (d_base, [1153.3, 1144.9, 1140.1, 1133.3, 1091.1]),
         "Hy4-flash":  (d_base, [411.3,  517.9,  537.8,  545.0,  538.1]),
         "DeepSeek":   (d_base, [166.2,  372.0,  467.7,  536.3,  539.4]),
         "Ink2-Small": (d_base, [352.4,  353.2,  336.6,  312.0,  288.4]),
@@ -226,10 +233,11 @@ def make_depth_scaling(mode):
     # Measured full-prompt 0->D endpoints (256K-1M at performance)
     pp_ext = {
         "MiniCPM5":   ([128, 256],      [978.5,  534.5]),
-        "Qwen4-Q4":   ([128, 256],      [1848.7, 1698.3]),
+        "Qwen4-Q4":   ([128, 256],      [1859.6, 1702.3]),
         "Qwen4-FP8":  ([128, 256],      [1825.7, 1688.4]),
+        "Qwen4-GSQ":  ([128, 256],      [1778.4, 1641.7]),
         "Ink2-Mini":  ([128, 256, 512], [1034.3, 776.1, 522.9]),
-        "Qwen3.8":    ([128, 508],      [1068.9, 639.4]),
+        "Qwen3.8":    ([128, 508],      [1091.1, 639.4]),
         "Hy4-flash":  ([128, 1014],     [538.1,  406.6]),
         "DeepSeek":   ([128, 1013],     [539.4,  285.4]),
         "Ink2-Small": ([128, 256],      [288.4,  235.8]),
@@ -239,9 +247,10 @@ def make_depth_scaling(mode):
     dec_v22 = {
         "osmos1.7b":  ([4, 16, 32, 64, 128, 250], [97.90, 90.53, 89.85, 89.02, 86.01, 83.11]),
         "MiniCPM5":   (d_base, [65.34, 60.89, 56.31, 47.59, 37.14]),
-        "Qwen4-Q4":   (d_base, [47.45, 46.46, 45.81, 44.48, 42.11]),
+        "Qwen4-GSQ":  (d_base, [54.85, 52.76, 52.58, 49.96, 47.44]),
+        "Qwen4-Q4":   (d_base, [47.07, 45.81, 45.30, 43.89, 41.76]),
         "Qwen4-FP8":  (d_base, [29.65, 29.25, 28.87, 28.31, 27.57]),
-        "Qwen3.8":    (d_base, [30.91, 30.34, 30.01, 28.80, 26.66]),
+        "Qwen3.8":    (d_base, [30.91, 30.34, 30.01, 29.17, 27.56]),
         "Ink2-Mini":  (d_base, [28.76, 27.56, 26.25, 23.73, 19.89]),
         "Ink2-Small": (d_base, [22.64, 22.06, 21.15, 19.67, 17.23]),
         "DeepSeek":   (d_base, [20.25, 19.96, 19.83, 19.66, 19.52]),
@@ -249,11 +258,12 @@ def make_depth_scaling(mode):
     }
     dec_ext = {
         "MiniCPM5":   ([128, 256], [37.14, 25.92]),
-        "Qwen4-Q4":   ([128, 256], [42.11, 38.27]),
+        "Qwen4-GSQ":  ([128, 256], [47.44, 42.58]),
+        "Qwen4-Q4":   ([128, 256], [41.76, 37.81]),
         "Qwen4-FP8":  ([128, 256], [27.57, 26.02]),
     }
 
-    fig = plt.figure(figsize=(14.4, 5.95), dpi=200)
+    fig = plt.figure(figsize=(14.6, 6.0), dpi=200)
     outer = gridspec.GridSpec(1, 2, width_ratios=[1.10, 1.0], wspace=0.20)
 
     # Left panel: Prompt Processing (4K -> 1M, log y)
@@ -262,9 +272,9 @@ def make_depth_scaling(mode):
     ax_pp.set_xscale("log", base=2)
     ax_pp.set_yscale("log")
 
-    order = ["osmos1.7b", "MiniCPM5", "Qwen4-Q4", "Qwen4-FP8", "Ink2-Mini", "Qwen3.8", "Hy4-flash", "DeepSeek", "Ink2-Small"]
+    order = ["osmos1.7b", "MiniCPM5", "Qwen4-GSQ", "Qwen4-Q4", "Qwen4-FP8", "Ink2-Mini", "Qwen3.8", "Hy4-flash", "DeepSeek", "Ink2-Small"]
     markers = {
-        "osmos1.7b": "o", "MiniCPM5": "X", "Qwen4-Q4": "*", "Qwen4-FP8": "d", "Ink2-Mini": "s",
+        "osmos1.7b": "o", "MiniCPM5": "X", "Qwen4-GSQ": "p", "Qwen4-Q4": "*", "Qwen4-FP8": "d", "Ink2-Mini": "s",
         "Qwen3.8": "^", "Hy4-flash": "D", "DeepSeek": "v", "Ink2-Small": "P",
     }
 
@@ -274,7 +284,7 @@ def make_depth_scaling(mode):
         xs, ys = pp_v22[name]
         ln, = ax_pp.plot(
             xs, ys, color=col, linewidth=2.2, marker=markers[name], markersize=5.8,
-            label=name, zorder=5 if name == "Qwen4-FP8" else 4,
+            label=name, zorder=5 if name in ("Qwen4-FP8", "Qwen4-GSQ") else 4,
         )
         handles.append(ln)
         if name in pp_ext:
@@ -285,15 +295,16 @@ def make_depth_scaling(mode):
             ax_pp.plot(
                 ex[1:], ey[1:], color=col, linestyle="none",
                 marker=markers[name], markersize=5.8,
-                markerfacecolor=t["panel"], markeredgewidth=1.7, zorder=5 if name == "Qwen4-FP8" else 4,
+                markerfacecolor=t["panel"], markeredgewidth=1.7, zorder=5 if name in ("Qwen4-FP8", "Qwen4-GSQ") else 4,
             )
 
     # End-of-line value tags on left panel (hand-tuned offsets for zero collisions)
     pp_tags = {
         "osmos1.7b":  (250,  3983.8, "3,984",       (6, 2)),
         "MiniCPM5":   (256,  534.5,  "535",         (7, 4)),
-        "Qwen4-Q4":   (256,  1698.3, "1,698 (Q4)",  (7, 6)),
-        "Qwen4-FP8":  (256,  1688.4, "1,688 (FP8)", (7, -7)),
+        "Qwen4-Q4":   (256,  1702.3, "1,702 (Q4)",  (7, 11)),
+        "Qwen4-FP8":  (256,  1688.4, "1,688 (FP8)", (7, 0)),
+        "Qwen4-GSQ":  (256,  1641.7, "1,642 (GSQ)", (7, -11)),
         "Ink2-Mini":  (512,  522.9,  "523",         (6, -2)),
         "Qwen3.8":    (508,  639.4,  "639",         (6, 2)),
         "Hy4-flash":  (1014, 406.6,  "407",         (6, 0)),
@@ -361,11 +372,19 @@ def make_depth_scaling(mode):
         fontsize=7.8, fontweight="semibold", color=t["models"]["MiniCPM5"], ha="center",
     )
     ax_dec.annotate(
-        "47.5", xy=(4, 47.45), xytext=(0, 7), textcoords="offset points",
+        "54.9", xy=(4, 54.85), xytext=(-2, 6), textcoords="offset points",
+        fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen4-GSQ"], ha="center",
+    )
+    ax_dec.annotate(
+        "42.6 @ 256K", xy=(256, 42.58), xytext=(6, 4), textcoords="offset points",
+        fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-GSQ"], va="center",
+    )
+    ax_dec.annotate(
+        "47.1", xy=(4, 47.07), xytext=(0, -12), textcoords="offset points",
         fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen4-Q4"], ha="center",
     )
     ax_dec.annotate(
-        "38.3 @ 256K", xy=(256, 38.27), xytext=(6, 1), textcoords="offset points",
+        "37.8 @ 256K", xy=(256, 37.81), xytext=(6, -3), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-Q4"], va="center",
     )
     ax_dec.annotate(
@@ -381,7 +400,7 @@ def make_depth_scaling(mode):
         fontsize=8.0, fontweight="semibold", color=t["models"]["MiniCPM5"], va="center",
     )
     ax_dec.annotate(
-        "26.7 (−14%)", xy=(128, 26.66), xytext=(-10, 12), textcoords="offset points",
+        "27.6 (−11%)", xy=(128, 27.56), xytext=(-10, 12), textcoords="offset points",
         fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen3.8"], ha="right", va="bottom",
     )
     # Evenly spaced callouts for the 4 closely-clustered 128K endpoints
@@ -419,14 +438,14 @@ def make_depth_scaling(mode):
     fig.legend(
         handles=handles, labels=order,
         loc="upper center", bbox_to_anchor=(0.5, 0.918),
-        ncol=9, frameon=False, fontsize=8.4, handlelength=1.45, columnspacing=0.85,
+        ncol=10, frameon=False, fontsize=8.0, handlelength=1.4, columnspacing=0.75,
     )
     fig.text(
         0.5, 0.014,
-        "Solid lines: uniform sweep (4K–128K; 250K for osmos1.7b, shipped KV/budget; v0.22.0 / MiniCPM5 v0.25.2 / Qwen4-Q4, Qwen4-FP8 & Qwen3.8 v0.26.1)  ·  "
-        "Dashed extensions: measured 256K–1M endpoints\n"
+        "Solid lines: uniform sweep (4K–128K; 250K for osmos1.7b, shipped KV/budget; v0.22.0 / MiniCPM5 v0.25.2 / Qwen4-FP8 v0.26.1 / Qwen4-GSQ, Qwen4-Q4 & Qwen3.8 v0.28.1)  ·  "
+        "Dashed: 256K–1M endpoints\n"
         "Plain decode isolates per-architecture KV scaling without draft acceptance variance (see table below for drafted decode)",
-        ha="center", va="bottom", fontsize=7.8, color=t["muted"], linespacing=1.4,
+        ha="center", va="bottom", fontsize=7.6, color=t["muted"], linespacing=1.4,
     )
 
     fig.subplots_adjust(left=0.058, right=0.985, top=0.795, bottom=0.17)
@@ -441,16 +460,18 @@ def make_session_speed(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    fig, ax = plt.subplots(figsize=(11.4, 5.15), dpi=200)
+    fig, ax = plt.subplots(figsize=(11.8, 5.75), dpi=200)
     style_ax(ax, t, "x")
 
     rows = [
-        ("Qwen4-Q4 (35B)",   "Qwen4-Q4",  120.8, "120.8 tok/s  ·  1M · T=1.0 (126.6 greedy) · inline MTP"),
+        ("Qwen4-GSQ (35B)",  "Qwen4-GSQ", 132.9, "132.9 tok/s  ·  1M · T=1.0 (148.8 greedy) · inline MTP"),
+        ("Qwen4-Q4 (35B)",   "Qwen4-Q4",  124.0, "124.0 tok/s  ·  1M · T=1.0 (129.3 greedy) · inline MTP"),
         ("osmos1.7b (1.7B)", "osmos1.7b",  91.9, "91.9 tok/s   ·  256K · plain (LSA)"),
         ("Ink2-Mini (26B)",  "Ink2-Mini",  81.1, "81.1 tok/s   ·  1M · T=1.0 · q8 KV · drafted"),
         ("Qwen4-FP8 (35B)",  "Qwen4-FP8",  77.6, "77.6 tok/s   ·  1M · lossless FP8 (82.8 greedy) · inline MTP"),
         ("MiniCPM5 (15B)",   "MiniCPM5",   74.3, "74.3 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
-        ("Qwen3.8 (177B)",   "Qwen3.8",    69.6, "69.6 tok/s   ·  512K · 100% resident · MTP"),
+        ("Qwen3.8 (177B)",   "Qwen3.8",    72.3, "72.3 tok/s   ·  512K · 100% resident · MTP"),
+        ("DS-GSQ (Coder)",   "DS-GSQ",     49.8, "49.8 tok/s   ·  1M · 192e all-resident (53.6 greedy) · DSpark"),
         ("DeepSeek (768B)",  "DeepSeek",   42.8, "42.8 tok/s   ·  1M · greedy (41.5 sampled) · DSpark"),
         ("Hy4-flash (220B)", "Hy4-flash",  35.7, "35.7 tok/s   ·  1M · DFly2 drafter"),
         ("Ink2-Small (512K)","Ink2-Small", 33.1, "33.1 tok/s   ·  512K · T=1.0 · q8 KV · drafted"),
@@ -464,8 +485,8 @@ def make_session_speed(mode):
     bars = ax.barh(y, speeds, height=0.62, color=colors, zorder=3, edgecolor="none")
 
     ax.set_yticks(y)
-    ax.set_yticklabels(packs, fontsize=9.6, fontweight="semibold")
-    ax.set_xlim(0, 224)
+    ax.set_yticklabels(packs, fontsize=9.4, fontweight="semibold")
+    ax.set_xlim(0, 248)
     ax.set_xlabel("Median Decode Speed (tok/s)", fontsize=10, fontweight="semibold", labelpad=7)
     ax.set_title(
         "Single-Stream Coding Session Decode Speed (osmos-api Replay)",
@@ -475,14 +496,14 @@ def make_session_speed(mode):
     for bar, note in zip(bars, notes):
         w = bar.get_width()
         ax.text(
-            w + 2.0, bar.get_y() + bar.get_height() / 2,
-            note, va="center", ha="left", fontsize=8.6, fontweight="medium", color=t["fg"],
+            w + 2.2, bar.get_y() + bar.get_height() / 2,
+            note, va="center", ha="left", fontsize=8.4, fontweight="medium", color=t["fg"],
         )
 
     fig.text(
         0.5, 0.018,
-        "tools/serve/session_bench.py --fast · real multi-turn rig coding session · MiniCPM5 v0.25.2 · Qwen3.8 v0.26.1 · Qwen4-Q4 & Qwen4-FP8 v0.27.1 · 100% drafted == plain bit-exact, 0 loops",
-        ha="center", va="bottom", fontsize=7.9, color=t["muted"],
+        "tools/serve/session_bench.py --fast · real multi-turn rig coding session · MiniCPM5 v0.25.2 · Qwen4-FP8 v0.27.1 · Qwen4-GSQ/Q4, Qwen3.8 & DS-GSQ v0.28.1 · 100% drafted == plain bit-exact, 0 loops",
+        ha="center", va="bottom", fontsize=7.6, color=t["muted"],
     )
 
     fig.subplots_adjust(left=0.17, right=0.978, top=0.88, bottom=0.17)

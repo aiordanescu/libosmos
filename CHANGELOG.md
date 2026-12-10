@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.28.1]: Qwen4 FP8 `--liberated` overlay, GSQ-RCO packs (DeepSeek Coder & Qwen4 `IQ3_S`), and 0-ULP MoE kernel optimizations
+
+Includes [@BillyOutlast](https://github.com/BillyOutlast)'s PR [#99](https://github.com/mrsirg97-rgb/libosmos/pull/99) (`gsq-rco-coder` & `gsq-rco-coder-uncensored`, wired onto the shared DeepSeek MXFP8 Engram and `rig.effort = "low"`) and [@aiordanescu](https://github.com/aiordanescu)'s PR [#119](https://github.com/mrsirg97-rgb/libosmos/pull/119) (`IQ3_S` quant support & `qwen4-35b-a3b-gsq-iq3xxs`), alongside the Qwen4-35B-A3B-FP8 `kl2` liberation overlay (`--liberated`) and 0-ULP bit-exact GPU MoE optimizations across `Q4_K`/`IQ3_S`/`IQ3_XXS`/`IQ2_*`/`IQ1_*`.
+
+### Qwen4-35B-A3B-FP8 `kl2` liberation overlay & `--liberated` flag
+
+- Added `mrsirg97-rgb/Qwen4-35B-A3B-FP8-liberated-kl2` (`Qwen4-35B-A3B-FP8-liberated-kl2-overlay.gguf`, 1.61 GiB BF16 dense-tensor overlay) as an opt-in `--liberated` / `--abliterated` overlay on `qwen4-35b-a3b-fp8` — leaves the 39.8 GB stock shard untouched and composes cleanly with `--vision` (`osmos-api` live smoke: `0.35 s` cold / `0.09 s` repeat cached) at stock FP8 decode speed.
+
+### DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder packs (PR [#99](https://github.com/mrsirg97-rgb/libosmos/pull/99))
+
+- Added `gsq-rco-coder` (ISTA-DASLab) and `gsq-rco-coder-uncensored` (Abiray Uncensored): 72.1 GB 192-expert all-resident backbones at 1M context with `dspark-iq2xs` drafting and optional `--npu`.
+- Re-wired both packs onto the shared 203 GB MXFP8 Engram (`engram`, `[6, 6]` stamp) used by every other DeepSeek pack (zero duplicate Engram download) and set `rig.effort = "low"` (budget 50) to match the model card.
+- Strix Halo (`v0.28.1`, `0` hash diffs vs `v0.28.0`): `decode_bench` plain **19.6 / 35.1 / 52.5 / 70.3**, drafted **31.1 / 48.2 / 61.5 / 73.1 tok/s**; depth sweep (`4K–128K`) plain decode **21.2 → 20.4 tok/s**; `session_bench --fast` **49.8** sampled / **53.6** greedy tok/s (`8/8` bit-exact); `agent_bench` `4×8` **299.4 s** wall (**−34%** vs `osmos-evo-1017`); `throughput_bench` drafted **45.1 / 48.6 / 45.7 / 49.0 tok/s** (**338.4 s** `S=8` wall).
+
+### `IQ3_S` (`ggml` 21) & `qwen4-35b-a3b-gsq-iq3xxs` (PR [#119](https://github.com/mrsirg97-rgb/libosmos/pull/119))
+
+- Added full `IQ3_S` (`ggml` 21) support across every path `IQ3_XXS` has: 512-entry grid (`tools/gen_grids.py`), decode, f16 decode and runs, `mv`, `mm`, GPU int8, and AVX-512 CPU int8 lanes.
+- Added `qwen4-35b-a3b-gsq-iq3xxs` (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`, rev `5ad37d06`, 15.5 GB `IQ3_S`/`IQ2_*`/`IQ1_M` mix with `Q4_K` `2026-12-07` inline MTP + 41.0 GB SSD-streamed BF16 Engram, re-pinned `qwen4-35b-engram-bf16`), wired with `--vision` (`qwen4-35b-mmproj-bf16`, verified live: `0.32 s` cold / `0.04 s` repeat cached) and measured `gpu_gib: 22` (`31.6 GiB` full resident @ 1M ctx, `76.9 GiB` free).
+- Strix Halo (`v0.28.1`, `0` hash diffs vs PR #119 baseline):
+  - `decode_bench` (`S=1/2/4/8`, `32K`): plain **54.4 / 96.8 / 163.5 / 240.2**, drafted **140.3 / 174.0 / 269.2 / 356.9 tok/s** (`93.1–100.0%` acc).
+  - Depth sweep (`4K → 256K` @ 1M): prefill **1,921 → 1,642 tok/s**, plain decode **54.9 → 42.6 tok/s**.
+  - `session_bench --fast` (`8/8` bit-exact): **132.9** drafted / **55.0** plain tok/s sampled (`14.0 s` wall, `25.8 GiB`), **148.8** tok/s (`11.4 s`) greedy.
+  - `agent_bench` (`4×8`, `32/32` bit-exact): **100.2 s** drafted / **126.0 s** plain (fastest 35B+ MoE pack).
+  - `throughput_bench` (`S=1/2/4/8`, `32/32` bit-exact): drafted **152.6 / 169.3 / 187.2 / 207.7 tok/s** (**91.6 s** `S=8` wall), plain **55.4 / 86.2 / 124.7 / 145.6**.
+
+### 0-ULP bit-exact GPU MoE kernel optimizations & test hygiene
+
+- **Fused `L=16` `q8_experts` (`kernels/q8.h`, `q8.hip`, `q8_experts.hip`):** extended single-launch fused `gate+up+SwiGLU+LDS-round` and single-launch multi-count `down` (`kFused16`) from `Q8_0` alone to `Q4_K`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XXS`, `IQ2_XS`, and `IQ1_M` (collapsing up to 11 per-layer MoE decode launches and the `e->h` DRAM round-trip + `q8_round` kernel down to 2 launches on Qwen4 and Qwen3.8), plus hoisted shared `qsum`.
+- **Branchless `signed4` & vectorized f16 decode (`kernels/q8.h`, `quant.h`, `mm.h`):** carry-free `__umul24` + `osmos_perm` sign expansion and coalesced 32-bit loads across `IQ3_*`/`IQ2_*`/`IQ1_*`; `grid_h_abs` fused FMA path; wide `decode_hn` + `kRuns` for `IQ3_S`, `IQ2_S`, `IQ2_XXS`, and `IQ2_XS`.
+- **Measured speedups on existing packs (`0` hash diffs vs `v0.28.0` across every stream, mode, and turn):**
+  - `qwen4-35b-a3b-gsq-iq3xxs` (vs PR #119 baseline): `decode_bench` plain `S=4/8` **+6.6–6.9%**, drafted **+3.8–7.4%**.
+  - `qwen4-35b-a3b-q4`: `decode_bench` plain **47.4 / 81.4 / 131.2 / 197.2** (`+1.9–3.2%`), drafted `S=4` `208.8 →` **218.7 tok/s (+4.7%)**; `session_bench` **124.0** sampled / **129.3** greedy (`+2.1–2.6%`); `throughput_bench` drafted **153.4 / 167.2 / 176.5 / 185.4** (`S=2/8` **+4.0–4.6%**), plain up across every stream count.
+  - `qwen38-ud-iq3_xxs`: `decode_bench` (`qwen-prompts`) drafted **40.4 / 74.0 / 90.6 / 123.9** (`S=1` **+6.6%**, `S=8` **+2.7%**), `512K S=4` (`osmos-prompts`) **78.9** plain / **103.3** drafted (**+22.8%**); `session_bench` `69.6 →` **72.3 tok/s (+3.9%)**; `agent_bench` `186.4 →` **184.3 s**; `throughput_bench` drafted **68.9 / 76.1 / 76.6 / 82.5** (`164.0 s` `S=8` wall, **−8.3%**), plain **30.9 / 40.7 / 47.3 / 64.6** (**+13.9–19.4%** at `S=2/4/8`).
+  - `gsq-rco-coder` & `osmos-evo-1017`: `S=8` plain **+2.2–2.8%** vs `v0.28.0`; `osmos-evo-1017` `session_bench` verified **8/8 exact** against `v0.18.0`'s `session-180` baseline.
+- **Test hygiene (`tests/api/test_api.py`, `tests/gpu/`):** guarded the 8 shard-dependent `Served` subclasses for clean shard-less CI execution; expanded `test_decode_run_gpu` and `test_q8_experts_gpu` for `IQ3_S`/`IQ2_*` and fused `L=16` bit-exactness.
+
 ## [0.28.0]: native GPU vision — generic vision contract, Qwen3-VL GPU encoder, and ViT/serving optimizations
 
 Built on [@aiordanescu](https://github.com/aiordanescu)'s PR [#115](https://github.com/mrsirg97-rgb/libosmos/pull/115) (generic vision contract + `q4x` IMRoPE/QSA/image-row injection + `osmos-serve`/`osmos-api` `image_url`) and PR [#114](https://github.com/mrsirg97-rgb/libosmos/pull/114) (native HIP Qwen3-VL GPU vision encoder, `osmos-serve --vision`, installer `--vision` + pinned BF16 projectors) for [#112](https://github.com/mrsirg97-rgb/libosmos/issues/112), plus correctness/memory-safety hardening and 0-ULP bit-exact GPU/CPU/serving optimizations on top. The image-input design follows kva19's from Talus ([nsbradley88/talus-public#7](https://github.com/nsbradley88/talus-public/pull/7)); llama.cpp's `mtmd` and Hugging Face `transformers` are test oracles, not runtime dependencies. Text-only steps are untouched: a step without image spans runs the family's existing path with **0 hash diffs** vs `v0.27.1`.

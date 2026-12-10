@@ -9700,33 +9700,73 @@ cap) and matches `mm_tokens_x16` + `vit_residual`/`vit_bias_act` bit-for-bit in 
 ### DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder (gsq-rco-coder, gsq-rco-coder-uncensored)
 
 Two installer packs for the DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder backbone at native **1M**
-(`1,048,576`) context: `gsq-rco-coder` (ISTA-DASLab) and `gsq-rco-coder-uncensored` (Abiray Uncensored,
-sharing the same IQ4_NL Engram).
+(`1,048,576`) context (PR #99 by [@BillyOutlast](https://github.com/BillyOutlast), wired onto the shared
+DeepSeek MXFP8 Engram and `rig.effort = "low"` for `v0.28.1`): `gsq-rco-coder` (ISTA-DASLab) and
+`gsq-rco-coder-uncensored` (Abiray Uncensored).
 
 **geometry: 192 routed experts, all resident, `picks: null`.**
 - 192 routed experts with 6 active per token, `round_tokens = (192 - 1) / 6 = 31`.
 - the 72.1 GB backbone (5 shards) fits all-resident inside the ~113 GiB TTM budget, so both pack
   manifests carry `picks: null` and omit ISTA keys.
 
-**shared Engram (`engram-iq4_nl`, stamp `[6, 6]`).**
-- one 110,595,290,816-byte (~110.6 GB) Engram file serves both packs;
-  `per_layer_token_embd.weight` is stored `IQ4_NL`.
-- `gsq-rco-coder-uncensored` reuses the Engram via a zero-copy symlink to shard 6 instead of a second
-  download; Engram-sized (>50 GB) downloads go through the resumable-HTTPS path.
+**shared Engram (`engram`, MXFP8, stamp `[6, 6]`).**
+- both packs share the same 203 GB MXFP8 Engram (`engram`) already used by every other DeepSeek pack
+  (replacing PR #99's standalone 110.6 GB `engram-iq4_nl` download so existing DeepSeek installs fetch zero
+  extra Engram bytes and keep full MXFP8 Engram precision; stamped `[6, 6]` for the 6-shard layout).
+- `rig.effort` is set to `"low"` (budget 50), matching the model card's recommendation.
 
-**quant mix: 1,043 tensors, zero engine/kernel changes.**
+**quant mix: 1,043 tensors.**
 - the verified mix across all 1,043 tensors is `F32` / `Q8_0` / `Q5_K` / `IQ2_XXS` / `IQ2_XS` / `IQ1_M` /
-  `BF16` / `IQ4_NL`, decoded on existing paths with zero engine/kernel changes.
+  `BF16` / `MXFP8` (shared Engram), benefiting from `v0.28.1`'s vectorized `IQ2_*`/`IQ1_M` decode & `L=16`
+  multi-count `down`.
 
-**Strix Halo 128 GB runtime measurements (Phase B, LXC 106 `kyojin`, ROCm 7.13 `gfx1151`, `ttm.pages_limit=28672000` / 109.375 GiB, no `/sys/firmware/acpi/platform_profile`):**
-- **minimum streamed-start (`gpu_gib: 23`):** `21.37 GiB` at `0.00 GiB` expert budget (`93.25 GiB` left free) + `0.87 GiB` 1M KV pool (`2,048` pages) = `22.24 GiB`; full auto-sized residency `77.59 GiB` (`42.01 GiB` left free).
-- **`osmos-api` smoke (`temperature=0`, `max_tokens=256`, prompt `41` tok):**
-  - `gsq-rco-coder`: ready in `29 s`, `25.7 tok/s` (`145` tok, coherent C Fibonacci).
-  - `gsq-rco-coder-uncensored`: ready in `24 s`, `44.2 tok/s` (`256` tok, coherent C Fibonacci reasoning).
-- **`decode_bench.py` (`--prompt-len 512 --decode 64 --streams 1,4 --modes plain,drafted`, `calib16k.txt` from `DESIGN.md`, `0` hash diffs across all streams and modes):**
-  - `gsq-rco-coder`: plain `20.6` (`S=1`) / `49.9` (`S=4`, `2.43x`) tok/s; drafted (`dspark-iq2xs`) `29.6` (`S=1`, `36/84` = `42.9%` acc) / `54.4` (`S=4`, `1.83x`, `98/118` = `83.1%` acc) tok/s.
-  - `gsq-rco-coder-uncensored`: plain `20.7` (`S=1`) / `50.3` (`S=4`, `2.43x`) tok/s; drafted (`dspark-iq2xs`) `31.1` (`S=1`, `35/74` = `47.3%` acc) / `54.8` (`S=4`, `1.77x`, `101/129` = `78.3%` acc) tok/s.
-  - `dspark-iq2xs` improves both single-stream (`+44%` to `+50%`) and 4-stream decode on 192 experts, so `"drafter": ["drafter-bin", "drafter-json"]` is retained on both packs.
-- **exact commands:**
-  - `./bin/osmos-api --config /root/Models/osmos/gsq-rco-coder/osmos.json --port 8091` (and `gsq-rco-coder-uncensored`)
-  - `python3 tools/serve/decode_bench.py --model <pack>/<first-shard>.gguf --dspark <pack>/dspark --prompts /root/bench/osmos-prompts --streams 1,4 --modes plain,drafted --prompt-len 512 --decode 64`
+**Strix Halo 128 GB runtime measurements (PR #99 initial bring-up, ROCm 7.13 `gfx1151`, `gpu_gib: 23`):**
+- **minimum streamed-start (`gpu_gib: 23`):** `21.37 GiB` at `0.00 GiB` expert budget (`93.25 GiB` left free) + `0.87 GiB` 1M KV pool (`2,048` pages) = `22.24 GiB`; full auto-sized residency `76.5–77.6 GiB` (`33–42 GiB` left free).
+- `dspark-iq2xs` improves single-stream and multi-stream decode on 192 experts, so `"drafter": ["drafter-bin", "drafter-json"]` is retained on both packs. See `v0.28.1` below for the full Strix Halo benchmark suite (`decode_bench`, `4K–128K` depth sweep, `session_bench`, `agent_bench`, `throughput_bench`) with the shared MXFP8 Engram.
+
+### 0.28.1: Qwen4 FP8 `--liberated` (`kl2`) overlay, GSQ-RCO packs (DeepSeek + Qwen4 `IQ3_S`), and 0-ULP MoE kernel optimizations (2026-12-10)
+
+Combines three new pack/quant additions with a 0-ULP bit-exact GPU MoE optimization pass benefiting both the new GSQ-RCO packs and existing Qwen4 Q4 / Qwen3.8 / DeepSeek packs:
+
+1. **Qwen4-35B-A3B-FP8 `kl2` liberation overlay & `--liberated` flag:**
+   - Adds `mrsirg97-rgb/Qwen4-35B-A3B-FP8-liberated-kl2` (`Qwen4-35B-A3B-FP8-liberated-kl2-overlay.gguf`, 1.61 GiB BF16 dense-tensor overlay) as an opt-in `--liberated` / `--abliterated` overlay on `qwen4-35b-a3b-fp8` without modifying the 39.8 GB stock shard.
+   - Composes cleanly with `--vision` (`128×128` PNG via `osmos-api`: `0.35 s` cold / `0.09 s` repeat cached, `101/102` prefix reuse, bit-exact) and matches stock FP8 speed (`decode_bench` `29.6 / 85.7` plain, `78.3 / 159.2` drafted).
+2. **DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder (`gsq-rco-coder`, `gsq-rco-coder-uncensored`, PR #99):**
+   - Cherry-picked from [@BillyOutlast](https://github.com/BillyOutlast)'s PR #99, re-wired onto the shared 203 GB MXFP8 Engram (`engram`, `[6, 6]` stamp) and `rig.effort = "low"` (budget 50).
+3. **`IQ3_S` (`ggml` 21) & `qwen4-35b-a3b-gsq-iq3xxs` (PR #119 by [@aiordanescu](https://github.com/aiordanescu)):**
+   - Full `IQ3_S` grid (`512` entries via `tools/gen_grids.py`) and decode, f16 decode/runs, `mv`, `mm`, GPU int8, and AVX-512 CPU int8 lanes matching `IQ3_XXS` coverage.
+   - Adds `qwen4-35b-a3b-gsq-iq3xxs` (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`, rev `5ad37d06`, 15.5 GB: `ffn_down_exps` = 30 `IQ3_S`, 4 `IQ3_XXS`, 4 `IQ2_S`, 1 `IQ2_XS`, 1 `IQ2_XXS`; `ffn_gate/up_exps` = 18 `IQ3_S`, 9 `IQ2_S`, 5 `IQ2_XXS`, 4 `IQ2_XS`, 3 `IQ3_XXS`, 1 `IQ1_M`; `blk.40.*` = `Q4_K` `2026-12-07` inline MTP) + re-pinned `qwen4-35b-engram-bf16` (41.0 GB SSD-streamed BF16 Engram).
+   - Wired `"mmproj": "qwen4-35b-mmproj-bf16"` (`--vision` verified live: `0.32 s` cold / `0.04 s` repeat cached, `101/102` prefix reuse) and measured `gpu_gib: 22` (`21.13 GiB` at `0.00 GiB` expert budget; `31.57 GiB` full resident @ 1M ctx leaving `76.87 GiB` free on 128 GB Strix Halo).
+4. **0-ULP bit-exact GPU MoE decode & prefill optimizations (`kernels/q8.h`, `q8.hip`, `q8_experts.hip`, `quant.h`, `mm.h`):**
+   - **Extended `L=16` fused `q8_experts` (`kFused16`):** extended single-launch fused `gate+up+SwiGLU+LDS-round` (`gate_up_fused_body_16`) and single-launch multi-count `down` (`down_group_kernel_16`) from `Q8_0` alone to `{kQ8_0, kQ4_K, kIQ3_S, kIQ3_XXS, kIQ2_S, kIQ2_XXS, kIQ2_XS, kIQ1_M}` — collapsing up to 11 per-layer MoE decode launches and the `e->h` DRAM round-trip + `q8_round` pass down to **2 launches** across Qwen4 (`D=2048`/`ff=512`, `L=16`) and Qwen3.8 (`D=2560`/`ff=640`, `L=16`), plus hoisted shared `qsum`.
+   - **Branchless `signed4` & wide loads (`kernels/q8.h`):** replaced `signed8`'s per-bit loop with carry-free `__umul24(s4, 0x00204081u) & 0x01010101u` + `osmos_perm(0u, 0x0000FF00u, b)` and coalesced 32-bit `ld32` loads across `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XXS`, `IQ2_XS`, `IQ1_M`, `IQ1_S`.
+   - **Vectorized f16 decode (`kernels/quant.h`, `kernels/mm.h`):** replaced `grid_h`'s `osmos_keep` barrier with `grid_h_abs` (`|db|` + sign XOR enabling fused `v_fma_mixlo_f16`/`v_fma_mixhi_f16`), batched wide loads in `decode_hn<kIQ3_S, N>`, and added `decode_hn` + `kRuns` for `kIQ2_S`, `kIQ2_XXS`, `kIQ2_XS`.
+   - **Reverted experiment:** enabling `GroupPlan::kGemm` for `kIQ2_XXS` / `kIQ2_XS` in `kernels/mm.hip` was flat/slightly slower on `ff=512` (`2K/4K/8K` prefill `1,991→1,984`, `1,981→1,982`, `1,965→1,958` tok/s) and reverted.
+   - **Microbench (`expert_bench`, `q8_group_tok` 16× 1536×1536 cold):** `IQ1_S` `56.8→52.2 µs` (**+8.8%**), `IQ2_XS` `65.5→62.7 µs` (**+4.5%**), `IQ3_XXS` `77.6→74.8 µs` (**+3.7%**), `IQ2_S` `70.1→68.4 µs` (**+2.5%**), `IQ3_S` `80.1→78.5 µs` (**+2.0%**, `206.6 GB/s`; F32 `mv` `106.9→95.8 µs`, **+11.6%**).
+
+**Full `v0.28.1` Strix Halo benchmarks (`gfx1151`, `performance`, 0 hash diffs vs `v0.28.0` / PR #119 across every stream, mode, and turn):**
+- **`qwen4-35b-a3b-gsq-iq3xxs` (`0` hash diffs vs PR #119 baseline; `decode_bench` +3.8–7.4% over PR #119's `54.0/153.2/227.4` plain, `135.1/250.6/340.0` drafted):**
+  - `decode_bench` (`2K/128`, `32K`, `osmos-prompts`): plain **54.4 / 96.8 / 163.5 / 240.2**, drafted **140.3 / 174.0 / 269.2 / 356.9 tok/s** (`93.1–100.0%` acc).
+  - Depth sweep (`4K..256K` @ 1M): prefill **1,920.8 / 1,904.1 / 1,876.4 / 1,846.0 / 1,778.4 / 1,641.7 tok/s**, plain decode **54.85 / 52.76 / 52.58 / 49.96 / 47.44 / 42.58 tok/s**.
+  - `session_bench --fast --plain` (`8/8` exact): sampled **132.9** / **55.0** plain tok/s (`14.0 s`, `25.8 GiB`); greedy **148.8** / **55.9** plain (`11.4 s`).
+  - `agent_bench` (`4×8`, `32/32` `drafted == plain`): **100.2 s** drafted / **126.0 s** plain (`p50/p95` TTFT `1.01 / 12.27 s`, turn done `7.53 / 20.20 s`).
+  - `throughput_bench` (`S=1/2/4/8`, `kv_tokens=65536`, `32/32` exact): drafted **152.6 / 169.3 / 187.2 / 207.7 tok/s** (**91.6 s** `S=8` wall, `86–90%` acc), plain **55.4 / 86.2 / 124.7 / 145.6**.
+- **`qwen4-35b-a3b-q4` (`0` hash diffs vs `v0.28.0`):**
+  - `decode_bench` (`2K/128`, `32K`, `osmos-prompts`): plain **47.4 / 81.4 / 131.2 / 197.2** (`+1.9–3.2%`), drafted **98.7 / 144.6 / 218.7 / 288.1 tok/s** (`S=4` **+4.7%** vs `v0.27.1`'s `208.8`).
+  - Depth sweep (`4K..256K` @ 1M): prefill **2,018.5 / 1,993.8 / 1,973.5 / 1,934.5 / 1,859.6 / 1,702.3**, plain decode **47.07 / 45.81 / 45.30 / 43.89 / 41.76 / 37.81**.
+  - `session_bench --fast --plain` (`8/8` exact): sampled **124.0** / **47.8** plain (`+2.6%`, `12.6 s`); greedy **129.3** / **48.5** plain (`+2.1%`, `12.1 s`).
+  - `agent_bench` (`4×8`, `32/32` `drafted == plain`): **101.1 s** drafted / **135.1 s** plain (`0.85 / 12.28 s` TTFT, `8.40 / 19.67 s` done).
+  - `throughput_bench` (`S=1/2/4/8`, `kv_tokens=65536`, `32/32` exact): drafted **153.4 / 167.2 / 176.5 / 185.4 tok/s** (`95.8 s` `S=8` wall, `S=2` **+4.6%**, `S=8` **+4.0%**), plain **48.1 / 73.9 / 104.9 / 127.7**.
+- **`qwen38-ud-iq3_xxs` (`0` hash diffs vs `v0.28.0` across `32K`, `512K`, and `qwen-prompts`):**
+  - `decode_bench` (`2K/128`, `32K`, `qwen-prompts`): plain **28.7 / 52.1 / 67.1 / 100.7**, drafted **40.4 / 74.0 / 90.6 / 123.9 tok/s** (`S=1` **+6.6%**, `S=8` **+2.7%**); `osmos-prompts` `32K` plain **30.2 / 46.0 / 76.0 / 110.6**, drafted **45.4 / 82.2 / 98.2 / 133.0**; `512K S=4` (`osmos-prompts`) **78.9** plain / **103.3** drafted (**+22.8%** over `84.1`).
+  - Depth sweep (`32K/64K/128K` @ 512K): prefill **1,140.1 / 1,133.3 / 1,091.1** (`+0.9–5.7%`), plain decode **29.52 / 29.17 / 27.56** (`128K` **+3.4%**).
+  - `session_bench --fast --plain` (`512K`, greedy, `8/8` exact): **72.3** drafted (**+3.9%** vs `69.6`) / **31.0** plain (`26.5 s`, `52.5 GiB`).
+  - `agent_bench` (`4×8`, `osmos-prompts`, `32/32`): **184.3 s** wall (`p50` TTFT `1.79 s` vs `2.10 s`).
+  - `throughput_bench` (`S=1/2/4/8`, `qwen-prompts`, `kv_tokens=65536`, `32/32` exact): drafted **68.9 / 76.1 / 76.6 / 82.5 tok/s** (`164.0 s` `S=8` wall, **−8.3%** vs `178.8 s`), plain **30.9 / 40.7 / 47.3 / 64.6** (`+13.9–19.4%` at `S=2/4/8`).
+- **`gsq-rco-coder` (shared MXFP8 Engram, `0` hash diffs vs `v0.28.0`):**
+  - `decode_bench` (`2K/128`, `32K`, `osmos-prompts`): plain **19.6 / 35.1 / 52.5 / 70.3** (`S=8` **+2.8%** vs `v0.28.0`'s `68.4`), drafted **31.1 / 48.2 / 61.5 / 73.1 tok/s**.
+  - Depth sweep (`4K..128K` @ 1M): prefill `256.0*` / **542.3 / 665.6 / 721.0 / 677.3**, plain decode **21.21 / 20.91 / 20.66 / 20.53 / 20.39**.
+  - `session_bench --fast --plain` (`8/8` exact): sampled **49.8** / **21.4** plain (`53.2 s`), greedy **53.6** / **21.5** plain (`47.9 s`).
+  - `agent_bench` (`4×8`, `32/32`): **299.4 s** wall (`4.09 / 39.78 s` TTFT, `29.85 / 65.98 s` done).
+  - `throughput_bench` (`S=1/2/4/8`, `kv_tokens=131072`, `32/32` exact): drafted **45.1 / 48.6 / 45.7 / 49.0 tok/s** (**338.4 s** `S=8` wall), plain **21.4 / 29.2 / 36.1 / 44.6**.
+- **`osmos-evo-1017` (non-regression):** `decode_bench` **0 hash diffs** vs `v0.28.0` (`S=8` plain `44.7 → 45.7 tok/s`, **+2.2%**); `session_bench --fast --plain` **8/8 exact** vs `session-180` (`v0.18.0`) and `drafted == plain`.
