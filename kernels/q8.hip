@@ -358,8 +358,8 @@ bool q8::group(uint32_t type, const void* const* w, const int32_t* cnt, const in
 
 bool q8::gate_up(uint32_t type, const GateUp& g, uint32_t max_cnt, bool exact, bool by_count, uint32_t max_entries,
                  hipStream_t s) {
-  const bool l16_fused = q8_experts_round_fused(type, type, g.cols, g.rows) &&
-                         (type == quant::kQ8_0 || g.act == kActLane);
+  const bool l16_fused =
+      q8_experts_round_fused(type, type, g.cols, g.rows, g.act == kActInk2 ? Q8_ACT_INK2 : Q8_ACT_LANE);
   const bool iq_fused = max_cnt <= 2 &&
                         (type == quant::kIQ1_M || type == quant::kIQ2_XXS || type == quant::kIQ2_XS) &&
                         LANE_Q8_LANES(g.cols) == 32 && g.act == kActLane;

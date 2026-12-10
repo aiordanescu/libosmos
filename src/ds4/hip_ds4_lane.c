@@ -94,7 +94,7 @@ static bool entries(Forward *f, int l, uint32_t picks, uint32_t a0, uint32_t z0,
   if (q8)
   {
     const bool fused = L->exp_gate->type == L->exp_up->type; /* x by token, the weight by pair: neither gathered */
-    const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, FF);
+    const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, FF, Q8_ACT_LANE);
     const Q8Experts e = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
                          .wg = d->w[0] + a0, .wu = d->w[1] + a0, .wd = d->w[2] + a0, .cnt = d->cnt + a0,
                          .xrow = d->xrow + a0, .xin = d->tok, .n = z0 - a0, .max_cnt = (uint32_t)t->cnt[z0 - 1],

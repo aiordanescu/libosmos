@@ -60,9 +60,10 @@ typedef struct Q8Experts
   float *y; /* down's rows: entry row r's at y + r * d */
 } Q8Experts;
 bool q8_experts(const Q8Experts *e, void *stream);
-/* whether q8_experts rounds the activations into hq / hqd in its gate / up kernel (h may be NULL): gate and up both
-   Q8_0, an input row of 16 lanes (d short of lane.h's LANE_Q8_LONG_COLS), ff whole Q8_0 blocks */
-bool q8_experts_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, uint32_t ff);
+/* whether q8_experts rounds the activations into hq / hqd in its gate / up kernel (h may be NULL) under activation act
+   (Q8_ACT_*): gate and up one type - Q8_0 under either, Q4_K, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS, IQ2_XS or IQ1_M under
+   Q8_ACT_LANE alone - an input row of 16 lanes (d short of lane.h's LANE_Q8_LONG_COLS), ff whole blocks of 32 */
+bool q8_experts_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, uint32_t ff, int act);
 
 #endif
 

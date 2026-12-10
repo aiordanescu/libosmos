@@ -210,7 +210,7 @@ static bool fwd_moe_whole_small(Forward *f, int l, char *err)
     ok = shared_on(f, l, NULL);
   ok = ok && fwd_mat(f, L->router, fwd_dev(f, L->router), E, D, b->xf, D, n, b->logits, E);
   const uint32_t E_live = f->keep ? f->keep : E;
-  const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, FF);
+  const bool fuse_h = q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, FF, Q8_ACT_LANE);
   const Q8Experts q8 = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
                         .wg = dwptr, .wu = dwptr + P, .wd = dwptr + 2 * (uint64_t)P, .cnt = dcnt, .xrow = dxrow,
                         .xin = dgidx, .n = P, .max_cnt = chunk, .max_entries = route_tok_max_entries(P, E_live, chunk),
