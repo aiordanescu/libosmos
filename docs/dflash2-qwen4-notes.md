@@ -30,6 +30,17 @@ Why:
    l's output residual, the mean of its hc streams (`q4x_tap`, after `q4x_moe`, `hip_q4x_step.c`). The layer lines
    up (the output of 19 is the input of 20); the feature does not.
 
+   Checked against the references (2026-12-10). sglang (`qwen4_exp.py` b98ec870) captures in layer id + 1
+   (`qwen3_vl.py`'s `set_dflash_layers_to_capture`: `val + 1`) the return of `_prepare_attn_stage`: the
+   `GatedResidual.mix` read the attention consumes (`hyperconnection.py` e2eceb4f), D wide, from the streams after
+   the per-stream `hc_norm`, gated, combined; Qwen4's layers have no `input_layernorm` of their own (deleted in
+   `qwen4_exp.py`: "the gated reads normalize the streams themselves"), and a PLE layer adds its embedding before the
+   read. gufo (`dflash2.hpp` 62636348: "the layer's mixed read, the hyper-connection mix its attention consumes") the
+   same. That is `b.mixed` after `q4x_mix(hc_attn_*)` here: `q4x_hc_gated_mean` of the normed streams `b.xn`, after
+   `q4x_ple` on the PLE layer. llama.cpp (`qwen4exp.cpp` d521ac52) names the same tensor `hc_mixed` but feeds a
+   DFlash drafter `hc_stream_mean` of the layer's input streams (`t_layer_inp`): today's mean feature, not the one
+   the drafter was trained on.
+
 The weights themselves map: RadixArk's 81 tensors match the converter's names one for one. Shapes: D 2048, 5 layers,
 block 8, window 2048, selector rank 256 / top-k 16, mask token 248077.
 
@@ -56,7 +67,7 @@ behavior.
 | Converter: `is_causal: true` written as the key, `target_block_count` from the target when the config has null, the feature kind recorded | `tools/convert/dflash2_gguf.py` | in progress |
 | Geometry: the two fields read and checked | `src/q4x/dflash.c`, `include/osmos/q4x/dflash.h` | in progress |
 | Causal mask inside the block; the oracle the same | `kernels/q4x_dflash.hip` (`q4x_df_attn`), `oracle/q4x_dflash.py`, `test_q4x_dflash*_gpu` | in progress |
-| `hc_mixed` taps: the mixed rows captured in `layer_part` of layer `taps[i] + 1`, at the sub-batch's row offset | `src/q4x/hip_q4x_step.c`, `src/q4x/q4x_impl.h` | in progress |
+| `hc_mixed` taps: the mixed rows captured in `layer_part` of layer `taps[i] + 1`, at the sub-batch's row offset | `src/q4x/hip_q4x_step.c` (`q4x_tap_mixed`), `src/q4x/q4x_impl.h`, `test_q4x_taps_mixed_gpu` | done (branch `dflash2-qwen4-b`) |
 | The published GGUFs read directly (llama.cpp's `dflash` layout with `selector_*` tensors), routed by `e_create` | `src/q4x/dflash.c`, `src/run/hip_engine_q4x.c` | in progress |
 | An opt-in drafter on the Qwen4 packs (the inline MTP head stays the default) | `tools/install/packs.json`, the installer | in progress |
 | End to end on stock: drafted == plain, bit for bit; accepted tokens a round; 1 / 4 / 8 lanes against the MTP head | | not run yet |

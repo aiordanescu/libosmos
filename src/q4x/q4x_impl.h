@@ -151,6 +151,8 @@ struct Q4xForward
      to b.ple_sbuf at the n-gram layer; ple_copied that copy's end (the next step's reads wait for it) */
   int32_t tap_layer[Q4X_MAX_TAPS]; /* Q4xOptions' tap_layers, ascending; n_taps of them */
   uint32_t n_taps;
+  int tap_feature; /* what a tap is (Q4X_DF_FEATURE_*): the drafter's geo.feature; MEAN without one. HC_MIXED: the rows
+                      q4x_tap_mixed keeps in layer tap_layer[k] + 1 */
   bool stream_ngram;
   bool bf16_mm; /* route BF16 dense matrices through mm (WMMA) when the model's dense weights are BF16 */
   uint8_t *bf16r_m, *bf16r_ov, *bf16r_mtp; /* 1 per tensor repacked in place to QUANT_BF16R (q4x_type) */
@@ -316,6 +318,10 @@ bool q4x_npu_down(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff);
 void q4x_npu_destroy(Q4xForward *f);
 bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ERR]); /* Q4xOptions' npu */
 void q4x_seen(const Q4xForward *f, const char *step, int layer, float *dev, uint64_t n);
+/* hip_q4x_step.c: an HC_MIXED tap (f->tap_feature) - layer l's hc-mixed attention input, b.mixed's n rows right after
+   its hc_attn mix (a sub-batch's: the step's rows k0 .. k0 + n), into b.taps where layer l - 1 is a tap; nothing for
+   another layer or a MEAN forward. a looped core's visit calls it as the stock layer does (its last pass the one kept) */
+bool q4x_tap_mixed(Q4xForward *f, int l, uint32_t k0, uint32_t n);
 
 /* hip_q4x_layers.c: a layer's blocks on n tokens of b.h (the residual), its output into b.h */
 /* combine: the block before's output (b.out, b.inj) into b.h first, in its norm's launch (q4x_hc_combine_norm) */
