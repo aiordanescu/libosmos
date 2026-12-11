@@ -146,10 +146,12 @@ int main() {
     return 77;
   }
   char gerr[OSMOS_ERR] = "", terr[OSMOS_ERR] = "", werr[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(first.c_str(), gerr);
-  CHECK(g);
   Gguf* table = ev ? gguf_create(ev, terr) : nullptr;
   CHECK(!ev || table);
+  Gguf* g = gguf_create(first.c_str(), gerr);  // (with an external table its shard may be absent: the engine's m_open)
+  if (!g && table) g = gguf_header(first.c_str(), gerr);
+  if (!g) std::fprintf(stderr, "  %s\n", gerr);
+  CHECK(g);
   Q4xWeights* w = q4x_weights_create_with(g, table, nullptr, werr);
   if (!w) std::fprintf(stderr, "  weights: %s\n", werr);
   CHECK(w && w->geo.n_layers == 40);

@@ -106,7 +106,7 @@ inline MTP head stays the default beside a loop.
 | `RecurVisit.later`: a layer's visits but its last | `include/osmos/recur/schedule.h`, `src/recur/schedule.c`, `tests/test_recur_schedule.c` | done, tested |
 | The q4x refusal lifted; `mean` taps on the last visit | `src/q4x/hip_q4x_recur.c`, `layer()` in `src/q4x/hip_q4x_step.c` | done, tested on Qwen4 (`test_recur_q4x_taps_gpu`) |
 | `hc_mixed` capture on the last visit | `layer_part` in `src/q4x/hip_q4x_step.c` | see the PR |
-| The installer lets a `dflash2` drafter beside `--recur` | `tools/install/manifest.py` `RECUR_DRAFTERS` | done |
+| The installer lets a DFlash drafter (`drafter_kind` `dflash`, as `--dflash2` lays Qwen4's out) beside `--recur` | `tools/install/manifest.py` `RECUR_DRAFTERS` | done (`test_install`) |
 | `recur_taps_ok` still refuses a core tap for DeepSeek's forward, which has not defined its visit | `src/recur/schedule.c` | kept |
 | Drafted == plain with a Qwen4 DFlash2 drafter beside a loop; accepted tokens a round | | not run yet |
 | Flash-Next adapters' `dflash_bridges.*` (a rank-64 correction on taps 25, 35, 45) | `src/recur/fmt_v3_map.c` | accepted unused |
