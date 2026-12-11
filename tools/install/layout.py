@@ -1,6 +1,7 @@
 """a pack laid out: <models>/<pack>/ - its shards linked by their names, the Engram table as its shard slot, the
 picks profile, the drafter (dspark/; an MTP head its one GGUF beside the shards), the overlay if asked, the vision
-projector if asked (--vision: osmos.json's vision.mmproj), osmos.json. each file the user's (found by userfiles) or
+projector if asked (--vision: osmos.json's vision.mmproj), the DFlash2 drafter in place of the pack's own if asked
+(--dflash2: osmos.json's drafter), osmos.json. each file the user's (found by userfiles) or
 fetched at its pinned commit (`fetch(entry) -> path`); ours not yet published and not found: refused.
 
 a table's stamp: one the installer fetched is stamped in place; a user's of another stamp than the slot is copied
@@ -174,14 +175,21 @@ def _npu(tar, out):
     os.rename(tmp, out)
 
 
-def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None, recur=None, vision=False):
+def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None, recur=None, vision=False,
+        dflash2=False):
     """the pack's folder made; the path of its osmos.json. npu: its NPU kernels unpacked and named (0.7.0). ctx: the
     context length (--ctx, 0.7.3) in place of the pack's max_context - osmos.json's, so osmos-api and rig's row agree.
     recur: {checkpoint, passes, cd, prompt_split} (--recur; each or None for the pack's own): the looped adapter's
     checkpoint laid out under <pack>/recur/ and osmos.json's recur object naming it (its folder, or its .safetensors).
     vision: its projector (mmproj) linked beside the shards and osmos.json's vision naming it - image input, osmos-serve's
-    native encoder (--vision)"""
+    native encoder (--vision). dflash2: its DFlash2 drafter (one GGUF) linked and osmos.json's drafter naming it, in
+    place of the pack's own (--dflash2)"""
     pack = m["packs"][pid]
+    if dflash2:
+        try:
+            pack = manifest.with_dflash2(pid, pack)
+        except manifest.ManifestError as x:
+            raise LayoutError(str(x))
     out = os.path.join(models, pid)
     os.makedirs(out, exist_ok=True)
     names = []
@@ -205,7 +213,7 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
     if manifest.drafter_beside(pack, recur):  # (with --recur: a drafter this build runs beside the adapter, or none)
         if pack.get("drafter_kind") == "inline":  # inline MTP head in the model's shard (osmos-serve --dspark inline)
             cfg["drafter"] = "inline"
-        elif pack.get("drafter") and pack.get("drafter_kind", "dspark") in ("mtp", "dfly", "dflash"):  # one file: osmos.json names it
+        elif pack.get("drafter") and pack.get("drafter_kind", "dspark") in ("mtp", "dfly", "dflash", "dflash2"):  # one file
             fid = pack["drafter"][0]
             src, _ = _resolve(m, fid, have, trust_size, fetch, found)
             cfg["drafter"] = os.path.join(out, os.path.basename(m["files"][fid]["path"]))

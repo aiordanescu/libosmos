@@ -68,8 +68,8 @@ behavior.
 | Geometry: the two fields read and checked | `src/q4x/dflash.c`, `include/osmos/q4x/dflash.h` | done (`test_q4x_dflash`) |
 | Causal mask inside the block; the oracle the same | the attention core's DFlash kernel (`kernels/attn_core_draft.h` `attn_df`, `AttnCoreDesc.causal`; `q4x_df_attn` moved there), `oracle/q4x_dflash.py`, `test_q4x_dflash_ops_gpu`, `test_q4x_dflash_qwen4_gpu` | done; the drafter end to end against the oracle: see the branch's last commit |
 | `hc_mixed` taps: the mixed rows captured in `layer_part` of layer `taps[i] + 1`, at the sub-batch's row offset | `src/q4x/hip_q4x_step.c` (`q4x_tap_mixed`), `src/q4x/q4x_impl.h`, `test_q4x_taps_mixed_gpu` | done (branch `dflash2-qwen4-b`) |
-| The published GGUFs read directly (llama.cpp's `dflash` layout with `selector_*` tensors), routed by `e_create` | `src/q4x/dflash.c`, `src/run/hip_engine_q4x.c` | in progress |
-| An opt-in drafter on the Qwen4 packs (the inline MTP head stays the default) | `tools/install/packs.json`, the installer | in progress |
+| The published GGUFs read directly (llama.cpp's `dflash` layout with `selector_*` tensors), routed by `e_create` | `src/q4x/dflash_llama.c`, `include/osmos/q4x/dflash_llama.h`, `src/run/hip_engine_q4x.c`, `test_q4x_dflash_llama` | done (branch `dflash2-qwen4-d`): unsloth `3260a77d` `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` loads, every tensor a role; no `target_feature` key there, so it runs with the streams' mean (what llama.cpp feeds it). The Q4_K_M files (unsloth's, gufo's) are refused by name: the selector's codebooks must be Q8_0 |
+| An opt-in drafter on the Qwen4 packs (the inline MTP head stays the default) | `tools/install/packs.json`, the installer | done (branch `dflash2-qwen4-d`): `--dflash2` lays out drafter kind `dflash2` from the pack's `dflash2` key (`qwen4-35b-dflash2-q8`, the Q8_0 file above); the packs keep `drafter_kind: inline` |
 | End to end on stock: drafted == plain, bit for bit; accepted tokens a round; 1 / 4 / 8 lanes against the MTP head | | not run yet |
 
 ### The causal mask, from the references
@@ -106,7 +106,7 @@ inline MTP head stays the default beside a loop.
 | `RecurVisit.later`: a layer's visits but its last | `include/osmos/recur/schedule.h`, `src/recur/schedule.c`, `tests/test_recur_schedule.c` | done, tested |
 | The q4x refusal lifted; `mean` taps on the last visit | `src/q4x/hip_q4x_recur.c`, `layer()` in `src/q4x/hip_q4x_step.c` | done (`test_recur_q4x_taps_gpu`: stock, T 2, T 3) |
 | `hc_mixed` capture on the last visit | `q4x_tap_mixed` in `src/q4x/hip_q4x_step.c` | done (`test_recur_q4x_taps_gpu`: stock, T 2, T 3) |
-| The installer lets a DFlash drafter (`drafter_kind` `dflash`, as `--dflash2` lays Qwen4's out) beside `--recur` | `tools/install/manifest.py` `RECUR_DRAFTERS` | done (`test_install`) |
+| The installer lets the DFlash2 drafter (`drafter_kind` `dflash2`, as `--dflash2` lays Qwen4's out) beside `--recur`; MiniCPM5's DSpark (`dflash`) stays refused there (no adapter) | `tools/install/manifest.py` `RECUR_DRAFTERS` | done (`test_install`: `--dflash2 --recur` on `qwen4-35b-a3b-gsq-iq3xxs` fetches the drafter with Titus's checkpoint) |
 | `recur_taps_ok` still refuses a core tap for DeepSeek's forward, which has not defined its visit | `src/recur/schedule.c` | kept |
 | Drafted == plain with Qwen4's DFlash2 drafter beside alesha-v3's loop (stock, T 2, T 3; 1 / 4 / 8 streams, a saved state, a mark, a rollback, a second turn) | `test_recur_q4x_draft` | done, bit for bit on `qwen4-35b-a3b-gsq-iq3xxs` |
 | No drafter: every recur golden line the base's bits (`test_recur_q4x_golden`, 400 lines, 16 configs, against `5fc993e0`'s on `qwen4-35b-a3b-gsq-iq3xxs`) | | done |

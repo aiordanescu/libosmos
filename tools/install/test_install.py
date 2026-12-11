@@ -164,6 +164,20 @@ class Manifest(unittest.TestCase):
         self.assertEqual(gsq["settings"], q4_settings)
         self.assertEqual((gsq["rig"]["efforts"], gsq["rig"]["effort"], gsq["rig"]["aliases"]),
                          (["none", "low", "high", "xhigh"], "high", ["qwen4-gsq", "qwen4-iq3xxs"]))
+        # the DFlash2 block drafter (opt-in, --dflash2): unsloth's Q8_0 GGUF of RadixArk's checkpoint (its selector's
+        # codebooks Q8_0: the Q4_K_M's are Q4_K), on each Qwen4 pack beside the default inline MTP head
+        df = m["files"]["qwen4-35b-dflash2-q8"]
+        self.assertEqual((df["repo"], df["revision"], df["path"], df["bytes"], df["sha256"]),
+                         ("unsloth/Qwen4-35B-A3B-GGUF", "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+                          "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", 431124544,
+                          "641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"))
+        self.assertEqual({pid: (p["dflash2"], p["drafter_kind"]) for pid, p in m["packs"].items() if p.get("dflash2")},
+                         {pid: ("qwen4-35b-dflash2-q8", "inline") for pid in
+                          ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs")})
+        self.assertNotIn("qwen4-35b-dflash2-q8", osmos_install.needed(m, ["qwen4-35b-a3b-gsq-iq3xxs"], False))
+        self.assertEqual(osmos_install.needed(m, ["qwen4-35b-a3b-gsq-iq3xxs"], False, dflash2=True)[-1],
+                         "qwen4-35b-dflash2-q8")
+        self.assertTrue(osmos_install.parser().parse_args(["qwen4-35b-a3b-gsq-iq3xxs", "--dflash2"]).dflash2)
         g1 = m["files"]["qwen4-35b-gsq-iq3xxs-1"]
         self.assertEqual((g1["repo"], g1["revision"], g1["sha256"]), ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
                          "5ad37d0645bfce69cab202c1077fad1243e25bed",
@@ -668,6 +682,63 @@ class Layout(unittest.TestCase):
             with self.assertRaises(manifest.ManifestError):
                 manifest.check(bad)
 
+    def test_dflash2_pack(self):
+        with tempfile.TemporaryDirectory() as d:  # --dflash2: the DFlash2 drafter's GGUF in place of the inline MTP head
+            have, models = os.path.join(d, "have"), os.path.join(d, "models")
+            os.makedirs(have)
+            shard = os.path.join(have, "q-00001-of-00001.gguf")
+            gguf(shard, 1, 1, b"q" * 600)
+            df = os.path.join(have, "dflash-q-Q8_0.gguf")
+            gguf(df, 1, 1, b"f" * 300)
+            m = {"version": 1, "rig": RIG_PIN, "files": {"s1": entry(shard), "df": entry(df)},
+                 "packs": {"q": {"title": "t", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
+                                 "drafter_kind": "inline", "dflash2": "df", "overlay": None,
+                                 "rig": dict(ROW, id="qd", aliases=["qd"]), "settings": {"max_context": 4096}},
+                           "t": {"title": "t", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
+                                 "drafter_kind": "inline", "overlay": None, "rig": dict(ROW, id="td", aliases=["td"]),
+                                 "settings": {}}}}
+            manifest.check(m)
+            self.assertEqual(osmos_install.needed(m, ["q"], False), ["s1"])          # opt-in: not fetched without
+            self.assertEqual(osmos_install.needed(m, ["q"], False, dflash2=True), ["s1", "df"])
+            self.assertEqual(osmos_install.needed(m, ["t"], False, dflash2=True), ["s1"])
+            cfg = layout.read_config(layout.lay(m, "q", models, [have], trust_size=False, abliterated=False, fetch=None))
+            self.assertEqual(cfg["drafter"], "inline")                             # the default: the pack's own
+            self.assertFalse(os.path.exists(os.path.join(models, "q", "dflash-q-Q8_0.gguf")))
+            cfg = layout.read_config(layout.lay(m, "q", models, [have], False, False, None, dflash2=True))
+            pack = os.path.join(models, "q")
+            self.assertEqual(cfg["drafter"], os.path.join(pack, "dflash-q-Q8_0.gguf"))  # the file, osmos.json's drafter
+            self.assertEqual(os.path.realpath(cfg["drafter"]), os.path.realpath(df))
+            self.assertEqual(m["packs"]["q"]["drafter_kind"], "inline")             # (the manifest's pack untouched)
+            self.assertEqual(manifest.with_dflash2("q", m["packs"]["q"])["drafter"], ["df"])
+            self.assertEqual(manifest.with_dflash2("q", m["packs"]["q"])["drafter_kind"], "dflash2")
+            bad = json.loads(json.dumps(m))
+            bad["packs"]["q"].update(drafter=["df", "s1"], drafter_kind="dflash2")
+            with self.assertRaisesRegex(manifest.ManifestError, "one file"):  # (a dflash2 drafter: one GGUF)
+                manifest.check(bad)
+            with self.assertRaisesRegex(layout.LayoutError, "no DFlash2 drafter"):
+                layout.lay(m, "t", models, [have], False, False, None, dflash2=True)
+            bad = json.loads(json.dumps(m))
+            bad["packs"]["q"]["dflash2"] = "nope"
+            with self.assertRaisesRegex(manifest.ManifestError, "dflash2"):
+                manifest.check(bad)
+            # refused before anything is fetched: a pack without one; beside --recur, unless this build runs a dflash2
+            # drafter beside a looped adapter (manifest.RECUR_DRAFTERS)
+            a = osmos_install.parser().parse_args(["t", "--dflash2"])
+            with self.assertRaisesRegex(SystemExit, "no DFlash2 drafter"):
+                osmos_install.dflash2_ask(m, a, None)
+            a = osmos_install.parser().parse_args(["q", "--dflash2"])
+            osmos_install.dflash2_ask(m, a, None)
+            osmos_install.dflash2_ask(m, osmos_install.parser().parse_args(["t"]), {})  # (no --dflash2: nothing asked)
+            kept = manifest.RECUR_DRAFTERS
+            try:
+                manifest.RECUR_DRAFTERS = tuple(k for k in kept if k != "dflash2")
+                with self.assertRaisesRegex(SystemExit, "beside a looped adapter"):
+                    osmos_install.dflash2_ask(m, a, {})
+                manifest.RECUR_DRAFTERS = tuple(k for k in kept if k != "dflash2") + ("dflash2",)
+                osmos_install.dflash2_ask(m, a, {})
+            finally:
+                manifest.RECUR_DRAFTERS = kept
+
     def test_66_stamped_table_zero_copy(self):
         with tempfile.TemporaryDirectory() as d:  # a table already stamped [6, 6]: linked as
             have, models = os.path.join(d, "have"), os.path.join(d, "models")  # -00006-of-00006, no engram/ copy
@@ -834,6 +905,14 @@ class Recur(unittest.TestCase):
             self.assertEqual(m["packs"][pid]["recur"], ["alesha-v3-qwen4", "loop4hc"], pid)
             self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
             self.assertTrue(manifest.drafter_beside(m["packs"][pid], {}), pid)  # (its inline MTP head beside the adapter)
+        pid = "qwen4-35b-a3b-gsq-iq3xxs"  # --dflash2 --recur: its DFlash2 drafter beside Titus's loop, fetched with it
+        df = m["packs"][pid]["dflash2"]
+        self.assertEqual(m["packs"][pid]["drafter_kind"], "inline")
+        osmos_install.dflash2_ask(m, osmos_install.parser().parse_args([pid, "--dflash2"]), {})
+        ids = osmos_install.needed(m, [pid], False, recur={}, dflash2=True)
+        self.assertIn(df, ids)
+        self.assertEqual(ids[-2:], v3["checkpoints"]["titus"]["files"])
+        self.assertNotIn(df, osmos_install.needed(m, [pid], False, recur={}))  # (opt-in: the inline head otherwise)
 
     def test_real_qwen38(self):
         """Qwen3.8-Flash-Next's alesha-v3 adapters: Jason Titus's merged one (the default, T 2) and alesha-pro's (T 2),
@@ -924,7 +1003,8 @@ class Recur(unittest.TestCase):
             self.assertEqual(cfg["drafter"], cfg0["drafter"])  # (DSpark beside the adapter: its taps outside the core)
             self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur={}))
             self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur=None))
-            for kind, beside in (("dspark", True), ("inline", True), ("mtp", True), ("dflash", True), ("dfly", False)):
+            for kind, beside in (("dspark", True), ("inline", True), ("mtp", True), ("dflash2", True), ("dflash", False),
+                                 ("dfly", False)):
                 self.assertEqual(manifest.drafter_beside({"drafter_kind": kind}, {}), beside, kind)  # (DSpark, Qwen MTP, DFlash2)
                 self.assertTrue(manifest.drafter_beside({"drafter_kind": kind}, None), kind)
             for n in self.NAMES:

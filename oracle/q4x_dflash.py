@@ -9,7 +9,8 @@ through fc and hidden_norm into each layer's cached K/V, the 5 layers (conv, att
 window, conv; conv, MLP, conv), the norm, the head's logits at the block's positions 1.., the selector's greedy path.
 accepted: the drafts matching the path's next tokens; produced accepted + 1; the context then the round's produced
 tokens' features. written: rounds.txt (each round's start, produced and drafts), conf.txt (each draft's probability),
-hid_r0.bin / hid_r10.bin (those rounds' final hidden, QDMP), ids.txt, prompt.txt.
+hid_r0.bin / hid_r10.bin (those rounds' final hidden, QDMP), ids.txt, prompt.txt, margin.txt (each draft's
+selector score lead over the runner-up at its place).
 
     PYTHONPATH=<llama.cpp>/gguf-py python3 q4x_dflash.py <capture prefix> <P> <Qwen first shard> <drafter> <out dir>
 
@@ -234,12 +235,15 @@ class Draft:
         return rms(h, W["norm.weight"])
 
 
-def select(hidden, logits, anchor):  # CandidateSelector.select, greedy
+def select(hidden, logits, anchor, margins=None):  # CandidateSelector.select, greedy
     unary, cand = torch.topk(logits, TOPK, dim=-1, sorted=False)
     hp = hidden @ W["candidate_selector.hidden_projection.weight"].T
     pred, path = anchor, []
     for j in range(hidden.shape[0]):
         sc = unary[j] + (W["candidate_selector.predecessor_codebook"][pred] * hp[j]) @ W["candidate_selector.successor_codebook"][cand[j]].T
+        if margins is not None:  # the pick's lead over the runner-up (a near tie: a draft another engine may flip)
+            top2 = torch.topk(sc, 2).values
+            margins.append(float(top2[0] - top2[1]))
         pred = int(cand[j][int(sc.argmax())])
         path.append(pred)
     return path
@@ -259,7 +263,7 @@ def qdmp(name, t):
 def run(bs, upto):
     d = Draft()
     d.context(feat[:P], torch.arange(P, device=DEV))
-    start, rounds, lines, confs = P, 0, [], []
+    start, rounds, lines, confs, margins = P, 0, [], [], []
     while start + bs <= upto:
         toks = [ids[start]] + [MASK] * (bs - 1)
         pos = torch.arange(start, start + bs, device=DEV)
@@ -268,7 +272,9 @@ def run(bs, upto):
             qdmp(f"hid_r{rounds}", full)
         hid = full[1:]
         lg = hid @ head.T
-        drafts = select(hid, lg, ids[start])
+        mg = []
+        drafts = select(hid, lg, ids[start], mg)
+        margins.append(" ".join(f"{m:.6g}" for m in mg))
         pr = torch.softmax(lg, -1)
         confs.append(" ".join(f"{float(pr[j, drafts[j]]):.9g}" for j in range(bs - 1)))
         acc = 0
@@ -281,6 +287,7 @@ def run(bs, upto):
         rounds += 1
     open(os.path.join(OUT, "rounds.txt"), "w").write("\n".join(lines) + "\n")
     open(os.path.join(OUT, "conf.txt"), "w").write("\n".join(confs) + "\n")
+    open(os.path.join(OUT, "margin.txt"), "w").write("\n".join(margins) + "\n")  # (each place's, as conf.txt)
     open(os.path.join(OUT, "ids.txt"), "w").write(",".join(map(str, ids[:N])) + "\n")
     open(os.path.join(OUT, "prompt.txt"), "w").write(f"{P}\n")
     made = [int(l.split()[1]) for l in lines]
