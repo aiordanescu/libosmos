@@ -213,7 +213,7 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
     if manifest.drafter_beside(pack, recur):  # (with --recur: a drafter this build runs beside the adapter, or none)
         if pack.get("drafter_kind") == "inline":  # inline MTP head in the model's shard (osmos-serve --dspark inline)
             cfg["drafter"] = "inline"
-        elif pack.get("drafter") and pack.get("drafter_kind", "dspark") in ("mtp", "dfly", "dflash"):  # one file: osmos.json names it
+        elif pack.get("drafter") and pack.get("drafter_kind", "dspark") in ("mtp", "dfly", "dflash", "dflash2"):  # one file
             fid = pack["drafter"][0]
             src, _ = _resolve(m, fid, have, trust_size, fetch, found)
             cfg["drafter"] = os.path.join(out, os.path.basename(m["files"][fid]["path"]))

@@ -229,8 +229,8 @@ def recur_ask(m, a):
 
 
 def dflash2_ask(m, a, recur):
-    """--dflash2 refused before anything is fetched: a pack with no DFlash2 drafter, or one beside --recur where this
-    build runs none beside a looped adapter (manifest.RECUR_DRAFTERS: osmos-serve refuses it by name)"""
+    """--dflash2 refused before anything is fetched: a pack with no DFlash2 drafter, or one beside --recur while this
+    build runs none beside a looped adapter (drafter kind dflash2 not in manifest.RECUR_DRAFTERS)"""
     for pid in a.packs if a.dflash2 else []:
         p = m["packs"][pid]
         if not p.get("dflash2"):

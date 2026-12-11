@@ -710,13 +710,18 @@ class Layout(unittest.TestCase):
             self.assertEqual(os.path.realpath(cfg["drafter"]), os.path.realpath(df))
             self.assertEqual(m["packs"]["q"]["drafter_kind"], "inline")             # (the manifest's pack untouched)
             self.assertEqual(manifest.with_dflash2("q", m["packs"]["q"])["drafter"], ["df"])
+            self.assertEqual(manifest.with_dflash2("q", m["packs"]["q"])["drafter_kind"], "dflash2")
+            bad = json.loads(json.dumps(m))
+            bad["packs"]["q"].update(drafter=["df", "s1"], drafter_kind="dflash2")
+            with self.assertRaisesRegex(manifest.ManifestError, "one file"):  # (a dflash2 drafter: one GGUF)
+                manifest.check(bad)
             with self.assertRaisesRegex(layout.LayoutError, "no DFlash2 drafter"):
                 layout.lay(m, "t", models, [have], False, False, None, dflash2=True)
             bad = json.loads(json.dumps(m))
             bad["packs"]["q"]["dflash2"] = "nope"
             with self.assertRaisesRegex(manifest.ManifestError, "dflash2"):
                 manifest.check(bad)
-            # refused before anything is fetched: a pack without one; beside --recur, unless this build runs a dflash
+            # refused before anything is fetched: a pack without one; beside --recur, unless this build runs a dflash2
             # drafter beside a looped adapter (manifest.RECUR_DRAFTERS)
             a = osmos_install.parser().parse_args(["t", "--dflash2"])
             with self.assertRaisesRegex(SystemExit, "no DFlash2 drafter"):
@@ -726,10 +731,10 @@ class Layout(unittest.TestCase):
             osmos_install.dflash2_ask(m, osmos_install.parser().parse_args(["t"]), {})  # (no --dflash2: nothing asked)
             kept = manifest.RECUR_DRAFTERS
             try:
-                manifest.RECUR_DRAFTERS = tuple(k for k in kept if k != "dflash")
+                manifest.RECUR_DRAFTERS = tuple(k for k in kept if k != "dflash2")
                 with self.assertRaisesRegex(SystemExit, "beside a looped adapter"):
                     osmos_install.dflash2_ask(m, a, {})
-                manifest.RECUR_DRAFTERS = kept + ("dflash",)
+                manifest.RECUR_DRAFTERS = tuple(k for k in kept if k != "dflash2") + ("dflash2",)
                 osmos_install.dflash2_ask(m, a, {})
             finally:
                 manifest.RECUR_DRAFTERS = kept
