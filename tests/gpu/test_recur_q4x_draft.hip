@@ -250,7 +250,7 @@ int main() {
   const double gib = std::getenv("OSMOS_RECUR_GOLDEN_GIB") ? std::atof(std::getenv("OSMOS_RECUR_GOLDEN_GIB")) : 24;
   for (const Cfg& g : kCfgs) {
     OsmosOptions o = {};
-    o.max_ctx = kCtx, o.max_tokens = kStep, o.kv_tokens = 4 * kCtx, o.no_guess = true;
+    o.max_ctx = kCtx, o.max_tokens = kStep, o.kv_tokens = 4 * kCtx;
     o.budget = (uint64_t) (gib * (double) (1ull << 30));
     o.drafter = drafter.c_str();
     if (g.passes) o.recur = adapter.c_str(), o.recur_passes = g.passes;
