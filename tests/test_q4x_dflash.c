@@ -15,6 +15,8 @@
 #define QWEN "%s/Models/qwen38/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf"
 #define DRAFT "%s/Models/qwen38/DFlash2/dflash2-Q8_0.gguf"
 #define INK2_DF "%s/Models/inkling2-mini/osmos/ink2-mini-dflash2-q8.gguf"
+#define QWEN4 "%s/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+#define QWEN4_DF "%s/Models/qwen4/DFlash2/qwen4-dflash2-q8_0.gguf" /* OSMOS_TEST_Q4_DFLASH2 another path */
 #define T_F32 0
 #define T_BF16 30
 
@@ -138,6 +140,77 @@ static void ink2_mini_dflash(const char *home)
   printf("  Inkling-2-Mini DFlash2: 5 layers, taps [5..48], valid_vocab 200058/201024, post-softcap 30: ok\n");
 }
 
+/* Qwen4-35B-A3B's DFlash2 (RadixArk's, dflash2_gguf.py --target-block-count 40 --target-feature hc_mixed, Q8_0): causal,
+   its taps hc_mixed at the checkpoint's ids 19 .. 35; the two keys' values each refused by name, absent = today's */
+static void qwen4_dflash(const char *home)
+{
+  char path[512], gerr[OSMOS_ERR] = "", err[OSMOS_ERR] = "";
+  snprintf(path, sizeof path, QWEN4, home);
+  Gguf *model = gguf_create(path, gerr);
+  if (getenv("OSMOS_TEST_Q4_DFLASH2"))
+    snprintf(path, sizeof path, "%s", getenv("OSMOS_TEST_Q4_DFLASH2"));
+  else
+    snprintf(path, sizeof path, QWEN4_DF, home);
+  Gguf *df = model ? gguf_create(path, gerr) : NULL;
+  if (!model || !df)
+  {
+    gguf_destroy(model);
+    printf("  Qwen4 UD-IQ4_XS or its converted DFlash2: not on this machine, skipped (%s)\n", gerr);
+    return;
+  }
+  Q4xWeights *w = q4x_weights_create(model, NULL, err);
+  if (!w)
+    printf("  Qwen4 target refused: %s\n", err), exit(1);
+  osmos_clear(err);
+  Q4xDflash *d = q4x_dflash_create(df, w, err);
+  if (!d)
+    printf("  Qwen4 DFlash2 refused: %s\n", err), exit(1);
+  const Q4xDflashGeometry *g = &d->geo;
+  assert(g->n_layers == 5 && g->n_embd == 2048 && g->n_heads == 16 && g->n_kv_heads == 2 && g->head_dim == 128);
+  assert(g->ff == 6144 && g->n_vocab == 248320 && g->window == 2048 && g->block == 8 && g->mask_token == 248077);
+  assert(g->n_taps == 5 && g->taps[0] == 19 && g->taps[4] == 35 && g->conv_group == 16 && g->sel_rank == 256);
+  assert(g->causal && g->feature == Q4X_DF_FEATURE_HC_MIXED && !g->final_tap);
+  q4x_dflash_destroy(d);
+
+  /* dflash2.attention.causal: another type refused; false read as false */
+  GgufKv *c = (GgufKv *)gguf_kv(df, "dflash2.attention.causal");
+  assert(c && c->type == GGUF_BOOL);
+  c->type = GGUF_UINT32, osmos_clear(err);
+  assert(!q4x_dflash_create(df, w, err) && strstr(err, "dflash2.attention.causal"));
+  c->type = GGUF_BOOL, c->v.u = 0, osmos_clear(err);
+  d = q4x_dflash_create(df, w, err);
+  assert(d && !d->geo.causal), q4x_dflash_destroy(d), c->v.u = 1;
+  /* dflash2.target_feature: another word refused by name; mean read as mean */
+  GgufKv *f = (GgufKv *)gguf_kv(df, "dflash2.target_feature");
+  assert(f && f->type == GGUF_STRING && !strcmp(f->v.s, "hc_mixed"));
+  char f0 = f->v.s[0];
+  f->v.s[0] = 'x', osmos_clear(err);
+  assert(!q4x_dflash_create(df, w, err) && strstr(err, "dflash2.target_feature") && strstr(err, "mean or hc_mixed"));
+  f->v.s[0] = f0;
+  char *keep = f->v.s;
+  f->v.s = (char *)"mean", osmos_clear(err);
+  d = q4x_dflash_create(df, w, err);
+  assert(d && d->geo.feature == Q4X_DF_FEATURE_MEAN), q4x_dflash_destroy(d), f->v.s = keep;
+  /* hc_mixed with a tap at the last layer: no layer after it */
+  GgufKv *taps = (GgufKv *)gguf_kv(df, "dflash2.target_layers");
+  int32_t *tl = (int32_t *)taps->v.items, t4 = tl[4];
+  tl[4] = 39, osmos_clear(err);
+  assert(!q4x_dflash_create(df, w, err) && strstr(err, "hc_mixed"));
+  tl[4] = t4;
+  /* both keys absent (renamed): today's - both ways, the streams' mean */
+  char c0 = ((char *)c->key)[0];
+  ((char *)c->key)[0] = 'x', ((char *)f->key)[0] = 'x', osmos_clear(err);
+  d = q4x_dflash_create(df, w, err);
+  assert(d && !d->geo.causal && d->geo.feature == Q4X_DF_FEATURE_MEAN), q4x_dflash_destroy(d);
+  ((char *)c->key)[0] = c0, ((char *)f->key)[0] = c0;
+  osmos_clear(err);
+  d = q4x_dflash_create(df, w, err);
+  assert(d && d->geo.causal && d->geo.feature == Q4X_DF_FEATURE_HC_MIXED), q4x_dflash_destroy(d);
+  q4x_weights_destroy(w);
+  gguf_destroy(df), gguf_destroy(model);
+  printf("  Qwen4 DFlash2: 5 layers, 16 / 2 heads, taps 19 .. 35 hc_mixed, causal; the keys refused by name: ok\n");
+}
+
 int main(void)
 {
   printf("[test_q4x_dflash] start\n");
@@ -147,6 +220,7 @@ int main(void)
   assert(!q4x_dflash_create(NULL, NULL, err) && err[0]);
   q4x_dflash_destroy(NULL);
   ink2_mini_dflash(home);
+  qwen4_dflash(home);
   snprintf(path, sizeof path, QWEN, home);
   Gguf *model = gguf_create(path, gerr);
   snprintf(path, sizeof path, DRAFT, home);
