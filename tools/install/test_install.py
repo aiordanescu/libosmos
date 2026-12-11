@@ -729,6 +729,7 @@ class Layout(unittest.TestCase):
             a = osmos_install.parser().parse_args(["q", "--dflash2"])
             osmos_install.dflash2_ask(m, a, None)
             osmos_install.dflash2_ask(m, osmos_install.parser().parse_args(["t"]), {})  # (no --dflash2: nothing asked)
+            osmos_install.dflash2_ask(m, a, {})  # (beside --recur: this build's RECUR_DRAFTERS, unpatched, takes dflash2)
             kept = manifest.RECUR_DRAFTERS
             try:
                 manifest.RECUR_DRAFTERS = tuple(k for k in kept if k != "dflash2")
