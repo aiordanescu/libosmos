@@ -34,6 +34,8 @@ constexpr double kHiddenRel = 2 * kF16Rel, kConfErr = 2 * kHiddenRel;
 // over the runner-up), the round's first such place (the chain after it another path: not compared); a tie's lead
 // at most kTie - the scores logits (their error the hidden's through the head: measured below)
 constexpr double kTie = 0.1;
+// and such flips at most kFlips in the fixture's rounds (its run: 1 of 108): a wiring fault moves most rounds
+constexpr uint32_t kFlips = 2;
 
 struct Round {
   int32_t start, produced;
@@ -186,7 +188,7 @@ int main() {
     std::printf("  round %d: the block's final hidden rel L2 %.2e (bound %.2e)\n", r, e, kHiddenRel);
     CHECK(e < kHiddenRel);
   }
-  CHECK(flips <= rounds.size() / 20);  // flips rare: a wiring fault moves most rounds
+  CHECK(flips <= kFlips);
   CHECK(conf_err < kConfErr);
   q4x_dflash_destroy(df);
 
