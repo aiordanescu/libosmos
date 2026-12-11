@@ -120,10 +120,14 @@ Tested exactly on a toy model and through the reference with the converter's res
     Only acceptance can change, never the verified bits.
   - `recur_taps_ok` keeps refusing a core tap for a forward that has not defined its visit: DeepSeek's
     (`src/ds4/hip_ds4_recur.c`). Its DSpark taps layers 37-39, outside R5-A's core, so nothing runs there today.
+  - An adapter holding `dflash_bridges.*` (the Qwen3.8-Flash-Next adapters: a correction trained for their
+    drafter's taps, 25 inside the core): a drafter's taps beside it are refused by name (`q4x_recur_make`,
+    `recur_unused`) until the bridges are wired; without a drafter it runs as before.
   - `tests/test_recur_schedule.c` checks `later` on every schedule (one visit read a layer, its last) with
     mutations; `tests/gpu/test_recur_q4x_taps_gpu.hip` checks both kinds on Qwen4 against the probe's last visit at
     T = 2 and 3, that a core tap is not its first visit's and that the core's pass 0 is the stock forward's;
-    `tests/gpu/test_recur_q4x_draft.hip` checks drafted == plain through the engine with the converted drafter.
+    `tests/gpu/test_recur_q4x_draft.hip` checks drafted == plain through the engine with the converted drafter, and
+    that at every config at least 40 % of its drafts are accepted (the taps zeroed before each seed fall under it).
 - `q4x_identity` (`hip_q4x_seq.c:69-99`): fold `recur_identity` just before `return h` (`:98`); saves and marks use it.
 
 ## How these plug into the module
