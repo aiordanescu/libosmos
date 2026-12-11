@@ -1,6 +1,6 @@
 // DFlash2's drafter kernels (q4x_dflash.hip) against host references on random inputs: the rope (rotate-half), the
 // grouped dynamic convolution (its sums' order: the bits), the ring's rows, the windowed attention over the ring and
-// the block (GQA, not causal), the top-k (ties to the lower id, NaNs never), the selector's greedy path (its scores'
+// the block (GQA, not causal; and causal inside the block, Qwen4's DFlash2: a place's own keys the places up to it), the top-k (ties to the lower id, NaNs never), the selector's greedy path (its scores'
 // sums in order: the same picks). needs a GPU; skipped (77) without one.
 #include <hip/hip_runtime.h>
 #pragma clang fp contract(off) /* the references' sums as written: their bits the kernels' */
@@ -104,8 +104,10 @@ static void conv() {
   std::printf("  conv: prepare's and finish's halves the reference's bits (its sums' order)\n");
 }
 
-static void ring_attn() {
-  const uint32_t heads = 8, kvh = 2, ring = 64, window = 40, nq = 8, row = kvh * HD;
+// heads over kvh (Qwen3.8's 4 a KV head; Qwen4's DFlash2 16 over 2: 8), causal or not; mutation: the causal kernel
+// against the both-ways reference, and the reverse, must miss the bound
+static void ring_attn(uint32_t heads, uint32_t kvh, bool causal) {
+  const uint32_t ring = 64, window = 40, nq = 8, row = kvh * HD;
   const int32_t pos0 = 150, from = pos0 - (int32_t) ring;  // the ring full: positions 86 .. 149 in it
   // the context's keys and values, written into the ring at their positions (and some overwritten: wrapped)
   std::vector<float> kr(ring * row, NAN), vr(ring * row, NAN);
@@ -118,9 +120,11 @@ static void ring_attn() {
     CHECK(std::memcmp(&hk[(p % ring) * row], &kc[(size_t) (p - 50) * row], row * 4) == 0 &&
           std::memcmp(&hv[(p % ring) * row], &vc[(size_t) (p - 50) * row], row * 4) == 0);
   const std::vector<float> q = rand_vec(nq * heads * HD), kb = rand_vec(nq * row), vb = rand_vec(nq * row);
-  std::vector<float> want(nq * heads * HD);
+  std::vector<float> want(nq * heads * HD), other(nq * heads * HD);
+  for (int pass = 0; pass < 2; pass++)  // want: the kernel's mode; other: the opposite's (the mutation)
   for (uint32_t i = 0; i < nq; i++)
     for (uint32_t h = 0; h < heads; h++) {
+      const bool c = pass ? !causal : causal;
       const uint32_t g = h / (heads / kvh);
       const int32_t qp = pos0 + (int32_t) i;
       std::vector<std::pair<float, const float*>> keys;  // score, value row
@@ -131,24 +135,37 @@ static void ring_attn() {
       };
       for (int32_t p = from; p < pos0; p++)
         if (std::abs(qp - p) < (int32_t) window) add(&hk[(p % ring) * row + g * HD], &hv[(p % ring) * row + g * HD]);
-      for (uint32_t j = 0; j < nq; j++) add(&kb[j * row + g * HD], &vb[j * row + g * HD]);
+      for (uint32_t j = 0; j < (c ? i + 1 : nq); j++) add(&kb[j * row + g * HD], &vb[j * row + g * HD]);
       float mx = -INFINITY, sum = 0;
       for (auto& k : keys) mx = std::fmax(mx, k.first);
       for (auto& k : keys) sum += std::exp(k.first - mx);
       for (uint32_t d = 0; d < HD; d++) {
         float o = 0;
         for (auto& k : keys) o += std::exp(k.first - mx) / sum * k.second[d];
-        want[(i * heads + h) * HD + d] = o;
+        (pass ? other : want)[(i * heads + h) * HD + d] = o;
       }
     }
   float *dq = dev_of(q), *dkb = dev_of(kb), *dvb = dev_of(vb), *dout;
   CHECK(hipMalloc(&dout, want.size() * 4) == hipSuccess);
-  CHECK(core_q4x_df_attn(dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from, heads, kvh, window, dout, nullptr));
-  const double e = max_rel(host_of(dout, want.size()), want);
+  CHECK(core_q4x_df_attn(dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from, heads, kvh, window, dout, nullptr, causal));
+  const std::vector<float> got = host_of(dout, want.size());
+  const double e = max_rel(got, want), m = max_rel(got, other);
   std::printf("  ring and attention: the ring's rows at p %% %u (wrapped); attention max rel error %.2e (%u of %u heads,"
-              " window %u, not causal)\n", ring, e, heads, kvh, window);
+              " window %u, %s; the other mode's reference %.2e)\n", ring, e, heads, kvh, window,
+              causal ? "causal in the block" : "not causal", m);
   CHECK(e < 1e-4);
-  CHECK(!core_q4x_df_attn(dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from - 1, heads, kvh, window, dout, nullptr));  // past the ring
+  CHECK(m > 1e-2);  // the mask on (or off) changes the answer: the other mode's reference misses
+  if (causal) {     // the last place sees every block place: its rows the both-ways' exactly as computed here
+    const size_t last = (size_t) (nq - 1) * heads * HD;
+    CHECK(max_rel(std::vector<float>(got.begin() + last, got.end()),
+                  std::vector<float>(other.begin() + last, other.end())) < 1e-4);
+  }
+  CHECK(!core_q4x_df_attn(dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from - 1, heads, kvh, window, dout, nullptr,
+                          causal));  // past the ring
+  if (causal) {  // causal on another drafter's ring (Inkling's MTP, f16): refused by the core
+    CHECK(!attn_core_draft_call(true, dq, nq, pos0, dkb, dvb, dkr, dvr, ring, from, heads, kvh, window, dout, nullptr,
+                                true));
+  }
   hipFree(dkr), hipFree(dvr), hipFree(dkc), hipFree(dvc), hipFree(dq), hipFree(dkb), hipFree(dvb), hipFree(dout);
 }
 
@@ -487,7 +504,8 @@ int main() {
   if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) return std::printf("[test_q4x_dflash_ops_gpu] skipped: no GPU\n"), 77;
   rope();
   conv();
-  ring_attn();
+  ring_attn(8, 2, false), ring_attn(8, 2, true);    // Qwen3.8 / Inkling-2: 4 a KV head; then causal
+  ring_attn(16, 2, true), ring_attn(16, 2, false);  // Qwen4's DFlash2: 16 over 2
   ring_runs();
   topk();
   softcap();

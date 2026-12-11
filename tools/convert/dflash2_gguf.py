@@ -6,6 +6,14 @@ gathered by its id). every shape the config's, checked; every size osmos needs i
 name.
 
     python3 tools/convert/dflash2_gguf.py <the drafter's directory> <out.gguf> [--type Q8_0|BF16] [--name <name>]
+        [--target-block-count <n>] [--target-feature mean|hc_mixed]
+
+a causal drafter (config is_causal true: Qwen4-35B-A3B's) is written with dflash2.attention.causal true; a non-causal
+one gets no key (absent: false), so its file is the bytes it always was. a config whose num_target_layers is null
+(Qwen4's) takes the target's layer count from --target-block-count (Qwen4-35B-A3B: 40); a stated one must equal it.
+the taps' feature (dflash2.target_feature) is the config's dflash_config.target_feature if it states one, else
+--target-feature; neither: no key (absent: mean, the residual's hc-stream mean) - except a causal drafter, which must
+state it (Qwen4's is hc_mixed: the hc-mixed attention input of layer id + 1; gufo's GGUF records the same).
 
 the names (llama.cpp's where it has one, the MTP head's GGUF the same):
     fc.weight [T * D -> D]  hidden_norm.weight  output_norm.weight (config's norm)
@@ -48,12 +56,25 @@ def safetensors(path):
         return out
 
 
+def flag(name):
+    """--name's value, or None"""
+    if name not in sys.argv:
+        return None
+    i = sys.argv.index(name)
+    if i + 1 >= len(sys.argv):
+        raise SystemExit(f"{name}: no value")
+    return sys.argv[i + 1]
+
+
+FEATURES = ("mean", "hc_mixed")
+
+
 def main():
     if len(sys.argv) < 3:
         raise SystemExit(__doc__)
     src, dst = sys.argv[1], sys.argv[2]
-    qtype = sys.argv[sys.argv.index("--type") + 1] if "--type" in sys.argv else "Q8_0"
-    name = sys.argv[sys.argv.index("--name") + 1] if "--name" in sys.argv else os.path.basename(os.path.abspath(src))
+    qtype = flag("--type") or "Q8_0"
+    name = flag("--name") or os.path.basename(os.path.abspath(src))
     linear = {"Q8_0": gguf.GGMLQuantizationType.Q8_0, "BF16": gguf.GGMLQuantizationType.BF16}[qtype]
     cfg = json.load(open(os.path.join(src, "config.json")))
     dc = cfg["dflash_config"]
@@ -63,10 +84,32 @@ def main():
     D, L, H, KV, HD, FF = (cfg[k] for k in ("hidden_size", "num_hidden_layers", "num_attention_heads",
                                             "num_key_value_heads", "head_dim", "intermediate_size"))
     V, T, G, K, R = cfg["vocab_size"], len(dc["target_layer_ids"]), dc["conv_group_size"], dc["conv_kernel_size"], dc["selector_rank"]
-    if not all(t == "sliding_attention" for t in cfg["layer_types"]) or cfg.get("is_causal") is not False:
-        raise SystemExit("not the layers osmos's drafter runs: every one sliding, none causal")
+    causal = cfg.get("is_causal")
+    if not all(t == "sliding_attention" for t in cfg["layer_types"]) or causal not in (False, True):
+        raise SystemExit("not the layers osmos's drafter runs: every one sliding, is_causal stated")
     if cfg.get("attention_bias") or cfg.get("tie_word_embeddings") or cfg["rope_parameters"].get("rope_type") != "default":
         raise SystemExit("biases, tied embeddings or a rope osmos's drafter does not run")
+    # what osmos's drafter does not run, when a config states it (absent: what it runs)
+    if cfg.get("use_gemma_norm") or cfg.get("attention_sink_bias") or dc.get("attention_sink_bias"):
+        raise SystemExit("gemma norms or an attention sink osmos's drafter does not run")
+    if dc.get("attention_value_scale") is not None or dc.get("projector_type") is not None:
+        raise SystemExit("a value scale or a projector osmos's drafter does not run")
+    if dc.get("output_multiplier", 1.0) != 1.0 or dc.get("attention_mode", "gqa") != "gqa":
+        raise SystemExit("an output multiplier or an attention mode osmos's drafter does not run")
+    stated, given = cfg.get("num_target_layers"), flag("--target-block-count")
+    if given is not None and stated is not None and int(given) != stated:
+        raise SystemExit(f"--target-block-count {given}: the config's num_target_layers is {stated}")
+    if stated is None and given is None:
+        raise SystemExit("num_target_layers is null: give the target's layer count, --target-block-count <n>")
+    target_layers = stated if stated is not None else int(given)
+    feature, given = dc.get("target_feature"), flag("--target-feature")
+    if given is not None and feature is not None and given != feature:
+        raise SystemExit(f"--target-feature {given}: the config's target_feature is {feature}")
+    feature = feature if feature is not None else given
+    if feature is not None and feature not in FEATURES:
+        raise SystemExit(f"target_feature {feature!r}: not one of {FEATURES}")
+    if causal and feature is None:
+        raise SystemExit("a causal drafter (Qwen4's) states its taps' feature: --target-feature mean|hc_mixed")
 
     w = gguf.GGUFWriter(dst, ARCH)
     w.add_name(name)
@@ -84,7 +127,7 @@ def main():
     w.add_uint32(f"{ARCH}.block_size", dc["block_size"])
     w.add_uint32(f"{ARCH}.mask_token_id", dc["mask_token_id"])
     w.add_array(f"{ARCH}.target_layers", [int(x) for x in dc["target_layer_ids"]])
-    w.add_uint32(f"{ARCH}.target_block_count", cfg["num_target_layers"])
+    w.add_uint32(f"{ARCH}.target_block_count", target_layers)
     w.add_uint32(f"{ARCH}.conv.kernel", K)
     w.add_uint32(f"{ARCH}.conv.group", G)
     w.add_uint32(f"{ARCH}.selector.rank", R)
@@ -101,6 +144,10 @@ def main():
         if cap is None:
             raise SystemExit("selector_softcap_mode without final_logit_softcapping")
         w.add_string(f"{ARCH}.selector_softcap_mode", mode)
+    if causal:  # (after every key a non-causal file has: its bytes unchanged)
+        w.add_bool(f"{ARCH}.attention.causal", True)
+    if feature is not None:
+        w.add_string(f"{ARCH}.target_feature", feature)
 
     def put(name, a, shape, kind):
         a = np.ascontiguousarray(W.pop(a) if isinstance(a, str) else a, dtype=np.float32)
@@ -139,7 +186,8 @@ def main():
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
-    print(f"dflash2_gguf: {dst} ({qtype}), {L} layers, {os.path.getsize(dst) / 1e9:.2f} GB")
+    print(f"dflash2_gguf: {dst} ({qtype}), {L} layers, {os.path.getsize(dst) / 1e9:.2f} GB"
+          + (", causal" if causal else "") + (f", taps {feature}" if feature else ""))
 
 
 if __name__ == "__main__":

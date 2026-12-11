@@ -8,6 +8,8 @@
 //   OSMOS_Q8=0 q4x_dflash_capture <Qwen first shard> <ids file: the prompt's, comma-separated> <P> <G> <out prefix>
 //
 // dflash2-chat: ~/osmos-oracle/dflash2-chat's own ids.txt as the prompt (its first P = 43), G = 320.
+// another drafter's taps: CAPTURE_LAYERS its layers (comma-separated, at most 8; Qwen4-35B-A3B's DFlash2:
+// 19,23,27,31,35), the width the model's - [token][n][D]. the feature is the hc streams' mean (Q4X_DF_FEATURE_MEAN).
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -21,14 +23,15 @@ extern "C" {
 #include "osmos/q4x/weights.h"
 }
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); std::exit(1); } } while (0)
-static int kLayers[5] = {5, 15, 25, 35, 45};  // CAPTURE_SHIFT: each moved by it (-1: the layers' inputs)
+static int kLayers[8] = {5, 15, 25, 35, 45};  // CAPTURE_SHIFT: each moved by it (-1: the layers' inputs)
+static int kN = 5;                             // CAPTURE_LAYERS: another list
 struct Cap { std::vector<float> feat; uint32_t n, hc, D; };
 static void probe(const char* step, int layer, int, void* raw, uint64_t n, bool, void* arg) {
   float* dev = (float*) raw;
   Cap* c = (Cap*) arg;
   if (std::strcmp(step, "l_last")) return;
   int k = -1;
-  for (int i = 0; i < 5; i++) if (kLayers[i] == layer) k = i;
+  for (int i = 0; i < kN; i++) if (kLayers[i] == layer) k = i;
   if (k < 0) return;
   std::vector<float> h(n);
   CHECK(hipMemcpy(h.data(), dev, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
@@ -37,11 +40,16 @@ static void probe(const char* step, int layer, int, void* raw, uint64_t n, bool,
     for (uint32_t d = 0; d < c->D; d++) {
       double s = 0;
       for (uint32_t q = 0; q < c->hc; q++) s += h[((uint64_t) t * c->hc + q) * c->D + d];
-      c->feat[((uint64_t) t * 5 + k) * c->D + d] = (float) (s / c->hc);
+      c->feat[((uint64_t) t * kN + k) * c->D + d] = (float) (s / c->hc);
     }
 }
 int main(int argc, char** argv) {
   CHECK(argc == 6);  // model ids.txt P G out-prefix
+  if (const char* ls = std::getenv("CAPTURE_LAYERS")) {
+    kN = 0;
+    for (const char* p = ls; *p && kN < 8; p = std::strchr(p, ',') ? std::strchr(p, ',') + 1 : p + std::strlen(p))
+      kLayers[kN++] = std::atoi(p);
+  }
   if (const char* sh = std::getenv("CAPTURE_SHIFT"))
     for (int& l : kLayers) l += std::atoi(sh);
   const uint32_t P = atoi(argv[3]), G = atoi(argv[4]), N = P + G;
@@ -67,8 +75,7 @@ int main(int argc, char** argv) {
   }
   ids.push_back(t);  // the token after the last: the last position's pick
   q4x_seq_destroy(s);
-  Cap c{std::vector<float>((uint64_t) N * 5 * 2560), N, (uint32_t) w->geo.hc, (uint32_t) w->geo.n_embd};
-  CHECK(c.D == 2560);
+  Cap c{std::vector<float>((uint64_t) N * kN * w->geo.n_embd), N, (uint32_t) w->geo.hc, (uint32_t) w->geo.n_embd};
   Q4xSeq* s2 = q4x_seq_create(f, err);
   q4x_forward_probe(f, probe, &c);
   CHECK(s2 && q4x_batch(f, s2, ids.data(), N, 0, err));

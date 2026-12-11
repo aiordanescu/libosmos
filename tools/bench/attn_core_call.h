@@ -179,13 +179,13 @@ inline bool core_ops_sparse_attn(const float* q, const void* ring, uint32_t ring
 // old arguments' meanings; the MTP's old scratch not needed (the core's own)
 inline bool attn_core_draft_call(bool f16, const float* q, uint32_t n_q, int32_t pos0, const float* kb, const float* vb,
                                  const void* kr, const void* vr, uint32_t ring_rows, int32_t ctx_from, uint32_t heads,
-                                 uint32_t kv_heads, uint32_t window, float* out, void* stream) {
+                                 uint32_t kv_heads, uint32_t window, float* out, void* stream, bool causal = false) {
   if (pos0 < 0 || ctx_from < 0) return false;
   AttnCoreDesc d{};
   d.heads = heads, d.kv_heads = kv_heads, d.dk = d.dv = 128, d.k_rows = d.v_rows = f16 ? ATTN_ROWS_F16 : ATTN_ROWS_F32;
   d.window = window, d.slots = ring_rows, d.scaling = 1.0f / sqrtf(128.0f), d.term = ATTN_TERM_NONE;
   d.sink = ATTN_SINK_NONE, d.gate = ATTN_GATE_NONE, d.block = ATTN_BLOCK_DRAFT, d.max_tokens = n_q;
-  d.max_keys = ring_rows + n_q;
+  d.max_keys = ring_rows + n_q, d.causal = causal;
   AttnStep s{};
   s.q = q, s.n_tok = n_q, s.pos0 = (uint32_t) pos0, s.out = out;
   s.keys.k = kr, s.keys.v = vr, s.keys.key0 = (uint32_t) ctx_from, s.keys.own_k = kb, s.keys.own_v = vb;
@@ -198,6 +198,7 @@ inline bool core_ink2_mtp_attn(const float* q, uint32_t n_q, int32_t pos0, const
 }
 inline bool core_q4x_df_attn(const float* q, uint32_t n_q, int32_t pos0, const float* kb, const float* vb, const float* kr,
                              const float* vr, uint32_t ring_rows, int32_t ctx_from, uint32_t heads, uint32_t kv_heads,
-                             uint32_t window, float* out, void* stream) {
-  return attn_core_draft_call(false, q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, out, stream);
+                             uint32_t window, float* out, void* stream, bool causal = false) {
+  return attn_core_draft_call(false, q, n_q, pos0, kb, vb, kr, vr, ring_rows, ctx_from, heads, kv_heads, window, out, stream,
+                              causal);
 }

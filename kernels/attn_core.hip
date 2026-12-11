@@ -288,6 +288,7 @@ const char* draft_bad(const AttnCoreDesc& d) {
          : d.gate != ATTN_GATE_NONE ? "gate: a drafter's none"
          : d.unit ? "unit: a drafter's 0 (its family's split: its bits)"
          : d.ratio ? "ratio: a drafter's no picks"
+         : d.causal && (mtp || df16) ? "causal: a drafter's DFlash F32 ring alone (Qwen4's DFlash2)"
                    : nullptr;
 }
 
@@ -306,7 +307,7 @@ bool draft_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
                          d.slots, (int32_t) k.key0, d.heads, d.kv_heads, d.window, c.part, s.out, stream, k.block_table,
                          log2_u32(d.page_size));
   return attn_df::run(s.q, s.n_tok, (int32_t) s.pos0, k.own_k, k.own_v, (const float*) k.k, (const float*) k.v, d.slots,
-                      (int32_t) k.key0, d.heads, d.kv_heads, d.window, s.out, stream);
+                      (int32_t) k.key0, d.heads, d.kv_heads, d.window, s.out, stream, d.causal);
 }
 
 // a heads block's desc (Qwen's; osmos1.7b's and q35's, apart): its refusal, or nullptr
