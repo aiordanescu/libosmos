@@ -8,8 +8,10 @@ default; mtp: one GGUF, the model's MTP head; dfly: one safetensors, Hy4-flash's
 one GGUF, a block drafter (llama.cpp's architecture dflash: MiniCPM5's DSpark)), overlay (a file id or null), lsa (optional: a file id - latent sparse
 attention's maps, osmos.json's "lsa"), npu (optional: a release asset's id,
 a tarball of the NPU's kernels - a directory a format and kind), mmproj (optional: a file id - the model's vision
-projector, laid out with --vision: osmos.json's vision.mmproj, osmos-serve's --vision), rig (its row's: max_tokens, reserve, efforts, effort -
-one of them - and aliases), settings, gpu_gib (optional: its engine's smallest build - every expert streamed,
+projector, laid out with --vision: osmos.json's vision.mmproj, osmos-serve's --vision), dflash2 (optional: a file id - a
+DFlash2 block drafter's one GGUF, llama.cpp's architecture dflash with its candidate selector (Qwen4-35B-A3B's), laid out
+with --dflash2 as the pack's drafter, drafter_kind dflash, in place of its own; the default stays the pack's), rig (its
+row's: max_tokens, reserve, efforts, effort - one of them - and aliases), settings, gpu_gib (optional: its engine's smallest build - every expert streamed,
 before a conversation, measured - the installer's need; without, host.GPU_GIB_MEASURED). aliases (optional): {an old pack id: the pack it names now} - osmos-evo-a,
 osmos-evo since 0.7.6.
 
@@ -203,6 +205,14 @@ def drafter_beside(pack, recur):
     return recur is None or pack.get("drafter_kind", "dspark") in RECUR_DRAFTERS
 
 
+def with_dflash2(pid, pack):
+    """the pack as --dflash2 lays it out: its DFlash2 drafter (one GGUF, drafter_kind dflash) in place of its own drafter
+    (Qwen4's inline MTP head) - ManifestError for a pack without one"""
+    if not pack.get("dflash2"):
+        raise ManifestError(f"pack {pid} has no DFlash2 drafter (dflash2)")
+    return dict(pack, drafter=[pack["dflash2"]], drafter_kind="dflash")
+
+
 def recur_choice(m, pack, want):
     """what --recur asks of a pack: (the checkpoint's id, its entry, passes, omega, Prompt-Split, its adapter's id) -
     the pack's first adapter's default checkpoint, its passes, omega and mode unless `want` ({checkpoint, passes, cd,
@@ -290,7 +300,7 @@ def check(m):
                 raise ManifestError(f"pack {pid}: table slot {t.get('slot')!r} is not [no, count] with no <= count")
             if "stamp" not in m["files"][t["file"]]:
                 raise ManifestError(f"pack {pid}: table {t['file']} has no published stamp")
-        for k in ("picks", "overlay", "lsa", "engram", "mmproj"):
+        for k in ("picks", "overlay", "lsa", "engram", "mmproj", "dflash2"):
             if p.get(k) is not None:
                 _ref(m, pid, k, p[k])
         if p.get("table") is not None and p.get("engram") is not None:

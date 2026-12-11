@@ -3,7 +3,7 @@
 
     tools/install/osmos_install.py --list
     tools/install/osmos_install.py ud-iq1_s [ud-iq1_m] [--models DIR] [--have DIR ...] [--trust-size]
-                                   [--abliterated|--liberated] [--vision]
+                                   [--abliterated|--liberated] [--vision] [--dflash2]
                                    [--recur [CHECKPOINT] [--recur-passes T] [--recur-cd OMEGA]
                                     [--recur-prompt-split]]
                                    [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
@@ -13,7 +13,8 @@ the packs and their files: packs.json beside this (every file pinned to a commit
 from the user's own (--have: any file of its bytes and hash under those directories, renamed or not) or downloaded
 at its commit and checked; the engine built from this checkout; each pack laid out under --models (its shards, the
 Engram table as its slot, the picks, the drafter - DSpark's directory, or Qwen's MTP head - the overlay if
---abliterated, a looped adapter if --recur, the vision projector if --vision (image input: Qwen4's and Qwen3.8's mmproj), osmos.json). then --rig registers it
+--abliterated, a looped adapter if --recur, the vision projector if --vision (image input: Qwen4's and Qwen3.8's mmproj), the
+DFlash2 drafter in place of the pack's own if --dflash2 (Qwen4's), osmos.json). then --rig registers it
 in rig (~/.rig: a row rig launches, the default model only when asked; rig itself installed first when it is
 not here - its install.sh at the manifest's pinned release, checked by SHA-256), --serve starts osmos-api. design: DESIGN.md,
 "the installer"."""
@@ -93,10 +94,12 @@ def inputs(m, fid, made=lambda fid: False):
     return [d["patch"], d["key"]] + d["model"]
 
 
-def needed(m, pids, abliterated, made=lambda fid: False, recur=None, vision=False):
+def needed(m, pids, abliterated, made=lambda fid: False, recur=None, vision=False, dflash2=False):
     ids = []
     for pid in pids:
         p = m["packs"][pid]
+        if dflash2 and p.get("dflash2"):  # (its DFlash2 drafter in place of its own)
+            p = manifest.with_dflash2(pid, p)
         for fid in p["shards"]:
             ids += inputs(m, fid, made)
         ids += [p["table"]["file"]] if p.get("table") else []
@@ -225,6 +228,18 @@ def recur_ask(m, a):
     return want
 
 
+def dflash2_ask(m, a, recur):
+    """--dflash2 refused before anything is fetched: a pack with no DFlash2 drafter, or one beside --recur where this
+    build runs none beside a looped adapter (manifest.RECUR_DRAFTERS: osmos-serve refuses it by name)"""
+    for pid in a.packs if a.dflash2 else []:
+        p = m["packs"][pid]
+        if not p.get("dflash2"):
+            raise SystemExit(f"--dflash2: pack {pid} has no DFlash2 drafter (its own: {p.get('drafter_kind', 'dspark')})")
+        if not manifest.drafter_beside(manifest.with_dflash2(pid, p), recur):
+            raise SystemExit(f"--dflash2 --recur {pid}: this build runs no DFlash2 drafter beside a looped adapter - "
+                             "one or the other")
+
+
 def parser():
     ap = argparse.ArgumentParser(description="osmos-install: a pack from a stock Strix Halo, or from files you have")
     ap.add_argument("packs", nargs="*")
@@ -254,6 +269,9 @@ def parser():
                          "answer's tokens bridged (Uniform, every token bridged, by default)")
     ap.add_argument("--vision", action="store_true",
                     help="image input (opt-in): the pack's vision projector (mmproj) fetched and named in osmos.json")
+    ap.add_argument("--dflash2", action="store_true",
+                    help="the pack's DFlash2 block drafter (opt-in: Qwen4-35B-A3B's, unsloth's Q8_0 GGUF of RadixArk's "
+                         "checkpoint) fetched and named osmos.json's drafter, in place of the inline MTP head")
     ap.add_argument("--npu", action="store_true",
                     help="the NPU beside the GPU for prompts (0.7.0, opt-in): its kernels fetched, osmos built with it")
     ap.add_argument("--ctx", type=ctx_length, default=None,
@@ -374,6 +392,9 @@ def run():
                 qd = p["quality"]
                 print(f"{'':12s} quality: KL {qd.get('wiki_kld', '-')} on Wiki text, {qd.get('agent_kld', '-')} on agent "
                       f"traces (0 the model's own weights; lower is closer)")
+            if p.get("dflash2"):  # (its DFlash2 drafter, opt-in)
+                print(f"{'':12s} --dflash2: a DFlash2 block drafter ({m['files'][p['dflash2']]['path']}) in place of its "
+                      f"{p.get('drafter_kind', 'dspark')} one")
             for lid in manifest.pack_adapters(p):  # (its looped adapters, opt-in)
                 l = m["recur"][lid]
                 print(f"{'':12s} --recur: a looped adapter ({l['format']}), T {l['checkpoints'][l['default']]['passes']} "
@@ -397,9 +418,10 @@ def run():
     for pid in a.packs if a.vision else []:
         if not m["packs"][pid].get("mmproj"):
             raise SystemExit(f"--vision: pack {pid} has no vision projector (it reads text alone)")
+    dflash2_ask(m, a, recur)
     print("the files:")
     made = lambda fid: layout.made(m, fid, a.models, a.have, a.trust_size)  # noqa: E731
-    ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made, recur=recur, vision=a.vision) +
+    ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made, recur=recur, vision=a.vision, dflash2=a.dflash2) +
                              ([m["packs"][p]["npu"] for p in a.packs] if a.npu else [])))
     found, fetch_ids = plan(m, ids, a.have, a.trust_size)
     for pid in a.packs if recur is not None else []:
@@ -420,7 +442,7 @@ def run():
     for pid in a.packs:
         print(f"the pack {pid}:")
         cfgs.append(layout.lay(m, pid, a.models, a.have, a.trust_size, a.abliterated, get, found, npu=a.npu, ctx=a.ctx,
-                               recur=recur, vision=a.vision))
+                               recur=recur, vision=a.vision, dflash2=a.dflash2))
         print(f"  {cfgs[-1]}")
     if a.rig:
         print("rig:")
