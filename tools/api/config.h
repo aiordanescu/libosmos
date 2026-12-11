@@ -28,6 +28,8 @@ typedef struct Config
   bool no_draft_depth; /* osmos-serve's --no-draft-depth ("draft_depth": false: Qwen's MTP head under the floors alone) */
   char keep[16];     /* osmos-serve's --keep ("keep": a count of experts a layer): "" every expert */
   bool profile;      /* osmos-serve's --profile (a measurement's build: a step's sections timed, said at its end) */
+  char drafter_feature[16]; /* osmos-serve's --drafter-feature ("drafter_feature": mean or hc_mixed, a DFlash2
+                               drafter's feature where its file records none): "" the file's */
   char rope_stages[256]; /* osmos-serve's --rope-stages (osmos1.7b's YaRN stages, "from:factor,..."): "" none */
   double temperature, top_p; /* the pack's sampling, a request's unset (its release's); temperature 0 greedy (the
                                 default), top_p 1 */

@@ -261,6 +261,10 @@ static bool field(Config *c, const char *k, const Json *v, char *err)
     return str(v, c->picks, sizeof c->picks, k, err);
   if (!strcmp(k, "drafter"))
     return str(v, c->drafter, sizeof c->drafter, k, err);
+  if (!strcmp(k, "drafter_feature")) /* (a DFlash2 drafter's feature where its file records none) */
+    return v->type == JSON_STRING && (!strcmp(v->s, "mean") || !strcmp(v->s, "hc_mixed"))
+               ? str(v, c->drafter_feature, sizeof c->drafter_feature, k, err)
+               : fail(err, "mean or hc_mixed", k);
   if (!strcmp(k, "overlay"))
     return str(v, c->overlay, sizeof c->overlay, k, err);
   if (!strcmp(k, "lsa"))
@@ -447,6 +451,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push(argv, &n, "--no-int8");
   if (ok && c->no_draft_depth)
     ok = push(argv, &n, "--no-draft-depth");
+  if (ok && c->drafter_feature[0])
+    ok = push2(argv, &n, "--drafter-feature", c->drafter_feature);
   if (ok && c->keep[0])
     ok = push2(argv, &n, "--keep", c->keep);
   if (ok && c->profile)

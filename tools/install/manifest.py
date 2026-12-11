@@ -11,7 +11,10 @@ attention's maps, osmos.json's "lsa"), npu (optional: a release asset's id,
 a tarball of the NPU's kernels - a directory a format and kind), mmproj (optional: a file id - the model's vision
 projector, laid out with --vision: osmos.json's vision.mmproj, osmos-serve's --vision), dflash2 (optional: a file id - a
 DFlash2 block drafter's one GGUF, llama.cpp's architecture dflash with its candidate selector (Qwen4-35B-A3B's), laid out
-with --dflash2 as the pack's drafter, drafter_kind dflash2, in place of its own; the default stays the pack's), rig (its
+with --dflash2 as the pack's drafter, drafter_kind dflash2, in place of its own; the default stays the pack's),
+dflash2_feature (optional, beside dflash2: mean or hc_mixed - the drafter's taps' feature where its file records none,
+osmos.json's drafter_feature with --dflash2: the published Qwen4 Q8_0 has no target_feature, its checkpoint trained on
+hc_mixed), rig (its
 row's: max_tokens, reserve, efforts, effort - one of them - and aliases), settings, gpu_gib (optional: its engine's smallest build - every expert streamed,
 before a conversation, measured - the installer's need; without, host.GPU_GIB_MEASURED). aliases (optional): {an old pack id: the pack it names now} - osmos-evo-a,
 osmos-evo since 0.7.6.
@@ -38,6 +41,7 @@ from host import GPU_GIB_MEASURED
 
 VERSION = 1
 DRAFTER_KINDS = ("dspark", "mtp", "dfly", "dflash", "dflash2", "inline")
+DFLASH2_FEATURES = ("mean", "hc_mixed")  # a DFlash2 drafter's taps' feature (osmos.json's drafter_feature)
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -304,6 +308,11 @@ def check(m):
         for k in ("picks", "overlay", "lsa", "engram", "mmproj", "dflash2"):
             if p.get(k) is not None:
                 _ref(m, pid, k, p[k])
+        if "dflash2_feature" in p:
+            if p["dflash2_feature"] not in DFLASH2_FEATURES:
+                raise ManifestError(f"pack {pid}: dflash2_feature {p['dflash2_feature']!r}: mean or hc_mixed")
+            if not p.get("dflash2"):
+                raise ManifestError(f"pack {pid}: dflash2_feature without a DFlash2 drafter (dflash2)")
         if p.get("table") is not None and p.get("engram") is not None:
             raise ManifestError(f"pack {pid}: table and engram cannot both be set")
         r = p.get("recur")

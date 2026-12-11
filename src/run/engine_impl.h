@@ -44,6 +44,7 @@ enum
   OSMOS_TAKES_KEEP = 1u << 9,
   OSMOS_TAKES_DRAFT_DEPTH = 1u << 10,
   OSMOS_TAKES_RECUR = 1u << 11,
+  OSMOS_TAKES_DRAFTER_FEATURE = 1u << 13, /* a llama.cpp-layout DFlash2 drafter's feature (Qwen's) */
   OSMOS_TAKES_VISION = 1u << 12, /* image rows (osmos/run/engine.h's vision): its step_spans, its facts' vision */
 };
 

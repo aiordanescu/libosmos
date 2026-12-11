@@ -5,7 +5,7 @@
                      [--budget GiB|auto] [--fill GiB] [--max-tokens N] [--eos id,id] [--parallel N] [--no-guess]
                      [--stream-ngram] [--kv-q8] [--no-int8] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text>]
                      [--profile] [--rope-stages <from:factor,...>] [--npu <dir> [--npu-share S]] [--stats]
-                     [--no-fit-hint] [--draft-max N] [--keep N] [--no-draft-depth]
+                     [--no-fit-hint] [--draft-max N] [--keep N] [--no-draft-depth] [--drafter-feature mean|hc_mixed]
                      [--vision <mmproj> [--vision-tokens N] | --vision-rows <dir>]
                      [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first]
                       [--recur-prompt-split]]
@@ -39,6 +39,9 @@
    --npu: the NPU's kernels' directory, the NPU beside the GPU; --npu-share its share of a layer's pairs (0 to 1).
    --profile: a measurement's build - a step's sections timed (each after a synchronize: the bits the same), their
    totals on stderr at the engine's destroy (OsmosOptions' profile: Inkling's; the others refuse it).
+   --drafter-feature: a DFlash2 drafter's taps' feature where its file records none (OsmosOptions' drafter_feature:
+   a pack's setting for the published Qwen4 Q8_0, llama.cpp's layout, whose checkpoint was trained on hc_mixed); a
+   file that states another, another drafter or another family refuses it.
    --rope-stages: osmos1.7b's YaRN stages, "from:factor,..." (OsmosOptions' rope_stages: a table tried without a build;
    malformed, or another family's, refused).
    --draft-max: a lane's most drafts a round (0, the default: its drafter's block) - the verify's rows a lane; the
@@ -104,7 +107,8 @@ static const char kUsage[] =
     "       [--kv-tokens N|auto | --kv-gb GiB] [--no-guess] [--stream-ngram] [--kv-q8] [--no-int8]\n"
     "       [--npu <dir> [--npu-share F]] [--overlay <gguf>] [--lsa <maps>] [--answer-after <text|#id>]\n"
     "       [--profile] [--rope-stages <from:factor,...>] [--no-fit-hint] [--draft-max N] [--draft-cum F]\n"
-    "       [--keep N] [--no-draft-depth] [--vision <mmproj> [--vision-tokens N] | --vision-rows <dir>]\n"
+    "       [--keep N] [--no-draft-depth] [--drafter-feature mean|hc_mixed]\n"
+    "       [--vision <mmproj> [--vision-tokens N] | --vision-rows <dir>]\n"
     "       [--recur <path> --recur-passes T [--recur-cd omega] [--recur-cd-ref prev|first] [--recur-prompt-split]]\n"
     "       [--no-slots | --slot-dir <dir> --slot-cap N --slot-gb GB --slot-ram-gb GB --slot-min N --slot-days D]\n"
     "       [--stats] [--serve] [--version] [--help]\n";
@@ -400,7 +404,7 @@ int main(int argc, char **argv)
   const char *model = NULL, *engram = NULL, *picks = NULL, *dspark = NULL, *overlay = NULL, *lsa = NULL;
   const char *max_ctx_arg = NULL, *max_tok_arg = NULL, *budget_arg = NULL, *fill_arg = NULL, *par_arg = NULL;
   const char *kv_tok_arg = NULL, *kv_gb_arg = NULL, *eos_arg = NULL, *answer_after = NULL;
-  const char *npu_arg = NULL, *share_arg = NULL, *rope_stages = NULL;
+  const char *npu_arg = NULL, *share_arg = NULL, *rope_stages = NULL, *drafter_feature = NULL;
   const char *draft_max_arg = NULL, *draft_cum_arg = NULL;
   const char *recur = NULL, *recur_passes_arg = NULL, *recur_cd_arg = NULL, *cd_ref = NULL;
   const char *slot_dir = NULL, *slot_cap_arg = NULL, *slot_gb_arg = NULL, *slot_ram_arg = NULL, *slot_min_arg = NULL,
@@ -445,7 +449,7 @@ int main(int argc, char **argv)
              !strcmp(a, "--slot-dir") || !strcmp(a, "--slot-cap") || !strcmp(a, "--slot-gb") ||
              !strcmp(a, "--slot-ram-gb") || !strcmp(a, "--slot-min") || !strcmp(a, "--slot-days") ||
              !strcmp(a, "--keep") || !strcmp(a, "--vision-rows") || !strcmp(a, "--vision") ||
-             !strcmp(a, "--vision-tokens"))
+             !strcmp(a, "--vision-tokens") || !strcmp(a, "--drafter-feature"))
     {
       if (i + 1 >= argc)
       {
@@ -472,6 +476,7 @@ int main(int argc, char **argv)
       else if (!strcmp(a, "--npu")) npu_arg = v;
       else if (!strcmp(a, "--npu-share")) share_arg = v;
       else if (!strcmp(a, "--rope-stages")) rope_stages = v;
+      else if (!strcmp(a, "--drafter-feature")) drafter_feature = v;
       else if (!strcmp(a, "--draft-max")) draft_max_arg = v;
       else if (!strcmp(a, "--draft-cum")) draft_cum_arg = v;
       else if (!strcmp(a, "--recur")) recur = v;
@@ -640,6 +645,7 @@ int main(int argc, char **argv)
                           .picks = picks,
                           .no_guess = no_guess,
                           .drafter = dspark,
+                          .drafter_feature = drafter_feature,
                           .fill_set = true,
                           .fill = sv.ram_kept,
                           .stream_ngram = stream_ngram,

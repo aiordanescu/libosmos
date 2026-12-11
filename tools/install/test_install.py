@@ -171,8 +171,10 @@ class Manifest(unittest.TestCase):
                          ("unsloth/Qwen4-35B-A3B-GGUF", "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
                           "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", 431124544,
                           "641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"))
-        self.assertEqual({pid: (p["dflash2"], p["drafter_kind"]) for pid, p in m["packs"].items() if p.get("dflash2")},
-                         {pid: ("qwen4-35b-dflash2-q8", "inline") for pid in
+        # its file records no target_feature; the checkpoint was trained on the hc-mixed input: the packs state it
+        self.assertEqual({pid: (p["dflash2"], p["drafter_kind"], p.get("dflash2_feature"))
+                          for pid, p in m["packs"].items() if p.get("dflash2")},
+                         {pid: ("qwen4-35b-dflash2-q8", "inline", "hc_mixed") for pid in
                           ("qwen4-35b-a3b-q4", "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs")})
         self.assertNotIn("qwen4-35b-dflash2-q8", osmos_install.needed(m, ["qwen4-35b-a3b-gsq-iq3xxs"], False))
         self.assertEqual(osmos_install.needed(m, ["qwen4-35b-a3b-gsq-iq3xxs"], False, dflash2=True)[-1],
@@ -692,8 +694,9 @@ class Layout(unittest.TestCase):
             gguf(df, 1, 1, b"f" * 300)
             m = {"version": 1, "rig": RIG_PIN, "files": {"s1": entry(shard), "df": entry(df)},
                  "packs": {"q": {"title": "t", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
-                                 "drafter_kind": "inline", "dflash2": "df", "overlay": None,
-                                 "rig": dict(ROW, id="qd", aliases=["qd"]), "settings": {"max_context": 4096}},
+                                 "drafter_kind": "inline", "dflash2": "df", "dflash2_feature": "hc_mixed",
+                                 "overlay": None, "rig": dict(ROW, id="qd", aliases=["qd"]),
+                                 "settings": {"max_context": 4096}},
                            "t": {"title": "t", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
                                  "drafter_kind": "inline", "overlay": None, "rig": dict(ROW, id="td", aliases=["td"]),
                                  "settings": {}}}}
@@ -703,11 +706,26 @@ class Layout(unittest.TestCase):
             self.assertEqual(osmos_install.needed(m, ["t"], False, dflash2=True), ["s1"])
             cfg = layout.read_config(layout.lay(m, "q", models, [have], trust_size=False, abliterated=False, fetch=None))
             self.assertEqual(cfg["drafter"], "inline")                             # the default: the pack's own
+            self.assertNotIn("drafter_feature", cfg)                               # (the inline head: no feature)
             self.assertFalse(os.path.exists(os.path.join(models, "q", "dflash-q-Q8_0.gguf")))
             cfg = layout.read_config(layout.lay(m, "q", models, [have], False, False, None, dflash2=True))
             pack = os.path.join(models, "q")
             self.assertEqual(cfg["drafter"], os.path.join(pack, "dflash-q-Q8_0.gguf"))  # the file, osmos.json's drafter
             self.assertEqual(os.path.realpath(cfg["drafter"]), os.path.realpath(df))
+            self.assertEqual(cfg["drafter_feature"], "hc_mixed")  # the pack's feature for a file that records none
+            for bad, why in (("stream_mean", "mean or hc_mixed"), (None, "mean or hc_mixed")):
+                x = json.loads(json.dumps(m))
+                x["packs"]["q"]["dflash2_feature"] = bad
+                with self.assertRaisesRegex(manifest.ManifestError, why):
+                    manifest.check(x)
+            x = json.loads(json.dumps(m))
+            x["packs"]["t"]["dflash2_feature"] = "mean"
+            with self.assertRaisesRegex(manifest.ManifestError, "without a DFlash2 drafter"):
+                manifest.check(x)
+            x = json.loads(json.dumps(m))
+            del x["packs"]["q"]["dflash2_feature"]  # (none stated: osmos.json's drafter_feature absent, the file's)
+            cfg = layout.read_config(layout.lay(x, "q", os.path.join(d, "m2"), [have], False, False, None, dflash2=True))
+            self.assertNotIn("drafter_feature", cfg)
             self.assertEqual(m["packs"]["q"]["drafter_kind"], "inline")             # (the manifest's pack untouched)
             self.assertEqual(manifest.with_dflash2("q", m["packs"]["q"])["drafter"], ["df"])
             self.assertEqual(manifest.with_dflash2("q", m["packs"]["q"])["drafter_kind"], "dflash2")
