@@ -58,11 +58,34 @@ static bool embed(Q4xForward *f, const Q4xRun *r, uint32_t runs, const int32_t *
   return ok && q4x_streams(b->x, n, (uint32_t)g->hc, (uint32_t)g->n_embd, b->h, NULL);
 }
 
-/* a layer's part before its routed experts, over n tokens (b's rows from 0, the runs' t0 from 0): the n-gram layer,
-   the mixer, the DeltaNet or the attention (its state slot's: the layer's own, or a looped core's pass's), the FFN's
-   mixer into b.mixed, the shared expert. pending: the layer before's MoE output not yet in b.h - combined in the
-   mixer's norm launch, or alone where the residual is read first (the n-gram layer, a probe) */
-static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot, uint32_t n, bool pending)
+/* the hc-mixed taps (sglang's qwen4_exp.py _prepare_attn_stage captures layer id + 1's hyper-connection mix, gufo's
+   target_feature hc_mixed the same): b.mixed's rows as the attention reads them - the hc_attn norm's streams, gated,
+   their mean - one strided copy into the tap's column of b.taps ([token][n_taps][n_embd], the step's rows: b.taps is
+   no sub-batch's view, so the rows from k0). probe "hc_mixed": the rows copied, the tests' reference */
+bool q4x_tap_mixed(Q4xForward *f, int l, uint32_t k0, uint32_t n)
+{
+  if (f->tap_feature != Q4X_DF_FEATURE_HC_MIXED)
+    return true;
+  const uint64_t D = (uint64_t)f->w->geo.n_embd, T = (uint64_t)f->n_taps * D;
+  bool ok = true;
+  for (uint32_t k = 0; ok && k < f->n_taps; k++)
+    if (f->tap_layer[k] + 1 == l)
+    {
+      ok = hipMemcpy2DAsync(f->b.taps + (uint64_t)k0 * T + k * D, T * sizeof(float), f->b.mixed, D * sizeof(float),
+                            D * sizeof(float), n, hipMemcpyDeviceToDevice, NULL) == hipSuccess;
+      if (ok)
+        q4x_seen(f, "hc_mixed", l, f->b.mixed, n * D);
+    }
+  return ok;
+}
+
+/* a layer's part before its routed experts, over n tokens (b's rows from 0, the runs' t0 from 0; the step's from k0):
+   the n-gram layer, the mixer (an HC_MIXED tap's rows kept: q4x_tap_mixed), the DeltaNet or the attention (its state
+   slot's: the layer's own, or a looped core's pass's), the FFN's mixer into b.mixed, the shared expert. pending: the
+   layer before's MoE output not yet in b.h - combined in the mixer's norm launch, or alone where the residual is read
+   first (the n-gram layer, a probe) */
+static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot, uint32_t k0, uint32_t n,
+                       bool pending)
 {
   const Q4xGeometry *g = &f->w->geo;
   const Q4xLayer *L = &f->w->layer[l];
@@ -78,7 +101,7 @@ static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int
     ok = q4x_inj_wait(f) && q4x_hc_combine(b->h, b->out, b->inj, n, hc, D, inv, NULL), pending = false;
   return ok && (l != g->ple_layer || q4x_ple(f, r, runs, l, n)) &&
          q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, pending) &&
-         (g->recurrent[l] ? q4x_deltanet(f, r, runs, l, slot, n) : q4x_attention(f, L, c, runs, n)) &&
+         q4x_tap_mixed(f, l, k0, n) && (g->recurrent[l] ? q4x_deltanet(f, r, runs, l, slot, n) : q4x_attention(f, L, c, runs, n)) &&
          q4x_mix(f, L->hc_ffn_norm, L->hc_ffn_down, L->hc_ffn_up, L->hc_ffn_inject, n, true) &&
          q4x_moe_shared(f, L, n);
 }
@@ -125,7 +148,7 @@ static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisi
   const float inv = 1.0f / (float)hc;
   bool ok = true;
   if (n <= MM_MAX_TOKENS)
-    ok = layer_part(f, r, runs, l, slot, n, *pending);
+    ok = layer_part(f, r, runs, l, slot, 0, n, *pending);
   else
     for (uint32_t k0 = 0; ok && k0 < n; k0 += MM_MAX_TOKENS)
     {
@@ -133,14 +156,15 @@ static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisi
       Q4xRun sr[Q4X_MAX_RUNS];
       Q4xBuf saved;
       const uint32_t sn = sub_begin(f, r, runs, k0, m, sr, &saved);
-      ok = layer_part(f, sr, sn, l, slot, m, *pending);
+      ok = layer_part(f, sr, sn, l, slot, k0, m, *pending);
       sub_end(f, &saved);
     }
   ok = ok && q4x_moe(f, L, n);
   *pending = true;
   if (ok && f->probe) /* the layer's residual whole for the probe (l_last) */
     ok = q4x_inj_wait(f) && q4x_hc_combine(b->h, b->out, b->inj, n, hc, D, inv, NULL), *pending = false;
-  for (uint32_t k = 0; ok && k < f->n_taps; k++) /* a tap: the layer's residual whole, its streams' mean */
+  /* a MEAN tap: the layer's residual whole, its streams' mean (HC_MIXED's: q4x_tap_mixed, the layer after's) */
+  for (uint32_t k = 0; ok && f->tap_feature == Q4X_DF_FEATURE_MEAN && k < f->n_taps; k++)
     if (f->tap_layer[k] == l)
     {
       if (*pending)
