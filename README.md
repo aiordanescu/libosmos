@@ -82,7 +82,7 @@ Useful installer flags:
 - `--abliterated` / `--liberated`: overlay liberation or abliteration weights without modifying stock shards (Qwen4-35B-A3B-FP8 `kl2` 1.61 GiB BF16 overlay; DeepSeek & Qwen3.8 huihui-ai overlays).
 - `--npu`: enable optional XDNA 2 NPU prompt acceleration beside the GPU (`osmos-evo-1017`, `qwen38-ud-iq3_xxs`, `osmos1.7b`, `gsq-rco-coder`, `gsq-rco-coder-uncensored`).
 - `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: install and wire a recurrent-depth ("looped") adapter (`v0.27.0`: DeepSeek-V4.1 R5-A, Qwen4-35B-A3B `titus`/`xupremix`/`loop4hc`, Qwen3.8 `titus`/`alesha`) alongside compatible drafters (DSpark / MTP).
-- `--dflash2`: install and wire Qwen4-35B-A3B's DFlash2 block drafter (unsloth's `Q8_0` GGUF of RadixArk's checkpoint) in place of the inline MTP head, on all three Qwen4 packs (opt-in; the inline MTP head stays the default).
+- `--dflash2`: install and wire Qwen4-35B-A3B's DFlash2 block drafter (unsloth's `Q8_0` GGUF of RadixArk's checkpoint) in place of the inline MTP head, on all three Qwen4 packs (opt-in; the inline MTP head stays the default). Its taps run on the hc-mixed input the checkpoint was trained on (the pack's `dflash2_feature`, `osmos.json`'s `drafter_feature`).
 - `--vision`: install and wire the pack's pinned BF16 vision projector (`v0.28.0–0.28.1`: all Qwen4-35B-A3B packs — FP8, Q4, GSQ-RCO — and Qwen3.8-Flash-Next) for native GPU multimodal `image_url` input.
 - `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) under `~/.local/share/osmos/<version>` (manage upgrades with `--upgrade`, `--rollback`, `--versions`, `--prune`).
 

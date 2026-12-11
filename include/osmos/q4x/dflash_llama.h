@@ -12,9 +12,12 @@
    selector_hidden / selector_predecessor / selector_successor: unsloth's and gufo-org's Qwen4-35B-A3B files) read into
    the house's Q4xDflash - the same drafter tools/convert/dflash2_gguf.py's GGUF (architecture dflash2) holds, under
    llama.cpp's names and keys */
+#define Q4X_DF_FEATURE_FILE (-1) /* feature: the file's own target_feature, absent the streams' mean */
+
 bool q4x_dflash_llama_is(const Gguf *g);
-Q4xDflash *q4x_dflash_llama_create(const Gguf *g, const Q4xWeights *target, char err[OSMOS_ERR]);
-Q4xDflash *q4x_dflash_llama_create_for(const Gguf *g, const Q4xDflashTarget *target, char err[OSMOS_ERR]);
+Q4xDflash *q4x_dflash_llama_create(const Gguf *g, const Q4xWeights *target, int feature, char err[OSMOS_ERR]);
+Q4xDflash *q4x_dflash_llama_create_for(const Gguf *g, const Q4xDflashTarget *target, int feature,
+                                       char err[OSMOS_ERR]);
 
 #endif
 
@@ -24,8 +27,10 @@ q4x_dflash_llama_is
   is architecture dflash too: its markov head markov_w1 / markov_w2, no selector_hidden - q4x_dflash_create_for's).
 
 q4x_dflash_llama_create
-  the drafter in g for the target w (its width, vocabulary and layer count; not a final-norm tap: q4x's). NULL with
-  why, the key or the tensor named.
+  the drafter in g for the target w (its width, vocabulary and layer count; not a final-norm tap: q4x's), its taps'
+  feature: Q4X_DF_FEATURE_FILE the file's, or a Q4X_DF_FEATURE_* a pack states for a file that records none (the
+  published Qwen4 Q8_0 has no target_feature; its checkpoint was trained on hc_mixed) - applied only where the file
+  has no target_feature key, one that states another refused by name. NULL with why, the key or the tensor named.
 
 q4x_dflash_llama_create_for
   the same against a target's shape. its keys (dflash.*, llama.cpp's DFlashModel's): block_count, embedding_length (the
@@ -38,7 +43,8 @@ q4x_dflash_llama_create_for
   it); target_layers each a layer's input (llama.cpp's +1 on the checkpoint's ids: taps[i] one less, the checkpoint's
   own, as DSpark's and dflash.h's convention); attention.causal a bool, absent false; target_feature (gufo-org's key)
   stream_mean or hc_mixed, absent stream_mean (llama.cpp's Qwen4 target feeds the streams' mean, gufo's reads an
-  absent key so) - hc_mixed with a tap at the target's last layer refused (no layer after it to mix);
+  absent key so) or the feature given (not Q4X_DF_FEATURE_FILE), a key that states another than the one given refused
+  - hc_mixed with a tap at the target's last layer refused (no layer after it to mix);
   final_logit_softcapping and selector_softcap_after_correction as DFlash2's softcap and softcap_after; logit_scale 1
   if present, attn_value_scale and input_embedding_scale absent (the kernels scale neither). then its tensors, each a
   role of Q4xDflash (dflash2_gguf.py's name in brackets): fc.weight, enc.output_norm.weight (hidden_norm),

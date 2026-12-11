@@ -128,7 +128,7 @@ bool q4x_dflash_llama_is(const Gguf *g)
   return arch && !strcmp(arch, "dflash") && gguf_tensor(g, "selector_hidden.weight");
 }
 
-static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry *g, char *err)
+static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, int feature, Q4xDflashGeometry *g, char *err)
 {
   GgufMeta m = {gg, err, NULL, 0};
   int embd = 0, kernel = 0, rot = 0;
@@ -200,6 +200,8 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
     return false;
   if (g->softcap_after && !(g->softcap > 0.0f))
     return meta_fail(&m, SP("selector_softcap_after_correction"), "set without final_logit_softcapping");
+  if (feature != Q4X_DF_FEATURE_FILE && feature != Q4X_DF_FEATURE_MEAN && feature != Q4X_DF_FEATURE_HC_MIXED)
+    return osmos_fail(err, "q4x_dflash_llama_create: a feature neither mean nor hc_mixed (%d)", feature);
   g->feature = Q4X_DF_FEATURE_MEAN; /* absent: the streams' mean (llama.cpp's Qwen4 target's, gufo's reading) */
   if (meta_present(&m, SP("target_feature")))
   {
@@ -210,7 +212,13 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
       g->feature = Q4X_DF_FEATURE_HC_MIXED;
     else if (strcmp(f->v.s, "stream_mean") != 0)
       return meta_fail(&m, SP("target_feature"), "must be stream_mean or hc_mixed");
+    if (feature != Q4X_DF_FEATURE_FILE && feature != g->feature) /* (a pack's setting against the file's own) */
+      return meta_fail(&m, SP("target_feature"), feature == Q4X_DF_FEATURE_HC_MIXED
+                                                      ? "stream_mean, but the drafter's feature given is hc_mixed"
+                                                      : "hc_mixed, but the drafter's feature given is mean");
   }
+  else if (feature != Q4X_DF_FEATURE_FILE) /* (none recorded: the pack's) */
+    g->feature = feature;
   if (g->feature == Q4X_DF_FEATURE_HC_MIXED && g->taps[n - 1] + 1 >= t->n_layers) /* (read in layer taps[i] + 1) */
     return meta_fail(&m, SP("target_feature"), "hc_mixed with a tap at the last layer: no layer after it to mix");
   g->n_taps = (int)n, g->n_embd = embd, g->n_vocab = t->n_vocab, g->valid_vocab = valid, g->final_tap = false;
@@ -218,15 +226,15 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, Q4xDflashGeometry
   return true;
 }
 
-Q4xDflash *q4x_dflash_llama_create(const Gguf *g, const Q4xWeights *target, char err[OSMOS_ERR])
+Q4xDflash *q4x_dflash_llama_create(const Gguf *g, const Q4xWeights *target, int feature, char err[OSMOS_ERR])
 {
   if (!target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_llama_create", "no drafter or no target"), NULL;
   const Q4xDflashTarget t = {target->geo.n_embd, target->geo.n_vocab, target->geo.n_layers, 0, false};
-  return q4x_dflash_llama_create_for(g, &t, err);
+  return q4x_dflash_llama_create_for(g, &t, feature, err);
 }
 
-Q4xDflash *q4x_dflash_llama_create_for(const Gguf *g, const Q4xDflashTarget *target, char err[OSMOS_ERR])
+Q4xDflash *q4x_dflash_llama_create_for(const Gguf *g, const Q4xDflashTarget *target, int feature, char err[OSMOS_ERR])
 {
   if (!g || !target)
     return osmos_fail(err, "%s: %s", "q4x_dflash_llama_create", "no drafter or no target"), NULL;
@@ -238,7 +246,7 @@ Q4xDflash *q4x_dflash_llama_create_for(const Gguf *g, const Q4xDflashTarget *tar
   if (!d || !taken)
     return free(d), free(taken), osmos_fail(err, "%s: %s", "q4x_dflash_llama_create", "out of memory"), NULL;
   d->model = g;
-  bool ok = geometry(g, target, &d->geo, err);
+  bool ok = geometry(g, target, feature, &d->geo, err);
   for (size_t i = 0; ok && i < sizeof tops / sizeof *tops; i++)
     ok = (*(const GgufTensor **)((char *)d + tops[i].field) = claim(g, taken, &d->geo, &tops[i], tops[i].name, err));
   char name[NAME_MAX_LEN];

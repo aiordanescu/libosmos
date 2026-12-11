@@ -4,7 +4,8 @@
    heads of 128, ff 6144, a block of 8, window 2048, conv group 16, a rank-256 selector of 16 candidates, mask token
    248077, causal, the taps the checkpoint's 19 .. 35 (the file's inputs of 20 .. 36), the streams' mean (no
    target_feature: llama.cpp's) - every tensor given its role; then the file edited in memory, each refusal's cause
-   named. gufo-org's Q4_K_M (target_feature hc_mixed) and unsloth's Q4_K_M: their selector codebooks Q4_K, refused by
+   named; a feature given (a pack's drafter_feature) applied where the file records none, refused against one it
+   states. gufo-org's Q4_K_M (target_feature hc_mixed) and unsloth's Q4_K_M: their selector codebooks Q4_K, refused by
    name. OSMOS_TEST_QWEN4_DFLASH2 (the Q8_0), OSMOS_TEST_QWEN4_DFLASH2_Q4KM, OSMOS_TEST_QWEN4_DFLASH2_GUFO: the files,
    else ~/Models/qwen4-35b-a3b/MTP/ and ~/Models/qwen4-35b-a3b/DFlash2/. OSMOS_TEST_QWEN4_TARGET: the target's first
    shard, its shape checked against the one used here. each skipped without */
@@ -27,6 +28,7 @@
 
 static Gguf *draft;
 static const Q4xDflashTarget qwen4 = {2048, 248320, 40, 0, false};
+static int given = Q4X_DF_FEATURE_FILE; /* the feature a pack gives (osmos.json's drafter_feature), or the file's */
 
 static GgufKv *kv(const char *key)
 {
@@ -46,7 +48,7 @@ static void refused_for(const Q4xDflashTarget *t, const char *what, const char *
 {
   char err[OSMOS_ERR] = "";
   osmos_clear(err);
-  Q4xDflash *d = q4x_dflash_llama_create_for(draft, t, err);
+  Q4xDflash *d = q4x_dflash_llama_create_for(draft, t, given, err);
   if (d || !strstr(err, needle))
   {
     printf("  %s: %s (err \"%s\", wanted \"%s\")\n", what, d ? "ACCEPTED" : "wrong reason", err, needle);
@@ -61,7 +63,7 @@ static Q4xDflash *accepted(void)
 {
   char err[OSMOS_ERR] = "";
   osmos_clear(err);
-  Q4xDflash *d = q4x_dflash_llama_create_for(draft, &qwen4, err);
+  Q4xDflash *d = q4x_dflash_llama_create_for(draft, &qwen4, given, err);
   if (!d)
     printf("  refused: %s\n", err), exit(1);
   return d;
@@ -131,7 +133,7 @@ static void q4km(Gguf *g, const char *what)
     return;
   assert(q4x_dflash_llama_is(g));
   osmos_clear(err);
-  assert(!q4x_dflash_llama_create_for(g, &qwen4, err));
+  assert(!q4x_dflash_llama_create_for(g, &qwen4, Q4X_DF_FEATURE_FILE, err));
   if (!strstr(err, "selector_predecessor.weight") || !strstr(err, "Q8_0"))
     printf("  %s: wrong reason (%s)\n", what, err), exit(1);
   printf("  %s: %s\n", what, err);
@@ -144,8 +146,8 @@ int main(void)
   char err[OSMOS_ERR] = "";
   const char *home = getenv("HOME") ? getenv("HOME") : "";
   osmos_clear(err);
-  assert(!q4x_dflash_llama_create_for(NULL, &qwen4, err) && err[0]);
-  assert(!q4x_dflash_llama_create(NULL, NULL, err));
+  assert(!q4x_dflash_llama_create_for(NULL, &qwen4, Q4X_DF_FEATURE_FILE, err) && err[0]);
+  assert(!q4x_dflash_llama_create(NULL, NULL, Q4X_DF_FEATURE_FILE, err));
   assert(!q4x_dflash_llama_is(NULL));
   target_shape();
   q4km(open_file("OSMOS_TEST_QWEN4_DFLASH2_Q4KM", DRAFT_Q4KM, home, "unsloth's Q4_K_M"), "unsloth's Q4_K_M");
@@ -235,8 +237,27 @@ int main(void)
   nm->v.s = (char *)"mean", refused("target_feature mean (gufo's word: stream_mean)", "stream_mean or hc_mixed");
   nm->v.s = (char *)"hc_mixed", tl[4] = 40;
   refused("hc_mixed at the last layer", "no layer after it"), tl[4] = t4;
+  /* a feature given (a pack's drafter_feature) against a file that states one: the same kept, another refused */
+  given = Q4X_DF_FEATURE_HC_MIXED;
+  d = accepted(), assert(d->geo.feature == Q4X_DF_FEATURE_HC_MIXED), q4x_dflash_destroy(d);
+  given = Q4X_DF_FEATURE_MEAN, refused("hc_mixed in the file, mean given", "the drafter's feature given is mean");
+  nm->v.s = (char *)"stream_mean";
+  d = accepted(), assert(d->geo.feature == Q4X_DF_FEATURE_MEAN), q4x_dflash_destroy(d);
+  given = Q4X_DF_FEATURE_HC_MIXED;
+  refused("stream_mean in the file, hc_mixed given", "the drafter's feature given is hc_mixed");
   nm->key = nk, nm->v.s = nv;
+  /* the file as published (no target_feature): the feature given applied, absent the streams' mean */
+  given = Q4X_DF_FEATURE_HC_MIXED;
+  d = accepted(), assert(d->geo.feature == Q4X_DF_FEATURE_HC_MIXED && d->geo.causal), q4x_dflash_destroy(d);
+  tl[4] = 40, refused("hc_mixed given, a tap at the last layer", "no layer after it"), tl[4] = t4;
+  given = Q4X_DF_FEATURE_MEAN;
+  d = accepted(), assert(d->geo.feature == Q4X_DF_FEATURE_MEAN), q4x_dflash_destroy(d);
+  given = 7, refused("a feature neither mean nor hc_mixed", "neither mean nor hc_mixed");
+  given = Q4X_DF_FEATURE_FILE;
+  d = accepted(), assert(d->geo.feature == Q4X_DF_FEATURE_MEAN), q4x_dflash_destroy(d);
   printf("    causal false accepted (both ways); target_feature hc_mixed and stream_mean read, absent stream_mean\n");
+  printf("    a feature given: applied to the file as published (hc_mixed, mean), the file's own kept where it states "
+         "the same, refused where it states another; none given: the streams' mean\n");
 
   printf("  its tensors:\n");
   GgufTensor *sh = tensor("selector_hidden.weight");

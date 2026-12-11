@@ -183,7 +183,7 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
     checkpoint laid out under <pack>/recur/ and osmos.json's recur object naming it (its folder, or its .safetensors).
     vision: its projector (mmproj) linked beside the shards and osmos.json's vision naming it - image input, osmos-serve's
     native encoder (--vision). dflash2: its DFlash2 drafter (one GGUF) linked and osmos.json's drafter naming it, in
-    place of the pack's own (--dflash2)"""
+    place of the pack's own (--dflash2), and its dflash2_feature (if any) as osmos.json's drafter_feature"""
     pack = m["packs"][pid]
     if dflash2:
         try:
@@ -218,6 +218,8 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
             src, _ = _resolve(m, fid, have, trust_size, fetch, found)
             cfg["drafter"] = os.path.join(out, os.path.basename(m["files"][fid]["path"]))
             _link(src, cfg["drafter"])
+            if pack.get("drafter_kind") == "dflash2" and pack.get("dflash2_feature"):  # (its file records none)
+                cfg["drafter_feature"] = pack["dflash2_feature"]
         elif pack.get("drafter"):
             d = os.path.join(out, "dspark")
             os.makedirs(d, exist_ok=True)

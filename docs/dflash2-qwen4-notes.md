@@ -70,7 +70,7 @@ behavior.
 | `hc_mixed` taps: the mixed rows captured in `layer_part` of layer `taps[i] + 1`, at the sub-batch's row offset | `src/q4x/hip_q4x_step.c` (`q4x_tap_mixed`), `src/q4x/q4x_impl.h`, `test_q4x_taps_mixed_gpu` | done (branch `dflash2-qwen4-b`) |
 | The published GGUFs read directly (llama.cpp's `dflash` layout with `selector_*` tensors), routed by `e_create` | `src/q4x/dflash_llama.c`, `include/osmos/q4x/dflash_llama.h`, `src/run/hip_engine_q4x.c`, `test_q4x_dflash_llama` | done (branch `dflash2-qwen4-d`): unsloth `3260a77d` `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` loads, every tensor a role; no `target_feature` key there, so it runs with the streams' mean (what llama.cpp feeds it). The Q4_K_M files (unsloth's, gufo's) are refused by name: the selector's codebooks must be Q8_0 |
 | An opt-in drafter on the Qwen4 packs (the inline MTP head stays the default) | `tools/install/packs.json`, the installer | done (branch `dflash2-qwen4-d`): `--dflash2` lays out drafter kind `dflash2` from the pack's `dflash2` key (`qwen4-35b-dflash2-q8`, the Q8_0 file above); the packs keep `drafter_kind: inline` |
-| End to end on stock: drafted == plain, bit for bit; accepted tokens a round; 1 / 4 / 8 lanes against the MTP head | `e_create`, osmos-serve (`tools/serve/decode_bench.py`) | drafted == plain at 1 and 4 lanes with the pinned unsloth Q8_0 file (the streams' mean): accepted / drafted 67 / 109 at 1 lane, 248 / 355 at 4 (1,024-token prompts, 128 greedy tokens); speed against the MTP head not run yet |
+| End to end on stock: drafted == plain, bit for bit; accepted tokens a round; 1 / 4 / 8 lanes against the MTP head | `e_create`, osmos-serve (`tools/serve/decode_bench.py`) | drafted == plain at 1 and 4 lanes with the pinned unsloth Q8_0 file (1,024-token prompts, 128 greedy tokens): with the packs' `hc_mixed` accepted / drafted 84 / 116 at 1 lane (43 steps, 2.95 tokens a step), 329 / 403 at 4, the converted file's own counts; read as the file records (the mean) 67 / 109 (60 steps, 2.12) and 248 / 355; speed against the MTP head not run yet |
 
 ### The causal mask, from the references
 
@@ -86,10 +86,18 @@ llama.cpp `common/speculative.cpp` (the block `[id_last, mask x 7]` at n .. n + 
 false), gufo `dflash2.hip` (`key - nctx > row` unseen). gufo alone measures the context window from the anchor for
 every place (a few more old rows for places 1 .. 7 once the context passes ~2041 tokens); osmos follows the others.
 
-Open, being measured: which feature the pack should run (the pinned file has no `target_feature`, so the streams'
-mean; the checkpoint was trained on `hc_mixed`, reachable today through `dflash2_gguf.py`); an outside reference for
-the drafter fed the hc-mixed input (`test_q4x_taps_mixed_gpu` checks where the rows land, against the forward's own
-probe); what limits the drafts a round (about 2.7 of the block's 7 in one run).
+The feature, settled by counts (section 4): `hc_mixed`. The pinned file records none, so the packs state it:
+`"dflash2_feature": "hc_mixed"` beside `"dflash2"`, which `--dflash2` writes as `osmos.json`'s `drafter_feature`
+(osmos-serve's `--drafter-feature`, `OsmosOptions.drafter_feature`). `q4x_dflash_llama_create` applies it only where
+the file has no `target_feature`; a file that states another is refused by name. Absent everywhere: the streams'
+mean, as before. dflash2_gguf.py's layout carries its own key and refuses the option.
+
+What cuts the drafts a round: the per-draft confidence floor `OSMOS_DRAFT_CONF_MIN` 0.1 (and the cumulative one
+a little), not the cost-depth rule of #109, which runs in the MTP path alone. The floors stay: with both off,
+hc_mixed needs 6 % fewer rounds (857 against 911) for 41 % more verified rows (1.87 a token against 1.33).
+
+Still open: an outside reference for the drafter fed the hc-mixed input (`test_q4x_taps_mixed_gpu` checks where the
+rows land, against the forward's own probe; the counts below are the end-to-end evidence).
 
 ## 3. Beside a looped core (a second PR, stacked on this one)
 
@@ -126,6 +134,21 @@ acceptance there is not measured.
 
 ## 4. Numbers
 
-None yet. Outside reference, gufo's own engine on Strix Halo (UD-Q4_K_XL): DFlash2 Q4_K_M is 8-10 % over the built-in
+Counts, not speed: stock `qwen4-35b-a3b-gsq-iq3xxs` with its streamed Engram, one lane, greedy, osmos-serve, five
+prompts (code, prose, short, a thinking prompt, a longer code prompt), 3,342 tokens in every cell, the default floors;
+the drafter RadixArk's checkpoint converted to Q8_0 (the same tensors as the pinned file), its feature set per row.
+A round is one verify of the lane. Drafted == plain in every cell.
+
+| Drafter | Rounds | Tokens a round | Accepted drafts a round | Accepted share | Verified rows a token |
+|---|---|---|---|---|---|
+| inline MTP head (the default, its cost-depth rule) | 933 | 3.58 | 2.58 | 66.9 % | 1.36 |
+| DFlash2, `hc_mixed` taps | 911 | 3.67 | 2.67 | 68.8 % | 1.33 |
+| DFlash2, `mean` taps (the pinned file read as it records) | 1,267 | 2.64 | 1.64 | 58.7 % | 1.44 |
+
+By rounds, DFlash2 with the right tap is about even with the inline MTP head on stock: 2.4 % fewer rounds, about the
+same rows. It beats the MTP head on the short, thinking and long-code prompts and loses on code and prose. Speed
+(tokens a second) is not measured yet.
+
+Outside reference, gufo's own engine on Strix Halo (UD-Q4_K_XL): DFlash2 Q4_K_M is 8-10 % over the built-in
 MTP head on short answers (1 user 134.6 vs 124.6 tok/s, 8 users 241.9 vs 219.6) and 5-15 % slower on long-context
 summaries. The MTP baseline on this build, stock `qwen4-35b-a3b-gsq-iq3xxs`, one lane: code 132.7, prose 81.7 tok/s.

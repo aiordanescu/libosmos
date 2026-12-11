@@ -111,6 +111,7 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
       {o->rope_stages != NULL, OSMOS_TAKES_ROPE_STAGES, "rope_stages (osmos1.7b's)"},
       {o->keep != 0, OSMOS_TAKES_KEEP, "keep (DeepSeek's)"},
       {o->no_draft_depth, OSMOS_TAKES_DRAFT_DEPTH, "no_draft_depth (Qwen's MTP head's)"},
+      {o->drafter_feature != NULL, OSMOS_TAKES_DRAFTER_FEATURE, "drafter_feature (Qwen's DFlash2 drafter's)"},
       {o->recur != NULL || o->recur_passes || o->recur_cd != 0.0f || o->recur_cd_first || o->recur_prompt_split,
        OSMOS_TAKES_RECUR,
        "recur (a looped adapter: DeepSeek-V4.1's R5-A, Qwen4's and Qwen3.8's alesha-v3 and Loop4-HC)"},

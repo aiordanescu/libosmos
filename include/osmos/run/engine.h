@@ -88,6 +88,10 @@ typedef struct OsmosOptions
   bool recur_prompt_split;
   bool vision; /* a build that takes image rows (below: "vision"): its step's rows' buffers made with it; the others
                   refuse it */
+  const char *drafter_feature; /* a DFlash2 drafter's taps' feature where its file records none, "mean" or "hc_mixed"
+                                  (osmos-serve's --drafter-feature, osmos.json's drafter_feature: a pack's setting for
+                                  the published Qwen4 Q8_0, llama.cpp's layout); NULL the file's, absent the streams'
+                                  mean. a file that states another refused; Qwen's alone, with such a drafter */
 } OsmosOptions;
 
 /*

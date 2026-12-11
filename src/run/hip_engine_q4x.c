@@ -106,6 +106,10 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     return osmos_fail(err, "out of memory"), NULL;
   const bool inline_mtp = o->drafter && m->w->geo.has_mtp &&
                           (!strcmp(o->drafter, "inline") || !strcmp(o->drafter, m->g->paths[0]));
+  if (o->drafter_feature && (inline_mtp || !o->drafter))
+    return osmos_fail(err, "drafter_feature %s: for llama.cpp's DFlash2 layout alone, not %s", o->drafter_feature,
+                      o->drafter ? "the inline MTP head" : "no drafter"),
+           e_destroy(e), NULL;
   if (inline_mtp)
   {
     if (!(e->mtp = q4x_mtp_create(m->g, m->w, err)))
@@ -123,8 +127,18 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (arch && !strcmp(arch, "dflash") && !df_llama)
       return osmos_fail(err, "%s: architecture dflash without selector_hidden.weight - DSpark's drafter (MiniCPM5's), "
                         "not a DFlash2 one this model runs", o->drafter), e_destroy(e), NULL;
+    /* a pack's feature for a file that records none: llama.cpp's layout alone (dflash2_gguf.py's writes its own) */
+    const char *feat = o->drafter_feature;
+    if (feat && !df_llama)
+      return osmos_fail(err, "drafter_feature %s: for llama.cpp's DFlash2 layout alone (architecture dflash with a "
+                        "candidate selector), not %s", feat, o->drafter), e_destroy(e), NULL;
+    if (feat && strcmp(feat, "mean") != 0 && strcmp(feat, "hc_mixed") != 0)
+      return osmos_fail(err, "drafter_feature %s: mean or hc_mixed", feat), e_destroy(e), NULL;
+    const int feature = !feat ? Q4X_DF_FEATURE_FILE : !strcmp(feat, "hc_mixed") ? Q4X_DF_FEATURE_HC_MIXED
+                                                                                : Q4X_DF_FEATURE_MEAN;
     if (e->mg && (df2 || df_llama) &&
-        !(e->df = df2 ? q4x_dflash_create(e->mg, m->w, err) : q4x_dflash_llama_create(e->mg, m->w, err)))
+        !(e->df = df2 ? q4x_dflash_create(e->mg, m->w, err)
+                      : q4x_dflash_llama_create(e->mg, m->w, feature, err)))
       return osmos_context(err, o->drafter), e_destroy(e), NULL; /* (the file, then the key or the tensor and why) */
     if (e->mg && !e->df && !(e->mtp = q4x_mtp_create(e->mg, m->w, err)))
       return e_destroy(e), NULL;
@@ -266,6 +280,7 @@ const OsmosFamily osmos_q4x = {
     "qwen4exp",
     /* its options (engine_impl.h) */
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_STREAM_NGRAM | OSMOS_TAKES_NPU | OSMOS_TAKES_DRAFT_DEPTH |
+        OSMOS_TAKES_DRAFTER_FEATURE |
         OSMOS_TAKES_RECUR | OSMOS_TAKES_VISION,
     m_open,     m_close,       e_create, e_destroy, e_identity, e_stats,
     e_step,     e_kept,      e_block,  s_create,  s_destroy, s_reset,  s_prompt,   s_rollback,
