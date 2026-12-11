@@ -2,6 +2,13 @@
 
 ## [Unreleased]: Qwen4-35B-A3B's DFlash2 drafter (opt-in)
 
+### A causal DFlash2 drafter and the hc-mixed taps
+
+- `Q4xDflashGeometry` gains `causal` and `feature`; GGUF keys `dflash2.attention.causal` (absent: false) and `dflash2.target_feature` (`mean` / `hc_mixed`, absent: `mean`). Every existing drafter keeps its bits (absent keys).
+- The attention core's DFlash kernel (`attn_df`) masks the block causally when the drafter says so: place *i* sees the block's places 0 .. *i*; the oracle (`oracle/q4x_dflash.py`) the same. `test_q4x_dflash_qwen4_gpu` checks Qwen4's drafter against it.
+- `tools/convert/dflash2_gguf.py` converts a causal drafter (RadixArk/Qwen4-35B-A3B-Dflash2): `--target-block-count` when the config has null, `--target-feature`.
+- The `hc_mixed` tap (`q4x_tap_mixed`): layer `taps[i] + 1`'s `hc_attn` mix, captured per sub-batch; `test_q4x_taps_mixed_gpu`.
+
 ### The published Qwen4 DFlash2 GGUFs read directly & `--dflash2`
 
 - Added a reader for llama.cpp's DFlash2 layout (`src/q4x/dflash_llama.c`, `osmos/q4x/dflash_llama.h`): architecture `dflash` with a candidate selector (`selector_hidden` / `selector_predecessor` / `selector_successor`, `enc.output_norm`, `blk.N.{attn,ffn}_conv_base`) mapped onto the house `Q4xDflash` roles. `target_layers` keep llama.cpp's `+1` (taps the checkpoint's ids, `19 .. 35` for Qwen4), `dflash.attention.causal` and gufo-org's `dflash.target_feature` (`stream_mean` or `hc_mixed`, absent `stream_mean`) are read. MiniCPM5's DSpark file (architecture `dflash`, no selector) reads as before.
