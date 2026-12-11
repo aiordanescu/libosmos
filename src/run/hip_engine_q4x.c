@@ -8,6 +8,7 @@
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q4x/dflash.h"
+#include "osmos/q4x/dflash_llama.h"
 #include "osmos/q4x/forward.h"
 #include "osmos/q4x/weights.h"
 
@@ -114,8 +115,18 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   {
     if (o->drafter && !(e->mg = gguf_create(o->drafter, err)))
       return e_destroy(e), NULL;
-    const bool dflash = e->mg && gguf_arch(e->mg) && !strcmp(gguf_arch(e->mg), "dflash2"); /* (else its MTP head) */
-    if (e->mg && (dflash ? !(e->df = q4x_dflash_create(e->mg, m->w, err)) : !(e->mtp = q4x_mtp_create(e->mg, m->w, err))))
+    /* the file's kind: architecture dflash2 (dflash2_gguf.py's DFlash2), dflash with a candidate selector (llama.cpp's
+       DFlash2: the published Qwen4 drafter, osmos/q4x/dflash_llama.h), dflash without one (DSpark's: MiniCPM5's
+       drafter, not this family's), else its MTP head */
+    const char *arch = e->mg ? gguf_arch(e->mg) : NULL;
+    const bool df2 = arch && !strcmp(arch, "dflash2"), df_llama = q4x_dflash_llama_is(e->mg);
+    if (arch && !strcmp(arch, "dflash") && !df_llama)
+      return osmos_fail(err, "%s: architecture dflash without selector_hidden.weight - DSpark's drafter (MiniCPM5's), "
+                        "not a DFlash2 one this model runs", o->drafter), e_destroy(e), NULL;
+    if (e->mg && (df2 || df_llama) &&
+        !(e->df = df2 ? q4x_dflash_create(e->mg, m->w, err) : q4x_dflash_llama_create(e->mg, m->w, err)))
+      return osmos_context(err, o->drafter), e_destroy(e), NULL; /* (the file, then the key or the tensor and why) */
+    if (e->mg && !e->df && !(e->mtp = q4x_mtp_create(e->mg, m->w, err)))
       return e_destroy(e), NULL;
   }
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Q4xOptions' 0, every
