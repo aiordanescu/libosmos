@@ -53,13 +53,27 @@ behavior.
 
 | Part | Where | Status |
 |---|---|---|
-| Converter: `is_causal: true` written as the key, `target_block_count` from the target when the config has null, the feature kind recorded | `tools/convert/dflash2_gguf.py` | in progress |
-| Geometry: the two fields read and checked | `src/q4x/dflash.c`, `include/osmos/q4x/dflash.h` | in progress |
-| Causal mask inside the block; the oracle the same | `kernels/q4x_dflash.hip` (`q4x_df_attn`), `oracle/q4x_dflash.py`, `test_q4x_dflash*_gpu` | in progress |
+| Converter: `is_causal: true` written as the key, `target_block_count` from the target when the config has null, the feature kind recorded | `tools/convert/dflash2_gguf.py` | done (branch `dflash2-qwen4-a`): `--target-block-count 40 --target-feature hc_mixed`; Q8_0 (BF16 matrices the drafter's reader refuses, as before) |
+| Geometry: the two fields read and checked | `src/q4x/dflash.c`, `include/osmos/q4x/dflash.h` | done (`test_q4x_dflash`) |
+| Causal mask inside the block; the oracle the same | the attention core's DFlash kernel (`kernels/attn_core_draft.h` `attn_df`, `AttnCoreDesc.causal`; `q4x_df_attn` moved there), `oracle/q4x_dflash.py`, `test_q4x_dflash_ops_gpu`, `test_q4x_dflash_qwen4_gpu` | done; the drafter end to end against the oracle: see the branch's last commit |
 | `hc_mixed` taps: the mixed rows captured in `layer_part` of layer `taps[i] + 1`, at the sub-batch's row offset | `src/q4x/hip_q4x_step.c`, `src/q4x/q4x_impl.h` | in progress |
 | The published GGUFs read directly (llama.cpp's `dflash` layout with `selector_*` tensors), routed by `e_create` | `src/q4x/dflash.c`, `src/run/hip_engine_q4x.c` | in progress |
 | An opt-in drafter on the Qwen4 packs (the inline MTP head stays the default) | `tools/install/packs.json`, the installer | in progress |
 | End to end on stock: drafted == plain, bit for bit; accepted tokens a round; 1 / 4 / 8 lanes against the MTP head | | not run yet |
+
+### The causal mask, from the references
+
+With `is_causal: true`, block place *i* (the anchor at place 0, at position P; masks after it) attends the context
+rows at positions P + *i* - 2047 .. P - 1 (each place's own window: key *k* visible to query *q* iff
+q - 2048 < k <= q) and the block's places 0 .. *i*, itself included. The context is the target's taps before the
+anchor only (`hidden_norm(fc(taps))` through each layer's k / v projection, k norm and rope); the anchor has no
+context row. Nothing else changes with `is_causal`: the dynamic convolutions stay inside the block (place 0 has no
+place before it), the drafts are places 1 .., the selector the same. Sources: SpecForge `masks.py` (the training
+mask: `qp >= kp`, `|qp - kp| < window`), sglang `models/dflash.py` (is_causal: `AttentionType.DECODER`, else
+`ENCODER_ONLY`) and its DFlash worker (the block a target-verify extend at the prefix length, window left 2047),
+llama.cpp `common/speculative.cpp` (the block `[id_last, mask x 7]` at n .. n + 7, `dflash.attention.causal`, absent
+false), gufo `dflash2.hip` (`key - nctx > row` unseen). gufo alone measures the context window from the anchor for
+every place (a few more old rows for places 1 .. 7 once the context passes ~2041 tokens); osmos follows the others.
 
 ## 3. Beside a looped core (a second PR, stacked on this one)
 
