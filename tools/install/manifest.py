@@ -193,8 +193,9 @@ def recur_checkpoint(adapter, c, m):
 
 
 # the drafter kinds this build runs beside a looped adapter (osmos-serve refuses the others by name): DeepSeek's DSpark
-# (its taps outside R5-A's core, recur_taps_ok), and the q4x family's MTP head, inline (Qwen4) or its own file (Qwen3.8)
-RECUR_DRAFTERS = ("dspark", "inline", "mtp")
+# (its taps outside R5-A's core, recur_taps_ok), the q4x family's MTP head, inline (Qwen4) or its own file (Qwen3.8),
+# and the q4x family's DFlash2 drafter (a tap on a core layer reads its last pass: docs/recur-q4x-notes.md section 4)
+RECUR_DRAFTERS = ("dspark", "inline", "mtp", "dflash2")
 
 
 def drafter_beside(pack, recur):

@@ -86,6 +86,7 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
     v->slot = (int16_t)(p ? n_layers + (p - 1) * core + (l - start) : l);
     v->core_step = (int16_t)(in_core ? l - start : -1);
     v->lora = (in_core && p > 0) || l >= end;
+    v->later = in_core && p < t - 1; /* (a drafter's tap reads the last: recur_taps_ok's note) */
     v->edge = l == end - 1 || (in_core && p > 0 && after[l]); /* (a Loop4-HC mixer changes h past its layer) */
     if (l == start && p > 0 && entry)
       v->in |= RECUR_IN_ENTRY;

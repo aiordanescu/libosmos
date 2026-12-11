@@ -63,11 +63,28 @@ behavior.
 
 ## 3. Beside a looped core (a second PR, stacked on this one)
 
-Today a DFlash2 drafter is refused beside `--recur` (`hip_q4x_recur.c`: "its taps a layer's one visit; a looped core
-visits it T times"; `src/recur/schedule.c` refuses a tap inside the core). The plan: a tap inside the looped core
-reads the last pass's visit, in both feature kinds. Verification runs the looped forward, so drafted == plain holds
-by construction and is tested; what changes is how many drafts are accepted, which is measured, not assumed (the
-drafter was trained on the stock model's features). The inline MTP head stays the default beside a loop.
+v0.28.1 refuses a DFlash2 drafter beside `--recur` (`hip_q4x_recur.c`: "its taps a layer's one visit; a looped core
+visits it T times"; `src/recur/schedule.c` refuses a tap inside the core). The rule now: **a tap reads its layer's
+last visit, in both feature kinds** (`RecurVisit.later`, `docs/recur-q4x-notes.md` section 4):
+
+- `mean`: layer `taps[i]`'s output on its last visit (a core layer's pass `T - 1`, any other layer's one visit).
+- `hc_mixed`: layer `taps[i] + 1`'s `hc_attn` mix on that layer's last visit; when `taps[i] + 1` is the coda's first
+  layer (Qwen4's 27 beside Titus's `[12, 28)` core), its one visit. With Titus's core, Qwen4's taps 19 and 23 read
+  layers 20 and 24 on pass `T - 1`; 27, 31 and 35 read layers 28, 32 and 36, each visited once.
+
+Verification runs the looped forward, so drafted == plain holds by construction and is tested; what changes is how
+many drafts are accepted, which is measured, not assumed (the drafter was trained on the stock model's features). The
+inline MTP head stays the default beside a loop.
+
+| Part | Where | Status |
+|---|---|---|
+| `RecurVisit.later`: a layer's visits but its last | `include/osmos/recur/schedule.h`, `src/recur/schedule.c`, `tests/test_recur_schedule.c` | done, tested |
+| The q4x refusal lifted; `mean` taps on the last visit | `src/q4x/hip_q4x_recur.c`, `layer()` in `src/q4x/hip_q4x_step.c` | done, tested on Qwen4 (`test_recur_q4x_taps_gpu`) |
+| `hc_mixed` capture on the last visit | `layer_part` in `src/q4x/hip_q4x_step.c` | see the PR |
+| The installer lets a `dflash2` drafter beside `--recur` | `tools/install/manifest.py` `RECUR_DRAFTERS` | done |
+| `recur_taps_ok` still refuses a core tap for DeepSeek's forward, which has not defined its visit | `src/recur/schedule.c` | kept |
+| Drafted == plain with a Qwen4 DFlash2 drafter beside a loop; accepted tokens a round | | not run yet |
+| Flash-Next adapters' `dflash_bridges.*` (a rank-64 correction on taps 25, 35, 45) | `src/recur/fmt_v3_map.c` | accepted unused |
 
 ## 4. Numbers
 

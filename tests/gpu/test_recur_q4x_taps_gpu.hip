@@ -1,0 +1,183 @@
+// a drafter's taps beside a looped core (docs/recur-q4x-notes.md section 4): a tapped layer's features are read at its
+// last visit - a core layer's pass T - 1, any other layer's one visit. Qwen4-35B-A3B at Qwen4 DFlash2's checkpoint ids
+// 19, 23, 27, 31, 35 (three inside Titus's core [12, 28), two in its coda), stock and alesha-v3 at T = 2 and 3: the
+// same tokens - a prompt of 3,000 (past MM_MAX_TOKENS: its sub-batches) then decode steps - through a forward without
+// taps and one with: every step's logits the same bits (verification runs the looped forward whatever the drafter
+// reads); each step's taps the bits of the probe's l_last at those layers on their last visit, averaged on the host in
+// q4x_tap's order. the mutation: a core layer's taps are not its first visit's (pass 0's mean, which a tap that read
+// the first visit, or the one visit's place, would give) - and outside the core the first visit is the last. needs a
+// gfx1151, Qwen4-35B-A3B (OSMOS_TEST_QWEN4: its first shard, default
+// ~/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf; OSMOS_TEST_QWEN4_ENGRAM: an external Engram
+// table, as test_recur_q4x_golden takes it) and Titus's adapter (OSMOS_TEST_RECUR's titus/ckpt_best_alesha_v3);
+// skipped (77) without them. OSMOS_RECUR_TAPS_GIB: the build's budget (default 24)
+#include "q4x_ref.h"
+
+#include <map>
+
+extern "C" {
+#include "osmos/q4x/forward.h"
+#include "osmos/q4x/weights.h"
+}
+
+constexpr uint32_t kCtx = 4096, kStep = 4096, kPrompt = 3000, kDecode = 4, kTaps = 5;
+static const int32_t kLayers[kTaps] = {19, 23, 27, 31, 35};  // Qwen4 DFlash2's ids (RadixArk's target_layer_ids)
+constexpr int kCoreStart = 12, kCoreEnd = 28;                // Titus's alesha-v3 core
+
+// the probe's l_last at the tapped layers, averaged as q4x_tap averages: the step's first and last visit
+struct Probe {
+  uint32_t hc, D;
+  std::map<int, std::vector<float>> first, last;  // by tap index: [token][D]
+};
+
+static void probe(const char* step, int layer, int, void* raw, uint64_t n, bool, void* arg) {
+  Probe* p = (Probe*) arg;
+  int k = -1;
+  for (uint32_t i = 0; i < kTaps; i++) k = kLayers[i] == layer ? (int) i : k;
+  if (std::strcmp(step, "l_last") || k < 0) return;
+  const std::vector<float> h = host_of((float*) raw, n);
+  const uint64_t tok = n / ((uint64_t) p->hc * p->D);
+  std::vector<float> m(tok * p->D);
+  for (uint64_t t = 0; t < tok; t++)
+    for (uint32_t d = 0; d < p->D; d++) {
+      float s = 0;
+      for (uint32_t q = 0; q < p->hc; q++) s += h[(t * p->hc + q) * p->D + d];
+      m[t * p->D + d] = s * (1.0f / (float) p->hc);
+    }
+  if (!p->first.count(k)) p->first[k] = m;
+  p->last[k] = m;
+}
+
+struct Run {
+  std::vector<std::vector<float>> logits, taps, last, first;  // a step each: the prompt, then each decode step
+};
+
+// [token][kTaps][D] of a step from the probe's visits (by tap index)
+static std::vector<float> rows(const std::map<int, std::vector<float>>& v, uint32_t n, uint32_t D) {
+  std::vector<float> r((size_t) n * kTaps * D);
+  for (uint32_t k = 0; k < kTaps; k++) {
+    auto it = v.find((int) k);
+    CHECK(it != v.end() && it->second.size() == (size_t) n * D);
+    for (uint32_t t = 0; t < n; t++)
+      std::memcpy(&r[((size_t) t * kTaps + k) * D], &it->second[(size_t) t * D], D * sizeof(float));
+  }
+  return r;
+}
+
+static Run run(const Q4xWeights* w, const char* adapter, uint32_t passes, bool taps, bool with_probe,
+               const std::vector<int32_t>& p, uint32_t vocab, uint64_t budget) {
+  Q4xOptions o = {};
+  o.max_ctx = kCtx, o.max_tokens = kStep, o.budget = budget;
+  o.tap_layers = taps ? kLayers : nullptr, o.n_taps = taps ? kTaps : 0;
+  if (adapter) o.recur.path = adapter, o.recur.passes = passes;
+  char err[OSMOS_ERR] = "";
+  Q4xForward* f = q4x_forward_create_with(w, nullptr, &o, err);
+  if (!f) std::fprintf(stderr, "  create: %s\n", err);
+  CHECK(f);
+  CHECK(taps == (q4x_taps(f) != nullptr));
+  const uint32_t D = (uint32_t) w->geo.n_embd;
+  Probe pr{(uint32_t) w->geo.hc, D, {}, {}};
+  if (with_probe) q4x_forward_probe(f, probe, &pr);
+  Run r;
+  Q4xSeq* s = q4x_seq_create(f, err);
+  auto keep = [&](uint32_t n, uint32_t row) {
+    r.logits.push_back(host_of(q4x_logits(f) + (size_t) row * vocab, vocab));
+    if (taps) r.taps.push_back(host_of(q4x_taps(f), (size_t) n * kTaps * D));
+    if (with_probe) r.last.push_back(rows(pr.last, n, D)), r.first.push_back(rows(pr.first, n, D));
+    pr.first.clear(), pr.last.clear();
+  };
+  CHECK(s && q4x_batch(f, s, p.data(), kPrompt, 0, err));
+  int32_t t;
+  CHECK(q4x_greedy(f, kPrompt - 1, 1, &t, err));
+  keep(kPrompt, kPrompt - 1);
+  for (uint32_t i = 0; i < kDecode; i++) {
+    CHECK(q4x_batch(f, s, &t, 1, 0, err) && q4x_greedy(f, 0, 1, &t, err));
+    keep(1, 0);
+  }
+  q4x_seq_destroy(s);
+  q4x_forward_destroy(f);
+  return r;
+}
+
+// whether tap k's rows of a step are the same bits in a and b ([token][kTaps][D])
+static bool same_tap(const std::vector<float>& a, const std::vector<float>& b, uint32_t k, uint32_t D) {
+  const size_t n = a.size() / ((size_t) kTaps * D);
+  for (size_t t = 0; t < n; t++)
+    if (std::memcmp(&a[(t * kTaps + k) * D], &b[(t * kTaps + k) * D], D * sizeof(float))) return false;
+  return true;
+}
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::printf("[test_recur_q4x_taps_gpu] start\n");
+  const char* mv = std::getenv("OSMOS_TEST_QWEN4");
+  const char* ev = std::getenv("OSMOS_TEST_QWEN4_ENGRAM");
+  const char* rv = std::getenv("OSMOS_TEST_RECUR");
+  const char* gv = std::getenv("OSMOS_RECUR_TAPS_GIB");
+  const std::string first =
+      mv ? mv : home_path("%s/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+  const std::string adapter =
+      std::string(rv ? rv : home_path("%s/osmos-recur-adapters")) + "/titus/ckpt_best_alesha_v3.safetensors";
+  const uint64_t budget = (uint64_t) ((gv ? std::atof(gv) : 24.0) * (double) (1ull << 30));
+  int ndev = 0;
+  if (access(first.c_str(), R_OK) || access(adapter.c_str(), R_OK) || (ev && access(ev, R_OK)) ||
+      hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
+    std::printf("[test_recur_q4x_taps_gpu] skipped: no Qwen4-35B-A3B, no Titus adapter or no GPU\n");
+    return 77;
+  }
+  char gerr[OSMOS_ERR] = "", terr[OSMOS_ERR] = "", werr[OSMOS_ERR] = "";
+  Gguf* g = gguf_create(first.c_str(), gerr);
+  CHECK(g);
+  Gguf* table = ev ? gguf_create(ev, terr) : nullptr;
+  CHECK(!ev || table);
+  Q4xWeights* w = q4x_weights_create_with(g, table, nullptr, werr);
+  if (!w) std::fprintf(stderr, "  weights: %s\n", werr);
+  CHECK(w && w->geo.n_layers == 40);
+  const uint32_t vocab = (uint32_t) w->geo.n_vocab, D = (uint32_t) w->geo.n_embd;
+  std::vector<int32_t> p(kPrompt);
+  uint32_t seed = 4242;
+  for (auto& x : p) seed = seed * 1664525u + 1013904223u, x = (int32_t) ((seed >> 8) % (vocab - 1000)) + 100;
+
+  struct Cfg {
+    const char* name;
+    const char* adapter;
+    uint32_t passes;
+  };
+  const Cfg cfgs[] = {{"stock", nullptr, 0}, {"t2", adapter.c_str(), 2}, {"t3", adapter.c_str(), 3}};
+  std::vector<std::vector<float>> stock_last;  // the stock forward's taps: a looped one's differ on the core's taps
+  for (const Cfg& c : cfgs) {
+    const Run plain = run(w, c.adapter, c.passes, false, false, p, vocab, budget);
+    const Run tapped = run(w, c.adapter, c.passes, true, false, p, vocab, budget);
+    for (size_t i = 0; i < plain.logits.size(); i++)
+      CHECK(std::memcmp(plain.logits[i].data(), tapped.logits[i].data(), vocab * 4) == 0);
+    std::printf("  %s: the prompt's and %u decode steps' logits the same bits, taps or none\n", c.name, kDecode);
+    const Run probed = run(w, c.adapter, c.passes, true, true, p, vocab, budget);
+    for (size_t i = 0; i < probed.logits.size(); i++)
+      CHECK(std::memcmp(plain.logits[i].data(), probed.logits[i].data(), vocab * 4) == 0);
+    int differ = 0;  // a core tap's steps whose last visit is not its first's (the mutation caught)
+    for (size_t i = 0; i < probed.taps.size(); i++) {
+      CHECK(probed.taps[i].size() == probed.last[i].size() &&
+            std::memcmp(probed.taps[i].data(), probed.last[i].data(), probed.taps[i].size() * 4) == 0 &&
+            std::memcmp(probed.taps[i].data(), tapped.taps[i].data(), probed.taps[i].size() * 4) == 0);
+      for (uint32_t k = 0; k < kTaps; k++) {
+        const bool core = c.passes > 1 && kLayers[k] >= kCoreStart && kLayers[k] < kCoreEnd;
+        const bool first_is_last = same_tap(probed.taps[i], probed.first[i], k, D);
+        CHECK(core ? !first_is_last : first_is_last);  // (a core layer's first visit: pass 0, not the one read)
+        differ += core && !first_is_last;
+      }
+    }
+    if (!c.adapter) stock_last = probed.taps;
+    else  // (the core's taps the loop's, not the stock forward's; pass 0 of the core the stock forward's own)
+      for (size_t i = 0; i < probed.taps.size(); i++)
+        for (uint32_t k = 0; k < kTaps; k++)
+          if (kLayers[k] < kCoreEnd)
+            CHECK(!same_tap(probed.taps[i], stock_last[i], k, D) && same_tap(probed.first[i], stock_last[i], k, D));
+    std::printf("  %s: every step's taps the probe's l_last at layers 19 .. 35 on their last visit, bit for bit (and "
+                "the same without it); %d core-tap steps not their first visit's%s\n",
+                c.name, differ, c.adapter ? ", the stock forward's on pass 0" : "");
+  }
+  q4x_weights_destroy(w);
+  if (table) gguf_destroy(table);
+  gguf_destroy(g);
+  std::printf("[test_recur_q4x_taps_gpu] ok\n");
+  return 0;
+}

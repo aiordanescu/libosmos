@@ -2,7 +2,8 @@
    and every T: the visit count, pass 0 in layer order, the slots dense and each its layer's and pass's, the flags at
    their visits alone - and the visits and slots #93's DeepSeek loop ran (ds4_loop_visit, ds4_loop_slot, kept here as
    they were), so moving DeepSeek onto the module moves no visit. Loop4-HC's depth-attention bridges likewise over
-   every set of mixer layers of the smaller models' cores, with and without Prompt-Split. the stock schedule the
+   every set of mixer layers of the smaller models' cores, with and without Prompt-Split. a drafter's taps: each
+   layer's one visit not `later` its last (a core layer's pass T - 1), the one a tap reads. the stock schedule the
    identity */
 #include <assert.h>
 #include <stdio.h>
@@ -39,6 +40,30 @@ static RecurSpec *spec(int start, int end)
 
 static int checked;
 
+/* each layer of the schedule has one visit not `later` (the one a drafter's tap reads): its last - a core layer's on
+   pass T - 1, any other layer's one visit */
+static bool last_visits(const RecurSchedule *sch)
+{
+  int last[RECUR_LAYERS_MAX], read[RECUR_LAYERS_MAX], reads[RECUR_LAYERS_MAX] = {0};
+  for (int v = 0; v < sch->n_visits; v++)
+  {
+    const RecurVisit *x = &sch->v[v];
+    const bool in_core = x->layer >= sch->core_start && x->layer < sch->core_end;
+    if (x->later != (in_core && x->pass < sch->T - 1))
+      return false;
+    last[x->layer] = v;
+    if (!x->later)
+      read[x->layer] = v, reads[x->layer]++;
+  }
+  for (int l = 0; l < sch->n_layers; l++)
+  {
+    const bool in_core = l >= sch->core_start && l < sch->core_end;
+    if (reads[l] != 1 || read[l] != last[l] || sch->v[read[l]].pass != (in_core ? sch->T - 1 : 0))
+      return false;
+  }
+  return true;
+}
+
 static void one(RecurSchedule *sch, int n, int start, int end, int T, float omega, bool first)
 {
   RecurSpec *s = spec(start, end);
@@ -73,6 +98,7 @@ static void one(RecurSchedule *sch, int n, int start, int end, int T, float omeg
   }
   assert(last0 == n - 1 && entries == T - 1 && anchors == 1);
   assert(cds == (omega != 0.0f && end < n) && refs == (omega != 0.0f));
+  assert(last_visits(sch));
   free(s);
   checked++;
 }
@@ -155,6 +181,7 @@ static void one_hist(RecurSchedule *sch, int n, int start, int end, uint32_t mix
   }
   assert(entries == T - 1 && mixed == n_mixers * (T - 1) && hist == taps * (T - 1) && splits == split);
   assert(refs == (omega != 0.0f));
+  assert(last_visits(sch));
   free(s);
   checked_hist++;
 }
@@ -169,7 +196,8 @@ int main(void)
       for (int end = start + 1; end <= n; end++)
         for (int T = 2; T <= RECUR_PASSES_MAX; T++)
           one(sch, n, start, end, T, (n + T) % 2 ? 0.3f : 0.0f, (start + T) % 2);
-  printf("  %d schedules: the visits and slots #93's, the flags at their visits alone\n", checked);
+  printf("  %d schedules: the visits and slots #93's, the flags at their visits alone, a layer's last visit the one "
+         "a tap reads\n", checked);
   for (int n = 3; n <= 12; n++)
     for (int start = 1; start < n - 1; start++)
       for (int end = start + 1; end < n; end++) /* (a coda after the core: Prompt-Split's) */
@@ -183,8 +211,24 @@ int main(void)
   assert(sch->n_visits == 40 && sch->n_slots == 40 && sch->T == 1);
   for (int v = 0; v < 40; v++)
     assert(sch->v[v].layer == v && sch->v[v].slot == v && !sch->v[v].pass && !sch->v[v].in && !sch->v[v].out &&
-           !sch->v[v].lora && !sch->v[v].edge && sch->v[v].core_step == -1);
+           !sch->v[v].lora && !sch->v[v].edge && !sch->v[v].later && sch->v[v].core_step == -1);
+  assert(last_visits(sch));
   printf("  the stock schedule: each visit its layer\n");
+  { /* mutations: a tap read on a core layer's first pass, or on none of its visits - each caught */
+    RecurSpec *m = spec(12, 28);
+    char merr[OSMOS_ERR] = "";
+    int caught = 0;
+    for (int T = 2; T <= RECUR_PASSES_MAX; T++)
+      for (int v = 0; v < 40 + (T - 1) * 16; v++)
+      {
+        assert(recur_schedule(m, 40, (uint32_t)T, 0, false, false, sch, merr) && last_visits(sch));
+        sch->v[v].later = !sch->v[v].later; /* (a visit flipped: an earlier pass read, or a layer's last not read) */
+        assert(!last_visits(sch));
+        caught++;
+      }
+    free(m);
+    printf("  mutations: %d schedules with one visit's `later` flipped, each caught\n", caught);
+  }
   /* refused: T outside 2 .. 8, a core not inside the layers, a bridge this build does not run */
   RecurSpec *s = spec(4, 6);
   char err[OSMOS_ERR] = "";

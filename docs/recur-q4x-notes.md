@@ -99,6 +99,30 @@ Tested exactly on a toy model and through the reference with the converter's res
   residual only. Its hooks must be off (section 2 (3)).
 - DFlash2 / DSpark taps (`f->tap_layer[]`, `q4x_impl.h:127`) fire in `layer()` after `q4x_moe` (`hip_q4x_step.c:132-138`):
   if visits call `layer()` with the physical layer, a core tap fires every pass and the last pass's write wins.
+- **The rule (since the DFlash2-on-Qwen4 work): a tap reads its layer's last visit.** `RecurVisit.later`
+  (`osmos/recur/schedule.h`) is true on a core layer's visits on passes `0 .. T - 2` and false everywhere else (the
+  stock schedule, a prelude or coda layer, a core layer's pass `T - 1`); a tap is taken only where it is false:
+  - `mean` (`Q4X_DF_FEATURE_MEAN`): layer `taps[i]`'s output residual, its hc streams' mean (`q4x_tap` in `layer()`),
+    on that layer's last visit, before the module's out hooks of the visit (a Loop4-HC mixer after the layer is not
+    in it; alesha-v3 has none that change `h`).
+  - `hc_mixed` (`Q4X_DF_FEATURE_HC_MIXED`): the hc-mixed attention input of layer `taps[i] + 1` (`b->mixed` after
+    its `hc_attn` mix, in `layer_part`, at the sub-batch's row offset) on that layer's last visit - after the
+    module's in hooks of that visit (an entry, a mixer before it, LoopCD, Prompt-Split). `taps[i] + 1` inside the
+    core: its pass `T - 1`; `taps[i] + 1 == core_end` (Qwen4's 27 beside a `[12, 28)` core): the coda's first layer,
+    its one visit; `taps[i] + 1 == core_start`: the core's first layer on its last pass. In `layer_part` the visit
+    is `f->visit` (set by `layer()`, NULL without a module), so the capture's test is
+    `!(f->visit && f->visit->later)`.
+  - Why the last: it is the core's state the coda and the verify step's logits are computed from, so it is the
+    nearest a looped forward has to "the layer's output" the drafter was trained on. The drafter's acceptance beside a
+    loop is measured, not assumed (it was trained on the stock model's features). Verification runs the looped
+    forward whatever the drafter reads, so drafted output is the plain output bit for bit.
+  - Prompt-Split: a prompt row's core taps are still its last pass's, though the coda reads pass 0's exit for it.
+    Only acceptance can change, never the verified bits.
+  - `recur_taps_ok` keeps refusing a core tap for a forward that has not defined its visit: DeepSeek's
+    (`src/ds4/hip_ds4_recur.c`). Its DSpark taps layers 37-39, outside R5-A's core, so nothing runs there today.
+  - `tests/test_recur_schedule.c` checks `later` on every schedule (one visit read a layer, its last) with
+    mutations; `tests/gpu/test_recur_q4x_taps_gpu.hip` checks the `mean` taps on Qwen4 against the probe's last
+    visit at T = 2 and 3, and that a core tap is not its first visit's.
 - `q4x_identity` (`hip_q4x_seq.c:69-99`): fold `recur_identity` just before `return h` (`:98`); saves and marks use it.
 
 ## How these plug into the module

@@ -34,6 +34,9 @@ typedef struct RecurVisit
   uint8_t in, out;     /* RECUR_IN_*, RECUR_OUT_* */
   bool lora;           /* the layer's LoRAs on (a core layer on passes >= 1, a coda layer), if it has them */
   bool edge;           /* the streams change between this visit's end and the next's start: nothing fused across */
+  bool later;          /* the layer is visited again after this visit, this step (a core layer on passes < T - 1): a
+                          drafter's tap reads a layer's last visit, so none is taken here (false: the stock
+                          forward's) */
 } RecurVisit;
 
 typedef struct RecurSchedule
@@ -53,7 +56,8 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
 bool recur_hist_layer(const RecurSpec *s, int l);
 /* the stock forward's: visit v layer v, slot v, pass 0, nothing of the module's */
 void recur_schedule_stock(int n_layers, RecurSchedule *out);
-/* a drafter's taps beside the schedule (tapped[l]: it reads layer l's input, l < n): every tap outside the core */
+/* a drafter's taps beside the schedule (tapped[l]: it reads layer l's input, l < n): every tap outside the core (a
+   forward whose taps read no defined visit of a core layer: DeepSeek's) */
 bool recur_taps_ok(const RecurSchedule *s, const bool *tapped, int n, char err[OSMOS_ERR]);
 
 #endif
@@ -66,7 +70,8 @@ recur_schedule
   formula: osmos/ink2/weights.h). flags for R5-A: the anchor saved after layer core_start - 1; the entry before the
   core on passes >= 1; with omega, LoopCD's reference saved after the core's last layer on pass 0 (cd_first) or T - 2,
   and LoopCD before the coda's first layer; LoRAs on the core's passes >= 1 and every coda visit; edge at every pass's
-  last core layer. the gated and depth-attention kinds likewise: their entry before the core on passes >= 1, a mixer
+  last core layer; later on a core layer's visits but its last (pass T - 1). the gated and depth-attention kinds
+  likewise: their entry before the core on passes >= 1, a mixer
   before its layer (alesha-v3's) or after it (Loop4-HC's, an edge there) on passes >= 1, and - where a bridge reads an
   earlier pass's exit (a mixer, Loop4-HC's entry) - the core's exit kept after its last layer on passes 0 .. T - 2.
   Loop4-HC's history: each history layer's output kept on passes 0 .. T - 2 (RECUR_OUT_HIST: the passes after them
@@ -83,9 +88,10 @@ recur_taps_ok
   true when no tapped layer is a core layer (or s is NULL: no core). a layer outside the core has one visit, at the
   place the stock forward gives it (pass 0), so a drafter's tap there reads what it reads without the adapter - the
   states differ (the loop changed what reaches it; the drafter's acceptance may fall) but never the bits of what is
-  verified. a core layer is visited T times and which visit a drafter was meant to read is not defined here (Talus
-  reads the last; nothing in this tree needs it: DeepSeek's DSpark taps layers 37-39, R5-A's core is [24, 36)), so
-  such a tap is refused by name - the layer and the core. false with why.
+  verified. a core layer is visited T times; a forward that defines which visit its drafter reads does not call this:
+  the q4x forward's taps read a layer's last visit (RecurVisit.later false: pass T - 1 in the core, the one visit
+  outside it - docs/recur-q4x-notes.md section 4). a forward that has not (DeepSeek's: its DSpark taps layers 37-39,
+  R5-A's core is [24, 36)) refuses such a tap by name - the layer and the core. false with why.
 
 recur_schedule_stock
   n_layers visits, each its own layer and slot - what a family runs without an adapter or at T = 1 (no family builds
