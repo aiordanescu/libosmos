@@ -77,7 +77,7 @@ bool df_buffers(DfBuf *d, OsmosLedger *l, const Q4xDflashGeometry *g, uint32_t m
                            .window = (uint32_t)g->window, .scaling = 1.0f / sqrtf((float)Q4X_DF_HEAD),
                            .term = ATTN_TERM_NONE, .sink = ATTN_SINK_NONE, .gate = ATTN_GATE_NONE,
                            .block = ATTN_BLOCK_DRAFT, .slots = ring, .max_tokens = (uint32_t)B,
-                           .max_keys = ring + (uint32_t)B};
+                           .max_keys = ring + (uint32_t)B, .causal = g->causal};
   const uint64_t sb = attn_core_scratch(&ad);
   if (ok && sb)
     ok = gpu_bufs_one(&d->bufs, l, &d->attn_scratch, sb);
