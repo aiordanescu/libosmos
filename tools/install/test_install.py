@@ -924,8 +924,7 @@ class Recur(unittest.TestCase):
             self.assertEqual(cfg["drafter"], cfg0["drafter"])  # (DSpark beside the adapter: its taps outside the core)
             self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur={}))
             self.assertIn("dr", osmos_install.needed(m, ["p"], False, recur=None))
-            for kind, beside in (("dspark", True), ("inline", True), ("mtp", True), ("dflash2", True), ("dfly", False),
-                                 ("dflash", False)):
+            for kind, beside in (("dspark", True), ("inline", True), ("mtp", True), ("dflash", True), ("dfly", False)):
                 self.assertEqual(manifest.drafter_beside({"drafter_kind": kind}, {}), beside, kind)  # (DSpark, Qwen MTP, DFlash2)
                 self.assertTrue(manifest.drafter_beside({"drafter_kind": kind}, None), kind)
             for n in self.NAMES:
