@@ -50,6 +50,7 @@ struct Recur
   uint8_t *prompt_rows;                  /* Prompt-Split's: a build's rows of 1 (a read step's every row a prompt's) */
   uint64_t identity;
   char line[512];                        /* recur_line's */
+  const char *unused_as;                 /* recur_unused's: the adapter's tensors accepted unused (static), or NULL */
 };
 
 static bool alloc(Recur *r, void *p, uint64_t bytes) { return gpu_bufs_one(&r->bufs, r->bufs.ledger, p, bytes); }
@@ -219,6 +220,7 @@ static bool make(Recur *r, const RecurSpec *s, const RecurModel *m, const RecurO
     return osmos_fail(err, "recur: GPU memory refused (the anchors)");
   static const char *const kFmt[] = {[RECUR_FMT_R5A] = "R5-A", [RECUR_FMT_V3] = "alesha-v3", [RECUR_FMT_L4HC] = "Loop4-HC"};
   char unused[96] = "";
+  r->unused_as = s->n_unused ? (s->unused_as ? s->unused_as : "by name") : NULL;
   if (s->n_unused)
     snprintf(unused, sizeof unused, ", %d tensors unused (%s)", s->n_unused, s->unused_as ? s->unused_as : "by name");
   snprintf(r->line, sizeof r->line, "%.64s (%s): core [%d, %d), T %d (trained %d)%s, %d bridges, %d LoRAs (%d all "
@@ -377,3 +379,5 @@ bool recur_prompt_split(const Recur *r) { return r && r->prompt_rows; }
 const uint8_t *recur_prompt_rows(const Recur *r) { return r ? r->prompt_rows : NULL; }
 
 const char *recur_line(const Recur *r) { return r ? r->line : ""; }
+
+const char *recur_unused(const Recur *r) { return r ? r->unused_as : NULL; }

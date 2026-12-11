@@ -74,6 +74,7 @@ uint64_t recur_device_bytes(const Recur *r);
 bool recur_prompt_split(const Recur *r);
 const uint8_t *recur_prompt_rows(const Recur *r);
 const char *recur_line(const Recur *r);
+const char *recur_unused(const Recur *r);
 
 #endif
 
@@ -130,4 +131,8 @@ recur_line
   the adapter as built, one line (a server's load line): its file, format, core, T and trained passes (Prompt-Split
   if on), bridges, LoRAs (those all zero, skipped), the tensors it holds unused by name (Flash-Next's
   dflash_bridges.*), the GPU memory. "" for NULL (no adapter, or T = 1: the stock forward).
+
+recur_unused
+  the names of the tensors the adapter holds unused (Flash-Next's "dflash_bridges.*": a drafter's tap correction this
+  build does not run), NULL with none or for NULL. the family refuses a drafter's taps beside an adapter with them.
 */

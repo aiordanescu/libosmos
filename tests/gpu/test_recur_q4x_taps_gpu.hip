@@ -13,7 +13,7 @@
 // (OSMOS_TEST_QWEN4: its first shard, default ~/Models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf;
 // OSMOS_TEST_QWEN4_ENGRAM: an external Engram table, as test_recur_q4x_golden takes it) and Titus's adapter
 // (OSMOS_TEST_RECUR's titus/ckpt_best_alesha_v3); skipped (77) without them. OSMOS_RECUR_TAPS_GIB: the build's budget
-// (default 24)
+// (default 24). and a copy of Titus's adapter with a dflash_bridges.* tensor (Flash-Next's kind): taps beside it refused
 #include "q4x_ref.h"
 
 #include <map>
@@ -119,6 +119,49 @@ static Run run(const Q4xWeights* w, const char* adapter, uint32_t passes, int fe
   return r;
 }
 
+// a copy of an alesha-v3 checkpoint (and its sidecar) under a new temporary folder, with one more tensor,
+// dflash_bridges.0.norm.weight (F32 [4]): the Qwen3.8-Flash-Next adapters' kind, a drafter's tap correction this build
+// does not run. the copy's path
+static std::string with_bridge(const std::string& st) {
+  auto slurp = [](const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    CHECK(f);
+    std::string s;
+    char buf[1 << 16];
+    for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) s.append(buf, n);
+    std::fclose(f);
+    return s;
+  };
+  auto spill = [](const std::string& path, const std::string& s) {
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    CHECK(f && std::fwrite(s.data(), 1, s.size(), f) == s.size() && std::fclose(f) == 0);
+  };
+  char dir[] = "/tmp/osmos-bridged-XXXXXX";
+  CHECK(mkdtemp(dir));
+  const std::string file = slurp(st);
+  uint64_t hlen = 0;
+  CHECK(file.size() > 8);
+  std::memcpy(&hlen, file.data(), 8);
+  CHECK(8 + hlen <= file.size() && file[8] == '{');
+  const uint64_t data = file.size() - 8 - hlen;
+  std::string head = "{\"dflash_bridges.0.norm.weight\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[" +
+                     std::to_string(data) + "," + std::to_string(data + 16) + "]}," + file.substr(9, hlen - 1);
+  while (head.size() % 8) head += ' ';
+  const uint64_t nlen = head.size();
+  const float one[4] = {1, 1, 1, 1};
+  std::string out(reinterpret_cast<const char*>(&nlen), 8);
+  out += head, out.append(file, 8 + hlen, data), out.append(reinterpret_cast<const char*>(one), sizeof one);
+  const std::string base = st.substr(st.rfind('/') + 1), stem = base.substr(0, base.rfind('.'));
+  spill(std::string(dir) + "/" + base, out);
+  std::string side = slurp(st.substr(0, st.rfind('.')) + ".json");  // num_tensors: one more
+  const size_t k = side.find("\"num_tensors\"");
+  CHECK(k != std::string::npos);
+  size_t a = side.find_first_of("0123456789", k), b = side.find_first_not_of("0123456789", a);
+  side.replace(a, b - a, std::to_string(std::stoll(side.substr(a, b - a)) + 1));
+  spill(std::string(dir) + "/" + stem + ".json", side);
+  return std::string(dir) + "/" + base;
+}
+
 // whether tap k's rows of a step are the same bits in a and b ([token][kTaps][D])
 static bool same_tap(const std::vector<float>& a, const std::vector<float>& b, uint32_t k, uint32_t D) {
   const size_t n = a.size() / ((size_t) kTaps * D);
@@ -199,6 +242,25 @@ int main() {
                   "visit's%s\n",
                   c.name, kn, differ, c.adapter ? ", the core's pass 0 the stock forward's" : "");
     }
+  }
+  {  // an adapter holding dflash_bridges.* (Flash-Next's, not wired here): a drafter's taps beside it refused by name;
+     // without taps it runs (its bridges unused, said); the mutation: the same taps beside Titus's own (no bridges) made
+    const std::string bridged = with_bridge(adapter);
+    Q4xOptions o = {};
+    o.max_ctx = kCtx, o.max_tokens = kStep, o.budget = budget;
+    o.recur.path = bridged.c_str(), o.recur.passes = 2, o.tap_layers = kLayers, o.n_taps = kTaps;
+    char err[OSMOS_ERR] = "";
+    CHECK(!q4x_forward_create_with(w, nullptr, &o, err));
+    std::printf("  taps beside an adapter with dflash_bridges.*: refused (%s)\n", err);
+    CHECK(std::strstr(err, "drafter bridges (dflash_bridges.*) are not wired"));
+    o.tap_layers = nullptr, o.n_taps = 0;
+    Q4xForward* f = q4x_forward_create_with(w, nullptr, &o, err);
+    CHECK(f && std::strstr(q4x_forward_recur_line(f), "1 tensors unused (dflash_bridges.*)"));
+    q4x_forward_destroy(f);
+    o.recur.path = adapter.c_str(), o.tap_layers = kLayers, o.n_taps = kTaps;
+    CHECK((f = q4x_forward_create_with(w, nullptr, &o, err)) && !std::strstr(q4x_forward_recur_line(f), "unused"));
+    q4x_forward_destroy(f);
+    std::printf("  the same adapter without taps: made, its bridges unused; Titus's own with taps: made\n");
   }
   q4x_weights_destroy(w);
   if (table) gguf_destroy(table);

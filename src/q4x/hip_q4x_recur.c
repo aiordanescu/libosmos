@@ -26,6 +26,11 @@ bool q4x_recur_make(Q4xForward *f, const RecurOptions *o, char err[OSMOS_ERR])
     return osmos_fail(err, "recur: %d state slots past Q4X_MAX_STATES (%d)", s->n_slots, Q4X_MAX_STATES);
   if (s)
     f->n_slots = s->n_slots, f->core_start = s->core_start, f->core = s->core_end - s->core_start;
+  /* a drafter's taps beside an adapter holding dflash_bridges.* (the Qwen3.8-Flash-Next adapters': a correction trained
+     for the drafter's taps, 25 inside their core): refused until the bridges are wired - not a drafter that ignores them */
+  if (f->recur && f->n_taps && recur_unused(f->recur))
+    return osmos_fail(err, "recur: no DFlash2 drafter beside this adapter: its drafter bridges (%s) are not wired in "
+                      "this build", recur_unused(f->recur));
   return true;
 }
 
