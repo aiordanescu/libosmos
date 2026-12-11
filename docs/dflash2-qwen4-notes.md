@@ -109,6 +109,7 @@ inline MTP head stays the default beside a loop.
 | The installer lets a DFlash drafter (`drafter_kind` `dflash`, as `--dflash2` lays Qwen4's out) beside `--recur` | `tools/install/manifest.py` `RECUR_DRAFTERS` | done (`test_install`) |
 | `recur_taps_ok` still refuses a core tap for DeepSeek's forward, which has not defined its visit | `src/recur/schedule.c` | kept |
 | Drafted == plain with Qwen4's DFlash2 drafter beside alesha-v3's loop (stock, T 2, T 3; 1 / 4 / 8 streams, a saved state, a mark, a rollback, a second turn) | `test_recur_q4x_draft` | done, bit for bit on `qwen4-35b-a3b-gsq-iq3xxs` |
+| No drafter: every recur golden line the base's bits (`test_recur_q4x_golden`, 400 lines, 16 configs, against `5fc993e0`'s on `qwen4-35b-a3b-gsq-iq3xxs`) | | done |
 | Speed beside a loop (tokens a second against the inline MTP head) | | not run |
 | Flash-Next adapters' `dflash_bridges.*` (a rank-64 correction on taps 25, 35, 45) | `src/recur/fmt_v3_map.c` | accepted unused |
 
