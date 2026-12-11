@@ -106,6 +106,11 @@ Verification runs the looped forward, so drafted == plain holds by construction 
 many drafts are accepted, which is measured, not assumed (the drafter was trained on the stock model's features). The
 inline MTP head stays the default beside a loop.
 
+Open: under Loop4-HC's Prompt-Split a prompt row's core taps read pass `T - 1`, while the layers after the core read
+pass 0's exit for those rows (`RECUR_IN_SPLIT`): the drafter is seeded from prompt features of another kind than it
+drafts on, and at a tap on `core_end - 1` the two feature kinds disagree for a prompt row. Bits are unaffected;
+acceptance there is not measured.
+
 | Part | Where | Status |
 |---|---|---|
 | `RecurVisit.later`: a layer's visits but its last | `include/osmos/recur/schedule.h`, `src/recur/schedule.c`, `tests/test_recur_schedule.c` | done, tested |
@@ -113,10 +118,11 @@ inline MTP head stays the default beside a loop.
 | `hc_mixed` capture on the last visit | `q4x_tap_mixed` in `src/q4x/hip_q4x_step.c` | done (`test_recur_q4x_taps_gpu`: stock, T 2, T 3) |
 | The installer lets the DFlash2 drafter (`drafter_kind` `dflash2`, as `--dflash2` lays Qwen4's out) beside `--recur`; MiniCPM5's DSpark (`dflash`) stays refused there (no adapter) | `tools/install/manifest.py` `RECUR_DRAFTERS` | done (`test_install`: `--dflash2 --recur` on `qwen4-35b-a3b-gsq-iq3xxs` fetches the drafter with Titus's checkpoint) |
 | `recur_taps_ok` still refuses a core tap for DeepSeek's forward, which has not defined its visit | `src/recur/schedule.c` | kept |
-| Drafted == plain with Qwen4's DFlash2 drafter beside alesha-v3's loop (stock, T 2, T 3; 1 / 4 / 8 streams, a saved state, a mark, a rollback, a second turn) | `test_recur_q4x_draft` | done, bit for bit on `qwen4-35b-a3b-gsq-iq3xxs` |
+| Drafted == plain with Qwen4's DFlash2 drafter beside alesha-v3's loop (stock, T 2, T 3; 1 / 4 / 8 streams, a saved state, a mark, a rollback, a second turn) | `test_recur_q4x_draft` | done, bit for bit on `qwen4-35b-a3b-gsq-iq3xxs`; at every config at least 40 % of drafts accepted (stock 59.0 %, T 2 66.2 %, T 3 63.4 %), the taps zeroed before each seed falling under it (the mutation) |
+| End to end through osmos-serve with the pinned unsloth file beside Titus's loop, T 3 | `tools/serve/decode_bench.py` | drafted == plain at 1 and 4 lanes: accepted / drafted 66 / 106 and 253 / 355 |
 | No drafter: every recur golden line the base's bits (`test_recur_q4x_golden`, 400 lines, 16 configs, against `5fc993e0`'s on `qwen4-35b-a3b-gsq-iq3xxs`) | | done |
 | Speed beside a loop (tokens a second against the inline MTP head) | | not run |
-| Flash-Next adapters' `dflash_bridges.*` (a rank-64 correction on taps 25, 35, 45) | `src/recur/fmt_v3_map.c` | accepted unused |
+| Flash-Next adapters' `dflash_bridges.*` (a rank-64 correction on taps 25, 35, 45) | `src/recur/fmt_v3_map.c` | accepted unused without a drafter; a drafter's taps beside them refused by name (`q4x_recur_make`, `recur_unused`) until they are wired (`test_recur_q4x_taps_gpu`: a copy of Titus's adapter with one such tensor) |
 
 ## 4. Numbers
 
