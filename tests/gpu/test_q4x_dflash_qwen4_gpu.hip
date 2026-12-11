@@ -30,11 +30,15 @@ constexpr uint32_t kCtx = 1024, kStep = 64;
 // test_q4x_dflash_gpu's: the block's hidden through 5 layers of mm's f16 matmuls and the head's norm, within twice
 // one kF16Rel; a confidence a difference of two logits, twice that
 constexpr double kHiddenRel = 2 * kF16Rel, kConfErr = 2 * kHiddenRel;
+// a draft another than the reference's only at a near tie of the reference's selector (margin.txt: its pick's lead
+// over the runner-up), the round's first such place (the chain after it another path: not compared); a tie's lead
+// at most kTie - the scores logits (their error the hidden's through the head: measured below)
+constexpr double kTie = 0.1;
 
 struct Round {
   int32_t start, produced;
   std::vector<int32_t> drafts;
-  std::vector<float> conf;
+  std::vector<float> conf, margin;
 };
 
 static std::map<int, std::vector<float>> g_hid;  // a pass's df_out by round
@@ -110,8 +114,9 @@ int main() {
   FILE* fp = std::fopen((ref + "/prompt.txt").c_str(), "r");
   FILE* fr = std::fopen((ref + "/rounds.txt").c_str(), "r");
   FILE* fc = std::fopen((ref + "/conf.txt").c_str(), "r");
+  FILE* fm = std::fopen((ref + "/margin.txt").c_str(), "r");
   Gguf* model = (hipGetDeviceCount(&ndev) == hipSuccess && ndev && fi && fp && fr && fc)
-                    ? gguf_create(home_path(kQwen4).c_str(), gerr) : nullptr;
+                    && fm ? gguf_create(home_path(kQwen4).c_str(), gerr) : nullptr;
   Gguf* draft = model ? gguf_create(path_of("OSMOS_TEST_Q4_DFLASH2", kDraft).c_str(), gerr) : nullptr;
   if (!draft) {
     std::printf("[test_q4x_dflash_qwen4_gpu] skipped: no GPU, Qwen4, the drafter or its reference (%s)\n", gerr);
@@ -127,9 +132,11 @@ int main() {
     for (int32_t& x : r.drafts) CHECK(std::fscanf(fr, "%d", &x) == 1);
     r.conf.resize(7);
     for (float& x : r.conf) CHECK(std::fscanf(fc, "%f", &x) == 1);
+    r.margin.resize(7);
+    for (float& x : r.margin) CHECK(std::fscanf(fm, "%f", &x) == 1);
     rounds.push_back(r);
   }
-  std::fclose(fi), std::fclose(fp), std::fclose(fr), std::fclose(fc);
+  std::fclose(fi), std::fclose(fp), std::fclose(fr), std::fclose(fc), std::fclose(fm);
   CHECK(rounds.size() > 10 && rounds[0].start == P);
 
   // the capture's taps the streams' mean: the forward's feature for this test (the file says hc_mixed)
@@ -149,21 +156,29 @@ int main() {
   std::vector<std::vector<float>> conf;
   const auto drafts = pass(w, df, ids, P, rounds, &conf);
   const auto hid = g_hid;
-  uint32_t agree = 0, total = 0, made = 0;
-  double conf_err = 0;
+  uint32_t agree = 0, total = 0, made = 0, flips = 0;
+  double conf_err = 0, worst_tie = 0;
   for (size_t r = 0; r < rounds.size(); r++) {
     for (int j = 0; j < 7; j++) {
-      agree += drafts[r][j] == rounds[r].drafts[j], total++;
+      total++;
+      if (drafts[r][j] != rounds[r].drafts[j]) {  // the round's first: a near tie of the reference's, or a fault
+        std::printf("  round %zu place %d: %d, the reference's %d (its lead %.4g)\n", r, j + 1, drafts[r][j],
+                    rounds[r].drafts[j], rounds[r].margin[j]);
+        CHECK(rounds[r].margin[j] < kTie);
+        worst_tie = std::fmax(worst_tie, rounds[r].margin[j]), flips++;
+        break;
+      }
+      agree++;
       conf_err = std::fmax(conf_err, std::fabs((double) conf[r][j] - rounds[r].conf[j]));
     }
     int a = 0;  // its own drafts' acceptance on the true path
     while (a < 7 && rounds[r].start + 1 + a < (int32_t) ids.size() && drafts[r][a] == ids[rounds[r].start + 1 + a]) a++;
     made += a + 1;
   }
-  std::printf("  %zu rounds: drafts %u of %u the reference's (%.1f%%); its own %.2f tokens a round (the reference's"
-              " %.2f); confidences within %.2e (bound %.2e)\n", rounds.size(), agree, total, 100.0 * agree / total,
-              (double) made / rounds.size(), (double) (rounds.back().start + rounds.back().produced - P) / rounds.size(),
-              conf_err, kConfErr);
+  std::printf("  %zu rounds: drafts %u of %u the reference's (%.1f%%), %u near-tie flips (leads <= %.3g, bound %.3g);"
+              " its own %.2f tokens a round (the reference's %.2f); confidences within %.2e (bound %.2e)\n",
+              rounds.size(), agree, total, 100.0 * agree / total, flips, worst_tie, kTie, (double) made / rounds.size(),
+              (double) (rounds.back().start + rounds.back().produced - P) / rounds.size(), conf_err, kConfErr);
   for (int r : {0, 10}) {
     Ref h;
     CHECK(ref_read("hid_r" + std::to_string(r), &h, ref.c_str()) && h.v.size() == hid.at(r).size());
@@ -171,7 +186,7 @@ int main() {
     std::printf("  round %d: the block's final hidden rel L2 %.2e (bound %.2e)\n", r, e, kHiddenRel);
     CHECK(e < kHiddenRel);
   }
-  CHECK(agree == total);
+  CHECK(flips <= rounds.size() / 20);  // flips rare: a wiring fault moves most rounds
   CHECK(conf_err < kConfErr);
   q4x_dflash_destroy(df);
 
@@ -190,9 +205,10 @@ int main() {
   Ref h0;
   CHECK(ref_read("hid_r0", &h0, ref.c_str()));
   const double e2 = rel_l2(g_hid.at(0), h0.v);
+  const uint32_t all = 7 * (uint32_t) rounds.size();
   std::printf("  mutation, the mask off: round 0's hidden rel L2 %.2e, drafts %u of %u the reference's\n", e2, agree2,
-              total);
-  CHECK(e2 > 10 * kHiddenRel);
+              all);
+  CHECK(e2 > 10 * kHiddenRel && agree2 < all - all / 10);  // the hidden far out, a tenth of the drafts at least moved
   q4x_dflash_destroy(both);
   causal->v.u = 1, feature->v.s = hc_mixed;
   off.reset();
