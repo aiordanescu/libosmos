@@ -1,0 +1,76 @@
+# DFlash2 on Qwen4-35B-A3B: what v0.28.1 does with it, and the plan
+
+Qwen4-35B-A3B has a published DFlash2 block drafter (RadixArk/Qwen4-35B-A3B-Dflash2; as llama.cpp GGUFs in
+unsloth/Qwen4-35B-A3B-GGUF `MTP/dflash-*` and gufo-org/Qwen4-35B-A3B-DFlash2-GGUF). The three Qwen4 packs
+(`qwen4-35b-a3b-q4`, `-fp8`, `-gsq-iq3xxs`) draft with the inline MTP head only. This note records what happens when
+v0.28.1 is handed the drafter, and the changes that make it run. Status lines are kept current as the work lands.
+
+## 1. What v0.28.1 does (measured on a Strix Halo box, stock `qwen4-35b-a3b-gsq-iq3xxs`)
+
+| Source (pinned) | Result |
+|---|---|
+| unsloth `3260a77d`, `MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf` | refused at load: `qwen4exp: general.architecture: a value this build does not run` |
+| gufo-org `66d7eb47`, `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` | the same refusal |
+| RadixArk `162f0a55` (BF16 safetensors) through `tools/convert/dflash2_gguf.py` | the converter refuses: `not the layers osmos's drafter runs: every one sliding, none causal` |
+
+Why:
+
+1. **The file's layout.** Both published GGUFs are llama.cpp's: `general.architecture = dflash`, `dflash.*` keys,
+   `selector_hidden` / `selector_predecessor` / `selector_successor`, `enc.output_norm`. `e_create`
+   (`src/run/hip_engine_q4x.c`) builds DFlash2 for architecture `dflash2` alone; any other file goes to
+   `q4x_mtp_create`, which refuses it. `q4x_dflash_create_for` reads architecture `dflash` as DSpark, whose keys
+   (`dflash.sample_from_anchor`, `dflash.has_confidence_head`, `markov_w1`) these files do not have.
+2. **Causal attention inside the block.** The checkpoint's config has `is_causal: true` (the GGUFs:
+   `dflash.attention.causal = true`). The DFlash2 kernel here attends both ways inside its window
+   (`Q4xDflashGeometry.window`: "its layers are not causal"). The converter refuses for that reason, and would next
+   trip on `num_target_layers: null` (the target has 40).
+3. **The tap's feature.** The drafter is trained on the hc-mixed attention input at checkpoint ids
+   `[19, 23, 27, 31, 35]`: the input of layers 20, 24, 28, 32 and 36 after each layer's `hc_attn` mix (gufo's file
+   records `dflash.target_layers = [20, 24, 28, 32, 36]`, `dflash.target_feature = hc_mixed`). A tap here is layer
+   l's output residual, the mean of its hc streams (`q4x_tap`, after `q4x_moe`, `hip_q4x_step.c`). The layer lines
+   up (the output of 19 is the input of 20); the feature does not.
+
+The weights themselves map: RadixArk's 81 tensors match the converter's names one for one. Shapes: D 2048, 5 layers,
+block 8, window 2048, selector rank 256 / top-k 16, mask token 248077.
+
+## 2. The changes
+
+Additions to `Q4xDflashGeometry`, after `final_tap`:
+
+```c
+#define Q4X_DF_FEATURE_MEAN 0     /* layer taps[i]'s output residual, its hc streams' mean (today's) */
+#define Q4X_DF_FEATURE_HC_MIXED 1 /* the hc-mixed attention input of layer taps[i] + 1 (after its hc_attn mix) */
+  bool causal; /* inside a round's block, place i attends the block's places <= i; the context in the window stays
+                  visible to every place. false: both ways (Qwen3.8's, Inkling-2's) */
+  int feature; /* what a tap is: Q4X_DF_FEATURE_* */
+```
+
+GGUF keys (architecture `dflash2`): `dflash2.attention.causal` (bool; absent: false) and `dflash2.target_feature`
+(string, `mean` or `hc_mixed`; absent: `mean`). `taps[]` keep the checkpoint's ids in both kinds (the layer whose
+output is the feature's place): for `hc_mixed` the rows are captured in layer `taps[i] + 1`, after its `hc_attn` mix.
+Every existing drafter (Qwen3.8-Flash-Next, Inkling-2, MiniCPM5's DSpark) keeps its bits: absent keys mean today's
+behavior.
+
+| Part | Where | Status |
+|---|---|---|
+| Converter: `is_causal: true` written as the key, `target_block_count` from the target when the config has null, the feature kind recorded | `tools/convert/dflash2_gguf.py` | in progress |
+| Geometry: the two fields read and checked | `src/q4x/dflash.c`, `include/osmos/q4x/dflash.h` | in progress |
+| Causal mask inside the block; the oracle the same | `kernels/q4x_dflash.hip` (`q4x_df_attn`), `oracle/q4x_dflash.py`, `test_q4x_dflash*_gpu` | in progress |
+| `hc_mixed` taps: the mixed rows captured in `layer_part` of layer `taps[i] + 1`, at the sub-batch's row offset | `src/q4x/hip_q4x_step.c`, `src/q4x/q4x_impl.h` | in progress |
+| The published GGUFs read directly (llama.cpp's `dflash` layout with `selector_*` tensors), routed by `e_create` | `src/q4x/dflash.c`, `src/run/hip_engine_q4x.c` | in progress |
+| An opt-in drafter on the Qwen4 packs (the inline MTP head stays the default) | `tools/install/packs.json`, the installer | in progress |
+| End to end on stock: drafted == plain, bit for bit; accepted tokens a round; 1 / 4 / 8 lanes against the MTP head | | not run yet |
+
+## 3. Beside a looped core (a second PR, stacked on this one)
+
+Today a DFlash2 drafter is refused beside `--recur` (`hip_q4x_recur.c`: "its taps a layer's one visit; a looped core
+visits it T times"; `src/recur/schedule.c` refuses a tap inside the core). The plan: a tap inside the looped core
+reads the last pass's visit, in both feature kinds. Verification runs the looped forward, so drafted == plain holds
+by construction and is tested; what changes is how many drafts are accepted, which is measured, not assumed (the
+drafter was trained on the stock model's features). The inline MTP head stays the default beside a loop.
+
+## 4. Numbers
+
+None yet. Outside reference, gufo's own engine on Strix Halo (UD-Q4_K_XL): DFlash2 Q4_K_M is 8-10 % over the built-in
+MTP head on short answers (1 user 134.6 vs 124.6 tok/s, 8 users 241.9 vs 219.6) and 5-15 % slower on long-context
+summaries. The MTP baseline on this build, stock `qwen4-35b-a3b-gsq-iq3xxs`, one lane: code 132.7, prose 81.7 tok/s.
