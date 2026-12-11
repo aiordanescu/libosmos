@@ -70,7 +70,7 @@ behavior.
 | `hc_mixed` taps: the mixed rows captured in `layer_part` of layer `taps[i] + 1`, at the sub-batch's row offset | `src/q4x/hip_q4x_step.c` (`q4x_tap_mixed`), `src/q4x/q4x_impl.h`, `test_q4x_taps_mixed_gpu` | done (branch `dflash2-qwen4-b`) |
 | The published GGUFs read directly (llama.cpp's `dflash` layout with `selector_*` tensors), routed by `e_create` | `src/q4x/dflash_llama.c`, `include/osmos/q4x/dflash_llama.h`, `src/run/hip_engine_q4x.c`, `test_q4x_dflash_llama` | done (branch `dflash2-qwen4-d`): unsloth `3260a77d` `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` loads, every tensor a role; no `target_feature` key there, so it runs with the streams' mean (what llama.cpp feeds it). The Q4_K_M files (unsloth's, gufo's) are refused by name: the selector's codebooks must be Q8_0 |
 | An opt-in drafter on the Qwen4 packs (the inline MTP head stays the default) | `tools/install/packs.json`, the installer | done (branch `dflash2-qwen4-d`): `--dflash2` lays out drafter kind `dflash2` from the pack's `dflash2` key (`qwen4-35b-dflash2-q8`, the Q8_0 file above); the packs keep `drafter_kind: inline` |
-| End to end on stock: drafted == plain, bit for bit; accepted tokens a round; 1 / 4 / 8 lanes against the MTP head | | not run yet |
+| End to end on stock: drafted == plain, bit for bit; accepted tokens a round; 1 / 4 / 8 lanes against the MTP head | `e_create`, osmos-serve (`tools/serve/decode_bench.py`) | drafted == plain at 1 and 4 lanes with the pinned unsloth Q8_0 file (the streams' mean): accepted / drafted 67 / 109 at 1 lane, 248 / 355 at 4 (1,024-token prompts, 128 greedy tokens); speed against the MTP head not run yet |
 
 ### The causal mask, from the references
 
@@ -85,6 +85,11 @@ mask: `qp >= kp`, `|qp - kp| < window`), sglang `models/dflash.py` (is_causal: `
 llama.cpp `common/speculative.cpp` (the block `[id_last, mask x 7]` at n .. n + 7, `dflash.attention.causal`, absent
 false), gufo `dflash2.hip` (`key - nctx > row` unseen). gufo alone measures the context window from the anchor for
 every place (a few more old rows for places 1 .. 7 once the context passes ~2041 tokens); osmos follows the others.
+
+Open, being measured: which feature the pack should run (the pinned file has no `target_feature`, so the streams'
+mean; the checkpoint was trained on `hc_mixed`, reachable today through `dflash2_gguf.py`); an outside reference for
+the drafter fed the hc-mixed input (`test_q4x_taps_mixed_gpu` checks where the rows land, against the forward's own
+probe); what limits the drafts a round (about 2.7 of the block's 7 in one run).
 
 ## 3. Beside a looped core (a second PR, stacked on this one)
 
