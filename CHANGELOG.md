@@ -9,11 +9,15 @@
 - `tools/convert/dflash2_gguf.py` converts a causal drafter (RadixArk/Qwen4-35B-A3B-Dflash2): `--target-block-count` when the config has null, `--target-feature`.
 - The `hc_mixed` tap (`q4x_tap_mixed`): layer `taps[i] + 1`'s `hc_attn` mix, captured per sub-batch; `test_q4x_taps_mixed_gpu`.
 
+### A DFlash2 drafter beside a looped core
+
+- A tap reads its layer's last visit (`RecurVisit.later`), in both feature kinds; the q4x refusal of a DFlash2 drafter beside `--recur` is lifted (DeepSeek's `recur_taps_ok` still refuses a core tap). `test_recur_q4x_taps_gpu`, `test_recur_q4x_draft` (drafted == plain at stock, T 2, T 3).
+
 ### The published Qwen4 DFlash2 GGUFs read directly & `--dflash2`
 
 - Added a reader for llama.cpp's DFlash2 layout (`src/q4x/dflash_llama.c`, `osmos/q4x/dflash_llama.h`): architecture `dflash` with a candidate selector (`selector_hidden` / `selector_predecessor` / `selector_successor`, `enc.output_norm`, `blk.N.{attn,ffn}_conv_base`) mapped onto the house `Q4xDflash` roles. `target_layers` keep llama.cpp's `+1` (taps the checkpoint's ids, `19 .. 35` for Qwen4), `dflash.attention.causal` and gufo-org's `dflash.target_feature` (`stream_mean` or `hc_mixed`, absent `stream_mean`) are read. MiniCPM5's DSpark file (architecture `dflash`, no selector) reads as before.
 - `e_create` (q4x) routes a `dflash` drafter file with a selector to it; a DSpark file on a Qwen4 model is refused naming the file. The selector reads `Q8_0` codebook rows only: unsloth's `Q8_0` file loads, the published `Q4_K_M` files (`Q4_K` codebooks) are refused naming `selector_predecessor.weight`.
-- Added `--dflash2` (`osmos_install.py`): `qwen4-35b-a3b-q4`, `-fp8` and `-gsq-iq3xxs` can lay out `unsloth/Qwen4-35B-A3B-GGUF` @`3260a77d` `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` (431 MB, SHA-256 pinned) as `osmos.json`'s drafter. The inline MTP head stays the default. `--dflash2 --recur` is refused while no DFlash2 drafter runs beside a looped adapter.
+- Added `--dflash2` (`osmos_install.py`): `qwen4-35b-a3b-q4`, `-fp8` and `-gsq-iq3xxs` can lay out `unsloth/Qwen4-35B-A3B-GGUF` @`3260a77d` `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf` (431 MB, SHA-256 pinned) as `osmos.json`'s drafter. The inline MTP head stays the default. `--dflash2 --recur` lays it out beside the looped adapter (drafter kind `dflash2` in `RECUR_DRAFTERS`).
 - Not measured yet: end-to-end speed and acceptance against the inline MTP head.
 
 ## [0.28.1]: Qwen4 FP8 `--liberated` overlay, GSQ-RCO packs (DeepSeek Coder & Qwen4 `IQ3_S`), and 0-ULP MoE kernel optimizations
