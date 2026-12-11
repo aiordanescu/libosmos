@@ -987,11 +987,74 @@ extern "C" bool mm_group_pair(uint32_t type, const void* const* w0, const void* 
          mm_group(type, w1, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y1, yoff, ys, stream);
 }
 
+#if defined(__HIP__)
+// mm_group_swiglu's types (Q8_0, the K-quants, IQ4_XS / IQ4_NL, the IQ codebooks: the switches below): a type's
+// group_launch shape Tuned<T>::S at every count (no Short, no Odd at these widths), so the fused tiles' sums are
+// mm_group's. IQ1_M not taken: its fused tiles the same bits but slower than the split's (test_mm_swiglu_gpu's timing,
+// a 2,048-token step's Qwen4 experts: 0.85x)
+template <quant::Type T>
+bool swiglu_shape_ok(uint32_t rows, uint32_t cols) {
+  using S = typename Tuned<T>::S;
+  constexpr uint32_t gemm_rows = mm::kTile * kGroupGemmRm * kGroupGemmWr;
+  return rows && !(rows % gemm_rows) && cols && !(cols % S::kSlab) && !(cols % quant::Block<T>::values) &&
+         !odd<T>(cols);
+}
+
+template <quant::Type T>
+bool group_swiglu_launch(const void* const* wg, const void* const* wu, const int32_t* cnt, uint32_t n_mat,
+                         uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff,
+                         const int32_t* gidx, const float* scale, const uint32_t* yoff, float lim, void* xe16,
+                         int32_t* overflow, hipStream_t s) {
+  using S = typename Tuned<T>::S;
+  const auto* g = (const uint8_t* const*) wg;
+  const auto* u = (const uint8_t* const*) wu;
+  const auto* x = (const _Float16*) x16;
+  auto* xe = (_Float16*) xe16;
+  if (max_cnt > 4 * mm::kTile) {  // a prompt's runs past 4 tiles: group_gemm's blocks, gate and up together
+    constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
+    const dim3 grid(rows / BM, n_mat, (max_cnt + BN - 1) / BN);
+    if constexpr (S::kSlab == 128) {  // 128-value slabs: a slab each, swizzled
+      mm::group_gemm_swiglu_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc>
+          <<<grid, 256, 0, s>>>(g, u, cnt, rows, cols, x, xoff, gidx, scale, yoff, lim, xe, overflow);
+      return hipGetLastError() == hipSuccess;
+    } else if constexpr (GroupPlan<T>::kGemm) {  // 32- and 64-value slabs: group_gemm_kernel's stages, a pair
+      mm::group_gemm_pair_swiglu_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc>
+          <<<grid, 256, 0, s>>>(g, u, cnt, rows, cols, x, xoff, gidx, scale, yoff, lim, xe, overflow);
+      return hipGetLastError() == hipSuccess;
+    }
+  }
+  // the tile's (a column's sums its own whatever CT): up to 4 column tiles a block, the blocks' z the rest
+  const uint32_t ct = col_tiles<T>(max_cnt) < 4u ? col_tiles<T>(max_cnt) : 4u;
+  const uint32_t z = (max_cnt + mm::kTile * ct - 1) / (mm::kTile * ct);
+  const dim3 grid(rows / mm::kTile, n_mat, z);
+  switch (ct) {
+    case 1:
+      mm::group_swiglu_kernel<T, S, 1><<<grid, mm::kWave * S::kWaves, 0, s>>>(g, u, cnt, rows, cols, x, xoff, gidx,
+                                                                              scale, yoff, lim, xe, overflow);
+      break;
+    case 2:
+      mm::group_swiglu_kernel<T, S, 2><<<grid, mm::kWave * S::kWaves, 0, s>>>(g, u, cnt, rows, cols, x, xoff, gidx,
+                                                                              scale, yoff, lim, xe, overflow);
+      break;
+    default:
+      mm::group_swiglu_kernel<T, S, 4><<<grid, mm::kWave * S::kWaves, 0, s>>>(g, u, cnt, rows, cols, x, xoff, gidx,
+                                                                              scale, yoff, lim, xe, overflow);
+      break;
+  }
+  return hipGetLastError() == hipSuccess;
+}
+#endif
+
 extern "C" bool mm_group_swiglu_ok(uint32_t type, uint32_t rows, uint32_t cols) {
 #if defined(__HIP__)
-  using S = typename Tuned<quant::kQ8_0>::S;
-  constexpr uint32_t gemm_rows = mm::kTile * kGroupGemmRm * kGroupGemmWr;
-  return type == quant::kQ8_0 && rows && !(rows % gemm_rows) && cols && !(cols % S::kSlab);
+  switch (type) {
+#define SWIGLU_OK(t) \
+  case quant::t: return swiglu_shape_ok<quant::t>(rows, cols);
+    SWIGLU_OK(kQ8_0) SWIGLU_OK(kQ4_K) SWIGLU_OK(kQ5_K) SWIGLU_OK(kIQ4_XS) SWIGLU_OK(kIQ4_NL) SWIGLU_OK(kIQ3_XXS)
+    SWIGLU_OK(kIQ3_S) SWIGLU_OK(kIQ2_XXS) SWIGLU_OK(kIQ2_XS) SWIGLU_OK(kIQ2_S) SWIGLU_OK(kIQ1_S)
+#undef SWIGLU_OK
+    default: return false;
+  }
 #else
   (void) type; (void) rows; (void) cols;
   return false;
@@ -1006,34 +1069,16 @@ extern "C" bool mm_group_swiglu(uint32_t type, const void* const* wg, const void
   if (!mm_group_swiglu_ok(type, rows, cols) || !wg || !wu || !cnt || !n_mat || n_mat > MM_MAX_GROUP || !max_cnt ||
       max_cnt > MM_MAX_TOKENS || !x16 || !xoff || !gidx || !yoff || !xe16 || !overflow)
     return false;
-  using S = typename Tuned<quant::kQ8_0>::S;
   const hipStream_t s = (hipStream_t) stream;
-  if (max_cnt > 4 * mm::kTile) {
-    constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
-    mm::group_gemm_swiglu_kernel<quant::kQ8_0, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc>
-        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
-            (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-            scale, yoff, lim, (_Float16*) xe16, overflow);
-    return hipGetLastError() == hipSuccess;
-  }
-  const uint32_t ct = col_tiles<quant::kQ8_0>(max_cnt);
-  const uint32_t z = (max_cnt + mm::kTile * ct - 1) / (mm::kTile * ct);
-  switch (ct) {
-    case 1:
-      mm::group_swiglu_kernel<quant::kQ8_0, S, 1><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
-          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-          scale, yoff, lim, (_Float16*) xe16, overflow);
-      return hipGetLastError() == hipSuccess;
-    case 2:
-      mm::group_swiglu_kernel<quant::kQ8_0, S, 2><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
-          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-          scale, yoff, lim, (_Float16*) xe16, overflow);
-      return hipGetLastError() == hipSuccess;
-    default:
-      mm::group_swiglu_kernel<quant::kQ8_0, S, 4><<<dim3(rows / mm::kTile, n_mat, z), mm::kWave * S::kWaves, 0, s>>>(
-          (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx,
-          scale, yoff, lim, (_Float16*) xe16, overflow);
-      return hipGetLastError() == hipSuccess;
+  switch (type) {
+#define SWIGLU(t)                                                                                                    \
+  case quant::t:                                                                                                     \
+    return group_swiglu_launch<quant::t>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16, xoff, gidx, scale, yoff, lim, \
+                                         xe16, overflow, s);
+    SWIGLU(kQ8_0) SWIGLU(kQ4_K) SWIGLU(kQ5_K) SWIGLU(kIQ4_XS) SWIGLU(kIQ4_NL) SWIGLU(kIQ3_XXS) SWIGLU(kIQ3_S)
+    SWIGLU(kIQ2_XXS) SWIGLU(kIQ2_XS) SWIGLU(kIQ2_S) SWIGLU(kIQ1_S)
+#undef SWIGLU
+    default: return false;
   }
 #else
   (void) type; (void) wg; (void) wu; (void) cnt; (void) n_mat; (void) max_cnt; (void) rows; (void) cols;

@@ -246,6 +246,21 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const void *gx16 = reuse_x16 ? b->x16 : b->xe16;
   const uint32_t *gxo = reuse_x16 ? NULL : et.xg;
   const bool pair_gu = !npu && TY(t[0]) == TY(t[1]);
+  /* a prompt's gate, up and SwiGLU in one launch a run (mm_group_swiglu: the tiles' sums mm_group's, silu(g) u
+     q4x_swiglu_rows's, its f16 into b.xe16's slots as that puts it - the same bits): the slots' x read through
+     et.gidx from the step's tokens' f16 (b.mixed's, mm_x16's bytes, in b.ga: the F32 gate's room, unused here),
+     never gathered; the gate's and up's F32 never stored */
+  const uint64_t n16 = (uint64_t)(n + MM_TILE - 1) / MM_TILE * MM_TILE;
+  const bool fused = pair_gu && !reuse_x16 && mm_group_swiglu_ok(TY(t[0]), ff, D) &&
+                     n16 * D * 2 <= (uint64_t)e * ff * sizeof(float);
+  if (fused)
+    return mm_x16_whole(b->mixed, D, n, D, b->ga, b->overflow, NULL) &&
+           mm_group_tile_runs_swiglu(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n,
+                                     ff, D, b->ga, et.xg, et.gidx, NULL, et.yg, INFINITY, b->xe16, b->overflow,
+                                     NULL) &&
+           experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd) &&
+           (!wait_sh || hipStreamWaitEvent(NULL, f->e_out, 0) == hipSuccess) && /* the shared expert's done */
+           q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, NULL);
   return (reuse_x16 || mm_x16_rows(b->mixed, D, et.gidx, bd.slots, D, b->xe16, b->overflow, NULL)) &&
          (pair_gu ? mm_group_tile_runs_pair(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS,
                                             n, ff, D, gx16, gxo, b->ga, b->up, et.yg, NULL)

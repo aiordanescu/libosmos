@@ -287,4 +287,15 @@ mm_group
   split, other bits). a token's bits its own either way.
   false for cols not a multiple of 128 (mm_fits takes some: Q8_0 at 320, Q6_K at 1,344 - mm_run then, not this).
   `w`, `cnt`, `xoff`, `yoff` on the device; `xoff` NULL: every matrix's x16 from x16 itself (offsets 0).
+
+mm_group_swiglu
+  a step's experts' gate and up (wg[m], wu[m]: one type and shape) and the SwiGLU between them in one launch: matrix
+  m's first cnt[m] tokens, each token t's x the row gidx[slot + t] of x16 (the step's tokens' own f16, tiled cols wide:
+  mm_x16's; slot = xoff[m] / cols, read in place, never gathered), its out[r] = silu(g) u (g, u: mm_group's sums for
+  that row, the same bits; a finite lim clamps g to lim and u to +-lim first, an infinite one not at all; scale non-NULL
+  then times scale[place + t], place = yoff[m] / rows) as f16 into xe16's slot rows (slot + t, rows wide, tiled: the
+  rows past cnt[m] to its last tile zero) - mm_x16_rows, two mm_groups and q4x_swiglu_rows (ops_swiglu_x16_rows with
+  lim and scale) in one, their F32 never stored. a value past f16's range sets *overflow. Q8_0, Q4_K, Q5_K, IQ4_XS,
+  IQ4_NL, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S and IQ1_S (mm_group_swiglu_ok: their shapes mm_group's at these
+  widths, rows whole 64s); false, nothing launched, otherwise. xe16 must not be x16.
 */
