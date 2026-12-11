@@ -38,6 +38,11 @@ typedef struct Q4xDflashGeometry
   float softcap;      /* final_logit_softcapping (0: none; Ink2: 30.0) */
   bool softcap_after; /* true: softcap applied after selector edge correction; false: before */
   bool final_tap;     /* true: last tap is target_block_count (post-final-norm hidden; Ink2) */
+#define Q4X_DF_FEATURE_MEAN 0     /* layer taps[i]'s output residual, its hc streams' mean (today's) */
+#define Q4X_DF_FEATURE_HC_MIXED 1 /* the hc-mixed attention input of layer taps[i] + 1 (after its hc_attn mix) */
+  bool causal; /* inside a round's block, place i attends the block's places <= i; the context in the window stays
+                  visible to every place. false: both ways (Qwen3.8's, Inkling-2's) */
+  int feature; /* what a tap is: Q4X_DF_FEATURE_* */
 } Q4xDflashGeometry;
 
 typedef struct Q4xDflashLayer
@@ -77,7 +82,9 @@ q4x_dflash_create
   the drafter in g for the target w: its geometry from its metadata (dflash2.*) - its width and vocabulary w's, its
   target's layer count w's, its taps w's layers ascending (Q4X_MAX_TAPS at most), its mask token in the vocabulary -
   within its kernels' (Q4X_DFLASH_*: the head dim, the convolutions' taps, a block, the selector's candidates, the
-  window; the conv group dividing the width, the heads a multiple of the KV heads), then every tensor given its role,
+  window; the conv group dividing the width, the heads a multiple of the KV heads; dflash2.attention.causal a bool,
+  absent false; dflash2.target_feature mean or hc_mixed, absent mean, another value refused by name), then every
+  tensor given its role,
   checked as q4x_weights_create checks the model's: its name, dims, a type its reader takes (a matrix the matvec's
   and the matmul's, the codebooks a row gather's, the norms and the conv kernels F32), its bytes; a tensor no role
   takes refused. NULL with why, the key or the tensor named. the drafter points into g's tensors: g outlives it.
