@@ -7,8 +7,8 @@
 // mark taken right after a round's rejected drafts were rolled back, each continued drafted (the loaded copy reseeded
 // from its own steps); a 6-token rollback past them read again drafted; a held second turn. the bar: the same engine's
 // plain decode (test_recur_q4x_golden holds the plain bits). the drafter's acceptance a config is said (rounds, drafts,
-// accepted, rounds with none accepted): measured, not a bar beside the loop (the drafter was trained on the stock
-// model's features); at the stock forward some drafts are accepted. this is test_recur_ds4_draft on Qwen4. needs a
+// accepted, rounds with none accepted), and at every config - beside the loop too - at least kAcceptBar of its drafts
+// are accepted: a tap capture that writes nothing fails it (the mutation: the taps zeroed before each seed). this is test_recur_ds4_draft on Qwen4. needs a
 // gfx1151, Qwen4-35B-A3B (OSMOS_TEST_QWEN4: its first shard, default ~/Models/qwen4/UD-IQ4_XS/;
 // OSMOS_TEST_QWEN4_ENGRAM: an external Engram table), its DFlash2 drafter converted by tools/convert/dflash2_gguf.py (OSMOS_TEST_QWEN4_DFLASH2,
 // default ~/Models/qwen4/DFlash2/qwen4-dflash2-q8_0.gguf) and Titus's adapter (OSMOS_TEST_RECUR's
@@ -29,6 +29,8 @@ extern "C" {
 #include "osmos/model/gguf.h"
 #include "osmos/run/engine.h"
 #include "osmos/text/tokenizer.h"
+#include "../../src/q4x/q4x_impl.h"  // (last: after HIP's headers) - the mutation: the forward's taps
+void* oseq_impl(const OsmosSeq* s);   // (src/run/engine_impl.h: the family's sequence)
 }
 
 #define CHECK(x)                                                                 \
@@ -47,6 +49,7 @@ constexpr uint32_t kCtx = 16384;
 constexpr uint32_t kStep = 4096;
 constexpr int kStreams = 8;
 constexpr uint32_t kBack = 6;  // the rollback past a drafted run
+constexpr double kAcceptBar = 0.4;  // the accepted share of drafts every config holds (the drafter reads its taps)
 
 struct Cfg {
   const char* name;
@@ -90,7 +93,17 @@ struct Ctx {
   std::vector<float> host;
   char err[OSMOS_ERR];
   Stats st;
+  bool zero = false;  // the mutation: the step's taps zeroed before each seed (a tap capture that writes nothing)
 };
+
+// the mutation's: the forward's whole tap buffer zeroed (the drafter then seeded from it)
+void zero_taps(const Ctx& c, OsmosSeq* s) {
+  if (!c.zero) return;
+  const Q4xForward* f = ((const Q4xSeq*) oseq_impl(s))->f;
+  CHECK(f->b.taps && f->n_taps);
+  const size_t bytes = (size_t) f->max_tokens * f->n_taps * (size_t) f->w->geo.n_embd * sizeof(float);
+  CHECK(hipMemset(f->b.taps, 0, bytes) == hipSuccess && hipDeviceSynchronize() == hipSuccess);
+}
 
 void hash_row(Ctx& c, uint32_t row, Run& r) {
   const float* d = osmos_logits(c.e, row);
@@ -116,6 +129,7 @@ void prompt_read(Ctx& c, OsmosSeq* s, const std::vector<int32_t>& p, Run& r, boo
   CHECK(osmos_greedy(c.e, n - 1, 1, &y, c.err));
   r.ids.push_back(y);
   const int32_t end = at + (int32_t) p.size(), lo = end - (int32_t) c.window - 1 > at ? end - (int32_t) c.window - 1 : at;
+  if (seed) zero_taps(c, s);
   if (seed && !oseq_seed(s, lo, end, c.err)) die(c);
 }
 
@@ -186,6 +200,7 @@ void drafted(Ctx& c, const std::vector<OsmosSeq*>& s, const std::vector<Run*>& r
       ss.push_back(s[i]), from.push_back((int32_t) pos[i]), to.push_back((int32_t) (pos[i] + acc + 1));
       if (k[i]) c.st.rounds++, c.st.drafted += k[i], c.st.accepted += acc, c.st.none += acc == 0;
     }
+    zero_taps(c, ss[0]);
     if (!oseq_seed_all(ss.data(), from.data(), to.data(), (uint32_t) ss.size(), c.err)) die(c);
   }
 }
@@ -331,7 +346,27 @@ int main() {
                 (unsigned long long) c.st.accepted, c.st.rounds ? (double) c.st.accepted / c.st.rounds : 0.0,
                 c.st.drafted ? 100.0 * c.st.accepted / c.st.drafted : 0.0, (unsigned long long) c.st.none,
                 c.st.rounds ? 100.0 * c.st.none / c.st.rounds : 0.0);
-    CHECK(c.st.rounds > 0 && (g.passes || c.st.accepted > 0));  // (it drafted; at the stock forward some held)
+    // the bar at every config, beside the loop too: it drafted, and at least kAcceptBar of its drafts were accepted
+    // (measured 59 % stock, 66 % T 2, 63 % T 3 with RadixArk's drafter). the mutation: the same engine, one stream,
+    // the drafter seeded from zeroed taps (a tap capture that writes nothing) - its drafts are still verified (the
+    // plain bits), and its acceptance falls under the bar
+    const bool held = c.st.rounds > 0 && c.st.accepted >= kAcceptBar * c.st.drafted;
+    {
+      Ctx z = c;
+      z.st = Stats(), z.zero = true;
+      Run m;
+      CHECK(oseq_reset(s[0], z.err));
+      prompt_read(z, s[0], prompts[0], m, true);
+      drafted(z, {s[0]}, {&m}, kDecode);
+      same(g, "s1.p0", m, w);
+      std::printf("  %s: the mutation (taps zeroed): rounds %llu, drafted %llu, accepted %llu (%.1f%%), under the "
+                  "bar of %.0f%%\n",
+                  g.name, (unsigned long long) z.st.rounds, (unsigned long long) z.st.drafted,
+                  (unsigned long long) z.st.accepted, z.st.drafted ? 100.0 * z.st.accepted / z.st.drafted : 0.0,
+                  100 * kAcceptBar);
+      CHECK(z.st.accepted < kAcceptBar * z.st.drafted);
+    }
+    CHECK(held);
     for (auto& q : s) oseq_destroy(q);
     osmos_destroy(c.e);
   }
