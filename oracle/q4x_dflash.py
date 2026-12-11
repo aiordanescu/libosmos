@@ -14,7 +14,13 @@ hid_r0.bin / hid_r10.bin (those rounds' final hidden, QDMP), ids.txt, prompt.txt
     PYTHONPATH=<llama.cpp>/gguf-py python3 q4x_dflash.py <capture prefix> <P> <Qwen first shard> <drafter> <out dir>
 
 <drafter>: dflash2-Q8_0.gguf (tools/convert/dflash2_gguf.py's) or model.safetensors. the target's taps change with
-its numerics (0.26.1: fa256_d4's attention) - the capture and this rerun then, the test's bounds left alone."""
+its numerics (0.26.1: fa256_d4's attention) - the capture and this rerun then, the test's bounds left alone.
+
+another drafter (Qwen4-35B-A3B's DFlash2, test_q4x_dflash_qwen4_gpu's fixture ~/osmos-oracle/dflash2-qwen4): its shape
+from its GGUF's dflash2.* keys (or the safetensors' config.json beside it) - width, heads, layers, taps, rope base,
+window - and dflash2.attention.causal (config is_causal): causal, a block place attends the context within its own
+window and the block's places up to itself (SpecForge's masks.py: qp >= kp and |qp - kp| < window; sglang's DFlash
+worker the same, a DECODER extend; llama.cpp's and gufo's dflash the same inside the block); else both ways."""
 import json
 import os
 import struct
@@ -32,11 +38,46 @@ torch.backends.cuda.matmul.allow_tf32 = False  # f32 as written
 if len(sys.argv) != 6:
     sys.exit(__doc__)
 pre, P, shard, drafter, OUT = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+# Qwen3.8-Flash-Next's DFlash2 (the fixture's), unless the drafter's file says otherwise
 D, H, KV, HD, FF, EPS, WIN = 2560, 32, 8, 128, 7680, 1e-6, 2048
 GROUP, KS, TOPK, MASK = 16, 2, 16, 248077
+NL, NT, BASE, CAUSAL = 5, 5, 10000.0, False
 
+
+def geometry():
+    global D, H, KV, HD, FF, EPS, WIN, GROUP, KS, TOPK, MASK, NL, NT, BASE, CAUSAL
+    if drafter.endswith(".gguf"):
+        r = GGUFReader(drafter)
+
+        def val(k, default=None):
+            f = r.fields.get("dflash2." + k)
+            if f is None:
+                return default
+            v = f.parts[f.data[0]] if len(f.data) == 1 else [f.parts[i][0] for i in f.data]
+            return v.tolist()[0] if hasattr(v, "tolist") and len(f.data) == 1 else v
+
+        D, H, KV, HD, FF = (int(val(k)) for k in ("embedding_length", "attention.head_count",
+                                                  "attention.head_count_kv", "attention.key_length",
+                                                  "feed_forward_length"))
+        EPS, WIN, BASE = float(val("attention.layer_norm_rms_epsilon")), int(val("attention.sliding_window")), \
+            float(val("rope.freq_base"))
+        GROUP, KS, TOPK, MASK = (int(val(k)) for k in ("conv.group", "conv.kernel", "selector.top_k", "mask_token_id"))
+        NL, NT, CAUSAL = int(val("block_count")), len(val("target_layers")), bool(val("attention.causal", False))
+    else:
+        c = json.load(open(os.path.join(os.path.dirname(os.path.abspath(drafter)), "config.json")))
+        dc = c["dflash_config"]
+        D, H, KV, HD, FF, EPS, WIN = (c[k] for k in ("hidden_size", "num_attention_heads", "num_key_value_heads",
+                                                     "head_dim", "intermediate_size", "rms_norm_eps", "sliding_window"))
+        GROUP, KS, TOPK, MASK = dc["conv_group_size"], dc["conv_kernel_size"], dc["selector_top_k"], dc["mask_token_id"]
+        NL, NT, CAUSAL = c["num_hidden_layers"], len(dc["target_layer_ids"]), bool(c.get("is_causal"))
+        BASE = float(c["rope_parameters"]["rope_theta"])
+
+
+geometry()
+print(f"drafter: D {D}, {H} / {KV} heads, ff {FF}, {NL} layers, {NT} taps, window {WIN}, rope {BASE:g}, "
+      f"{'causal' if CAUSAL else 'both ways'}", flush=True)
 ids = [int(x) for x in open(pre + ".ids").read().strip().split(",")]
-feat = torch.from_numpy(np.fromfile(pre + ".feat", dtype=np.float32).reshape(-1, 5 * D)).to(DEV)
+feat = torch.from_numpy(np.fromfile(pre + ".feat", dtype=np.float32).reshape(-1, NT * D)).to(DEV)
 N = feat.shape[0]
 
 
@@ -110,14 +151,14 @@ else:
     np.savez(CACHE, emb=emb.numpy(), head=head.numpy())
 emb, head = emb.to(DEV), head.to(DEV)
 mark("Qwen's embedding and head")
-assert emb is not None and head is not None and emb.shape[0] == 248320
+assert emb is not None and head is not None and emb.shape[0] == 248320 and emb.shape[1] == D
 
 
 def rms(x, w):
     return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * w
 
 
-inv_freq = (1.0 / (10000 ** (torch.arange(0, HD, 2).float() / HD))).to(DEV)
+inv_freq = (1.0 / (BASE ** (torch.arange(0, HD, 2).float() / HD))).to(DEV)
 
 
 def rope(x, pos):  # x [L, heads, HD], pos [L]
@@ -146,13 +187,13 @@ def dynamic(x, li, which):
 
 class Draft:
     def __init__(self):
-        self.k = [torch.zeros(0, KV, HD, device=DEV) for _ in range(5)]
-        self.v = [torch.zeros(0, KV, HD, device=DEV) for _ in range(5)]
+        self.k = [torch.zeros(0, KV, HD, device=DEV) for _ in range(NL)]
+        self.v = [torch.zeros(0, KV, HD, device=DEV) for _ in range(NL)]
         self.kpos = torch.zeros(0, dtype=torch.long, device=DEV)
 
-    def context(self, f, pos):  # the context's new features [n, 5D] at positions pos
+    def context(self, f, pos):  # the context's new features [n, NT D] at positions pos
         th = rms(f @ W["fc.weight"].T, W["hidden_norm.weight"])
-        for li in range(5):
+        for li in range(NL):
             k = (th @ W[f"layers.{li}.self_attn.k_proj.weight"].T).view(-1, KV, HD)
             v = (th @ W[f"layers.{li}.self_attn.v_proj.weight"].T).view(-1, KV, HD)
             k = rope(rms(k, W[f"layers.{li}.self_attn.k_norm.weight"]), pos)
@@ -162,7 +203,7 @@ class Draft:
     def block(self, toks, pos):  # the block's hidden at its positions [L, D]
         h = emb[torch.tensor(toks, device=DEV)]
         L = h.shape[0]
-        for li in range(5):
+        for li in range(NL):
             pre = f"layers.{li}."
             r = h
             x = rms(h, W[pre + "input_layernorm.weight"])
@@ -173,7 +214,8 @@ class Draft:
             vn = (x @ W[pre + "self_attn.v_proj.weight"].T).view(L, KV, HD)
             k, v = torch.cat([self.k[li], kn]), torch.cat([self.v[li], vn])
             kp = torch.cat([self.kpos, pos])
-            vis = (pos[:, None] - kp[None]).abs() < WIN  # not causal, the window both ways
+            dist = pos[:, None] - kp[None]
+            vis = (dist >= 0) & (dist < WIN) if CAUSAL else dist.abs() < WIN  # causal: up to itself; else both ways
             k, v = k.repeat_interleave(H // KV, 1), v.repeat_interleave(H // KV, 1)
             s = torch.einsum("qhd,khd->hqk", q, k) * HD ** -0.5
             s = s.masked_fill(~vis[None], float("-inf"))
