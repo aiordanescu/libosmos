@@ -4,6 +4,25 @@ Local AI inference engine in C and HIP for **AMD Strix Halo (128 GB)**. No Pytho
 
 Run 1.7B–768B models at 256K–1M context — including multiple concurrent coding agents — behind a single OpenAI-compatible HTTP server (`osmos-api`). Every output is **bit-exact** across 1–16 concurrent streams, plain or speculatively drafted.
 
+> ### This fork: what it adds to upstream libosmos
+>
+> [aiordanescu/libosmos](https://github.com/aiordanescu/libosmos) branch **`strix`** = upstream's v0.29.3 release
+> ([mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) tag `v0.29.3`, `db346fe9`) with our
+> open pull requests merged. It is what our Strix Halo box serves its Qwen4-35B-A3B daily driver from (`osmos-api` on
+> `:8081`: ISTA-DASLab's GSQ-RCO IQ3_XXS, stock (no loop adapter), inline MTP head, vision, 4 lanes, 262,144 context)
+> and DeepSeek-V4.1-Flash-1214 (the maintainer's `osmos-evo-1214` pack, stock, DSpark drafter).
+> Each feature lands upstream through its own PR; every feature merged into `strix` updates this table in the same push.
+>
+> | Feature | What it does | Measured (Strix Halo) | Upstream |
+> |---|---|---|---|
+> | (none open) | `strix` is v0.29.3 as released: every feature this fork carried is upstream | | |
+>
+> Upstream now (were this fork's rows): Qwen4's DFlash2 drafter (#123) and a DFlash2 drafter beside a looped core
+> (#124) in v0.29.1; IQ3_S and the `qwen4-35b-a3b-gsq-iq3xxs` pack (#119) in v0.28.1; Qwen's 2026-12-07 MTP head
+> (#116) and osmos-api `served_name` / `ignore_fields` (#117) in v0.27.1; image input, the contract (#115) and the
+> native encoder (#114) in v0.28.0. Our prompt-path gate/up/SwiGLU fusion (#125) was superseded by v0.29.0's
+> `mm_group_swiglu` kernels.
+
 ---
 
 ## Quick start
