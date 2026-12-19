@@ -4,6 +4,25 @@ Local AI inference engine in C and HIP for **AMD Strix Halo (128 GB)**. No Pytho
 
 Run 1.7B–768B models at 256K–1M context — including multiple concurrent coding agents — behind a single OpenAI-compatible HTTP server (`osmos-api`). Every output is **bit-exact** across 1–16 concurrent streams, plain or speculatively drafted.
 
+> ### This fork: what it adds to upstream libosmos
+>
+> [aiordanescu/libosmos](https://github.com/aiordanescu/libosmos) branch **`strix`** = upstream's v0.33.0 release
+> ([mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) tag `v0.33.0`, `5e12cdda`) with our
+> open pull requests merged. It is what our Strix Halo box serves its Qwen4-35B-A3B daily driver from (`osmos-api` on
+> `:8081`: ISTA-DASLab's GSQ-RCO IQ3_XXS, stock (no loop adapter), inline MTP head, the pack's shipped settings: 1 lane, 1M context, plus vision)
+> and DeepSeek-V4.1-Flash-1214 (the maintainer's `osmos-evo-1214-s` pack, stock, DSpark drafter).
+> Each feature lands upstream through its own PR; every feature merged into `strix` updates this table in the same push.
+>
+> | Feature | What it does | Measured (Strix Halo) | Upstream |
+> |---|---|---|---|
+> | (none open) | `strix` is v0.33.0 as released: every feature this fork carried is upstream | | |
+>
+> Upstream now (were this fork's rows): Qwen4's DFlash2 drafter (#123) and a DFlash2 drafter beside a looped core
+> (#124) in v0.29.1; IQ3_S and the `qwen4-35b-a3b-gsq-iq3xxs` pack (#119) in v0.28.1; Qwen's 2026-12-07 MTP head
+> (#116) and osmos-api `served_name` / `ignore_fields` (#117) in v0.27.1; image input, the contract (#115) and the
+> native encoder (#114) in v0.28.0. Our prompt-path gate/up/SwiGLU fusion (#125) was superseded by v0.29.0's
+> `mm_group_swiglu` kernels.
+
 ---
 
 ## Quick start
@@ -235,7 +254,7 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 
 ### Qwen4 DFlash2 (`--dflash2`) vs inline MTP
 
-Opt-in parallel block drafting on Qwen4 (`--dflash2`), same tokens as plain and inline MTP, **1.1–1.5 GiB** less VRAM. On the `decode_bench.py` runs below (`S=1..16`, looped `T=3`) it decodes **3.0–18.1%** faster than inline MTP measured in the same runs. On the coding-session replay, inline MTP is faster across all four Qwen4 packs (sampled / greedy MTP vs `--dflash2`: `qwen4-gsq` 135.7 / 150.8 vs 96.0 tok/s, `qwen4-q4` 124.2 / 124.2 vs 77.4, `osmos35b` 112.2 / 132.4 vs 86.8, `qwen4-fp8` 81.0 / 86.3 vs 53.5), so inline MTP stays the default. The `--dflash2` session numbers (and the DF2 columns below) are from v0.29.1 (`osmos35b`'s v0.29.2); the MTP numbers are v0.30.1's.
+Opt-in parallel block drafting on Qwen4 (`--dflash2`), same tokens as plain and inline MTP, **1.1–1.5 GiB** less VRAM. On the `decode_bench.py` runs below (`S=1..16`, looped `T=3`) it decodes **3.0–18.1%** faster than inline MTP measured in the same runs. On the coding-session replay, inline MTP is faster across all four Qwen4 packs (sampled / greedy MTP vs `--dflash2`: `qwen4-gsq` 135.7 / 150.8 vs 96.0 tok/s, `qwen4-q4` 124.2 / 124.2 vs 77.4, `osmos35b` 112.2 / 132.4 vs 86.8, `qwen4-fp8` 81.0 / 86.3 vs 53.5), so inline MTP stays the default. The `--dflash2` session numbers (and the DF2 columns below) are from v0.29.1 (`osmos35b`'s v0.29.2); the MTP numbers are v0.31.3's.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/dflash2_scaling-dark.png">
