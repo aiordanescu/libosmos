@@ -87,7 +87,9 @@ static bool q4x_make_host(void *host_ctx, bool use_mm, DfHost *out)
                   f->df_all_mm ? h_mat_n : NULL,
                   f->df_all_mm ? h_head_ready : NULL,
                   0u,
-                  f->df_vocab};
+                  f->df_vocab,
+                  false,
+                  NULL};
   return true;
 }
 

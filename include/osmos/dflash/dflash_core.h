@@ -75,6 +75,9 @@ typedef struct DfHost
   bool (*head_ready)(void *ctx, const float *x, uint32_t xs, uint32_t n, float *logits, bool ready);
   uint32_t x16_rows;   /* caller's x16 row capacity (0: defaults to MM_MAX_TOKENS) */
   uint32_t head_vocab; /* DFlash2 shortlist vocab rows scored by head/topk/softmax (0: full vocab_of(g)) */
+  bool f32_layer_in;   /* conv drafters: keep F32 d->xc / d->att (skip x16 on conv/attn/seed_th) for FQ4/W4A4 layers */
+  /* optional fused FFN (gate + up + SwiGLU + down -> out [n, D]), or NULL for default ffn_block */
+  bool (*ffn)(void *ctx, const Q4xDflashLayer *L, uint32_t D, uint32_t ff, uint32_t n, const float *x, float *out);
 } DfHost;
 
 /* a sequence's drafter rings: each layer's keys and values (ring rows, position p at p % ring) */

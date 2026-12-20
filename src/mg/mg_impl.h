@@ -75,6 +75,7 @@ struct MgForward
   W4a4Act w4_d; /* [max_tokens, D] quantized RHT32+i4 activation for W4A4 attention & FFN inputs */
   void *x16;
   uint32_t x16_rows;
+  uint64_t x16_bytes;
   int32_t *overflow, *pin_flags; /* coherent mapped [2] */
   OverflowFlag ovf;
   int32_t *tok, *pin_tok; /* coherent mapped [max_tokens] */
@@ -103,9 +104,11 @@ struct MgForward
   /* Optional DFlash-2 drafter */
   const Q4xDflash *df;
   void **df_dev;
+  void **df_fq4; /* repacked uniform-Q4_K drafter weights (owned in f->bufs) */
   bool *df_in_joint;
   void *df_joints[2 * Q4X_DFLASH_MAX_LAYERS];
   bool df_all_mm;
+  bool df_w4a8; /* every drafter matrix FQ4 (df_fq4), or none */
   float *taps;
   int tap_of[MG_MAX_LAYERS];
   uint32_t df_ring, df_window;
@@ -168,6 +171,10 @@ static inline const void *mg_fq4(const MgForward *f, const GgufTensor *t)
 static inline const void *mg_w4a4(const MgForward *f, const GgufTensor *t)
 {
   return f->w4a4 ? f->w4a4[t - f->w->model->tensors] : NULL;
+}
+static inline const void *mg_df_fq4(const MgForward *f, const GgufTensor *t)
+{
+  return (f->df && f->df_fq4 && t) ? f->df_fq4[t - f->df->model->tensors] : NULL;
 }
 
 static inline AttnRows mg_attn_rows(MgKvType t)
@@ -232,4 +239,4 @@ bool mg_drain_if_busy(MgForward *f);
 /* hip_mg_draft_make.c */
 bool mg_df_validate(MgForward *f, const Q4xDflash *df, uint32_t window, Q4xDflashGeometry *gw_out,
                     uint64_t *scratch_out, char *err);
-bool mg_df_make(MgForward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw, char *err);
+bool mg_df_make(MgForward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw, bool want_w4a8, char *err);

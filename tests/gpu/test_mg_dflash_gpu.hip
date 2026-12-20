@@ -8,12 +8,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
 extern "C" {
 #include "osmos/err.h"
 #include "osmos/model/gguf.h"
+#include "osmos/model/qtype.h"
 #include "osmos/run/engine.h"
 #include "osmos/text/tokenizer.h"
 }
@@ -117,6 +122,58 @@ static std::vector<int32_t> run_drafted(Osmos* e, const std::vector<int32_t>& pr
   *avg_ver_ms = t_ver * 1e3 / (double) rounds;
   oseq_destroy(s);
   return out;
+}
+
+// A reflinked copy of the drafter with one Q4_K tensor's first block made non-uniform (sub-block 1's scale != 0's):
+// the same type and bytes, so only FQ4's uniformity check sees it. false when the filesystem can't reflink.
+static bool drafter_with_nonuniform(const char* src, const char* name, const std::string& dst) {
+  char err[OSMOS_ERR] = "";
+  Gguf* g = gguf_create(src, err);
+  CHECK(g != nullptr);
+  const GgufTensor* t = gguf_tensor(g, name);
+  CHECK(t != nullptr && t->type == QTYPE_Q4_K);
+  const uint64_t at = t->offset + 4u + 1u;
+  gguf_destroy(g);
+  const int in = open(src, O_RDONLY), out = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (in < 0 || out < 0) {
+    if (in >= 0) close(in);
+    if (out >= 0) close(out), unlink(dst.c_str());
+    return false;
+  }
+  const bool cloned = ioctl(out, FICLONE, in) == 0;
+  bool ok = cloned;
+  if (cloned) {
+    uint8_t b = 0;
+    CHECK(pread(in, &b, 1, (off_t) at) == 1);
+    b ^= 1u;
+    CHECK(pwrite(out, &b, 1, (off_t) at) == 1);
+  }
+  close(in), close(out);
+  if (!ok) unlink(dst.c_str());
+  return ok;
+}
+
+static uint64_t held_with(const OsmosModel* m, const char* drafter, const std::vector<int32_t>* prompt,
+                          const std::vector<int32_t>* ref) {
+  char err[OSMOS_ERR] = "";
+  OsmosOptions o{};
+  o.max_ctx = 4096;
+  o.max_tokens = 256;
+  o.drafter = drafter;
+  Osmos* e = osmos_create(m, &o, err);
+  if (!e) std::fprintf(stderr, "osmos_create (%s): %s\n", drafter, err);
+  CHECK(e != nullptr);
+  if (prompt && ref) {
+    double dt = 0, aa = 0, ak = 0, ad = 0, av = 0;
+    const int n_check = 16;
+    auto got = run_drafted(e, *prompt, n_check, 0.10f, 0.10f, &dt, &aa, &ak, &ad, &av);
+    CHECK((int) got.size() == n_check);
+    for (int i = 0; i < n_check; i++) CHECK(got[i] == (*ref)[i]);
+  }
+  OsmosStats st{};
+  osmos_stats(e, &st);
+  osmos_destroy(e);
+  return st.held;
 }
 
 int main() {
@@ -268,7 +325,31 @@ int main() {
   std::printf("  concurrent S=%d drafted:   %.2f agg tok/s (0-ULP == S=1 plain: EXACT!)\n", S,
               (double) (S * (N_CONC - 1)) / cdt);
 
+  OsmosStats st_df{};
+  osmos_stats(e_df, &st_df);
   osmos_destroy(e_df);
+
+  // 4. The drafter's FQ4 repack is all or nothing: one non-uniform tensor keeps every tensor Q4_K, whichever it is
+  const char* env_tmp = std::getenv("TMPDIR");
+  const std::string ds(dpath);
+  const size_t slash = ds.rfind('/');
+  const std::string tmp = env_tmp ? std::string(env_tmp) : (slash != std::string::npos ? ds.substr(0, slash) : "/tmp");
+  const std::string pfx = tmp + "/.mg-dflash-nonuniform-" + std::to_string((long long) getpid());
+  const std::string da = pfx + "-a.gguf", db = pfx + "-b.gguf";
+  const bool ok_a = drafter_with_nonuniform(dpath, "blk.0.ffn_down.weight", da);
+  const bool ok_b = ok_a && drafter_with_nonuniform(dpath, "blk.4.attn_q.weight", db);
+  if (ok_b) {
+    const uint64_t ha = held_with(m, da.c_str(), &prompt, &ref), hb = held_with(m, db.c_str(), nullptr, nullptr);
+    unlink(da.c_str()), unlink(db.c_str());
+    std::printf("  held: repacked %llu, non-uniform ffn_down %llu, non-uniform attn_q %llu (fallback 0-ULP: EXACT!)\n",
+                (unsigned long long) st_df.held, (unsigned long long) ha, (unsigned long long) hb);
+    CHECK(ha == hb);
+    CHECK(ha != st_df.held);
+  } else {
+    if (ok_a) unlink(da.c_str());
+    std::printf("  non-uniform drafter: %s can't reflink, skipped\n", tmp.c_str());
+  }
+
   osmos_close(m);
   tokenizer_destroy(tok);
   std::printf("[test_mg_dflash_gpu] ok\n");

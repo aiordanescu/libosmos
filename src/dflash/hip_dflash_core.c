@@ -89,7 +89,7 @@ bool df_seed_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRings
   const uint32_t total = (uint32_t)total64;
   hipStream_t s = (hipStream_t)h->stream;
   const uint32_t x16_cap = h->x16_rows ? h->x16_rows : MM_MAX_TOKENS;
-  const bool th_x16 = h->x16 && h->overflow && h->mat_n && D % MM_TILE == 0 && total <= x16_cap &&
+  const bool th_x16 = !h->f32_layer_in && h->x16 && h->overflow && h->mat_n && D % MM_TILE == 0 && total <= x16_cap &&
                       total <= MM_X16_ROWS_MAX;
   bool ok = true;
   if (!f16 && lanes > 1)
@@ -237,6 +237,8 @@ static bool layer_attn(const DfHost *h, const Q4xDflashGeometry *g, DfBuf *d, co
 static bool ffn_block(const DfHost *h, const Q4xDflashLayer *L, DfBuf *d, uint32_t D, uint32_t ff, uint32_t N,
                       const float *in_f32, bool use_x16)
 {
+  if (h->ffn)
+    return h->ffn(h->ctx, L, D, ff, N, in_f32, d->a);
   void *s = h->stream;
   const uint32_t t_g = ty(h, L->gate), t_u = ty(h, L->up), t_d = ty(h, L->down);
   const uint64_t n16 = ((uint64_t)N + MM_TILE - 1u) / MM_TILE * MM_TILE;
@@ -302,11 +304,12 @@ static bool block_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
   const uint32_t qkv_r[3] = {q, kv, kv};
   float *const qkv_y[3] = {d->q, d->k, d->v};
   const Q4xX16 d_side = {h->x16, h->overflow, D, 0u};
-  const bool att_x16 = use_x16 && lanes <= 16 && df_ring_f16(g, r[0].ring);
+  const bool conv_x = use_x16 && !h->f32_layer_in;
+  const bool att_x16 = conv_x && lanes <= 16 && df_ring_f16(g, r[0].ring);
   return (h->mat_n ? h->mat_n(h->ctx, &L->attn_conv_proj, &dyn, &d->dyn, &dyn, 1, D, d->x, D, N, use_x16)
                    : h->mat(h->ctx, L->attn_conv_proj, dyn, D, d->x, D, N, d->dyn, dyn)) &&
-         conv_x16(h, df, d, L->attn_conv, d->x, 0, use_x16 ? NULL : d->xc, use_x16 ? &d_side : NULL, lanes, B) &&
-         (h->mat_n ? h->mat_n(h->ctx, qkv_t, qkv_r, qkv_y, qkv_r, 3, D, d->xc, D, N, use_x16)
+         conv_x16(h, df, d, L->attn_conv, d->x, 0, conv_x ? NULL : d->xc, conv_x ? &d_side : NULL, lanes, B) &&
+         (h->mat_n ? h->mat_n(h->ctx, qkv_t, qkv_r, qkv_y, qkv_r, 3, D, d->xc, D, N, conv_x)
                    : h->mat(h->ctx, L->q, q, D, d->xc, D, N, d->q, q) &&
                          mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->xc, D, N)) &&
          q4x_df_qk_rms_rope(d->q, d->k, N, H, kh, q, kv, f32(h, L->q_norm), f32(h, L->k_norm), g->eps,
@@ -317,8 +320,8 @@ static bool block_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
          conv_add_and_norm(h, df, d, L->attn_conv, d->a, L->ffn_norm, lanes, B, use_x16, d->x, false) &&
          (h->mat_n ? h->mat_n(h->ctx, &L->ffn_conv_proj, &dyn, &d->dyn, &dyn, 1, D, d->x, D, N, use_x16)
                    : h->mat(h->ctx, L->ffn_conv_proj, dyn, D, d->x, D, N, d->dyn, dyn)) &&
-         conv_x16(h, df, d, L->ffn_conv, d->x, 0, use_x16 ? NULL : d->xc, use_x16 ? &d_side : NULL, lanes, B) &&
-         ffn_block(h, L, d, D, ff, N, d->xc, use_x16) &&
+         conv_x16(h, df, d, L->ffn_conv, d->x, 0, conv_x ? NULL : d->xc, conv_x ? &d_side : NULL, lanes, B) &&
+         ffn_block(h, L, d, D, ff, N, d->xc, conv_x) &&
          conv_add_and_norm(h, df, d, L->ffn_conv, d->a, next_w, lanes, B, use_x16, next_dst, skip_anchor);
 }
 

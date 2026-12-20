@@ -270,7 +270,9 @@ void df_std_host_init(DfStdHost *s)
                      use_mm ? std_mat_n : NULL,
                      use_mm && s->head_ready ? std_head_ready : NULL,
                      use_mm ? s->x16_rows : 0u,
-                     s->head_vocab};
+                     s->head_vocab,
+                     false,
+                     NULL};
 }
 
 static void invalidate_cursor(const DfBatchCtx *b, DfCursor *c, int32_t pos)

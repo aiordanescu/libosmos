@@ -230,7 +230,7 @@ void mg_forward_destroy(MgForward *f)
     gpu_free_table(f->ledger, f->w->model, f->dev, f->in_fq4);
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
-  free(f->fq4), free(f->w4a4), free(f->in_fq4), free(f->df_in_joint), free(f->slot);
+  free(f->fq4), free(f->w4a4), free(f->in_fq4), free(f->df_fq4), free(f->df_in_joint), free(f->slot);
   free(f);
 }
 
@@ -277,7 +277,7 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   ok = ok && repack_weights(f, o->int4, o->no_w4a8, err);
   ok = ok && mg_kv_make(f, o->kv_tokens, o->kv_bytes, err);
   ok = ok && mg_bufs_make(f, o->dflash ? &df_gw : NULL, df_scratch, err);
-  ok = ok && mg_df_make(f, o->dflash, &df_gw, err);
+  ok = ok && mg_df_make(f, o->dflash, &df_gw, !o->no_w4a8, err);
   ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "mg: GPU sync failed at create"));
   if (ok)
   {

@@ -128,6 +128,7 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
   if (x16_rows > MG_X16_ROWS_MAX)
     x16_rows = MG_X16_ROWS_MAX;
   f->x16_rows = (uint32_t)x16_rows;
+  f->x16_bytes = x16_rows * wide * 2u;
 
   const AttnCoreDesc sd = mg_swa_desc(f);
   const AttnCoreDesc gd = mg_glob_desc(f);

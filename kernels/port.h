@@ -132,6 +132,17 @@ __device__ inline void osmos_q4_dequant4_u32(uint32_t nib4, uint32_t d2_bits, ui
   lo = __builtin_bit_cast(uint32_t, __hmul2(__hadd2(__builtin_bit_cast(__half2, h0), bias), d2));
   hi = __builtin_bit_cast(uint32_t, __hmul2(__hadd2(__builtin_bit_cast(__half2, h1), bias), d2));
 }
+// Q4_1 packed-f16 dequant: 4 unsigned 4-bit codes in byte low nibbles (0..15) x f16 scale + f16 min -> 2 packed f16 pairs.
+__device__ inline void osmos_q4_1_dequant4_u32(uint32_t nib4, uint32_t d2_bits, uint32_t m2_bits, uint32_t& lo,
+                                               uint32_t& hi) {
+  const __half2 d2 = __builtin_bit_cast(__half2, d2_bits);
+  const __half2 m2 = __builtin_bit_cast(__half2, m2_bits);
+  const __half2 bias = __halves2half2(__float2half(-1024.0f), __float2half(-1024.0f));
+  const uint32_t h0 = __builtin_amdgcn_perm(0x64006400u, nib4, 0x05010500u);
+  const uint32_t h1 = __builtin_amdgcn_perm(0x64006400u, nib4, 0x05030502u);
+  lo = __builtin_bit_cast(uint32_t, __hfma2(__hadd2(__builtin_bit_cast(__half2, h0), bias), d2, m2));
+  hi = __builtin_bit_cast(uint32_t, __hfma2(__hadd2(__builtin_bit_cast(__half2, h1), bias), d2, m2));
+}
 
 #else  // CUDA
 
@@ -328,6 +339,16 @@ __device__ inline void osmos_q4_dequant4_u32(uint32_t nib4, uint32_t d2_bits, ui
                                        (_Float16) (d * (float) ((int) ((nib4 >> 8) & 0x0Fu) - 8))});
   hi = __builtin_bit_cast(uint32_t, h2{(_Float16) (d * (float) ((int) ((nib4 >> 16) & 0x0Fu) - 8)),
                                        (_Float16) (d * (float) ((int) ((nib4 >> 24) & 0x0Fu) - 8))});
+}
+__device__ inline void osmos_q4_1_dequant4_u32(uint32_t nib4, uint32_t d2_bits, uint32_t m2_bits, uint32_t& lo,
+                                               uint32_t& hi) {
+  typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+  const float d = (float) __builtin_bit_cast(_Float16, (uint16_t) d2_bits);
+  const float m = (float) __builtin_bit_cast(_Float16, (uint16_t) m2_bits);
+  lo = __builtin_bit_cast(uint32_t, h2{(_Float16) fmaf(d, (float) ((nib4 >> 0) & 0x0Fu), m),
+                                       (_Float16) fmaf(d, (float) ((nib4 >> 8) & 0x0Fu), m)});
+  hi = __builtin_bit_cast(uint32_t, h2{(_Float16) fmaf(d, (float) ((nib4 >> 16) & 0x0Fu), m),
+                                       (_Float16) fmaf(d, (float) ((nib4 >> 24) & 0x0Fu), m)});
 }
 
 #endif

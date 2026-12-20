@@ -1,5 +1,7 @@
 /* Muse-Glimmer-1.5 DFlash-2 (B=16) seeding and batched drafting adapter over shared DfStdHost + df_*_exec.
-   Borrows target raw tok_embd (no embd_norm) and target raw output head (no logit_scale or softcap). */
+   Borrows target raw tok_embd (no embd_norm) and target raw output head (no logit_scale or softcap).
+   Repacked uniform-Q4_K drafter tensors run native FQ4 W4A8 (fused gate+up+SwiGLU, 3-way Q+K+V, 2-way K+V,
+   reusing persistent f->act_d and f->x16 for temporary activations with zero extra VRAM) with async batched seeding. */
 #include "mg_impl.h"
 #include "osmos/err.h"
 #include "osmos/gpu/mm.h"
@@ -12,7 +14,165 @@ typedef struct MgDfAdapter
 {
   MgForward *f;
   DfStdHost std;
+  uint32_t th_quant_n; /* cached f->act_d row count for df_seed_lanes' d->th across layers 0..n_layers-1 */
 } MgDfAdapter;
+
+static uint64_t align256(uint64_t x) { return (x + 255ull) & ~255ull; }
+
+static bool df_carve_act(uint8_t *base, uint64_t avail, uint32_t n, uint32_t cols, bool need_part, Fq4Act *out,
+                         uint64_t *used_out)
+{
+  if (!base || !n || !cols || (cols % FQ4_GROUP))
+    return false;
+  const uint64_t q_b = align256((uint64_t)n * cols);
+  const uint64_t sx_b = align256((uint64_t)n * (cols / FQ4_ACT_GROUP) * MG_F);
+  const uint64_t xs_b = align256((uint64_t)n * (cols / FQ4_GROUP) * MG_F);
+  const uint64_t pt_b = need_part ? sx_b : 0ull;
+  const uint64_t tot = q_b + sx_b + xs_b + pt_b;
+  if (tot > avail)
+    return false;
+  *out = (Fq4Act){.q = (int8_t *)base,
+                  .sx = (float *)(base + q_b),
+                  .xsum = (float *)(base + q_b + sx_b),
+                  .cols = cols,
+                  .cap_rows = n,
+                  .part = need_part ? (float *)(base + q_b + sx_b + xs_b) : NULL};
+  if (used_out)
+    *used_out = tot;
+  return true;
+}
+
+static uint32_t df_act_max_rows(uint64_t avail, uint32_t cols, bool need_part)
+{
+  if (!avail || !cols || (cols % FQ4_GROUP))
+    return 0u;
+  const uint64_t per_row = (uint64_t)cols + (need_part ? 2ull : 1ull) * (cols / FQ4_ACT_GROUP) * MG_F +
+                           (cols / FQ4_GROUP) * MG_F;
+  const uint64_t pad = need_part ? 1024ull : 768ull;
+  return avail > pad ? (uint32_t)((avail - pad) / per_row) : 0u;
+}
+
+/* Quantize F32 x [n, cols] into f->act_d (when cols == D and n fits) or temporary slice in f->x16, and run k FQ4 mats.
+   Supports chunking over n if total rows ever exceed temporary capacity. */
+static bool df_fq4_run_k(MgDfAdapter *a, const GgufTensor *const *ts, const uint32_t *rows, float *const *ys,
+                         const uint32_t *yss, uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n)
+{
+  MgForward *f = a->f;
+  if (!k || k > FQ4_JOINT_MAX)
+    return false;
+  const uint32_t D = (uint32_t)f->w->geo.n_embd;
+  const bool use_act_d = f->act_d.q && cols == D && n <= f->act_d.cap_rows;
+  if (use_act_d)
+  {
+    const bool reuse_th = (x == f->d.th && xs == D && a->th_quant_n == n);
+    if (!reuse_th)
+    {
+      if (!fq4_quant_x(x, xs, n, cols, &f->act_d, f->st))
+        return false;
+      a->th_quant_n = (x == f->d.th && xs == D) ? n : 0u;
+    }
+    if (k == 1u)
+      return fq4_mat(mg_df_fq4(f, ts[0]), rows[0], cols, &f->act_d, n, ys[0], yss[0], f->st);
+    Fq4Out outs[FQ4_JOINT_MAX];
+    for (uint32_t i = 0; i < k; i++)
+      outs[i] = (Fq4Out){mg_df_fq4(f, ts[i]), rows[i], ys[i], yss[i]};
+    return fq4_mat_multi(outs, k, cols, &f->act_d, n, f->st);
+  }
+  const uint32_t chunk_cap = df_act_max_rows(f->x16_bytes, cols, false);
+  if (!chunk_cap)
+    return false;
+  for (uint32_t off = 0; off < n; off += chunk_cap)
+  {
+    const uint32_t m = n - off < chunk_cap ? n - off : chunk_cap;
+    Fq4Act act;
+    if (!df_carve_act((uint8_t *)f->x16, f->x16_bytes, m, cols, false, &act, NULL) ||
+        !fq4_quant_x(x + (uint64_t)off * xs, xs, m, cols, &act, f->st))
+      return false;
+    if (k == 1u)
+    {
+      if (!fq4_mat(mg_df_fq4(f, ts[0]), rows[0], cols, &act, m, ys[0] + (uint64_t)off * yss[0], yss[0], f->st))
+        return false;
+    }
+    else
+    {
+      Fq4Out outs[FQ4_JOINT_MAX];
+      for (uint32_t i = 0; i < k; i++)
+        outs[i] = (Fq4Out){mg_df_fq4(f, ts[i]), rows[i], ys[i] + (uint64_t)off * yss[i], yss[i]};
+      if (!fq4_mat_multi(outs, k, cols, &act, m, f->st))
+        return false;
+    }
+  }
+  return true;
+}
+
+static bool h_df_mat(void *c, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t xs,
+                     uint32_t n, float *y, uint32_t ys)
+{
+  MgDfAdapter *a = c;
+  if (mg_df_fq4(a->f, t))
+    return df_fq4_run_k(a, &t, &rows, &y, &ys, 1u, cols, x, xs, n);
+  return a->std.host.mat(&a->std, t, rows, cols, x, xs, n, y, ys);
+}
+
+static bool h_df_mat2(void *c, const GgufTensor *t0, uint32_t rows0, float *y0, uint32_t ys0, const GgufTensor *t1,
+                      uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols, const float *x, uint32_t xs, uint32_t n)
+{
+  MgDfAdapter *a = c;
+  if (!mg_df_fq4(a->f, t0))
+    return a->std.host.mat2(&a->std, t0, rows0, y0, ys0, t1, rows1, y1, ys1, cols, x, xs, n);
+  const GgufTensor *ts[2] = {t0, t1};
+  const uint32_t rs[2] = {rows0, rows1}, yss[2] = {ys0, ys1};
+  float *ys[2] = {y0, y1};
+  return df_fq4_run_k(a, ts, rs, ys, yss, 2u, cols, x, xs, n);
+}
+
+static bool h_df_mat_n(void *c, const GgufTensor *const *t, const uint32_t *rows, float *const *y, const uint32_t *ys,
+                       uint32_t k, uint32_t cols, const float *x, uint32_t xs, uint32_t n, bool ready)
+{
+  MgDfAdapter *a = c;
+  if (!k || !mg_df_fq4(a->f, t[0]))
+    return a->std.host.mat_n(&a->std, t, rows, y, ys, k, cols, x, xs, n, ready);
+  return df_fq4_run_k(a, t, rows, y, ys, k, cols, x, xs, n);
+}
+
+static bool h_df_ffn(void *c, const Q4xDflashLayer *L, uint32_t D, uint32_t ff, uint32_t n, const float *x, float *out)
+{
+  MgDfAdapter *a = c;
+  MgForward *f = a->f;
+  const void *wg = mg_df_fq4(f, L->gate), *wu = mg_df_fq4(f, L->up), *wd = mg_df_fq4(f, L->down);
+  if (!wg || !wu || !wd)
+    return false;
+  if (f->act_d.q && D == f->act_d.cols && n <= f->act_d.cap_rows)
+  {
+    Fq4Act act_ff;
+    if (df_carve_act((uint8_t *)f->x16, f->x16_bytes, n, ff, true, &act_ff, NULL))
+    {
+      a->th_quant_n = 0u;
+      return fq4_quant_x(x, D, n, D, &f->act_d, f->st) &&
+             fq4_gate_up_swiglu(wg, wu, ff, D, &f->act_d, n, &act_ff, f->st) &&
+             fq4_mat(wd, D, ff, &act_ff, n, out, D, f->st);
+    }
+  }
+  /* General chunked path (e.g. n > f->act_d.cap_rows): carve both act_in and act_ff disjointly inside f->x16 */
+  const uint64_t per_row = (uint64_t)D + (D / FQ4_ACT_GROUP) * MG_F + (D / FQ4_GROUP) * MG_F +
+                           (uint64_t)ff + 2ull * (ff / FQ4_ACT_GROUP) * MG_F + (ff / FQ4_GROUP) * MG_F;
+  const uint32_t cap = f->x16_bytes > 2048ull ? (uint32_t)((f->x16_bytes - 2048ull) / per_row) : 0u;
+  if (!cap)
+    return false;
+  for (uint32_t off = 0; off < n; off += cap)
+  {
+    const uint32_t m = n - off < cap ? n - off : cap;
+    Fq4Act act_in, act_ff;
+    uint64_t used = 0;
+    if (!df_carve_act((uint8_t *)f->x16, f->x16_bytes, m, D, false, &act_in, &used) ||
+        !df_carve_act((uint8_t *)f->x16 + used, f->x16_bytes - used, m, ff, true, &act_ff, NULL) ||
+        !fq4_quant_x(x + (uint64_t)off * D, D, m, D, &act_in, f->st) ||
+        !fq4_gate_up_swiglu(wg, wu, ff, D, &act_in, m, &act_ff, f->st) ||
+        !fq4_mat(wd, D, ff, &act_ff, m, out + (uint64_t)off * D, D, f->st))
+      return false;
+  }
+  return true;
+}
 
 /* Raw token embedding lookup (llama.cpp dflash2: no embd_norm applied to drafter tokens) */
 static bool h_embed(void *c, const int32_t *tok, uint32_t n, float *h)
@@ -29,8 +189,24 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
   const GgufTensor *t = f->w->output;
   const uint32_t V = (uint32_t)f->w->geo.n_vocab, D = (uint32_t)f->w->geo.n_embd;
   const void *fw = mg_fq4(f, t);
-  if (fw && f->act_d.q && n <= f->act_d.cap_rows)
-    return fq4_quant_x(x, xs, n, D, &f->act_d, f->st) && fq4_mat(fw, V, D, &f->act_d, n, logits, V, f->st);
+  if (fw)
+  {
+    if (f->act_d.q && n <= f->act_d.cap_rows)
+      return fq4_quant_x(x, xs, n, D, &f->act_d, f->st) && fq4_mat(fw, V, D, &f->act_d, n, logits, V, f->st);
+    const uint32_t cap = df_act_max_rows(f->x16_bytes, D, false);
+    if (!cap)
+      return false;
+    for (uint32_t off = 0; off < n; off += cap)
+    {
+      const uint32_t m = n - off < cap ? n - off : cap;
+      Fq4Act act;
+      if (!df_carve_act((uint8_t *)f->x16, f->x16_bytes, m, D, false, &act, NULL) ||
+          !fq4_quant_x(x + (uint64_t)off * xs, xs, m, D, &act, f->st) ||
+          !fq4_mat(fw, V, D, &act, m, logits + (uint64_t)off * V, V, f->st))
+        return false;
+    }
+    return true;
+  }
   const uint32_t v16 = V & ~15u, rem = V - v16;
   const bool mm = a->std.mm && (t->type == QTYPE_BF16 || mm_known(t->type)) && mm_fits(t->type, v16, D);
   if (v16 && (!rem || !(V % 8)) && mm)
@@ -48,10 +224,23 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
   return h_head_ready(c, x, xs, n, logits, false);
 }
 
+static const void *h_df_dev(void *c, const GgufTensor *t)
+{
+  MgDfAdapter *a = c;
+  return a->std.host.dev(&a->std, t);
+}
+
+static bool h_df_after_sync(void *c, char *err)
+{
+  MgDfAdapter *a = c;
+  return a->std.host.after_sync(&a->std, err);
+}
+
 static bool a_make_host(void *c, bool use_mm, DfHost *out)
 {
   MgDfAdapter *a = c;
   MgForward *f = a->f;
+  a->th_quant_n = 0u;
   a->std = (DfStdHost){.df = f->df,
                        .df_dev = f->df_dev,
                        .df_type = NULL,
@@ -68,6 +257,22 @@ static bool a_make_host(void *c, bool use_mm, DfHost *out)
                        .head_ready = h_head_ready};
   df_std_host_init(&a->std);
   *out = a->std.host;
+  if (f->df_w4a8)
+  {
+    out->ctx = a;
+    out->dev = h_df_dev;
+    out->mat = h_df_mat;
+    out->mat2 = h_df_mat2;
+    out->embed = h_embed;
+    out->head = h_head;
+    out->after_sync = h_df_after_sync;
+    if (out->mat_n)
+      out->mat_n = h_df_mat_n;
+    if (out->head_ready)
+      out->head_ready = h_head_ready;
+    out->f32_layer_in = true;
+    out->ffn = h_df_ffn;
+  }
   return true;
 }
 
@@ -99,8 +304,8 @@ static DfBatchCtx batch_ctx(MgForward *f, MgDfAdapter *a)
                       .window_override = f->df_window,
                       .max_ctx = f->max_ctx,
                       .max_draft_cap = tok_cap < back_cap ? tok_cap : back_cap,
-                      .seed_mm_min = MV_MAX_TOKENS,
-                      .seed_mm_retry = true,
+                      .seed_mm_min = f->df_w4a8 ? 0u : MV_MAX_TOKENS,
+                      .seed_mm_retry = !f->df_w4a8,
                       .draft_mm_retry = true,
                       .require_seeded = true,
                       .f_steps = f->steps,
@@ -147,7 +352,7 @@ bool mg_dflash_seed_all(MgForward *f, MgSeq *const *s, const int32_t *from, cons
     views[i] = seq_view(f, s[i]);
   }
   const double t0 = f->pf.on > 0 ? mg_now() : 0.0;
-  MgDfAdapter a = {f, {0}};
+  MgDfAdapter a = {f, {0}, 0u};
   const DfBatchCtx b = batch_ctx(f, &a);
   if (!df_seed_all_exec(&b, views, from, to, lanes, err))
     return false;
@@ -182,7 +387,7 @@ bool mg_dflash_draft_all(MgForward *f, MgSeq *const *s, const int32_t *y, uint32
     views[i] = seq_view(f, s[i]);
   }
   const double t0 = f->pf.on > 0 ? mg_now() : 0.0;
-  MgDfAdapter a = {f, {0}};
+  MgDfAdapter a = {f, {0}, 0u};
   const DfBatchCtx b = batch_ctx(f, &a);
   if (!df_draft_all_exec(&b, views, y, lanes, max, conf_min, cum_min, drafts, conf, stride, counts, err))
     return false;

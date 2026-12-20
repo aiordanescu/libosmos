@@ -85,6 +85,10 @@ static const Pack kPacks[] = {
      false},  // (the 27B: no pack ships it, the engine still builds it)
     {"minicpm5", "/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf", nullptr,
      "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf", false},
+    // v0.34.1 Muse-Glimmer-1.5 default W4A8 + FQ4-repacked DFlash-2 drafter
+    {"mg-30b", "/Models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", nullptr,
+     "/Models/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", false, false, nullptr, false, false, nullptr,
+     false},
     // v0.34.0 whole-engine opt-in W4A4 (--int4): byte-exact HIP alloc == ledger == 0 after destroy across families
     {"osmos1.7b-int4", "/Models/osmos/osmos1.7b/osmos1.7b-Q8_0.gguf", nullptr, nullptr, false, false, nullptr, false,
      false, nullptr, true},
