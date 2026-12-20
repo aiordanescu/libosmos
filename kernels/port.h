@@ -43,6 +43,7 @@ __device__ inline uint64_t osmos_wall_clock() { return wall_clock64(); }
 
 typedef _Float16 osmos_h16 __attribute__((ext_vector_type(16)));
 typedef float osmos_f8 __attribute__((ext_vector_type(8)));
+typedef int osmos_i2 __attribute__((ext_vector_type(2)));
 typedef int osmos_i4 __attribute__((ext_vector_type(4)));
 typedef int osmos_i8 __attribute__((ext_vector_type(8)));
 __device__ inline osmos_f8 osmos_wmma_f16(osmos_h16 a, osmos_h16 b, osmos_f8 c) {
@@ -50,6 +51,9 @@ __device__ inline osmos_f8 osmos_wmma_f16(osmos_h16 a, osmos_h16 b, osmos_f8 c) 
 }
 __device__ inline osmos_i8 osmos_wmma_iu8(osmos_i4 a, osmos_i4 b, osmos_i8 c) {
   return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, a, true, b, c, false);
+}
+__device__ inline osmos_i8 osmos_wmma_i4(osmos_i2 a, osmos_i2 b, osmos_i8 c) {
+  return __builtin_amdgcn_wmma_i32_16x16x16_iu4_w32(true, a, true, b, c, false);
 }
 
 // a 16 x 16 x 16 f16 tile in the backend's own fragments (mm.h): A's 16 rows at `rows` (row r at rows + r stride, 16
@@ -103,6 +107,7 @@ __device__ inline uint32_t osmos_xor1_u32(uint32_t v) {
 __device__ inline float osmos_shfl_xor_f(float v, int mask) { return __shfl_xor(v, mask, 32); }
 __device__ inline uint32_t osmos_shfl_xor_u32(uint32_t v, int mask) { return (uint32_t) __shfl_xor((int) v, mask, 32); }
 __device__ inline float osmos_shfl_f(float v, int lane) { return __shfl(v, lane, 32); }
+__device__ inline int32_t osmos_shfl_up_i32(int32_t v, int delta) { return __shfl_up(v, delta, 32); }
 // Q8_0 packed-f16 dequant: 4 int8 codes (u32) x f16 scale (bits in u16) -> 2 packed f16 pairs (lo, hi).
 // Hardware-verified 0-ULP exact with (_Float16)((float)scale * (float)(int8_t)q) across all 2^24 (f16, int8) pairs on gfx1151.
 __device__ inline uint32_t osmos_f16_splat(uint16_t scale_bits) {
@@ -177,6 +182,7 @@ __device__ inline uint64_t osmos_wall_clock() {  // ns (the host's hipDeviceAttr
 
 typedef _Float16 osmos_h16 __attribute__((ext_vector_type(16)));
 typedef float osmos_f8 __attribute__((ext_vector_type(8)));
+typedef int osmos_i2 __attribute__((ext_vector_type(2)));
 typedef int osmos_i4 __attribute__((ext_vector_type(4)));
 typedef int osmos_i8 __attribute__((ext_vector_type(8)));
 
@@ -189,6 +195,32 @@ __device__ inline osmos_i8 osmos_wmma_iu8(osmos_i4 a, osmos_i4 b, osmos_i8 c) {
     int acc = d[j];
 #pragma unroll
     for (int w = 0; w < 4; w++) acc = __dp4a(__shfl_sync(0xFFFFFFFFu, a[w], m), b[w], acc);
+    d[j] = acc;
+  }
+  return d;
+}
+
+__device__ inline int osmos_i4_sext4(uint32_t u) {
+  return (int) (u | ((u & 0x08080808u) * 0x1Eu));
+}
+
+__device__ inline osmos_i8 osmos_wmma_i4(osmos_i2 a, osmos_i2 b, osmos_i8 c) {
+  const int lane = threadIdx.x & 31, half = lane >> 4;
+  const int b0l = osmos_i4_sext4((uint32_t) b[0] & 0x0F0F0F0Fu);
+  const int b0h = osmos_i4_sext4(((uint32_t) b[0] >> 4) & 0x0F0F0F0Fu);
+  const int b1l = osmos_i4_sext4((uint32_t) b[1] & 0x0F0F0F0Fu);
+  const int b1h = osmos_i4_sext4(((uint32_t) b[1] >> 4) & 0x0F0F0F0Fu);
+  osmos_i8 d = c;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const int m = 2 * j + half;
+    const uint32_t a0 = (uint32_t) __shfl_sync(0xFFFFFFFFu, a[0], m);
+    const uint32_t a1 = (uint32_t) __shfl_sync(0xFFFFFFFFu, a[1], m);
+    int acc = d[j];
+    acc = __dp4a(osmos_i4_sext4(a0 & 0x0F0F0F0Fu), b0l, acc);
+    acc = __dp4a(osmos_i4_sext4((a0 >> 4) & 0x0F0F0F0Fu), b0h, acc);
+    acc = __dp4a(osmos_i4_sext4(a1 & 0x0F0F0F0Fu), b1l, acc);
+    acc = __dp4a(osmos_i4_sext4((a1 >> 4) & 0x0F0F0F0Fu), b1h, acc);
     d[j] = acc;
   }
   return d;
@@ -277,6 +309,7 @@ __device__ inline uint32_t osmos_xor1_u32(uint32_t v) { return __shfl_xor_sync(0
 __device__ inline float osmos_shfl_xor_f(float v, int mask) { return __shfl_xor_sync(0xFFFFFFFFu, v, mask); }
 __device__ inline uint32_t osmos_shfl_xor_u32(uint32_t v, int mask) { return __shfl_xor_sync(0xFFFFFFFFu, v, mask); }
 __device__ inline float osmos_shfl_f(float v, int lane) { return __shfl_sync(0xFFFFFFFFu, v, lane); }
+__device__ inline int32_t osmos_shfl_up_i32(int32_t v, int delta) { return __shfl_up_sync(0xFFFFFFFFu, v, delta); }
 __device__ inline uint32_t osmos_f16_splat(uint16_t scale_bits) {
   return (uint32_t) scale_bits | ((uint32_t) scale_bits << 16);
 }

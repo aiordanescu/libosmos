@@ -66,6 +66,9 @@ typedef struct Q4xOptions
   bool vision; /* steps take image rows (q4x_step_spans): their rotary tables' and rows' buffers made with it */
   uint32_t df_vocab; /* DFlash2 shortlist vocab rows scored by the head (0: full valid_vocab; engine sets Q4X_DF_VOCAB) */
   uint32_t logit_rows; /* logits rows allocated on device (0: max_tokens; < max_tokens caps kept rows per step) */
+  bool int4;         /* opt-in W4A4 (--int4): repack eligible dense + resident routed MoE experts to W4H32 */
+  bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
+                     W4H32 or the build refused - the maths never depend on the budget */
 } Q4xOptions;
 
 /* a step's image rows (osmos/run/engine.h's OsmosSpan): the step's tokens t .. t + n - 1 take rows [n][n_embd] F32

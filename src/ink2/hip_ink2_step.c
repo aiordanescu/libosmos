@@ -237,7 +237,7 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   bool drained = ok;
   if (!ok)
     drained = gpu_stream_drain((void *)f->st);
-  if (drained)
+  if (drained && f->mem)
     membrane_end(f->mem);
   const int32_t overflow = ok ? *f->pin_overflow : 0;
   if (ok && overflow)

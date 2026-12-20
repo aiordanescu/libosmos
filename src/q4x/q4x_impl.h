@@ -8,6 +8,8 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/w4a4.h"
+#include "osmos/mem/experts.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/npu_moe.h"
@@ -51,6 +53,11 @@ typedef struct Q4xBuf
   float *q_wsel, *q_xd, *q_hd;
   const void **q_wptr;
   int8_t *q_x, *q_h;
+  /* opt-in W4A4 (--int4) activation & MoE routing scratch (NULL when !f->int4) */
+  uint8_t *w4_q, *w4_hq, *w4_sq, *w4_shq;
+  float *w4_sx, *w4_hsx, *w4_ssx, *w4_shsx;
+  int32_t *w4_gidx, *w4_sidx, *w4_cnt, *w4_xrow;
+  const void **w4_wptr;
   float *emb, *key, *val, *gated, *nrm, *conv;                        /* the n-gram layer's (aliased in part_scratch) */
   int32_t *ple_rows, *tok;                                            /* device: its rows, the step's tokens */
   uint8_t *ple_sbuf; /* device: a streamed n-gram table's step rows, a token's ple_heads (stream_ngram) */
@@ -168,6 +175,12 @@ struct Q4xForward
   bool stream_ngram;
   bool bf16_mm; /* route BF16 dense matrices through mm (WMMA) when the model's dense weights are BF16 */
   uint8_t *bf16r_m, *bf16r_ov, *bf16r_mtp; /* 1 per tensor repacked in place to QUANT_BF16R (q4x_type) */
+  bool int4;         /* opt-in W4A4 (--int4) enabled */
+  bool int4_dense;   /* --int4-dense: the routed experts in source precision */
+  bool w4a4_experts; /* true when routed MoE experts were stream-repacked to resident W4H32 GPU slabs */
+  uint8_t *w4_m, *w4_ov; /* 1 per dense tensor repacked in place to W4H32 */
+  int64_t w4_dense_delta; /* net byte delta from replacing raw dense tensors with W4H32 */
+  W4a4Experts w4_ex; /* resident GPU W4H32 slabs for routed experts (owned, freed in destroy) */
   bool no_int8; /* the experts' int8 decode off (Q4xOptions') */
   bool q8_ok[Q4X_MAX_LAYERS]; /* cached static Q8 eligibility per layer (types + dims + table/membrane) */
   bool mtp_q8_ok, q8_any;     /* cached static Q8 eligibility for MTP layer and across model layers */
@@ -326,6 +339,8 @@ bool q4x_mat_n(Q4xForward *f, const GgufTensor *const *t, const uint32_t *rows, 
 bool q4x_overflow_ok(Q4xForward *f, char *err);
 const void *q4x_dev(const Q4xForward *f, const GgufTensor *t);
 uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t);
+bool q4x_is_w4a4(const Q4xForward *f, const GgufTensor *t);
+bool q4x_repack_w4a4(Q4xForward *f, char *err);
 bool q4x_repack_bf16r(Q4xForward *f, char *err);
 /* the NPU's (hip_q4x_npu.c): a layer's share of n tokens' picks taken from its tables and packed (0: none); its gate and
    up, then its down, once the GPU's of each are queued */

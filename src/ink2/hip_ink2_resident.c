@@ -11,8 +11,10 @@
 #include "osmos/err.h"
 #include "osmos/gpu/quant.h"
 #include "osmos/gpu/upload.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/mem/arena.h"
 #include "osmos/mem/experts.h"
+#include "osmos/model/expert_units.h"
 #include "osmos/model/tensor.h"
 #include "osmos/run/gpu.h"
 
@@ -139,13 +141,46 @@ static void *raw_ptr(const Ink2Forward *f, const GgufTensor *t)
   return t ? f->dense_dev[t - f->w->model->tensors] : NULL;
 }
 
-/* Single-stage Q5_K -> Q5_KR repack over dense_dev (skips w->embed and non-16-row Q5_K tensors); drains before free */
+/* In-place W4H32 repack for eligible dense transformer projections (skips embed, output, router, sink, conv_proj) */
+static bool repack_dense_w4a4(Ink2Forward *f, const bool *w4_want, char *err)
+{
+  if (!f->int4)
+    return true;
+  const Gguf *m = f->w->model;
+  f->w4_m = calloc(m->n_tensors ? m->n_tensors : 1, 1);
+  if (!f->w4_m)
+    return osmos_fail(err, "out of memory (W4A4 dense mask)");
+  for (size_t i = 0; i < m->n_tensors; i++)
+  {
+    const GgufTensor *t = &m->tensors[i];
+    if (!w4_want[i] || t->n_dims != 2 || !w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+      continue;
+    void *src = f->dense_dev[i], *dst = NULL;
+    const uint64_t packed = w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+    if (ledger_malloc(f->ledger, &dst, packed) != hipSuccess)
+      return gpu_fail_alloc(f->ledger, err, "GPU memory refused (W4A4 dense repack)");
+    if (!w4a4_repack(t->type, src, (uint32_t)t->dims[1], (uint32_t)t->dims[0], dst, NULL) ||
+        hipDeviceSynchronize() != hipSuccess)
+    {
+      (void)hipDeviceSynchronize();
+      ledger_free(f->ledger, dst);
+      return osmos_fail(err, "%s: W4A4 repack failed", t->name);
+    }
+    ledger_free(f->ledger, src);
+    f->dense_dev[i] = dst;
+    f->w4_m[i] = 1;
+    f->dense_bytes = f->dense_bytes + packed - t->bytes;
+  }
+  return true;
+}
+
+/* Single-stage Q5_K -> Q5_KR repack over dense_dev (skips w->embed, W4H32 tensors, and non-16-row Q5_K tensors) */
 static bool repack_dense_q5k(Ink2Forward *f, const bool *want, char *err)
 {
   const Gguf *m = f->w->model;
   bool any = false;
   for (size_t i = 0; i < m->n_tensors && !any; i++)
-    if (want[i] && &m->tensors[i] != f->w->embed && ink2_repacks_q5k(&m->tensors[i]))
+    if (want[i] && (!f->w4_m || !f->w4_m[i]) && &m->tensors[i] != f->w->embed && ink2_repacks_q5k(&m->tensors[i]))
       any = true;
   if (!any)
     return true;
@@ -153,7 +188,7 @@ static bool repack_dense_q5k(Ink2Forward *f, const bool *want, char *err)
   for (size_t i = 0; ok && i < m->n_tensors; i++)
   {
     const GgufTensor *t = &m->tensors[i];
-    if (!want[i] || t == f->w->embed || !ink2_repacks_q5k(t))
+    if (!want[i] || (f->w4_m && f->w4_m[i]) || t == f->w->embed || !ink2_repacks_q5k(t))
       continue;
     void *src = f->dense_dev[i], *dst = NULL;
     const uint64_t packed = t->bytes / QUANT_Q5_K_BYTES * QUANT_Q5_KR_BYTES_A_BLOCK;
@@ -232,8 +267,9 @@ bool ink2_upload(Ink2Forward *f, char *err)
   const Gguf *m = w->model;
   const uint32_t E = (uint32_t)g->n_experts;
   bool *want = calloc(m->n_tensors ? m->n_tensors : 1, sizeof *want);
-  if (!want)
-    return osmos_fail(err, "out of memory");
+  bool *w4_want = calloc(m->n_tensors ? m->n_tensors : 1, sizeof *w4_want);
+  if (!want || !w4_want)
+    return free(want), free(w4_want), osmos_fail(err, "out of memory");
   mark_raw(m, want, w->embed);
   mark_raw(m, want, w->output);
   for (int l = 0; l < g->n_layers; l++)
@@ -243,6 +279,8 @@ bool ink2_upload(Ink2Forward *f, char *err)
     mark_raw(m, want, L->rel), mark_raw(m, want, L->out), mark_raw(m, want, L->gate);
     mark_raw(m, want, L->sink), mark_raw(m, want, L->router);
     mark_raw(m, want, L->k_conv_proj), mark_raw(m, want, L->v_conv_proj);
+    /* Keep state-boundary projections (KV writers k/v, post-attention out, and loop ctrl_*) in source precision */
+    mark_raw(m, w4_want, L->q), mark_raw(m, w4_want, L->rel), mark_raw(m, w4_want, L->gate);
     for (int c = 0; c < INK2_CTRLS; c++)
     {
       mark_raw(m, want, L->ctrl_down[c]);
@@ -255,9 +293,9 @@ bool ink2_upload(Ink2Forward *f, char *err)
   if (ok)
   {
     f->dense_bytes = gpu_table_bytes(m, f->dense_dev, NULL);
-    ok = repack_dense_q5k(f, want, err);
+    ok = repack_dense_w4a4(f, w4_want, err) && repack_dense_q5k(f, want, err);
   }
-  free(want);
+  free(want), free(w4_want);
   if (!ok)
     return false;
 
@@ -309,6 +347,25 @@ bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t
   const Ink2Weights *w = f->w;
   const Gguf *m = w->model;
   const uint32_t E = (uint32_t)w->geo.n_experts, L = (uint32_t)w->geo.n_layers, K = (uint32_t)w->geo.n_used;
+  if (f->int4 && !f->int4_dense)
+  {
+    ExpertTensors et[INK2_MAX_LAYERS];
+    for (uint32_t l = 0; l < L; l++)
+    {
+      const Ink2Layer *Ly = &w->layer[l];
+      et[l] = (ExpertTensors){Ly->exp_gate, Ly->exp_up, Ly->exp_down, Ly->exp_fused, false};
+    }
+    const uint64_t w4_post = (uint64_t)L * 4 * E * 4 + 2 * GPU_BUFS_PAD;
+    if (!experts_try_w4a4_tensors(m, et, L, E, K, room, budget, f->fixed_bytes, w4_post, f->ledger, &f->bufs, f->st,
+                                  &f->w4_ex, &f->exp_tab, NULL, &f->w4a4_experts, err))
+      return false;
+    if (f->w4a4_experts)
+    {
+      f->whole = true;
+      f->pinned_bytes = 0;
+      return true;
+    }
+  }
   const size_t n = ink2_weights_experts(w, NULL, NULL, 0);
   if (!n)
     return osmos_fail(err, "the experts' tensors not n_experts equal slices");
@@ -349,19 +406,20 @@ bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t
 bool ink2_whole_tables(Ink2Forward *f, char *err)
 {
   const Ink2Geometry *g = &f->w->geo;
-  if (!(f->whole = membrane_whole(f->mem)))
+  if (!f->w4a4_experts && !(f->whole = membrane_whole(f->mem)))
     return true;
   const uint64_t L = (uint64_t)g->n_layers, E = (uint64_t)g->n_experts;
-  const void **tab = experts_ready_tab(f->mem, (uint32_t)L, (uint32_t)E, 3);
+  const void **tab = f->w4a4_experts ? NULL : experts_ready_tab(f->mem, (uint32_t)L, (uint32_t)E, 3);
   float *sc = malloc(L * 3 * E * sizeof *sc);
-  bool ok = tab && sc;
+  bool ok = (f->w4a4_experts || tab != NULL) && sc != NULL;
   for (uint64_t u = 0; ok && u < L * E; u++)
     for (int k = 0; k < 3; k++)
       sc[((u / E) * 3 + (uint64_t)k) * E + u % E] = f->L[u / E].scale[k][u % E];
-  ok = ok && ink2_dalloc(f, (void **)&f->exp_tab, L * 3 * E * sizeof *tab) &&
-       ink2_dalloc(f, (void **)&f->scale_tab, L * 3 * E * 4) &&
+  if (ok && !f->w4a4_experts)
+    ok = ink2_dalloc(f, (void **)&f->exp_tab, L * 3 * E * sizeof *tab) &&
+         hipMemcpy(f->exp_tab, tab, L * 3 * E * sizeof *tab, hipMemcpyHostToDevice) == hipSuccess;
+  ok = ok && ink2_dalloc(f, (void **)&f->scale_tab, L * 3 * E * 4) &&
        ink2_dalloc(f, (void **)&f->picks_d, L * E * 4) &&
-       hipMemcpy(f->exp_tab, tab, L * 3 * E * sizeof *tab, hipMemcpyHostToDevice) == hipSuccess &&
        hipMemcpy(f->scale_tab, sc, L * 3 * E * 4, hipMemcpyHostToDevice) == hipSuccess &&
        hipMemset(f->picks_d, 0, L * E * 4) == hipSuccess && (f->picks_all = calloc(L * E, sizeof *f->picks_all));
   free(tab), free(sc);

@@ -10,6 +10,7 @@
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/hy4/forward.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/kv_pool_hip.h"
@@ -32,6 +33,7 @@
 
 /* matrices sharing one input on decode (concatenated by type into one matrix per run) */
 #define HY4_JOINT_MAX 6
+#define HY4_TYPE_W4A4 0x77346134u
 typedef struct Hy4Joint
 {
   uint32_t n_runs, total;
@@ -42,6 +44,7 @@ typedef struct Hy4Joint
     uint32_t n_mem;
     uint8_t mem[HY4_JOINT_MAX];
     uint32_t m_rows[HY4_JOINT_MAX];
+    const void *m_w[HY4_JOINT_MAX]; /* per-member weights for HY4_TYPE_W4A4 (zero concat copy) */
   } run[HY4_JOINT_MAX];
   uint32_t off[HY4_JOINT_MAX];
 } Hy4Joint;
@@ -53,7 +56,18 @@ struct Hy4Forward
   uint32_t max_tokens, max_ctx, logit_rows, ring, kring;
   uint32_t x16_tokens; /* min(max_tokens, MM_X16_ROWS_MAX) */
   uint32_t joint_most;
-  bool kv8, skip_output, whole, q8, kv_full;
+  bool kv8, skip_output, whole, q8, kv_full, int4, int4_dense, w4a4_experts;
+  uint8_t *w4_m;         /* [w->model->n_tensors]: 1 if f->dev[i] is repacked in-place to W4H32 */
+  int64_t w4_dense_delta;
+  uint8_t *w4_x_q;       /* persistent dense W4A4 activation nibbles */
+  float *w4_x_sx;        /* persistent dense W4A4 activation scales */
+  uint8_t *w4_h_q;       /* Phase 3 dense FFN fused gate_up_swiglu output nibbles */
+  float *w4_h_sx;        /* Phase 3 dense FFN fused gate_up_swiglu output scales */
+  /* Phase 5 MoE W4A4 scratch (carved from f->scratch) */
+  uint8_t *w4_q;
+  float *w4_sx;
+  int32_t *w4_gidx, *w4_cnt, *w4_xrow;
+  const void **w4_wptr;
   uint64_t identity;
   void *head8;
   const void **kb_tab, **vb_tab;
@@ -201,6 +215,8 @@ bool hy4_stream_bufs_make(Hy4Forward *f, char *err);
 AttnCoreDesc hy4_mla_desc(const Hy4Forward *f, int l);
 
 /* Dense / joint / per-head matmuls (hip_hy4_mat.c) */
+bool hy4_is_w4(const Hy4Forward *f, const GgufTensor *t);
+uint32_t hy4_mat_type(const Hy4Forward *f, const GgufTensor *t);
 bool hy4_mat(Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
              bool read);
 bool hy4_mat_on(Hy4Forward *f, const GgufTensor *t, uint32_t rows, float *y, const float *x, uint32_t cols, uint32_t n,

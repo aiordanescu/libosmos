@@ -24,6 +24,8 @@ typedef struct Config
   bool stream_ngram;
   bool kv_q8;
   bool no_int8;
+  bool int4;
+  bool int4_dense; /* "int4": "dense" (int4 set too) */
   bool no_draft_depth;
   char keep[16];
   bool profile;

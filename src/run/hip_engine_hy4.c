@@ -98,6 +98,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .dfly = o->drafter,
                          .dfly_q8 = true,
                          .no_int8 = o->no_int8,
+                         .int4 = o->int4,
+                         .int4_dense = o->int4_dense,
                          .kv_tokens = kv_tokens};
   if (!(e->f = hy4_forward_create(m->w, m->fds, &ho, err)))
     return e_destroy(e), NULL;
@@ -205,7 +207,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 
 const OsmosFamily osmos_hy4 = {
     "hy_v4_flash",
-    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER,
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_INT4,
     0u,
     m_open, m_close, e_create, e_destroy, e_identity, e_stats,
     e_step, e_kept, e_block, s_create, s_destroy, s_reset, s_prompt, s_rollback,

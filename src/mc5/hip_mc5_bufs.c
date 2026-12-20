@@ -117,6 +117,22 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
       !mc5_pinned(&f->bufs, &f->pin_ids, lr * 4))
     return gpu_fail_alloc(f->ledger, err, "GPU memory refused (a step's persistent buffers)");
+  if (f->int4)
+  {
+    const uint64_t w4_w = (wide + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+    const uint64_t w4_sff = (max_u64(D, sh) + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+    const uint64_t w4_sh = (sh + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+    const GpuWant w4_bufs[] = {
+        {&f->w4_q, w4a4_act_q_bytes((uint32_t)n, (uint32_t)w4_w)},
+        {&f->w4_sx, w4a4_act_sx_bytes((uint32_t)n, (uint32_t)w4_w)},
+        {&f->w4_sq, has_moe ? w4a4_act_q_bytes(MC5_W4_SIDE_TOKENS, (uint32_t)w4_sff) : 0},
+        {&f->w4_ssx, has_moe ? w4a4_act_sx_bytes(MC5_W4_SIDE_TOKENS, (uint32_t)w4_sff) : 0},
+        {&f->w4_shq, has_moe ? w4a4_act_q_bytes(MC5_W4_SIDE_TOKENS, (uint32_t)w4_sh) : 0},
+        {&f->w4_shsx, has_moe ? w4a4_act_sx_bytes(MC5_W4_SIDE_TOKENS, (uint32_t)w4_sh) : 0},
+    };
+    if (!gpu_bufs_alloc(&f->bufs, f->ledger, w4_bufs, sizeof w4_bufs / sizeof *w4_bufs))
+      return gpu_fail_alloc(f->ledger, err, "GPU memory refused (mc5 W4A4 activation buffers)");
+  }
 
   /* 2. Coherent mapped controls: tok, overflow+fault (zero H2D/D2H SDMA copies per step) */
   if (!mc5_mapped(&f->bufs, &f->pin_tok, &f->tok, n * 4) ||
@@ -180,6 +196,21 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
       {(void **)&f->hq, has_moe ? (nk + MV_MAX_TOKENS) * ffe : 0},
       {(void **)&f->hqd, has_moe ? (nk + MV_MAX_TOKENS) * (ffe / 32) * F : 0},
   };
+  const uint64_t w4_ffe = (ffe + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+  const uint64_t w4_m_w = max_u64(has_dense ? ff_dense : 0, sh);
+  const uint64_t w4_mw = (w4_m_w + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+  const uint64_t w4_hq_b = (f->int4 && has_moe) ? max_u64(w4a4_act_q_bytes((uint32_t)nk, (uint32_t)w4_ffe),
+                                                          w4a4_act_q_bytes((uint32_t)n, (uint32_t)w4_mw))
+                           : (f->int4 && has_dense) ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)w4_mw)
+                                                    : 0;
+  const uint64_t w4_hsx_b = (f->int4 && has_moe) ? max_u64(w4a4_act_sx_bytes((uint32_t)nk, (uint32_t)w4_ffe),
+                                                           w4a4_act_sx_bytes((uint32_t)n, (uint32_t)w4_mw))
+                            : (f->int4 && has_dense) ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)w4_mw)
+                                                     : 0;
+  const GpuArenaSlice s_moe_w4[] = {
+      {(void **)&f->w4_hq, w4_hq_b},
+      {(void **)&f->w4_hsx, w4_hsx_b},
+  };
   const GpuArenaSlice s_head[] = {
       {(void **)&f->hk, lr * D * F},
       {(void **)&f->xf, lr * D * F},
@@ -191,7 +222,8 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
   const uint64_t b_moe_c = gpu_arena_bytes(b_y, s_moe_c, sizeof s_moe_c / sizeof *s_moe_c);
   const uint64_t b_moe_rd = gpu_arena_bytes(b_moe_c, s_moe_rd, 1);
   const uint64_t b_moe_dec0 = gpu_arena_bytes(b_moe_c, s_moe_dec, 5);
-  const uint64_t b_moe_dec = max_u64(gpu_arena_bytes(b_moe_dec0, s_moe_u, 1), gpu_arena_bytes(b_moe_dec0, s_moe_q8, 2));
+  uint64_t b_moe_dec = max_u64(gpu_arena_bytes(b_moe_dec0, s_moe_u, 1), gpu_arena_bytes(b_moe_dec0, s_moe_q8, 2));
+  b_moe_dec = max_u64(b_moe_dec, gpu_arena_bytes(b_moe_dec0, s_moe_w4, 2));
   const uint64_t b_head = gpu_arena_bytes(b_y, s_head, 2);
 
   uint64_t peak = max_u64(max_u64(b_attn, b_dense), max_u64(max_u64(b_moe_rd, b_moe_dec), b_head));
@@ -208,6 +240,7 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
   gpu_arena_carve(f->scratch, b_moe_c, s_moe_dec, 5);
   gpu_arena_carve(f->scratch, b_moe_dec0, s_moe_u, 1);
   gpu_arena_carve(f->scratch, b_moe_dec0, s_moe_q8, 2);
+  gpu_arena_carve(f->scratch, b_moe_dec0, s_moe_w4, 2);
   gpu_arena_carve(f->scratch, b_y, s_head, 2);
 
   /* Disjoint sub-phase aliases (in-place ops_swiglu on ga/ga_sh; Phase C routed aliases) */

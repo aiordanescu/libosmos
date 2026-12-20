@@ -62,7 +62,7 @@ static bool scratch(Forward *f, bool has_npu)
   const uint64_t ih = g->ix_head_dim, nh = g->ix_heads, egv = cols * (uint64_t)g->engram_head_dim;
   const uint64_t B = f->step, Fs = OPS_MAX_SELECT, NS = f->n_subs;
   const uint64_t S = f->max_tokens, P = S * K, E = (uint64_t)g->n_experts;
-  const uint64_t hh_rows = has_npu ? P : (P < E ? P : E);
+  const uint64_t hh_rows = (has_npu || f->int4) ? P : (P < E ? P : E);
   uint64_t widest = (uint64_t)g->o_groups * g->o_lora > D ? (uint64_t)g->o_groups * g->o_lora : D;
   widest = HQ > widest ? HQ : widest;
   if (f->eg_layers && egv > widest)
@@ -149,6 +149,39 @@ static bool scratch(Forward *f, bool has_npu)
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, want, sizeof want / sizeof *want) ||
       !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->ovf_host, &f->ovf_dev, 8))
     return false;
+  if (f->int4)
+  {
+    uint64_t dc = D > FF ? D : FF;
+    if ((uint64_t)g->q_lora > dc)
+      dc = (uint64_t)g->q_lora;
+    if ((uint64_t)g->o_groups * (uint64_t)g->o_lora > dc)
+      dc = (uint64_t)g->o_groups * (uint64_t)g->o_lora;
+    if (hd > dc)
+      dc = hd;
+    dc = (dc + W4A4_GROUP - 1) / W4A4_GROUP * W4A4_GROUP;
+    const uint64_t s2c = ((D > FF ? D : FF) + W4A4_GROUP - 1) / W4A4_GROUP * W4A4_GROUP;
+    const bool w4_moe = E <= W4A4_ROUTE_MAX_EXPERTS && K <= W4A4_ROUTE_MAX_K && (D % W4A4_GROUP) == 0 &&
+                        (FF % W4A4_GROUP) == 0;
+    const uint64_t mq = w4_moe ? (w4a4_act_q_bytes((uint32_t)S, (uint32_t)D) > w4a4_act_q_bytes((uint32_t)P, (uint32_t)FF)
+                                      ? w4a4_act_q_bytes((uint32_t)S, (uint32_t)D)
+                                      : w4a4_act_q_bytes((uint32_t)P, (uint32_t)FF))
+                               : 0;
+    const uint64_t msx = w4_moe ? (w4a4_act_sx_bytes((uint32_t)S, (uint32_t)D) >
+                                           w4a4_act_sx_bytes((uint32_t)P, (uint32_t)FF)
+                                       ? w4a4_act_sx_bytes((uint32_t)S, (uint32_t)D)
+                                       : w4a4_act_sx_bytes((uint32_t)P, (uint32_t)FF))
+                                : 0;
+    const GpuWant w4_want[] = {
+        {&f->w4_x_q, w4a4_act_q_bytes((uint32_t)S, (uint32_t)dc)},
+        {&f->w4_x_sx, w4a4_act_sx_bytes((uint32_t)S, (uint32_t)dc)},
+        {&f->w4_s2_q, w4a4_act_q_bytes(2u, (uint32_t)s2c)},
+        {&f->w4_s2_sx, w4a4_act_sx_bytes(2u, (uint32_t)s2c)},
+        {&f->w4_moe_q, mq},
+        {&f->w4_moe_sx, msx},
+    };
+    if (!gpu_bufs_alloc(&f->bufs, f->ledger, w4_want, sizeof w4_want / sizeof *w4_want))
+      return false;
+  }
   f->ovf_host[0] = f->ovf_host[1] = 0;
   float pre0[FWD_MAX_BATCH * OPS_MAX_HC] = {0};
   for (uint64_t i = 0; i < B; i++)
@@ -192,7 +225,7 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
                                const uint64_t *picks, char err[OSMOS_ERR])
 {
   const ForwardOptions o = {n_layers, max_ctx, budget, picks, FORWARD_MAX_TOKENS, false, false, 0, 0, 0, NULL,
-                            false, 0, NULL, NULL, 0, NULL, false, 0, 0, {NULL, 0, 0.0f, false, false}, false};
+                            false, 0, NULL, NULL, 0, NULL, false, 0, 0, {NULL, 0, 0.0f, false, false}, false, false, false};
   return forward_create_with(w, &o, err);
 }
 
@@ -218,6 +251,10 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     return osmos_fail(err, "more files than this build maps"), NULL;
   if (o->npu && !(o->npu_share > 0.0f && o->npu_share < 1.0f))
     return osmos_fail(err, "the NPU: a directory and a share in (0, 1)"), NULL;
+  if (o->int4 && o->no_int8)
+    return osmos_fail(err, "ds4: --int4 cannot be combined with --no-int8"), NULL;
+  if (o->int4 && o->npu)
+    return osmos_fail(err, "ds4: --int4 cannot be combined with --npu"), NULL;
   if (!fwd_keep_check(w, o ? o->keep : 0, picks, err))
     return NULL;
   for (int l = 0; l < n_layers; l++)
@@ -280,6 +317,8 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   f->eg_fd = -1;
   f->pf.on = getenv("DS4_PROFILE") != NULL;
   f->no_int8 = o && o->no_int8;
+  f->int4 = o && o->int4;
+  f->int4_dense = o && o->int4_dense;
   f->draft_depth = !(o && o->no_draft_depth);
   for (int i = 0; i < FWD_MAX_FILES; i++)
     f->fds[i] = f->dfds[i] = -1;
@@ -427,6 +466,7 @@ void forward_destroy(Forward *f)
   for (int r = 0; r <= OPS_MAX_RATIO; r++)
     attn_core_destroy(f->latent[r]);
   kv_pool_destroy(f->kv_pool);
+  w4a4_experts_destroy(&f->w4_ex);
   membrane_destroy(f->mem);
   fwd_npu_destroy(f);
   host_slots_destroy(f->hs), host_slots_destroy(f->hs_stream);
@@ -487,7 +527,8 @@ void forward_probe(Forward *f, OsmosProbe fn, void *arg)
 }
 
 const float *forward_stream(const Forward *f) { return f ? f->b.h : NULL; }
-bool forward_whole(const Forward *f) { return f && f->mem && membrane_whole(f->mem); }
+bool forward_whole(const Forward *f) { return f && (f->w4a4_experts || (f->mem && membrane_whole(f->mem))); }
+bool forward_apart(const Forward *f) { return !f || !f->w4a4_experts; }
 float forward_resident_frac(const Forward *f) { return !f ? 0.0f : !f->mem ? 1.0f : membrane_resident_frac(f->mem); }
 uint64_t forward_kv_bytes(const Forward *f) { return f ? f->kv_bytes : 0; }
 uint32_t forward_kv_pages(const Forward *f) { return f ? f->kv_pages : 0; }

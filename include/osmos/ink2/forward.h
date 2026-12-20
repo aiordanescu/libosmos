@@ -41,6 +41,9 @@ typedef struct Ink2Options
                             at its destroy (stderr) - a measurement's build */
   bool no_int8;          /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
+  bool int4;             /* opt-in W4A4 (--int4): RHT32 + gs=32 symmetric signed INT4 resident dense & routed experts */
+  bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
+                     W4H32 or the build refused - the maths never depend on the budget */
   const struct Q4xDflash *dflash; /* DFlash2 drafter (osmos/q4x/dflash.h), or NULL: none (mutually exclusive with mtp) */
   uint32_t kv_tokens;    /* shared paged KV pool capacity in tokens (0: max_ctx); rounded up to whole KV_PAGE_TOKENS pages */
 } Ink2Options;

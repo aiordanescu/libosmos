@@ -12,7 +12,24 @@
 
 bool lfm3_mm_takes(const Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols)
 {
-  return (mm_known(t->type) || (t->type == QTYPE_BF16 && f->bf16_mm)) && mm_fits(t->type, rows, cols);
+  return t && lfm3_dev(f, t) && (mm_known(t->type) || (t->type == QTYPE_BF16 && f->bf16_mm)) &&
+         mm_fits(t->type, rows, cols);
+}
+
+void lfm3_op_w4a4(const Lfm3Forward *f, int l, bool *all_w4, bool *any_w4)
+{
+  const Lfm3Geometry *g = &f->w->geo;
+  const Lfm3Layer *L = &f->w->layer[l];
+  if (g->kind[l] == LFM3_CONV)
+  {
+    const bool w = lfm3_w4a4(f, L->in_proj) != NULL;
+    *all_w4 = w, *any_w4 = w;
+    return;
+  }
+  const bool wq = lfm3_w4a4(f, L->q) != NULL, wk = lfm3_w4a4(f, L->k) != NULL;
+  const bool wv = lfm3_w4a4(f, L->v) != NULL, wg = lfm3_w4a4(f, L->gate) != NULL;
+  *all_w4 = wq && wk && wv && wg;
+  *any_w4 = wq || wk || wv || wg;
 }
 
 bool lfm3_op_takes(const Lfm3Forward *f, int l, uint32_t D)

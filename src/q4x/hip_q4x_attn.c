@@ -166,6 +166,22 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
     }
     ok = mm_batch(TY(L->q), D, parts, np, n, NULL);
   }
+  else if (ok && f->int4 && q4x_is_w4a4(f, L->q) && q4x_is_w4a4(f, L->k) && q4x_is_w4a4(f, L->v))
+  {
+    const W4a4Act act = {b->w4_q, b->w4_sx, D, n};
+    W4a4Out outs[W4A4_JOINT_MAX] = {
+        {q4x_dev(f, L->q), 2 * q, b->qf, 2 * q},
+        {q4x_dev(f, L->k), kv, b->kr, kv},
+        {q4x_dev(f, L->v), kv, b->vr, kv},
+    };
+    uint32_t np = 3;
+    if (!side_ix && q4x_is_w4a4(f, L->ix_k))
+    {
+      outs[np++] = (W4a4Out){q4x_dev(f, L->ix_k), Q4X_IX_DIM, b->ikr, Q4X_IX_DIM};
+      ixk_batched = true;
+    }
+    ok = w4a4_quant_x(b->mixed, D, n, D, &act, NULL) && w4a4_mat_multi(outs, np, D, &act, n, NULL);
+  }
   else
   {
     ok = ok && q4x_mat(f, L->q, 2 * q, D, b->mixed, D, n, b->qf, 2 * q, ready) &&

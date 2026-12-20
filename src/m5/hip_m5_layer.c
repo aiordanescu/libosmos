@@ -18,15 +18,35 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
   bool ready = on_x;
   const void *j_dsa = layer_id >= 0 ? f->j_dsa[g->dsa_idx[layer_id]] : f->j_mtp_dsa;
   bool ok;
-  if (!read && j_dsa)
+  if (f->int4 && m5_is_w4a4(f, dt->q) && m5_is_w4a4(f, dt->k) && m5_is_w4a4(f, dt->v))
   {
-    const MvOut outs[3] = {{f->dsa_q, HQ * HD, HQ * HD}, {f->dsa_k, HD, HD}, {f->dsa_v, HD, HD}};
-    ok = mv_joint(dt->q->type, j_dsa, D, x_in, D, n, outs, 3u, f->st);
+    const W4a4Act act = {f->w4_q, f->w4_sx, D, n};
+    W4a4Out outs[W4A4_JOINT_MAX] = {
+        {m5_dev(f, dt->q), HQ * HD, f->dsa_q, HQ * HD},
+        {m5_dev(f, dt->k), HD, f->dsa_k, HD},
+        {m5_dev(f, dt->v), HD, f->dsa_v, HD},
+    };
+    const bool ixk_w4 = m5_is_w4a4(f, dt->ix_k);
+    if (ixk_w4)
+      outs[3] = (W4a4Out){m5_dev(f, dt->ix_k), ID, f->dsa_ik, ID};
+    ok = w4a4_quant_x(x_in, D, n, D, &act, f->st) && w4a4_mat_multi(outs, ixk_w4 ? 4u : 3u, D, &act, n, f->st) &&
+         (ixk_w4 || m5_mat_on(f, dt->ix_k, ID, f->dsa_ik, x_in, D, n, read, &ready));
   }
   else
-    ok = m5_mat_pair(f, dt->q, HQ * HD, f->dsa_q, dt->k, HD, f->dsa_k, x_in, D, n, read, &ready) &&
-         m5_mat_on(f, dt->v, HD, f->dsa_v, x_in, D, n, read, &ready);
-  ok = ok && m5_mat_on(f, dt->ix_k, ID, f->dsa_ik, x_in, D, n, read, &ready);
+  {
+    if (!read && j_dsa)
+    {
+      const MvOut outs[3] = {{f->dsa_q, HQ * HD, HQ * HD}, {f->dsa_k, HD, HD}, {f->dsa_v, HD, HD}};
+      ok = mv_joint(dt->q->type, j_dsa, D, x_in, D, n, outs, 3u, f->st);
+    }
+    else if (m5_is_w4a4(f, dt->q) && !m5_is_w4a4(f, dt->k) && !m5_is_w4a4(f, dt->v))
+      ok = m5_mat_on(f, dt->q, HQ * HD, f->dsa_q, x_in, D, n, read, &ready) &&
+           m5_mat_pair(f, dt->k, HD, f->dsa_k, dt->v, HD, f->dsa_v, x_in, D, n, read, &ready);
+    else
+      ok = m5_mat_pair(f, dt->q, HQ * HD, f->dsa_q, dt->k, HD, f->dsa_k, x_in, D, n, read, &ready) &&
+           m5_mat_on(f, dt->v, HD, f->dsa_v, x_in, D, n, read, &ready);
+    ok = ok && m5_mat_on(f, dt->ix_k, ID, f->dsa_ik, x_in, D, n, read, &ready);
+  }
   f->x16 = f->x16_dsa;
   const M5DsaBatch db = {n_seqs, n, KV_PAGE_SHIFT, kv_page_stride, f->ix_page_stride, kv_base, ix_base,
                          f->seq_of, f->pos_of, f->d_pages};
@@ -101,10 +121,11 @@ static bool gdp_db_mm(const M5Forward *f, int l, uint32_t n, bool read)
 {
   const M5Geometry *g = &f->w->geo;
   const M5Layer *L = &f->w->layer[l];
+  if (!read || n > f->x16_tokens || !g->is_gdp[l] || !L->gdp_decay || !f->j_gdp_db[g->gdp_idx[l]])
+    return false;
   const uint32_t D = (uint32_t)g->n_embd, H = (uint32_t)g->gdp_v_heads, P = (uint32_t)g->gdp_householder;
-  const uint32_t dbt = L->gdp_decay->type;
-  return read && n <= f->x16_tokens && g->is_gdp[l] && f->j_gdp_db[g->gdp_idx[l]] != NULL &&
-         g->gdp_conv == 4 && g->gdp_qk_dim == 128 && g->gdp_v_dim == 64 && P == 3u && (f->d_conv & 127u) == 0u &&
+  const uint32_t dbt = m5_type(f, L->gdp_decay);
+  return g->gdp_conv == 4 && g->gdp_qk_dim == 128 && g->gdp_v_dim == 64 && P == 3u && (f->d_conv & 127u) == 0u &&
          m5_mm_known(dbt) && mm_fits(dbt, H + H * P, D);
 }
 

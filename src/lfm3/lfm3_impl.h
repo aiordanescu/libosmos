@@ -26,6 +26,7 @@
 #include "osmos/gpu/npu_pack.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/lfm3/forward.h"
 #include "osmos/lsa.h"
 #include "osmos/mem/kv_pool_hip.h"
@@ -69,6 +70,8 @@ struct Lfm3Forward
   void *joints[2 * LFM3_MAX_LAYERS];
   uint32_t n_joints;
   bool *in_joint;
+  bool int4, all_ffn_w4a4;
+  void **w4a4; /* repacked W4H32 buffers (owned in f->bufs); NULL if tensor stays in dev */
   void *x16;
   uint8_t *scratch;       /* single phase-aliased device scratch arena */
   uint64_t scratch_bytes;
@@ -101,6 +104,7 @@ struct Lfm3Forward
   bool st_busy; /* true after async work on f->st (e.g., lfm3_dflash_seed); drained before seq destroy/reset/rollback/load */
   /* persistent step buffers */
   float *h, *xn;
+  W4a4Act w4_d, w4_q, w4_ff; /* W4A4 RHT32+i4 activations (w4_d persistent; w4_q/w4_ff phase-aliased in scratch) */
   float *logits, *pin_logits;
   int32_t *slot;
   uint32_t rows;
@@ -184,6 +188,10 @@ static inline const void *lfm3_dev(const Lfm3Forward *f, const GgufTensor *t)
   return f->dev[t - f->w->model->tensors];
 }
 static inline const float *lfm3_fv(const Lfm3Forward *f, const GgufTensor *t) { return (const float *)lfm3_dev(f, t); }
+static inline const void *lfm3_w4a4(const Lfm3Forward *f, const GgufTensor *t)
+{
+  return f->w4a4 && t ? f->w4a4[t - f->w->model->tensors] : NULL;
+}
 
 static inline uint32_t lfm3_conv_ring(const Lfm3Geometry *g)
 {
@@ -218,6 +226,7 @@ bool lfm3_df_make(Lfm3Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *
 /* hip_lfm3_mat.c */
 bool lfm3_mm_takes(const Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols);
 bool lfm3_op_takes(const Lfm3Forward *f, int l, uint32_t D);
+void lfm3_op_w4a4(const Lfm3Forward *f, int l, bool *all_w4, bool *any_w4);
 bool lfm3_mat(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
               bool read);
 bool lfm3_x16_once(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,

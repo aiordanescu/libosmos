@@ -1520,6 +1520,70 @@ class Int8(Served, unittest.TestCase):
             self.assertIn("int8", r.stderr)
 
 
+class Int4(Served, unittest.TestCase):
+    """osmos.json's int4: true - osmos-serve's --int4 (whole-engine opt-in W4A4); refused with int8: false"""
+    settings = {"int4": True}
+
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
+    def test_0_passed_on(self):
+        self.ready()
+        self.assertIn("--int4", self.log()[0].split())
+
+    def test_1_refused_non_bool(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_int4_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "int4": "yes"}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("int4", r.stderr)
+
+    def test_2_refused_with_no_int8(self):
+        for int4 in (True, "dense"):
+            with tempfile.TemporaryDirectory(prefix="osmos_int4_i8_") as d:
+                cfg = os.path.join(d, "osmos.json")
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "int4": int4, "int8": False}, f)
+                r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn("int4", r.stderr)
+
+    def test_3_refused_with_npu(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_int4_npu_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "int4": True, "npu": d}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("int4", r.stderr)
+
+
+class Int4Dense(Served, unittest.TestCase):
+    """osmos.json's int4: "dense" - osmos-serve's --int4-dense (W4A4 with the routed experts in source precision: the
+    same bits on any budget); no other string taken"""
+    settings = {"int4": "dense"}
+
+    @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
+    def test_0_passed_on(self):
+        self.ready()
+        args = self.log()[0].split()
+        self.assertIn("--int4-dense", args)
+        self.assertNotIn("--int4", args)
+
+    def test_1_refused_other_string(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_int4d_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "test", "model": MODEL, "max_context": 4096, "int4": "denser"}, f)
+            r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("int4", r.stderr)
+
+
 class DraftDepth(Served, unittest.TestCase):
     """osmos.json's draft_depth: false - osmos-serve's --no-draft-depth (Qwen's MTP head's drafts under the floors
     alone, an A/B's); a bool alone, the flag absent unless false"""

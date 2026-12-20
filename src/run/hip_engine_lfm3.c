@@ -119,7 +119,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                           .ledger = ledger,
                           .npu = o->npu,
                           .npu_share = o->npu_share,
-                          .kv_tokens = kv_tokens};
+                          .kv_tokens = kv_tokens,
+                          .int4 = o->int4};
   if (!(e->f = lfm3_forward_create(m->w, &ho, err)))
     return e_destroy(e), NULL;
   return e;
@@ -152,6 +153,7 @@ static uint32_t e_block(const void *p)
   return raw < LFM3_MAX_BACK ? raw : LFM3_MAX_BACK;
 }
 static bool e_kv_full(const void *p) { return lfm3_forward_kv_full(((const Eng *)p)->f); }
+static bool e_apart(const void *p) { return lfm3_forward_reads_apart(((const Eng *)p)->f); }
 
 OSMOS_SEQ_WRAPPERS(lfm3_seq_, lfm3_seq_reset)
 
@@ -193,14 +195,14 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 
 const OsmosFamily osmos_lfm3 = {
     "lfm3",
-    OSMOS_TAKES_DRAFTER | OSMOS_TAKES_ROPE_STAGES | OSMOS_TAKES_NPU, /* its options (engine_impl.h) */
+    OSMOS_TAKES_DRAFTER | OSMOS_TAKES_ROPE_STAGES | OSMOS_TAKES_NPU | OSMOS_TAKES_INT4, /* its options (engine_impl.h) */
     OSMOS_FILES_LSA,
     m_open,     m_close,       e_create,  e_destroy,   e_identity, e_stats,
     e_step,       e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,
     s_reach,       s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,
-    true, /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (lfm3_step_read)  */
+    false, /* one 0-ULP math under --int4 (without LSA); otherwise two maths via e_apart */
     s_mark_bytes, s_mark_save, s_mark_load, /* lightweight marks (conv + sliding rings; trims full KV pages) */
-    NULL, /* (its reads apart always) */
+    e_apart,
     NULL, NULL,
     e_kv_full,
     s_pages,

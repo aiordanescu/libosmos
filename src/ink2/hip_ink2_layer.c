@@ -14,6 +14,16 @@ typedef struct SwCopyBack
   uint32_t n_keys;
 } SwCopyBack;
 
+static bool rms_w4(Ink2Forward *f, const float *x, const float *w, uint32_t n, uint32_t C, float *y, float *fallback,
+                   const W4a4Act *act)
+{
+  const float eps = f->w->geo.rms_eps;
+  if (C <= 7168)
+    return w4a4_rms_quant(x, C, w, eps, n, C, y, C, act, f->st);
+  float *dst = y ? y : fallback;
+  return ops_rms(x, C, C, w, eps, n, dst, C, f->st) && w4a4_quant_x(dst, C, n, C, act, f->st);
+}
+
 bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, const uint32_t *at, uint32_t runs,
                     uint32_t n, int step, int l, int next_l, int slot, bool looped, uint32_t *nb, uint32_t nbank,
                     float res_scale, float conv_res, float conv_scale, float dyn_scale, char *err)
@@ -87,6 +97,42 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
   if (ink2_proj_batch(f, L, d, full, apart, aq, ak, av, q_norm, k_norm, v_norm, n, dyn_k, dyn_v, proj_ctrl, &sink_done,
                       &pok))
     GPU(pok && (sink_done || ink2_mat(f, L->sink, d->sink, f->xn, n, f->sink)));
+  else if (ink2_is_w4(f, L->q) && ink2_is_w4(f, L->gate) && ink2_is_w4(f, L->rel))
+  {
+    const W4a4Act act = {f->w4_x_q, f->w4_x_sx, C, f->max_tokens};
+    const W4a4Out qgr[3] = {{d->q, H * D, f->q, H * D}, {d->gate, H * D, f->gate, H * D}, {d->rel, H * R, f->rel, H * R}};
+    GPU(rms_w4(f, aq, q_norm, n, C, f->xn, f->xn, &act) && w4a4_mat_multi(qgr, 3, C, &act, n, f->st));
+    if (!apart)
+    {
+      if (ink2_is_w4(f, L->k) && ink2_is_w4(f, L->v))
+      {
+        const W4a4Out kv[2] = {{d->k, KV * D, f->k, KV * D}, {d->v, KV * D, f->v, KV * D}};
+        GPU(w4a4_mat_multi(kv, 2, C, &act, n, f->st));
+      }
+      else
+        GPU(ink2_mat2(f, L->k, d->k, f->k, L->v, d->v, f->v, f->xn, n, false));
+    }
+    GPU(ink2_mat(f, L->sink, d->sink, f->xn, n, f->sink));
+    if (apart)
+    {
+      if (ink2_is_w4(f, L->k))
+        GPU(rms_w4(f, ak, k_norm, n, C, full ? f->kn : NULL, f->kn, &act) &&
+            w4a4_mat(d->k, KV * D, C, &act, n, f->k, KV * D, f->st) &&
+            (!full || ink2_mat(f, L->k_conv_proj, d->k_conv_proj, xk, n, dyn_k)));
+      else
+        GPU(ink2_rms_for(f, L->k, ak, k_norm, n, f->kn, &ready) &&
+            ink2_mat2(f, L->k, d->k, f->k, NULL, NULL, NULL, xk, n, ready) &&
+            (!full || ink2_mat2(f, L->k_conv_proj, d->k_conv_proj, dyn_k, NULL, NULL, NULL, xk, n, ready)));
+      if (ink2_is_w4(f, L->v))
+        GPU(rms_w4(f, av, v_norm, n, C, full ? f->vn : NULL, f->vn, &act) &&
+            w4a4_mat(d->v, KV * D, C, &act, n, f->v, KV * D, f->st) &&
+            (!full || ink2_mat(f, L->v_conv_proj, d->v_conv_proj, xv, n, dyn_v)));
+      else
+        GPU(ink2_rms_for(f, L->v, av, v_norm, n, f->vn, &ready) &&
+            ink2_mat2(f, L->v, d->v, f->v, NULL, NULL, NULL, xv, n, ready) &&
+            (!full || ink2_mat2(f, L->v_conv_proj, d->v_conv_proj, dyn_v, NULL, NULL, NULL, xv, n, ready)));
+    }
+  }
   else
   {
     GPU(ink2_rms_for(f, L->q, aq, q_norm, n, f->xn, &ready));
@@ -113,7 +159,7 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
     if (lens[r] > ATTN_TILE)
       all_split = false;
   const bool att16 = all_split && n <= f->x16_rows && L->out->dims[0] == (uint64_t)H * D &&
-                     ink2_mm_takes(f, ink2_type(L->out), (uint32_t)L->out->dims[1], H * D);
+                     ink2_mm_takes(f, ink2_mat_type(f, L->out), (uint32_t)L->out->dims[1], H * D);
   AttnStep steps[INK2_MAX_RUNS];
   const Ink2PrepShared psh = {H, KV, D, R, taps, d->q_clip, d->rel_clip, d->k_conv, d->v_conv, g->q_clip, g->rel_clip,
                               g->k_clip, g->rms_eps, conv_res, full ? dyn_scale : conv_scale,
@@ -240,7 +286,8 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
   GPU(ink2_attn_res(d->ffn_res_q, 1, f->blocks, *nb, maxb, f->r, n, C, g->rms_eps, res_scale, f->tmp, f->res_sc,
                     f->st));
   const bool ctl16 = looped && n <= f->x16_rows &&
-                     ink2_mm_takes(f, ink2_type(L->router), (uint32_t)L->router->dims[1], (uint32_t)L->router->dims[0]);
+                     ink2_mm_takes(f, ink2_mat_type(f, L->router), (uint32_t)L->router->dims[1],
+                                   (uint32_t)L->router->dims[0]);
   if (looped)
     GPU(ink2_control(f, L, d, INK2_CTRL_FFN, f->tmp, f->msg + 3 * nC, n, ctl16 ? NULL : f->tmp));
   if (ctl16)

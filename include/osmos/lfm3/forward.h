@@ -108,6 +108,7 @@ typedef struct Lfm3Options
   const char *npu;                /* optional XDNA 2 dense Q8_0 kernels directory (q8-dense-gu/), or NULL */
   float npu_share;                /* reserved (dense Q8_0 uses the kernel's static column partition) */
   uint32_t kv_tokens;             /* shared full-layer KV+LSA pool capacity in tokens (0: max_ctx) */
+  bool int4;                      /* opt-in W4A4 native iu4/RHT32 execution across layer projections */
 } Lfm3Options;
 /* under LSA_READ_MAX positions a sparse read is every key: the dense attention's */
 #define LFM3_LSA_SPARSE_FROM LSA_READ_MAX
@@ -123,6 +124,8 @@ uint64_t lfm3_forward_kv_bytes(const Lfm3Forward *f);
 uint32_t lfm3_forward_kv_pages(const Lfm3Forward *f);
 uint32_t lfm3_forward_kv_used(const Lfm3Forward *f);
 bool lfm3_forward_kv_full(const Lfm3Forward *f);
+bool lfm3_forward_int4(const Lfm3Forward *f);
+bool lfm3_forward_reads_apart(const Lfm3Forward *f);
 void lfm3_forward_kv_shuffle(Lfm3Forward *f, uint64_t seed);
 
 Lfm3Seq *lfm3_seq_create(Lfm3Forward *f, char err[OSMOS_ERR]);

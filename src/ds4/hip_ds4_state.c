@@ -53,6 +53,8 @@ uint64_t fwd_compute_identity(const Forward *f)
     h = fnv_u64(0x4b45455000000000ull | f->keep, h);
     h = fnv(f->live, (size_t)f->n_layers * (size_t)g->n_experts, h);
   }
+  if (f->int4)
+    h = fnv_u64(f->w4a4_experts ? 0x57344558ull : 0x5734444eull, h);
   return h;
 }
 

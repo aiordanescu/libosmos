@@ -40,6 +40,8 @@ struct Pack {
   bool prompt_split;    // the adapter's Prompt-Split on (Loop4-HC's)
   bool vision;          // a build that takes image rows (OsmosOptions' vision): its tables and rows' buffers counted
   const char* mmproj;   // under $HOME, or NULL: the vision encoder's projector (its rows read, not zeros)
+  bool int4;            // opt-in whole-engine W4A4 (--int4)
+  const char* engram;   // under $HOME, or NULL: external Engram table (--engram)
 };
 
 static const Pack kPacks[] = {
@@ -83,6 +85,20 @@ static const Pack kPacks[] = {
      false},  // (the 27B: no pack ships it, the engine still builds it)
     {"minicpm5", "/Models/minicpm5/q8_0/MiniCPM5-15B-A2.5B-Q8_0.gguf", nullptr,
      "/Models/minicpm5/dspark/MiniCPM5-15B-A2.5B-DSpark.gguf", false},
+    // v0.34.0 whole-engine opt-in W4A4 (--int4): byte-exact HIP alloc == ledger == 0 after destroy across families
+    {"osmos1.7b-int4", "/Models/osmos/osmos1.7b/osmos1.7b-Q8_0.gguf", nullptr, nullptr, false, false, nullptr, false,
+     false, nullptr, true},
+    {"mg-30b-int4", "/Models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", nullptr,
+     "/Models/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", false, false, nullptr, false, false, nullptr,
+     true},
+    {"minicpm5-int4", "/Models/osmos/minicpm5/MiniCPM5-15B-A2.5B-Q8_0.gguf", nullptr,
+     "/Models/osmos/minicpm5/MiniCPM5-15B-A2.5B-DSpark.gguf", false, false, nullptr, false, false, nullptr, true},
+    {"qwen4-fp8-int4", "/Models/qwen4-35b-a3b-fp8/Qwen4-35B-A3B-FP8.gguf", nullptr, nullptr, false, false, nullptr,
+     false, false, nullptr, true, "/Models/osmos/qwen4-35b-a3b/Qwen4-35B-A3B-engram-BF16.gguf_file"},
+    {"inkling-2-mini-int4", "/Models/inkling2-mini/osmos/ink2-mini-00001-of-00002.gguf", nullptr,
+     "/Models/inkling2-mini/osmos/ink2-mini-dflash2-q8.gguf", false, false, nullptr, false, false, nullptr, true},
+    {"nemochonk-nano-int4", "/Models/nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf", nullptr, "inline", false,
+     false, nullptr, false, false, nullptr, true},
 };
 
 static std::string home(const char* p) {
@@ -131,13 +147,17 @@ static std::string resolve_recur(const Pack& p) {
 }
 
 static bool one(const Pack& p) {
-  const std::string model = resolve_model(p), lsa = home(p.lsa), drafter = home(p.drafter), recur = resolve_recur(p);
-  if (access(model.c_str(), R_OK) || (p.need_drafter && (!p.drafter || access(drafter.c_str(), R_OK))) ||
-      (p.recur && access(recur.c_str(), R_OK)))
+  const std::string model = resolve_model(p), lsa = home(p.lsa),
+                    drafter = (p.drafter && !std::strcmp(p.drafter, "inline")) ? std::string("inline") : home(p.drafter),
+                    recur = resolve_recur(p), engram = home(p.engram);
+  const bool df_ok = p.drafter && (!std::strcmp(p.drafter, "inline") || !access(drafter.c_str(), R_OK));
+  if (access(model.c_str(), R_OK) || (p.need_drafter && !df_ok) || (p.recur && access(recur.c_str(), R_OK)) ||
+      (p.engram && access(engram.c_str(), R_OK)))
     return std::printf("  %s: no pack, skipped\n", p.name), false;
   const uint64_t before = alloc_count::held();
   char err[OSMOS_ERR] = "";
-  OsmosFiles files = {model.c_str(), nullptr, nullptr, p.lsa && !access(lsa.c_str(), R_OK) ? lsa.c_str() : nullptr};
+  OsmosFiles files = {model.c_str(), p.engram ? engram.c_str() : nullptr, nullptr,
+                      p.lsa && !access(lsa.c_str(), R_OK) ? lsa.c_str() : nullptr};
   OsmosModel* m = osmos_open(&files, err);
   CHECK(m);
   const uint64_t opened = alloc_count::held();  // (the model's own: not the engine's tree)
@@ -153,10 +173,12 @@ static bool one(const Pack& p) {
     std::printf("  %s encoder: %.2f MiB in its ledger\n", p.name, ledger_taken(g_enc_ledger) / 1048576.0);
   }
   OsmosOptions o = small_pack_options(m, 4096);
-  if (p.drafter && !access(drafter.c_str(), R_OK)) o.drafter = drafter.c_str();
+  if (df_ok) o.drafter = drafter.c_str();
   if (p.smallest) o.budget = 1;
   if (p.recur) o.recur = recur.c_str(), o.recur_passes = 2, o.recur_prompt_split = p.prompt_split;
   o.vision = p.vision;
+  if (p.int4) o.int4 = true, o.no_int8 = false;
+  if (p.engram) o.stream_ngram = true;
   Osmos* e = nullptr;
   if (!std::strcmp(osmos_facts(m).family, "deepseek41")) {
     // DeepSeek's budget its resident experts' alone (phase 4's one meaning): sized as its engine test sizes it

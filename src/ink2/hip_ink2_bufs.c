@@ -293,8 +293,26 @@ bool ink2_buffers(Ink2Forward *f, char *err)
       {(void **)&f->q_xrow, f->q8_any ? P * 4 : 0},
       {(void **)&f->q_wptr, f->q8_any ? 3 * P * sizeof(void *) : 0},
   };
-  const uint64_t ph_b_end = max_u64(gpu_arena_bytes(b_sub, ph_b_fp16, sizeof ph_b_fp16 / sizeof *ph_b_fp16),
-                                    gpu_arena_bytes(b_sub, ph_b_q8, sizeof ph_b_q8 / sizeof *ph_b_q8));
+  const bool w4_moe =
+      f->int4 && E <= W4A4_ROUTE_MAX_EXPERTS && K <= W4A4_ROUTE_MAX_K && C % W4A4_GROUP == 0 && F % W4A4_GROUP == 0;
+  const uint64_t w4_chunk = T < W4A4_GROUP_CHUNK ? T : W4A4_GROUP_CHUNK;
+  const uint64_t w4_ent = w4_moe ? (uint64_t)w4a4_route_max_entries((uint32_t)P, (uint32_t)E, (uint32_t)w4_chunk) : 0;
+  const GpuArenaSlice ph_b_w4[] = {
+      {(void **)&f->w4_eu, w4_moe ? P * F * 4 : 0},
+      {(void **)&f->w4_q, w4_moe ? max_u64(w4a4_act_q_bytes((uint32_t)T, (uint32_t)C),
+                                           w4a4_act_q_bytes((uint32_t)P, (uint32_t)F)) : 0},
+      {(void **)&f->w4_sx, w4_moe ? max_u64(w4a4_act_sx_bytes((uint32_t)T, (uint32_t)C),
+                                            w4a4_act_sx_bytes((uint32_t)P, (uint32_t)F)) : 0},
+      {(void **)&f->w4_gidx, w4_moe ? P * 4 : 0},
+      {(void **)&f->w4_sidx, w4_moe ? P * 4 : 0},
+      {(void **)&f->w4_cnt, w4_moe ? w4_ent * 4 : 0},
+      {(void **)&f->w4_xrow, w4_moe ? w4_ent * 4 : 0},
+      {(void **)&f->w4_wptr, w4_moe ? 3 * w4_ent * sizeof(void *) : 0},
+  };
+  const uint64_t ph_b_end = max_u64(
+      max_u64(gpu_arena_bytes(b_sub, ph_b_fp16, sizeof ph_b_fp16 / sizeof *ph_b_fp16),
+              gpu_arena_bytes(b_sub, ph_b_q8, sizeof ph_b_q8 / sizeof *ph_b_q8)),
+      gpu_arena_bytes(b_sub, ph_b_w4, sizeof ph_b_w4 / sizeof *ph_b_w4));
 
   const uint64_t ph_d_end = max_u64(ink2_mtp_scratch_bytes(f), f->df_scratch_end);
   f->scratch_bytes = max_u64(max_u64(ph_a_end, ph_b_end), max_u64(ph_c_end, ph_d_end));
@@ -306,6 +324,7 @@ bool ink2_buffers(Ink2Forward *f, char *err)
   }
 
   /* Persistent cross-layer / cross-step device buffers */
+  const uint64_t w4_ch = (ch + W4A4_GROUP - 1) / W4A4_GROUP * W4A4_GROUP;
   const GpuArenaSlice persist[] = {
       {&f->scratch, f->scratch_bytes},
       {(void **)&f->h, T * C * 4},
@@ -314,6 +333,8 @@ bool ink2_buffers(Ink2Forward *f, char *err)
       {(void **)&f->r, T * C * 4},
       {&f->x16, x16_rows * ch * 2},
       {&f->bx16, bx_off},
+      {(void **)&f->w4_x_q, f->int4 ? w4a4_act_q_bytes((uint32_t)T, (uint32_t)w4_ch) : 0},
+      {(void **)&f->w4_x_sx, f->int4 ? w4a4_act_sx_bytes((uint32_t)T, (uint32_t)w4_ch) : 0},
       {(void **)&f->logits, (uint64_t)f->logit_rows * f->vocab * 4},
       {(void **)&f->gid, T * 4},
       {&f->amax, ops_argmax_scratch((uint32_t)T)},
@@ -336,6 +357,7 @@ bool ink2_buffers(Ink2Forward *f, char *err)
   (void)gpu_arena_carve(f->scratch, 0, ph_b_base, sizeof ph_b_base / sizeof *ph_b_base);
   (void)gpu_arena_carve(f->scratch, b_sub, ph_b_fp16, sizeof ph_b_fp16 / sizeof *ph_b_fp16);
   (void)gpu_arena_carve(f->scratch, b_sub, ph_b_q8, sizeof ph_b_q8 / sizeof *ph_b_q8);
+  (void)gpu_arena_carve(f->scratch, b_sub, ph_b_w4, sizeof ph_b_w4 / sizeof *ph_b_w4);
   ink2_mtp_bind_scratch(f);
 
   for (int k = 0; k < 2; k++)

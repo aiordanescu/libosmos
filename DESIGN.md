@@ -9770,3 +9770,54 @@ Combines three new pack/quant additions with a 0-ULP bit-exact GPU MoE optimizat
   - `agent_bench` (`4×8`, `32/32`): **299.4 s** wall (`4.09 / 39.78 s` TTFT, `29.85 / 65.98 s` done).
   - `throughput_bench` (`S=1/2/4/8`, `kv_tokens=131072`, `32/32` exact): drafted **45.1 / 48.6 / 45.7 / 49.0 tok/s** (**338.4 s** `S=8` wall), plain **21.4 / 29.2 / 36.1 / 44.6**.
 - **`osmos-evo-1017` (non-regression):** `decode_bench` **0 hash diffs** vs `v0.28.0` (`S=8` plain `44.7 → 45.7 tok/s`, **+2.2%**); `session_bench --fast --plain` **8/8 exact** vs `session-180` (`v0.18.0`) and `drafted == plain`.
+
+### 0.34.0: Whole-Engine Opt-In `W4A4` (`--int4`) via Deterministic `RHT32` + `W4H32` `iu4` WMMA Across All 8 Families (2026-12-19)
+
+Opt-in whole-engine **4-bit weight × 4-bit activation (`W4A4`)** execution (`osmos-serve --int4`, `osmos.json` `"int4": true`, `osmos_install.py --int4`) targeting AMD Strix Halo (`gfx1151`, RDNA 3.5) native **`v_wmma_i32_16x16x16_iu4_w32`** (`104 TOPS` peak, 2× `iu8`) with lane-exact HIP + CUDA `port.h` parity (`osmos_wmma_i4`, `osmos_shfl_up_i32`).
+
+**One canonical format (`W4H32`, zero magic numbers, `include/osmos/gpu/w4a4.h`):**
+- **Deterministic `RHT32` orthogonal rotation:** column-indexed splitmix `±1` sign flip + normalized 32-point Walsh-Hadamard butterfly (`5 × osmos_shfl_xor_f`, `0` LDS, `0` barriers, exact `1/sqrt(32)` constant) applied identically to weights at GPU load-time repack and to activations at runtime (`(H_32 D)^T (H_32 D) = I`).
+- **`gs=32` symmetric signed INT4 (`[-7, +7]`, pure `amax / 7.0f`, zero MSE/clipping heuristics):** `16 × 32` sub-tiles (`288 B` = `18 B/row` = `4.50 bpw`, 16-byte aligned: `256 B` packed two's-complement nibbles in native `iu4` WMMA order + `32 B` `f16` per-row scales in WMMA D-output lane order).
+- **Universal source repack (`w4a4_repack`):** accepts any `QTYPE_DECODE` source matrix (`BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `FP8_128`, `MXFP4`, `MXFP8`, `IQ*`, etc.) with `rows % 16 == 0`, `cols % 32 == 0`, and `cols % qi->values == 0`.
+- **Strict 0-ULP `M = 1..max_tokens` invariance:** identical ascending-group FP32 `fmaf(dw, __fmul_rn((float)idot, sx), acc)` (`-ffp-contract=off`) across `M=1` decode (`dot16_i4`, 8-group burst loads), `M=2..16` small-batch verify/multi-stream (`CH=4` burst-pipelined zero-LDS `w4a4_wmma_small_kernel`, zero-LDS-in-K-loop `w4a4_gate_up_swiglu_small<2>`, and CTA-uniform `cm==1` `dot16_i4` fast paths + `CH=4`/`CH=2` burst WMMA in `w4a4_group_small_kernel` / `w4a4_group_gus_small_kernel`), `M>16` prefill (double-buffered B-in-LDS + L2 CTA swizzle), `w4a4_mat_multi`, fused dense `w4a4_gate_up_swiglu`, routed MoE `w4a4_route` + `w4a4_group`, and fused routed MoE `w4a4_group_gate_up_swiglu<2, 4>` (unrolled, shared gate+up LDS reads, clamping & per-row weighting, zero F32 `ga`/`up`/`h` HBM round-trips). All **46 compiled W4A4 kernels** (`37` in `w4a4.hip` + `9` in `w4a4_group.hip`) audited with `-Rpass-analysis=kernel-resource-usage`: **`0` VGPR spills, `0` SGPR spills, `0` scratch bytes/lane, `max_vgpr=221`, `max_lds=20,800 B`**.
+- **Scope & safety contract:** repacks eligible resident dense projections and (when all routed experts fit in budget) all resident routed MoE experts (`src/mem/hip_experts_w4a4.c`); refuses the build when they do not fit (`--int4-dense`: dense-only W4A4 + source-precision experts, streamed or resident - the same bits on any budget). Keeps `token_embd`, `output` (`lm_head`), routers/gates, 1D norms, conv weights, tiny `<16`-row heads, vision projectors, and external drafters in high precision. Refused with `--no-int8` / `"int8": false` and `--npu`; hashed into every family's `identity` (cross-identity state/slot loads fail closed) and `fit_hint`. Also fixed a compiler-dependent NULL-dereference UB in `src/m5/hip_m5_layer.c` (`gdp_db_mm()` reading `L->gdp_decay->type` before checking `g->is_gdp[l]`, triggered on DSA layers when not sunk by `-O2` inlining).
+
+**Measured Strix Halo 128 GB results (`test_w4a4_models_gpu`, `decode_bench`, `session_bench`, `HumanEval-164`, `GSM8K-100`, 100% 0-ULP bit-exact):**
+
+| Model (`family`) | Held VRAM (`base -> int4`) | 32-tok KLD (`top-1`) | 2K Prefill (`base -> int4`) | 1-tok Decode (`base -> int4`) | Drafter `--int4` (0-ULP) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `osmos1.7b-BF16` (`lfm3`) | `3.97 -> 1.97 GiB` (`2.01×`) | `0.3287` (`28/32`) | `3,778 -> 10,529` (`+178.7%`) | `52.2 -> 119.3` (`+128.4%`) | — |
+| `osmos1.7b-Q8_0` (`lfm3`) | `2.21 -> 1.48 GiB` (`1.49×`) | `0.1864` (`30/32`) | `10,465 -> 10,281` (`−1.8%`) | `110.8 -> 120.5` (`+8.7%`) | — |
+| `Muse-Glimmer-1.5-30B` (`mg`) | `17.04 -> 17.80 GiB` (`0.96×`) | `0.0076` (`31/32`) | `659.5 -> 906.5` (`+37.5%`) | `13.8 -> 13.3` (`−3.6%`) | DFlash-2 `101.9 tok/s` (`11.50/rnd`) |
+| `Qwen4-35B-A3B-FP8` (`q4x`) | `37.83 -> 21.27 GiB` (`1.78×`) | `0.0195` (`32/32`) | `2,438.5 -> 2,714.0` (`+11.3%`) | `30.1 -> 50.0` (`+66.1%`) | Inline MTP / DFlash-2 `24/24` exact |
+| `MiniCPM5-15B-Q8_0` (`mc5`) | `16.28 -> 9.49 GiB` (`1.72×`) | `0.1724` (`29/32`) | `4,624.3 -> 5,394.3` (`+16.6%`) | `70.3 -> 97.1` (`+38.1%`) | DSpark `116.3 tok/s` (`4.29/rnd`) |
+| `NemoChonk-Nano-95B` (`m5`) | `56.09 -> 55.46 GiB` (`1.01×`) | `0.0074` (`32/32`) | `1,806.8 -> 1,940.5` (`+7.4%`) | `24.9 -> 37.3` (`+49.8%`) | Inline MTP `57.4 tok/s` (`decode_bench`) |
+| `Inkling-2-Mini-26B` (`ink2`) | `19.32 -> 16.56 GiB` (`1.17×`) | `0.0130` (`31/32`) | `1,613.5 -> 1,791.0` (`+11.0%`) | `30.2 -> 33.5` (`+11.2%`) | DFlash-2 `43.5 tok/s` (`4.17/rnd`) |
+| `DS-V4.1-1214-Q2_K_XL` (`ds4` 40L streamed / 2L res) | `40 GiB` budget / `16.28 GiB` | `0.0077` (`32/32`) | streamed dense W4A4 | streamed dense W4A4 | 2L resident 0-ULP + `0` leak |
+| `Hy4-flash` (`hy4`) | unbenchmarked *(no GGUF mounted)* | — | — | — | `test_hy4_safety_gpu` ALL PASS |
+
+**End-to-end server benchmarks & quality evals (`decode_bench` `2K/128` `ctx=32K`, `session_bench --fast --plain` `8/8` exact, `HumanEval-164` + `GSM8K-100` `P=8, ctx=16384, max_tokens=4096`, `0` errors across `792` problems):**
+
+| Pack (`--int4`) | Plain `S=1/2/4/8` (`tok/s`) | Drafted `S=1/2/4/8` (`tok/s`) | Session greedy / sampled (`tok/s`, wall) | HE-164 (`base -> int4`) | GSM8K-100 (`base -> int4`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `minicpm5` (vs Q8_0) | `97.1 / 145.6 / 217.6 / 312.8` (`+41–58%`) | `199.5 / 234.8 / 308.5 / 435.8` (`+73–104%`) | `95.7` (`11.5 s`) / `95.9` (`13.1 s`) | — | — |
+| `qwen4-35b-a3b-fp8` (vs FP8) | `50.0 / 80.8 / 134.2 / 211.1` (`+55–67%`) | `87.2 / 150.6 / 227.1 / 342.3` (`+36–61%`) | `121.3` (`11.2 s`) / `97.9` (`13.6 s`) | `93.3% -> 91.5%` (`150/164`, `238 tok/s`) | `99.0% -> 97.0%` (`97/100`, `252 tok/s`) |
+| `muse-glimmer-1.5` (vs W4A8) | `13.3 / 25.9 / 50.9 / 98.1` (`≈ parity`) | `45.8 / 67.3 / 94.3 / 118.6` (`−8–16%`) | `94.2` (`35.5 s`) / `82.7` (`35.5 s`) | `92.1% -> 91.5%` (`150/164`, `142 tok/s`) | `98.0% -> 98.0%` (`98/100`, `139 tok/s`) |
+| `nemochonk-nano` (vs lossless / Q8) | `37.3 / 59.2 / 93.2 / 135.4` (`+29–52%` / `+2–12%`) | `57.4 / 90.4 / 119.3 / 156.0` (`+37–46%` / `+17–20%`) | `60.8` (`19.5 s`) / `61.1` (`23.0 s`) | `96.3% -> 95.1%` (`156/164`, `145 tok/s`) | `97.0% -> 98.0%` (`98/100`, `145 tok/s`) |
+
+Byte-exact HIP allocation ledger (`test_engine_ledger_gpu --wrap=hipMalloc`): `0` bytes leaked and byte-for-byte `alloc_count::held() == ledger_taken` across all 6 locally-present families (`osmos1.7b-int4`, `mg-30b-int4`, `minicpm5-int4`, `qwen4-fp8-int4`, `inkling-2-mini-int4`, `nemochonk-nano-int4`) plus `ds4-2L-resident`.
+
+**Review & state-boundary precision invariant (2026-12-19).** The 32-token KL column above was the last 32 positions of one short prompt under initial all-projection W4A4; over 4 windows × 32 of a longer prompt (`test_w4a4_models_gpu`), all-projection W4A4 measured `0.20–0.21` (`osmos1.7b`), `0.072` (`Muse-Glimmer`), `0.147` (`NemoChonk-Nano`), `0.051` (`Inkling-2-Mini`), `0.225` (`Qwen4-35B-A3B-FP8`), and `1.392` (`MiniCPM5`, `53.9%` top-1, looping on HumanEval-164: `63/164` w/ `100` cuts). Per-projection ablation across families identified a single zero-magic-number architectural invariant applied across all 8 families: keep **state-boundary projections** in source precision — KV/cache writers (`k`/`v`/`kv_a`/`kv`/`comp_kv`), post-mixer output projections (`out`/`out_b`/`ssm_out`/`gdp_out`/`conv out_proj`), and tiny residual/Engram/indexer/control gates (`hc_*`/`ple_*`/`ix_*`/`ctrl_*`/`comp_gate`), letting skipped uniform-`Q4_K` `mg` tensors fall through to lossless `FQ4` `W4A8` — while running big mixer inputs (`q`/`q_a`/`q_b`/`gate`/`qkv`/`in_proj`), dense/shared FFN, and all routed MoE experts in `W4H32`.
+
+Measured under the state-boundary invariant (100% 0-ULP bit-exact, `test_engine_ledger_gpu` `0` bytes leaked across all 6 families):
+
+| Pack (`--int4`) | 128-tok KLD (`top-1`) | Held VRAM (`base -> int4`) | `decode_bench` Plain `S=1/2/4/8` | `decode_bench` Drafted `S=1/2/4/8` | Prefill `4K / 32K / 128K` (`base -> int4`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `osmos1.7b-BF16` / `Q8_0` (`lfm3`) | `0.115` (`87.5%`) / `0.164` (`83.6%`) | `3.97 -> 2.17` / `2.21 -> 1.57 GiB` | — | — | — |
+| `Muse-Glimmer-1.5` (`mg` `W4A4+FQ4`) | `0.048` (`90.6%`) | `17.04 -> 17.74 GiB` | `12.8 / 24.7 / 48.4 / 94.0` | `25.7 / 57.9 / 91.2 / 130.7` (`113.3` clean) | `602/509/363 -> 772/634/422` (`+16–28%`) |
+| `MiniCPM5-15B-Q8_0` (`mc5`) | `0.200` (`79.7%`, **7.0× drop**) | `16.28 -> 9.62 GiB` (`1.69×`) | `90.9 / 138.8 / 210.1 / 301.4` | `131.5 / 226.3 / 322.0 / 410.5` (`355.1` clean) | `4,619/2,530 -> 4,997/2,696` (`+6.5–8.2%`) |
+| `Qwen4-35B-A3B-FP8` (`q4x`) | `0.151` (`80.5%`, `−33%`) | `37.83 -> 22.24 GiB` (`1.70×`) | `43.9 / 75.8 / 126.2 / 202.2` | `87.1 / 136.9 / 226.1 / 324.3` (`307.4` clean) | `2,518/2,458/2,292 -> 2,901/2,770/2,576` (`+12–15%`) |
+| `NemoChonk-Nano-95B` (`m5`) | `0.117` (`88.3%`, `−20%`) | `54.31 -> 53.84 GiB` | `35.8 / 57.0 / 90.0 / 129.5` | `53.4 / 84.2 / 111.2 / 141.3` (`135.3` clean) | `1,940/1,883/1,689 -> 1,891/1,909/1,700` |
+| `Inkling-2-Mini` (`ink2`) | `0.051` (`89.8%`) | `19.25 -> 16.90 GiB` (`1.14×`) | — | — | — |
+
+On `MiniCPM5-15B-Q8_0` (shipped `temp=1.0, top_p=0.95`, `P=8, max_tokens=4096`), state-boundary `--int4` scored **`129/164 (78.7%)` HumanEval-164** (`129/133 = 97.0%` of finished, cuts `100 -> 31`, `452.8 tok/s` agg) and **`97/100 (97.0%)` GSM8K-100** (`445.6 tok/s` agg), vs shipped `Q8_0` `142/164 (86.6%)` (`326.0 tok/s`) and `96/100 (96.0%)` (`288.4 tok/s`). A MoE's routed experts: all `W4H32` or the build refused (`--int4`), or all source precision (`--int4-dense`) — never chosen by the budget, so a pack's bits never depend on the machine it loads on. CHANGELOG 0.34.0's Review Fixes.

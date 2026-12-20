@@ -127,6 +127,27 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
   const OpsScore rscore = g->router_logit_bias ? OPS_SCORE_SIGMOID_LOGIT_BIAS : OPS_SCORE_SIGMOID;
   const bool pre = pf && pf->active;
 
+  if (f->w4a4_experts)
+  {
+    const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
+    const uint32_t max_ent = w4a4_route_max_entries(nk, E, chunk);
+    const void *const *tab = f->exp_tab + (uint64_t)moe_slot * 3u * E;
+    uint32_t *picks_slot = f->picks_d && moe_slot < f->n_moe_slots ? f->picks_d + (uint64_t)moe_slot * E : NULL;
+    const W4a4Act x_act = {f->w4_q, f->w4_sx, lat, n};
+    const W4a4Act h_act = {f->w4_hq, f->w4_hsx, ffe, nk};
+    *sidx_out = f->sidx;
+    return ops_router_scored(logit, router_bias, E, K, g->routed_scale, rscore, n, f->idx, f->wtok, f->st) &&
+           w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->w4_gidx, f->sidx, f->wsel, NULL, NULL,
+                      f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, picks_slot, f->st) &&
+           w4a4_quant_x(rin, lat, n, lat, &x_act, f->st) &&
+           w4a4_group(f->w4_wptr, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, ffe, lat, &x_act, f->eg_u, ffe,
+                      f->st) &&
+           m5_clamped_relu2(f->eg_u, nk, ffe, g->clamp_scale, f->wsel, f->eg_u, NULL, f->st) &&
+           w4a4_quant_x(f->eg_u, ffe, nk, ffe, &h_act, f->st) &&
+           w4a4_group(f->w4_wptr + max_ent, f->w4_cnt, f->w4_xrow, NULL, max_ent, chunk, lat, ffe, &h_act, f->eg_y,
+                      lat, f->st);
+  }
+
   /* 2-part (no_gate) expert pointers: slot 0 (wg/ptr[0]) = exp_up, slot 1 (wu/ptr[1]) = exp_down */
   if (!read)
   {
@@ -247,7 +268,8 @@ bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, 
     return false;
   const uint32_t lut = m5_type(f, mt->lat_up);
   const bool up_mm = read && n <= f->x16_tokens && !(lat % MM_TILE) && m5_mm_known(lut) && mm_fits(lut, D, lat);
-  const bool fused_up = read && n <= f->x16_tokens && !(lat % MM_TILE) && mm_group_clamped_relu2_ok(mt->exp_up->type, ffe, lat);
+  const bool fused_up =
+      !f->w4a4_experts && read && n <= f->x16_tokens && !(lat % MM_TILE) && mm_group_clamped_relu2_ok(mt->exp_up->type, ffe, lat);
   const uint64_t sc_x16_b = (uint64_t)((n + MM_TILE - 1u) & ~(MM_TILE - 1u)) * D * 2u;
   const int32_t *sidx = f->sidx;
   bool ok = true;

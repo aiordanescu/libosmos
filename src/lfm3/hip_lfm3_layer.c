@@ -35,16 +35,19 @@ static bool conv(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint3
   const Lfm3Geometry *g = &f->w->geo;
   const Lfm3Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, ring = lfm3_conv_ring(g);
-  const bool u_x16 = read && n <= f->x16_rows && lfm3_mm_takes(f, L->out_proj, D, D);
+  const void *w_in = lfm3_w4a4(f, L->in_proj), *w_out = lfm3_w4a4(f, L->out_proj);
+  const bool u_x16 = !w_out && read && n <= f->x16_rows && lfm3_mm_takes(f, L->out_proj, D, D);
   const Q4xX16 side = {f->x16, f->overflow, D, 0};
   Lfm3ConvRun cr[LFM3_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
     cr[r] = (Lfm3ConvRun){f->bcx + (uint64_t)run[r].off * 3 * D, run[r].s->conv[l],
                           u_x16 ? NULL : f->u + (uint64_t)run[r].off * D, run[r].len, run[r].s->cur, run[r].off};
-  return lfm3_mat16(f, L->in_proj, 3 * D, D, f->xn, n, f->bcx, read, have16) &&
+  return (w_in ? w4a4_mat(w_in, 3 * D, D, &f->w4_d, n, f->bcx, 3 * D, f->st)
+               : lfm3_mat16(f, L->in_proj, 3 * D, D, f->xn, n, f->bcx, read, have16)) &&
          (u_x16 ? lfm3_shortconv_runs_x16(cr, runs, D, (uint32_t)g->conv_taps, lfm3_fv(f, L->conv), ring, &side, f->st)
                 : lfm3_shortconv_runs(cr, runs, D, (uint32_t)g->conv_taps, lfm3_fv(f, L->conv), ring, f->st)) &&
-         lfm3_mat16(f, L->out_proj, D, D, f->u, n, f->y, read, u_x16);
+         (w_out ? w4a4_quant_x(f->u, D, n, D, &f->w4_d, f->st) && w4a4_mat(w_out, D, D, &f->w4_d, n, f->y, D, f->st)
+                : lfm3_mat16(f, L->out_proj, D, D, f->u, n, f->y, read, u_x16));
 }
 
 static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32_t n, bool read, bool have16)
@@ -54,25 +57,60 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
   const uint32_t D = (uint32_t)g->n_embd, H = (uint32_t)g->n_heads, KV = (uint32_t)g->n_kv_heads;
   const uint32_t hd = (uint32_t)g->head_dim, q = H * hd, kv = KV * hd;
   const bool sliding = g->kind[l] == LFM3_SLIDING;
-  const bool joint = !read && f->j_attn[l];
+  const void *w_q = lfm3_w4a4(f, L->q), *w_k = lfm3_w4a4(f, L->k);
+  const void *w_v = lfm3_w4a4(f, L->v), *w_g = lfm3_w4a4(f, L->gate), *w_o = lfm3_w4a4(f, L->out);
+  const bool any_w4 = w_q || w_k || w_v || w_g;
+  const bool joint = !any_w4 && !read && f->j_attn[l];
   const bool joint1 = joint && n == 1;
   float *qf = joint1 ? f->jo : f->qf, *kf = joint1 ? f->jo + q : f->kf, *vf = joint1 ? f->jo + q + kv : f->vf;
   float *gt = joint1 ? f->jo + q + 2 * kv : f->g;
   const MvOut aout[4] = {{f->qf, q, q}, {f->kf, kv, kv}, {f->vf, kv, kv}, {f->g, H, H}};
   double t0 = f->prof.level >= 2 ? now_us() : 0.0;
-  const bool xn16 = !joint && (have16 || lfm3_x16_once(f, L->q, q, D, f->xn, n, read));
-  const bool batch4 = !joint && read && xn16 && n <= MM_BATCH_TOKENS && L->k->type == L->q->type &&
-                      L->v->type == L->q->type && L->gate->type == L->q->type && lfm3_mm_takes(f, L->q, q, D) &&
-                      lfm3_mm_takes(f, L->k, kv, D) && lfm3_mm_takes(f, L->v, kv, D) && lfm3_mm_takes(f, L->gate, H, D);
-  const MmPart ap[4] = {{lfm3_dev(f, L->q), q, f->x16, f->qf, q},
-                        {lfm3_dev(f, L->k), kv, f->x16, f->kf, kv},
-                        {lfm3_dev(f, L->v), kv, f->x16, f->vf, kv},
-                        {lfm3_dev(f, L->gate), H, f->x16, f->g, H}};
-  bool ok = joint1  ? mv_strided(L->q->type, f->j_attn[l], q + 2 * kv + H, D, f->xn, D, 1, f->jo, q + 2 * kv + H, f->st)
-            : joint ? mv_joint(L->q->type, f->j_attn[l], D, f->xn, D, n, aout, 4, f->st)
-            : batch4 ? mm_batch(L->q->type, D, ap, 4, n, f->st)
-                     : lfm3_mat2_16(f, L->q, q, f->qf, L->k, kv, f->kf, D, f->xn, n, read, xn16) &&
-                           lfm3_mat2_16(f, L->v, kv, f->vf, L->gate, H, f->g, D, f->xn, n, read, xn16);
+  bool ok = true;
+  if (any_w4)
+  {
+    W4a4Out outs[4];
+    uint32_t nw = 0;
+    if (w_q)
+      outs[nw++] = (W4a4Out){w_q, q, f->qf, q};
+    if (w_k)
+      outs[nw++] = (W4a4Out){w_k, kv, f->kf, kv};
+    if (w_v)
+      outs[nw++] = (W4a4Out){w_v, kv, f->vf, kv};
+    if (w_g)
+      outs[nw++] = (W4a4Out){w_g, H, f->g, H};
+    ok = w4a4_mat_multi(outs, nw, D, &f->w4_d, n, f->st);
+    if (ok && !w_q)
+      ok = lfm3_mat(f, L->q, q, D, f->xn, n, f->qf, read);
+    if (ok && !w_k && !w_v)
+      ok = lfm3_mat2_16(f, L->k, kv, f->kf, L->v, kv, f->vf, D, f->xn, n, read, false);
+    else
+    {
+      if (ok && !w_k)
+        ok = lfm3_mat(f, L->k, kv, D, f->xn, n, f->kf, read);
+      if (ok && !w_v)
+        ok = lfm3_mat(f, L->v, kv, D, f->xn, n, f->vf, read);
+    }
+    if (ok && !w_g)
+      ok = lfm3_mat(f, L->gate, H, D, f->xn, n, f->g, read);
+  }
+  else
+  {
+    const bool xn16 = !joint && (have16 || lfm3_x16_once(f, L->q, q, D, f->xn, n, read));
+    const bool batch4 = !joint && read && xn16 && n <= MM_BATCH_TOKENS && L->k->type == L->q->type &&
+                        L->v->type == L->q->type && L->gate->type == L->q->type && lfm3_mm_takes(f, L->q, q, D) &&
+                        lfm3_mm_takes(f, L->k, kv, D) && lfm3_mm_takes(f, L->v, kv, D) &&
+                        lfm3_mm_takes(f, L->gate, H, D);
+    const MmPart ap[4] = {{lfm3_dev(f, L->q), q, f->x16, f->qf, q},
+                          {lfm3_dev(f, L->k), kv, f->x16, f->kf, kv},
+                          {lfm3_dev(f, L->v), kv, f->x16, f->vf, kv},
+                          {lfm3_dev(f, L->gate), H, f->x16, f->g, H}};
+    ok = joint1   ? mv_strided(L->q->type, f->j_attn[l], q + 2 * kv + H, D, f->xn, D, 1, f->jo, q + 2 * kv + H, f->st)
+         : joint  ? mv_joint(L->q->type, f->j_attn[l], D, f->xn, D, n, aout, 4, f->st)
+         : batch4 ? mm_batch(L->q->type, D, ap, 4, n, f->st)
+                  : lfm3_mat2_16(f, L->q, q, f->qf, L->k, kv, f->kf, D, f->xn, n, read, xn16) &&
+                        lfm3_mat2_16(f, L->v, kv, f->vf, L->gate, H, f->g, D, f->xn, n, read, xn16);
+  }
   prof_mark(f, &f->prof.t_attn_qkv, &t0);
   const float *qn = lfm3_fv(f, L->q_norm), *kn = lfm3_fv(f, L->k_norm);
   /* Fused in-place Q/K RMS norm + RoPE + Q8_0 K/V cache write (-11 launches/step; skips k_out write unless LSA) */
@@ -144,7 +182,8 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
     }
   }
   prof_mark(f, &f->prof.t_attn_qk, &t0);
-  const bool att_x16 = read && n <= f->x16_rows && lfm3_mm_takes(f, L->out, D, q);
+  const bool out_w4 = w_o != NULL && f->w4_q.q != NULL;
+  const bool att_x16 = !out_w4 && read && n <= f->x16_rows && lfm3_mm_takes(f, L->out, D, q);
   AttnStep dsteps[LFM3_MAX_RUNS];
   uint32_t n_dense = 0;
   if (ok && f->lsa && g->kind[l] == LFM3_FULL && !read)
@@ -183,7 +222,8 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
   if (ok && n_dense)
     ok = attn_core_run_many(f->attn[sliding], dsteps, n_dense, f->st);
   prof_mark(f, &f->prof.t_attn_core, &t0);
-  ok = ok && lfm3_mat16(f, L->out, D, q, f->att, n, f->y, read, att_x16);
+  ok = ok && (out_w4 ? w4a4_quant_x(f->att, q, n, q, &f->w4_q, f->st) && w4a4_mat(w_o, D, q, &f->w4_q, n, f->y, D, f->st)
+                     : lfm3_mat16(f, L->out, D, q, f->att, n, f->y, read, att_x16));
   prof_mark(f, &f->prof.t_attn_out, &t0);
   return ok;
 }
@@ -198,18 +238,25 @@ bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32
   const float *next = !last ? lfm3_fv(f, f->w->layer[l + 1].attn_norm)
                             : (fuse_out ? lfm3_fv(f, f->w->out_norm) : NULL);
   float *next_xn = last && fuse_out ? f->xf : f->xn;
-  const bool joint = !read && f->j_ffn[l];
+  const void *wg = lfm3_w4a4(f, L->ffn_gate), *wu = lfm3_w4a4(f, L->ffn_up), *wd = lfm3_w4a4(f, L->ffn_down);
+  const bool ffn_any_w4 = wg || wu;
+  const bool ffn_all_w4 = wg && wu;
+  const bool joint = !ffn_any_w4 && !read && f->j_ffn[l];
   const bool joint1 = joint && n == 1;
   float *ga = joint1 ? f->jo : f->ga, *up = joint1 ? f->jo + ff : f->up;
   const MvOut fout[2] = {{f->ga, ff, ff}, {f->up, ff, ff}};
   const bool can_x16 = read && n <= f->x16_rows;
-  const bool ffn16 = can_x16 && lfm3_mm_takes(f, L->ffn_gate, ff, D) && lfm3_mm_takes(f, L->ffn_up, ff, D);
-  const bool dn16 = can_x16 && lfm3_mm_takes(f, L->ffn_down, D, ff);
-  const bool next16 = !last && next && can_x16 && lfm3_op_takes(f, l + 1, D);
+  const bool ffn16 = !ffn_any_w4 && can_x16 && lfm3_mm_takes(f, L->ffn_gate, ff, D) && lfm3_mm_takes(f, L->ffn_up, ff, D);
+  const bool dn16 = !wd && can_x16 && lfm3_mm_takes(f, L->ffn_down, D, ff);
+  bool next_all_w4 = false, next_any_w4 = false;
+  if (!last)
+    lfm3_op_w4a4(f, l + 1, &next_all_w4, &next_any_w4);
+  const bool next16 = !last && !next_any_w4 && next && can_x16 && lfm3_op_takes(f, l + 1, D);
   const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
-  const bool fused_ffn = !f->npu && read && ffn16 && dn16 && L->ffn_gate->type == L->ffn_up->type &&
-                         mm_swiglu_x16_ok(L->ffn_gate->type, ff, D) && n16 * ff * 2u <= (uint64_t)f->max_tokens * ff * F;
-  const bool fused_mv = !f->npu && !read && L->ffn_gate->type == L->ffn_up->type &&
+  const bool fused_ffn = !ffn_any_w4 && !wd && !f->npu && read && ffn16 && dn16 &&
+                         L->ffn_gate->type == L->ffn_up->type && mm_swiglu_x16_ok(L->ffn_gate->type, ff, D) &&
+                         n16 * ff * 2u <= (uint64_t)f->max_tokens * ff * F;
+  const bool fused_mv = !ffn_any_w4 && !wd && !f->npu && !read && L->ffn_gate->type == L->ffn_up->type &&
                         mv_gate_up_swiglu_ok(L->ffn_gate->type) &&
                         (L->ffn_gate->type != QTYPE_Q8_0 || n >= 5u);
   double t0 = f->prof.level >= 2 ? now_us() : 0.0;
@@ -219,12 +266,30 @@ bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32
     prof_mark(f, &f->prof.t_conv, &t0);
   else if (f->prof.level >= 2)
     t0 = now_us();
-  ok = ok && (ffn16 ? ops_rms_add_rms_x16(f->h, f->y, lfm3_fv(f, L->post_attn_norm), lfm3_fv(f, L->ffn_norm),
-                                          g->rms_eps, D, n, f->npu ? f->xn : NULL, f->x16, f->overflow, f->st)
-                    : ops_rms_add_rms(f->h, f->y, lfm3_fv(f, L->post_attn_norm), lfm3_fv(f, L->ffn_norm), g->rms_eps,
-                                      D, n, f->xn, f->st));
+  ok = ok && (ffn_any_w4 ? w4a4_post_add_pre(f->h, f->y, lfm3_fv(f, L->post_attn_norm), g->rms_eps,
+                                             lfm3_fv(f, L->ffn_norm), g->rms_eps, n, D, ffn_all_w4 ? NULL : f->xn,
+                                             &f->w4_d, NULL, NULL, NULL, 0, f->st)
+              : ffn16    ? ops_rms_add_rms_x16(f->h, f->y, lfm3_fv(f, L->post_attn_norm), lfm3_fv(f, L->ffn_norm),
+                                               g->rms_eps, D, n, f->npu ? f->xn : NULL, f->x16, f->overflow, f->st)
+                         : ops_rms_add_rms(f->h, f->y, lfm3_fv(f, L->post_attn_norm), lfm3_fv(f, L->ffn_norm),
+                                           g->rms_eps, D, n, f->xn, f->st));
   prof_mark(f, &f->prof.t_norm, &t0);
-  if (ok && fused_ffn)
+  if (ok && wg && wu && wd && f->w4_ff.q)
+  {
+    /* Fused W4A4 gate + up + SwiGLU directly into W4a4Act (zero F32 ga/up DRAM traffic, 0-ULP M=1..2048) */
+    ok = w4a4_gate_up_swiglu(wg, wu, ff, D, &f->w4_d, n, &f->w4_ff, f->st) &&
+         w4a4_mat(wd, D, ff, &f->w4_ff, n, f->y, D, f->st);
+  }
+  else if (ok && (wg || wu || wd))
+  {
+    ok = (wg ? w4a4_mat(wg, ff, D, &f->w4_d, n, ga, ff, f->st) : lfm3_mat(f, L->ffn_gate, ff, D, f->xn, n, ga, read)) &&
+         (wu ? w4a4_mat(wu, ff, D, &f->w4_d, n, up, ff, f->st) : lfm3_mat(f, L->ffn_up, ff, D, f->xn, n, up, read)) &&
+         (wd && f->w4_ff.q ? w4a4_swiglu_quant(ga, up, n, ff, NULL, &f->w4_ff, f->st) &&
+                                 w4a4_mat(wd, D, ff, &f->w4_ff, n, f->y, D, f->st)
+                           : ops_swiglu(ga, up, ff, INFINITY, NULL, n, ga, f->st) &&
+                                 lfm3_mat(f, L->ffn_down, D, ff, ga, n, f->y, read));
+  }
+  else if (ok && fused_ffn)
   {
     /* Fused gate + up + SwiGLU directly from f->x16 into disjoint f->ga (tiled f16), then ffn_down: 0 F32 ga/up traffic */
     ok = mm_tokens_swiglu_x16(L->ffn_gate->type, lfm3_dev(f, L->ffn_gate), lfm3_dev(f, L->ffn_up), ff, D, f->x16, n,
@@ -253,10 +318,13 @@ bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32
   prof_mark(f, &f->prof.t_ffn, &t0);
   float *tap_dst = f->df && f->tap_of[l] >= 0 ? f->taps + (uint64_t)f->tap_of[l] * D : NULL;
   const uint32_t tap_stride = tap_dst ? (uint32_t)((uint64_t)f->df->geo.n_taps * D) : 0u;
-  ok = ok && (next16 ? ops_rms_add_rms_x16_tap(f->h, f->y, lfm3_fv(f, L->post_ffn_norm), next, g->rms_eps, D, n, NULL,
-                                               f->x16, f->overflow, tap_dst, tap_stride, f->st)
-                     : ops_rms_add_rms_tap(f->h, f->y, lfm3_fv(f, L->post_ffn_norm), next, g->rms_eps, D, n, next_xn,
-                                           tap_dst, tap_stride, f->st));
+  ok = ok && (next_any_w4 ? w4a4_post_add_pre(f->h, f->y, lfm3_fv(f, L->post_ffn_norm), g->rms_eps, next, g->rms_eps, n,
+                                              D, next_all_w4 ? NULL : next_xn, &f->w4_d, NULL, NULL, tap_dst, tap_stride,
+                                              f->st)
+              : next16    ? ops_rms_add_rms_x16_tap(f->h, f->y, lfm3_fv(f, L->post_ffn_norm), next, g->rms_eps, D, n,
+                                                    NULL, f->x16, f->overflow, tap_dst, tap_stride, f->st)
+                          : ops_rms_add_rms_tap(f->h, f->y, lfm3_fv(f, L->post_ffn_norm), next, g->rms_eps, D, n,
+                                                next_xn, tap_dst, tap_stride, f->st));
   prof_mark(f, &f->prof.t_norm, &t0);
   *xn16 = next16;
   return ok;

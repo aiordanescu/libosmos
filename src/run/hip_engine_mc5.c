@@ -92,8 +92,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   const Mc5Options mo = {.max_tokens = osmos_step_tokens(o, MC5_STEP_TOKENS), .max_ctx = o->max_ctx,
                          .logit_rows = MC5_LOGIT_ROWS, .budget = o->budget, .ledger = ledger, .no_int8 = o->no_int8,
                          .kv_tokens = kv_tokens, .dspark = e->df,
-                         .dspark_q8 = true}; /* (its Q8_0 copy: 7.0 ms a draft against BF16's 11.1, acceptance the same:
-                                                test_mc5_dspark_gpu) */
+                         .dspark_q8 = true, .int4 = o->int4,
+                         .int4_dense = o->int4_dense}; /* (its Q8_0 copy: 7.0 ms a draft against BF16's 11.1,
+                                                                 acceptance the same: test_mc5_dspark_gpu) */
   if (!(e->f = mc5_forward_create(m->w, &mo, err)))
     return e_destroy(e), NULL;
   if (mc5_forward_whole(e->f) || !g->n_used)
@@ -176,13 +177,13 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 
 const OsmosFamily osmos_mc5 = {
     "minicpm5_moe",
-    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER, /* its options (engine_impl.h) */
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_INT4, /* its options (engine_impl.h) */
     0u,
     m_open,       m_close,     e_create,    e_destroy, e_identity, e_stats,
     e_step,       e_kept,      e_block,     s_create,  s_destroy,  s_reset, s_prompt, s_rollback,
     s_reach,      s_position,  s_state_bytes, s_save_to, s_load_from,
     s_seed,       s_draft_all,
-    true,         /* a prompt's read the matrix cores' math, a decode's the matvecs': two maths (mc5_step_read) */
+    true,         /* attn_dec16 (!read) vs attn_q4x (read) remain distinct attention paths under both baseline & --int4 */
     s_mark_bytes, s_mark_save, s_mark_load, /* a mark: the position alone */
     NULL,         e_whole,     e_round_tokens, e_kv_full, s_pages,
     s_seed_all,   s_draft_ready,

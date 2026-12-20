@@ -9,6 +9,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/quant.h"
 #include "osmos/gpu/upload.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/model/expert_units.h"
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
@@ -66,7 +67,8 @@ static bool not_resident(const GgufTensor *t, void *arg)
 bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
 {
   const Hy4Weights *w = f->w;
-  const uint32_t E = (uint32_t)w->geo.n_experts, D0 = (uint32_t)w->geo.n_dense, ML = (uint32_t)w->geo.n_layers - D0;
+  const uint32_t E = (uint32_t)w->geo.n_experts, K = (uint32_t)w->geo.n_used, D0 = (uint32_t)w->geo.n_dense,
+                 ML = (uint32_t)w->geo.n_layers - D0;
   if (!ML)
     return f->whole = true, true;
   ExpertTensors t[HY4_MAX_LAYERS];
@@ -75,14 +77,88 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
     const Hy4Layer *L = &w->layer[D0 + l];
     t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false, false};
   }
+  if (f->int4 && !f->int4_dense)
+  {
+    if (!experts_try_w4a4_tensors(w->model, t, ML, E, K, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, f->st,
+                                  &f->ex.w4, &f->exp_tab, NULL, &f->w4a4_experts, err))
+      return false;
+    if (f->w4a4_experts)
+    {
+      f->whole = true;
+      f->pinned_bytes = 0;
+      return true;
+    }
+  }
   const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, HY4_EXPERT_READERS, f->ledger, &f->bufs,
                           &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL, false};
   return experts_setup_tensors(&s, err);
 }
 
+static void mark_w4(const Gguf *m, bool *want, const GgufTensor *t)
+{
+  if (t && t >= m->tensors && t < m->tensors + m->n_tensors)
+    want[t - m->tensors] = true;
+}
+
+static bool repack_dense_w4a4(Hy4Forward *f, char *err)
+{
+  if (!f->int4)
+    return true;
+  const Hy4Weights *w = f->w;
+  const Hy4Geometry *g = &w->geo;
+  const Gguf *m = w->model;
+  bool *want = calloc(m->n_tensors ? m->n_tensors : 1, sizeof *want);
+  f->w4_m = calloc(m->n_tensors ? m->n_tensors : 1, 1);
+  if (!want || !f->w4_m)
+    return free(want), osmos_fail(err, "out of memory (W4A4 dense mask)");
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const Hy4Layer *L = &w->layer[l];
+    /* Keep state-boundary projections (MLA KV writer kv_a, post-attention out, and sparse indexer ix_k/ix_q_b)
+       in source precision; run q_a/q_b/gate and dense/MoE FFN in W4A4 */
+    mark_w4(m, want, L->q_a), mark_w4(m, want, L->gate), mark_w4(m, want, L->q_b);
+    if (l < g->n_dense)
+      mark_w4(m, want, L->ffn_gate), mark_w4(m, want, L->ffn_up), mark_w4(m, want, L->ffn_down);
+    else
+    {
+      mark_w4(m, want, L->routed_down), mark_w4(m, want, L->routed_up);
+      mark_w4(m, want, L->sh_gate), mark_w4(m, want, L->sh_up), mark_w4(m, want, L->sh_down);
+    }
+  }
+  bool ok = true;
+  for (size_t i = 0; ok && i < m->n_tensors; i++)
+  {
+    const GgufTensor *t = &m->tensors[i];
+    if (!want[i] || !f->dev[i] || t->n_dims != 2 || !w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+      continue;
+    void *src = f->dev[i], *dst = NULL;
+    const uint64_t packed = w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+    if (ledger_malloc(f->ledger, &dst, packed) != hipSuccess)
+    {
+      ok = gpu_fail_alloc(f->ledger, err, "GPU memory refused (W4A4 dense repack)");
+      break;
+    }
+    if (!w4a4_repack(t->type, src, (uint32_t)t->dims[1], (uint32_t)t->dims[0], dst, f->st) ||
+        !gpu_stream_drain(f->st))
+    {
+      (void)gpu_stream_drain(f->st);
+      ledger_free(f->ledger, dst);
+      ok = osmos_fail(err, "%s: W4A4 repack failed", t->name);
+      break;
+    }
+    ledger_free(f->ledger, src);
+    f->dev[i] = dst;
+    f->w4_m[i] = 1;
+    f->w4_dense_delta += (int64_t)packed - (int64_t)t->bytes;
+  }
+  free(want);
+  return ok;
+}
+
 bool hy4_upload(Hy4Forward *f, char *err)
 {
-  return gpu_upload_table(f->ledger, f->w->model, READ_PIECE, not_resident, f, &f->dev, err);
+  return gpu_upload_table(f->ledger, f->w->model, READ_PIECE, not_resident, f, &f->dev, err) &&
+         repack_dense_w4a4(f, err);
 }
 
 static bool joint_make(Hy4Forward *f, const GgufTensor *const *m, const uint32_t *rows, int k, Hy4Joint *j,
@@ -95,29 +171,31 @@ static bool joint_make(Hy4Forward *f, const GgufTensor *const *m, const uint32_t
   {
     if (!m[a] || done[a])
       continue;
-    const uint32_t type = m[a]->type;
+    const uint32_t type = hy4_mat_type(f, m[a]);
     uint32_t sum = 0;
     const GgufTensor *grp[HY4_JOINT_MAX];
     int count = 0;
     for (int b = a; b < k; b++)
-      if (m[b] && !done[b] && m[b]->type == type)
+      if (m[b] && !done[b] && hy4_mat_type(f, m[b]) == type)
         j->off[b] = j->total + sum, sum += rows[b], grp[count++] = m[b];
     const void *w = hy4_dev(f, m[a]);
-    if (count > 1 && !(w = gpu_joint_concat(&f->bufs, f->ledger, g, f->dev, f->in_joint, grp, count,
-                                            &f->joints[(*n_joints)++])))
+    if (type != HY4_TYPE_W4A4 && count > 1 &&
+        !(w = gpu_joint_concat(&f->bufs, f->ledger, g, f->dev, f->in_joint, grp, count, &f->joints[(*n_joints)++])))
       return false;
     uint32_t n_mem = 0;
     uint8_t mem[HY4_JOINT_MAX] = {0};
     uint32_t m_rows[HY4_JOINT_MAX] = {0};
+    const void *m_w[HY4_JOINT_MAX] = {NULL};
     for (int b = a; b < k; b++)
-      if (m[b] && !done[b] && m[b]->type == type)
+      if (m[b] && !done[b] && hy4_mat_type(f, m[b]) == type)
       {
-        mem[n_mem] = (uint8_t)b, m_rows[n_mem++] = rows[b];
+        mem[n_mem] = (uint8_t)b, m_rows[n_mem] = rows[b], m_w[n_mem++] = hy4_dev(f, m[b]);
         done[b] = true;
       }
-    j->run[j->n_runs] = (typeof(j->run[0])){type, sum, j->total, w, n_mem, {0}, {0}};
+    j->run[j->n_runs] = (typeof(j->run[0])){type, sum, j->total, w, n_mem, {0}, {0}, {NULL}};
     memcpy(j->run[j->n_runs].mem, mem, n_mem);
     memcpy(j->run[j->n_runs].m_rows, m_rows, n_mem * sizeof(uint32_t));
+    memcpy(j->run[j->n_runs].m_w, m_w, n_mem * sizeof(const void *));
     j->n_runs++;
     j->total += sum;
   }

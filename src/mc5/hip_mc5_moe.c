@@ -186,6 +186,27 @@ static bool read_experts(Mc5Forward *f, int l, uint32_t n, bool x16_ready, const
                        D, f->st);
 }
 
+static bool w4a4_routed_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sidx)
+{
+  const Mc5Geometry *g = &f->w->geo;
+  const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
+  const uint32_t D = (uint32_t)g->n_embd, ffe = (uint32_t)g->ff_exp;
+  const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
+  const uint32_t max_ent = w4a4_route_max_entries(nk, E, chunk);
+  const void *const *tab = f->exp_tab + (uint64_t)(l - g->n_dense) * 3 * E;
+  const W4a4Act x_act = {f->w4_q, f->w4_sx, D, n};
+  const W4a4Act h_act = {f->w4_hq, f->w4_hsx, ffe, nk};
+  *sidx = f->sidx;
+  return w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->gidx, f->sidx, f->wsel, NULL, NULL, f->cnt, f->xrow,
+                    (const void **)f->wptr, f->fault, NULL, f->st) &&
+         w4a4_quant_x(f->xn, D, n, D, &x_act, f->st) &&
+         w4a4_group_gate_up_swiglu((const void *const *)f->wptr, (const void *const *)f->wptr + max_ent, f->cnt,
+                                   f->xrow, f->gidx, max_ent, chunk, ffe, D, &x_act, INFINITY, f->wsel, &h_act,
+                                   f->st) &&
+         w4a4_group((const void *const *)f->wptr + 2 * (uint64_t)max_ent, f->cnt, f->xrow, NULL, max_ent, chunk, D, ffe,
+                    &h_act, f->eg_y, D, f->st);
+}
+
 bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next_w, float *next_xn, bool next_x16,
              float *tap_dst, uint32_t tap_stride, bool *post_done)
 {
@@ -196,10 +217,13 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
   const int32_t *sidx = f->sidx;
   double t = f->pf.on > 1 ? mc5_now() : 0;
   bool ready = !f->probe && n <= f->x16_rows && mc5_ffn_x16(f, l);
-  const bool sw_x16 = !f->probe && n <= f->x16_rows && mc5_mm_takes(L->sh_down, D, sh);
-  const bool sh_any_mm = mc5_mm_takes(L->sh_gate, sh, D) || mc5_mm_takes(L->sh_up, sh, D);
+  const bool sw_x16 = !f->probe && n <= f->x16_rows && mc5_mm_takes(f, L->sh_down, D, sh);
+  const bool sh_w4 = f->int4 && !f->probe && mc5_is_w4a4(f, L->sh_gate) && mc5_is_w4a4(f, L->sh_up) &&
+                     mc5_is_w4a4(f, L->sh_down);
+  const bool sh_any_mm = mc5_mm_takes(f, L->sh_gate, sh, D) || mc5_mm_takes(f, L->sh_up, sh, D);
   const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
-  const bool fused_sh = ready && sw_x16 && L->sh_gate->type == L->sh_up->type &&
+  const bool fused_sh = !sh_w4 && ready && sw_x16 && L->sh_gate->type == L->sh_up->type &&
+                        !mc5_is_w4a4(f, L->sh_gate) && !mc5_is_w4a4(f, L->sh_up) &&
                         mm_swiglu_x16_ok(L->sh_gate->type, sh, D) && n16 * sh * 2u <= (uint64_t)f->max_tokens * sh * F;
   const bool fuse_post = D <= OPS_RMS_ADD_MAX_DIM && K <= OPS_MAX_TOPK;
   if (post_done)
@@ -207,20 +231,24 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
   /* on decode (no probe/part-profiling): run the shared expert on s2 beside the router and routed experts - same
      kernels, same read-only xn, disjoint buffers (x16/ga_sh/up_sh/act_sh/sh vs router F32 & q8 xq/xqd), bit-exact
      with st (including mixed-type shared experts via mc5_mat_pair_on) */
-  const bool side = !read && !f->probe && f->pf.on < 2;
+  const bool side = !read && !f->probe && f->pf.on < 2 && (!f->int4 || n <= MC5_W4_SIDE_TOKENS);
   if (side)
   {
-    const bool fused_router = f->whole;
+    const bool fused_router = f->whole && !f->w4a4_experts;
     bool sh_ready = ready;
+    const W4a4Act sh_in = {f->w4_sq, f->w4_ssx, D, n}, sh_mid = {f->w4_shq, f->w4_shsx, sh, n};
     const bool ok =
         hipEventRecord(f->e_sh_in, (hipStream_t)f->st) == hipSuccess &&
         hipStreamWaitEvent((hipStream_t)f->s2, f->e_sh_in, 0) == hipSuccess &&
-        (fused_sh
+        (sh_w4 ? (w4a4_quant_x(f->xn, D, n, D, &sh_in, f->s2) &&
+                  w4a4_gate_up_swiglu(mc5_dev(f, L->sh_gate), mc5_dev(f, L->sh_up), sh, D, &sh_in, n, &sh_mid, f->s2) &&
+                  w4a4_mat(mc5_dev(f, L->sh_down), D, sh, &sh_mid, n, f->sh, D, f->s2))
+         : fused_sh
              ? (mm_tokens_swiglu_x16(L->sh_gate->type, mc5_dev(f, L->sh_gate), mc5_dev(f, L->sh_up), sh, D, f->x16, n,
                                      INFINITY, f->ga_sh, f->overflow, f->s2) &&
                 mm_tokens_x16(L->sh_down->type, mc5_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh, f->ga_sh, n,
                               f->s2))
-             : ((sh_any_mm
+             : ((sh_any_mm || mc5_is_w4a4(f, L->sh_gate) || mc5_is_w4a4(f, L->sh_up)
                      ? mc5_mat_pair_on(f, L->sh_gate, sh, f->ga_sh, L->sh_up, sh, f->up_sh, f->xn, D, n, &sh_ready,
                                        f->s2)
                      : mc5_joint_on(&f->j_ffn[l], D, f->xn, n, (float *const[]){f->ga_sh, f->up_sh}, f->s2)) &&
@@ -229,13 +257,14 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
                 (sw_x16
                      ? mm_tokens_x16(L->sh_down->type, mc5_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh,
                                      f->x16, n, f->s2)
-                     : mv_strided(L->sh_down->type, mc5_dev(f, L->sh_down), D, sh, f->act_sh, sh, n, f->sh, D,
-                                  f->s2)))) &&
+                 : mc5_is_w4a4(f, L->sh_down)
+                     ? mc5_mat_ready_on(f, L->sh_down, D, sh, f->act_sh, n, f->sh, false, f->s2)
+                     : mv_strided(L->sh_down->type, mc5_dev(f, L->sh_down), D, sh, f->act_sh, sh, n, f->sh, D, f->s2)))) &&
         hipEventRecord(f->e_sh_out, (hipStream_t)f->s2) == hipSuccess &&
         mv_strided(L->router->type, mc5_dev(f, L->router), E, D, f->xn, D, n, f->logit_r, E, f->st) &&
         (fused_router || ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale,
                                            OPS_SCORE_SIGMOID, n, f->idx, f->wtok, f->st)) &&
-        decode_experts(f, l, n, &sidx, fused_router) &&
+        (f->w4a4_experts ? w4a4_routed_experts(f, l, n, &sidx) : decode_experts(f, l, n, &sidx, fused_router)) &&
         hipStreamWaitEvent((hipStream_t)f->st, f->e_sh_out, 0) == hipSuccess &&
         (fuse_post ? ops_gather_sum_add_rms_x16(f->h, f->eg_y, sidx, K, n, D, f->sh,
                                                 next_w ? mc5_fv(f, next_w) : NULL, g->rms_eps, next_xn,
@@ -245,14 +274,20 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
     return ok;
   }
   /* the router F32 on the matvec in both maths (its sigmoid's picks: f16's rounding would move near-ties) */
+  const W4a4Act sh_in = {f->w4_q, f->w4_sx, D, n}, sh_mid = {f->w4_hq, f->w4_hsx, sh, n};
   return mc5_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
          mv_strided(L->router->type, mc5_dev(f, L->router), E, D, f->xn, D, n, f->logit_r, E, f->st) &&
          ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n, f->idx,
                            f->wtok, f->st) &&
          mc5_part(f, 5, &t) &&
-         (read ? read_experts(f, l, n, ready, &sidx) : decode_experts(f, l, n, &sidx, false)) &&
+         (f->w4a4_experts ? w4a4_routed_experts(f, l, n, &sidx)
+          : read          ? read_experts(f, l, n, ready, &sidx)
+                          : decode_experts(f, l, n, &sidx, false)) &&
          mc5_part(f, 6, &t) &&
-         (fused_sh
+         (sh_w4 ? (w4a4_quant_x(f->xn, D, n, D, &sh_in, f->st) &&
+                   w4a4_gate_up_swiglu(mc5_dev(f, L->sh_gate), mc5_dev(f, L->sh_up), sh, D, &sh_in, n, &sh_mid, f->st) &&
+                   w4a4_mat(mc5_dev(f, L->sh_down), D, sh, &sh_mid, n, f->sh, D, f->st))
+          : fused_sh
               ? (mm_tokens_swiglu_x16(L->sh_gate->type, mc5_dev(f, L->sh_gate), mc5_dev(f, L->sh_up), sh, D, f->x16, n,
                                       INFINITY, f->ga_sh, f->overflow, f->st) &&
                  mm_tokens_x16(L->sh_down->type, mc5_dev(f, L->sh_down), D, f->sh, D, NULL, 0, NULL, 0, sh, f->ga_sh, n,

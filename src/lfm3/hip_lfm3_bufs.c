@@ -49,7 +49,7 @@ AttnCoreDesc lfm3_attn_desc(const Lfm3Forward *f, bool sliding)
       .gate = ATTN_GATE_HEAD,
       .block = ATTN_BLOCK_HEADS,
       .unit = 128,
-      .apart = true,
+      .apart = !f->int4 || f->lsa,
       .max_tokens = f->max_tokens,
       .max_keys = sliding && f->ring > f->max_ctx ? f->ring : f->max_ctx,
       .page_size = sliding ? 0 : KV_PAGE_TOKENS,
@@ -97,7 +97,18 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
   const uint64_t q = (uint64_t)g->n_heads * (uint64_t)g->head_dim;
   const uint64_t kv = (uint64_t)g->n_kv_heads * (uint64_t)g->head_dim;
 
-  /* x16 row slab capped at LFM3_X16_ROWS_MAX (MM_X16_ROWS_MAX = 2048); covers drafter width when present */
+  /* x16 row slab capped at LFM3_X16_ROWS_MAX; skip when every layer matrix is repacked into W4A4 and no drafter */
+  bool need_x16 = !f->int4 || df_gw != NULL;
+  for (int l = 0; !need_x16 && l < g->n_layers; l++)
+  {
+    const Lfm3Layer *L = &f->w->layer[l];
+    if ((g->kind[l] == LFM3_CONV && (!lfm3_w4a4(f, L->in_proj) || !lfm3_w4a4(f, L->out_proj))) ||
+        (g->kind[l] != LFM3_CONV &&
+         (!lfm3_w4a4(f, L->q) || !lfm3_w4a4(f, L->k) || !lfm3_w4a4(f, L->v) || !lfm3_w4a4(f, L->gate) ||
+          !lfm3_w4a4(f, L->out))) ||
+        !lfm3_w4a4(f, L->ffn_gate) || !lfm3_w4a4(f, L->ffn_up) || !lfm3_w4a4(f, L->ffn_down))
+      need_x16 = true;
+  }
   uint64_t wide = max_u64(max_u64(ff, 3 * D), q);
   uint64_t df_b16 = 0;
   if (df_gw)
@@ -108,7 +119,7 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
     df_b16 = ((uint64_t)df_gw->block + MM_TILE - 1u) / MM_TILE * MM_TILE;
   }
   const uint64_t n16 = (n + MM_TILE - 1u) / MM_TILE * MM_TILE;
-  uint64_t x16_rows = max_u64(n16, df_b16);
+  uint64_t x16_rows = need_x16 ? max_u64(n16, df_b16) : 0;
   if (x16_rows > LFM3_X16_ROWS_MAX)
     x16_rows = LFM3_X16_ROWS_MAX;
   f->x16_rows = (uint32_t)x16_rows;
@@ -117,12 +128,17 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
   const uint64_t sc0 = attn_core_scratch(&ad[0]), sc1 = attn_core_scratch(&ad[1]);
   f->fa_scratch_bytes = max_u64(sc0, sc1);
 
+  const bool need_w4_q = f->int4 && !(q % W4A4_GROUP);
+  const bool need_w4_ff = f->int4 && !(ff % W4A4_GROUP);
+
   /* 1. Persistent step buffers (live across sublayers or after step).
         When NPU is enabled, ga/up are dedicated hipMalloc slabs for XRT registration; otherwise phase-aliased. */
   const uint64_t n_ga = has_npu ? (n + NPU_DENSE_TOKENS - 1) / NPU_DENSE_TOKENS * NPU_DENSE_TOKENS : 0;
   const GpuWant persist[] = {
       {&f->h, n * D * F},
       {&f->xn, n * D * F},
+      {&f->w4_d.q, f->int4 ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)D) : 0},
+      {&f->w4_d.sx, f->int4 ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)D) : 0},
       {&f->x16, x16_rows * wide * 2},
       {&f->logits, lr * V * F},
       {&f->ids, lr * 4},
@@ -132,6 +148,7 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
       (has_npu && (!lfm3_alloc(&f->bufs, &f->ga, n_ga * ff * F) || !lfm3_alloc(&f->bufs, &f->up, n_ga * ff * F))) ||
       !lfm3_pinned(&f->bufs, &f->pin_ids, lr * 4))
     return gpu_fail_alloc(f->ledger, err, "GPU memory refused (a step's persistent buffers)");
+  f->w4_d.cols = (uint32_t)D, f->w4_d.cap_rows = (uint32_t)n;
 
   /* 2. Coherent mapped controls: tok & overflow (zero H2D/D2H SDMA copies per step) */
   if (!lfm3_mapped(&f->bufs, &f->pin_tok, &f->tok, n * 4) ||
@@ -168,6 +185,8 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
       {(void **)&f->vf, n * kv * F},
       {(void **)&f->g, n * (uint64_t)g->n_heads * F},
       {(void **)&f->att, n * q * F},
+      {(void **)&f->w4_q.q, need_w4_q ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)q) : 0},
+      {(void **)&f->w4_q.sx, need_w4_q ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)q) : 0},
       {(void **)&f->fa_scratch, f->fa_scratch_bytes},
       {(void **)&f->iqb, f->lsa_sparse_bufs ? n * LSA_DIM * F : 0},
       {(void **)&f->lists, f->lsa_sparse_bufs ? n * LSA_READ_MAX * 4 : 0},
@@ -175,8 +194,10 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
       {(void **)&f->lsa_sc, lsa_sc_b},
   };
   const GpuArenaSlice s_ffn[] = {
-      {(void **)&f->ga, has_npu ? 0 : n * ff * F},
-      {(void **)&f->up, has_npu ? 0 : n * ff * F},
+      {(void **)&f->w4_ff.q, need_w4_ff ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)ff) : 0},
+      {(void **)&f->w4_ff.sx, need_w4_ff ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)ff) : 0},
+      {(void **)&f->ga, (has_npu || f->all_ffn_w4a4) ? 0 : n * ff * F},
+      {(void **)&f->up, (has_npu || f->all_ffn_w4a4) ? 0 : n * ff * F},
   };
   const GpuArenaSlice s_head[] = {
       {(void **)&f->hk, lr * D * F},
@@ -201,6 +222,8 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
   if (!has_npu)
     gpu_arena_carve(f->scratch, b_base, s_ffn, sizeof s_ffn / sizeof *s_ffn);
   gpu_arena_carve(f->scratch, b_base, s_head, sizeof s_head / sizeof *s_head);
+  f->w4_q.cols = (uint32_t)q, f->w4_q.cap_rows = (uint32_t)n;
+  f->w4_ff.cols = (uint32_t)ff, f->w4_ff.cap_rows = (uint32_t)n;
 
   for (int s = 0; s < 2; s++)
     if (!(f->attn[s] = attn_core_create(&ad[s], f->fa_scratch, f->fa_scratch_bytes, err)))

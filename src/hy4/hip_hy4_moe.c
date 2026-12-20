@@ -67,6 +67,36 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
   const Hy4Layer *L = &f->w->layer[l];
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   const uint32_t lat = (uint32_t)g->latent, ffe = (uint32_t)g->ff_exp;
+  if (f->w4a4_experts)
+  {
+    const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
+    const uint32_t max_ent = w4a4_route_max_entries(nk, E, chunk);
+    const void *const *tab = f->exp_tab + (uint64_t)(l - g->n_dense) * 3 * E;
+    const W4a4Act x_act = {f->w4_x_q, f->w4_x_sx, lat, f->max_tokens};
+    const W4a4Act h_act = {f->w4_q, f->w4_sx, ffe, f->max_tokens * K};
+    double t = f->pf.on > 1 ? hy4_now() : 0;
+    *sidx_out = f->sidx;
+    if (!w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->w4_gidx, f->sidx, f->wsel, NULL, NULL,
+                    f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, NULL, f->st) ||
+        !hy4_part_done(f, 17, &t) || !w4a4_quant_x(rin, lat, n, lat, &x_act, f->st))
+      return false;
+    const bool gu_ok =
+        f->probe ? (w4a4_group(f->w4_wptr, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, ffe, lat, &x_act,
+                               f->eg_g, ffe, f->st) &&
+                    hy4_part_done(f, 18, &t) &&
+                    w4a4_group(f->w4_wptr + max_ent, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, ffe, lat,
+                               &x_act, f->eg_u, ffe, f->st) &&
+                    hy4_part_done(f, 19, &t) && seen_experts(f, l, nk, f->wsel, f->sidx) &&
+                    ops_swiglu(f->eg_g, f->eg_u, ffe, g->clamp[l], f->wsel, nk, f->eg_h, f->st) &&
+                    w4a4_quant_x(f->eg_h, ffe, nk, ffe, &h_act, f->st))
+                 : (w4a4_group_gate_up_swiglu(f->w4_wptr, f->w4_wptr + max_ent, f->w4_cnt, f->w4_xrow, f->w4_gidx,
+                                              max_ent, chunk, ffe, lat, &x_act, g->clamp[l], f->wsel, &h_act, f->st) &&
+                    hy4_part_done(f, 18, &t));
+    return gu_ok &&
+           w4a4_group(f->w4_wptr + 2 * (uint64_t)max_ent, f->w4_cnt, f->w4_xrow, NULL, max_ent, chunk, lat, ffe,
+                      &h_act, f->eg_y, lat, f->st) &&
+           hy4_part_done(f, 20, &t);
+  }
   if (!read)
   {
     const bool use_q8 = f->q8 && q8_enabled() && !(lat % 32) && !(ffe % 32) && q8_takes(L->exp_gate->type) &&
@@ -190,11 +220,12 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
                                     hy4_mat_pair(f, L->routed_down, lat, rin, NULL, 0, NULL, f->xn, D, n, read, &on_xn) &&
                                     hy4_mat_pair(f, L->sh_gate, sh, ga, L->sh_up, sh, up, f->xn, D, n, read, &on_xn);
   const int32_t *sidx = f->sidx;
-  const bool fused_route = !read && f->whole && !f->probe;
-  const bool rup_mm = read && n <= f->x16_tokens && !(lat % MM_TILE) && mm_known(L->routed_up->type) &&
-                      mm_fits(L->routed_up->type, D, lat);
-  const bool sh_mm = read && n <= f->x16_tokens && !(sh % MM_TILE) && mm_known(L->sh_down->type) &&
-                     mm_fits(L->sh_down->type, D, sh);
+  const bool fused_route = !read && f->whole && !f->probe && !f->w4a4_experts;
+  const uint32_t rup_ty = hy4_mat_type(f, L->routed_up), sh_ty = hy4_mat_type(f, L->sh_down);
+  const bool rup_mm = read && n <= f->x16_tokens && !(lat % MM_TILE) && mm_known(rup_ty) &&
+                      mm_fits(rup_ty, D, lat);
+  const bool sh_mm = read && n <= f->x16_tokens && !(sh % MM_TILE) && mm_known(sh_ty) &&
+                     mm_fits(sh_ty, D, sh);
   return on_x && hy4_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
          hy4_seen(f, "rin", l, rin, (uint64_t)n * lat, false) && hy4_part_done(f, 15, &t) &&
          (fused_route || ops_router_scored(logit, hy4_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID,

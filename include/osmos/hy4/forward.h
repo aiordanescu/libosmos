@@ -41,6 +41,9 @@ typedef struct Hy4Options
   bool dfly_q8;     /* its matrices and the drafts' head Q8_0 (ggml's rounding of the BF16): half the reads */
   bool no_int8;     /* the routed experts' int8 decode off (OsmosOptions' no_int8: a pack's "int8": false) - their f16 / F32 path at
                             every step */
+  bool int4;        /* opt-in W4A4 (--int4): RHT32 + gs=32 symmetric signed INT4 resident dense & routed experts */
+  bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
+                     W4H32 or the build refused - the maths never depend on the budget */
   uint32_t kv_tokens; /* shared sparse-layer KV+groups pool capacity in tokens (0: max_ctx) */
 } Hy4Options;
 

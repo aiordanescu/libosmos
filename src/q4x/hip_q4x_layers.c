@@ -10,6 +10,8 @@
 #define TY(t) q4x_type(f, (t))
 bool q4x_mm_takes(const Q4xForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, uint32_t xs, uint32_t ys)
 {
+  if (q4x_is_w4a4(f, t))
+    return false;
   const bool ok_t = mm_known(TY(t)) || (f->bf16_mm && TY(t) == QTYPE_BF16);
   return ok_t && mm_fits(TY(t), rows, cols) && xs >= cols && ys >= rows;
 }
@@ -47,13 +49,28 @@ bool q4x_embed_rows(const Q4xForward *f, const int32_t *tok, uint32_t n, float *
 static const void *dev_at(const Q4xForward *f, const GgufTensor *t, uint64_t row0)
 {
   const uint8_t *p = q4x_dev(f, t);
-  return row0 ? p + row0 * (t->bytes / t->dims[1]) : p;
+  if (!row0)
+    return p;
+  if (q4x_is_w4a4(f, t))
+    return p + (row0 / W4A4_TILE_ROWS) * ((uint64_t)t->dims[0] / W4A4_GROUP) * W4A4_SUBTILE_BYTES;
+  return p + row0 * (t->bytes / t->dims[1]);
+}
+
+static W4a4Act w4_act_for(const Q4xForward *f, uint32_t cols, uint32_t n)
+{
+  const bool on_s2 = f->st && f->st == f->s2;
+  return on_s2 ? (W4a4Act){f->b.w4_sq, f->b.w4_ssx, cols, n} : (W4a4Act){f->b.w4_q, f->b.w4_sx, cols, n};
 }
 
 static bool mat_at(Q4xForward *f, const GgufTensor *t, uint64_t row0, uint32_t rows, uint32_t cols, const float *x,
                    uint32_t xs, uint32_t n, float *y, uint32_t ys, bool ready)
 {
   const void *w = dev_at(f, t, row0);
+  if (q4x_is_w4a4(f, t))
+  {
+    const W4a4Act act = w4_act_for(f, cols, n);
+    return w4a4_quant_x(x, xs, n, cols, &act, f->st) && w4a4_mat(w, rows, cols, &act, n, y, ys, f->st);
+  }
   if (!q4x_mm_takes(f, t, rows, cols, xs, ys))
     return mv_strided(TY(t), w, rows, cols, x, xs, n, y, ys, f->st);
   return mm_tokens(TY(t), w, rows, y, ys, NULL, 0, NULL, 0, cols, x, xs, n, f->b.x16, f->b.overflow, ready, f->st);
@@ -63,6 +80,15 @@ static bool mat2_at(Q4xForward *f, const GgufTensor *t0, uint64_t row0, uint32_t
                     const GgufTensor *t1, uint64_t row1, uint32_t rows1, float *y1, uint32_t ys1, uint32_t cols,
                     const float *x, uint32_t xs, uint32_t n, bool ready)
 {
+  if (q4x_is_w4a4(f, t0) && q4x_is_w4a4(f, t1))
+  {
+    const W4a4Act act = w4_act_for(f, cols, n);
+    const W4a4Out outs[2] = {
+        {dev_at(f, t0, row0), rows0, y0, ys0},
+        {dev_at(f, t1, row1), rows1, y1, ys1},
+    };
+    return w4a4_quant_x(x, xs, n, cols, &act, f->st) && w4a4_mat_multi(outs, 2, cols, &act, n, f->st);
+  }
   const bool mm0 = q4x_mm_takes(f, t0, rows0, cols, xs, ys0), mm1 = q4x_mm_takes(f, t1, rows1, cols, xs, ys1);
   if (!mm0 && !mm1 && t0 == t1 && ys0 >= rows0 && ys1 >= rows1 && (row0 + rows0 == row1 || row1 + rows1 == row0))
   {
@@ -100,6 +126,20 @@ bool q4x_mat_n(Q4xForward *f, const GgufTensor *const *t, const uint32_t *rows, 
     return q4x_mat(f, t[0], rows[0], cols, x, xs, n, y[0], ys[0], ready);
   if (k == 2)
     return q4x_mat2(f, t[0], rows[0], y[0], ys[0], t[1], rows[1], y[1], ys[1], cols, x, xs, n, ready);
+  if (f->int4 && k <= W4A4_JOINT_MAX)
+  {
+    bool all_w4 = true;
+    for (uint32_t i = 0; all_w4 && i < k; i++)
+      all_w4 = q4x_is_w4a4(f, t[i]);
+    if (all_w4)
+    {
+      const W4a4Act act = w4_act_for(f, cols, n);
+      W4a4Out outs[W4A4_JOINT_MAX];
+      for (uint32_t i = 0; i < k; i++)
+        outs[i] = (W4a4Out){q4x_dev(f, t[i]), rows[i], y[i], ys[i]};
+      return w4a4_quant_x(x, xs, n, cols, &act, f->st) && w4a4_mat_multi(outs, k, cols, &act, n, f->st);
+    }
+  }
   const uint32_t type = TY(t[0]);
   bool all_mm = k <= MM_BATCH_MAX && n <= MM_MAX_TOKENS && q4x_mm_takes(f, t[0], rows[0], cols, xs, ys[0]);
   for (uint32_t i = 1; all_mm && i < k; i++)

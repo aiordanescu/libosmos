@@ -47,6 +47,7 @@ void experts_destroy(Experts *e)
     return;
   membrane_destroy(e->mem); /* its readers stopped, then its memory */
   host_slots_destroy(e->stream), host_slots_destroy(e->slots);
+  w4a4_experts_destroy(&e->w4);
   memset(e, 0, sizeof *e);
 }
 

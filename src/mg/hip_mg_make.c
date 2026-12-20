@@ -24,7 +24,7 @@ static uint64_t compute_identity(const MgForward *f)
       (uint64_t)g->n_layers, (uint64_t)g->n_embd,   (uint64_t)g->n_vocab,    (uint64_t)g->n_ff,
       (uint64_t)g->native_ctx,(uint64_t)g->n_heads, (uint64_t)g->n_kv_heads, (uint64_t)g->head_dim,
       (uint64_t)g->rope_dim, (uint64_t)g->window,   (uint64_t)g->n_swa,      (uint64_t)g->n_global,
-      (uint64_t)f->kv_type,  (uint64_t)(f->w4a8 ? 1u : 0u),
+      (uint64_t)f->kv_type,  (uint64_t)(f->int4 ? (f->w4a8 ? 3u : 2u) : f->w4a8 ? 1u : 0u),
   };
   uint64_t h = fnv(fields, sizeof fields, FNV_SEED);
   uint32_t fb[5];
@@ -65,12 +65,69 @@ static bool try_repack_one(MgForward *f, const GgufTensor *t, uint32_t rows, uin
   return true;
 }
 
-static bool repack_weights(MgForward *f, bool no_w4a8, char *err)
+static bool try_repack_w4a4_one(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, bool *repacked,
+                                char *err)
+{
+  *repacked = false;
+  if (!t || !w4a4_takes(t->type, rows, cols))
+    return true;
+  const size_t idx = (size_t)(t - f->w->model->tensors);
+  if (!f->dev[idx])
+    return true;
+  if (!mg_alloc(&f->bufs, &f->w4a4[idx], w4a4_mat_bytes(rows, cols)))
+    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (W4A4 repack)");
+  if (!w4a4_repack(t->type, f->dev[idx], rows, cols, f->w4a4[idx], f->st) || !gpu_stream_drain(f->st))
+    return osmos_fail(err, "mg: W4A4 repack failed on %s", t->name);
+  ledger_free(f->ledger, f->dev[idx]);
+  f->dev[idx] = NULL;
+  f->in_fq4[idx] = true;
+  *repacked = true;
+  return true;
+}
+
+static bool repack_weights(MgForward *f, bool want_int4, bool no_w4a8, char *err)
 {
   const MgGeometry *g = &f->w->geo;
   const size_t nt = f->w->model->n_tensors ? f->w->model->n_tensors : 1;
-  if (!(f->fq4 = calloc(nt, sizeof *f->fq4)) || !(f->in_fq4 = calloc(nt, sizeof *f->in_fq4)))
-    return osmos_fail(err, "out of memory (FQ4 table)");
+  if (!(f->fq4 = calloc(nt, sizeof *f->fq4)) || !(f->w4a4 = calloc(nt, sizeof *f->w4a4)) ||
+      !(f->in_fq4 = calloc(nt, sizeof *f->in_fq4)))
+    return osmos_fail(err, "out of memory (repack table)");
+  if (want_int4)
+  {
+    const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
+    const uint32_t qdim = (uint32_t)(g->n_heads * g->head_dim);
+    bool any_w4 = false, all_ffn = g->n_layers > 0, ok = true;
+    for (int l = 0; ok && l < g->n_layers; l++)
+    {
+      const MgLayer *L = &f->w->layer[l];
+      /* Keep state-boundary projections (KV writers k/v and post-attention out) out of W4A4 so they keep source
+         precision (or lossless FQ4 W4A8 below when uniform Q4_K) */
+      const struct
+      {
+        const GgufTensor *t;
+        uint32_t r, c;
+        bool is_ffn;
+      } mats[] = {
+          {L->q, qdim, D, false},        {L->gate, qdim, D, false},     {L->ffn_gate, ff, D, true},
+          {L->ffn_up, ff, D, true},      {L->ffn_down, D, ff, true},
+      };
+      for (size_t i = 0; ok && i < sizeof mats / sizeof *mats; i++)
+      {
+        bool rep = false;
+        ok = try_repack_w4a4_one(f, mats[i].t, mats[i].r, mats[i].c, &rep, err);
+        if (rep)
+          any_w4 = true;
+        else if (mats[i].is_ffn)
+          all_ffn = false;
+      }
+    }
+    if (!ok)
+      return false;
+    /* Keep output (lm_head) and embed high-precision under --int4; fall through so skipped uniform-Q4_K tensors
+       (k/v/out/output) repack to lossless FQ4 (W4A8) rather than raw W4A16 */
+    f->int4 = any_w4;
+    f->all_ffn_w4a4 = all_ffn;
+  }
   if (no_w4a8)
   {
     f->w4a8 = false, f->all_ffn_fq4 = false;
@@ -128,7 +185,8 @@ static void print_profile(const MgForward *f)
 {
   if (f->pf.on <= 0 || (!f->pf.dec_steps && !f->pf.read_steps))
     return;
-  fprintf(stderr, "mg profile (MG_PROFILE=%d, w4a8=%d, kv=%d):\n", f->pf.on, f->w4a8 ? 1 : 0, (int)f->kv_type);
+  fprintf(stderr, "mg profile (MG_PROFILE=%d, int4=%d, w4a8=%d, kv=%d):\n", f->pf.on, f->int4 ? 1 : 0,
+          f->w4a8 ? 1 : 0, (int)f->kv_type);
   if (f->pf.dec_steps)
     fprintf(stderr, "  decode steps: %llu, avg %.3f ms\n", (unsigned long long)f->pf.dec_steps,
             1e3 * f->pf.dec_wall_s / (double)f->pf.dec_steps);
@@ -172,7 +230,7 @@ void mg_forward_destroy(MgForward *f)
     gpu_free_table(f->ledger, f->w->model, f->dev, f->in_fq4);
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
-  free(f->fq4), free(f->in_fq4), free(f->df_in_joint), free(f->slot);
+  free(f->fq4), free(f->w4a4), free(f->in_fq4), free(f->df_in_joint), free(f->slot);
   free(f);
 }
 
@@ -181,6 +239,8 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   osmos_clear(err);
   if (!w || !o || !o->max_tokens || !o->max_ctx || o->max_tokens > o->max_ctx)
     return osmos_fail(err, "mg: no weights or options, or max_tokens past max_ctx"), NULL;
+  if (o->int4 && o->no_w4a8)
+    return osmos_fail(err, "mg: both int4 and no_w4a8 given"), NULL;
   if (o->kv_type != MG_KV_Q4_1 && o->kv_type != MG_KV_Q8_0 && o->kv_type != MG_KV_F16)
     return osmos_fail(err, "mg: unknown kv_type"), NULL;
   const MgGeometry *g = &w->geo;
@@ -214,7 +274,7 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "mg: stream not created"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "mg: wait event not created"));
   ok = ok && gpu_upload_table(f->ledger, w->model, MG_READ_PIECE, NULL, NULL, &f->dev, err);
-  ok = ok && repack_weights(f, o->no_w4a8, err);
+  ok = ok && repack_weights(f, o->int4, o->no_w4a8, err);
   ok = ok && mg_kv_make(f, o->kv_tokens, o->kv_bytes, err);
   ok = ok && mg_bufs_make(f, o->dflash ? &df_gw : NULL, df_scratch, err);
   ok = ok && mg_df_make(f, o->dflash, &df_gw, err);
@@ -235,4 +295,5 @@ uint32_t mg_forward_kv_pages(const MgForward *f) { return f && f->kv_pool ? (uin
 uint32_t mg_forward_kv_used(const MgForward *f) { return f && f->kv_pool ? kv_pool_used(f->kv_pool) : 0; }
 bool mg_forward_kv_full(const MgForward *f) { return f && f->kv_full; }
 bool mg_forward_w4a8(const MgForward *f) { return f && f->w4a8; }
+bool mg_forward_int4(const MgForward *f) { return f && f->int4; }
 uint64_t mg_identity(const MgForward *f) { return f ? f->identity : 0; }

@@ -254,14 +254,18 @@ def _npu(tar, out):
 
 
 def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None, recur=None, vision=False,
-        dflash2=False, q5k_dense=False, q8_dense=False):
+        dflash2=False, q5k_dense=False, q8_dense=False, int4=False):
     """the pack's folder made; the path of its osmos.json. npu: its NPU kernels unpacked and named (0.7.0). ctx: the
     context length (--ctx, 0.7.3) in place of the pack's max_context - osmos.json's, so osmos-api and rig's row agree.
     recur: {checkpoint, passes, cd, prompt_split} (--recur; each or None for the pack's own): the looped adapter's
     checkpoint laid out under <pack>/recur/ and osmos.json's recur object naming it (its folder, or its .safetensors).
     vision: its projector (mmproj) linked beside the shards and osmos.json's vision naming it - image input, osmos-serve's
     native encoder (--vision). dflash2: its DFlash2 drafter (one GGUF) linked and osmos.json's drafter naming it, in
-    place of the pack's own (--dflash2), and its dflash2_feature (if any) as osmos.json's drafter_feature"""
+    place of the pack's own (--dflash2), and its dflash2_feature (if any) as osmos.json's drafter_feature. int4: True
+    (--int4: osmos.json's "int4": true, a MoE's routed experts W4H32 too) or "dense" (--int4-dense: "int4": "dense",
+    the routed experts in source precision)"""
+    if int4 and npu:
+        raise LayoutError(f"pack {pid}: --int4 cannot be combined with --npu")
     pack = m["packs"][pid]
     if dflash2:
         try:
@@ -368,6 +372,10 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         _link(src, mm)
         cfg["vision"] = {"mmproj": mm}
     cfg.update(pack["settings"])
+    if int4:
+        cfg["int4"] = "dense" if int4 == "dense" else True
+        if cfg.get("int8") is False:
+            cfg.pop("int8", None)
     if ctx:
         cfg["max_context"] = ctx
     path = os.path.join(out, "osmos.json")

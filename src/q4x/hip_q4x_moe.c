@@ -193,6 +193,25 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
   else if (!q4x_mat(f, L->router, E, D, b->mixed, D, n, b->rl, E, (f->moe_side || sh_x16_ready) && n <= MM_MAX_TOKENS) ||
            !q4x_lora(f, Q4X_SITE_ROUTER, b->mixed, D, n, b->rl, E))
     return false;
+  if (f->w4a4_experts && model_layer)
+  {
+    const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
+    const uint32_t max_ent = w4a4_route_max_entries(e, E, chunk);
+    const W4a4Act x_act = {b->w4_q, b->w4_sx, D, n};
+    const W4a4Act h_act = {b->w4_hq, b->w4_hsx, ff, e};
+    const bool wait_sh = f->moe_side;
+    f->moe_side = false;
+    return q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL) &&
+           w4a4_route(b->ids, b->w, n, k, E, chunk, et.tab[0], NULL, b->w4_gidx, b->w4_sidx, NULL, NULL, NULL,
+                      b->w4_cnt, b->w4_xrow, b->w4_wptr, b->overflow, NULL, NULL) &&
+           w4a4_quant_x(b->mixed, D, n, D, &x_act, NULL) &&
+           w4a4_group_gate_up_swiglu(b->w4_wptr, b->w4_wptr + max_ent, b->w4_cnt, b->w4_xrow, b->w4_gidx, max_ent,
+                                     chunk, ff, D, &x_act, INFINITY, NULL, &h_act, NULL) &&
+           w4a4_group(b->w4_wptr + 2 * (uint64_t)max_ent, b->w4_cnt, b->w4_xrow, NULL, max_ent, chunk, D, ff, &h_act,
+                      b->y, D, NULL) &&
+           (!wait_sh || hipStreamWaitEvent(NULL, f->e_out, 0) == hipSuccess) &&
+           q4x_moe_sum(b->y, b->w4_sidx, b->w, n, k, D, b->sh, b->sl, b->out, NULL);
+  }
   /* a decode's or a verify's experts on int8 (q8_experts): every expert in memory route_tok's tables (each expert's
      picks one entry; its fault - a pick out of range or twice, q4x_route's never - b.overflow's: the step refused),
      streamed the host's (host_q8: the membrane's addresses); each token's row
@@ -315,6 +334,26 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   {
     f->st = NULL;
     return false;
+  }
+  if (f->int4 && (!f->recur || !f->visit) && q4x_is_w4a4(f, L->sh_gate) && q4x_is_w4a4(f, L->sh_up) &&
+      q4x_is_w4a4(f, L->sh_down))
+  {
+    const W4a4Act in_act = side_stream ? (W4a4Act){b->w4_sq, b->w4_ssx, D, n} : (W4a4Act){b->w4_q, b->w4_sx, D, n};
+    const W4a4Act mid_act =
+        side_stream ? (W4a4Act){b->w4_shq, b->w4_shsx, sff, n} : (W4a4Act){b->w4_hq, b->w4_hsx, sff, n};
+    const bool ok = w4a4_quant_x(b->mixed, D, n, D, &in_act, f->st) &&
+                    w4a4_gate_up_swiglu(q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, &in_act, n, &mid_act,
+                                        f->st) &&
+                    w4a4_mat(q4x_dev(f, L->sh_down), D, sff, &mid_act, n, b->sh, D, f->st) &&
+                    q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
+    f->st = NULL;
+    if (ok && side_stream)
+    {
+      if (hipEventRecord(f->e_out, f->s2) != hipSuccess)
+        return false;
+      f->moe_side = true;
+    }
+    return ok;
   }
   const Q4xX16 side_b = {b->x16b, b->overflow, sff, 0};
   const Q4xX16 *sw_side = side_stream ? (sh_down_mm ? &side_b : NULL) : q4x_side(f, n, sff, &sd);

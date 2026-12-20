@@ -128,7 +128,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                              kv_tokens,
                              o->keep,
                              {o->recur, o->recur_passes, o->recur_cd, o->recur_cd_first, o->recur_prompt_split},
-                             o->no_draft_depth};
+                             o->no_draft_depth,
+                             o->int4,
+                             o->int4_dense};
   e->experts = (uint32_t)m->w->geo.n_experts;
   if (!(e->f = forward_create_with(m->w, &fo, err)))
     return e_destroy(e), NULL;
@@ -177,6 +179,7 @@ static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs
 static void e_kept(const void *p, KeptView *k) { forward_kept_view(((const Eng *)p)->f, k); }
 
 static uint32_t e_block(const void *p) { return ((const Eng *)p)->d ? DRAFTER_BLOCK : 0; }
+static bool e_apart(const void *p) { return forward_apart(((const Eng *)p)->f); }
 static bool e_whole(const void *p) { return forward_whole(((const Eng *)p)->f); }
 static bool e_kv_full(const void *p) { return forward_kv_full(((const Eng *)p)->f); }
 
@@ -211,14 +214,14 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 const OsmosFamily osmos_ds4 = {
     "deepseek41",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU |
-        OSMOS_TAKES_KEEP | OSMOS_TAKES_RECUR | OSMOS_TAKES_DRAFT_DEPTH, /* its options (engine_impl.h) */
+        OSMOS_TAKES_KEEP | OSMOS_TAKES_RECUR | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_INT4, /* its options (engine_impl.h) */
     OSMOS_FILES_TABLE | OSMOS_FILES_OVERLAY,
     m_open,   m_close,   e_create, e_destroy,  e_identity,    e_stats,
     e_step,       e_kept,  e_block,  s_create,   s_destroy, s_reset,     s_prompt, s_rollback,
     s_reach,      s_position, s_state_bytes, s_save_to, s_load_from, s_seed,        s_draft_all, /* batched across DRAFTER_LANES */
-    true, /* a prompt's read: the large steps' math at any size (forward_reading) */
+    false, /* e_apart reports dynamically: baseline/streamed split read vs lane; resident W4A4 is 0-ULP unified */
     s_mark_bytes, s_mark_save, s_mark_load, /* lightweight marks (window/pending/drafter rings; trims paged KV) */
-    NULL, /* (its reads apart always) */
+    e_apart,
     e_whole,
     NULL,
     e_kv_full,

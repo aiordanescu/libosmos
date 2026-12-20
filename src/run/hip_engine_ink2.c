@@ -173,7 +173,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   const uint32_t step = osmos_step_tokens(o, INK2_STEP_TOKENS);
   const Ink2Options io = {.max_ctx = o->max_ctx, .max_tokens = step, .picks = e->picks, .mtp = e->mtp,
                           .budget = o->budget, .logit_rows = INK2_LOGIT_ROWS, .values_q8 = o->kv_q8, .ledger = ledger,
-                          .profile = o->profile, .no_int8 = o->no_int8, .dflash = e->df, .kv_tokens = kv_tokens};
+                          .profile = o->profile, .no_int8 = o->no_int8, .int4 = o->int4, .int4_dense = o->int4_dense, .dflash = e->df,
+                          .kv_tokens = kv_tokens};
   if (!(e->f = ink2_forward_create(m->w, &io, err)))
     return e_destroy(e), NULL;
   const uint32_t max_r = INK2_LOGIT_ROWS < step ? INK2_LOGIT_ROWS : step;
@@ -281,7 +282,8 @@ OSMOS_SEQ_WRAPPERS(ink2_seq_, ink2_seq_reset)
 
 const OsmosFamily osmos_ink2 = {
     "inkling2",
-    OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_PROFILE, /* its options (engine_impl.h) */
+    OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_PROFILE |
+        OSMOS_TAKES_INT4, /* its options (engine_impl.h) */
     0u,
     m_open,     m_close,       e_create,  e_destroy,   e_identity, e_stats,
     e_step,     e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,

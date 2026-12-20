@@ -17,9 +17,24 @@ bool ink2_repacks_q5k(const GgufTensor *t)
 
 uint32_t ink2_type(const GgufTensor *t) { return ink2_repacks_q5k(t) ? QUANT_Q5_KR : t->type; }
 
+bool ink2_is_w4(const Ink2Forward *f, const GgufTensor *t)
+{
+  if (!f || !f->w4_m || !t)
+    return false;
+  const Gguf *m = f->w->model;
+  return t >= m->tensors && t < m->tensors + m->n_tensors && f->w4_m[t - m->tensors] != 0;
+}
+
+uint32_t ink2_mat_type(const Ink2Forward *f, const GgufTensor *t)
+{
+  return ink2_is_w4(f, t) ? INK2_TYPE_W4A4 : ink2_type(t);
+}
+
 /* mm's: its table's types, and BF16 where the model's dense weights are BF16 (f->bf16_mm: Mini's, as released) */
 bool ink2_mm_takes(const Ink2Forward *f, uint32_t type, uint32_t rows, uint32_t cols)
 {
+  if (type == INK2_TYPE_W4A4)
+    return false;
   return (mm_known(type) || (type == QTYPE_BF16 && f->bf16_mm)) && mm_fits(type, rows, cols);
 }
 
@@ -31,7 +46,12 @@ bool ink2_mv(const GgufTensor *t, const void *w, const float *x, uint32_t n, flo
 
 bool ink2_mat(Ink2Forward *f, const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y)
 {
-  const uint32_t rows = (uint32_t)t->dims[1], cols = (uint32_t)t->dims[0], type = ink2_type(t);
+  const uint32_t rows = (uint32_t)t->dims[1], cols = (uint32_t)t->dims[0], type = ink2_mat_type(f, t);
+  if (type == INK2_TYPE_W4A4)
+  {
+    const W4a4Act act = {f->w4_x_q, f->w4_x_sx, cols, f->max_tokens};
+    return w4a4_quant_x(x, cols, n, cols, &act, f->st) && w4a4_mat(w, rows, cols, &act, n, y, rows, f->st);
+  }
   if (!ink2_mm_takes(f, type, rows, cols))
     return mv_strided(type, w, rows, cols, x, cols, n, y, rows, f->st);
   return mm_tokens(type, w, rows, y, rows, NULL, 0, NULL, 0, cols, x, cols, n, f->x16, f->overflow, false, f->st);
@@ -40,10 +60,20 @@ bool ink2_mat(Ink2Forward *f, const GgufTensor *t, const void *w, const float *x
 bool ink2_mat2(Ink2Forward *f, const GgufTensor *t0, const void *w0, float *y0, const GgufTensor *t1, const void *w1,
                float *y1, const float *x, uint32_t n, bool ready)
 {
-  const uint32_t cols = (uint32_t)t0->dims[0], type = ink2_type(t0), r0 = (uint32_t)t0->dims[1],
+  const uint32_t cols = (uint32_t)t0->dims[0], type = ink2_mat_type(f, t0), r0 = (uint32_t)t0->dims[1],
                  r1 = t1 ? (uint32_t)t1->dims[1] : 0;
+  if (type == INK2_TYPE_W4A4)
+  {
+    if (t1 && ink2_mat_type(f, t1) == INK2_TYPE_W4A4 && (uint32_t)t1->dims[0] == cols)
+    {
+      const W4a4Act act = {f->w4_x_q, f->w4_x_sx, cols, f->max_tokens};
+      const W4a4Out outs[2] = {{w0, r0, y0, r0}, {w1, r1, y1, r1}};
+      return w4a4_quant_x(x, cols, n, cols, &act, f->st) && w4a4_mat_multi(outs, 2, cols, &act, n, f->st);
+    }
+    return ink2_mat(f, t0, w0, x, n, y0) && (!t1 || ink2_mat(f, t1, w1, x, n, y1));
+  }
   if (!ink2_mm_takes(f, type, r0, cols) ||
-      (t1 && (ink2_type(t1) != type || (uint32_t)t1->dims[0] != cols || !ink2_mm_takes(f, type, r1, cols))))
+      (t1 && (ink2_mat_type(f, t1) != type || (uint32_t)t1->dims[0] != cols || !ink2_mm_takes(f, type, r1, cols))))
     return ink2_mat(f, t0, w0, x, n, y0) && (!t1 || ink2_mat(f, t1, w1, x, n, y1));
   if (ready && n <= f->x16_rows)
     return mm_tokens_x16(type, w0, r0, y0, r0, t1 ? w1 : NULL, r1, y1, r1, cols, f->x16, n, f->st);
@@ -56,7 +86,7 @@ bool ink2_rms_for(Ink2Forward *f, const GgufTensor *t, const float *x, const flo
 {
   const uint32_t C = (uint32_t)f->w->geo.n_embd;
   const float eps = f->w->geo.rms_eps;
-  *ready = n <= f->x16_rows && ink2_mm_takes(f, ink2_type(t), (uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+  *ready = n <= f->x16_rows && ink2_mm_takes(f, ink2_mat_type(f, t), (uint32_t)t->dims[1], (uint32_t)t->dims[0]);
   return *ready ? ops_rms_x16(x, C, C, w, eps, n, y, C, f->x16, f->overflow, f->st)
                 : ops_rms(x, C, C, w, eps, n, y, C, f->st);
 }

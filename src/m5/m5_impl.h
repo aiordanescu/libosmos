@@ -7,6 +7,7 @@
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/m5/forward.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/kv_pool_hip.h"
@@ -17,6 +18,7 @@
 #include "osmos/run/gpu.h"
 
 /* m5 enables WMMA matrix cores for BF16 as well as QTYPE_MM types (MXFP8, MXFP4, etc.) */
+#define M5_TYPE_W4A4 0x7FFFF001u
 static inline bool m5_mm_known(uint32_t type) { return type == QTYPE_BF16 || mm_known(type); }
 
 #define M5_F sizeof(float)
@@ -53,6 +55,13 @@ struct M5Forward
   uint32_t ix_chunk;      /* max tokens per m5_dsa_ix_select chunk */
   uint32_t attn_chunk;    /* max tokens per m5_dsa_attn chunk (caps split-K scratch <= M5_ATTN_SCR_CAP_BYTES) */
   bool whole, q8, kv_full, has_mtp, draft_depth, vision;
+  bool int4, int4_dense, w4a4_experts;
+  uint8_t *w4_m, *w4_ov;
+  int64_t w4_dense_delta;
+  uint8_t *w4_q, *w4_hq;
+  float *w4_sx, *w4_hsx;
+  int32_t *w4_gidx, *w4_cnt, *w4_xrow;
+  const void **w4_wptr;
   uint32_t mtp_depth;
   uint64_t identity;
 
@@ -213,16 +222,28 @@ typedef struct M5Run
   uint32_t off, len;
 } M5Run;
 
+static inline bool m5_is_w4a4(const M5Forward *f, const GgufTensor *t)
+{
+  if (!f || !t || !f->int4)
+    return false;
+  const Gguf *o = f->w->overlay;
+  if (f->w4_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
+    return f->w4_ov[t - o->tensors] != 0;
+  const Gguf *m = f->w->model;
+  if (f->w4_m && m && t >= m->tensors && t < m->tensors + m->n_tensors)
+    return f->w4_m[t - m->tensors] != 0;
+  return false;
+}
 /* Q5_K dense matrices whose rows are whole MM_TILEs (and cols whole Q5_K blocks) are repacked at upload to Q5_KR
    for coalesced tiled decode/prefill; token_embd.weight stays row-major (ops_embed) */
 static inline bool m5_repacks_q5k(const M5Forward *f, const GgufTensor *t)
 {
-  return t && t != f->w->embed && t->type == QUANT_Q5_K && t->n_dims == 2 && t->dims[1] % MM_TILE == 0 &&
-         t->dims[0] % QUANT_Q5_K_VALUES == 0;
+  return t && t != f->w->embed && !m5_is_w4a4(f, t) && t->type == QUANT_Q5_K && t->n_dims == 2 &&
+         t->dims[1] % MM_TILE == 0 && t->dims[0] % QUANT_Q5_K_VALUES == 0;
 }
 static inline uint32_t m5_type(const M5Forward *f, const GgufTensor *t)
 {
-  return m5_repacks_q5k(f, t) ? QUANT_Q5_KR : t->type;
+  return m5_is_w4a4(f, t) ? M5_TYPE_W4A4 : m5_repacks_q5k(f, t) ? QUANT_Q5_KR : t->type;
 }
 static inline bool m5_side_fits_d(const M5Forward *f, uint32_t n)
 {

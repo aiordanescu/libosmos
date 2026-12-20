@@ -17,6 +17,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/fq4.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/mg/forward.h"
@@ -37,11 +38,14 @@ struct MgForward
   MgKvType kv_type;  /* Global NoPE KV storage format (Q4_1 / Q8_0 / F16) */
   bool w4a8;         /* true when uniform Q4_K weights are repacked into FQ4 for W4A8 */
   bool all_ffn_fq4;  /* true when every layer's ffn_gate/up/down is repacked to FQ4 */
+  bool int4;         /* true when layer weights are repacked into W4H32 for opt-in W4A4 */
+  bool all_ffn_w4a4; /* true when every layer's ffn_gate/up/down is repacked to W4H32 */
   bool vision;
   uint64_t identity;
 
-  void **dev; /* raw GGUF tensors on GPU (index in w->model->tensors); NULL for tensors repacked into fq4 */
-  void **fq4; /* repacked FQ4 buffers (owned in f->bufs); NULL if tensor stays in dev */
+  void **dev;  /* raw GGUF tensors on GPU (index in w->model->tensors); NULL for repacked tensors */
+  void **fq4;  /* repacked FQ4 buffers (owned in f->bufs); NULL if tensor stays in dev or w4a4 */
+  void **w4a4; /* repacked W4H32 buffers (owned in f->bufs); NULL if tensor stays in dev or fq4 */
   bool *in_fq4;
 
   void *st;     /* primary HIP stream */
@@ -67,7 +71,8 @@ struct MgForward
 
   /* Persistent step buffers */
   float *h, *xn;
-  Fq4Act act_d; /* [max_tokens, D] quantized activation for attention & FFN inputs */
+  Fq4Act act_d; /* [max_tokens, D] quantized activation for W4A8 attention & FFN inputs */
+  W4a4Act w4_d; /* [max_tokens, D] quantized RHT32+i4 activation for W4A4 attention & FFN inputs */
   void *x16;
   uint32_t x16_rows;
   int32_t *overflow, *pin_flags; /* coherent mapped [2] */
@@ -84,8 +89,10 @@ struct MgForward
   float *y;                       /* offset 0: sublayer output before post-norm + residual */
   float *q, *gate, *k, *v, *att;  /* Phase A (attention) */
   Fq4Act act_q;                   /* Phase A: quantized att [n, q_dim] for FQ4 W_o */
-  float *ga, *up, *act;           /* Phase B (FFN fallback when !all_ffn_fq4) */
+  W4a4Act w4_q;                   /* Phase A: quantized att [n, q_dim] for W4A4 W_o */
+  float *ga, *up, *act;           /* Phase B (FFN fallback when !all_ffn_fq4 && !all_ffn_w4a4) */
   Fq4Act act_ff;                  /* Phase B: quantized SwiGLU [n, FF] for FQ4 W_down */
+  W4a4Act w4_ff;                  /* Phase B: quantized SwiGLU [n, FF] for W4A4 W_down */
   float *hk, *xf;                 /* Phase C (head) */
 
   mg_tap_fn tap;
@@ -158,6 +165,10 @@ static inline const void *mg_fq4(const MgForward *f, const GgufTensor *t)
 {
   return f->fq4 ? f->fq4[t - f->w->model->tensors] : NULL;
 }
+static inline const void *mg_w4a4(const MgForward *f, const GgufTensor *t)
+{
+  return f->w4a4 ? f->w4a4[t - f->w->model->tensors] : NULL;
+}
 
 static inline AttnRows mg_attn_rows(MgKvType t)
 {
@@ -208,7 +219,7 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
 /* hip_mg_mat.c */
 bool mg_mm_takes(const GgufTensor *t, uint32_t rows, uint32_t cols);
 bool mg_mat_fq4_or_fb(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x,
-                      const Fq4Act *act, uint32_t n, float *y, bool *x16_ready);
+                      const Fq4Act *act, const W4a4Act *w4, uint32_t n, float *y, bool *x16_ready);
 bool mg_seen(MgForward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 
 /* hip_mg_layer.c */

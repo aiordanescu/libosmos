@@ -157,6 +157,13 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return bool_field(v, &c->kv_q8, false, k, err);
   if (!strcmp(k, "int8"))
     return bool_field(v, &c->no_int8, true, k, err);
+  if (!strcmp(k, "int4")) /* true: --int4 (a MoE's routed experts too); "dense": --int4-dense */
+  {
+    c->int4_dense = v->type == JSON_STRING && v->len == 5 && !memcmp(v->s, "dense", 5);
+    if (c->int4_dense)
+      return c->int4 = true, true;
+    return v->type == JSON_STRING ? config_fail(err, "true, false or \"dense\"", k) : bool_field(v, &c->int4, false, k, err);
+  }
   if (!strcmp(k, "draft_depth"))
     return bool_field(v, &c->no_draft_depth, true, k, err);
   if (!strcmp(k, "stats"))
@@ -288,5 +295,9 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return config_fail(err, "needs a drafter file (a DFlash2 drafter's taps)", "drafter_feature");
   if (ok && c->kv_tokens && c->kv_gb > 0)
     return config_fail(err, "cannot both be set with kv_gb", "kv_tokens");
+  if (ok && c->int4 && c->no_int8)
+    return config_fail(err, "cannot be true when int8 is false", "int4");
+  if (ok && c->int4 && c->npu[0])
+    return config_fail(err, "cannot be combined with npu (W4A4 runs on the GPU alone)", "int4");
   return ok;
 }

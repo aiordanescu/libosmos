@@ -133,7 +133,7 @@ bench: $(BENCH)
 # libosmos.a, as above)
 SERVE := $(BIN_DIR)/osmos-serve
 SERVE_OBJS := $(patsubst tools/serve/%.c,$(OBJ_DIR)/tools/serve/%.o,$(wildcard tools/serve/*.c))
-SERVE_HOST_OBJS := $(filter-out $(OBJ_DIR)/tools/serve/main.o $(OBJ_DIR)/tools/serve/build.o $(OBJ_DIR)/tools/serve/vision.o,$(SERVE_OBJS))
+SERVE_HOST_OBJS := $(filter-out $(OBJ_DIR)/tools/serve/main.o $(OBJ_DIR)/tools/serve/vision.o,$(SERVE_OBJS))
 $(OBJ_DIR)/tools/serve/%.o: tools/serve/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@

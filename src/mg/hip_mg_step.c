@@ -46,14 +46,23 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const MgSpan *spans, uint3
 
   const MgLayer *L0 = &f->w->layer[0];
   const uint32_t q = (uint32_t)(g->n_heads * g->head_dim), kv = (uint32_t)(g->n_kv_heads * g->head_dim);
+  const bool w4_q = mg_w4a4(f, L0->q) != NULL, w4_k = mg_w4a4(f, L0->k) != NULL;
+  const bool w4_v = mg_w4a4(f, L0->v) != NULL, w4_g = mg_w4a4(f, L0->gate) != NULL;
   const bool fq_q = mg_fq4(f, L0->q) != NULL, fq_k = mg_fq4(f, L0->k) != NULL;
   const bool fq_v = mg_fq4(f, L0->v) != NULL, fq_g = mg_fq4(f, L0->gate) != NULL;
+  const bool any_w4 = w4_q || w4_k || w4_v || w4_g;
   const bool any_fq = fq_q || fq_k || fq_v || fq_g;
-  const bool all_fq = fq_q && fq_k && fq_v && fq_g;
-  const bool any_mm = (!fq_q && mg_mm_takes(L0->q, q, D)) || (!fq_k && mg_mm_takes(L0->k, kv, D)) ||
-                      (!fq_v && mg_mm_takes(L0->v, kv, D)) || (!fq_g && mg_mm_takes(L0->gate, q, D));
+  const bool p_q = w4_q || fq_q, p_k = w4_k || fq_k, p_v = w4_v || fq_v, p_g = w4_g || fq_g;
+  const bool any_mm = (!p_q && mg_mm_takes(L0->q, q, D)) || (!p_k && mg_mm_takes(L0->k, kv, D)) ||
+                      (!p_v && mg_mm_takes(L0->v, kv, D)) || (!p_g && mg_mm_takes(L0->gate, q, D));
   const bool l0_x16 = !f->probe && n <= f->x16_rows && any_mm;
-  const bool l0_xn = !all_fq || f->probe != NULL;
+  const bool l0_xn = !(p_q && p_k && p_v && p_g) || (any_w4 && any_fq) || f->probe != NULL;
+  if (any_w4)
+  {
+    if (!w4a4_rms_quant(f->h, D, mg_fv(f, L0->attn_norm), g->rms_eps, n, D, l0_xn ? f->xn : NULL, D, &f->w4_d, f->st))
+      return false;
+    return !l0_x16 || mm_x16_whole(f->xn, D, n, D, f->x16, f->overflow, f->st);
+  }
   if (any_fq)
   {
     if (!fq4_rms_quant(f->h, D, mg_fv(f, L0->attn_norm), g->rms_eps, n, D, l0_xn ? f->xn : NULL, D, &f->act_d, f->st))

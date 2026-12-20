@@ -21,9 +21,9 @@ static bool batchable(const Ink2Forward *f, const GgufTensor *const *t, int coun
 {
   if (!t || !count || !t[0])
     return false;
-  const uint32_t type = ink2_type(t[0]);
+  const uint32_t type = ink2_mat_type(f, t[0]);
   for (int i = 0; i < count; i++)
-    if (t[i] && (ink2_type(t[i]) != type || (uint32_t)t[i]->dims[0] != cols ||
+    if (t[i] && (ink2_mat_type(f, t[i]) != type || (uint32_t)t[i]->dims[0] != cols ||
                  !ink2_mm_takes(f, type, (uint32_t)t[i]->dims[1], cols)))
       return false;
   return true;
@@ -79,7 +79,7 @@ bool ink2_proj_batch(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, bool 
     const uint32_t rows = (uint32_t)L->sink->dims[1];
     p[count++] = (MmPart){w[7], rows, x[7], y[7], rows};
   }
-  *ok = *ok && mm_batch(ink2_type(L->q), C, p, count, n, f->st);
+  *ok = *ok && mm_batch(ink2_mat_type(f, L->q), C, p, count, n, f->st);
   if (full && !dyn_batched)
   {
     const float *xk = apart ? f->kn : f->xn, *xv = apart ? f->vn : f->xn;
@@ -96,8 +96,9 @@ bool ink2_control(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, int c, c
 {
   const uint32_t C = (uint32_t)f->w->geo.n_embd, G = (uint32_t)f->w->geo.loop.gate_rank;
   const float eps = f->w->geo.rms_eps;
-  const bool r16 = n <= f->x16_rows && ink2_mm_takes(f, ink2_type(L->ctrl_down[c]), (uint32_t)L->ctrl_down[c]->dims[1],
-                                                     (uint32_t)L->ctrl_down[c]->dims[0]);
+  const bool r16 = n <= f->x16_rows &&
+                   ink2_mm_takes(f, ink2_mat_type(f, L->ctrl_down[c]), (uint32_t)L->ctrl_down[c]->dims[1],
+                                 (uint32_t)L->ctrl_down[c]->dims[0]);
   const OpsRmsPart norms[2] = {{x, NULL, NULL, f->x16, C, 2 * C, 2 * C, 0},
                                {m, NULL, NULL, f->x16, C, 2 * C, 2 * C, C}};
   const bool normed = r16 ? ops_rms_x16_many(norms, 2, C, eps, n, f->overflow, f->st)
@@ -108,9 +109,9 @@ bool ink2_control(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, int c, c
   const GgufTensor *gf[2] = {L->ctrl_gain[c], L->ctrl_forget[c]};
   void *g16 = bx16_at(f, 5);
   if (r16 && n <= MM_SILU_MAX_TOKENS && batchable(f, gf, 2, G) &&
-      mm_run_x16(ink2_type(L->ctrl_down[c]), d->ctrl_down[c], G, 2 * C, f->x16, n, f->cgate, G, g16, f->overflow,
-                 f->st))
-    return mm_tokens(ink2_type(gf[0]), d->ctrl_gain[c], C, f->cgain, C, d->ctrl_forget[c], C, f->cforget, C, G,
+      mm_run_x16(ink2_mat_type(f, L->ctrl_down[c]), d->ctrl_down[c], G, 2 * C, f->x16, n, f->cgate, G, g16,
+                 f->overflow, f->st))
+    return mm_tokens(ink2_mat_type(f, gf[0]), d->ctrl_gain[c], C, f->cgain, C, d->ctrl_forget[c], C, f->cforget, C, G,
                      f->cgate, G, n, g16, f->overflow, true, f->st) &&
            (!out || ink2_loop_ctrl(x, m, f->cgain, f->cforget, (uint64_t)n * C, out, f->st));
   return ink2_mat2(f, L->ctrl_down[c], d->ctrl_down[c], f->cgate, NULL, NULL, NULL, f->ccat, n, r16) &&
@@ -150,10 +151,10 @@ bool ink2_controls3(Ink2Forward *f, const Ink2Layer *L, const Ink2Dev *d, const 
     pg[2 * c + 1] = (MmPart){d->ctrl_forget[k], C, x16g, forget, C};
   }
   *ok = ops_rms_x16_many(norms, 6, C, eps, n, f->overflow, f->st);
-  if (*ok && !mm_batch_x16(ink2_type(down[0]), 2 * C, pd_x16, x16g_out, 3, n, f->overflow, f->st))
-    *ok = mm_batch(ink2_type(down[0]), 2 * C, pd, 3, n, f->st) &&
+  if (*ok && !mm_batch_x16(ink2_mat_type(f, down[0]), 2 * C, pd_x16, x16g_out, 3, n, f->overflow, f->st))
+    *ok = mm_batch(ink2_mat_type(f, down[0]), 2 * C, pd, 3, n, f->st) &&
           mm_x16_heads(f->cgate3, 3 * G, n, 3, G, G, bx16_at(f, 5), f->overflow, f->st);
-  *ok = *ok && mm_batch(ink2_type(gf[0]), G, pg, 6, n, f->st);
+  *ok = *ok && mm_batch(ink2_mat_type(f, gf[0]), G, pg, 6, n, f->st);
   if (out)
   {
     OpsCtrl lc[3];

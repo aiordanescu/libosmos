@@ -68,6 +68,14 @@ typedef struct OsmosOptions
                               refuse it; NULL the model's) */
   bool no_int8; /* the routed experts' int8 decode off (osmos-serve's --no-int8: a pack's "int8": false, where it
                    measured slower): each family's f16 / F32 path at every step. OSMOS_Q8=0 the engine-wide switch */
+  bool int4;    /* opt-in whole-engine W4A4 execution (osmos-serve's --int4, osmos.json's "int4": true; mutually
+                   exclusive with no_int8): resident linear projections repacked on GPU via deterministic RHT32 to
+                   W4H32 (4.50 bpw) with 0-ULP M=1..4096 invariance via native iu4 WMMA. A MoE's routed experts too:
+                   every one W4H32 or the build refused (their bytes past the budget, a type or shape W4H32 cannot
+                   take) - never a budget-dependent mix of maths */
+  bool int4_dense; /* with int4: the routed experts kept in source precision (streamed or resident, as the budget
+                      gives), the rest W4A4 (osmos-serve's --int4-dense, osmos.json's "int4": "dense"): the same
+                      bits on any budget, for a MoE whose W4H32 experts do not fit */
   uint32_t kv_tokens; /* total tokens in the shared GPU KV cache pool across all sequences (0: max_ctx; osmos-serve's auto: max(max_ctx, lanes * KV_PAGE_TOKENS)) */
   uint64_t kv_bytes;  /* optional shared GPU KV pool cap in bytes (0: unset; mutually exclusive with kv_tokens) */
   uint32_t keep;      /* a pruned build (below: "keep"): each layer's keep most-picked experts, the router's alone and

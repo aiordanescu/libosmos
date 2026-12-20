@@ -134,11 +134,11 @@ static bool try_join(M5Forward *f, const GgufTensor *const *t, int k, void **slo
   if (k < 2)
     return true;
   const uint32_t ty = t[0]->type;
-  if (m5_repacks_q5k(f, t[0]))
-    return true; /* Q5_K dense matrices repack individually to Q5_KR (mv_joint takes row-major types only) */
+  if (m5_repacks_q5k(f, t[0]) || m5_is_w4a4(f, t[0]))
+    return true; /* Q5_K / W4H32 dense matrices repack individually (mv_joint takes row-major types only) */
   const bool ov0 = in_gguf(f->w->overlay, t[0]);
   for (int i = 1; i < k; i++)
-    if (t[i]->type != ty || in_gguf(f->w->overlay, t[i]) != ov0)
+    if (t[i]->type != ty || m5_is_w4a4(f, t[i]) || in_gguf(f->w->overlay, t[i]) != ov0)
       return true;
   const Gguf *g = ov0 ? f->w->overlay : f->w->model;
   void **dev = ov0 ? f->ov_dev : f->dev;
@@ -241,14 +241,88 @@ static bool repack_q5k_table(M5Forward *f, const Gguf *g, void **dev, const bool
   return true;
 }
 
+static bool repack_one_w4a4(M5Forward *f, const GgufTensor *t, char *err)
+{
+  if (!t || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX)
+    return true;
+  const uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
+  if (!w4a4_takes(t->type, rows, cols))
+    return true;
+  const bool ov = in_gguf(f->w->overlay, t);
+  const Gguf *g = ov ? f->w->overlay : f->w->model;
+  void **dev = ov ? f->ov_dev : f->dev;
+  uint8_t *flags = ov ? f->w4_ov : f->w4_m;
+  if (!g || !dev || !flags)
+    return true;
+  const size_t idx = (size_t)(t - g->tensors);
+  if (!dev[idx] || flags[idx])
+    return true;
+  const uint64_t w4_bytes = w4a4_mat_bytes(rows, cols);
+  void *dst = NULL;
+  if (ledger_malloc(f->ledger, &dst, w4_bytes) != hipSuccess)
+    return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (W4H32 dense repack)");
+  const bool ok = w4a4_repack(t->type, dev[idx], rows, cols, dst, NULL) && hipDeviceSynchronize() == hipSuccess;
+  if (!ok)
+  {
+    (void)hipDeviceSynchronize();
+    ledger_free(f->ledger, dst);
+    return osmos_fail(err, "m5: W4H32 repack failed for %s", t->name);
+  }
+  ledger_free(f->ledger, dev[idx]);
+  dev[idx] = dst;
+  flags[idx] = 1;
+  f->w4_dense_delta += (int64_t)w4_bytes - (int64_t)t->bytes;
+  return true;
+}
+
+static bool repack_w4a4_dense(M5Forward *f, char *err)
+{
+  if (!f->int4)
+    return true;
+  const M5Weights *w = f->w;
+  const M5Geometry *g = &w->geo;
+  if (!(f->w4_m = calloc(w->model->n_tensors ? w->model->n_tensors : 1, 1)) ||
+      (w->overlay && !(f->w4_ov = calloc(w->overlay->n_tensors ? w->overlay->n_tensors : 1, 1))))
+    return osmos_fail(err, "out of memory (m5 w4a4 table)");
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const M5Layer *L = &w->layer[l];
+    /* Keep state-boundary projections (KV writers k/v, post-mixer gdp_out/dsa.out, and sparse indexer ix_q/ix_k)
+       in source precision; run mixer inputs (gdp_qkv/gdp_o_gate/dsa.q) and FFN/MoE in W4A4 */
+    if (g->is_gdp[l])
+    {
+      if (!repack_one_w4a4(f, L->gdp_qkv, err) || !repack_one_w4a4(f, L->gdp_o_gate, err))
+        return false;
+    }
+    else
+    {
+      if (!repack_one_w4a4(f, L->dsa.q, err))
+        return false;
+    }
+    if (g->ffn_kind[l] == M5_FFN_DENSE)
+    {
+      if (!repack_one_w4a4(f, L->ffn_up, err) || !repack_one_w4a4(f, L->ffn_down, err))
+        return false;
+    }
+    else if (g->ffn_kind[l] == M5_FFN_MOE)
+    {
+      if (!repack_one_w4a4(f, L->moe.lat_down, err) || !repack_one_w4a4(f, L->moe.lat_up, err) ||
+          !repack_one_w4a4(f, L->moe.sh_up, err) || !repack_one_w4a4(f, L->moe.sh_down, err))
+        return false;
+    }
+  }
+  return true;
+}
+
 bool m5_resident_load(M5Forward *f, char *err)
 {
   const M5Weights *w = f->w;
-  /* build_mtp_head runs before repack_q5k_table because gpu_q4_rows dequants row-major output.weight */
+  /* repack_w4a4_dense runs BEFORE build_joints so joints never pack W4H32 tensors; build_mtp_head runs before
+     repack_q5k_table because gpu_q4_rows dequants row-major output.weight */
   return gpu_upload_table(f->ledger, w->model, M5_READ_PIECE, not_resident_model, f, &f->dev, err) &&
          (!w->overlay ||
           gpu_upload_table(f->ledger, w->overlay, M5_READ_PIECE, not_resident_ov, f, &f->ov_dev, err)) &&
-         convert_f32_params(f, err) && build_joints(f, err) && build_mtp_head(f, err) &&
+         convert_f32_params(f, err) && repack_w4a4_dense(f, err) && build_joints(f, err) && build_mtp_head(f, err) &&
          repack_q5k_table(f, w->model, f->dev, f->in_joint, err) &&
          repack_q5k_table(f, w->overlay, f->ov_dev, f->in_joint_ov, err);
 }

@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,12 +49,16 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
     return osmos_fail(err, "max_tokens past MM_X16_ROWS_MAX"), NULL;
   if (o->mtp && o->dflash)
     return osmos_fail(err, "ink2: both mtp and dflash drafters set"), NULL;
+  if (o->int4 && o->no_int8)
+    return osmos_fail(err, "ink2: --int4 cannot be combined with --no-int8"), NULL;
   Ink2Forward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
   f->ledger = o->ledger;
   f->pf.on = o->profile;
   f->no_int8 = o->no_int8;
+  f->int4 = o->int4;
+  f->int4_dense = o->int4_dense;
   f->bf16_mm = w->layer[0].q && ink2_type(w->layer[0].q) == QTYPE_BF16;
   f->w = w;
   f->v8 = o->values_q8;
@@ -78,15 +83,17 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
     if (q8_dims && L->exp_gate->type == L->exp_up->type && q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type))
       f->q8_ok[l] = true, f->q8_any = true;
   }
+  if (!ink2_upload(f, err))
+    return ink2_forward_destroy(f), NULL;
   f->ctrl_down_all_mm = g->loop.passes > 0;
   for (int l = g->loop.start; f->ctrl_down_all_mm && l < g->loop.end; l++)
     for (int c = 0; f->ctrl_down_all_mm && c < INK2_CTRLS; c++)
     {
       const GgufTensor *cd = w->layer[l].ctrl_down[c];
-      f->ctrl_down_all_mm = ink2_mm_takes(f, ink2_type(cd), (uint32_t)cd->dims[1], (uint32_t)cd->dims[0]);
+      f->ctrl_down_all_mm = ink2_mm_takes(f, ink2_mat_type(f, cd), (uint32_t)cd->dims[1], (uint32_t)cd->dims[0]);
     }
 
-  if (!ink2_upload(f, err) || !ink2_buffers(f, err) ||
+  if (!ink2_buffers(f, err) ||
       !ink2_kv_pool_make(f, o->kv_tokens ? o->kv_tokens : o->max_ctx, err))
     return ink2_forward_destroy(f), NULL;
   if (!(f->wait_ev = gpu_event_create()))
@@ -103,6 +110,12 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
   if (!ink2_experts(f, o->room, budget, o->picks, err) || !ink2_whole_tables(f, err) ||
       !ink2_stream_bufs_make(f, err) || !ink2_room_left(f, "the forward", err))
     return ink2_forward_destroy(f), NULL;
+  if (f->w4a4_experts)
+  {
+    f->fixed_bytes += f->w4_ex.bytes;
+    f->q8_any = false;
+    memset(f->q8_ok, 0, sizeof f->q8_ok);
+  }
   f->fixed_bytes += f->bufs.bytes - bufs_pre_exp;
   if (!f->whole && !(f->picks = calloc((size_t)g->n_layers * (size_t)g->n_experts, sizeof *f->picks)))
     return osmos_fail(err, "out of memory"), ink2_forward_destroy(f), NULL;
@@ -127,7 +140,7 @@ void ink2_forward_destroy(Ink2Forward *f)
       fprintf(stderr, "  %-13s %8.2f ms a step  %5.1f%%\n", kPfName[b], 1e3 * f->pf.total[k][b] / (double)f->pf.steps[k],
               all > 0.0 ? 100.0 * f->pf.total[k][b] / all : 0.0);
   }
-  if (f->pf.on && (f->pf.steps[0] || f->pf.steps[1]))
+  if (f->pf.on && (f->pf.steps[0] || f->pf.steps[1]) && f->mem)
   {
     MembraneStats ms;
     membrane_stats(f->mem, &ms);
@@ -145,6 +158,7 @@ void ink2_forward_destroy(Ink2Forward *f)
   for (int l = 0; l < INK2_MTP_MAX_LAYERS; l++)
     attn_core_destroy(f->md.attn[l]);
   ink2_df_free(f);
+  w4a4_experts_destroy(&f->w4_ex);
   membrane_destroy(f->mem);
   host_slots_destroy(f->slots), host_slots_destroy(f->stream);
   for (int i = 0; f->fds && i < f->w->model->n_files; i++)
@@ -156,6 +170,7 @@ void ink2_forward_destroy(Ink2Forward *f)
       free(f->L[l].scale[k]);
   if (f->dense_dev)
     gpu_free_table(f->ledger, f->w->model, f->dense_dev, NULL), f->dense_dev = NULL;
+  free(f->w4_m);
   gpu_bufs_free(&f->bufs);
   kv_pool_destroy(f->kv_pool);
   free(f->picks), free(f->picks_all), free(f->slot), free(f->m_at), free(f->m_by);

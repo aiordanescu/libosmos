@@ -9,11 +9,13 @@
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/mem/arena.h"
 #include "osmos/mem/host_slots.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
+#include "osmos/model/expert_units.h"
 #include "osmos/run/fit.h"
 #include "osmos/model/qtype.h"
 #include "q4x_impl.h"
@@ -62,7 +64,7 @@ uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t)
 
 static bool repack_one_bf16r(Q4xForward *f, const GgufTensor *t)
 {
-  if (!t || t->type != QTYPE_BF16 || t->n_dims != 2)
+  if (!t || t->type != QTYPE_BF16 || t->n_dims != 2 || q4x_is_w4a4(f, t))
     return true;
   const uint64_t cols = t->dims[0], rows = t->dims[1];
   if (!rows || rows % MM_TILE || cols < 2048 || cols > 16384 || (cols & (cols - 1)))
@@ -127,6 +129,84 @@ bool q4x_repack_bf16r(Q4xForward *f, char *err)
          repack_layer_bf16r(f, &f->mtp->layer);
   if (!ok || hipDeviceSynchronize() != hipSuccess)
     return osmos_fail(err, "a GPU call failed (bf16r repack)");
+  return true;
+}
+
+bool q4x_is_w4a4(const Q4xForward *f, const GgufTensor *t)
+{
+  if (!f || !t || !f->int4 || !f->w)
+    return false;
+  const Gguf *m = f->w->model, *o = f->w->overlay;
+  if (f->w4_m && m && t >= m->tensors && t < m->tensors + m->n_tensors)
+    return f->w4_m[t - m->tensors] != 0;
+  if (f->w4_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
+    return f->w4_ov[t - o->tensors] != 0;
+  return false;
+}
+
+static bool repack_one_w4a4(Q4xForward *f, const GgufTensor *t, char *err)
+{
+  if (!t || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX)
+    return true;
+  const uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
+  if (!w4a4_takes(t->type, rows, cols))
+    return true;
+  void **slot = NULL;
+  uint8_t *flag = NULL;
+  const Gguf *m = f->w->model, *o = f->w->overlay;
+  if (f->dev && f->w4_m && m && t >= m->tensors && t < m->tensors + m->n_tensors)
+    slot = &f->dev[t - m->tensors], flag = &f->w4_m[t - m->tensors];
+  else if (f->ov_dev && f->w4_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
+    slot = &f->ov_dev[t - o->tensors], flag = &f->w4_ov[t - o->tensors];
+  if (!slot || !*slot || !flag || *flag)
+    return true;
+  const uint64_t w4_bytes = w4a4_mat_bytes(rows, cols);
+  void *dst = NULL;
+  if (ledger_malloc(f->ledger, &dst, w4_bytes) != hipSuccess)
+    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (q4x W4H32 dense repack)");
+  const bool ok = w4a4_repack(t->type, *slot, rows, cols, dst, NULL) && hipDeviceSynchronize() == hipSuccess;
+  if (!ok)
+  {
+    (void)hipDeviceSynchronize();
+    ledger_free(f->ledger, dst);
+    return osmos_fail(err, "q4x: W4H32 repack failed for %s", t->name);
+  }
+  ledger_free(f->ledger, *slot);
+  *slot = dst;
+  *flag = 1;
+  f->w4_dense_delta += (int64_t)w4_bytes - (int64_t)t->bytes;
+  return true;
+}
+
+bool q4x_repack_w4a4(Q4xForward *f, char *err)
+{
+  if (!f->int4)
+    return true;
+  const Q4xWeights *w = f->w;
+  const Q4xGeometry *g = &w->geo;
+  if (!(f->w4_m = calloc(w->model->n_tensors ? w->model->n_tensors : 1, 1)) ||
+      (w->overlay && !(f->w4_ov = calloc(w->overlay->n_tensors ? w->overlay->n_tensors : 1, 1))))
+    return osmos_fail(err, "out of memory (q4x w4a4 table)");
+  const uint64_t ch = 2u * (uint64_t)g->ssm_groups * (uint64_t)g->ssm_state + (uint64_t)g->ssm_inner;
+  const uint64_t in = (uint64_t)g->ssm_inner;
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const Q4xLayer *L = &w->layer[l];
+    const bool qg = L->gate != L->qkv || (ch % W4A4_TILE_ROWS == 0 && in % W4A4_TILE_ROWS == 0);
+    /* Keep state-boundary projections (KV writers k/v, post-mixer ssm_out/out, residual hc_*, indexer ix_*,
+       and Engram ple_*) in source precision; run big mixer inputs (qkv/gate/q) and FFN/MoE in W4A4 */
+    const GgufTensor *const ts[] = {
+        qg ? L->qkv : NULL,
+        qg ? L->gate : NULL,
+        L->q,
+        L->sh_gate,
+        L->sh_up,
+        L->sh_down,
+    };
+    for (size_t i = 0; i < sizeof ts / sizeof *ts; i++)
+      if (!repack_one_w4a4(f, ts[i], err))
+        return false;
+  }
   return true;
 }
 
@@ -196,6 +276,17 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   const size_t n = q4x_weights_experts(w, NULL, NULL, 0);
   if (!n)
     return true;
+  if (f->int4 && !f->int4_dense)
+  {
+    ExpertTensors et[Q4X_MAX_LAYERS];
+    for (uint32_t l = 0; l < L; l++)
+      et[l] = (ExpertTensors){w->layer[l].exp_gate, w->layer[l].exp_up, w->layer[l].exp_down, false, false};
+    if (!experts_try_w4a4_tensors(m, et, L, E, K, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, NULL, &f->w4_ex,
+                                  &f->exp_tab, NULL, &f->w4a4_experts, err))
+      return false;
+    if (f->w4a4_experts)
+      return true;
+  }
   PoolUnit *units = calloc(n, sizeof *units);
   uint32_t *warm = experts_order(L, E, NULL, false);
   bool ok = units && warm && (f->exp_fds = malloc((size_t)m->n_files * sizeof *f->exp_fds));

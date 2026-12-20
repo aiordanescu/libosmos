@@ -150,7 +150,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                                    o->recur_prompt_split},
                          .vision = o->vision,
                          .df_vocab = e->df ? Q4X_DF_VOCAB : 0,
-                         .logit_rows = OSMOS_LOGIT_ROWS};
+                         .logit_rows = OSMOS_LOGIT_ROWS,
+                         .int4 = o->int4,
+                         .int4_dense = o->int4_dense};
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
   const uint32_t whole_r = OSMOS_LOGIT_ROWS < step ? OSMOS_LOGIT_ROWS : step;
@@ -273,7 +275,7 @@ const OsmosFamily osmos_q4x = {
     /* its options (engine_impl.h) */
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_STREAM_NGRAM | OSMOS_TAKES_NPU | OSMOS_TAKES_DRAFT_DEPTH |
         OSMOS_TAKES_DRAFTER_FEATURE |
-        OSMOS_TAKES_RECUR | OSMOS_TAKES_VISION,
+        OSMOS_TAKES_RECUR | OSMOS_TAKES_VISION | OSMOS_TAKES_INT4,
     OSMOS_FILES_TABLE | OSMOS_FILES_OVERLAY,
     m_open,     m_close,       e_create, e_destroy, e_identity, e_stats,
     e_step,     e_kept,      e_block,  s_create,  s_destroy, s_reset,  s_prompt,   s_rollback,

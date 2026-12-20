@@ -18,9 +18,11 @@
 #include "cli.h"
 #include "fit_hint.h"
 #include "multi.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/run/engine.h"
+#include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
 
 /* ---- Mock GPU / Osmos / OsmosSeq engine for pure-host multi.c + round.c testing ---- */
@@ -33,6 +35,8 @@ struct Osmos
   uint32_t kv_page_tokens;
   uint32_t kv_used;
   bool kv_full;
+  uint64_t budget;
+  uint64_t room;
   /* fault/scenario injection */
   bool fail_draft_kv_full;
   bool fail_batch_kv_full_if_drafted;
@@ -85,12 +89,74 @@ void osmos_stats(const Osmos *e, OsmosStats *s)
 {
   memset(s, 0, sizeof *s);
   if (e)
-    s->kv_pages = e->kv_pages, s->kv_used = e->kv_used, s->kv_page_tokens = e->kv_page_tokens;
+    s->budget = e->budget, s->kv_pages = e->kv_pages, s->kv_used = e->kv_used, s->kv_page_tokens = e->kv_page_tokens;
 }
+
+struct OsmosModel
+{
+  OsmosFacts facts;
+};
+
+static struct
+{
+  uint32_t calls;
+  uint64_t budgets[16];
+  bool refuse_zero_int4;
+  bool refuse_lanes; /* oseq_create refused (the room the experts left too small for a lane) */
+  uint32_t lanes_made;
+  uint64_t dense_bytes;
+  uint64_t total_room;
+} g_build_mock;
+
+OsmosFacts osmos_facts(const OsmosModel *m)
+{
+  const OsmosFacts none = {0};
+  return m ? m->facts : none;
+}
+
+bool osmos_machine_room(uint64_t ram_kept, uint64_t *bytes)
+{
+  (void)ram_kept;
+  if (bytes)
+    *bytes = g_build_mock.total_room;
+  return true;
+}
+
+bool osmos_room(const Osmos *e, uint64_t *bytes)
+{
+  if (bytes)
+    *bytes = e ? e->room : 0;
+  return e != NULL;
+}
+
+Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_ERR])
+{
+  if (g_build_mock.calls < 16)
+    g_build_mock.budgets[g_build_mock.calls] = o->budget;
+  g_build_mock.calls++;
+  if (m->facts.streams && o->int4 && !o->int4_dense && g_build_mock.refuse_zero_int4 && o->budget == 0)
+    return osmos_fail(err, "--int4: budget leaves 0.00 GiB"), NULL;
+  if (!m->facts.streams && o->budget != 0)
+    return osmos_fail(err, "an option it does not take: budget"), NULL;
+  Osmos *e = calloc(1, sizeof *e);
+  if (!e)
+    return osmos_fail(err, "out of memory"), NULL;
+  e->kv_pages = 8, e->kv_page_tokens = 512;
+  const uint64_t built = o->budget > g_build_mock.dense_bytes && o->budget != FIT_BUDGET_NOW
+                             ? o->budget
+                             : g_build_mock.dense_bytes;
+  e->budget = built;
+  e->room = g_build_mock.total_room > built ? g_build_mock.total_room - built : 0;
+  return e;
+}
+
+void osmos_destroy(Osmos *e) { free(e); }
 
 OsmosSeq *oseq_create(Osmos *e, char err[OSMOS_ERR])
 {
-  (void)err;
+  if (g_build_mock.refuse_lanes)
+    return osmos_fail(err, "mockfam: a GPU allocation refused"), NULL;
+  g_build_mock.lanes_made++;
   OsmosSeq *s = calloc(1, sizeof *s);
   if (s)
     s->e = e, s->reach = OSMOS_MAX_BLOCK;
@@ -385,6 +451,14 @@ static void test_cli(void)
   assert(serve_cli_parse((int)(sizeof ok2 / sizeof *ok2), ok2, &a, err) && !strcmp(a.drafter_feature, "hc_mixed"));
   char *ok3[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature", "mean"};
   assert(serve_cli_parse((int)(sizeof ok3 / sizeof *ok3), ok3, &a, err) && !strcmp(a.drafter_feature, "mean"));
+  char *ok4[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--int4"};
+  assert(serve_cli_parse((int)(sizeof ok4 / sizeof *ok4), ok4, &a, err) && a.int4 && !a.no_int8);
+  char *ok5[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--int4-dense"};
+  assert(serve_cli_parse((int)(sizeof ok5 / sizeof *ok5), ok5, &a, err) && a.int4_dense && !a.int4);
+  assert(w4a4_mat_bytes(16, 32) == W4A4_SUBTILE_BYTES && w4a4_mat_bytes(6656, 19968) == (6656ull / 16) * (19968ull / 32) * 288ull);
+  assert(w4a4_mat_bytes(15, 32) == 0 && w4a4_mat_bytes(16, 48) == 0 && w4a4_mat_bytes(0, 32) == 0);
+  assert(w4a4_act_q_bytes(4, 96) == 4 * 48 && w4a4_act_sx_bytes(4, 96) == 4 * 3 * sizeof(float));
+  assert(w4a4_act_q_bytes(4, 48) == 0 && w4a4_act_sx_bytes(0, 32) == 0);
 
   /* empty string, float narrowing, hex/whitespace, cross-flag violations */
   char *bad_cases[][8] = {
@@ -404,6 +478,9 @@ static void test_cli(void)
       {"osmos-serve", "--model", "/tmp/m.gguf", "--kv-gb", "1e-12", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature", "stream_mean", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--drafter-feature=", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--no-int8", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--int4-dense", "--no-int8", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--int4-dense", NULL},
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {
@@ -448,6 +525,18 @@ static void test_fit_hint(void)
   /* GPU identity change produces distinct key */
   assert(serve_fit_hint_path(p3, sizeof p3, cache, "GPU-B|gfx1100|24G", &f1, &o, 2, NULL, 0));
   assert(strcmp(p1, p3) != 0);
+
+  /* --int4 toggle produces distinct fit-hint key */
+  OsmosOptions o_i4 = o;
+  o_i4.int4 = true;
+  assert(serve_fit_hint_path(p3, sizeof p3, cache, "GPU-A|gfx1151|128G", &f1, &o_i4, 2, NULL, 0));
+  assert(strcmp(p1, p3) != 0);
+  /* --int4-dense (source-precision experts: other bytes) its own key apart from --int4's */
+  char p_dense[PATH_MAX];
+  OsmosOptions o_i4d = o_i4;
+  o_i4d.int4_dense = true;
+  assert(serve_fit_hint_path(p_dense, sizeof p_dense, cache, "GPU-A|gfx1151|128G", &f1, &o_i4d, 2, NULL, 0));
+  assert(strcmp(p3, p_dense) != 0 && strcmp(p1, p_dense) != 0);
 
   /* R5-A core/ subdir content change produces distinct key */
   f = fopen(r5a_w, "wb");
@@ -1145,10 +1234,93 @@ static void test_cut_mid_round(void)
   free(drv.out_buf), conv_destroy(&conv), images_destroy(&sv.img);
 }
 
+static void test_serve_build_int4(void)
+{
+  const uint64_t GiB = 1ull << 30;
+  OsmosModel moe = {.facts = {.streams = true}};
+  OsmosModel dense = {.facts = {.streams = false}};
+  char err[OSMOS_ERR] = "";
+
+  /* 1. MoE + --int4 + --budget auto (0): never probes budget=0; builds once with FIT_BUDGET_NOW */
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  g_build_mock.refuse_zero_int4 = true;
+  g_build_mock.dense_bytes = 10 * GiB;
+  g_build_mock.total_room = 80 * GiB;
+  {
+    Server sv = {.max_ctx = 4096, .max_tokens = 512, .ram_kept = FIT_RAM_FREE};
+    Conv conv = {0};
+    const OsmosOptions o = {.max_ctx = 4096, .max_tokens = 512, .budget = 0, .int4 = true, .int4_dense = false};
+    assert(serve_build(&sv, &conv, 1, &moe, o, err));
+    assert(g_build_mock.calls == 1 && g_build_mock.budgets[0] == FIT_BUDGET_NOW);
+    serve_unbuild(&sv, &conv, 1);
+  }
+
+  /* 2. MoE + --int4 + explicit --budget: passes explicit budget once */
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  g_build_mock.refuse_zero_int4 = true;
+  g_build_mock.dense_bytes = 10 * GiB;
+  g_build_mock.total_room = 80 * GiB;
+  {
+    Server sv = {.max_ctx = 4096, .max_tokens = 512, .ram_kept = FIT_RAM_FREE};
+    Conv conv = {0};
+    const OsmosOptions o = {.max_ctx = 4096, .max_tokens = 512, .budget = 24 * GiB, .int4 = true, .int4_dense = false};
+    assert(serve_build(&sv, &conv, 1, &moe, o, err));
+    assert(g_build_mock.calls == 1 && g_build_mock.budgets[0] == 24 * GiB);
+    serve_unbuild(&sv, &conv, 1);
+  }
+
+  /* 3. Dense model + --int4 + --budget auto (0): keeps budget=0 (dense families refuse non-zero budget) */
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  g_build_mock.dense_bytes = 10 * GiB;
+  g_build_mock.total_room = 80 * GiB;
+  {
+    Server sv = {.max_ctx = 4096, .max_tokens = 512, .ram_kept = FIT_RAM_FREE};
+    Conv conv = {0};
+    const OsmosOptions o = {.max_ctx = 4096, .max_tokens = 512, .budget = 0, .int4 = true, .int4_dense = false};
+    assert(serve_build(&sv, &conv, 1, &dense, o, err));
+    assert(g_build_mock.calls == 1 && g_build_mock.budgets[0] == 0);
+    serve_unbuild(&sv, &conv, 1);
+  }
+
+  /* 4. MoE + --int4-dense + --budget auto (0): runs auto-sizing starting from budget=0 */
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  g_build_mock.dense_bytes = 10 * GiB;
+  g_build_mock.total_room = 80 * GiB;
+  {
+    Server sv = {.max_ctx = 4096, .max_tokens = 512, .ram_kept = FIT_RAM_FREE};
+    Conv conv = {0};
+    const OsmosOptions o = {.max_ctx = 4096, .max_tokens = 512, .budget = 0, .int4 = true, .int4_dense = true};
+    assert(serve_build(&sv, &conv, 1, &moe, o, err));
+    assert(g_build_mock.calls >= 2 && g_build_mock.budgets[0] == 0);
+    serve_unbuild(&sv, &conv, 1);
+  }
+  /* 5. MoE + --int4 + --budget auto: the experts leave no room for the lanes - refused as --int4's (the room the
+     experts left named, --int4-dense offered), never a bare allocation failure, and never a second build */
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  g_build_mock.refuse_zero_int4 = true;
+  g_build_mock.refuse_lanes = true;
+  g_build_mock.dense_bytes = 79 * GiB;
+  g_build_mock.total_room = 80 * GiB;
+  {
+    Server sv = {.max_ctx = 4096, .max_tokens = 512, .ram_kept = FIT_RAM_FREE};
+    Conv conv[2] = {{0}};
+    const OsmosOptions o = {.max_ctx = 4096, .max_tokens = 512, .budget = 0, .int4 = true, .int4_dense = false};
+    err[0] = 0;
+    assert(!serve_build(&sv, conv, 2, &moe, o, err));
+    assert(g_build_mock.calls == 1 && sv.e == NULL);
+    assert(strstr(err, "--int4") && strstr(err, "1.00 GiB") && strstr(err, "2 lanes") && strstr(err, "--int4-dense") &&
+           strstr(err, "a GPU allocation refused"));
+  }
+  memset(&g_build_mock, 0, sizeof g_build_mock);
+  printf("  serve_build --int4/--int4-dense auto-budget (MoE FIT_BUDGET_NOW, dense 0, --int4-dense sized, lanes "
+         "refused as --int4's) ok\n");
+}
+
 int main(void)
 {
   printf("[test_serve_safety] start\n");
   test_cut_mid_round();
+  test_serve_build_int4();
   test_cli();
   test_fit_hint();
   test_images_rows();

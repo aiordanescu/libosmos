@@ -45,6 +45,7 @@ typedef struct MgOptions
   uint64_t kv_bytes;             /* optional global KV pool byte cap (0: use kv_tokens; mutually exclusive) */
   MgKvType kv_type;              /* global NoPE KV storage format (default MG_KV_Q4_1) */
   bool no_w4a8;                  /* disable FQ4 W4A8 iu8/sudot4 path; use W4A16 (for golden/KLD A/B) */
+  bool int4;                     /* opt-in W4A4 native iu4/RHT32 execution (mutually exclusive with no_w4a8) */
   bool vision;                   /* allow MgSpan image embeddings in steps */
   struct OsmosLedger *ledger;    /* borrowed GPU/pinned accounting ledger (NULL: uncounted) */
   const struct Q4xDflash *dflash; /* borrowed DFlash-2 drafter (NULL: disabled) */
@@ -60,6 +61,7 @@ uint32_t mg_forward_kv_pages(const MgForward *f);
 uint32_t mg_forward_kv_used(const MgForward *f);
 bool mg_forward_kv_full(const MgForward *f);
 bool mg_forward_w4a8(const MgForward *f);
+bool mg_forward_int4(const MgForward *f);
 uint64_t mg_identity(const MgForward *f);
 
 MgSeq *mg_seq_create(MgForward *f, char err[OSMOS_ERR]);

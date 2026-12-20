@@ -22,7 +22,7 @@
 static const void *join(Lfm3Forward *f, const GgufTensor *const *t, int k, bool *ok)
 {
   for (int i = 0; i < k; i++)
-    if (!t[i] || t[i]->type != t[0]->type)
+    if (!t[i] || !lfm3_dev(f, t[i]) || t[i]->type != t[0]->type)
       return NULL;
   void *buf = gpu_joint_concat(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, t, k, &f->joints[f->n_joints++]);
   if (!buf)
@@ -30,10 +30,86 @@ static const void *join(Lfm3Forward *f, const GgufTensor *const *t, int k, bool 
   return buf;
 }
 
+static bool repack_w4a4_one(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, bool *repacked, char *err)
+{
+  *repacked = false;
+  if (!t || !w4a4_takes(t->type, rows, cols))
+    return true;
+  const size_t idx = (size_t)(t - f->w->model->tensors);
+  if (!f->dev[idx])
+    return true;
+  if (!lfm3_alloc(&f->bufs, &f->w4a4[idx], w4a4_mat_bytes(rows, cols)))
+    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (W4A4 repack)");
+  if (!w4a4_repack(t->type, f->dev[idx], rows, cols, f->w4a4[idx], f->st) || !gpu_stream_drain(f->st))
+    return osmos_fail(err, "lfm3: W4A4 repack failed on %s", t->name);
+  ledger_free(f->ledger, f->dev[idx]);
+  f->dev[idx] = NULL;
+  f->in_joint[idx] = true;
+  *repacked = true;
+  return true;
+}
+
+static bool repack_w4a4(Lfm3Forward *f, bool want_int4, char *err)
+{
+  const size_t nt = f->w->model->n_tensors ? f->w->model->n_tensors : 1;
+  if (!(f->in_joint = calloc(nt, sizeof *f->in_joint)))
+    return osmos_fail(err, "out of memory (tensor ownership table)");
+  if (!want_int4)
+    return true;
+  if (!(f->w4a4 = calloc(nt, sizeof *f->w4a4)))
+    return osmos_fail(err, "out of memory (W4A4 table)");
+  const Lfm3Geometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
+  const uint32_t H = (uint32_t)g->n_heads, q = H * (uint32_t)g->head_dim;
+  bool any_w4 = false, all_ffn = g->n_layers > 0, ok = true;
+  for (int l = 0; ok && l < g->n_layers; l++)
+  {
+    const Lfm3Layer *L = &f->w->layer[l];
+    bool rep = false;
+    /* Keep state-boundary projections (KV writers k/v and post-mixer out/out_proj) in source precision */
+    if (g->kind[l] == LFM3_CONV)
+    {
+      ok = repack_w4a4_one(f, L->in_proj, 3 * D, D, &rep, err);
+      any_w4 = any_w4 || rep;
+    }
+    else
+    {
+      const struct
+      {
+        const GgufTensor *t;
+        uint32_t r, c;
+      } am[] = {{L->q, q, D}, {L->gate, H, D}};
+      for (size_t i = 0; ok && i < sizeof am / sizeof *am; i++)
+      {
+        ok = repack_w4a4_one(f, am[i].t, am[i].r, am[i].c, &rep, err);
+        any_w4 = any_w4 || rep;
+      }
+    }
+    const struct
+    {
+      const GgufTensor *t;
+      uint32_t r, c;
+    } fm[] = {{L->ffn_gate, ff, D}, {L->ffn_up, ff, D}, {L->ffn_down, D, ff}};
+    for (size_t i = 0; ok && i < sizeof fm / sizeof *fm; i++)
+    {
+      ok = repack_w4a4_one(f, fm[i].t, fm[i].r, fm[i].c, &rep, err);
+      if (rep)
+        any_w4 = true;
+      else
+        all_ffn = false;
+    }
+  }
+  if (!ok)
+    return false;
+  f->int4 = any_w4;
+  f->all_ffn_w4a4 = all_ffn;
+  return true;
+}
+
 static bool joints(Lfm3Forward *f, char *err)
 {
   const Lfm3Geometry *g = &f->w->geo;
-  bool ok = (f->in_joint = calloc(f->w->model->n_tensors, sizeof *f->in_joint)) != NULL;
+  bool ok = true;
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     const Lfm3Layer *L = &f->w->layer[l];
@@ -132,6 +208,8 @@ static uint64_t compute_identity(const Lfm3Forward *f)
     h = fnv_file(f->w->model->paths[i], h);
   if (f->npu)
     h = fnv_u64(0x4e50553200000000ull | NPU_DENSE_LFM3_COLS, h);
+  if (f->int4)
+    h = fnv_u64(0x5734413400000001ull, h);
   return h;
 }
 
@@ -240,6 +318,7 @@ void lfm3_forward_destroy(Lfm3Forward *f)
   kv_pool_destroy(f->kv_pool);
   df_buffers_free(&f->d); /* before gpu_bufs_free (f->d borrows f->scratch) */
   gpu_bufs_free(&f->bufs);
+  free(f->w4a4);
   free(f->slot);
   if (f->df)
     gpu_free_table(f->ledger, f->df->model, f->df_dev, f->df_in_joint);
@@ -256,6 +335,8 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
     return osmos_fail(err, "yarn_static_ctx cannot be combined with stages"), NULL;
   if (!o->yarn_static_ctx && !o->stages && o->n_stages != 0)
     return osmos_fail(err, "n_stages set without stages array"), NULL;
+  if (o->int4 && o->npu)
+    return osmos_fail(err, "lfm3: int4 cannot be combined with NPU dense Q8_0 offload"), NULL;
   const Lfm3Geometry *g = &w->geo;
   const uint64_t ring64 = (uint64_t)g->window + (uint64_t)o->max_tokens + LFM3_MAX_BACK;
   if (ring64 > OPS_ATTN_MAX_KEYS)
@@ -300,8 +381,8 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the step's wait event not made"));
   ok = ok && gpu_upload_table(f->ledger, f->w->model, READ_PIECE, NULL, NULL, &f->dev, err);
-  ok = ok && transpose_conv_weights(f, err) && joints(f, err) && (!o->lsa || lfm3_lsa_load(f, o->lsa, err)) &&
-       lfm3_kv_pool_make(f, o->kv_tokens, err);
+  ok = ok && transpose_conv_weights(f, err) && repack_w4a4(f, o->int4, err) && joints(f, err) &&
+       (!o->lsa || lfm3_lsa_load(f, o->lsa, err)) && lfm3_kv_pool_make(f, o->kv_tokens, err);
   if (ok)
     f->head = lfm3_dev(f, w->embd), f->head_type = w->embd->type;
   ok = ok && (o->head == LFM3_HEAD_FILE || o->head == LFM3_HEAD_Q8_0 || osmos_fail(err, "a head this build does not make")) &&
@@ -336,6 +417,8 @@ uint64_t lfm3_forward_kv_bytes(const Lfm3Forward *f) { return f ? f->kv_bytes : 
 uint32_t lfm3_forward_kv_pages(const Lfm3Forward *f) { return f && f->kv_pool ? kv_pool_total(f->kv_pool) : 0; }
 uint32_t lfm3_forward_kv_used(const Lfm3Forward *f) { return f && f->kv_pool ? kv_pool_used(f->kv_pool) : 0; }
 bool lfm3_forward_kv_full(const Lfm3Forward *f) { return f ? f->kv_full : false; }
+bool lfm3_forward_int4(const Lfm3Forward *f) { return f && f->int4; }
+bool lfm3_forward_reads_apart(const Lfm3Forward *f) { return !f || !f->int4 || f->lsa; }
 void lfm3_forward_kv_shuffle(Lfm3Forward *f, uint64_t seed)
 {
   if (f && f->kv_pool)

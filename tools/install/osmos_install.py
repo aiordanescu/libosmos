@@ -3,7 +3,7 @@
 
     tools/install/osmos_install.py --list
     tools/install/osmos_install.py ud-iq1_s [ud-iq1_m] [--models DIR] [--have DIR ...] [--trust-size]
-                                   [--abliterated|--liberated] [--q5k-dense] [--q8-dense] [--vision] [--dflash2]
+                                   [--abliterated|--liberated] [--q5k-dense] [--q8-dense] [--int4|--int4-dense] [--vision] [--dflash2]
                                    [--recur [CHECKPOINT] [--recur-passes T] [--recur-cd OMEGA]
                                     [--recur-prompt-split]]
                                    [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
@@ -348,6 +348,13 @@ def parser():
     ap.add_argument("--dflash2", action="store_true",
                     help="the pack's DFlash2 block drafter (opt-in: Qwen4-35B-A3B's, unsloth's Q8_0 GGUF of RadixArk's "
                          "checkpoint) fetched and named osmos.json's drafter, in place of the inline MTP head")
+    ap.add_argument("--int4", action="store_true",
+                    help="opt-in whole-engine W4A4 (--int4): repack eligible dense + resident routed MoE experts to "
+                         "W4H32 at load (gfx1151 iu4 WMMA; faster & lower VRAM, slight quality shift; incompatible with --npu); "
+                         "osmos-serve refuses the pack if its routed experts do not fit as W4H32 (then --int4-dense)")
+    ap.add_argument("--int4-dense", action="store_true",
+                    help="--int4 with a MoE's routed experts kept in source precision (streamed or resident as the "
+                         "budget gives): the same results on any machine, for a pack whose W4H32 experts do not fit")
     ap.add_argument("--npu", action="store_true",
                     help="the NPU beside the GPU for prompts (0.7.0, opt-in): its kernels fetched, osmos built with it")
     ap.add_argument("--ctx", type=ctx_length, default=None,
@@ -485,6 +492,10 @@ def run():
     for pid in a.packs:
         if pid not in m["packs"]:
             raise SystemExit(f"no pack {pid!r}: --list names them")
+    if a.int4 and a.int4_dense:
+        raise SystemExit("--int4 --int4-dense: one or the other (--int4-dense is --int4 with source-precision experts)")
+    if (a.int4 or a.int4_dense) and a.npu:
+        raise SystemExit("--int4 --npu: whole-engine W4A4 runs on the GPU alone - cannot be combined with --npu")
     if a.rig:
         rig_rooms(m, a.packs, a.ctx)
     recur = recur_ask(m, a)
@@ -528,7 +539,7 @@ def run():
         print(f"the pack {pid}:")
         cfgs.append(layout.lay(m, pid, a.models, a.have, a.trust_size, a.abliterated, get, found, npu=a.npu, ctx=a.ctx,
                                recur=recur, vision=a.vision, dflash2=a.dflash2, q5k_dense=a.q5k_dense,
-                               q8_dense=a.q8_dense))
+                               q8_dense=a.q8_dense, int4="dense" if a.int4_dense else a.int4))
         print(f"  {cfgs[-1]}")
     if a.rig:
         print("rig:")

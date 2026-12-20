@@ -91,10 +91,14 @@ bool q4x_buffers(Q4xForward *f, char *err)
     return osmos_fail(err, "expert tile offsets overflow uint32_t");
   const uint64_t dk = n * k;
   const bool need_q8 = any_q8_layer(f);
+  const uint32_t w4_chunk = (uint32_t)(n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK);
+  const uint64_t w4_ent = f->int4 ? (uint64_t)w4a4_route_max_entries((uint32_t)dk, (uint32_t)g->n_experts, w4_chunk) : 0;
   uint64_t wide = (uint64_t)f->n_taps * D > hd ? (uint64_t)f->n_taps * D : hd;
   wide = max_u64(wide, in);
   wide = max_u64(wide, q);
   wide = max_u64(wide, sff);
+  if (f->int4) /* (a mixer's up's W4A4 input: --int4's alone, the default build's bytes as they were) */
+    wide = max_u64(wide, (uint64_t)g->hc_rank);
   if (f->mtp)
     wide = max_u64(wide, 2 * D);
   if (f->df)
@@ -103,6 +107,27 @@ bool q4x_buffers(Q4xForward *f, char *err)
     wide = max_u64(wide, (uint64_t)f->df->geo.n_heads * (uint64_t)f->df->geo.head_dim);
     wide = max_u64(wide, (uint64_t)f->df->geo.n_embd);
   }
+  const uint64_t w4_wide = (wide + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+  const uint64_t w4_d = (D + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+  const uint64_t w4_ff = (ff + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+  const uint64_t w4_sff = (sff + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+  const uint64_t w4_side_w = max_u64(w4_d, w4_sff);
+  const uint64_t w4_q_b = f->int4 ? max_u64(w4a4_act_q_bytes((uint32_t)n, (uint32_t)w4_d),
+                                            w4a4_act_q_bytes((uint32_t)pn, (uint32_t)w4_wide))
+                                  : 0;
+  const uint64_t w4_sx_b = f->int4 ? max_u64(w4a4_act_sx_bytes((uint32_t)n, (uint32_t)w4_d),
+                                             w4a4_act_sx_bytes((uint32_t)pn, (uint32_t)w4_wide))
+                                   : 0;
+  const uint64_t w4_hq_b = f->int4 ? max_u64(w4a4_act_q_bytes((uint32_t)dk, (uint32_t)w4_ff),
+                                             w4a4_act_q_bytes((uint32_t)pn, (uint32_t)w4_sff))
+                                   : 0;
+  const uint64_t w4_hsx_b = f->int4 ? max_u64(w4a4_act_sx_bytes((uint32_t)dk, (uint32_t)w4_ff),
+                                              w4a4_act_sx_bytes((uint32_t)pn, (uint32_t)w4_sff))
+                                    : 0;
+  const uint64_t w4_sq_b = f->int4 ? w4a4_act_q_bytes(Q4X_SIDE_STEP, (uint32_t)w4_side_w) : 0;
+  const uint64_t w4_ssx_b = f->int4 ? w4a4_act_sx_bytes(Q4X_SIDE_STEP, (uint32_t)w4_side_w) : 0;
+  const uint64_t w4_shq_b = f->int4 ? w4a4_act_q_bytes(Q4X_SIDE_STEP, (uint32_t)w4_sff) : 0;
+  const uint64_t w4_shsx_b = f->int4 ? w4a4_act_sx_bytes(Q4X_SIDE_STEP, (uint32_t)w4_sff) : 0;
   const uint64_t x16 = (uint64_t)MM_MAX_TOKENS * wide * 2, xe16 = slots * (D > ff ? D : ff) * 2;
   /* b.xe16 also holds a mixer's up's f16 input (hip_q4x_layers.c down_up: pn tokens x hc_rank, whole tiles) */
   if (xe16 < (pn + MM_TILE - 1) / MM_TILE * MM_TILE * (uint64_t)g->hc_rank * 2)
@@ -198,6 +223,19 @@ bool q4x_buffers(Q4xForward *f, char *err)
       {&b->q_xd, need_q8 ? n * (D / 32) * F : 0, 0},
       {&b->q_h, need_q8 ? dk * ff : 0, 0},
       {&b->q_hd, need_q8 ? dk * (ff / 32) * F : 0, 0},
+      {&b->w4_q, w4_q_b, 0},
+      {&b->w4_sx, w4_sx_b, 0},
+      {&b->w4_hq, w4_hq_b, 0},
+      {&b->w4_hsx, w4_hsx_b, 0},
+      {&b->w4_sq, w4_sq_b, 0},
+      {&b->w4_ssx, w4_ssx_b, 0},
+      {&b->w4_shq, w4_shq_b, 0},
+      {&b->w4_shsx, w4_shsx_b, 0},
+      {&b->w4_gidx, f->int4 ? dk * 4 : 0, 0},
+      {&b->w4_sidx, f->int4 ? dk * 4 : 0, 0},
+      {&b->w4_cnt, f->int4 ? w4_ent * 4 : 0, 0},
+      {&b->w4_xrow, f->int4 ? w4_ent * 4 : 0, 0},
+      {&b->w4_wptr, f->int4 ? 3 * w4_ent * sizeof(void *) : 0, 0},
       {&b->x16b, (uint64_t)MM_SILU_MAX_TOKENS * max_u64(sff, (uint64_t)g->hc_rank) * 2, 0},
       {&b->ptr, Q4X_GROUP_TENSORS * entries * sizeof(void *), 0},
       {&b->ple_rows, f->stream_ngram ? 0 : n * (uint64_t)g->ple_heads * 4, 1},

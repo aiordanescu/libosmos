@@ -12,6 +12,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/mc5/forward.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/kv_pool_hip.h"
@@ -28,6 +29,7 @@
 /* a decode / verify step's tokens up to which its attention writes the output projection's f16 rows itself (fa_dec16's
    side output) - past it they are rounded from att: 0.25.2's bound, a speed choice (the same f16 either way) */
 #define MC5_ATT_X16_DECODE 32
+#define MC5_W4_SIDE_TOKENS 64u
 
 /* matrices on one input, for a non-WMMA shared expert on decode: each type's members concatenated into one matrix */
 typedef struct Mc5Joint
@@ -71,7 +73,11 @@ struct Mc5Forward
      table [MoE layer][gate, up, down][expert] (route_tok's) and its host copy; else the membrane's per step */
   Experts ex;
   int *xfds;
-  bool whole, q8;
+  bool whole, q8, int4, int4_dense, w4a4_experts;
+  uint8_t *w4_m;
+  int64_t w4_dense_delta;
+  uint8_t *w4_q, *w4_hq, *w4_sq, *w4_shq;
+  float *w4_sx, *w4_hsx, *w4_ssx, *w4_shsx;
   const void **exp_tab, **h_tab;
   const void *(*h_ex)[POOL_PARTS];
   uint64_t fixed_bytes, pinned_bytes;
@@ -180,7 +186,9 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
 bool mc5_stream_bufs_make(Mc5Forward *f, char *err);
 
 /* hip_mc5_mat.c */
-bool mc5_mm_takes(const GgufTensor *t, uint32_t rows, uint32_t cols);
+bool mc5_is_w4a4(const Mc5Forward *f, const GgufTensor *t);
+bool mc5_repack_w4a4(Mc5Forward *f, char *err);
+bool mc5_mm_takes(const Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols);
 bool mc5_attn_x16(const Mc5Forward *f, int l);
 bool mc5_attn_all_mm(const Mc5Forward *f, int l);
 bool mc5_ffn_x16(const Mc5Forward *f, int l);
@@ -188,6 +196,8 @@ bool mc5_dense_all_mm(const Mc5Forward *f, int l);
 bool mc5_mat(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y);
 bool mc5_mat_ready(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
                    float *y, bool ready);
+bool mc5_mat_ready_on(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
+                      float *y, bool ready, void *st);
 bool mc5_mat_pair(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
                   float *y1, const float *x, uint32_t cols, uint32_t n, bool *ready);
 bool mc5_mat_pair_on(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1,

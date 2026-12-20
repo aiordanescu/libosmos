@@ -2926,5 +2926,66 @@ class Versions(unittest.TestCase):
             self.assertEqual((r["mine"], r["command"].split()[0]), ("kept", "/api2"))
 
 
+class Int4(unittest.TestCase):
+    def _manifest(self, d, extra_settings=None):
+        s1 = os.path.join(d, "src", "m-00001-of-00001.gguf")
+        os.makedirs(os.path.dirname(s1), exist_ok=True)
+        gguf(s1, 1, 1, b"weights" * 256)
+        st = {"max_context": 65536, "max_tokens": 4096}
+        if extra_settings:
+            st.update(extra_settings)
+        return {
+            "version": 1,
+            "rig": RIG_PIN,
+            "files": {"s1": entry(s1)},
+            "packs": {"p": {"title": "P", "shards": ["s1"], "table": None, "picks": None, "drafter": [],
+                            "overlay": None, "settings": st, "rig": ROW}},
+        }
+
+    def test_flag_and_layout(self):
+        self.assertTrue(osmos_install.parser().parse_args(["muse-glimmer-1.5", "--int4"]).int4)
+        self.assertFalse(osmos_install.parser().parse_args(["muse-glimmer-1.5"]).int4)
+        with tempfile.TemporaryDirectory() as d:
+            m = self._manifest(d)
+            models = os.path.join(d, "models")
+            cfg_path = layout.lay(m, "p", models, [os.path.join(d, "src")], False, False, None, int4=True)
+            cfg = layout.read_config(cfg_path)
+            self.assertIs(cfg.get("int4"), True)
+            # Without int4, key is absent
+            cfg_path2 = layout.lay(m, "p", models, [os.path.join(d, "src")], False, False, None, int4=False)
+            self.assertNotIn("int4", layout.read_config(cfg_path2))
+            cfg_path3 = layout.lay(m, "p", models, [os.path.join(d, "src")], False, False, None, int4="dense")
+            self.assertEqual(layout.read_config(cfg_path3).get("int4"), "dense")
+
+    def test_dense_flag(self):
+        self.assertTrue(osmos_install.parser().parse_args(["muse-glimmer-1.5", "--int4-dense"]).int4_dense)
+        with mock.patch.object(sys, "argv", ["osmos_install.py", "osmos1.7b-q8", "--int4", "--int4-dense",
+                                             "--dry-run"]):
+            with self.assertRaises(SystemExit) as cm:
+                osmos_install.run()
+        self.assertIn("--int4 --int4-dense", str(cm.exception))
+
+    def test_strips_int8_false_for_int4(self):
+        # Packs like inkling-2-mini ship "int8": False in pack settings; --int4 strips it so osmos-serve accepts it
+        with tempfile.TemporaryDirectory() as d:
+            m = self._manifest(d, extra_settings={"int8": False})
+            models = os.path.join(d, "models")
+            cfg_path = layout.lay(m, "p", models, [os.path.join(d, "src")], False, False, None, int4=True)
+            cfg = layout.read_config(cfg_path)
+            self.assertIs(cfg.get("int4"), True)
+            self.assertNotIn("int8", cfg)
+
+    def test_refuses_int4_with_npu(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = self._manifest(d)
+            with self.assertRaisesRegex(layout.LayoutError, "int4.*npu"):
+                layout.lay(m, "p", os.path.join(d, "models"), [os.path.join(d, "src")], False, False, None,
+                           npu=True, int4=True)
+            with mock.patch.object(sys, "argv", ["osmos_install.py", "osmos1.7b-q8", "--int4", "--npu", "--dry-run"]):
+                with self.assertRaises(SystemExit) as cm:
+                    osmos_install.run()
+            self.assertIn("--int4 --npu", str(cm.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

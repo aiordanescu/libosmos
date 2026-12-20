@@ -156,6 +156,9 @@ void serve_cli_print_help(FILE *out)
         "  --stream-ngram             Stream Qwen n-gram table from SSD\n"
         "  --no-guess                 Disable one-layer-ahead expert prefetch\n"
         "  --no-int8                  Disable int8 routed-expert decode path\n"
+        "  --int4                     Opt-in whole-engine W4A4 execution (RHT32 + iu4 WMMA); a MoE's routed\n"
+        "                             experts too, refused when they do not fit\n"
+        "  --int4-dense               --int4 with the routed experts kept in source precision\n"
         "  --rope-stages <f:s,...>    YaRN RoPE stages (from:factor,...)\n\n"
         "Context, batching & memory:\n"
         "  --max-context N[k|m]       Max sequence context (default 1048576, 1..16777216)\n"
@@ -220,6 +223,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--stream-ngram", &a->stream_ngram},
       {"--kv-q8", &a->kv_q8},
       {"--no-int8", &a->no_int8},
+      {"--int4", &a->int4},
+      {"--int4-dense", &a->int4_dense},
       {"--no-draft-depth", &a->no_draft_depth},
       {"--profile", &a->profile},
       {"--stats", &a->stats},
@@ -288,6 +293,10 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return true;
   if (!a->model)
     return osmos_fail(err, "--model is required (try --help)");
+  if (a->int4 && a->int4_dense)
+    return osmos_fail(err, "--int4 and --int4-dense cannot be combined (--int4-dense is --int4 with source experts)");
+  if ((a->int4 || a->int4_dense) && a->no_int8)
+    return osmos_fail(err, "--int4 and --no-int8 cannot be combined");
   if (!serve_parse_u32(slot_cap_s, SERVE_SLOT_CAP_DEFAULT, 1, SERVE_SLOT_CAP_MAX, &a->sf.cap))
     return osmos_fail(err, "--slot-cap '%s': whole integer in 1..%u", slot_cap_s, SERVE_SLOT_CAP_MAX);
   if (!serve_parse_num(slot_gb_s, SERVE_SLOT_GB_DEFAULT, SERVE_SLOT_GB_MIN, SERVE_GIB_MAX, &a->sf.gb))

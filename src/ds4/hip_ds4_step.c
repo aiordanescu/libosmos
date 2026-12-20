@@ -39,11 +39,19 @@ static bool layer_in(Forward *f, int l, const float *pre, int *nth, char *err)
   fwd_probe(f, "h_in", l, p, b->h, n * hc * D, false);
   const bool done = f->hcp_next;
   f->hcp_next = false;
+  /* (--int4's: the x16 only for a matrix that reads it; without it every step's, as before) */
+  const bool attn_x16 = !f->probe && (!f->int4 || fwd_mm_takes(fwd_type(f, L->q_a), g->q_lora, D) ||
+                                      fwd_mm_takes(fwd_type(f, L->kv), g->head_dim, D) ||
+                                      (g->compress[l] && g->kv_source[l] &&
+                                       (fwd_mm_takes(fwd_type(f, L->comp_kv), g->head_dim, D) ||
+                                        (L->comp_gate && fwd_mm_takes(fwd_type(f, L->comp_gate), g->head_dim, D)))) ||
+                                      (g->compress[l] && g->ix_source[l] &&
+                                       fwd_mm_takes(fwd_type(f, L->ix_proj), g->ix_heads, D)));
   bool ok = (done || ops_hc_dot(fwd_f32(f, L->hc_attn_fn), b->h, hc, D, n, b->hcp, NULL)) &&
             ops_hc_mix_pre_rms(b->hcp, fwd_f32(f, L->hc_attn_scale), fwd_f32(f, L->hc_attn_base), hc, D, g->rms_eps,
                                g->hc_eps, g->sinkhorn_iters, n, b->a_pre, b->a_post, b->a_comb, b->h, pre,
-                               fwd_f32(f, L->attn_norm), b->x, f->probe ? NULL : b->x16, f->probe ? NULL : f->ovf_dev,
-                               NULL, NULL, NULL);
+                               fwd_f32(f, L->attn_norm), b->x, attn_x16 ? b->x16 : NULL,
+                               attn_x16 ? f->ovf_dev : NULL, NULL, NULL, NULL);
   if (!ok)
     return osmos_fail(err, "a GPU call failed (the attention's mixes)");
   (void)fwd_part(f, 2, &pt);
@@ -54,8 +62,12 @@ static bool layer_in(Forward *f, int l, const float *pre, int *nth, char *err)
   if (!fwd_attention(f, l, err))
     return false;
   (void)fwd_part(f, 3, &pt);
-  f->xf_x16 = f->n_sub == 1 && !f->probe;
-  f->xf_q8 = f->xf_x16 && fwd_small(f, n * (uint32_t)g->n_used) && D % LANE_Q8_VALUES == 0 && fwd_lane_q8(f, l);
+  f->xf_x16 = f->n_sub == 1 && !f->probe &&
+              (!f->w4a4_experts || fwd_mm_takes(fwd_type(f, L->router), g->n_experts, D) ||
+               fwd_mm_takes(fwd_type(f, L->sh_gate), g->expert_ff, D) ||
+               fwd_mm_takes(fwd_type(f, L->sh_up), g->expert_ff, D));
+  f->xf_q8 = !f->w4a4_experts && f->xf_x16 && fwd_small(f, n * (uint32_t)g->n_used) && D % LANE_Q8_VALUES == 0 &&
+             fwd_lane_q8(f, l);
   ok = ops_hc_post_dot(b->y, b->h, b->a_post, b->a_comb, hc, D, n, b->mid, fwd_f32(f, L->hc_ffn_fn), b->hcp, NULL) &&
        ops_hc_mix_pre_rms(b->hcp, fwd_f32(f, L->hc_ffn_scale), fwd_f32(f, L->hc_ffn_base), hc, D, g->rms_eps, g->hc_eps,
                           g->sinkhorn_iters, n, b->f_pre, b->f_post, b->f_comb, b->mid, b->a_pre,
@@ -233,7 +245,8 @@ static bool fail_held(Forward *f)
     char rerr_[OSMOS_ERR] = "";
     overflow_reset(&f->ovf, rerr_);
   }
-  membrane_end(f->mem);
+  if (f->mem)
+    membrane_end(f->mem);
   return false;
 }
 
@@ -270,7 +283,7 @@ bool forward_batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t
 static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t n, bool *placed, char err[OSMOS_ERR])
 {
   const Geometry *g = f->g;
-  if (!membrane_warm(f->mem, err))
+  if (f->mem && !membrane_warm(f->mem, err))
     return false;
   fwd_whole_init(f);
   f->vocab_rows = 0, f->tap_n = 0;
@@ -338,7 +351,8 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
   if (f->pf.on)
     f->pf.s[f->pf.kind][7] += fwd_now() - pt, f->pf.steps[f->pf.kind]++, f->pf.tokens[f->pf.kind] += n,
         f->pf.step_s[f->pf.kind] += fwd_now() - pf0;
-  membrane_end(f->mem);
+  if (f->mem)
+    membrane_end(f->mem);
   if (f->ovf_host[1])
     return overflow_reset(&f->ovf, NULL),
            osmos_fail(err, "a pruned expert asked for: the router's mask let it through");

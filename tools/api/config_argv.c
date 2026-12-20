@@ -71,6 +71,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push(argv, &n, "--kv-q8");
   if (ok && c->no_int8)
     ok = push(argv, &n, "--no-int8");
+  if (ok && c->int4)
+    ok = push(argv, &n, c->int4_dense ? "--int4-dense" : "--int4");
   if (ok && c->no_draft_depth)
     ok = push(argv, &n, "--no-draft-depth");
   if (ok && c->drafter_feature[0])

@@ -30,6 +30,7 @@ void q4x_forward_destroy(Q4xForward *f)
   q4x_recur_destroy(f);
   membrane_destroy(f->mem); /* its readers stopped, then its memory */
   host_slots_destroy(f->exp_slots), host_slots_destroy(f->exp_stream);
+  w4a4_experts_destroy(&f->w4_ex);
   for (int i = 0; f->exp_fds && i < f->w->model->n_files; i++)
     if (f->exp_fds[i] >= 0)
       close(f->exp_fds[i]);
@@ -37,6 +38,7 @@ void q4x_forward_destroy(Q4xForward *f)
   free(f->h_ex), free(f->h_by), free(f->h_row), free(f->h_run), free(f->h_est), free(f->h_gidx);
   free(f->h_hidx), free(f->h_cnt), free(f->h_ent), free(f->moe_build);
   free(f->bf16r_m), free(f->bf16r_ov), free(f->bf16r_mtp);
+  free(f->w4_m), free(f->w4_ov);
   q4x_free_table(f, f->w->model, f->dev);
   if (f->w->table && f->tab_dev)
     q4x_free_table(f, f->w->table, f->tab_dev);
@@ -103,12 +105,18 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
     return osmos_fail(err, "an MTP head not of these weights"), NULL;
   if (o->npu && !(o->npu_share > 0.0f && o->npu_share < 1.0f))
     return osmos_fail(err, "the NPU: a directory and a share in (0, 1)"), NULL;
+  if (o->int4 && o->no_int8)
+    return osmos_fail(err, "q4x: --int4 cannot be combined with --no-int8"), NULL;
+  if (o->int4 && o->npu)
+    return osmos_fail(err, "q4x: --int4 cannot be combined with --npu"), NULL;
   Q4xForward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
   f->w = w, f->mtp = mtp, f->max_ctx = max_ctx, f->max_tokens = max_tokens, f->stream_ngram = o->stream_ngram;
   f->logit_rows = o->logit_rows && o->logit_rows < max_tokens ? o->logit_rows : max_tokens;
   f->bf16_mm = w->output->type == QTYPE_BF16;
+  f->int4 = o->int4;
+  f->int4_dense = o->int4_dense;
   f->no_int8 = o->no_int8;
   f->draft_depth = !o->no_draft_depth;
   f->vision = o->vision;
@@ -213,25 +221,26 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
       (mtp && ((mtp->model != w->model && !q4x_upload_mtp(f->ledger, mtp->model, &f->mtp_dev, err)) ||
                !q4x_mtp_buffers(f, err))) ||
       (f->df && (!q4x_upload(f->ledger, NULL, f->df->model, NULL, NULL, &f->df_dev, err) || !q4x_df_buffers(f, err))) ||
-      !q4x_repack_bf16r(f, err))
+      !q4x_repack_w4a4(f, err) || !q4x_repack_bf16r(f, err))
     return q4x_forward_destroy(f), NULL;
   /* the fixed part, counted (experts_plan's): the tables read, the records' buffers (incl. kv_pool) and recur - not
      the GPU's free memory before and after, which anything else moves */
   const uint64_t bufs_pre_exp = f->bufs.bytes;
-  f->fixed_bytes = gpu_table_bytes(w->model, f->dev, NULL) +
-                   (w->table && f->tab_dev ? gpu_table_bytes(w->table, f->tab_dev, NULL) : 0) +
-                   gpu_table_bytes(w->overlay, f->ov_dev, NULL) +
-                   (mtp && f->mtp_dev ? gpu_table_bytes(mtp->model, f->mtp_dev, NULL) : 0) +
-                   (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->d.bufs.bytes : 0) + f->bufs.bytes +
-                   recur_device_bytes(f->recur) + rowread_cache_bytes(f->ple_read);
+  const uint64_t raw_fixed = gpu_table_bytes(w->model, f->dev, NULL) +
+                             (w->table && f->tab_dev ? gpu_table_bytes(w->table, f->tab_dev, NULL) : 0) +
+                             gpu_table_bytes(w->overlay, f->ov_dev, NULL) +
+                             (mtp && f->mtp_dev ? gpu_table_bytes(mtp->model, f->mtp_dev, NULL) : 0) +
+                             (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->d.bufs.bytes : 0) +
+                             f->bufs.bytes + recur_device_bytes(f->recur) + rowread_cache_bytes(f->ple_read);
+  f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
   const uint64_t budget = o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget;
   if (!q4x_experts(f, budget, o->npu != NULL, err) ||
       (o->npu && !q4x_npu_make(f, o->npu, o->npu_share, err)) ||
       !q4x_room_left(f, "the forward", err)) /* room check after NPU allocs so NPU cannot bypass FIT_HEADROOM */
     return q4x_forward_destroy(f), NULL;
-  f->fixed_bytes += (f->bufs.bytes - bufs_pre_exp) + f->npu_bytes;
+  f->fixed_bytes += (f->bufs.bytes - bufs_pre_exp) + f->w4_ex.bytes + f->npu_bytes;
   const bool q8_dims = !f->no_int8 && f->b.q_gidx && w->geo.n_embd % 32 == 0 && w->geo.ff_exp % 32 == 0;
-  if (q8_dims && (f->exp_tab || f->mem))
+  if (q8_dims && !f->w4a4_experts && (f->exp_tab || f->mem))
     for (int l = 0; l < w->geo.n_layers; l++)
     {
       const Q4xLayer *L = &w->layer[l];

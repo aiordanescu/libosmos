@@ -21,19 +21,27 @@ static bool attention(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t 
   double t = f->pf.on > 1 ? mc5_now() : 0;
   bool ready = !f->probe && n <= f->x16_rows && mc5_attn_x16(f, l);
   const bool batch4 = ready && n <= MM_BATCH_TOKENS && L->gate->type == L->q->type && L->k->type == L->q->type &&
-                      L->v->type == L->q->type && mc5_mm_takes(L->q, q, D) && mc5_mm_takes(L->gate, q, D) &&
-                      mc5_mm_takes(L->k, kv, D) && mc5_mm_takes(L->v, kv, D);
+                      L->v->type == L->q->type && mc5_mm_takes(f, L->q, q, D) && mc5_mm_takes(f, L->gate, q, D) &&
+                      mc5_mm_takes(f, L->k, kv, D) && mc5_mm_takes(f, L->v, kv, D);
+  const bool w4_all = f->int4 && mc5_is_w4a4(f, L->q) && mc5_is_w4a4(f, L->gate) && mc5_is_w4a4(f, L->k) &&
+                      mc5_is_w4a4(f, L->v);
   MmPart ap[4] = {{mc5_dev(f, L->q), q, f->x16, f->q, q},
                   {mc5_dev(f, L->gate), q, f->x16, f->gate, q},
                   {mc5_dev(f, L->k), kv, f->x16, f->k, kv},
                   {mc5_dev(f, L->v), kv, f->x16, f->v, kv}};
+  const W4a4Act w4_a = {f->w4_q, f->w4_sx, D, n};
+  const W4a4Out w4_o[4] = {{mc5_dev(f, L->q), q, f->q, q},
+                           {mc5_dev(f, L->gate), q, f->gate, q},
+                           {mc5_dev(f, L->k), kv, f->k, kv},
+                           {mc5_dev(f, L->v), kv, f->v, kv}};
   bool ok = mc5_seen(f, "attn_x", l, f->xn, (uint64_t)n * D, false) &&
-            (batch4 ? mm_batch(L->q->type, D, ap, 4, n, f->st)
-                    : (mc5_mat_pair(f, L->q, q, f->q, L->gate, q, f->gate, f->xn, D, n, &ready) &&
-                       mc5_mat_pair(f, L->k, kv, f->k, L->v, kv, f->v, f->xn, D, n, &ready))) &&
+            (w4_all ? (w4a4_quant_x(f->xn, D, n, D, &w4_a, f->st) && w4a4_mat_multi(w4_o, 4, D, &w4_a, n, f->st))
+             : batch4 ? mm_batch(L->q->type, D, ap, 4, n, f->st)
+                      : (mc5_mat_pair(f, L->q, q, f->q, L->gate, q, f->gate, f->xn, D, n, &ready) &&
+                         mc5_mat_pair(f, L->k, kv, f->k, L->v, kv, f->v, f->xn, D, n, &ready))) &&
             mc5_part(f, 0, &t);
   const bool att_x16 = !f->probe && (read || n <= MC5_ATT_X16_DECODE) && n <= f->x16_rows &&
-                       mc5_mm_takes(L->out, D, q);
+                       mc5_mm_takes(f, L->out, D, q);
   Q4xQkKvRun qkr[MC5_MAX_RUNS];
   AttnStep st[MC5_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
@@ -78,9 +86,17 @@ static bool dense(Mc5Forward *f, uint32_t n, int l)
   const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
   double t = f->pf.on > 1 ? mc5_now() : 0;
   bool ready = !f->probe && n <= f->x16_rows && mc5_ffn_x16(f, l);
-  const bool sw_x16 = !f->probe && n <= f->x16_rows && mc5_mm_takes(L->ffn_down, D, ff);
+  const bool sw_x16 = !f->probe && n <= f->x16_rows && mc5_mm_takes(f, L->ffn_down, D, ff);
+  if (f->int4 && !f->probe && mc5_is_w4a4(f, L->ffn_gate) && mc5_is_w4a4(f, L->ffn_up) && mc5_is_w4a4(f, L->ffn_down))
+  {
+    const W4a4Act in_a = {f->w4_q, f->w4_sx, D, n}, mid_a = {f->w4_hq, f->w4_hsx, ff, n};
+    return w4a4_quant_x(f->xn, D, n, D, &in_a, f->st) &&
+           w4a4_gate_up_swiglu(mc5_dev(f, L->ffn_gate), mc5_dev(f, L->ffn_up), ff, D, &in_a, n, &mid_a, f->st) &&
+           w4a4_mat(mc5_dev(f, L->ffn_down), D, ff, &mid_a, n, f->y, D, f->st) && mc5_part(f, 9, &t);
+  }
   const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
   const bool fused_gu = ready && sw_x16 && L->ffn_gate->type == L->ffn_up->type &&
+                        !mc5_is_w4a4(f, L->ffn_gate) && !mc5_is_w4a4(f, L->ffn_up) &&
                         mm_swiglu_x16_ok(L->ffn_gate->type, ff, D) && n16 * ff * 2u <= (uint64_t)f->max_tokens * ff * F;
   if (fused_gu)
     return mm_tokens_swiglu_x16(L->ffn_gate->type, mc5_dev(f, L->ffn_gate), mc5_dev(f, L->ffn_up), ff, D, f->x16, n,
@@ -130,7 +146,7 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
   const GgufTensor *next = !last ? f->w->layer[l + 1].attn_norm : (fuse_out ? f->w->output_norm : NULL);
   const bool next_x16 = !f->probe && next != NULL && n <= f->x16_rows && (last ? head_x16 : mc5_attn_x16(f, l + 1));
   const bool next_all_mm = next != NULL && (last ? !head_rem : mc5_attn_all_mm(f, l + 1));
-  const bool moe_q8 = l >= g->n_dense && mc5_moe_q8(f, l);
+  const bool moe_q8 = !f->w4a4_experts && l >= g->n_dense && mc5_moe_q8(f, l);
   /* on resident non-probe/non-profile decodes, route_tok_scored_q8 rounds xn -> xq/xqd in parallel with routing */
   const bool defer_q8 = moe_q8 && !read && !f->probe && f->pf.on < 2 && f->whole;
   if (tap_done)

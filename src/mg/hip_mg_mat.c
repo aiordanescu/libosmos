@@ -10,8 +10,11 @@ bool mg_mm_takes(const GgufTensor *t, uint32_t rows, uint32_t cols)
 }
 
 bool mg_mat_fq4_or_fb(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x,
-                      const Fq4Act *act, uint32_t n, float *y, bool *x16_ready)
+                      const Fq4Act *act, const W4a4Act *w4, uint32_t n, float *y, bool *x16_ready)
 {
+  const void *mw = mg_w4a4(f, t);
+  if (mw && w4 && w4->q)
+    return w4a4_mat(mw, rows, cols, w4, n, y, rows, f->st);
   const void *fw = mg_fq4(f, t);
   if (fw && act && act->q)
     return fq4_mat(fw, rows, cols, act, n, y, rows, f->st);

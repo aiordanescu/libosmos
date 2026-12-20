@@ -195,7 +195,20 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->eg_h, need_eg_h ? max_u64((nk + MV_MAX_TOKENS) * ffe, (nk + MV_MAX_TOKENS) * L) * M5_F : 0},
   };
   const uint64_t moe_b1 = gpu_arena_bytes(0, moe_base, sizeof moe_base / sizeof *moe_base);
-  const uint64_t moe_end = max_u64(gpu_arena_bytes(moe_b1, moe_read, 1), gpu_arena_bytes(moe_b1, moe_dec, 9));
+  const uint32_t w4_chunk = (uint32_t)(n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK);
+  const uint64_t w4_ent =
+      (f->int4 && has_moe) ? (uint64_t)w4a4_route_max_entries((uint32_t)nk, (uint32_t)E, w4_chunk) : 0;
+  const uint64_t w4_ffe = (ffe + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+  const GpuArenaSlice moe_w4[] = {
+      {(void **)&f->w4_hq, (f->int4 && has_moe) ? w4a4_act_q_bytes((uint32_t)nk, (uint32_t)w4_ffe) : 0},
+      {(void **)&f->w4_hsx, (f->int4 && has_moe) ? w4a4_act_sx_bytes((uint32_t)nk, (uint32_t)w4_ffe) : 0},
+      {(void **)&f->w4_gidx, (f->int4 && has_moe) ? nk * 4 : 0},
+      {(void **)&f->w4_cnt, (f->int4 && has_moe) ? w4_ent * 4 : 0},
+      {(void **)&f->w4_xrow, (f->int4 && has_moe) ? w4_ent * 4 : 0},
+      {(void **)&f->w4_wptr, (f->int4 && has_moe) ? 3 * w4_ent * sizeof(void *) : 0},
+  };
+  uint64_t moe_end = max_u64(gpu_arena_bytes(moe_b1, moe_read, 1), gpu_arena_bytes(moe_b1, moe_dec, 9));
+  moe_end = max_u64(moe_end, gpu_arena_bytes(moe_b1, moe_w4, sizeof moe_w4 / sizeof *moe_w4));
 
   const GpuArenaSlice ph_mtp[] = {
       {(void **)&f->x16_mtp, f->has_mtp ? x16_t * (2 * D) * 2 : 0},
@@ -216,6 +229,15 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
   if (f->vision && !m5_alloc(&f->bufs, &f->vis_dev, n * D * M5_F))
     return fail_alloc(f, err, "m5: GPU memory refused (vision span buffer)");
   f->vis_cap_rows = f->vision ? n : 0;
+  if (f->int4)
+  {
+    uint64_t mw = max_u64(D, max_u64(HQ * HD, GH * GV));
+    mw = max_u64(mw, max_u64(g->n_dense ? (uint64_t)g->n_ff : 0, max_u64(sh, L)));
+    const uint64_t w4_w = (mw + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+    if (!m5_alloc(&f->bufs, &f->w4_q, w4a4_act_q_bytes((uint32_t)n, (uint32_t)w4_w)) ||
+        !m5_alloc(&f->bufs, &f->w4_sx, w4a4_act_sx_bytes((uint32_t)n, (uint32_t)w4_w)))
+      return fail_alloc(f, err, "m5: GPU memory refused (W4A4 activation buffer)");
+  }
 
   gpu_arena_carve(f->scratch, 0, ph_head, 2);
   gpu_arena_carve(f->scratch, 0, ph_gdp, sizeof ph_gdp / sizeof *ph_gdp);
@@ -225,6 +247,7 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
   gpu_arena_carve(f->scratch, 0, moe_base, sizeof moe_base / sizeof *moe_base);
   gpu_arena_carve(f->scratch, moe_b1, moe_read, 1);
   gpu_arena_carve(f->scratch, moe_b1, moe_dec, 9);
+  gpu_arena_carve(f->scratch, moe_b1, moe_w4, sizeof moe_w4 / sizeof *moe_w4);
   f->dsa_attn_scr = f->dsa_ix_scr; /* disjoint: ix_select completes before m5_dsa_attn reads dsa_attn_scr */
   f->xg = f->eg_h; /* disjoint: xg dies before clamped_relu2 writes eg_h */
 

@@ -49,11 +49,23 @@ static bool setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks, 
       t[k++] = (ExpertTensors){NULL, w->layer[l].moe.exp_up, w->layer[l].moe.exp_down, false, true};
   if (f->has_mtp)
     t[k++] = (ExpertTensors){NULL, w->mtp.moe.exp_up, w->mtp.moe.exp_down, false, true};
-  const ExpertsSetup s = {w->model, t, ml, E, budget, f->fixed_bytes, M5_EXPERT_READERS, f->ledger, &f->bufs,
-                          &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, picks,
-                          false};
-  if (!experts_setup_tensors(&s, err))
-    return false;
+  if (f->int4 && !f->int4_dense)
+  {
+    const uint64_t picks_b = (uint64_t)ml * (uint64_t)E * 4u + GPU_BUFS_PAD;
+    if (!experts_try_w4a4_tensors(w->model, t, ml, E, (uint32_t)g->n_used, 0, budget, f->fixed_bytes, picks_b, f->ledger, &f->bufs, f->st,
+                                  &f->ex.w4, &f->exp_tab, &f->h_tab, &f->w4a4_experts, err))
+      return false;
+    if (f->w4a4_experts)
+      f->whole = true;
+  }
+  if (!f->w4a4_experts)
+  {
+    const ExpertsSetup s = {w->model, t, ml, E, budget, f->fixed_bytes, M5_EXPERT_READERS, f->ledger, &f->bufs,
+                            &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, picks,
+                            false};
+    if (!experts_setup_tensors(&s, err))
+      return false;
+  }
   const size_t np = (size_t)ml * E;
   if (!(f->picks_all = calloc(np, sizeof *f->picks_all)))
     return osmos_fail(err, "out of memory (expert pick counters)");
@@ -88,6 +100,8 @@ static uint64_t compute_identity(const M5Forward *f)
     for (int i = 0; i < f->w->overlay->n_files; i++)
       h = fnv_file(f->w->overlay->paths[i], h);
   }
+  if (f->int4)
+    h = fnv_u64(0x5734413400000001ull | (f->w4a4_experts ? 2ull : 0ull), h);
   return h;
 }
 
@@ -109,7 +123,7 @@ void m5_forward_destroy(M5Forward *f)
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint);
   if (f->w->overlay)
     gpu_free_table(f->ledger, f->w->overlay, f->ov_dev, f->in_joint_ov);
-  free(f->in_joint), free(f->in_joint_ov);
+  free(f->in_joint), free(f->in_joint_ov), free(f->w4_m), free(f->w4_ov);
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
   free(f->slot), free(f->last_tok), free(f->last_spans), free(f->h_sidx), free(f->h_rcnt), free(f->rkey);
@@ -130,6 +144,8 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
     return osmos_fail(err, "m5: max_tokens * n_used overflows int32"), NULL;
   if (!m5_geo_kernels_ok(g, err))
     return NULL;
+  if (o->int4 && o->no_int8)
+    return osmos_fail(err, "m5: --int4 cannot be combined with --no-int8"), NULL;
 
   M5Forward *f = calloc(1, sizeof *f);
   if (!f)
@@ -138,6 +154,8 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
   f->x16_tokens = o->max_tokens < MM_X16_ROWS_MAX ? o->max_tokens : MM_X16_ROWS_MAX;
+  f->int4 = o->int4;
+  f->int4_dense = o->int4_dense;
   f->q8 = !o->no_int8 && q8_enabled();
   f->vision = o->vision;
   f->has_mtp = !o->no_mtp && g->mtp_layers > 0 && g->mtp_depth > 0;
@@ -156,15 +174,18 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
             ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "m5: wait event not created")) &&
             m5_resident_load(f, err) && m5_bufs_make(f, kvt, err);
   if (ok)
-    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) +
-                     (w->overlay ? gpu_table_bytes(w->overlay, f->ov_dev, f->in_joint_ov) : 0) + f->repack_extra +
-                     f->bufs.bytes;
+  {
+    const uint64_t raw_fixed = gpu_table_bytes(w->model, f->dev, f->in_joint) +
+                               (w->overlay ? gpu_table_bytes(w->overlay, f->ov_dev, f->in_joint_ov) : 0) +
+                               f->repack_extra + f->bufs.bytes;
+    f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
+  }
   const uint64_t bufs_before = f->bufs.bytes;
   const uint64_t budget = o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget;
   ok = ok && setup_experts(f, budget, o->picks, err) && m5_stream_bufs_make(f, err);
   if (ok)
   {
-    f->fixed_bytes += f->bufs.bytes - bufs_before;
+    f->fixed_bytes += (f->bufs.bytes - bufs_before) + f->ex.w4.bytes;
     f->identity = compute_identity(f);
   }
   if (!ok)

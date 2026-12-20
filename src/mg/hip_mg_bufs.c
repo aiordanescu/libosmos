@@ -97,20 +97,22 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
   const uint64_t kvdim = (uint64_t)g->n_kv_heads * (uint64_t)g->head_dim;
   const uint64_t ff = (uint64_t)g->n_ff;
 
-  /* Size x16 slab tightly: in W4A8 mode only non-FQ4 matrices (e.g. Q8_0 output head on kept rows) use x16 */
+  /* Size x16 slab tightly: in W4A4/W4A8 mode only non-repacked matrices (e.g. output head on kept rows) use x16 */
   uint64_t wide = D;
   uint64_t x16_rows = align16(lr);
-  bool need_n_x16 = !f->w4a8;
+  bool need_n_x16 = !f->w4a8 && !f->int4;
   for (int l = 0; l < g->n_layers; l++)
   {
     const MgLayer *L = &f->w->layer[l];
-    if (!mg_fq4(f, L->q) || !mg_fq4(f, L->k) || !mg_fq4(f, L->v) || !mg_fq4(f, L->gate))
+    if ((!mg_fq4(f, L->q) && !mg_w4a4(f, L->q)) || (!mg_fq4(f, L->k) && !mg_w4a4(f, L->k)) ||
+        (!mg_fq4(f, L->v) && !mg_w4a4(f, L->v)) || (!mg_fq4(f, L->gate) && !mg_w4a4(f, L->gate)))
       need_n_x16 = true;
-    if (!mg_fq4(f, L->out))
+    if (!mg_fq4(f, L->out) && !mg_w4a4(f, L->out))
       need_n_x16 = true, wide = max_u64(wide, qdim);
-    if (!mg_fq4(f, L->ffn_gate) || !mg_fq4(f, L->ffn_up))
+    if ((!mg_fq4(f, L->ffn_gate) && !mg_w4a4(f, L->ffn_gate)) ||
+        (!mg_fq4(f, L->ffn_up) && !mg_w4a4(f, L->ffn_up)))
       need_n_x16 = true;
-    if (!mg_fq4(f, L->ffn_down))
+    if (!mg_fq4(f, L->ffn_down) && !mg_w4a4(f, L->ffn_down))
       need_n_x16 = true, wide = max_u64(wide, ff);
   }
   if (need_n_x16)
@@ -137,6 +139,9 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
   const uint64_t nb_q = qdim / FQ4_GROUP, ns_q = qdim / FQ4_ACT_GROUP;
   const uint64_t nb_ff = ff / FQ4_GROUP, ns_ff = ff / FQ4_ACT_GROUP;
   const bool need_fq4_q = f->w4a8 && !(qdim % FQ4_GROUP);
+  const bool need_w4_q = f->int4 && !(qdim % W4A4_GROUP);
+  const bool need_w4_ff = f->int4 && !(ff % W4A4_GROUP);
+  const bool all_ffn_packed = f->all_ffn_fq4 || f->all_ffn_w4a4;
 
   /* 1. Persistent step buffers */
   const GpuWant persist[] = {
@@ -145,6 +150,8 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
       {&f->act_d.q, f->w4a8 ? n * D : 0},
       {&f->act_d.sx, f->w4a8 ? n * ns_d * MG_F : 0},
       {&f->act_d.xsum, f->w4a8 ? n * nb_d * MG_F : 0},
+      {&f->w4_d.q, f->int4 ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)D) : 0},
+      {&f->w4_d.sx, f->int4 ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)D) : 0},
       {&f->x16, x16_rows * wide * 2u},
       {&f->logits, lr * V * MG_F},
       {&f->ids, lr * 4u},
@@ -154,6 +161,7 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
       !mg_pinned(&f->bufs, &f->pin_ids, lr * 4u))
     return gpu_fail_alloc(f->ledger, err, "GPU memory refused (step persistent buffers)");
   f->act_d.cols = (uint32_t)D, f->act_d.cap_rows = (uint32_t)n;
+  f->w4_d.cols = (uint32_t)D, f->w4_d.cap_rows = (uint32_t)n;
 
   /* 2. Coherent mapped controls: tok, overflow+reserved */
   if (!mg_mapped(&f->bufs, &f->pin_tok, &f->tok, n * 4u) ||
@@ -175,15 +183,20 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
       {(void **)&f->act_q.q, need_fq4_q ? n * qdim : 0},
       {(void **)&f->act_q.sx, need_fq4_q ? n * ns_q * MG_F : 0},
       {(void **)&f->act_q.xsum, need_fq4_q ? n * nb_q * MG_F : 0},
+      {(void **)&f->w4_q.q, need_w4_q ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)qdim) : 0},
+      {(void **)&f->w4_q.sx, need_w4_q ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)qdim) : 0},
       {(void **)&f->attn_scratch, f->attn_scratch_bytes},
   };
+  const bool need_fq4_ff = f->w4a8 && !f->all_ffn_w4a4;
   const GpuArenaSlice s_ffn[] = {
-      {(void **)&f->act_ff.q, f->w4a8 ? n * ff : 0},
-      {(void **)&f->act_ff.sx, f->w4a8 ? n * ns_ff * MG_F : 0},
-      {(void **)&f->act_ff.xsum, f->w4a8 ? n * nb_ff * MG_F : 0},
-      {(void **)&f->act_ff.part, f->w4a8 ? n * ns_ff * MG_F : 0},
-      {(void **)&f->ga, f->all_ffn_fq4 ? 0 : n * ff * MG_F},
-      {(void **)&f->up, f->all_ffn_fq4 ? 0 : n * ff * MG_F},
+      {(void **)&f->act_ff.q, need_fq4_ff ? n * ff : 0},
+      {(void **)&f->act_ff.sx, need_fq4_ff ? n * ns_ff * MG_F : 0},
+      {(void **)&f->act_ff.xsum, need_fq4_ff ? n * nb_ff * MG_F : 0},
+      {(void **)&f->act_ff.part, need_fq4_ff ? n * ns_ff * MG_F : 0},
+      {(void **)&f->w4_ff.q, need_w4_ff ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)ff) : 0},
+      {(void **)&f->w4_ff.sx, need_w4_ff ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)ff) : 0},
+      {(void **)&f->ga, all_ffn_packed ? 0 : n * ff * MG_F},
+      {(void **)&f->up, all_ffn_packed ? 0 : n * ff * MG_F},
   };
   const GpuArenaSlice s_head[] = {
       {(void **)&f->hk, lr * D * MG_F},
@@ -206,6 +219,8 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
   gpu_arena_carve(f->scratch, b_y, s_head, sizeof s_head / sizeof *s_head);
   f->act_q.cols = (uint32_t)qdim, f->act_q.cap_rows = (uint32_t)n;
   f->act_ff.cols = (uint32_t)ff, f->act_ff.cap_rows = (uint32_t)n;
+  f->w4_q.cols = (uint32_t)qdim, f->w4_q.cap_rows = (uint32_t)n;
+  f->w4_ff.cols = (uint32_t)ff, f->w4_ff.cap_rows = (uint32_t)n;
   f->act = f->ga;
 
   if (g->n_swa && !(f->attn_swa = attn_core_create(&sd, f->attn_scratch, f->attn_scratch_bytes, err)))

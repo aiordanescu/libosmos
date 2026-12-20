@@ -13,6 +13,7 @@
 #include <hip/hip_runtime_api.h>
 
 #include "osmos/gpu/kvfmt.h"
+#include "osmos/mem/experts.h"
 #include "osmos/mem/host_slots.h"
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/npu_moe.h"
@@ -28,6 +29,7 @@
 #include "osmos/gpu/npu_pack.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/model/engram.h"
 #include "osmos/npu/npu.h"
 #include "osmos/ds4/forward.h"
@@ -54,6 +56,7 @@
 #define FWD_MAX_RINGS (WEIGHTS_MAX_LAYERS * RECUR_PASSES_MAX)
 #define FWD_GUESS_K 6 /* max next-layer experts guessed per token (clamped to g->n_used) */
 #define FWD_LOOK_MAX_TOK 15 /* max batch tokens for stall-time GPU lookahead (< attn_ds4::kSmallTok) */
+#define DS4_TYPE_W4A4 0x77346134u /* sentinel type for dense weights repacked in-place to W4H32 */
 /* the experts' slots at most: each distinct expert's tokens padded to whole tiles */
 #define FWD_MAX_SLOTS(pairs, experts) \
   ((uint64_t)(pairs) + ((uint64_t)(pairs) < (uint64_t)(experts) ? (uint64_t)(pairs) : (uint64_t)(experts)) * (MM_TILE - 1))
@@ -71,8 +74,12 @@ static inline uint64_t fwd_up_bytes(uint64_t pairs, uint32_t experts, bool has_n
   const uint64_t te = nd + r1 + r2 + pairs / 65;
   const uint64_t tiles_b = pairs * 4 + te * (5 * 4 + 3 * 8) + 2 * slots * 4 + 3 * (uint64_t)experts * 4 + 13 * 16;
   const uint64_t small_b = nd * (4 * 4 + 3 * 8) + 6 * 16;
+  const uint64_t w4_ne = pairs <= (uint64_t)experts ? pairs : (uint64_t)experts + (pairs - (uint64_t)experts) / W4A4_GROUP_CHUNK;
+  const uint64_t w4_b = 2 * pairs * 4 + w4_ne * (2 * 4 + 3 * 8) + 8 * 16;
   uint64_t m = host_b > tiles_b ? host_b : tiles_b;
-  return m > small_b ? m : small_b;
+  if (small_b > m)
+    m = small_b;
+  return w4_b > m ? w4_b : m;
 }
 
 /* a sub-batch's own: all its tokens carry from one layer to the next - swapped into the Forward and its Scratch to
@@ -267,6 +274,10 @@ struct Forward
   bool reading; /* forward_reading: a prompt's read - its steps the large steps' math whatever their size */
   int lane_threads;
   bool no_int8; /* the experts' int8 decode off (ForwardOptions'; the lane's CPU half its own: lane_q8_types) */
+  bool int4, int4_dense, w4a4_experts;
+  W4a4Experts w4_ex;
+  uint8_t *w4_x_q, *w4_s2_q, *w4_moe_q;
+  float *w4_x_sx, *w4_s2_sx, *w4_moe_sx;
   bool draft_depth; /* DSpark margin-calibrated cost-table depth gating (ForwardOptions' no_draft_depth off) */
   uint8_t *lane_up;
   void *lane_dev; /* lane_up's device address (mapped: the kernels read the tables where the host wrote them) */
@@ -399,7 +410,10 @@ static inline uint32_t fwd_type(const Forward *f, const GgufTensor *t)
 
 static inline uint64_t fwd_bytes(const Forward *f, const GgufTensor *t)
 {
-  return fwd_type(f, t) == QUANT_Q5_KR ? t->bytes / QUANT_Q5_K_BYTES * QUANT_Q5_KR_BYTES_A_BLOCK : t->bytes;
+  const uint32_t ty = fwd_type(f, t);
+  if (ty == DS4_TYPE_W4A4)
+    return w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+  return ty == QUANT_Q5_KR ? t->bytes / QUANT_Q5_K_BYTES * QUANT_Q5_KR_BYTES_A_BLOCK : t->bytes;
 }
 
 void fwd_probe(const Forward *f, const char *step, int layer, int index, void *dev, uint64_t n, bool ints);

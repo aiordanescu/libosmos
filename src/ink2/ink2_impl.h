@@ -8,8 +8,10 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/ink2/forward.h"
 #include "osmos/ink2/mtp.h"
+#include "osmos/mem/experts.h"
 #include "osmos/mem/host_slots.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/mem/kv_pool_hip.h"
@@ -25,6 +27,7 @@
    this stage into shared Phase-A2 scratch f->sw_k/f->sw_v, shrinking per-sequence VRAM from ~1.57 GiB to ~243 MiB */
 #define INK2_WIN_STEP 512u
 #define INK2_BX16 6u /* decode mm_batch f16 slots: 0..1 k/v norms, 2..4 loop ctrl concats, 5 loop ctrl gates */
+#define INK2_TYPE_W4A4 0x77346134u /* sentinel type for dense weights repacked in-place to W4H32 */
 
 typedef struct Ink2Dev
 {
@@ -151,8 +154,18 @@ struct Ink2Forward
   float *embed_norm, *out_res_q, *out_norm;
   uint64_t pinned_bytes, fixed_bytes;
   uint64_t *picks;
-  bool v8, bf16_mm, router16, whole, no_int8, reading;
+  bool v8, bf16_mm, router16, whole, no_int8, reading, int4, int4_dense, w4a4_experts;
   bool q8_ok[INK2_MAX_LAYERS], q8_any, step_q8;
+  uint8_t *w4_m;         /* [w->model->n_tensors]: 1 if dense_dev[i] is repacked in-place to W4H32 */
+  W4a4Experts w4_ex;     /* resident GPU W4H32 slabs for routed experts when w4a4_experts is true */
+  uint8_t *w4_x_q;       /* persistent dense W4A4 activation nibbles */
+  float *w4_x_sx;        /* persistent dense W4A4 activation scales */
+  /* Phase B scratch pointers for W4A4 routed experts (carved from f->scratch) */
+  float *w4_eu;
+  uint8_t *w4_q;
+  float *w4_sx;
+  int32_t *w4_gidx, *w4_sidx, *w4_cnt, *w4_xrow;
+  const void **w4_wptr;
   /* whole-build persistent GPU expert metadata */
   const void **exp_tab;
   float *scale_tab;
@@ -258,7 +271,9 @@ bool ink2_whole_tables(Ink2Forward *f, char *err);
 
 /* hip_ink2_mat.c */
 bool ink2_repacks_q5k(const GgufTensor *t);
+bool ink2_is_w4(const Ink2Forward *f, const GgufTensor *t);
 uint32_t ink2_type(const GgufTensor *t);
+uint32_t ink2_mat_type(const Ink2Forward *f, const GgufTensor *t);
 bool ink2_mm_takes(const Ink2Forward *f, uint32_t type, uint32_t rows, uint32_t cols);
 bool ink2_mv(const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y, void *st);
 bool ink2_mat(Ink2Forward *f, const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y);

@@ -50,6 +50,27 @@ static bool moe_whole(Ink2Forward *f, int l, uint32_t n, char *err)
   const float *scales = f->scale_tab + (uint64_t)l * 3 * E;
   uint32_t *picks = f->picks_d + (uint64_t)l * E;
   bool ok = ink2_mat2(f, L->router, d->router, f->logit, NULL, NULL, NULL, f->xn, n, f->router16);
+  if (f->w4a4_experts)
+  {
+    const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
+    const uint32_t max_ent = w4a4_route_max_entries(P, E, chunk);
+    const W4a4Act x_act = {f->w4_q, f->w4_sx, C, f->max_tokens};
+    const W4a4Act h_act = {f->w4_q, f->w4_sx, F, f->max_tokens * K};
+    ok = ok &&
+         ops_router_scored(f->logit, d->router_bias, E, K, g->route_scale, OPS_SCORE_SIGMOID, n, f->pick, pw, f->st) &&
+         w4a4_route(f->pick, pw, n, K, E, chunk, et.tab[0], scales, f->w4_gidx, f->w4_sidx, f->t_sg, f->t_su, f->t_a,
+                    f->w4_cnt, f->w4_xrow, f->w4_wptr, f->overflow, picks, f->st) &&
+         w4a4_quant_x(f->xn, C, n, C, &x_act, f->st) &&
+         w4a4_group(f->w4_wptr, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, F, C, &x_act, f->eg, F, f->st) &&
+         w4a4_group(f->w4_wptr + max_ent, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, F, C, &x_act, f->w4_eu, F,
+                    f->st) &&
+         ink2_swiglu_rows(f->eg, f->w4_eu, f->t_sg, f->t_su, F, g->gate_softcap, g->up_softcap, P, f->eg, f->st) &&
+         w4a4_quant_x(f->eg, F, P, F, &h_act, f->st) &&
+         w4a4_group(f->w4_wptr + 2 * (uint64_t)max_ent, f->w4_cnt, f->w4_xrow, NULL, max_ent, chunk, C, F, &h_act,
+                    f->ed, C, f->st);
+    f->m_a = f->t_a, f->m_row = f->w4_sidx;
+    return ok || osmos_fail(err, "a GPU call failed (the experts on int4, their tables on the GPU)");
+  }
   if (use_q8_layer(f, l, n, P))
   {
     const uint32_t chunk = q8_decode_chunk(n);

@@ -59,6 +59,7 @@ void hy4_forward_destroy(Hy4Forward *f)
   free(f->xfds);
   free((void *)f->h_tab), free(f->h_ex);
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint);
+  free(f->w4_m);
   rowread_destroy(f->eg_read);
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
@@ -91,6 +92,8 @@ static uint64_t compute_identity(const Hy4Forward *f)
   h = fnv_u64(f->ring, h);
   h = fnv_u64(f->kring, h);
   h = fnv_u64(f->kv8, h);
+  if (f->int4)
+    h = fnv_u64(f->w4a4_experts ? 0x57344558ull : 0x5734444eull, h);
   for (int i = 0; i < f->w->model->n_files; i++)
     h = fnv_file(f->w->model->paths[i], h);
   return h;
@@ -144,6 +147,8 @@ static bool validate_options(const Hy4Weights *w, const Hy4Options *o, char *err
     return osmos_fail(err, "no tokens, or a step past the context");
   if (o->max_ctx > (uint32_t)INT32_MAX)
     return osmos_fail(err, "hy4: max_ctx past INT32_MAX");
+  if (o->int4 && o->no_int8)
+    return osmos_fail(err, "hy4: --int4 cannot be combined with --no-int8");
   if (g->engram_ngram - 1 > HY4_STATE_HISTORY)
     return osmos_fail(err, "an n-gram longer than a saved state's history keeps");
   if (!g->ix_pool || (g->ix_pool & (g->ix_pool - 1)) || KV_PAGE_TOKENS % g->ix_pool)
@@ -188,6 +193,8 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
   const int pv = pe ? atoi(pe) : 0;
   f->pf.on = pv > 3 ? 3 : pv > 0 ? pv : 0;
   f->q8 = !o->no_int8;
+  f->int4 = o->int4;
+  f->int4_dense = o->int4_dense;
   for (int l = 0; l < HY4_MAX_LAYERS; l++)
     f->dfly_slot[l] = -1;
   int hmax = 0;
@@ -246,13 +253,15 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
        hy4_engram_reader(f, fds, err) && hy4_bufs_make(f, o->kv_tokens, err);
   ok = ok && (!o->dfly || hy4_dfly_load(f, o->dfly, o->dfly_q8, err));
   if (ok)
-    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + hy4_dfly_bytes(f) +
-                     rowread_cache_bytes(f->eg_read);
+    f->fixed_bytes = (uint64_t)((int64_t)gpu_table_bytes(w->model, f->dev, f->in_joint) + f->w4_dense_delta) +
+                     f->bufs.bytes + hy4_dfly_bytes(f) + rowread_cache_bytes(f->eg_read);
   const uint64_t bufs_before = f->bufs.bytes;
   ok = ok && hy4_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
   ok = ok && hy4_stream_bufs_make(f, err);
   if (ok)
   {
+    if (f->w4a4_experts)
+      f->fixed_bytes += f->ex.w4.bytes;
     f->fixed_bytes += f->bufs.bytes - bufs_before; /* include exp_tab + streamed pinned bufs in fixed_bytes */
     f->identity = compute_identity(f);
   }

@@ -178,6 +178,10 @@ def pack_serve_args(cfg, include_drafter=True):
         args.append("--kv-q8")
     if cfg.get("int8") is False:
         args.append("--no-int8")
+    if cfg.get("int4") == "dense":
+        args.append("--int4-dense")
+    elif cfg.get("int4"):
+        args.append("--int4")
     if cfg.get("draft_depth") is False:
         args.append("--no-draft-depth")
     if cfg.get("keep"):

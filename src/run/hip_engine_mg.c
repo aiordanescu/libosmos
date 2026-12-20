@@ -95,6 +95,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .kv_bytes = o->kv_bytes,
       .kv_type = o->kv_q8 ? MG_KV_Q8_0 : MG_KV_Q4_1,
       .no_w4a8 = o->no_int8,
+      .int4 = o->int4,
       .vision = o->vision,
       .ledger = ledger,
       .dflash = e->df,
@@ -199,7 +200,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 
 const OsmosFamily osmos_mg = {
     "muse-glimmer",
-    OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_VISION,
+    OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_VISION | OSMOS_TAKES_INT4,
     0u,
     m_open,
     m_close,

@@ -123,6 +123,9 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   f->moe_dev_cap = max_u64(f->moe_cap, whole_moe_cap);
 
   /* 1. Persistent step buffers (live across sublayers or read after step) */
+  const uint64_t w4_d0 = max_u64(max_u64(D, (uint64_t)g->n_ff), max_u64(ql, max_u64(sh, L)));
+  const uint64_t w4_d1 = max_u64(w4_d0, max_u64(h_sw, h_sp) * vd);
+  const uint64_t w4_dcols = (w4_d1 + W4A4_GROUP - 1) / W4A4_GROUP * W4A4_GROUP;
   const GpuWant persist[] = {
       {&f->h, n * hc * D * F},
       {&f->xn, n * D * F},
@@ -133,6 +136,9 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {&f->argmax, ops_argmax_scratch((uint32_t)lr)},
   };
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
+      (f->int4 && /* (--int4's alone: the default build's bytes as they were) */
+       (!gpu_bufs_one(&f->bufs, f->ledger, &f->w4_x_q, w4a4_act_q_bytes((uint32_t)n, (uint32_t)w4_dcols)) ||
+        !gpu_bufs_one(&f->bufs, f->ledger, &f->w4_x_sx, w4a4_act_sx_bytes((uint32_t)n, (uint32_t)w4_dcols)))) ||
       !hy4_pinned(&f->bufs, &f->pin_ids, lr * 4))
     return fail_alloc(f, err, "GPU memory refused (a step's persistent buffers)");
 
@@ -161,6 +167,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->x16_head, lr16 * D * 2},
   };
   const uint64_t dense_w = max_u64(D, (uint64_t)g->n_ff);
+  const bool w4_dense_h = f->int4 && g->n_dense && ((uint64_t)g->n_ff % W4A4_GROUP) == 0;
   const GpuArenaSlice ph_dense[] = {
       {(void **)&f->dense_ga, g->n_dense ? n * (uint64_t)g->n_ff * F : 0},
       {(void **)&f->dense_up, g->n_dense ? n * (uint64_t)g->n_ff * F : 0},
@@ -168,6 +175,8 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->dense_out, g->n_dense ? n * D * F : 0},
       {(void **)&f->x16_dense, g->n_dense ? x16_t * dense_w * 2 : 0},
       {(void **)&f->jo_dense, g->n_dense ? (uint64_t)f->joint_most * F : 0},
+      {(void **)&f->w4_h_q, w4_dense_h ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)g->n_ff) : 0},
+      {(void **)&f->w4_h_sx, w4_dense_h ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)g->n_ff) : 0},
   };
 
   /* Sliding attention sub-phases: Region0=gt_sw+jo_attn_sw, Region1=max(qa_sw, ao_sw+out_sw+x16_sw3), Region2=max(SW1, SW2) */
@@ -279,12 +288,27 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->xrow, has_moe ? nk * 4 : 0},
       {(void **)&f->wptr, has_moe ? 3 * nk * sizeof(void *) : 0},
   };
+  const bool w4_moe = f->int4 && has_moe && E <= W4A4_ROUTE_MAX_EXPERTS && K <= W4A4_ROUTE_MAX_K &&
+                      L % W4A4_GROUP == 0 && ffe % W4A4_GROUP == 0;
+  const uint64_t w4_chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
+  const uint64_t w4_ent = w4_moe ? (uint64_t)w4a4_route_max_entries((uint32_t)nk, (uint32_t)E, (uint32_t)w4_chunk) : 0;
+  const GpuArenaSlice moe_w4[] = {
+      {(void **)&f->w4_q, w4_moe ? max_u64(w4a4_act_q_bytes((uint32_t)n, (uint32_t)L),
+                                           w4a4_act_q_bytes((uint32_t)nk, (uint32_t)ffe)) : 0},
+      {(void **)&f->w4_sx, w4_moe ? max_u64(w4a4_act_sx_bytes((uint32_t)n, (uint32_t)L),
+                                            w4a4_act_sx_bytes((uint32_t)nk, (uint32_t)ffe)) : 0},
+      {(void **)&f->w4_gidx, w4_moe ? nk * 4 : 0},
+      {(void **)&f->w4_cnt, w4_moe ? w4_ent * 4 : 0},
+      {(void **)&f->w4_xrow, w4_moe ? w4_ent * 4 : 0},
+      {(void **)&f->w4_wptr, w4_moe ? 3 * w4_ent * sizeof(void *) : 0},
+  };
   const uint64_t moe_b1 = gpu_arena_bytes(0, moe_base, sizeof moe_base / sizeof *moe_base);
-  const uint64_t moe_end = max_u64(gpu_arena_bytes(moe_b1, moe_read, 2), gpu_arena_bytes(moe_b1, moe_dec, 8));
+  const uint64_t moe_end = max_u64(max_u64(gpu_arena_bytes(moe_b1, moe_read, 2), gpu_arena_bytes(moe_b1, moe_dec, 8)),
+                                   gpu_arena_bytes(moe_b1, moe_w4, 6));
 
   uint64_t peak = gpu_arena_bytes(0, ph_engram, 4);
   peak = max_u64(peak, gpu_arena_bytes(0, ph_head, 2));
-  peak = max_u64(peak, gpu_arena_bytes(0, ph_dense, 6));
+  peak = max_u64(peak, gpu_arena_bytes(0, ph_dense, 8));
   peak = max_u64(peak, sw_end);
   peak = max_u64(peak, sp_end);
   peak = max_u64(peak, moe_end);
@@ -296,7 +320,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   /* Carve every phase out of f->scratch */
   gpu_arena_carve(f->scratch, 0, ph_engram, 4);
   gpu_arena_carve(f->scratch, 0, ph_head, 2);
-  gpu_arena_carve(f->scratch, 0, ph_dense, 6);
+  gpu_arena_carve(f->scratch, 0, ph_dense, 8);
   gpu_arena_carve(f->scratch, 0, sw_r0, 2);
   gpu_arena_carve(f->scratch, sw_b1, sw_r1a, 1);
   gpu_arena_carve(f->scratch, sw_b1, sw_r1b, 3);
@@ -315,6 +339,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   gpu_arena_carve(f->scratch, 0, moe_base, sizeof moe_base / sizeof *moe_base);
   gpu_arena_carve(f->scratch, moe_b1, moe_read, 2);
   gpu_arena_carve(f->scratch, moe_b1, moe_dec, 8);
+  gpu_arena_carve(f->scratch, moe_b1, moe_w4, 6);
   f->eg_g = f->eg_y; /* disjoint lifetimes: eg_g dies at ops_swiglu before down writes eg_y */
   f->xg = f->eg_h;   /* disjoint lifetimes: xg dies at up before ops_swiglu writes eg_h */
 

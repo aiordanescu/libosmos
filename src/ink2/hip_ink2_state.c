@@ -27,6 +27,8 @@ uint64_t ink2_compute_identity(const Ink2Forward *f)
     h = fnv(loop, sizeof loop, h);
   if (f->v8)
     h = fnv_u64(0x7638, h);
+  if (f->int4)
+    h = fnv_u64(f->w4a4_experts ? 0x57344558ull : 0x5734444eull, h);
   for (int l = 0; l < g->n_slots; l++)
     h = fnv_u64(ink2_slot_sliding(g, l), h);
   const Gguf *m = f->w->model;

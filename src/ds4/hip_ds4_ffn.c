@@ -93,7 +93,8 @@ static bool shared_on(Forward *f, int l, void *stream)
       f->xf_x16 = true;
     return ok;
   }
-  const bool fits = n <= MM_MAX_TOKENS; /* the swiglu writes the down's x16 (ops_swiglu_x16) */
+  /* the swiglu writes the down's x16 (--int4's: only for a down that reads it) */
+  const bool fits = n <= MM_MAX_TOKENS && (!f->int4 || fwd_mm_takes(shd_ty, D, FF));
   const bool drop_shh = fits && !f->probe && !fwd_lora_on(f, DS4_SITE_SH_DOWN) && fwd_mm_takes(shd_ty, D, FF);
   /* the input's x16 the FFN's mix wrote (f->xf_x16; the router's and the guess's matrices, between, read F32 - or
      write this same x16 of xf). a looped visit's adapter (fwd_lora_at: nothing on a stock one) onto w1's and w3's before
@@ -258,6 +259,61 @@ static bool fwd_moe_whole_large(Forward *f, int l, bool *fell_back, char *err)
   return ok || osmos_fail(err, "a GPU call failed (the whole-resident prompt experts)");
 }
 
+/* whole-resident W4A4 routed experts (0-ULP unified across M = 1..max_tokens, zero host syncs) */
+static bool fwd_moe_w4a4(Forward *f, int l, char *err)
+{
+  const Geometry *g = f->g;
+  const LayerWeights *L = &f->w->layer[l];
+  Scratch *b = &f->b;
+  const uint32_t D = (uint32_t)g->n_embd, FF = (uint32_t)g->expert_ff, E = (uint32_t)g->n_experts,
+                 K = (uint32_t)g->n_used, n = f->n, P = n * K;
+  const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
+  const uint32_t max_ent = w4a4_route_max_entries(P, E, chunk);
+  MoeStage c = {f->r_up, (uint8_t *)b->up, 0, f->up_cap};
+  int32_t *dgidx, *dsidx, *dcnt, *dxrow;
+  const void **dwptr;
+  if (!moe_stage_carve(&c, (uint64_t)P * 4, (void **)&dgidx) ||
+      !moe_stage_carve(&c, (uint64_t)P * 4, (void **)&dsidx) ||
+      !moe_stage_carve(&c, (uint64_t)max_ent * 4, (void **)&dcnt) ||
+      !moe_stage_carve(&c, (uint64_t)max_ent * 4, (void **)&dxrow) ||
+      !moe_stage_carve(&c, 3ull * max_ent * sizeof *dwptr, (void **)&dwptr))
+    return osmos_fail(err, "the experts' staging buffer overflowed");
+  const void *const *tab = f->exp_tab + (uint64_t)l * 3 * E;
+  const bool side = f->s2 && n <= 2 && !f->probe && !fwd_mm_takes(fwd_type(f, L->router), E, D);
+  bool ok = true;
+  if (side)
+    ok = hipEventRecord(f->e_sh_in, NULL) == hipSuccess &&
+         hipStreamWaitEvent(f->s2, f->e_sh_in, 0) == hipSuccess &&
+         shared_on(f, l, f->s2) &&
+         hipEventRecord(f->e_sh_out, f->s2) == hipSuccess;
+  else
+    ok = shared_on(f, l, NULL);
+  ok = ok && fwd_mat(f, L->router, fwd_dev(f, L->router), E, D, b->xf, D, n, b->logits, E);
+  if (ok && f->probe)
+    fwd_probe(f, "router_logits", l, f->at, b->logits, (uint64_t)n * E, false);
+  ok = ok && ops_router(b->logits, (const float *)fwd_dev(f, L->router_bias), E, K, g->expert_scale, n, b->ridx, b->rw,
+                        NULL);
+  if (ok && f->probe)
+  {
+    fwd_probe(f, "route_idx", l, f->at, b->ridx, P, true);
+    fwd_probe(f, "route_w", l, f->at, b->rw, P, false);
+  }
+  const W4a4Act x_act = {f->w4_x_q, f->w4_x_sx, D, f->max_tokens};
+  const W4a4Act h_act = {f->w4_moe_q, f->w4_moe_sx, FF, f->max_tokens * K};
+  ok = ok &&
+       w4a4_route(b->ridx, b->rw, n, K, E, chunk, tab, NULL, dgidx, dsidx, b->rwp, NULL, NULL, dcnt, dxrow, dwptr,
+                  f->ovf_dev + 1, f->picks_d + (uint64_t)l * E, NULL) &&
+       w4a4_quant_x(b->xf, D, n, D, &x_act, NULL) &&
+       w4a4_group_gate_up_swiglu(dwptr, dwptr + max_ent, dcnt, dxrow, dgidx, max_ent, chunk, FF, D, &x_act,
+                                 g->clamp_exp[l], b->rwp, &h_act, NULL) &&
+       w4a4_group(dwptr + 2 * (uint64_t)max_ent, dcnt, dxrow, NULL, max_ent, chunk, D, FF, &h_act, b->ye, D, NULL) &&
+       (!side || hipStreamWaitEvent(NULL, f->e_sh_out, 0) == hipSuccess) &&
+       ops_gather_sum_add_asc(b->moe, b->ye, dsidx, K, n, D, b->sye, NULL);
+  if (ok && f->probe)
+    fwd_probe(f, "moe_out", l, f->at, b->moe, (uint64_t)n * D, false);
+  return ok || osmos_fail(err, "a GPU call failed (the int4 routed experts)");
+}
+
 /* the routed experts: each distinct one resident or held in the pool (their reads at once) and read once for
    all the tokens routed to it - gate, up, swiglu (each pair its weight, before the down projection, as ref.py) and
    down, a launch each (mm_group); each token's summed in ascending expert id (ref.py's index_add order), the shared
@@ -269,6 +325,8 @@ bool fwd_moe(Forward *f, int l, char *err)
   const LayerWeights *L = &f->w->layer[l];
   Scratch *b = &f->b;
   const uint32_t D = g->n_embd, FF = g->expert_ff, E = g->n_experts, K = g->n_used, n = f->n, P = n * K;
+  if (f->w4a4_experts)
+    return fwd_moe_w4a4(f, l, err);
   if (f->whole && !f->probe && !f->cpu)
   {
     if (fwd_small(f, P) && fwd_lane_q8(f, l))

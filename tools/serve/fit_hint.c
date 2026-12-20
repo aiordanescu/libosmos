@@ -252,7 +252,8 @@ bool serve_fit_hint_path(char *out, size_t cap, const char *cache_dir, const cha
   const uint64_t nums[] = {(uint64_t)lanes,           o->max_ctx,     o->max_tokens,       o->fill,
                            o->kv_tokens,              o->kv_bytes,    share_bits,          (uint64_t)o->no_guess,
                            (uint64_t)o->stream_ngram, (uint64_t)o->kv_q8, (uint64_t)o->profile, (uint64_t)o->no_int8,
-                           o->keep,                   (uint64_t)o->vision};
+                           (uint64_t)o->int4,         o->keep,            (uint64_t)o->vision,
+                           (uint64_t)o->int4_dense};
   h = fnv(nums, sizeof nums, h);
   if (o->recur)
   {

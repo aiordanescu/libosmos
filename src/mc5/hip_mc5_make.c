@@ -30,8 +30,9 @@ static bool routed_expert(const Mc5Weights *w, const GgufTensor *t)
 
 static bool not_resident(const GgufTensor *t, void *arg) { return routed_expert(((Mc5Forward *)arg)->w, t); }
 
-static uint64_t compute_identity(const Mc5Weights *w)
+static uint64_t compute_identity(const Mc5Forward *f)
 {
+  const Mc5Weights *w = f->w;
   const Mc5Geometry *g = &w->geo;
   const uint64_t fields[] = {
       (uint64_t)g->n_layers,   (uint64_t)g->n_dense,   (uint64_t)g->n_embd,   (uint64_t)g->n_vocab,
@@ -47,6 +48,8 @@ static uint64_t compute_identity(const Mc5Weights *w)
   h = fnv(fb, sizeof fb, h);
   for (int i = 0; i < w->model->n_files; i++)
     h = fnv_file(w->model->paths[i], h);
+  if (f->int4)
+    h = fnv_u64(0x5734413400000001ull | (f->w4a4_experts ? 2ull : 0ull), h);
   return h;
 }
 
@@ -61,6 +64,14 @@ bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err)
   {
     const Mc5Layer *L = &w->layer[D0 + l];
     t[l] = (ExpertTensors){L->exp_gate, L->exp_up, L->exp_down, false, false};
+  }
+  if (ML && f->int4 && !f->int4_dense)
+  {
+    if (!experts_try_w4a4_tensors(w->model, t, ML, E, (uint32_t)w->geo.n_used, 0, budget, f->fixed_bytes, 0, f->ledger, &f->bufs, f->st,
+                                  &f->ex.w4, &f->exp_tab, &f->h_tab, &f->w4a4_experts, err))
+      return false;
+    if (f->w4a4_experts)
+      return f->whole = true, true;
   }
   const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, MC5_EXPERT_READERS, f->ledger, &f->bufs,
                           &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL, false};
@@ -145,7 +156,7 @@ void mc5_forward_destroy(Mc5Forward *f)
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint); /* (a joint's members its buffer's) */
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
-  free(f->joints), free(f->in_joint), free(f->df_type), free(f->df_in_joint);
+  free(f->joints), free(f->in_joint), free(f->w4_m), free(f->df_type), free(f->df_in_joint);
   free(f->slot), free(f->h_sidx), free(f->h_by), free(f->h_rcnt), free(f->rkey), free(f->h_rgidx), free(f->h_rhidx);
   free(f->moe_build), free(f->h_estart), free(f->h_run), free(f->h_ent);
   free(f);
@@ -169,14 +180,16 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
     if (nk > (uint64_t)INT32_MAX || scap > (uint64_t)UINT32_MAX / max_w)
       return osmos_fail(err, "max_tokens past MoE slot/index bounds"), NULL;
   }
+  if (o->int4 && o->no_int8)
+    return osmos_fail(err, "mc5: --int4 cannot be combined with --no-int8"), NULL;
   Mc5Forward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
-  f->ledger = o->ledger, f->bufs.ledger = o->ledger, f->w = w, f->q8 = !o->no_int8;
+  f->ledger = o->ledger, f->bufs.ledger = o->ledger, f->w = w, f->q8 = !o->no_int8, f->int4 = o->int4,
+  f->int4_dense = o->int4_dense;
   f->pf.on = getenv("MC5_PROFILE") ? atoi(getenv("MC5_PROFILE")) : 0;
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
-  f->identity = compute_identity(w);
 
   Q4xDflashGeometry df_gw = {0};
   uint64_t df_scratch = 0;
@@ -191,17 +204,27 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
               osmos_fail(err, "the step's streams or events not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the wait event not made"));
   ok = ok && gpu_upload_table(f->ledger, w->model, READ_PIECE, not_resident, f, &f->dev, err);
+  ok = ok && mc5_repack_w4a4(f, err);
   ok = ok && (mc5_joints_make(f) || osmos_fail(err, "the joint matrices not made (GPU memory)"));
   ok = ok && mc5_kv_make(f, o->kv_tokens, err);
   ok = ok && mc5_bufs_make(f, o->dspark ? &df_gw : NULL, df_scratch, err);
   ok = ok && mc5_df_make(f, o->dspark, &df_gw, o->dspark_q8, err);
   ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "GPU sync failed at create"));
   if (ok)
-    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + f->d.bufs.bytes + f->df_bytes;
+  {
+    const uint64_t raw_fixed = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + f->d.bufs.bytes +
+                               f->df_bytes;
+    f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
+  }
   ok = ok && mc5_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
   ok = ok && mc5_stream_bufs_make(f, err);
-  if (ok) /* include exp_tab and any streamed staging buffers added to f->bufs by mc5_experts / mc5_stream_bufs_make */
-    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + f->d.bufs.bytes + f->df_bytes;
+  if (ok) /* include exp_tab, W4H32 slabs, and any streamed staging buffers added by mc5_experts / mc5_stream_bufs_make */
+  {
+    const uint64_t raw_fixed = gpu_table_bytes(w->model, f->dev, f->in_joint) + f->bufs.bytes + f->d.bufs.bytes +
+                               f->df_bytes + f->ex.w4.bytes;
+    f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
+    f->identity = compute_identity(f);
+  }
   if (!ok)
     return mc5_forward_destroy(f), (err && !*err ? osmos_fail(err, "the forward not made") : false), NULL;
   return f;

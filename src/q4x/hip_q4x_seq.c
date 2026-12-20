@@ -93,6 +93,8 @@ uint64_t q4x_compute_identity(const Q4xForward *f)
     memcpy(&share, &f->npu_share, sizeof share);
     h = fnv_u64(0x4e50553200000000ull | share, h);
   }
+  if (f->int4)
+    h = fnv_u64(0x5734413400000001ull | (f->w4a4_experts ? 2ull : 0ull), h);
   const Gguf *files[3] = {f->w->model, f->w->table, f->w->overlay}; /* external table / overlay: another model's states */
   for (int k = 0; k < 3; k++)
     if (files[k])

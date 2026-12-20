@@ -178,6 +178,8 @@ int main(int argc, char **argv)
                           .profile = a.profile,
                           .rope_stages = a.rope_stages,
                           .no_int8 = a.no_int8,
+                          .int4 = a.int4 || a.int4_dense,
+                          .int4_dense = a.int4_dense,
                           .kv_tokens = a.kv_bytes ? 0u : (a.kv_tokens ? a.kv_tokens : auto_kv),
                           .kv_bytes = a.kv_bytes,
                           .keep = a.keep == fx.experts ? 0u : a.keep,
@@ -188,7 +190,7 @@ int main(int argc, char **argv)
                           .recur_cd_first = a.recur_cd_first,
                           .recur_prompt_split = a.recur_prompt_split,
                           .vision = vision};
-  if (!a.no_fit_hint && !o.budget && fx.streams)
+  if (!a.no_fit_hint && !o.budget && fx.streams && !(o.int4 && !o.int4_dense))
   {
     char gpu_id[256] = "";
     (void)gpu_identity(gpu_id, sizeof gpu_id);

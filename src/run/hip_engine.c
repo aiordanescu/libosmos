@@ -123,6 +123,7 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
        OSMOS_TAKES_RECUR,
        "recur (a looped adapter: DeepSeek-V4.1's R5-A, Qwen4's and Qwen3.8's alesha-v3 and Loop4-HC)"},
       {o->vision, OSMOS_TAKES_VISION, "vision (image rows)"},
+      {o->int4, OSMOS_TAKES_INT4, "int4 (opt-in W4A4 execution)"},
   };
   for (size_t i = 0; i < sizeof opt / sizeof *opt; i++)
     if (opt[i].set && !(f->takes & opt[i].bit))
@@ -139,6 +140,10 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
     return osmos_fail(err, "no model or options"), NULL;
   if (o->kv_tokens && o->kv_bytes)
     return osmos_fail(err, "both kv_tokens and kv_bytes given"), NULL;
+  if (o->int4 && o->no_int8)
+    return osmos_fail(err, "both int4 and no_int8 given"), NULL;
+  if (o->int4_dense && !o->int4)
+    return osmos_fail(err, "int4_dense without int4"), NULL;
   const char *opt = untaken(m->fam, o);
   if (opt) /* (refused before anything is made, the family named) */
     return engine_named(m->fam, err, osmos_fail(err, "an option it does not take: %s", opt)), NULL;
