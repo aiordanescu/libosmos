@@ -16,7 +16,7 @@ Run 1.7B–768B models at 256K–1M context — including multiple concurrent co
 >
 > | Feature | What it does | Measured (Strix Halo) | Upstream |
 > |---|---|---|---|
-> | (none open) | `strix` uses the v0.34.1 release code. every feature this fork carried is upstream | | |
+> | (none open) | `strix` uses the v0.34.1 release code. Every feature this fork carried is upstream | | |
 >
 > Upstream now (were this fork's rows): Qwen4's DFlash2 drafter (#123) and a DFlash2 drafter beside a looped core
 > (#124) in v0.29.1; IQ3_S and the `qwen4-35b-a3b-gsq-iq3xxs` pack (#119) in v0.28.1; Qwen's 2026-12-07 MTP head
