@@ -9,8 +9,9 @@
 //                  trace's assistant tokens alone; every row without it
 // prints the mean KL, its median and 99th percentile, the top-1 agreement and the perplexity over the scored rows;
 // the per-row dumps are tools/bench/kld_compare.py's (paired differences, splits by row).
-// environment: MODEL (a first shard), PICKS (forward_create_ranked's profile), OVERLAY (weights_create_with's), KEEP
-// (forward.h's keep: a count a layer); BIG, FILL, NPU / NPU_SHARE where they are read.
+// environment: MODEL (a first shard), ENGRAM (its Engram's own file, a pack's --engram; unset: MODEL's), PICKS
+// (forward_create_ranked's profile), OVERLAY (weights_create_with's), KEEP (forward.h's keep: a count a layer); BIG,
+// FILL, NPU / NPU_SHARE where they are read.
 // build: hipcc -O2 -Iinclude --offload-arch=gfx1151 tools/bench/kld.hip -Llib -losmos_hip -losmos
 //        -lhsa-runtime64 -o bin/kld   (after `make lib/libosmos.a lib/libosmos_hip.a`)
 #include <hip/hip_runtime.h>
@@ -52,7 +53,7 @@ static std::vector<int32_t> read_list(const char* path) {
 }
 
 int main(int argc, char** argv) {
-  if (argc != 5) return std::fprintf(stderr, "usage: kld budget_gib step n ids.txt (MODEL, PICKS, OVERLAY, REF_OUT | REF, DUMP, MASK)\n"), 2;
+  if (argc != 5) return std::fprintf(stderr, "usage: kld budget_gib step n ids.txt (MODEL, ENGRAM, PICKS, OVERLAY, REF_OUT | REF, DUMP, MASK)\n"), 2;
   // budget "auto": sized as osmos-serve sizes it (fit_sized: the GPU's headroom and FIT_RAM_FREE kept)
   const bool auto_budget = !std::strcmp(argv[1], "auto");
   const uint64_t budget = auto_budget ? 0 : (uint64_t) (std::atof(argv[1]) * (double) (1ull << 30));
@@ -70,12 +71,15 @@ int main(int argc, char** argv) {
   const char* mp = std::getenv("MODEL");
   CHECK(mp);
   char err[OSMOS_ERR] = "", werr[OSMOS_ERR] = "", ferr[OSMOS_ERR] = "";
-  Gguf* g = gguf_create(mp, err);
-  if (!g) std::fprintf(stderr, "gguf_create: %s\n", err), std::_Exit(1);
+  const char* ep = std::getenv("ENGRAM");
+  Gguf* eg = ep ? gguf_header(ep, err) : nullptr;
+  if (ep && !eg) std::fprintf(stderr, "%s\n", err), std::_Exit(1);
+  Gguf* g = gguf_open_model(mp, eg != nullptr, err);  // (a pack's last shard, the Engram's, absent beside its own file)
+  if (!g) std::fprintf(stderr, "gguf_open_model: %s\n", err), std::_Exit(1);
   const char* op = std::getenv("OVERLAY");
   Gguf* ov = op ? gguf_create(op, err) : nullptr;
   if (op && !ov) std::fprintf(stderr, "%s: %s\n", op, err), std::_Exit(1);
-  const WeightsOptions wo = {g, nullptr, ov};
+  const WeightsOptions wo = {g, eg, ov};
   Weights* w = weights_create_with(&wo, werr);
   if (!w) std::fprintf(stderr, "weights_create: %s\n", werr), std::_Exit(1);
   const uint32_t V = (uint32_t) w->geo.n_vocab;
@@ -218,5 +222,6 @@ int main(int argc, char** argv) {
   forward_destroy(f);
   weights_destroy(w);
   gguf_destroy(g);
+  gguf_destroy(eg);
   return 0;
 }
