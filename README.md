@@ -83,7 +83,7 @@ Each command compiles the engine, downloads a SHA-256-verified pack, writes its 
 | `minicpm5` | 16 GB + 0.86 GB DSpark | 512K | All-resident `Q8_0` 15B MoE |
 | `osmos1.7b-q8` | 1.85 GB + 0.19 GB DFlash2 | 512K | Fast `Q8_0` 1.7B helper (`Q4_0-QAT` DFlash2 + 512K D-LSA, ~8.1 GiB GPU); supports `--npu` |
 | `osmos1.7b-q4` | 1.11 GB + 0.19 GB DFlash2 | 512K | Fastest `Q4_0-QAT` 1.7B helper (`Q4_0-QAT` DFlash2 + 512K D-LSA, ~7.5 GiB GPU; **302 tok/s** single-stream) |
-| `osmos-evo-1214-s` | 124.7 GB + 203 GB Engram + 4.7 GB DSpark | 1M | Strix Halo 128 GB flagship 768B DeepSeek-V4.1-1214 (all 384 experts: `IQ1_S`/`IQ2_XXS` routed + `Q8_0`/`Q6_K` dense; supports `--q5k-dense` 4.25 GB overlay) |
+| `osmos-evo-1214-s` | 124.7 GB + 203 GB Engram + 4.7 GB DSpark | 1M | Strix Halo 128 GB flagship 768B DeepSeek-V4.1-1214 (all 384 experts: `IQ1_S`/`IQ2_XXS` routed + `Q8_0`/`Q6_K` dense; supports `--q5k-dense` 4.25 GB overlay, or `--liberated` 4.85 GB) |
 | `ud-iq1_m-1214` | 139.8 GB + 203 GB Engram + 4.7 GB DSpark | 1M | Unsloth 768B DeepSeek-V4.1-1214 `UD-IQ1_M` (`IQ1_S`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S`, zero `IQ1_M`; **97.0% HumanEval**; shares Engram & DSpark; supports `--q5k-dense`) |
 | `osmos-evo-1214` | 154.8 GB + 203 GB Engram + 4.7 GB DSpark | 1M | Quality-flagship 768B DeepSeek-V4.1-1214 (zero 1-bit: `IQ2_XXS`/`IQ2_XS`/`Q2_K` experts + `Q8_0`/`Q6_K` dense; shares Engram & DSpark; supports `--q5k-dense`) |
 | `ud-q2_k_xl-1214` | 199.6 GB + 203 GB Engram + 4.7 GB DSpark | 1M | Unsloth 768B DeepSeek-V4.1-1214 `UD-Q2_K_XL` (`2.89 bpw`, zero 1-bit: `MXFP4`/`IQ3_S`/`IQ3_XXS`/`IQ2_S`/`IQ2_XS`/`IQ2_XXS` experts + `Q8_0`/`Q6_K` dense; shares Engram & DSpark; `guess=ON` + lookahead default; supports `--q5k-dense`, `--npu`) |
@@ -108,7 +108,7 @@ Installer flags:
 - `--dflash2`: use Qwen4's DFlash2 parallel block drafter instead of inline MTP (opt-in on all Qwen4 packs; composes with `--recur` and `--vision`).
 - `--vision`: add native GPU image input (`image_url` base64 PNG/JPEG with white alpha compositing and EXIF orientation transpose) on Qwen4 (`4096` default tokens), Mistral 5 Pixtral 30L (`3025` default tokens), and Muse-Glimmer-1.5 ViT-G/14 (`4096` default tokens) packs (validates `mmproj` at startup; loads projector weights lazily on the first valid image).
 - `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: wire a recurrent-depth adapter (`titus`, `loop4hc`, `xupremix`, `alesha`; DeepSeek's R5-A checkpoints `r5a-000250`, `r5a-000300`, `v41-000060`).
-- `--liberated` / `--abliterated`: apply a weight overlay without modifying base shards (`qwen4-35b-a3b-fp8`'s `kl2` overlay).
+- `--liberated` / `--abliterated`: apply a weight overlay without modifying base shards (`qwen4-35b-a3b-fp8`'s `kl2` overlay; `osmos-evo-1214-s`'s 4.85 GB overlay from [AtomicChat's adapter](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF), which already includes `--q5k-dense`).
 - `--npu`: enable XDNA 2 NPU prompt assist (`osmos-evo-1214[-s]`, `ud-*-1214`, `osmos1.7b-q8`); needs `amdxdna` + `libxrt-dev`.
 - `--have <dir>`: reuse already-downloaded GGUFs (matched by SHA-256).
 - `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) (`--upgrade`, `--rollback`, `--versions`, `--prune`).

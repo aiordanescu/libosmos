@@ -309,7 +309,10 @@ class Manifest(unittest.TestCase):
                           s12["overlay"], s12["npu"]),
                          (["evo-1214-s-1", "evo-1214-s-2", "evo-1214-s-3", "evo-1214-s-4"], 26,
                           None, "engram-1214-mxfp8", "picks-evo-1214-s",
-                          ["drafter-1214-bin", "drafter-1214-json"], None, "npu-ds"))
+                          ["drafter-1214-bin", "drafter-1214-json"], "evo-1214-s-liberated", "npu-ds"))
+        # --liberated is one overlay with the Q5_K dense tensors in it: it replaces --q5k-dense's file, never joins it
+        self.assertEqual([f for f in osmos_install.needed(m, ["osmos-evo-1214-s"], True)
+                          if f in ("evo-1214-s-liberated", "evo-1214-dense-q5k")], ["evo-1214-s-liberated"])
         self.assertEqual(s12["settings"], e12["settings"])
         self.assertEqual((s12["rig"]["id"], s12["rig"]["efforts"], s12["rig"]["effort"], s12["rig"]["aliases"]),
                          ("deepseek-1214-evo-s", e12["rig"]["efforts"], e12["rig"]["effort"],
