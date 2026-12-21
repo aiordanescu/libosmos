@@ -22,6 +22,7 @@
 #include "osmos/mem/resident.h"
 #include "osmos/mem/rowread.h"
 #include "osmos/mem/rowstream.h"
+#include "osmos/mem/tier.h"
 #include "osmos/cpu/lane.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/quant.h"
@@ -178,6 +179,8 @@ struct Forward
   HostSlots *hs;           /* the membrane's memory: registered host pages an O_DIRECT read DMAs into */
   HostSlots *hs_stream;    /* the stream's */
   Membrane *mem; /* every expert's cache and a prompt's stream (membrane.h) */
+  DevExperts dev_ex;       /* Tier-0 resident VRAM slabs for hottest routed experts on discrete GPUs */
+  const void **vram_tab;   /* [n_layers][3][n_experts] host table of Tier-0 VRAM part pointers (NULL if non-VRAM) */
   Resident *res;            /* the layers' tensors and a share of the experts, in GPU memory (resident.h) */
   HipSlots *gpu_slots;      /* res's memory (hip_slots.h): made before it, destroyed after */
   uint32_t n_expert_units;  /* the pool's units: layer * n_experts + expert */
@@ -352,11 +355,25 @@ struct Forward
   int n_visits, n_rings, next, ring;
   const RecurVisit *visit;
   Recur *recur;
+  /* Multi-GPU pipeline layer split (single-GPU: root=self, is_primary=is_last=true, layer_lo=0, layer_hi=n_layers,
+     n_stages=1, stages[0]=self) */
+  struct Forward *root;
+  int device_id;
+  int layer_lo, layer_hi;
+  bool is_primary, is_last;
+  uint32_t n_stages;
+  struct Forward *stages[OSMOS_MAX_GPUS];
+  OsmosLedger *stage_ledger; /* owned by secondary stages; NULL on primary */
+  float *h_bounce_h, *h_bounce_fpre, *h_bounce_taps;
+  uint32_t bounce_rows;
 };
 
 struct Seq
 {
   Forward *f;
+  struct Seq *root_seq;                  /* primary Seq (self on primary; owning Seq on secondary stages) */
+  struct Seq *stage_seq[OSMOS_MAX_GPUS]; /* stage_seq[0] = self; secondary GPU stages' sequence state */
+  uint32_t kv_synced;                    /* pages synced to this secondary stage's kv.d_pages */
   GpuBufs bufs;  /* its GPU buffers, recorded as made (its forward's ledger's) */
   KvSeqPages kv; /* logical-to-physical page map into f->kv_pool (compressed KV & indexer keys) */
   int32_t pos;
@@ -388,6 +405,19 @@ static inline bool fwd_mm_takes(uint32_t type, uint32_t rows, uint32_t cols)
 static inline bool fwd_small(const Forward *f, uint32_t picks)
 {
   return f->lane && !f->reading && picks < (uint32_t)f->g->n_experts;
+}
+
+static inline bool fwd_vram_ready(const Forward *f, uint32_t unit, const void *ex[POOL_PARTS])
+{
+  if (!f->vram_tab)
+    return false;
+  const uint32_t E = (uint32_t)f->g->n_experts, l = unit / E, e = unit % E;
+  const size_t base = (size_t)l * 3u * E + e;
+  if (!f->vram_tab[base])
+    return false;
+  if (ex)
+    ex[0] = f->vram_tab[base], ex[1] = f->vram_tab[base + E], ex[2] = f->vram_tab[base + 2u * E];
+  return true;
 }
 
 /* a resident tensor's bytes as the GPU reads them (its copy in the resident set) */
@@ -435,6 +465,7 @@ bool fwd_settle_spin(Forward *f);         /* short-wait spin settle (drafter rou
 void fwd_taps_plan(Forward *f, const bool *at);
 /* hip_ds4_lane.c, hip_ds4_npu.c, hip_ds4_draft.c: what forward_create_with makes last (ForwardOptions' lane, npu, drafter) */
 bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err);
+bool fwd_lane_make_stage(Forward *f, char *err);
 /* whether layer l's routed experts take the int8 path: with the lane's CPU half, the types both sides decode
    (lane_q8_types: the CPU's bits the GPU's); without it, every type the GPU's lane takes (q8_takes), unless OSMOS_Q8 0 */
 bool fwd_lane_q8(const Forward *f, int l);
@@ -483,7 +514,7 @@ uint64_t fwd_compute_identity(const Forward *f);
 void fwd_decoder(Forward *f);
 void fwd_plan(Forward *f);
 bool fwd_compact(Forward *f, char *err);
-bool fwd_head(Forward *f, char *err);
+bool fwd_head(Forward *f, bool compact_head, char *err);
 bool fwd_moe(Forward *f, int l, char *err);
 /* hip_ds4_guess.c: a small step's next-layer experts guessed from this layer's FFN input - the guess queued before the
    routing event (its copy beside the picks'), its streamed experts wanted after it, the picks scored against it */
@@ -516,6 +547,22 @@ bool fwd_cpu_submit(Forward *f, int l, uint32_t picks, uint32_t nc, const int32_
                     char *err);
 
 
+/* hip_ds4_make.c / hip_ds4_mgpu.c: per-stage buffer init/teardown and multi-GPU pipeline split */
+bool fwd_stage_init_bufs(Forward *f, bool has_npu, uint32_t kv_tokens, char *err);
+void fwd_stage_destroy_body(Forward *f);
+bool ds4_mgpu_plan(const Weights *w, int n_layers, const ForwardOptions *o, uint32_t kv_pages,
+                   uint32_t layer_lo[OSMOS_MAX_GPUS], uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR]);
+bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tokens,
+                            const uint32_t layer_lo[OSMOS_MAX_GPUS], const uint32_t layer_hi[OSMOS_MAX_GPUS],
+                            char err[OSMOS_ERR]);
+void ds4_mgpu_destroy_stages(Forward *f);
+bool ds4_mgpu_drain_all(const Forward *f);
+const Forward *ds4_mgpu_stage_for_layer(const Forward *f, int l, uint32_t *idx_out);
+bool ds4_mgpu_seq_create(Forward *f, Seq *s, char err[OSMOS_ERR]);
+void ds4_mgpu_seq_destroy(Seq *s);
+bool ds4_mgpu_handoff_to(Forward *root, uint32_t prev_d, uint32_t cur_d, char err[OSMOS_ERR]);
+bool ds4_mgpu_handoff_back(Forward *root, uint32_t last_d, char err[OSMOS_ERR]);
+
 /* hip_ds4_engram.c: Engram shard validation, gate folding, async row prefetch, and per-layer gating */
 int fwd_engram_fd(const Forward *f, const Weights *w);
 uint32_t fwd_engram_layers(const Weights *w, int n_layers);
@@ -526,7 +573,9 @@ bool fwd_engram(Forward *f, int l, int nth, char *err);
 /* hip_ds4_seq.c: sequence lifecycle reset and tap-scrub helpers shared with hip_ds4_state.c */
 void fwd_seq_reset(Seq *s);
 void fwd_scrub_taps(Forward *f, const Seq *s, int32_t from_pos);
-/* hip_ds4_resident.c's, for hip_ds4_make.c: the dense part, the experts' pool, the tables, and the guess's routers */
+/* hip_ds4_resident.c's, for hip_ds4_make.c and hip_ds4_draft_make.c: VRAM resident slots + dense/experts setup */
+Slots fwd_vram_slots(OsmosLedger *ledger);
+bool fwd_vram_upload(void *dev, const void *host, uint64_t bytes, void *ctx);
 bool fwd_dense(Forward *f, char *err);
 bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t keep, bool huge_pages, char *err);
 void fwd_whole_init(Forward *f); /* lazy setup after membrane_warm: builds GPU expert table + side stream if whole */

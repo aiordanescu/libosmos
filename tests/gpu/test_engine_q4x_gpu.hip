@@ -12,6 +12,7 @@
 
 extern "C" {
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/state_parts.h"
 #include "osmos/model/fnv.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/q4x/forward.h"
@@ -295,7 +296,7 @@ int main() {
   std::vector<uint8_t> forged = st;  // another position in its header, its checksum made good: not that size
   int32_t pos;
   std::memcpy(&pos, &forged[kStatePos], 4), pos -= 1, std::memcpy(&forged[kStatePos], &pos, 4);
-  const uint64_t sum = fnv(forged.data(), bytes - 8, FNV_SEED);
+  const uint64_t sum = state_parts_hash(forged.data(), bytes - 8);
   std::memcpy(&forged[bytes - 8], &sum, 8);
   CHECK(!oseq_load(c, forged.data(), bytes, err) && oseq_position(c) == 0);
   std::vector<OsmosSeq*> sc(kA, c);  // empty indeed: its states a fresh sequence's

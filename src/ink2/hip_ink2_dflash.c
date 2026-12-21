@@ -115,7 +115,8 @@ static bool df_reset_ovf(void *ctx, char err[OSMOS_ERR])
 static void df_cleanup_err(void *ctx)
 {
   Ink2Forward *f = ((DfInkHostCtx *)ctx)->f;
-  (void)gpu_stream_drain((void *)f->st);
+  if (gpu_stream_drain((void *)f->st))
+    f->st_busy = false;
   char rerr[OSMOS_ERR] = "";
   overflow_reset(&f->df_ovf, rerr);
 }
@@ -140,6 +141,7 @@ static DfBatchCtx make_batch_ctx(Ink2Forward *f, DfInkHostCtx *hc)
                       .stage_buf = tail_b ? (float *)((uint8_t *)f->scratch + f->df_scratch_end) : NULL,
                       .stage_floats = tail_b / sizeof(float),
                       .stream = f->st,
+                      .st_busy = &f->st_busy,
                       .df_pin_overflow = f->df_pin_overflow,
                       .ovf = &f->df_ovf_tr,
                       .host_ctx = hc,

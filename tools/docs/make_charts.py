@@ -21,6 +21,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
+from matplotlib.patches import Patch
 import matplotlib.ticker as ticker
 import numpy as np
 
@@ -46,15 +47,19 @@ THEMES = {
             "osmos1.7b-q8": "#6D28D9", # Deep Violet (osmos1.7b Q8_0)
             "osmos1.7b":  "#7C3AED",  # Violet
             "MiniCPM5":   "#DC2626",  # Crimson Red
+            "MiniCPM5-int4": "#EF4444", # Bright Scarlet (MiniCPM5 --int4 W4A4)
             "Qwen4-GSQ":  "#0891B2",  # Vivid Cyan (GSQ-RCO)
             "Qwen4-Q4":   "#B45309",  # Rich Gold/Amber
             "osmos35b":   "#16A34A",  # Vivid Emerald-Green (osmos35b Q2_0-QAT)
             "Qwen4-FP8":  "#0D9488",  # Deep Teal (lossless FP8)
+            "Qwen4-FP8-int4": "#14B8A6", # Vivid Turquoise (Qwen4-FP8 --int4 W4A4)
+            "NemoChonk-int4": "#2563EB", # Electric Royal Blue (NemoChonk-Nano 95B --int4 W4A4)
             "NemoChonk-Q5": "#0284C7", # Vivid Sky-Blue (NemoChonk-Nano 95B + Q5_K/Q5_KR overlay)
             "NemoChonk-Q8": "#0369A1", # Deep Cerulean (NemoChonk-Nano 95B + Q8_0 overlay)
             "NemoChonk":    "#4338CA", # Deep Royal Indigo (NemoChonk-Nano 95B lossless)
             "NemoFlash-Q5": "#1D4ED8", # Royal Cobalt (NemoChonk-Flash 422B + Q5_K/Q5_KR overlay)
             "Muse-Glimmer": "#0F766E", # Rich Pine-Teal (Muse-Glimmer-1.5 30B dense W4A8)
+            "Muse-int4":  "#059669",  # Emerald-Teal (Muse-Glimmer-1.5 --int4 W4A4+FQ4)
             "Ink2-Mini":  "#0284C7",  # Sky Blue
             "Qwen3.8":    "#059669",  # Emerald
             "DS-GSQ":     "#D97706",  # Warm Amber (DeepSeek GSQ-RCO Coder)
@@ -86,15 +91,19 @@ THEMES = {
             "osmos1.7b-q8": "#A78BFA", # Soft Violet (osmos1.7b Q8_0)
             "osmos1.7b":  "#C084FC",  # Soft Violet
             "MiniCPM5":   "#F87171",  # Bright Coral Red
+            "MiniCPM5-int4": "#FB923C", # Vivid Orange-Coral (MiniCPM5 --int4 W4A4)
             "Qwen4-GSQ":  "#22D3EE",  # Bright Cyan (GSQ-RCO)
             "Qwen4-Q4":   "#FACC15",  # Bright Gold
             "osmos35b":   "#4ADE80",  # Bright Green (osmos35b Q2_0-QAT)
             "Qwen4-FP8":  "#2DD4BF",  # Bright Teal (lossless FP8)
+            "Qwen4-FP8-int4": "#5EEAD4", # Luminous Aqua (Qwen4-FP8 --int4 W4A4)
+            "NemoChonk-int4": "#60A5FA", # Luminous Blue (NemoChonk-Nano 95B --int4 W4A4)
             "NemoChonk-Q5": "#7DD3FC", # Bright Ice-Sky (NemoChonk-Nano 95B + Q5_K/Q5_KR overlay)
             "NemoChonk-Q8": "#38BDF8", # Vivid Cerulean (NemoChonk-Nano 95B + Q8_0 overlay)
             "NemoChonk":    "#818CF8", # Vivid Indigo (NemoChonk-Nano 95B lossless)
-            "NemoFlash-Q5": "#60A5FA", # Bright Cobalt (NemoChonk-Flash 422B + Q5_K/Q5_KR overlay)
+            "NemoFlash-Q5": "#3B82F6", # Royal Cobalt (NemoChonk-Flash 422B + Q5_K/Q5_KR overlay)
             "Muse-Glimmer": "#14B8A6", # Bright Pine-Teal (Muse-Glimmer-1.5 30B dense W4A8)
+            "Muse-int4":  "#34D399",  # Bright Emerald (Muse-Glimmer-1.5 --int4 W4A4+FQ4)
             "Ink2-Mini":  "#0EA5E9",  # Sky Cyan
             "Qwen3.8":    "#34D399",  # Mint Emerald
             "DS-GSQ":     "#F59E0B",  # Bright Amber (DeepSeek GSQ-RCO Coder)
@@ -145,50 +154,57 @@ def make_multi_stream(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    fig = plt.figure(figsize=(27.6, 5.6), dpi=200)
+    fig = plt.figure(figsize=(27.6, 5.7), dpi=200)
     gs = gridspec.GridSpec(1, 2, width_ratios=[17.5, 2.2], wspace=0.08)
     ax1 = fig.add_subplot(gs[0])
     ax2 = fig.add_subplot(gs[1])
 
-    # MoE & dense flagship models (drafted decode_bench.py, bit-exact across 1/4/8 streams)
+    # MoE & dense flagship models incl. opt-in --int4 W4A4 (drafted decode_bench.py, bit-exact across 1/4/8 streams)
     labels_f = [
+        "MiniCPM5\n--int4 · 15B",
         "Qwen4-GSQ\n35B GSQ · 32K",
         "osmos35b\n35B QAT · 32K",
+        "Qwen4-FP8\n--int4 · 35B",
         "Qwen4-Q4\n35B Q4 · 32K",
-        "MiniCPM5\n15B · 32K",
+        "MiniCPM5\n15B Q8 · 32K",
         "Qwen4-FP8\n35B FP8 · 32K",
         "Muse-Glimmer\n30B Dense*",
-        "NemoChonk Q8\n95B · 32K",
-        "Qwen3.8\n177B · 32K*",
+        "Muse-Glimmer\n--int4 · 30B*",
+        "NemoChonk\n--int4 · 95B*",
+        "NemoChonk Q8\n95B · 32K*",
         "NemoChonk\n95B Lossless",
         "Ink2-Mini\n26B · 1M",
-        "DS-GSQ\n192e · 32K",
         "DS-1214-s Q5\n768B · 32K",
         "DS-1214-UD\n768B · 32K",
-        "DS-1017\n768B · 32K",
         "DS-1214\n768B Q2 · 32K",
-        "Hy4-flash\n220B · 1M",
         "DS-1214 Q2XL\n200GB · 32K*",
         "Ink2-Small\n512K q8*",
         "DS-1214\n502GB Lossless*",
         "Nemo-Flash Q5\n422B Q5_KR*",
     ]
-    s1_f = [145.5, 100.2, 100.5, 97.6, 63.9, 52.2, 48.1, 48.0, 39.3, 35.2, 30.5, 30.3, 27.6, 25.7, 20.8, 15.2, 16.0, 13.6, 8.3, 9.6]
-    s4_f = [272.8, 246.0, 219.6, 193.8, 159.9, 122.8, 99.1, 92.5, 87.1, 73.9, 61.5, 53.7, 48.8, 49.4, 41.6, 44.7, 30.9, 28.9, 12.4, 11.6]
-    s8_f = [355.3, 328.9, 295.3, 252.2, 213.0, 167.1, 130.0, 124.6, 110.6, 99.4, 74.4, 70.7, 65.4, 63.4, 55.4, 54.3, 31.2, 24.7, 8.2, 0.0]
+    is_int4_f = ["--int4" in lb for lb in labels_f]
+    s1_f = [131.5, 145.5, 100.2, 87.1, 100.5, 97.6, 63.9, 52.2, 26.0, 54.9, 49.3, 39.3, 35.2, 30.3, 27.6, 20.8, 16.0, 13.6, 8.3, 9.6]
+    s4_f = [322.0, 272.8, 246.0, 226.1, 219.6, 193.8, 159.9, 122.8, 97.9, 115.5, 106.9, 91.6, 73.9, 53.7, 48.8, 41.6, 30.9, 28.9, 12.4, 11.6]
+    s8_f = [410.5, 355.3, 328.9, 324.3, 295.3, 252.2, 213.0, 167.1, 159.8, 154.0, 140.0, 123.3, 99.4, 70.7, 65.4, 55.4, 31.2, 24.7, 8.2, 0.0]
 
     x = np.arange(len(labels_f))
     w = 0.26
     b1 = ax1.bar(x - w, s1_f, width=w, color=t["s1"], label="1 stream", zorder=3, edgecolor="none")
     b4 = ax1.bar(x,     s4_f, width=w, color=t["s4"], label="4 streams", zorder=3, edgecolor="none")
     b8 = ax1.bar(x + w, s8_f, width=w, color=t["s8"], label="8 streams", zorder=3, edgecolor="none")
+    for bars in (b1, b4, b8):
+        for bar, flag in zip(bars, is_int4_f):
+            if flag:
+                bar.set_hatch("///")
+                bar.set_edgecolor(t["bg"])
+                bar.set_linewidth(0.5)
 
     style_ax(ax1, t, "y")
     ax1.set_xticks(x)
-    ax1.set_xticklabels(labels_f, fontsize=7.6, fontweight="medium")
+    ax1.set_xticklabels(labels_f, fontsize=7.5, fontweight="medium")
     ax1.set_ylabel("Aggregate Decode Throughput (tok/s)", fontsize=10, fontweight="semibold", labelpad=8)
-    ax1.set_ylim(0, 404)
-    ax1.set_title("MoE & Dense Flagship Models (Speculative Drafted)", fontsize=10.5, fontweight="semibold", pad=10, color=t["fg"])
+    ax1.set_ylim(0, 462)
+    ax1.set_title("MoE & Dense Flagship Models (Speculative Drafted · Hatched = Opt-In --int4 W4A4)", fontsize=10.5, fontweight="semibold", pad=10, color=t["fg"])
 
     for bars in (b1, b4, b8):
         for bar in bars:
@@ -229,15 +245,19 @@ def make_multi_stream(mode):
         fontsize=13.5, fontweight="bold", y=0.975, color=t["fg"],
     )
     fig.legend(
-        handles=[b1, b4, b8],
-        labels=["1 stream", "4 streams", "8 streams"],
+        handles=[
+            Patch(facecolor=t["s1"], edgecolor="none", label="1 stream"),
+            Patch(facecolor=t["s4"], edgecolor="none", label="4 streams"),
+            Patch(facecolor=t["s8"], edgecolor="none", label="8 streams"),
+            Patch(facecolor=t["muted"], edgecolor=t["bg"], hatch="///", label="Opt-in --int4 W4A4"),
+        ],
         loc="upper center", bbox_to_anchor=(0.5, 0.915),
-        ncol=3, frameon=False, fontsize=9.8, handlelength=1.4, columnspacing=2.0,
+        ncol=4, frameon=False, fontsize=9.6, handlelength=1.5, columnspacing=1.8,
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance) · osmos v0.34.1 · decode_bench.py (2K prompt / 128 decode, shipped defaults, 0 hash diffs)  ·  "
-        "*Muse-Glimmer (30B dense W4A8, FQ4 DFlash2 B=16): 134.5 clean S=8 (99.4 plain S=8); Qwen3.8 @ 512K S=4 reaches 101.8 clean; Ink2-Small & DS-1214 Lossless peak at S=4; Nemo-Flash Q5 measured S=1/2/4",
+        "AMD Strix Halo 128 GB (performance) · osmos v0.34.3 · decode_bench.py (2K prompt / 128 decode, shipped defaults + opt-in --int4 W4A4, 0 hash diffs)  ·  "
+        "*Muse-Glimmer (W4A8 / --int4): 134.5 / 133.8 clean S=8; NemoChonk --int4 reaches 198.8 @ S=16 (Q8: 169.6 @ S=16); Ink2-Small & DS-1214 Lossless peak at S=4; Nemo-Flash Q5 measured S=1/2/4",
         ha="center", va="bottom", fontsize=7.2, color=t["muted"],
     )
 
@@ -253,28 +273,28 @@ def make_depth_scaling(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    # Uniform v0.30.1 depth sweep across all installed packs (performance mode; Qwen3.8/Hy4/Ink2-Small from v0.29.x)
+    # Uniform depth sweep across active packs (performance mode; Ink2-Small from v0.29.x)
     d_base = [4, 16, 32, 64, 128]  # K tokens
 
     pp_v22 = {
         "osmos1.7b-q4": ([4, 16, 32, 64, 128, 256, 508], [8624.0, 7433.2, 7064.6, 6571.4, 6079.9, 5639.6, 5239.2]),
         "osmos1.7b-q8": ([4, 16, 32, 64, 128, 256, 508], [8657.9, 7429.4, 7002.7, 6550.8, 6153.6, 5767.1, 5318.7]),
         "MiniCPM5":   (d_base, [4440.4, 3358.2, 2523.0, 1668.2, 973.9]),
+        "Qwen4-FP8-int4": ([4, 32, 128], [2901.0, 2770.0, 2576.0]),
         "osmos35b":   (d_base, [2630.2, 2599.2, 2575.8, 2508.1, 2405.1]),
         "Qwen4-FP8":  (d_base, [2410.1, 2411.8, 2380.3, 2329.3, 2238.5]),
         "Qwen4-GSQ":  (d_base, [2351.9, 2316.4, 2297.3, 2250.3, 2150.3]),
         "Qwen4-Q4":   (d_base, [2301.9, 2277.5, 2247.4, 2204.4, 2120.7]),
+        "NemoChonk-int4": (d_base, [2067.0, 2083.0, 2026.0, 1955.0, 1794.0]),
+        "NemoChonk-Q8": (d_base, [2007.4, 2008.0, 1968.0, 1890.1, 1722.0]),
         "Ink2-Mini":  (d_base, [1516.4, 1548.4, 1476.9, 1336.0, 1094.8]),
-        "NemoChonk-Q8": (d_base, [2017.9, 1996.8, 1964.7, 1897.9, 1751.1]),
-        "Qwen3.8":    (d_base, [1320.2, 1312.2, 1297.9, 1273.1, 1230.7]),
-        "Hy4-flash":  (d_base, [657.5,  643.0,  646.2,  635.4,  612.7]),
         "DS-1214-s":  (d_base, [182.7,  464.1,  594.7,  651.7,  636.9]),
-        "DeepSeek":   (d_base, [159.0,  402.5,  531.0,  609.8,  591.9]),
+        "Muse-int4":  ([4, 32, 128], [772.0, 634.0, 422.0]),
         "Muse-Glimmer": (d_base, [612.8, 574.7, 542.6, 493.6, 412.5]),
         "Ink2-Small": (d_base, [388.2,  392.5,  383.7,  365.4,  318.1]),
     }
 
-    # Measured full-prompt 0->D endpoints (Qwen4 256K/512K/1M v0.30.1; 508K-1M prior endpoints)
+    # Measured full-prompt 0->D endpoints (Qwen4 256K/512K/1M v0.30.1; NemoChonk --int4/Q8 4K-1M v0.34.2; Muse-Glimmer 4K-340K v0.34.1)
     pp_ext = {
         "MiniCPM5":   ([128, 256],            [973.9,  532.5]),
         "osmos35b":   ([128, 256, 512, 1024], [2405.1, 2153.8, 1846.6, 1433.1]),
@@ -282,11 +302,9 @@ def make_depth_scaling(mode):
         "Qwen4-GSQ":  ([128, 256, 512, 1024], [2150.3, 1952.2, 1699.5, 1340.5]),
         "Qwen4-Q4":   ([128, 256, 512, 1024], [2120.7, 1929.4, 1701.8, 1333.6]),
         "Ink2-Mini":  ([128, 256, 512],       [1094.8, 811.9,  522.9]),
-        "NemoChonk-Q8": ([128, 256, 512, 1024], [1751.1, 1493.7, 1093.3, 707.2]),
-        "Qwen3.8":    ([128, 508],            [1230.7, 639.4]),
+        "NemoChonk-int4": ([128, 256, 512, 1024], [1794.0, 1555.0, 1184.0, 800.0]),
+        "NemoChonk-Q8": ([128, 256, 512, 1024], [1722.0, 1499.8, 1107.5, 720.6]),
         "DS-1214-s":  ([128, 256],            [636.9,  570.7]),
-        "Hy4-flash":  ([128, 1014],           [612.7,  406.6]),
-        "DeepSeek":   ([128, 1013],           [591.9,  285.4]),
         "Muse-Glimmer": ([128, 256, 340],     [412.5,  329.4,  291.0]),
         "Ink2-Small": ([128, 256],            [318.1,  266.8]),
     }
@@ -300,12 +318,10 @@ def make_depth_scaling(mode):
         "osmos35b":   (d_base, [51.13, 50.52, 50.76, 49.47, 47.14]),
         "Qwen4-Q4":   (d_base, [47.25, 47.27, 47.08, 46.47, 44.53]),
         "Qwen4-FP8":  (d_base, [29.84, 29.59, 29.57, 29.23, 28.50]),
-        "NemoChonk-Q8": (d_base, [34.73, 34.60, 34.30, 33.59, 32.42]),
-        "Qwen3.8":    (d_base, [31.05, 30.86, 30.57, 30.20, 28.91]),
+        "NemoChonk-int4": (d_base, [36.4, 36.1, 35.9, 35.4, 34.7]),
+        "NemoChonk-Q8": (d_base, [34.62, 34.66, 34.45, 34.02, 33.26]),
         "Ink2-Mini":  (d_base, [28.85, 27.59, 26.24, 23.68, 19.76]),
         "Ink2-Small": (d_base, [22.64, 22.06, 21.15, 19.67, 17.23]),
-        "DeepSeek":   (d_base, [20.25, 19.96, 19.83, 19.66, 19.52]),
-        "Hy4-flash":  (d_base, [18.60, 18.50, 18.15, 18.16, 17.94]),
         "DS-1214-s":  (d_base, [18.20, 17.24, 17.88, 18.19, 18.15]),
         "Muse-Glimmer": (d_base, [13.71, 13.57, 13.52, 13.05, 12.97]),
     }
@@ -315,7 +331,7 @@ def make_depth_scaling(mode):
         "osmos35b":   ([128, 256, 512, 1024], [47.14, 43.89, 39.33, 33.94]),
         "Qwen4-Q4":   ([128, 256, 512, 1024], [44.53, 42.12, 38.44, 33.63]),
         "Qwen4-FP8":  ([128, 256, 512, 1024], [28.50, 27.27, 25.52, 23.09]),
-        "NemoChonk-Q8": ([128, 256, 512, 1024], [32.42, 31.10, 29.18, 25.87]),
+        "NemoChonk-Q8": ([128, 256, 512, 1024], [33.26, 31.10, 29.18, 25.87]),
         "Ink2-Mini":  ([128, 256],            [19.76, 14.91]),
         "DS-1214-s":  ([128, 256],            [18.15, 17.00]),
         "Muse-Glimmer": ([128, 256, 340],     [12.97, 12.30, 12.18]),
@@ -330,20 +346,32 @@ def make_depth_scaling(mode):
     ax_pp.set_xscale("log", base=2)
     ax_pp.set_yscale("log")
 
-    order = ["osmos1.7b-q4", "osmos1.7b-q8", "MiniCPM5", "osmos35b", "Qwen4-GSQ", "Qwen4-Q4", "Qwen4-FP8", "NemoChonk-Q8", "Ink2-Mini", "Qwen3.8", "DS-1214-s", "Hy4-flash", "DeepSeek", "Muse-Glimmer", "Ink2-Small"]
-    legend_labels = ["DS-1017" if n == "DeepSeek" else ("DS-1214-s Q5" if n == "DS-1214-s" else n) for n in order]
+    order = [
+        "osmos1.7b-q4", "osmos1.7b-q8", "MiniCPM5", "Qwen4-FP8-int4", "osmos35b",
+        "Qwen4-GSQ", "Qwen4-Q4", "Qwen4-FP8", "NemoChonk-int4", "NemoChonk-Q8",
+        "Ink2-Mini", "DS-1214-s", "Muse-int4", "Muse-Glimmer", "Ink2-Small",
+    ]
+    label_map = {
+        "DS-1214-s": "DS-1214-s Q5",
+        "Qwen4-FP8-int4": "Qwen4-FP8 --int4",
+        "NemoChonk-int4": "NemoChonk --int4",
+        "Muse-int4": "Muse --int4",
+    }
+    legend_labels = [label_map.get(n, n) for n in order]
     markers = {
-        "osmos1.7b-q4": "o", "osmos1.7b-q8": "8", "MiniCPM5": "X", "osmos35b": "h", "Qwen4-GSQ": "p", "Qwen4-Q4": "*", "Qwen4-FP8": "d", "NemoChonk-Q8": "D", "Ink2-Mini": "s",
-        "Qwen3.8": "^", "DS-1214-s": "H", "Hy4-flash": "v", "DeepSeek": "<", "Muse-Glimmer": ">", "Ink2-Small": "P",
+        "osmos1.7b-q4": "o", "osmos1.7b-q8": "8", "MiniCPM5": "X", "Qwen4-FP8-int4": "^", "osmos35b": "h",
+        "Qwen4-GSQ": "p", "Qwen4-Q4": "*", "Qwen4-FP8": "d", "NemoChonk-int4": "v", "NemoChonk-Q8": "D",
+        "Ink2-Mini": "s", "DS-1214-s": "H", "Muse-int4": "<", "Muse-Glimmer": ">", "Ink2-Small": "P",
     }
 
     handles = []
     for name in order:
         col = t["models"][name]
         xs, ys = pp_v22[name]
+        ls = "-." if name.endswith("-int4") else "-"
         ln, = ax_pp.plot(
-            xs, ys, color=col, linewidth=2.2, marker=markers[name], markersize=5.8,
-            label=name, zorder=6 if name == "osmos35b" else (5 if name in ("Qwen4-FP8", "Qwen4-GSQ") else 4),
+            xs, ys, color=col, linewidth=2.2, linestyle=ls, marker=markers[name], markersize=5.8,
+            label=name, zorder=6 if name in ("osmos35b", "Qwen4-FP8-int4", "NemoChonk-int4") else (5 if name in ("Qwen4-FP8", "Qwen4-GSQ") else 4),
         )
         handles.append(ln)
         if name in pp_ext:
@@ -354,26 +382,26 @@ def make_depth_scaling(mode):
             ax_pp.plot(
                 ex[1:], ey[1:], color=col, linestyle="none",
                 marker=markers[name], markersize=5.8,
-                markerfacecolor=t["panel"], markeredgewidth=1.7, zorder=6 if name == "osmos35b" else (5 if name in ("Qwen4-FP8", "Qwen4-GSQ") else 4),
+                markerfacecolor=t["panel"], markeredgewidth=1.7, zorder=6 if name in ("osmos35b", "NemoChonk-int4") else (5 if name in ("Qwen4-FP8", "Qwen4-GSQ") else 4),
             )
 
     # End-of-line value tags on left panel (hand-tuned offsets for zero collisions)
     pp_tags = {
-        "osmos1.7b-q8": (508,  5318.7, "5,319 (q8)",      (6, 6)),
-        "osmos1.7b-q4": (508,  5239.2, "5,239 (q4)",      (6, -6)),
-        "MiniCPM5":   (256,  532.5,  "533",              (6, -7)),
-        "DS-1214-s":  (256,  570.7,  "571",              (6, 5)),
-        "osmos35b":   (1024, 1433.1, "1,433 (osmos35b)", (6, 13)),
-        "Qwen4-FP8":  (1024, 1379.4, "1,379 (FP8)",      (6, 4)),
-        "Qwen4-GSQ":  (1024, 1340.5, "1,341 (GSQ)",      (6, -5)),
-        "Qwen4-Q4":   (1024, 1333.6, "1,334 (Q4)",       (6, -14)),
-        "NemoChonk-Q8": (1024, 707.2, "707 (NemoChonk)", (6, 0)),
-        "Ink2-Mini":  (512,  522.9,  "523",              (6, -2)),
-        "Qwen3.8":    (508,  639.4,  "639",              (6, 2)),
-        "Hy4-flash":  (1014, 406.6,  "407",              (6, 0)),
-        "DeepSeek":   (1013, 285.4,  "285",              (6, -1)),
-        "Muse-Glimmer": (340, 291.0, "291 (Muse)",       (6, -1)),
-        "Ink2-Small": (256,  266.8,  "267 (Ink2-S)",     (6, -10)),
+        "osmos1.7b-q8":   (508,  5318.7, "5,319 (q8)",          (6, 6)),
+        "osmos1.7b-q4":   (508,  5239.2, "5,239 (q4)",          (6, -6)),
+        "Qwen4-FP8-int4": (128,  2576.0, "2,576 (FP8 --int4)",  (6, 11)),
+        "MiniCPM5":       (256,  532.5,  "533",                 (6, -7)),
+        "DS-1214-s":      (256,  570.7,  "571",                 (6, 5)),
+        "osmos35b":       (1024, 1433.1, "1,433 (osmos35b)",    (6, 13)),
+        "Qwen4-FP8":      (1024, 1379.4, "1,379 (FP8)",         (6, 4)),
+        "Qwen4-GSQ":      (1024, 1340.5, "1,341 (GSQ)",         (6, -5)),
+        "Qwen4-Q4":       (1024, 1333.6, "1,334 (Q4)",          (6, -14)),
+        "NemoChonk-int4": (1024, 800.0,  "800 (Nemo --int4)",   (6, 5)),
+        "NemoChonk-Q8":   (1024, 720.6,  "721 (Nemo Q8)",       (6, -6)),
+        "Ink2-Mini":      (512,  522.9,  "523",                 (6, -2)),
+        "Muse-int4":      (4,    772.0,  "772→422 (Muse --int4)", (4, 10)),
+        "Muse-Glimmer":   (340,  291.0,  "291 (Muse)",          (6, -1)),
+        "Ink2-Small":     (256,  266.8,  "267 (Ink2-S)",        (6, -10)),
     }
     for name, (px, py, txt, (dx, dy)) in pp_tags.items():
         ax_pp.annotate(
@@ -410,9 +438,12 @@ def make_depth_scaling(mode):
     ax_dec.set_yscale("log")
 
     for name in order:
+        if name not in dec_v22:
+            continue
         col = t["models"][name]
         xs, ys = dec_v22[name]
-        ax_dec.plot(xs, ys, color=col, linewidth=2.3, marker=markers[name], markersize=5.8, zorder=4)
+        ls = "-." if name.endswith("-int4") else "-"
+        ax_dec.plot(xs, ys, color=col, linewidth=2.3, linestyle=ls, marker=markers[name], markersize=5.8, zorder=4)
         if name in dec_ext:
             ex, ey = dec_ext[name]
             ax_dec.plot(ex, ey, color=col, linewidth=1.8, linestyle="--", alpha=0.85, zorder=3)
@@ -460,36 +491,26 @@ def make_depth_scaling(mode):
         fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen4-Q4"], ha="center",
     )
     ax_dec.annotate(
-        "33.6 @ 1M (Q4)", xy=(1024, 33.63), xytext=(6, -12), textcoords="offset points",
+        "33.6 @ 1M (Q4)", xy=(1024, 33.63), xytext=(6, -9), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-Q4"], va="center",
     )
     ax_dec.annotate(
-        "25.9 @ 1M (Nemo)", xy=(1024, 25.87), xytext=(6, 4), textcoords="offset points",
+        "34.7 @ 128K (Nemo --int4)", xy=(128, 34.7), xytext=(175, 55.5), textcoords="data",
+        fontsize=7.8, fontweight="semibold", color=t["models"]["NemoChonk-int4"], ha="left", va="center",
+        arrowprops=dict(arrowstyle="-", color=t["models"]["NemoChonk-int4"], lw=0.75, alpha=0.75, shrinkA=2, shrinkB=3),
+    )
+    ax_dec.annotate(
+        "25.9 @ 1M (Nemo Q8)", xy=(1024, 25.87), xytext=(6, 0), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["NemoChonk-Q8"], va="center",
     )
     ax_dec.annotate(
-        "23.1 @ 1M (FP8)", xy=(1024, 23.09), xytext=(6, -6), textcoords="offset points",
+        "23.1 @ 1M (FP8)", xy=(1024, 23.09), xytext=(6, -8), textcoords="offset points",
         fontsize=8.0, fontweight="semibold", color=t["models"]["Qwen4-FP8"], va="center",
     )
     ax_dec.annotate(
         "26.5 @ 256K", xy=(256, 26.46), xytext=(360, 21.2), textcoords="data",
         fontsize=7.8, fontweight="semibold", color=t["models"]["MiniCPM5"], ha="left", va="center",
         arrowprops=dict(arrowstyle="-", color=t["models"]["MiniCPM5"], lw=0.7, alpha=0.65, shrinkA=2, shrinkB=3),
-    )
-    ax_dec.annotate(
-        "28.9 (−7%)", xy=(128, 28.91), xytext=(148, 23.8), textcoords="data",
-        fontsize=7.8, fontweight="semibold", color=t["models"]["Qwen3.8"], ha="left", va="center",
-        arrowprops=dict(arrowstyle="-", color=t["models"]["Qwen3.8"], lw=0.7, alpha=0.65, shrinkA=2, shrinkB=3),
-    )
-    ax_dec.annotate(
-        "19.5 (−4%)", xy=(128, 19.52), xytext=(155, 20.8), textcoords="data",
-        fontsize=7.8, fontweight="semibold", color=t["models"]["DeepSeek"], va="center", ha="left",
-        arrowprops=dict(arrowstyle="-", color=t["models"]["DeepSeek"], lw=0.8, alpha=0.65, shrinkA=2, shrinkB=3),
-    )
-    ax_dec.annotate(
-        "17.9 (−4%)", xy=(128, 17.94), xytext=(155, 18.4), textcoords="data",
-        fontsize=7.8, fontweight="semibold", color=t["models"]["Hy4-flash"], va="center", ha="left",
-        arrowprops=dict(arrowstyle="-", color=t["models"]["Hy4-flash"], lw=0.8, alpha=0.65, shrinkA=2, shrinkB=3),
     )
     ax_dec.annotate(
         "17.0 @ 256K (DS-1214-s Q5)", xy=(256, 17.00), xytext=(320, 16.5), textcoords="data",
@@ -527,100 +548,133 @@ def make_depth_scaling(mode):
     fig.legend(
         handles=handles, labels=legend_labels,
         loc="upper center", bbox_to_anchor=(0.5, 0.928),
-        ncol=8, frameon=False, fontsize=7.8, handlelength=1.4, columnspacing=0.9,
+        ncol=5, frameon=False, fontsize=7.9, handlelength=1.6, columnspacing=1.1,
     )
     fig.text(
         0.5, 0.014,
-        "Solid lines: uniform osmos sweep (4K–128K; 4K–508K for osmos1.7b-q4/q8 v0.31.1, shipped KV/budget; performance mode)  ·  "
-        "Dashed: 256K–1M endpoints (Qwen4 512K & 1M v0.30.1; NemoChonk-Q8 4K–1M v0.32.1; Muse-Glimmer 4K–340K v0.34.1)\n"
+        "Solid: default sweep (4K–128K; 4K–508K for osmos1.7b) · Dash-dot: opt-in --int4 W4A4 (NemoChonk 4K–1M; Qwen4-FP8 & Muse prefill 4K–128K) · "
+        "Dashed: 256K–1M endpoints\n"
         "Plain decode isolates per-architecture KV scaling without draft acceptance variance (see table below for drafted decode)",
         ha="center", va="bottom", fontsize=7.5, color=t["muted"], linespacing=1.4,
     )
 
-    fig.subplots_adjust(left=0.058, right=0.985, top=0.775, bottom=0.165)
+    fig.subplots_adjust(left=0.058, right=0.985, top=0.745, bottom=0.165)
     fig.savefig(OUT_DIR / f"depth_scaling-{mode}.png", dpi=200, facecolor=t["bg"])
     plt.close(fig)
 
 
 # ---------------------------------------------------------------------------
-# Chart 3: Single-Stream Coding Session Decode Speed
+# Chart 3: Single-Stream Coding Session Decode Speed (Split: Flagship + 1.7B Helpers)
 # ---------------------------------------------------------------------------
 def make_session_speed(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    fig, ax = plt.subplots(figsize=(14.8, 9.7), dpi=200)
-    style_ax(ax, t, "x")
-
-    # (label, color_key, speed, dflash2_speed_or_None, note)
-    rows = [
-        ("osmos1.7b-q4 (1.7B)", "osmos1.7b-q4", 301.8, None, "301.8 tok/s  ·  512K · Q4_0-QAT · DFlash2 (302.4 greedy · 5.4 s · 7.5 GiB)"),
-        ("osmos1.7b-q8 (1.7B)", "osmos1.7b-q8", 236.5, None, "236.5 tok/s  ·  512K · Q8_0 · DFlash2 (244.0 greedy · 6.1 s · 8.1 GiB)"),
-        ("Qwen4-GSQ (35B)",   "Qwen4-GSQ",  137.1, 96.0, "137.1 tok/s  ·  1M · inline MTP (154.2 greedy · 20.3 GiB)  |  --dflash2: 96.0"),
-        ("Qwen4-Q4 (35B)",    "Qwen4-Q4",   124.6, 77.4, "124.6 tok/s  ·  1M · inline MTP (129.1 greedy · 20.4 GiB)  |  --dflash2: 77.4"),
-        ("osmos35b (35B)",    "osmos35b",   113.2, 86.8, "113.2 tok/s  ·  1M · Q2 QAT · MTP (133.6 greedy · 20.8 GiB)  |  --dflash2: 86.8"),
-        ("Ink2-Mini (26B)",   "Ink2-Mini",   90.9, None, "90.9 tok/s   ·  1M · T=1.0 (91.0 greedy) · 23.3 s · q8 KV · drafted"),
-        ("Muse-Glimmer (30B)","Muse-Glimmer",90.4, None, "90.4 tok/s   ·  1M · 30B dense W4A8 · FQ4 DFlash2 (106.0 greedy · 13.7 plain · 36.3 s · 23.1 GiB)"),
-        ("Qwen4-FP8 (35B)",   "Qwen4-FP8",   82.3, 53.5, "82.3 tok/s   ·  1M · lossless FP8 · MTP (85.9 greedy · 22.7 GiB)  |  --dflash2: 53.5"),
-        ("MiniCPM5 (15B)",    "MiniCPM5",    76.3, None, "76.3 tok/s   ·  512K · T=1.0 · Q8_0 · DSpark"),
-        ("Qwen3.8 (177B)",    "Qwen3.8",     72.9, None, "72.9 tok/s   ·  512K · 100% resident · MTP"),
-        ("NemoChonk Q8 (95B)","NemoChonk-Q8",64.8, None, "64.8 tok/s   ·  1M · --q8-dense · 35.6 plain · 20.4 s · 59.8 GiB · MTP"),
-        ("NemoChonk (95B)",   "NemoChonk",   48.8, None, "48.8 tok/s   ·  1M · lossless MXFP4+MXFP8 · 25.3 plain · 24.5 s · 62.4 GiB · MTP"),
-        ("DS-GSQ (Coder)",    "DS-GSQ",      48.3, None, "48.3 tok/s   ·  1M · 192e all-resident (50.5 greedy) · DSpark"),
-        ("DS-1214-s Q5 (768B)","DS-1214-s",  48.1, None, "48.1 tok/s   ·  1M · --q5k-dense · greedy (39.2 sampled; 63.2 s) · 17.3 GiB · DSpark"),
-        ("DS-1214-UD (768B)", "DS-1214-UD",  43.0, None, "43.0 tok/s   ·  1M · Unsloth UD-IQ1_M · greedy (39.1 sampled; 44.4 Q5) · DSpark"),
-        ("DS-1017 (768B)",    "DeepSeek",    41.5, None, "41.5 tok/s   ·  1M · greedy (40.4 sampled) · DSpark"),
-        ("DS-1214 (768B)",    "DS-1214",     39.5, None, "39.5 tok/s   ·  1M · Q2 floor · greedy (30.0 sampled; 35.9 Q5) · DSpark"),
-        ("Hy4-flash (220B)",  "Hy4-flash",   36.0, None, "36.0 tok/s   ·  1M · DFly2 drafter"),
-        ("Ink2-Small (512K)", "Ink2-Small",  36.0, None, "36.0 tok/s   ·  512K · T=1.0 · q8 KV · drafted"),
-        ("DS-1214 Q2XL (768B)","DS-1214-Q2XL",29.2, None, "29.2 tok/s   ·  1M · 200 GB UD-Q2_K_XL · greedy (26.9 T=1.0; 34.3 Q5) · DSpark"),
-        ("DS-1214 Lossless",  "DS-Lossless", 13.6, None, "13.6 tok/s   ·  1M · 502 GB MXFP4+MXFP8 · greedy (12.0 T=1.0 / 12.3 T=0.6; 15.2 Q5) · DSpark"),
-        ("Nemo-Flash Q5 (422B)","NemoFlash-Q5",11.7, None, "11.7 tok/s   ·  1M · 24B active · --q5k-dense Q5_KR (9.9 Q8 · 6.8 lossless) · 171.2 s · MTP"),
+    # (label, color_key, speed, dflash2_speed_or_None, is_int4, note)
+    flagship = [
+        ("Qwen4-GSQ (35B)",      "Qwen4-GSQ",      137.1, 96.0, False, "137.1 tok/s  ·  1M · inline MTP (154.2 greedy · 20.3 GiB)  |  --dflash2: 96.0"),
+        ("Qwen4-Q4 (35B)",       "Qwen4-Q4",       124.6, 77.4, False, "124.6 tok/s  ·  1M · inline MTP (129.1 greedy · 20.4 GiB)  |  --dflash2: 77.4"),
+        ("osmos35b (35B)",       "osmos35b",       113.2, 86.8, False, "113.2 tok/s  ·  1M · Q2 QAT · MTP (133.6 greedy · 20.8 GiB)  |  --dflash2: 86.8"),
+        ("Qwen4-FP8 --int4",     "Qwen4-FP8-int4", 102.4, None, True,  "102.4 tok/s  ·  1M · W4A4 (115.8 greedy · 10.4 s · 22.2 GiB) · MTP"),
+        ("MiniCPM5 --int4",      "MiniCPM5-int4",   91.0, None, True,  "91.0 tok/s   ·  512K · W4A4 (97.9 greedy · 9.4 s · 9.6 GiB) · DSpark"),
+        ("Ink2-Mini (26B)",      "Ink2-Mini",       90.9, None, False, "90.9 tok/s   ·  1M · T=1.0 (91.0 greedy · 23.3 s · 28.0 GiB) · q8 KV"),
+        ("Muse-Glimmer (30B)",   "Muse-Glimmer",    90.4, None, False, "90.4 tok/s   ·  1M · 30B dense W4A8 · FQ4 DFlash2 (106.0 greedy · 36.3 s · 23.1 GiB)"),
+        ("Qwen4-FP8 (35B)",      "Qwen4-FP8",       82.3, 53.5, False, "82.3 tok/s   ·  1M · lossless FP8 · MTP (85.9 greedy · 22.7 GiB)  |  --dflash2: 53.5"),
+        ("Muse --int4 (30B)",    "Muse-int4",       76.6, None, True,  "76.6 tok/s   ·  1M · W4A4+FQ4 · FQ4 DFlash2 (92.8 greedy · 35.4 s · 23.9 GiB)"),
+        ("MiniCPM5 (15B)",       "MiniCPM5",        76.3, None, False, "76.3 tok/s   ·  512K · T=1.0 · Q8_0 · 14.0 s · 12.0 GiB · DSpark"),
+        ("NemoChonk --int4",     "NemoChonk-int4",  63.8, None, True,  "63.8 tok/s   ·  1M · 95B W4A4 (61.4 greedy · 19.5 s · 53.8 GiB) · MTP"),
+        ("NemoChonk Q8 (95B)",   "NemoChonk-Q8",    63.2, None, False, "63.2 tok/s   ·  1M · --q8-dense · 35.5 plain · 20.7 s · 59.8 GiB · MTP"),
+        ("NemoChonk (95B)",      "NemoChonk",       48.9, None, False, "48.9 tok/s   ·  1M · lossless MXFP4+MXFP8 · 25.3 plain · 25.3 s · 62.4 GiB · MTP"),
+        ("DS-1214-s Q5 (768B)",  "DS-1214-s",       48.1, None, False, "48.1 tok/s   ·  1M · --q5k-dense · greedy (39.2 sampled · 63.2 s) · 17.3 GiB · DSpark"),
+        ("DS-1214-UD (768B)",    "DS-1214-UD",      43.0, None, False, "43.0 tok/s   ·  1M · Unsloth UD-IQ1_M · greedy (39.1 sampled · 44.4 Q5) · DSpark"),
+        ("DS-1214 (768B)",       "DS-1214",         39.5, None, False, "39.5 tok/s   ·  1M · Q2 floor · greedy (30.0 sampled · 35.9 Q5) · DSpark"),
+        ("Ink2-Small (512K)",    "Ink2-Small",      36.0, None, False, "36.0 tok/s   ·  512K · T=1.0 · q8 KV · drafted"),
+        ("DS-1214 Q2XL (768B)",  "DS-1214-Q2XL",    29.2, None, False, "29.2 tok/s   ·  1M · 200 GB UD-Q2_K_XL · greedy (26.9 T=1.0 · 34.3 Q5) · DSpark"),
+        ("DS-1214 Lossless",     "DS-Lossless",     13.6, None, False, "13.6 tok/s   ·  1M · 502 GB MXFP4+MXFP8 · greedy (12.0 T=1.0 · 15.2 Q5) · DSpark"),
+        ("Nemo-Flash Q5 (422B)", "NemoFlash-Q5",    11.7, None, False, "11.7 tok/s   ·  1M · 24B active · --q5k-dense Q5_KR (9.9 Q8 · 6.8 lossless) · 171.2 s"),
     ]
-    packs = [r[0] for r in rows]
-    colors = [t["models"][r[1]] for r in rows]
-    speeds = [r[2] for r in rows]
-    df2_speeds = [r[3] for r in rows]
-    notes = [r[4] for r in rows]
+    helpers = [
+        ("osmos1.7b-q4 (1.7B)", "osmos1.7b-q4", 301.8, None, False, "301.8 tok/s  ·  512K · Q4_0-QAT · DFlash2 (302.4 greedy · 5.4 s · 7.5 GiB)"),
+        ("osmos1.7b-q8 (1.7B)", "osmos1.7b-q8", 236.5, None, False, "236.5 tok/s  ·  512K · Q8_0 · DFlash2 (244.0 greedy · 6.1 s · 8.1 GiB)"),
+    ]
 
-    y = np.arange(len(packs))[::-1]
-    bars = ax.barh(y, speeds, height=0.62, color=colors, zorder=3, edgecolor="none")
+    fig = plt.figure(figsize=(15.4, 10.6), dpi=200)
+    gs = gridspec.GridSpec(2, 1, height_ratios=[len(flagship), 2.7], hspace=0.22)
+    ax_f = fig.add_subplot(gs[0])
+    ax_h = fig.add_subplot(gs[1])
 
-    # Overlay crisp diamond marker for opt-in --dflash2 on the 3 Qwen4 rows
-    df2_y = [yi for yi, ds in zip(y, df2_speeds) if ds is not None]
-    df2_x = [ds for ds in df2_speeds if ds is not None]
-    ax.scatter(
+    # Top panel: MoE & Dense Flagship Models
+    style_ax(ax_f, t, "x")
+    yf = np.arange(len(flagship))[::-1]
+    bf = ax_f.barh(
+        yf, [r[2] for r in flagship], height=0.66,
+        color=[t["models"][r[1]] for r in flagship], zorder=3, edgecolor="none",
+    )
+    for bar, r in zip(bf, flagship):
+        if r[4]:
+            bar.set_hatch("///")
+            bar.set_edgecolor(t["bg"])
+            bar.set_linewidth(0.6)
+
+    df2_y = [yi for yi, r in zip(yf, flagship) if r[3] is not None]
+    df2_x = [r[3] for r in flagship if r[3] is not None]
+    ax_f.scatter(
         df2_x, df2_y, marker="D", s=44,
         facecolor=t["bg"], edgecolor=t["fg"], linewidth=1.6, zorder=5,
         label="Opt-in --dflash2 (greedy, 8/8 bit-exact, −1.1–1.5 GiB VRAM)",
     )
+    int4_patch = Patch(facecolor=t["models"]["Qwen4-FP8-int4"], edgecolor=t["bg"], hatch="///",
+                       label="Opt-in --int4 W4A4 (0-ULP bit-exact, up to 1.70×–1.83× less VRAM)")
+    h_leg, l_leg = ax_f.get_legend_handles_labels()
+    h_leg.append(int4_patch)
+    l_leg.append(int4_patch.get_label())
 
-    ax.set_yticks(y)
-    ax.set_yticklabels(packs, fontsize=9.3, fontweight="semibold")
-    ax.set_xlim(0, 620)
-    ax.set_xlabel("Median Decode Speed (tok/s)", fontsize=10, fontweight="semibold", labelpad=7)
-    ax.set_title(
-        "Single-Stream Coding Session Decode Speed (osmos-api Replay)",
-        fontsize=12.8, fontweight="bold", pad=12, color=t["fg"],
-    )
-    ax.legend(loc="lower right", frameon=True, facecolor=t["bg"], edgecolor=t["spine"], fontsize=8.1)
+    ax_f.set_yticks(yf)
+    ax_f.set_yticklabels([r[0] for r in flagship], fontsize=9.0, fontweight="semibold")
+    ax_f.set_xlim(0, 325)
+    ax_f.set_xlabel("Median Decode Speed (tok/s)", fontsize=9.5, fontweight="semibold", labelpad=5)
+    ax_f.set_title("MoE & Dense Flagship Models (15B–768B)", fontsize=10.8, fontweight="semibold", pad=8, color=t["fg"])
+    ax_f.legend(handles=h_leg, labels=l_leg, loc="lower right", frameon=True,
+                facecolor=t["bg"], edgecolor=t["spine"], fontsize=8.0)
 
-    for bar, note, df2 in zip(bars, notes, df2_speeds):
+    for bar, r in zip(bf, flagship):
         bw = bar.get_width()
-        w = max(bw, df2 or 0)
-        pad = 7.0 if (df2 is not None and df2 > bw) else 5.0
-        ax.text(
-            w + pad, bar.get_y() + bar.get_height() / 2,
-            note, va="center", ha="left", fontsize=8.0, fontweight="medium", color=t["fg"],
+        w = max(bw, r[3] or 0)
+        ax_f.text(
+            w + 3.2, bar.get_y() + bar.get_height() / 2,
+            r[5], va="center", ha="left", fontsize=7.9, fontweight="medium", color=t["fg"],
         )
 
+    # Bottom panel: Compact 1.7B Helpers (own scale so flagship bars stay wide)
+    style_ax(ax_h, t, "x")
+    yh = np.arange(len(helpers))[::-1]
+    bh = ax_h.barh(
+        yh, [r[2] for r in helpers], height=0.58,
+        color=[t["models"][r[1]] for r in helpers], zorder=3, edgecolor="none",
+    )
+    ax_h.set_yticks(yh)
+    ax_h.set_yticklabels([r[0] for r in helpers], fontsize=9.0, fontweight="semibold")
+    ax_h.set_xlim(0, 660)
+    ax_h.set_xlabel("Median Decode Speed (tok/s)", fontsize=9.5, fontweight="semibold", labelpad=5)
+    ax_h.set_title("Compact Helpers (1.7B · Separate Scale)", fontsize=10.8, fontweight="semibold", pad=8, color=t["fg"])
+
+    for bar, r in zip(bh, helpers):
+        ax_h.text(
+            bar.get_width() + 7.0, bar.get_y() + bar.get_height() / 2,
+            r[5], va="center", ha="left", fontsize=8.0, fontweight="medium", color=t["fg"],
+        )
+
+    fig.suptitle(
+        "Single-Stream Coding Session Decode Speed (osmos-api Replay)",
+        fontsize=13.2, fontweight="bold", y=0.975, color=t["fg"],
+    )
     fig.text(
-        0.5, 0.018,
-        "osmos v0.34.1 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
+        0.5, 0.012,
+        "osmos v0.34.3 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
         ha="center", va="bottom", fontsize=7.6, color=t["muted"],
     )
 
-    fig.subplots_adjust(left=0.165, right=0.985, top=0.88, bottom=0.16)
+    fig.subplots_adjust(left=0.155, right=0.985, top=0.915, bottom=0.075)
     fig.savefig(OUT_DIR / f"session_speed-{mode}.png", dpi=200, facecolor=t["bg"])
     plt.close(fig)
 
@@ -632,38 +686,47 @@ def make_quality_eval(mode):
     t = THEMES[mode]
     setup_rc(t)
 
-    fig, ax = plt.subplots(figsize=(19.6, 4.95), dpi=200)
+    fig, ax = plt.subplots(figsize=(22.4, 5.15), dpi=200)
     style_ax(ax, t, "y")
 
     packs = [
         "NemoChonk Q8\n(P=8 · high)",
         "DS-1214-UD\n(P=4 · max)",
         "NemoChonk\n(P=8 · high)",
+        "NemoChonk\n--int4 (P=8)",
         "DS-1214-s Q5\n(P=8 · max)",
         "Ink2-Small\n(P=4 · high)",
         "Qwen4-Q4\n(P=8 · high)",
         "Qwen4-FP8\n(P=8 · high)",
-        "Hy4-flash\n(P=4 · high)",
+        "Qwen4-FP8\n--int4 (P=8)",
         "Muse-Glimmer\n(P=8 · high)",
         "DS-1214-s\n(P=8 · max)",
         "DS-1214\n(P=4 · max)",
         "Ink2-Mini\n(P=8 · high)",
-        "DS-1017\n(P=4 · max)",
-        "Qwen3.8\n(P=4 · xhigh)",
+        "Muse-Glimmer\n--int4 (P=8)",
+        "MiniCPM5\nQ8 (P=8)",
+        "MiniCPM5\n--int4 (P=8)",
         "osmos1.7b*\n(v-r15 · high)",
     ]
-    he   = [97.6, 97.0, 96.3, 95.1, 93.9, 93.9, 93.3, 93.3, 92.1, 92.1, 92.1, 92.1, 90.9, 90.2, 67.1]
-    gsm  = [97.0, 97.0, 97.0, 98.0, 97.0, 99.0, 99.0, 98.0, 98.0, 98.0, 97.0, 96.0, 99.0, 97.0, 94.0]
-    tool = [None, None, None, None, 95.0, None, None, 95.0, None, None, None, 80.0, 85.0, 85.0, 70.0]  # None: Agent-Tool-20 harness not run on Qwen4 / DS-1214 / NemoChonk / Muse-Glimmer
+    is_int4 = ["--int4" in p for p in packs]
+    he   = [97.6, 97.0, 96.3, 95.1, 95.1, 93.9, 93.9, 93.3, 92.1, 92.1, 92.1, 92.1, 92.1, 90.2, 86.6, 78.7, 67.1]
+    gsm  = [97.0, 97.0, 97.0, 99.0, 98.0, 97.0, 99.0, 99.0, 99.0, 98.0, 98.0, 97.0, 96.0, 98.0, 96.0, 97.0, 94.0]
+    tool = [None, None, None, None, None, 95.0, None, None, None, None, None, None, 80.0, None, None, None, 70.0]
 
     x = np.arange(len(packs))
     w = 0.255
     b1 = ax.bar(x - w, he,   width=w, color=t["he"],   label="HumanEval-164", zorder=3)
     b2 = ax.bar(x,     gsm,  width=w, color=t["gsm"],  label="GSM8K-100",     zorder=3)
     b3 = ax.bar(x + w, [v or 0 for v in tool], width=w, color=t["tool"], label="Agent-Tool-20", zorder=3)
+    for bars in (b1, b2, b3):
+        for bar, flag in zip(bars, is_int4):
+            if flag and bar.get_height() > 0:
+                bar.set_hatch("///")
+                bar.set_edgecolor(t["bg"])
+                bar.set_linewidth(0.5)
 
     ax.set_xticks(x)
-    ax.set_xticklabels(packs, fontsize=8.8, fontweight="medium")
+    ax.set_xticklabels(packs, fontsize=8.1, fontweight="medium")
     ax.set_ylim(0, 114)
     ax.set_yticks([0, 20, 40, 60, 80, 100])
     ax.set_yticklabels(["0%", "20%", "40%", "60%", "80%", "100%"], fontsize=9.0)
@@ -675,26 +738,30 @@ def make_quality_eval(mode):
             ax.text(
                 bar.get_x() + bar.get_width() / 2, h + 1.5,
                 "n/a" if v is None else f"{h:.1f}" if h % 1 else f"{h:.0f}",
-                ha="center", va="bottom", fontsize=7.4, fontweight="semibold", color=t["fg"],
+                ha="center", va="bottom", fontsize=7.1, fontweight="semibold", color=t["fg"],
             )
 
     fig.suptitle(
-        "Coding, Math & Tool-Calling Quality at Shipped Defaults",
+        "Coding, Math & Tool-Calling Quality (Shipped Defaults & Opt-In --int4 W4A4)",
         fontsize=13.2, fontweight="bold", y=0.97, color=t["fg"],
     )
     fig.legend(
-        handles=[b1, b2, b3],
-        labels=["HumanEval-164 (code)", "GSM8K-100 (math)", "Agent-Tool-20 (tool calling)"],
+        handles=[
+            Patch(facecolor=t["he"], edgecolor="none", label="HumanEval-164 (code)"),
+            Patch(facecolor=t["gsm"], edgecolor="none", label="GSM8K-100 (math)"),
+            Patch(facecolor=t["tool"], edgecolor="none", label="Agent-Tool-20 (tool calling)"),
+            Patch(facecolor=t["muted"], edgecolor=t["bg"], hatch="///", label="Opt-in --int4 W4A4"),
+        ],
         loc="upper center", bbox_to_anchor=(0.5, 0.905),
-        ncol=3, frameon=False, fontsize=9.6, handlelength=1.4, columnspacing=1.8,
+        ncol=4, frameon=False, fontsize=9.4, handlelength=1.5, columnspacing=1.8,
     )
     fig.text(
         0.5, 0.015,
-        "End-to-end through osmos-api (ctx=16384, max_tokens=4096) · 4,080 items · 0 HTTP/engine/tool-parse errors · 0-ULP identical across plain, inline MTP & DFlash2 (Muse HE: 151/151 finished)",
-        ha="center", va="bottom", fontsize=7.6, color=t["muted"],
+        "End-to-end through osmos-api (ctx=16384, max_tokens=4096) · 0 HTTP/engine/tool-parse errors · 0-ULP identical across plain, inline MTP & DFlash2 (Muse HE: 151/151 W4A8, 148/150 --int4; MiniCPM5 --int4: 129/133 finished)",
+        ha="center", va="bottom", fontsize=7.5, color=t["muted"],
     )
 
-    fig.subplots_adjust(left=0.068, right=0.985, top=0.815, bottom=0.16)
+    fig.subplots_adjust(left=0.052, right=0.988, top=0.815, bottom=0.165)
     fig.savefig(OUT_DIR / f"quality_eval-{mode}.png", dpi=200, facecolor=t["bg"])
     plt.close(fig)
 

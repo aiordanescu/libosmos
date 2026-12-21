@@ -28,13 +28,13 @@ using attn_g16::kKeyLds;
 using attn_g16::kRowLds;
 using attn_g16::kStep;
 using attn_g16::kTile;
-#if !defined(__CUDACC__)
+using attn_g16::Alpha;
 using attn_g16::load_qg;
 using attn_g16::merge_wave_g;
 using attn_g16::pv_accum16;
 using attn_g16::softmax_pack16;
+using attn_g16::SoftmaxState;
 using attn_g16::store_partial_g;
-#endif
 
 static_assert(kHead == Q4X_DF_HEAD, "DF16 HD=128 geometry");
 #ifndef DF16_CHUNK
@@ -51,7 +51,6 @@ inline uint64_t scratch_bytes(uint32_t max_tokens, uint32_t heads, uint32_t max_
   return nc * max_tokens * (uint64_t) heads * (kHead + 2) * sizeof(float);
 }
 
-#if !defined(__CUDACC__)
 struct DfGrp {
   const float *q, *kb, *vb;
   const void *kr, *vr;
@@ -88,7 +87,7 @@ __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint
   scale *= 1.4426950408889634f;  // log2(e)
 
   __shared__ __attribute__((aligned(32))) _Float16 ks[kTile * kRowLds], vt[kHead * kKeyLds];
-  osmos_fa qa[kCols];
+  osmos_fb qa[kCols];
   uint32_t first_vis = 0u;
   if (wave < gr.nq) {
     load_qg(gr.q + (uint64_t) wave * heads * kHead, kvh, g_heads, hrow, qa);
@@ -154,7 +153,7 @@ __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint
     }
   };
 
-  float m = -INFINITY, l = 0.0f;
+  SoftmaxState sm{};
   f8 o[kCols] = {};
   RawU4 raw;
   fetch(raw, j0, rpos);
@@ -200,9 +199,9 @@ __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint
       if (hi_m > lo_m) {
         f8 s0 = {};
 #pragma unroll
-        for (int g = 0; g < kCols; g++) s0 = osmos_mma(osmos_load_a(ks + g * kTile, kRowLds), qa[g], s0);
-        float alpha;
-        const osmos_fb pb = softmax_pack16(s0, lo_m, hi_m, hf, scale, m, l, alpha);
+        for (int g = 0; g < kCols; g++) s0 = osmos_mma(osmos_load_a_lds(ks + g * kTile, kRowLds), qa[g], s0);
+        Alpha alpha;
+        const osmos_fb pb = softmax_pack16(s0, lo_m, hi_m, hf, scale, sm, alpha);
         pv_accum16(vt, pb, alpha, o);
       }
     }
@@ -210,12 +209,13 @@ __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint
   if (wave >= gr.nq) return;
   // Single-chunk fast path: write final normalized output directly (0-ULP identical to merge_wave16(nc==1))
   if (gr.nc == 1u) {
-    const float lo = osmos_other_half(l);
+    float* out_t = gr.out ? gr.out + (uint64_t) wave * heads * kHead : nullptr;
+    const Q4xX16 side = {gr.x16, gr.overflow, heads * kHead, gr.x16_row0 + wave};
+#if !defined(__CUDACC__)
+    const float lo = osmos_other_half(sm.l);
     if (hrow < g_heads) {
-      const float lv = hf ? lo : l;
+      const float lv = hf ? lo : sm.l;
       const uint32_t oh = kvh * g_heads + hrow;
-      float* out_t = gr.out ? gr.out + (uint64_t) wave * heads * kHead : nullptr;
-      const Q4xX16 side = {gr.x16, gr.overflow, heads * kHead, gr.x16_row0 + wave};
 #pragma unroll
       for (int c = 0; c < kCols; c++) {
         const uint32_t dbase = (uint32_t) c * kTile + hf;
@@ -229,9 +229,28 @@ __global__ __launch_bounds__(256) void fa_df16_part_kernel(DfGrpBatch<N> b, uint
         }
       }
     }
+#else
+    const uint32_t q = lane & 3u;
+    const uint32_t hs[4] = {2u * q, 2u * q + 1u, 8u + 2u * q, 8u + 2u * q + 1u};
+#pragma unroll
+    for (int c = 0; c < kCols; c++) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const int e = attn_g16::head_slot(j);
+        if (hs[e] >= g_heads) continue;
+        const uint32_t oh = kvh * g_heads + hs[e];
+        const uint32_t dim = (uint32_t) c * kTile + (uint32_t) osmos_acc_row(j);
+        const uint32_t hi = oh * kHead + dim;
+        const float lv = sm.l[e];
+        const float val = lv > 0.0f ? o[c][j] / lv : 0.0f;
+        if (out_t) out_t[hi] = val;
+        if (gr.x16) x16_side_rc(side, 0u, hi, val);
+      }
+    }
+#endif
     return;
   }
-  store_partial_g(ml, po, kv_heads, g_heads, kvh, hrow, hf, gr.chunk_base + wave * gr.nc, gr.nc, chunk, m, l, o);
+  store_partial_g(ml, po, kv_heads, g_heads, kvh, hrow, hf, gr.chunk_base + wave * gr.nc, gr.nc, chunk, sm, o);
 }
 
 struct DfMergeItem {
@@ -257,20 +276,21 @@ __global__ __launch_bounds__(32) void fa_df16_merge_kernel(DfMergeBatch<N> b, co
   const uint32_t ti = blockIdx.y;
   const uint32_t lane = threadIdx.x, hf = lane >> 4, lid = lane & 15u;
   const uint32_t sub = lid / g_heads, hrow = lid % g_heads;
-  if (sub >= dims_per_blk) return;
-  const uint32_t dim = d0 + sub;
+  const bool lane_ok = sub < dims_per_blk;
+  const uint32_t dim = d0 + (lane_ok ? sub : 0u);
+  const uint32_t hr = lane_ok ? hrow : 0u;
   const DfMergeItem& it = b.t[ti];
-  const uint32_t oh = kvh * g_heads + hrow;
+  const uint32_t oh = kvh * g_heads + hr;
   const uint32_t hi = oh * kHead + dim;
   if (it.nc == 0u) {
-    if (!hf && it.x16) {
+    if (!hf && lane_ok && it.x16) {
       const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
       x16_side_rc(side, 0u, hi, 0.0f);
     }
     return;
   }
-  const float val = merge_wave_g(ml, po, kv_heads, g_heads, kvh, dim, it.chunk_base, it.nc, hrow, hf);
-  if (!hf) {
+  const float val = merge_wave_g(ml, po, kv_heads, g_heads, kvh, dim, it.chunk_base, it.nc, hr, hf);
+  if (!hf && lane_ok) {
     if (it.out) it.out[hi] = val;
     if (it.x16) {
       const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
@@ -433,8 +453,5 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   }
   return flush();
 }
-#else
-inline bool run_many(const AttnCoreDesc&, const AttnStep*, uint32_t, float*, uint64_t, hipStream_t) { return false; }
-#endif  // !defined(__CUDACC__)
 
 }  // namespace attn_df16

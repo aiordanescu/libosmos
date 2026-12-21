@@ -62,7 +62,13 @@ constexpr Lut16 lut16(const int8_t (&v)[16]) {
 constexpr Lut16 kIq4nlTab = lut16(quant::kIq4nlLut), kMxfp4Tab = lut16(quant::kMxfp4Lut);
 __device__ inline int table4(uint32_t w, int sh, const Lut16& t) {
   const uint32_t n = (w >> sh) & 0x0F0F0F0Fu, sel = n & 0x07070707u;
+#if defined(__CUDACC__)
+  const uint32_t a = (sel & 0x00070007u) | ((sel & 0x07000700u) >> 4);
+  const uint32_t p = a | (a >> 8);
+  const uint32_t lo = __byte_perm(t.w[0], t.w[1], p), hi = __byte_perm(t.w[2], t.w[3], p);
+#else
   const uint32_t lo = osmos_perm(t.w[1], t.w[0], sel), hi = osmos_perm(t.w[3], t.w[2], sel);
+#endif
   const uint32_t m = ((n >> 3) & 0x01010101u) * 0xFFu;
   return (int) ((hi & m) | (lo & ~m));
 }
@@ -118,11 +124,17 @@ template <> __device__ inline void codes<quant::kIQ2_XS>(const uint8_t* b, int j
 }
 
 template <> __device__ inline void codes<quant::kIQ1_M>(const uint8_t* b, int j, Codes& c) {
+#if defined(__CUDACC__)
+  const uint64_t sc = __ldg((const uint64_t*) (b + 48));  // (a block is 56 bytes, every one 8-aligned)
+  const uint32_t qs = __ldg((const uint32_t*) (b + 4 * j));
+  const uint32_t qh = __ldg((const uint16_t*) (b + 32 + 2 * j));
+#else
   const uint64_t sc = *(const uint64_t*) (b + 48);  // (a block is 56 bytes, every one 8-aligned)
-  const uint32_t s0 = (uint32_t) sc & 0xFFFF, s1 = (uint32_t) (sc >> 16) & 0xFFFF;
-  const uint32_t s2 = (uint32_t) (sc >> 32) & 0xFFFF, s3 = (uint32_t) (sc >> 48);
   const uint32_t qs = quant::ld32(b + 4 * j);
   const uint32_t qh = quant::ld16(b + 32 + 2 * j);
+#endif
+  const uint32_t s0 = (uint32_t) sc & 0xFFFF, s1 = (uint32_t) (sc >> 16) & 0xFFFF;
+  const uint32_t s2 = (uint32_t) (sc >> 32) & 0xFFFF, s3 = (uint32_t) (sc >> 48);
   #pragma unroll
   for (int k = 0; k < 4; k++) {
     const uint32_t h = (qh >> (4 * k)) & 0x0Fu;
@@ -279,6 +291,18 @@ template <> __device__ inline void codes<quant::kIQ4_NL>(const uint8_t* b, int, 
 }
 // MXFP4: 2^(e - 128) times E2M1 doubled (kMxfp4Values: integers), IQ4_NL's layout after its scale byte
 template <> __device__ inline void codes<quant::kMXFP4>(const uint8_t* b, int, Codes& c) {
+#if defined(__CUDACC__)
+  uint32_t e;
+  uint64_t qw0, qw1;
+  quant::ldg_mxfp4_block(b, e, qw0, qw1);
+  const uint32_t w0 = (uint32_t) qw0, w1 = (uint32_t) (qw0 >> 32);
+  const uint32_t w2 = (uint32_t) qw1, w3 = (uint32_t) (qw1 >> 32);
+  c.w[0] = table4(w0, 0, kMxfp4Tab), c.w[4] = table4(w0, 4, kMxfp4Tab);
+  c.w[1] = table4(w1, 0, kMxfp4Tab), c.w[5] = table4(w1, 4, kMxfp4Tab);
+  c.w[2] = table4(w2, 0, kMxfp4Tab), c.w[6] = table4(w2, 4, kMxfp4Tab);
+  c.w[3] = table4(w3, 0, kMxfp4Tab), c.w[7] = table4(w3, 4, kMxfp4Tab);
+  const float d = quant::e8m0_m128((uint8_t) e);
+#else
   for (int t = 0; t < 2; t++) {
     const uint64_t q = ld64(b + 1 + 8 * t);
     const uint32_t w0 = (uint32_t) q, w1 = (uint32_t) (q >> 32);
@@ -286,6 +310,7 @@ template <> __device__ inline void codes<quant::kMXFP4>(const uint8_t* b, int, C
     c.w[2 * t + 1] = table4(w1, 0, kMxfp4Tab), c.w[4 + 2 * t + 1] = table4(w1, 4, kMxfp4Tab);
   }
   const float d = quant::e8m0_m128(b[0]);
+#endif
   plain(c, d, d, 0);
 }
 // Q8_0: d code, the codes the int8s themselves

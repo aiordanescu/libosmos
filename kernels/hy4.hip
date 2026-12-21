@@ -1041,7 +1041,7 @@ __global__ __launch_bounds__(kThreads) void ix_score_kernel(const float* q, cons
 // many tiles - the step's queries in LDS once a block (4 tokens a pass), the next tile's keys loaded into registers
 // under this one's math. ix_score_kernel's a block a tile: its keys' load, then the queries' (8 KB a token, read by
 // every one of 8,192 blocks at 1M), then the math, serial - latency-bound, not the bytes
-constexpr uint32_t kIxPTok = 4, kIxPBlocks = 160, kIxPLoads = kIxTile * kIxDim / 4 / kThreads;
+constexpr uint32_t kIxPTok = osmos_cuda ? 2u : 4u, kIxPBlocks = 160, kIxPLoads = kIxTile * kIxDim / 4 / kThreads;
 __device__ inline void ix_score_persist_body(const float* q, const float* w, const float* groups, uint32_t pool,
                                              uint32_t top, const int32_t* pos, uint32_t n_tok, uint32_t max_groups,
                                              const int32_t* block_table, uint32_t gpp_shift, float* scores) {

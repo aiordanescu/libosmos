@@ -10,6 +10,9 @@
 #include "libevt/scheduler/engine.h"
 #include "serve.h"
 
+#define SERVE_INTERLEAVE_CHUNK_PAGES 4u /* 2048-tok prefill chunk cap when resident & decoding concurrently */
+#define SERVE_SHORT_STREAK_MAX 4        /* max consecutive SRPT / wait-backfill bypasses ahead of oldest request */
+
 enum
 {
   PRIO_TURN = 1,
@@ -27,7 +30,8 @@ typedef enum
 {
   LINE_CMD = 0,
   LINE_ERR = 1,
-  LINE_QUIT = 2
+  LINE_QUIT = 2,
+  LINE_GEN = 3
 } LineKind;
 
 typedef struct Multi Multi;
@@ -39,6 +43,7 @@ typedef struct LineEv
   long long rid;
   bool has_rid;
   char *line;
+  Gen gen;
   size_t bytes;
   struct LineEv *prev, *next;
 } LineEv;
@@ -67,7 +72,8 @@ typedef struct Lane
   LaneState st;
   Gen g;
   uint32_t reused;
-  int32_t t; /* an answering lane's next token: printed at the next round, fed after */
+  int32_t t; /* an answering lane's next token: fed at the next decode round */
+  bool t_emitted; /* true when ln->t has already been emitted & checked for stop/limit/max_ctx */
   long long produced, limit, accepted, drafted;
   double t0, t1;
   uint64_t used; /* when it last took a request (the loop's count): the least recently used is set aside first */
@@ -84,6 +90,7 @@ struct Multi
   int wait_head, nwait, capwait;
   bool turn_queued, last_piece, fatal, stdout_closed;
   int short_streak; /* consecutive pieces given to a shorter READING lane ahead of the oldest READING lane */
+  int wait_backfill_streak; /* consecutive shorter queued requests admitted ahead of a blocked wait[0] */
   uint64_t clock;
   uint32_t kv_pages, kv_page_tokens;
   StdinReader reader;
@@ -103,6 +110,7 @@ bool multi_flush(Multi *m);
 void lane_finish(Multi *m, Lane *ln, const char *why);
 void lane_finish_q(Multi *m, Lane *ln, const char *why);
 void lane_fail(Multi *m, Lane *ln);
+bool multi_emit_pending(Multi *m, Lane *ln);
 bool multi_wait_push_back(Multi *m, const Gen *g);
 bool multi_wait_push_front(Multi *m, const Gen *g);
 Gen multi_wait_pop_front(Multi *m);
@@ -128,6 +136,10 @@ bool multi_preempt_reading(Multi *m, uint64_t after);
 bool multi_reclaim_any(Multi *m, bool allow_preempt, uint64_t after);
 void multi_refuse_kv_full(Multi *m, Lane *v, int lane_idx);
 bool multi_can_admit(Multi *m, const Gen *g, int lane_idx);
+uint32_t multi_piece_budget(const Multi *m, uint32_t n_ans);
+uint32_t multi_piece_need_k(const Lane *ln, uint32_t k, uint32_t pt);
+uint32_t multi_piece_len(const Multi *m, const Lane *ln, uint32_t pt, uint32_t reach, uint32_t reserve,
+                         uint32_t budget);
 uint32_t multi_piece_need(const Multi *m, const Lane *ln, uint32_t pt);
 bool multi_piece_fits(const Multi *m, const Lane *ln, uint32_t pt, uint32_t reach, uint32_t reserve);
 bool multi_can_read_piece(const Multi *m);

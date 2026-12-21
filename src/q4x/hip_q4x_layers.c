@@ -173,10 +173,24 @@ const Q4xX16 *q4x_side(Q4xForward *f, uint32_t n, uint32_t cols, Q4xX16 *s)
 
 bool q4x_overflow_ok(Q4xForward *f, char *err)
 {
-  if (!*f->b.pin_overflow)
+  bool hit = false;
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; d < ns; d++)
+  {
+    Q4xForward *st = f->stages[d] ? f->stages[d] : f;
+    if (st->b.pin_overflow && *st->b.pin_overflow)
+    {
+      hit = true;
+      char rerr[OSMOS_ERR] = "";
+      if (ns > 1u)
+        (void)hipSetDevice(st->device_id);
+      overflow_reset(&st->ovf, rerr);
+    }
+  }
+  if (hit && ns > 1u)
+    (void)hipSetDevice(f->device_id);
+  if (!hit)
     return true;
-  char rerr[OSMOS_ERR] = ""; /* (a reset that fails: owed - the next step's start says so) */
-  overflow_reset(&f->ovf, rerr);
   return osmos_fail(err, "an activation past f16's range (mm's): the step refused, its results not to be read");
 }
 

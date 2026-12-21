@@ -209,12 +209,15 @@ bool ink2_seq_seed_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *from, c
   for (uint32_t i = 0, off = 0; ok && i < active; off += an[i], i++)
     ok = hipMemcpyAsync(as[i]->mlast, taps + (uint64_t)(off + an[i] - 1) * K * C, (uint64_t)K * C * 4,
                         hipMemcpyDeviceToDevice, f->st) == hipSuccess;
-  ok = ok && gpu_stream_wait(d->ev, f->st, total <= MV_MAX_TOKENS);
+  f->st_busy = true;
+  ok = ok && gpu_stream_wait(d->ev, f->st, total <= 64u);
+  if (ok)
+    f->st_busy = false;
   if (!ok || *d->pin_overflow)
   {
     const bool ovf = ok && *d->pin_overflow;
-    if (!ok)
-      (void)gpu_stream_drain(f->st);
+    if (!ok && gpu_stream_drain(f->st))
+      f->st_busy = false;
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&d->ovf, rerr);
     /* ring/KV writes may have partially clobbered live context: invalidate until cleanly re-seeded */
@@ -442,10 +445,14 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
            ink2_mtp_markov_pick_many(d->base + (uint64_t)st * base_row, steps * base_row, d->corr, V, d->fold_b,
                                      f->w->geo.logit_softcap, V, lanes, d->lg, d->ids + st, B, d->probs + st, B, f->st);
   }
+  f->st_busy = true;
   ok = ok && gpu_stream_wait(d->ev, f->st, true);
+  if (ok)
+    f->st_busy = false;
   if (!ok)
   {
-    (void)gpu_stream_drain(f->st);
+    if (gpu_stream_drain(f->st))
+      f->st_busy = false;
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&d->ovf, rerr);
     return osmos_fail(err, "a GPU call failed (a draft)");

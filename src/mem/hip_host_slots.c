@@ -32,7 +32,7 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, ch
   if (!h || !bytes || bytes > UINT64_MAX - (grain - 1))
     return free(h), osmos_fail(err, "host slots: no memory, or invalid size"), NULL;
   h->bytes = (bytes + grain - 1) / grain * grain, h->ledger = l;
-  if (!ledger_reserve(l, h->bytes))
+  if (!ledger_reserve_host(l, h->bytes))
   {
     osmos_fail(err, "host slots: refused by the ledger: %s", ledger_why(l));
     free(h);
@@ -69,7 +69,7 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, ch
       {
         munmap(m, h->bytes);
         osmos_fail(err, "host slots: %llu bytes could not be populated", (unsigned long long)h->bytes);
-        ledger_unreserve(l, h->bytes);
+        ledger_unreserve_host(l, h->bytes);
         free(h);
         return NULL;
       }
@@ -86,14 +86,15 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, ch
   if (m == MAP_FAILED)
   {
     osmos_fail(err, "host slots: %llu bytes could not be mapped", (unsigned long long)h->bytes);
-    ledger_unreserve(l, h->bytes);
+    ledger_unreserve_host(l, h->bytes);
     free(h);
     return NULL;
   }
   h->base = m;
-  ledger_keep(l, h->base, h->bytes), h->kept = true;
+  ledger_keep_host(l, h->base, h->bytes), h->kept = true;
   void *dev = NULL;
-  if (hipHostRegister(h->base, h->bytes, hipHostRegisterMapped) != hipSuccess)
+  if (hipHostRegister(h->base, h->bytes, hipHostRegisterMapped | hipHostRegisterPortable) != hipSuccess &&
+      hipHostRegister(h->base, h->bytes, hipHostRegisterMapped) != hipSuccess)
     osmos_fail(err, "host slots: %llu bytes could not be registered with HIP", (unsigned long long)h->bytes);
   else if (h->registered = true, hipHostGetDevicePointer(&dev, h->base, 0) != hipSuccess || dev != h->base)
     osmos_fail(err, "host slots: the GPU's address of the memory is not the host's");

@@ -122,7 +122,7 @@ static bool shared(Forward *f, int l) { return shared_on(f, l, NULL); }
 static void prefetch(Forward *f, int l, uint32_t picks)
 {
   const uint32_t E = (uint32_t)f->g->n_experts;
-  if (picks < E || membrane_whole(f->mem))
+  if (picks < E || !f->mem || membrane_whole(f->mem))
     return;
   const uint32_t next = (uint32_t)(f->next % f->n_layers) * E; /* the next visit's (the loop's: maybe its core's first) */
   bool named[OPS_MAX_EXPERTS];
@@ -327,9 +327,9 @@ bool fwd_moe(Forward *f, int l, char *err)
   const uint32_t D = g->n_embd, FF = g->expert_ff, E = g->n_experts, K = g->n_used, n = f->n, P = n * K;
   if (f->w4a4_experts)
     return fwd_moe_w4a4(f, l, err);
-  if (f->whole && !f->probe && !f->cpu)
+  if (f->whole && !f->probe)
   {
-    if (fwd_small(f, P) && fwd_lane_q8(f, l))
+    if (!f->cpu && fwd_small(f, P) && fwd_lane_q8(f, l))
       return fwd_moe_whole_small(f, l, err);
     if (!fwd_small(f, P) && !f->npu)
     {
@@ -347,7 +347,8 @@ bool fwd_moe(Forward *f, int l, char *err)
   /* a quantized router or guess router running fwd_mat on n > MM_MAX_TOKENS overwrites b->x16 with partial chunks */
   const bool router_clobbers =
       fwd_mm_takes(fwd_type(f, L->router), E, D) ||
-      (!membrane_whole(f->mem) && f->next < f->n_layers && fwd_mm_takes(fwd_type(f, f->w->layer[f->next].router), E, D));
+      (f->mem && !membrane_whole(f->mem) && f->next < f->layer_hi &&
+       fwd_mm_takes(fwd_type(f, f->w->layer[f->next].router), E, D));
   ok = ok && ops_router(b->logits, (const float *)fwd_dev(f, L->router_bias), E, K, g->expert_scale, n,
                         f->probe ? b->ridx : f->r_ids_dev, b->rw, NULL) &&
        (!f->probe ||
@@ -363,12 +364,13 @@ bool fwd_moe(Forward *f, int l, char *err)
   if (!ok)
     return osmos_fail(err, "a GPU call failed (the router, the shared expert)");
   /* the stream is past the last layer's experts (the router came after them): the visit ends their holds */
-  if (!membrane_visit(f->mem, (uint32_t)l, P >= E, err))
+  if (f->mem && !membrane_visit(f->mem, (uint32_t)l, P >= E, err))
     return false;
   const int32_t *ids = f->r_ids;
-  for (uint32_t m = 0; l && P < E && m < P; m++) /* a small step's picks scored against its last layer's guess */
-    if (ids[m] >= 0 && (uint32_t)ids[m] < E)
-      membrane_score(f->mem, (uint32_t)l * E + (uint32_t)ids[m]);
+  if (f->mem)
+    for (uint32_t m = 0; l && P < E && m < P; m++) /* a small step's picks scored against its last layer's guess */
+      if (ids[m] >= 0 && (uint32_t)ids[m] < E)
+        membrane_score(f->mem, (uint32_t)l * E + (uint32_t)ids[m]);
   fwd_probe(f, "route_idx", l, f->at, b->ridx, P, true);
   fwd_probe(f, "route_w", l, f->at, b->rw, P, false);
   /* the distinct experts in ascending id (moe_route), each with its pairs (in token order: at most one a token): an
@@ -387,6 +389,12 @@ bool fwd_moe(Forward *f, int l, char *err)
   {
     const uint32_t unit = (uint32_t)l * E + rt.expert[j];
     unit_of[j] = unit;
+    if (fwd_vram_ready(f, unit, NULL))
+    {
+      if (P < E)
+        f->look_in_pool[rt.expert[j]] = true;
+      continue;
+    }
     if (P < E)
     {
       const bool in_p = membrane_in_pool(f->mem, unit);
@@ -394,13 +402,21 @@ bool fwd_moe(Forward *f, int l, char *err)
       if (!in_p && !membrane_was_guessed(f->mem, unit))
         cold_bytes += pool_unit_bytes(&f->units[unit], 0);
     }
-    if (fwd_cpu_takes(f, unit, P)) /* the lane's CPU half computes it from the files; its read into the membrane begun
-                                      and held, not waited for (in memory at a later visit) */
-      f->on_cpu[unit] = membrane_clock(f->mem), (void)membrane_begin(f->mem, unit);
+    if (fwd_cpu_takes(f, unit, P))
+    {
+      f->on_cpu[unit] = membrane_clock(f->mem);
+      if (membrane_in_memory(f->mem, unit))
+      {
+        if (!membrane_hold(f->mem, unit, err))
+          return false;
+      }
+      else
+        (void)membrane_begin(f->mem, unit);
+    }
     else if (!membrane_hold(f->mem, unit, err)) /* once for the sub-batches */
       return false;
   }
-  if (P < E && !membrane_drop_stale(f->mem, err))
+  if (f->mem && P < E && !membrane_drop_stale(f->mem, err))
     return false;
   /* early guess issue: queue layer l+1's top-K guesses immediately behind layer l's INT_MAX demand reads so idle
      NVMe workers fill tail bubbles while layer l's experts run; when unguessed cold demand bytes trigger stall-time GPU
@@ -414,9 +430,12 @@ bool fwd_moe(Forward *f, int l, char *err)
   {
     if (!fwd_lane_experts(f, l, ids, P, will_look, err))
       return false;
-    membrane_settle(f->mem);
-    if (!membrane_commit(f->mem, err))
-      return false;
+    if (f->mem)
+    {
+      membrane_settle(f->mem);
+      if (!membrane_commit(f->mem, err))
+        return false;
+    }
     if (!early_guess && !will_look)
       fwd_guess_want(f, l);
     fwd_probe(f, "moe_out", l, f->at, b->moe, (uint64_t)n * D, false);
@@ -465,10 +484,11 @@ bool fwd_moe(Forward *f, int l, char *err)
   for (uint32_t j = 0; ok && j < nd; j++) /* wait once per distinct expert instead of per part */
   {
     const void *ex[POOL_PARTS];
-    ok = membrane_wait(f->mem, unit_of[j], ex, err);
+    if (!fwd_vram_ready(f, unit_of[j], ex))
+      ok = membrane_wait(f->mem, unit_of[j], ex, err);
     ex_g[j] = ex[0], ex_u[j] = ex[1], ex_d[j] = ex[2];
   }
-  if (ok && P < E)
+  if (ok && f->mem && P < E)
   {
     ok = membrane_commit(f->mem, err);
     if (ok && !early_guess)

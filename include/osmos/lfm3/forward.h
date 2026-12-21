@@ -121,6 +121,9 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
 void lfm3_forward_destroy(Lfm3Forward *f);
 void lfm3_forward_npu_stats(const Lfm3Forward *f, uint64_t *calls, uint64_t *parts, double *wait_us);
 uint64_t lfm3_forward_kv_bytes(const Lfm3Forward *f);
+/* one KV pool page's bytes over every full-attention layer: its keys and values, and with LSA (lsa) its index keys,
+   centroids and bucket members: what lfm3_forward_create's pool takes a page (kv_page_bytes, --kv-bytes) */
+uint64_t lfm3_kv_page_bytes(const Lfm3Geometry *g, bool lsa);
 uint32_t lfm3_forward_kv_pages(const Lfm3Forward *f);
 uint32_t lfm3_forward_kv_used(const Lfm3Forward *f);
 bool lfm3_forward_kv_full(const Lfm3Forward *f);

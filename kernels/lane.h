@@ -83,4 +83,26 @@ LANE_FN float lane_swiglu(float g, float u, float lim, float scale)
   return gv / (1.0f + lane_exp(-gv)) * uv * scale;
 }
 
+/* Mistral 5 clamped squared-ReLU: (clamp_scale * tanh(x / clamp_scale))^2 for x > 0, else 0 (0-ULP CPU/GPU/HIP) */
+LANE_FN float lane_clamped_relu2(float x, float clamp_scale, float inv_clamp)
+{
+  if (!(x > 0.0f))
+    return 0.0f;
+  const float z = x * inv_clamp;
+  float th;
+  if (z < 0.25f)
+  {
+    const float z2 = z * z;
+    const float p = fmaf(z2, fmaf(z2, -0.053968254f, 0.13333334f), -0.33333334f);
+    th = z * fmaf(z2, p, 1.0f);
+  }
+  else
+  {
+    const float e = lane_exp(-2.0f * z);
+    th = (1.0f - e) / (1.0f + e);
+  }
+  const float c = clamp_scale * th;
+  return c * c;
+}
+
 #endif

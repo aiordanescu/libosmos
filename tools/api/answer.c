@@ -82,10 +82,8 @@ void answer_free(Answer *s)
   s->tok_lens = NULL, s->tok_n = s->tok_cap = 0;
 }
 
-bool answer_chunk(Answer *s, const char *delta, const char *finish, const char *extra)
+static bool build_chunk(Answer *s, const char *delta, const char *finish, const char *extra)
 {
-  if (s->gone || !s->stream)
-    return !s->gone;
   if (!ensure_chunk_head(s))
     return s->gone = s->oom = true, false;
   s->scratch.n = 0;
@@ -99,8 +97,30 @@ bool answer_chunk(Answer *s, const char *delta, const char *finish, const char *
     json_puts(&s->scratch, "null");
   json_puts(&s->scratch, "}]"), json_puts(&s->scratch, extra), json_puts(&s->scratch, "}\n\n");
   if (s->scratch.oom)
-    s->gone = s->oom = true;
-  else if (http_stream_raw(s->fd, s->scratch.p, s->scratch.n))
+    return s->gone = s->oom = true, false;
+  return true;
+}
+
+bool answer_open_stream(Answer *s, const char *head)
+{
+  if (s->gone || !s->stream)
+    return !s->gone;
+  if (!build_chunk(s, "{\"role\": \"assistant\", \"content\": \"\"}", NULL, ""))
+    return false;
+  if (http_stream_open_raw_h(s->http, head, s->scratch.p, s->scratch.n))
+    s->wrote_any = true;
+  else
+    s->gone = true;
+  return !s->gone;
+}
+
+bool answer_chunk(Answer *s, const char *delta, const char *finish, const char *extra)
+{
+  if (s->gone || !s->stream)
+    return !s->gone;
+  if (!build_chunk(s, delta, finish, extra))
+    return false;
+  if (http_stream_raw(s->fd, s->scratch.p, s->scratch.n))
     s->wrote_any = true;
   else
     s->gone = true;
@@ -277,7 +297,7 @@ void answer_advance(Answer *s)
     if (s->d->trims)
       e -= qchat_space_trail(p, e);
     delta(s, said, e);
-    if (which == 0 && s->d->header && (s->d->block_end || s->phase == PHASE_REASONING))
+    if (which == 0 && s->d->header && s->d->block_end)
       s->sent += (size_t)(at - p) + mc->mlen[0], s->scanned = s->sent, s->boundary = true;
     else if (which == 0 && s->phase == PHASE_REASONING)
       s->phase = PHASE_CONTENT, s->begun = false, s->sent += (size_t)(at - p) + mc->mlen[0], s->scanned = s->sent;
@@ -345,6 +365,12 @@ void answer_flush(Answer *s)
       const size_t lead = qchat_space_lead(shp + s->sent, n);
       s->sent += lead, n -= lead;
     }
+  }
+  if (s->d->loose && s->d->calls_open && s->d->calls_open[0] && n)
+  {
+    const char *at_call = memmem(shp + s->sent, n, s->d->calls_open, strlen(s->d->calls_open));
+    if (at_call)
+      n = (size_t)(at_call - (shp + s->sent));
   }
   delta(s, s->text.p + s->sent, n);
   s->sent += n;

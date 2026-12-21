@@ -383,9 +383,14 @@ Drafter *fwd_drafter_make(Forward *f, DsparkIndex *ix, char *err)
   ok = ok && (u || osmos_fail(err, "out of memory"));
   for (uint32_t i = 0; ok && i < d->ix->n; i++)
     u[i] = (PoolUnit){.part = {{d->fd, d->ix->t[i].offset, d->ix->t[i].bytes}}, .n_parts = 1};
-  ok = ok && (((d->slots = hip_slots_create(f->ledger, perr)) &&
-               (d->res = resident_create(u, d->ix->n, hip_slots(d->slots), DRAFTER_READERS, perr))) ||
-              osmos_fail(err, "%s", perr));
+  if (ok && ledger_is_discrete(f->ledger))
+    ok = (d->res = resident_create_upload(u, d->ix->n, fwd_vram_slots(f->ledger), fwd_vram_upload, DRAFTER_READERS,
+                                          perr)) != NULL ||
+         osmos_fail(err, "%s", perr);
+  else
+    ok = ok && (((d->slots = hip_slots_create(f->ledger, perr)) &&
+                 (d->res = resident_create(u, d->ix->n, hip_slots(d->slots), DRAFTER_READERS, perr))) ||
+                osmos_fail(err, "%s", perr));
   free(u);
   const DsparkTensor *mk = ok ? find_tensor(d->ix, 2, "markov_head.embed.weight") : NULL;
   const DsparkTensor *mp = ok ? find_tensor(d->ix, 0, "main_proj.weight") : NULL;

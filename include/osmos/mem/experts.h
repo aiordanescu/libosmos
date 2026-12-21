@@ -55,6 +55,24 @@ bool experts_host_copy(void *dst, const void *src, uint64_t bytes, void *ctx);
 /* whole-membrane [layers][parts][experts] device-pointer table populated via membrane_ready; NULL on OOM/unready */
 const void **experts_ready_tab(const Membrane *mem, uint32_t layers, uint32_t experts, uint32_t parts);
 
+/* Tier 0 resident VRAM slabs for source-precision routed experts on discrete GPUs (owned by Experts) */
+typedef struct DevExperts
+{
+  OsmosLedger *ledger;
+  void **slabs;    /* [n_slabs] device VRAM slabs */
+  uint32_t n_slabs;
+  uint64_t bytes;  /* total VRAM bytes held across slabs */
+  size_t n_units;  /* count of expert units placed in VRAM */
+  size_t total_units; /* total expert units across all tiers */
+} DevExperts;
+
+void dev_experts_destroy(DevExperts *de);
+/* Place highest-priority live units into discrete GPU Tier-0 VRAM slabs (up to budget_cap bytes, reserving
+   vram_reserve bytes past ledger headroom). Populates de, vram_tab[layers * 3 * experts], and in_vram[layers * experts]. */
+bool dev_experts_load_tier0(OsmosLedger *ledger, const PoolUnit *units, uint32_t layers, uint32_t experts,
+                            const uint32_t *order, const bool *live, uint64_t budget_cap, uint64_t vram_reserve,
+                            DevExperts *de, const void **vram_tab, bool *in_vram, char err[OSMOS_ERR]);
+
 /* Resident GPU W4H32 slabs for --int4 MoE experts (owned by Experts, freed by experts_destroy) */
 typedef struct W4a4Experts
 {
@@ -66,11 +84,12 @@ typedef struct W4a4Experts
 
 void w4a4_experts_destroy(W4a4Experts *we);
 
-/* the built store: its membrane and the pinned host memory its pool and stream are carved from, or W4H32 GPU slabs */
+/* the built store: its membrane and pinned host slots (Tier 1/2), Tier 0 VRAM slabs, or W4H32 GPU slabs */
 typedef struct Experts
 {
   Membrane *mem;
   struct HostSlots *slots, *stream;
+  DevExperts dev;
   W4a4Experts w4;
 } Experts;
 
@@ -86,6 +105,7 @@ bool experts_create(OsmosLedger *l, const PoolUnit *units, uint32_t layers, uint
                     const ExpertsPlan *p, uint64_t grain, int readers, membrane_copy_fn copy, void *copy_ctx,
                     uint64_t ahead_limit, bool warm_now, Experts *out, char err[OSMOS_ERR]);
 void experts_destroy(Experts *e);
+float experts_resident_frac(const Experts *e, bool whole);
 
 struct Gguf;
 struct GpuBufs;
@@ -111,9 +131,11 @@ typedef struct ExpertsSetup
   const void *(**h_ex)[3];  /* out: [n_experts][3] scratch */
   const uint64_t *picks;    /* optional [n_moe_layers * n_experts] pick counts (NULL: default interleave) */
   bool picks_per_layer;     /* false: global rank across layers; true: per-layer interleaved */
+  uint64_t vram_reserve;    /* optional extra VRAM headroom past FIT_HEADROOM for post-expert allocations (0: default) */
 } ExpertsSetup;
 
 bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR]);
+bool experts_setup_discrete(const ExpertsSetup *s, char err[OSMOS_ERR]);
 
 /* Per-part geometry for one MoE layer's experts ([gate, up, down], or [up, down] when no_gate is true) */
 typedef struct W4a4ExpertLayer
@@ -152,3 +174,12 @@ experts_fit_now
   forward's own sizing (a test's, a bench's); osmos-serve sizes the whole engine (fit_sized)
 */
 uint64_t experts_fit_now(OsmosLedger *l, uint64_t fixed);
+/* experts_fit_now with the host RAM it counts capped at ram_cap (UINT64_MAX: experts_fit_now) */
+uint64_t experts_fit_now_ram(OsmosLedger *l, uint64_t fixed, uint64_t ram_cap);
+/*
+experts_fit_now_split
+  a multi-GPU build's host-RAM shares under the fit-now budget: the machine's RAM (read once, before any stage pins)
+  split by what each stage's experts spill past its own GPU's room (by its experts' bytes when none spill) -> ram_caps[n],
+  each stage's experts_fit_now_ram cap. ls: the stages' ledgers; moe: their experts' bytes
+*/
+void experts_fit_now_split(OsmosLedger *const *ls, const uint64_t *moe, uint32_t n, uint64_t *ram_caps);

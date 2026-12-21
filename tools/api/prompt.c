@@ -74,8 +74,8 @@ static bool render_prompt(Api *a, const Request *rq, RenderedPrompt *out, bool *
   return true;
 }
 
-static int32_t *encode_slice(const Tokenizer *tok, const RenderedPrompt *p, size_t off, size_t *n_out, bool *oom_out,
-                             char err[OSMOS_ERR])
+static int32_t *encode_slice(const Tokenizer *tok, const RenderedPrompt *p, size_t off, size_t max_byte,
+                             size_t *sync_tok, size_t *sync_byte, size_t *n_out, bool *oom_out, char err[OSMOS_ERR])
 {
   const size_t slen = p->text.n - off;
   int32_t *ids = malloc((slen + 1) * sizeof *ids);
@@ -87,24 +87,21 @@ static int32_t *encode_slice(const Tokenizer *tok, const RenderedPrompt *p, size
   }
   const char *tp = p->text.p ? p->text.p + off : "";
   const char *sp = p->changed ? p->shape.p + off : NULL;
-  const int64_t k = sp ? tokenizer_encode_shaped(tok, tp, sp, slen, ids, slen + 1)
-                       : tokenizer_encode(tok, tp, slen, true, ids, slen + 1);
+  const int64_t k = tokenizer_encode_mark(tok, tp, sp, slen, true, ids, slen + 1, max_byte, sync_tok, sync_byte);
   if (k < 0 || (size_t)k > slen + 1)
     return free(ids), osmos_fail(err, "the prompt's own special tokens could not be told from its strings' text"), NULL;
   *n_out = (size_t)k;
   return ids;
 }
 
-/* compute prefix-cache rollback mark by byte-diffing rendered text/shape and tokenizing only from the last verified
-   special-token boundary strictly before (div - TOKENIZER_PIECE_MAX) */
-static unsigned compute_next_mark(Api *a, const Request *rq, const RenderedPrompt *cur, const int32_t *ids, size_t n)
+static bool render_next_prompt(Api *a, const Request *rq, RenderedPrompt *nxt)
 {
   if (!a->d->drops || !a->d->drops(rq) || !rq->messages || rq->messages->type != JSON_ARRAY)
-    return 0;
+    return false;
   const size_t mn = rq->messages->n;
   Json **items = malloc((mn + 1) * sizeof *items);
   if (!items)
-    return 0;
+    return false;
   if (mn)
     memcpy(items, rq->messages->item, mn * sizeof *items);
   Json role_v = {.type = JSON_STRING, .s = (char *)"user", .len = 4};
@@ -118,42 +115,28 @@ static unsigned compute_next_mark(Api *a, const Request *rq, const RenderedPromp
   Request nx = *rq;
   nx.messages = &next, nx.branch = NULL, nx.branch_tools = NULL;
   char err[OSMOS_ERR] = "";
-  RenderedPrompt nxt;
-  const bool rok = render_prompt(a, &nx, &nxt, NULL, err);
+  const bool rok = render_prompt(a, &nx, nxt, NULL, err);
   free(items);
-  if (!rok)
-    return 0;
-  size_t sync_tok = 0, sync_byte = 0;
-  if (cur)
-  {
-    const size_t min_len = cur->text.n < nxt.text.n ? cur->text.n : nxt.text.n;
-    const char *cs = cur->changed ? cur->shape.p : cur->text.p;
-    const char *ns = nxt.changed ? nxt.shape.p : nxt.text.p;
-    size_t div = 0;
-    while (div < min_len && cur->text.p[div] == nxt.text.p[div] && cs[div] == ns[div])
-      div++;
-    if (div > TOKENIZER_PIECE_MAX)
-    {
-      const size_t safe_end = div - TOKENIZER_PIECE_MAX;
-      size_t off = 0;
-      char piece[TOKENIZER_PIECE_MAX];
-      for (size_t i = 0; i < n && off < safe_end; i++)
-      {
-        const int plen = tokenizer_piece(a->tok, ids[i], true, piece);
-        if (plen < 0 || off + (size_t)plen > cur->text.n || (plen > 0 && memcmp(cur->text.p + off, piece, (size_t)plen)))
-        {
-          sync_tok = 0, sync_byte = 0;
-          break;
-        }
-        off += (size_t)plen;
-        if (off <= safe_end && tokenizer_special(a->tok, ids[i]))
-          sync_tok = i + 1, sync_byte = off;
-      }
-    }
-  }
+  return rok;
+}
+
+static size_t rendered_safe_end(const RenderedPrompt *cur, const RenderedPrompt *nxt)
+{
+  const size_t min_len = cur->text.n < nxt->text.n ? cur->text.n : nxt->text.n;
+  const char *cs = cur->changed ? cur->shape.p : cur->text.p;
+  const char *ns = nxt->changed ? nxt->shape.p : nxt->text.p;
+  size_t div = 0;
+  while (div < min_len && cur->text.p[div] == nxt->text.p[div] && cs[div] == ns[div])
+    div++;
+  return div > TOKENIZER_PIECE_MAX ? div - TOKENIZER_PIECE_MAX : 0;
+}
+
+static unsigned mark_from_sync(const Tokenizer *tok, const RenderedPrompt *nxt, const int32_t *ids, size_t n,
+                               size_t sync_tok, size_t sync_byte)
+{
+  char err[OSMOS_ERR] = "";
   size_t tail_m = 0;
-  int32_t *tail = encode_slice(a->tok, &nxt, sync_byte, &tail_m, NULL, err);
-  rendered_free(&nxt);
+  int32_t *tail = encode_slice(tok, nxt, sync_byte, 0, NULL, NULL, &tail_m, NULL, err);
   if (!tail)
     return 0;
   size_t k = sync_tok;
@@ -169,12 +152,18 @@ int32_t *prompt_build(Api *a, const Request *rq, size_t *n, unsigned *mark_out, 
     *oom_out = false;
   if (mark_out)
     *mark_out = 0;
-  RenderedPrompt cur;
+  RenderedPrompt cur, nxt = {0};
   if (!render_prompt(a, rq, &cur, oom_out, err))
     return NULL;
-  int32_t *ids = encode_slice(a->tok, &cur, 0, n, oom_out, err);
-  if (ids && mark_out)
-    *mark_out = compute_next_mark(a, rq, &cur, ids, *n);
+  const bool has_nxt = mark_out && render_next_prompt(a, rq, &nxt);
+  const size_t safe_end = has_nxt ? rendered_safe_end(&cur, &nxt) : 0;
+  size_t sync_tok = 0, sync_byte = 0;
+  int32_t *ids = encode_slice(a->tok, &cur, 0, safe_end, has_nxt ? &sync_tok : NULL, has_nxt ? &sync_byte : NULL, n,
+                              oom_out, err);
+  if (ids && has_nxt)
+    *mark_out = mark_from_sync(a->tok, &nxt, ids, *n, sync_tok, sync_byte);
+  if (has_nxt)
+    rendered_free(&nxt);
   rendered_free(&cur);
   return ids;
 }
@@ -186,7 +175,12 @@ int32_t *prompt_ids(Api *a, const Request *rq, size_t *n, bool *oom_out, char er
 
 unsigned prompt_next_mark(Api *a, const Request *rq, const int32_t *ids, size_t n)
 {
-  return compute_next_mark(a, rq, NULL, ids, n);
+  RenderedPrompt nxt;
+  if (!render_next_prompt(a, rq, &nxt))
+    return 0;
+  const unsigned m = mark_from_sync(a->tok, &nxt, ids, n, 0, 0);
+  rendered_free(&nxt);
+  return m;
 }
 
 /* 64-bit FNV-1a over token IDs, image span hashes (A10), and sampling parameters (reuses osmos/model/fnv.h) */

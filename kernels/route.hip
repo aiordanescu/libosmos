@@ -197,9 +197,25 @@ __global__ __launch_bounds__(kRouteThreads) void route_scored_kernel(
   __shared__ float wtok_s[kRouteThreads];
   const uint32_t tid = threadIdx.x, wave = tid >> 5, nk = n * k;
   const bool use_lds = nk <= kRouteThreads;
-  for (uint32_t t = wave; t < n; t += kRouteThreads / 32u)
-    router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
-                                 use_lds ? wtok_s : nullptr);
+#if defined(__CUDACC__)
+  constexpr bool kParScore = (Score != OPS_SCORE_SIGMOID_LOGIT_BIAS && R >= 16);
+  __shared__ float keys_s[kParScore ? 4096u : 1u];
+  if constexpr (kParScore) {
+    if (n <= 32u && (uint64_t) n * E <= 4096u) {
+      router::tokens_parallel<Score, R>(logits, bias, n, E, k, scale, keys_s, idx, wtok, use_lds ? idx_s : nullptr,
+                                        use_lds ? wtok_s : nullptr);
+    } else {
+      for (uint32_t t = wave; t < n; t += kRouteThreads / 32u)
+        router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
+                                     use_lds ? wtok_s : nullptr);
+    }
+  } else
+#endif
+  {
+    for (uint32_t t = wave; t < n; t += kRouteThreads / 32u)
+      router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
+                                   use_lds ? wtok_s : nullptr);
+  }
   __syncthreads();
   route_body(use_lds ? idx_s : idx, use_lds ? wtok_s : wtok, n, k, E, chunk, tab, gidx, sidx, wsel, cnt, xrow, wptr,
              fault, picks);
@@ -223,7 +239,69 @@ __global__ __launch_bounds__(32) void route_scored_one_kernel(
   __shared__ int32_t idx_s[OPS_MAX_TOPK], bad_s;
   __shared__ float wtok_s[OPS_MAX_TOPK];
   if (lane == 0) bad_s = 0;
-  router::token_wave<Score, R>(logits, bias, E, k, scale, 0u, idx, wtok, idx_s, wtok_s);
+  if constexpr (osmos_cuda) {
+    // Conflict-free shared storage for key (and sc when Score != OPS_SCORE_SIGMOID_LOGIT_BIAS) eliminates 128-256B
+    // local-stack spills; for OPS_SCORE_SIGMOID_LOGIT_BIAS compute sigmoid ONLY for the k winning experts (64x fewer
+    // expf + IEEE fdiv calls on E=512, 0-ULP identical!).
+    __shared__ float key_s[R * 32];
+    __shared__ float sc_s[Score == OPS_SCORE_SIGMOID_LOGIT_BIAS ? 1 : R * 32];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      const uint32_t e = lane + 32u * (uint32_t) r;
+      const float l = e < E ? logits[e] : 0.0f;
+      if constexpr (Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) {
+        key_s[r * 32 + lane] = e < E ? pick_key(l + bias[e]) : 0.0f;
+      } else {
+        const float scv = (Score == OPS_SCORE_SIGMOID) ? sigmoid(l) : sqrtf(softplus(l));
+        sc_s[r * 32 + lane] = scv;
+        key_s[r * 32 + lane] = e < E ? pick_key(scv + bias[e]) : 0.0f;
+      }
+    }
+    osmos_wave_fence();  // (lane 0 reads the winner's sc_s, another lane's write: shuffles don't order shared memory)
+    uint32_t taken = 0;
+    float sum = 0.0f;
+    for (uint32_t s = 0; s < k; s++) {
+      float bv = -INFINITY;
+      int bi = kPickNone;
+#pragma unroll
+      for (int r = 0; r < R; r++) {
+        const uint32_t e = lane + 32u * (uint32_t) r;
+        if (32u * (uint32_t) r >= E) break;
+        const float kv = key_s[r * 32 + lane];
+        if (e < E && !((taken >> r) & 1u) && (bi == kPickNone || kv > bv)) bv = kv, bi = (int) e;
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor(bv, o, 32);
+        const int oi = __shfl_xor(bi, o, 32);
+        if (oi != kPickNone && (bi == kPickNone || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+      }
+      if (bi != kPickNone && (uint32_t) bi % 32 == lane) taken |= 1u << ((uint32_t) bi / 32);
+      if (lane == 0) {
+        float wv = 0.0f;
+        if ((uint32_t) bi < E) {
+          if constexpr (Score == OPS_SCORE_SIGMOID_LOGIT_BIAS)
+            wv = sigmoid(logits[(uint32_t) bi]);
+          else
+            wv = sc_s[(uint32_t) bi];
+        }
+        if (idx) idx[s] = bi;
+        idx_s[s] = bi;
+        wtok_s[s] = wv;
+        sum += wv;
+      }
+    }
+    if (lane == 0) {
+      const float denom = sum + router::kRouteEps;
+      for (uint32_t s = 0; s < k; s++) {
+        const float ws = wtok_s[s] / denom * scale;
+        if (wtok) wtok[s] = ws;
+        wtok_s[s] = ws;
+      }
+    }
+  } else {
+    router::token_wave<Score, R>(logits, bias, E, k, scale, 0u, idx, wtok, idx_s, wtok_s);
+  }
   __syncthreads();
   int32_t e = -1;
   if (lane < k) {
@@ -248,6 +326,121 @@ __global__ __launch_bounds__(32) void route_scored_one_kernel(
   }
 }
 
+#if defined(__CUDACC__)
+// 256-thread (8-warp) parallel single-token router for E > 128 on CUDA: computes 8x fewer serial sigmoid/softplus
+// calls per thread (2 vs 16 on E=512), keeps keys in registers with zero spills, exact 0-ULP tie-breaking.
+template <int Score, int R8>
+__global__ __launch_bounds__(256) void route_scored_one_256_kernel(
+    const float* logits, const float* bias, uint32_t k, uint32_t E, float scale, const void* const* tab, int32_t* idx,
+    float* wtok, int32_t* gidx, int32_t* sidx, float* wsel, int32_t* cnt, int32_t* xrow, const void** wptr,
+    int32_t* fault, uint32_t* picks, const float* x, uint32_t x_cols, int8_t* xq, float* xqd) {
+  static_assert(OPS_MAX_TOPK <= 32, "one-token router fits in one wave");
+  const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+  if (blockIdx.x > 0) {
+    const uint32_t s = (blockIdx.x - 1u) * 8u + warp;
+    if (s < x_cols / LANE_Q8_VALUES) {
+      const float v = x[(uint64_t) s * LANE_Q8_VALUES + lane];
+      q8r::wave_round(v, (int) lane, xq + (uint64_t) s * LANE_Q8_VALUES, xqd + s);
+    }
+    return;
+  }
+  __shared__ int32_t idx_s[OPS_MAX_TOPK], bad_s, sh_wi[8], sh_win;
+  __shared__ float wtok_s[OPS_MAX_TOPK], sh_wv[8];
+  __shared__ float sc_s[Score == OPS_SCORE_SIGMOID_LOGIT_BIAS ? 1 : R8 * 256];
+  if (tid == 0) bad_s = 0;
+  float my_k[R8];
+#pragma unroll
+  for (int r = 0; r < R8; r++) {
+    const uint32_t e = tid + 256u * (uint32_t) r;
+    const float l = e < E ? __ldg(logits + e) : 0.0f;
+    if constexpr (Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) {
+      my_k[r] = e < E ? pick_key(l + __ldg(bias + e)) : 0.0f;
+    } else {
+      const float scv = (Score == OPS_SCORE_SIGMOID) ? sigmoid(l) : sqrtf(softplus(l));
+      if (e < E) sc_s[e] = scv;
+      my_k[r] = e < E ? pick_key(scv + __ldg(bias + e)) : 0.0f;
+    }
+  }
+  uint32_t taken = 0u;
+  float sum = 0.0f;
+  for (uint32_t s = 0; s < k; s++) {
+    float bv = -INFINITY;
+    int bi = kPickNone;
+#pragma unroll
+    for (int r = 0; r < R8; r++) {
+      const uint32_t e = tid + 256u * (uint32_t) r;
+      if (e < E && !((taken >> r) & 1u) && (bi == kPickNone || my_k[r] > bv)) bv = my_k[r], bi = (int) e;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+      const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+      if (oi != kPickNone && (bi == kPickNone || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
+    }
+    if (lane == 0u) sh_wv[warp] = bv, sh_wi[warp] = bi;
+    __syncthreads();
+    if (warp == 0u) {
+      float wbv = lane < 8u ? sh_wv[lane] : -INFINITY;
+      int wbi = lane < 8u ? sh_wi[lane] : kPickNone;
+#pragma unroll
+      for (int o = 4; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, wbv, o);
+        const int oi = __shfl_xor_sync(0xFFFFFFFFu, wbi, o);
+        if (oi != kPickNone && (wbi == kPickNone || ov > wbv || (ov == wbv && oi < wbi))) wbv = ov, wbi = oi;
+      }
+      if (lane == 0u) {
+        sh_win = wbi;
+        float wv = 0.0f;
+        if ((uint32_t) wbi < E) {
+          if constexpr (Score == OPS_SCORE_SIGMOID_LOGIT_BIAS)
+            wv = sigmoid(logits[(uint32_t) wbi]);
+          else
+            wv = sc_s[(uint32_t) wbi];
+        }
+        if (idx) idx[s] = wbi;
+        idx_s[s] = wbi;
+        wtok_s[s] = wv;
+        sum += wv;
+      }
+    }
+    __syncthreads();
+    const int win = sh_win;
+    if (win != kPickNone && ((uint32_t) win & 255u) == tid) taken |= 1u << ((uint32_t) win >> 8);
+  }
+  if (tid == 0u) {
+    const float denom = sum + router::kRouteEps;
+    for (uint32_t s = 0; s < k; s++) {
+      const float ws = wtok_s[s] / denom * scale;
+      if (wtok) wtok[s] = ws;
+      wtok_s[s] = ws;
+    }
+  }
+  __syncthreads();
+  if (warp != 0u) return;
+  int32_t e = -1;
+  if (lane < k) {
+    e = idx_s[lane];
+    bool b = e < 0 || (uint32_t) e >= E || !tab[e] || !tab[(uint64_t) E + e] || !tab[(uint64_t) 2 * E + e];
+    for (uint32_t s = 0; !b && s < lane; s++) b = idx_s[s] == e;
+    if (b) bad_s = 1;
+  }
+  __syncwarp();
+  if (bad_s) {
+    if (lane < k) cnt[lane] = 0, gidx[lane] = 0, sidx[lane] = 0, xrow[lane] = 0, wsel[lane] = 0.0f;
+    if (lane == 0u) *fault = 1;
+    return;
+  }
+  if (lane < k) {
+    uint32_t r = 0;
+    for (uint32_t s = 0; s < k; s++)
+      if (idx_s[s] < e) r++;
+    gidx[r] = 0, sidx[lane] = (int32_t) r, wsel[r] = wtok_s[lane], cnt[r] = 1, xrow[r] = (int32_t) r;
+    for (int q = 0; q < 3; q++) wptr[(uint64_t) q * k + r] = tab[(uint64_t) q * E + (uint32_t) e];
+    if (picks) picks[e] += 1u;
+  }
+}
+#endif
+
 template <int Score>
 bool launch_route_scored(const float* logits, const float* bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,
                          float scale, uint32_t chunk, const void* const* tab, int32_t* idx, float* wtok, int32_t* gidx,
@@ -255,6 +448,25 @@ bool launch_route_scored(const float* logits, const float* bias, uint32_t n_tok,
                          uint32_t* picks, const float* x, uint32_t x_cols, int8_t* xq, float* xqd, uint32_t gx,
                          hipStream_t s) {
   if (n_tok == 1u) {
+#if defined(__CUDACC__)
+    if (n_exp > 128u) {
+      const uint32_t n_q8 = x ? x_cols / LANE_Q8_VALUES : 0u;
+      const uint32_t gx256 = 1u + (n_q8 + 7u) / 8u;
+      if (n_exp <= 256u)
+        route_scored_one_256_kernel<Score, 1><<<gx256, 256, 0, s>>>(logits, bias, k, n_exp, scale, tab, idx, wtok, gidx,
+                                                                    sidx, wsel, cnt, xrow, wptr, fault, picks, x,
+                                                                    x_cols, xq, xqd);
+      else if (n_exp <= 512u)
+        route_scored_one_256_kernel<Score, 2><<<gx256, 256, 0, s>>>(logits, bias, k, n_exp, scale, tab, idx, wtok, gidx,
+                                                                    sidx, wsel, cnt, xrow, wptr, fault, picks, x,
+                                                                    x_cols, xq, xqd);
+      else
+        route_scored_one_256_kernel<Score, 4><<<gx256, 256, 0, s>>>(logits, bias, k, n_exp, scale, tab, idx, wtok, gidx,
+                                                                    sidx, wsel, cnt, xrow, wptr, fault, picks, x,
+                                                                    x_cols, xq, xqd);
+      return ok();
+    }
+#endif
     const uint32_t gx1 = 1u + (x ? x_cols / LANE_Q8_VALUES : 0u);
     if (n_exp <= 128u)
       route_scored_one_kernel<Score, 4><<<gx1, 32, 0, s>>>(logits, bias, k, n_exp, scale, tab, idx, wtok, gidx, sidx,

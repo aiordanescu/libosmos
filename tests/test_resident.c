@@ -202,6 +202,42 @@ static void test_room(int fd)
   printf("  room: a part of no file laid out after the file's, not read; with an offset refused\n");
 }
 
+static bool fake_upload(void *dev, const void *host, uint64_t bytes, void *ctx)
+{
+  (void)ctx;
+  memcpy(dev, host, bytes);
+  return true;
+}
+
+static bool fail_upload(void *dev, const void *host, uint64_t bytes, void *ctx)
+{
+  (void)dev, (void)host, (void)bytes, (void)ctx;
+  return false;
+}
+
+static void test_upload(int fd)
+{
+  const PoolUnit u[2] = {{.part = {{fd, 33, 4096}, {fd, 8192, 513}}, .n_parts = 2},
+                         {.part = {{fd, 1024, 2000}, {-1, 0, 1024}}, .n_parts = 2}};
+  Mem m = {0};
+  char err[OSMOS_ERR] = "";
+  Resident *r = resident_create_upload(u, 2, (Slots){fake_alloc, fake_free, &m}, fake_upload, 4, err);
+  assert(r && m.n == 1);
+  const void *dev[POOL_PARTS];
+  assert(resident_dev(r, 0, dev));
+  for (uint64_t i = 0; i < 4096; i++)
+    assert(((const uint8_t *)dev[0])[i] == byte_at(33 + i));
+  for (uint64_t i = 0; i < 513; i++)
+    assert(((const uint8_t *)dev[1])[i] == byte_at(8192 + i));
+  assert(resident_dev(r, 1, dev));
+  for (uint64_t i = 0; i < 2000; i++)
+    assert(((const uint8_t *)dev[0])[i] == byte_at(1024 + i));
+  resident_destroy(r);
+  assert(m.n == 0);
+  assert(!resident_create_upload(u, 2, (Slots){fake_alloc, fake_free, &m}, fail_upload, 4, err) && m.n == 0);
+  printf("  upload: staged arena upload copies every part cleanly and frees on failure\n");
+}
+
 int main(void)
 {
   printf("[test_resident] start\n");
@@ -210,6 +246,7 @@ int main(void)
   test_refusals(fd);
   test_layout(fd);
   test_room(fd);
+  test_upload(fd);
   close(fd);
   char cmd[600];
   snprintf(cmd, sizeof cmd, "rm -rf %s", dir);

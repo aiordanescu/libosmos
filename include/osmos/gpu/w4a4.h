@@ -52,6 +52,7 @@ extern "C" {
 #define W4A4_GROUP_CHUNK 64u    /* native BN=64 tile width of w4a4_group prefill WMMA */
 #define W4A4_ROUTE_MAX_EXPERTS 1024u
 #define W4A4_ROUTE_MAX_K 64u
+#define W4A4_ROUTE_SCORED_MAX_EXPERTS 512u /* the fused scored route's widest token_wave: 32 lanes x 16 experts each */
 
 /* Exact tight upper bound on w4a4_route non-zero entries (stride of wptr[3][max_ent] and w4a4_group n_mat). */
 static inline uint32_t w4a4_route_max_entries(uint32_t nk, uint32_t n_exp, uint32_t chunk)
@@ -136,9 +137,15 @@ bool w4a4_mat_multi(const W4a4Out *outs, uint32_t n_out, uint32_t cols, const W4
 bool w4a4_gate_up_swiglu(const void *wg, const void *wu, uint32_t rows, uint32_t cols, const W4a4Act *in_act,
                          uint32_t n, const W4a4Act *out_act, void *stream);
 
+/* Fused dense up + clamped squared-ReLU directly into W4a4Act (zero intermediate F32 up/act traffic; 0-ULP exact with
+   w4a4_mat(wu) + m5_clamped_relu2(clamp_scale) + w4a4_quant_x; rows % W4A4_GROUP == 0). */
+bool w4a4_mat_crelu2(const void *wu, uint32_t rows, uint32_t cols, const W4a4Act *in_act, uint32_t n, float clamp_scale,
+                     const W4a4Act *out_act, void *stream);
+
 /* Routed MoE 0-ULP M=1..4096 grouped W4A4 GEMM over resident W4H32 expert matrices w[0..n_mat-1].
    Entry m runs cnt[m] tokens (0..max_cnt) starting at output row xrow[m] (stride ys); token r's input in act is
-   row xin ? xin[xrow[m] + r] : (xrow[m] + r). 0-ULP identical to calling w4a4_mat per token! */
+   row xin ? xin[xrow[m] + r] : (xrow[m] + r). Dispatches count-bucketed regimes (1..16 small/dot1, 17..32 BN=32,
+   >32 BN=64) so small-count experts never pay zero-padded WMMA cost. 0-ULP identical to calling w4a4_mat per token! */
 bool w4a4_group(const void *const *w, const int32_t *cnt, const int32_t *xrow, const int32_t *xin, uint32_t n_mat,
                 uint32_t max_cnt, uint32_t rows, uint32_t cols, const W4a4Act *act, float *y, uint32_t ys,
                 void *stream);
@@ -151,9 +158,17 @@ bool w4a4_group_gate_up_swiglu(const void *const *wg, const void *const *wu, con
                                const W4a4Act *in_act, float lim, const float *scale, const W4a4Act *out_act,
                                void *stream);
 
+/* Fused 2-part routed-MoE up + optional weighted clamped squared-ReLU directly into out_act (0-ULP identical to
+   w4a4_group(wu) + m5_clamped_relu2(clamp_scale, scale) + w4a4_quant_x; rows % W4A4_GROUP == 0). */
+bool w4a4_group_up_crelu2(const void *const *wu, const int32_t *cnt, const int32_t *xrow, const int32_t *xin,
+                          uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const W4a4Act *in_act,
+                          float clamp_scale, const float *scale, const W4a4Act *out_act, void *stream);
+
 /* Build 0-ULP MoE grouped GEMM routing tables for w4a4_group over resident W4H32 expert table tab[3][n_exp].
    - Works for n_tok = 1..4096, k <= W4A4_ROUTE_MAX_K, n_exp <= W4A4_ROUTE_MAX_EXPERTS, chunk = 1..W4A4_GROUP_CHUNK.
    - wptr has 3 tables of stride max_ent = w4a4_route_max_entries(n_tok * k, n_exp, chunk); cnt and xrow have max_ent.
+   - Non-zero entries are grouped by cnt bucket, largest bucket first (33+, 17..32, 2..16, 1), for bucketed dispatch;
+     order within a bucket is not by cnt.
    - Standard mode (scale_tab == NULL): writes gidx[nk], sidx[nk], and optional wsel[nk] (requires wtok if wsel != NULL).
    - Inkling mode (scale_tab != NULL, [3][n_exp]): writes sg[nk] into wsel, su[nk], and a[nk] = wtok[m]*scale_tab[2*E+e].
    - Optional picks[0..n_exp) (NULL skipped): adds per-expert pick counts (0 atomics).
@@ -162,6 +177,28 @@ bool w4a4_route(const int32_t *idx, const float *wtok, uint32_t n_tok, uint32_t 
                 const void *const *tab, const float *scale_tab, int32_t *gidx, int32_t *sidx, float *wsel, float *su,
                 float *a, int32_t *cnt, int32_t *xrow, const void **wptr, int32_t *fault, uint32_t *picks,
                 void *stream);
+
+/* Fused ops_router_scored + w4a4_route + optional w4a4_quant_x in one launch (0-ULP identical to the 3 calls).
+   score_kind takes OpsScore (OPS_SCORE_SQRT_SOFTPLUS / OPS_SCORE_SIGMOID / OPS_SCORE_SIGMOID_LOGIT_BIAS).
+   n_exp <= W4A4_ROUTE_SCORED_MAX_EXPERTS (refused above it: callers take ops_router_scored + w4a4_route).
+   idx_out and wtok_out may be NULL when not needed (required only when n_tok * k > W4A4_ROUTE_MAX_EXPERTS or probed);
+   when x != NULL, quantizes [n_tok, cols] (stride cols) into x_act in the same launch. */
+bool w4a4_route_scored_quant(const float *logits, const float *bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,
+                             float scale, int score_kind, uint32_t chunk, const void *const *tab, int32_t *idx_out,
+                             float *wtok_out, int32_t *gidx, int32_t *sidx, float *wsel, int32_t *cnt, int32_t *xrow,
+                             const void **wptr, int32_t *fault, uint32_t *picks, const float *x, uint32_t cols,
+                             const W4a4Act *x_act, void *stream);
+
+/* Fused q4x_route (softmax top-K with kSumFloor renorm) + w4a4_route + optional w4a4_quant_x in one launch (0-ULP
+   identical to the 3 calls). Covers n_exp <= W4A4_ROUTE_SOFTMAX_MAX_EXPERTS (256) and k <= 32.
+   wtok_out is required (written in pick order for q4x_moe_sum); idx_out may be NULL when n_tok * k <= 1024;
+   when x != NULL, quantizes [n_tok, cols] into x_act on parallel CTAs in the same launch. */
+#define W4A4_ROUTE_SOFTMAX_MAX_EXPERTS 256u
+#define W4A4_ROUTE_SOFTMAX_MAX_K 32u
+bool w4a4_route_softmax_quant(const float *logits, uint32_t n_tok, uint32_t k, uint32_t n_exp, uint32_t chunk,
+                              const void *const *tab, int32_t *idx_out, float *wtok_out, int32_t *gidx, int32_t *sidx,
+                              int32_t *cnt, int32_t *xrow, const void **wptr, int32_t *fault, const float *x,
+                              uint32_t cols, const W4a4Act *x_act, void *stream);
 
 #ifdef __cplusplus
 }

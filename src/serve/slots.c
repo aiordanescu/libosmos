@@ -46,6 +46,8 @@ void slots_name_of(const Slots *s, const int32_t *tokens, uint32_t n, char out[S
 
 void slots_drop(Slots *s, uint32_t i)
 {
+  if (s->e[i].spill)
+    (void)slots_async_wait_entry(s, i, true, false);
   if (s->e[i].state)
     s->n_ram--, s->ram_bytes -= s->e[i].bytes;
   else
@@ -72,10 +74,12 @@ bool slots_grow(Slots *s)
   return true;
 }
 
-/* entry i from RAM to the folder (its .bin, then its .meta: a .meta names a whole .bin) */
-bool slots_to_dir(Slots *s, uint32_t i)
+/* entry *idx from RAM to the folder (async when writer enabled, else synchronous .bin + .meta) */
+bool slots_to_dir(Slots *s, uint32_t *idx)
 {
-  Entry *e = &s->e[i];
+  if (s->writer)
+    return slots_async_enqueue(s, idx);
+  Entry *e = &s->e[*idx];
   if (!slots_write_bin(s, e->name, e->state, e->bytes) || !slots_write_meta(s, e))
   {
     slots_unlink_entry(s, e->name);
@@ -134,7 +138,10 @@ void slots_trim_dir(Slots *s, int64_t keep)
     const int64_t i = slots_lru(s, true, keep);
     if (i < 0)
       return;
-    slots_unlink_entry(s, s->e[i].name);
+    if (s->e[i].spill)
+      (void)slots_async_wait_entry(s, (uint32_t)i, true, true);
+    else
+      slots_unlink_entry(s, s->e[i].name);
     slots_drop(s, (uint32_t)i);
     s->evictions++;
     if (keep == (int64_t)s->n) /* (drop moved the last entry into i) */
@@ -154,13 +161,14 @@ bool slots_evict_ram_one(Slots *s)
     s->evictions++;
     return true;
   }
-  if (!slots_to_dir(s, (uint32_t)i))
+  uint32_t idx = (uint32_t)i;
+  if (!slots_to_dir(s, &idx))
   {
-    slots_drop(s, (uint32_t)i);
+    slots_drop(s, idx);
     s->evictions++;
     return false;
   }
-  slots_trim_dir(s, i);
+  slots_trim_dir(s, (int64_t)idx);
   return true;
 }
 
@@ -193,7 +201,7 @@ Slots *slots_create(const SlotsOptions *o, char err[OSMOS_ERR])
   {
     if (!(s->dir = strdup(o->dir)))
       return slots_destroy(s), slots_fail(err, "out of memory"), NULL;
-    if (!slots_dir_open(s, err) || !slots_index_dir(s, err))
+    if (!slots_dir_open(s, err) || !slots_index_dir(s, err) || !slots_async_start(s, err))
       return slots_destroy(s), NULL;
   }
   return s;
@@ -203,6 +211,7 @@ void slots_destroy(Slots *s)
 {
   if (!s)
     return;
+  slots_async_stop(s);
   slots_dir_close(s);
   for (uint32_t i = 0; i < s->n; i++)
     free(s->e[i].tokens), free(s->e[i].state);

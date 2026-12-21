@@ -272,7 +272,7 @@ bool latent_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
 // F32-ring DFlash2 (G != 16).
 bool is_df16(const AttnCoreDesc& d) {
   const uint32_t g = d.kv_heads && !(d.heads % d.kv_heads) ? d.heads / d.kv_heads : 0u;
-  return !osmos_cuda && d.block == ATTN_BLOCK_DRAFT && d.dk == Q4X_DF_HEAD && d.dv == Q4X_DF_HEAD &&
+  return d.block == ATTN_BLOCK_DRAFT && d.dk == Q4X_DF_HEAD && d.dv == Q4X_DF_HEAD &&
          d.v_rows == d.k_rows && d.slots >= attn_df16::kStep && !d.page_size &&
          ((g == (uint32_t) ATTN_DRAFT_G16 && (d.k_rows == ATTN_ROWS_F32 || d.k_rows == ATTN_ROWS_F16)) ||
           (d.k_rows == ATTN_ROWS_F16 && d.window >= d.max_tokens &&
@@ -329,7 +329,7 @@ bool draft_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
 
 // Muse-Glimmer hybrid GQA-16 HD=128 attention (F16 or Q4_1 rows, SWA ring or paged global, ATTN_GATE_VALUE/HEAD)
 bool is_mg16(const AttnCoreDesc& d) {
-  return !osmos_cuda && d.block == ATTN_BLOCK_HEADS && d.dk == Q4X_QK_HEAD_NARROW && d.dv == Q4X_QK_HEAD_NARROW &&
+  return d.block == ATTN_BLOCK_HEADS && d.dk == Q4X_QK_HEAD_NARROW && d.dv == Q4X_QK_HEAD_NARROW &&
          d.kv_heads && !(d.heads % d.kv_heads) && d.heads / d.kv_heads == (uint32_t) attn_mg16::kTile &&
          d.v_rows == d.k_rows && (d.k_rows == ATTN_ROWS_F16 || d.k_rows == ATTN_ROWS_Q4_1) &&
          d.gate != ATTN_GATE_NONE && d.term == ATTN_TERM_NONE && d.sink == ATTN_SINK_NONE && !d.apart && !d.ratio;
@@ -373,7 +373,7 @@ const char* heads_bad(const AttnCoreDesc& d) {
 // MiniCPM5 decode/verify (HD == 128, G == 16, Q8_0, dense causal, non-read): fixed chunks across single & batched runs
 // (the kernel's own: Q8_0 rows, the sigmoid gate, no term or sink - heads_bad's too today, here whatever it allows)
 bool is_dec16_desc(const AttnCoreDesc& d) {
-  return !osmos_cuda && d.dk == Q4X_QK_HEAD_NARROW && d.dv == Q4X_QK_HEAD_NARROW && d.kv_heads &&
+  return d.dk == Q4X_QK_HEAD_NARROW && d.dv == Q4X_QK_HEAD_NARROW && d.kv_heads &&
          !(d.heads % d.kv_heads) && d.heads / d.kv_heads == (uint32_t) attn_dec16::kTile &&
          d.k_rows == ATTN_ROWS_Q8_0 && d.v_rows == ATTN_ROWS_Q8_0 && d.gate != ATTN_GATE_NONE &&
          d.term == ATTN_TERM_NONE && d.sink == ATTN_SINK_NONE && !d.apart && !d.slots &&

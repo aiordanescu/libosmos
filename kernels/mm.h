@@ -34,6 +34,18 @@ struct Shape {
   static constexpr int kLdsHalves = kSlabHalves > kPartHalves ? kSlabHalves : kPartHalves;
 };
 
+template <quant::Type T, class S, int CT>
+constexpr int tile_sub_slab() {
+  return (osmos_cuda && CT == 1 && S::kSlab == 128 && T != quant::kFP8_128) ? 64 : S::kSlab;
+}
+
+template <quant::Type T, class S, int CT>
+constexpr int tile_lds_halves() {
+  constexpr int sl = tile_sub_slab<T, S, CT>();
+  constexpr int sh = S::kWaves * kTile * (sl + kPad);
+  return sh > S::kPartHalves ? sh : S::kPartHalves;
+}
+
 // the tiles' x double-buffered (each tile's fragments loaded under the one before's WMMAs) for a slab of few
 // fragments: a tile's G fragments are 8 G VGPRs, so a second set is cheap at G 2 and ruinous at 8. the order of the
 // sums is the same either way: the same bits
@@ -82,10 +94,11 @@ struct Silu {
 #endif
 template <quant::Type T>
 constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kQ5_KR || T == quant::kQ6_K || T == quant::kQ2_K ||
-                       T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kIQ2_S || T == quant::kIQ2_XXS ||
-                       T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kIQ4_NL ||
-                       T == quant::kIQ4_XS || T == quant::kMXFP4 || T == quant::kMXFP8 || T == quant::kFP8_128 ||
-                       T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kQ2_0;
+                       (osmos_cuda && T == quant::kQ3_K) || T == quant::kIQ3_XXS || T == quant::kIQ3_S ||
+                       T == quant::kIQ2_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M ||
+                       T == quant::kIQ1_S || T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kMXFP4 ||
+                       T == quant::kMXFP8 || T == quant::kFP8_128 || T == quant::kQ8_0 || T == quant::kQ4_0 ||
+                       T == quant::kQ2_0;
 template <quant::Type T, int CPR, int CH>
 constexpr int run_chunks() {
   return !kRuns<T> ? 1 : CPR % RUN_MAX == 0 && CH % RUN_MAX == 0 ? RUN_MAX : CPR % 2 == 0 && CH % 2 == 0 ? 2 : 1;
@@ -181,7 +194,7 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       osmos_wave_barrier();
 #pragma unroll
       for (int g = 0; g < G; g++) {
-        const osmos_fa ag = osmos_load_a(lds + g * kTile, S::kRowLds);
+        const osmos_fa ag = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
         const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
         acc[0] = osmos_mma(ag, bg, acc[0]);
       }
@@ -202,6 +215,55 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       }
       for (int g = 0; g < G; g++) bx[g] = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
       for (int g = 0; g < G; g++) acc[0] = osmos_mma(a[g], bx[g], acc[0]);
+    }
+  } else if constexpr (osmos_cuda && CT == 1 && T == quant::kFP8_128 && SL == 128) {
+    // Full 128-col preloaded 2-row burst for FP8_128 on CUDA CT==1: issues all 18 loads across rows r0 & r1 before any
+    // branch (eliminates 2x serialized PCIe round-trips on pinned-RAM experts, 17.4 KB SMEM for 4-wave down -> 0-ULP).
+    for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
+      quant::fp8_128_slab_to_lds(w, row0, cols, k0, lane, lds, S::kRowLds);
+      osmos_wave_barrier();
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        const osmos_fa ag = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
+        const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
+        acc[0] = osmos_mma(ag, bg, acc[0]);
+      }
+      osmos_wave_barrier();
+    }
+  } else if constexpr (osmos_cuda && CT == 1 && SL == 128) {
+    // Stream 128-col slabs as two 64-col sub-slabs on CUDA CT==1: cuts LDS 35.8 KB -> 18.4 KB (2x CTA occupancy on
+    // sm_120), keeps NR=4 full-block runs & coalesced 68B+ bursts, and eliminates a[8]+bx[8] stack spills (0-ULP).
+    constexpr int kSub = 64, kSubRowLds = kSub + kPad, kSubCpr = kSub / quant::kChunk;
+    _Float16* slds = lds_all + wave * kTile * kSubRowLds;
+    for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
+#pragma unroll 1
+      for (int sub = 0; sub < SL; sub += kSub) {
+        const uint32_t ks = k0 + (uint32_t) sub;
+        if constexpr (kRuns<T>) {
+          const int r = lane >> 1, c = (lane & 1) * 4;
+          int kk;
+          h8 hv[4];
+          quant::decode_hn<T, 4>(quant::at<T>(w, row0 + r, cols, ks / quant::kChunk + c, &kk), kk, hv);
+#pragma unroll
+          for (int u = 0; u < 4; u++) *(h8*) (slds + r * kSubRowLds + (c + u) * quant::kChunk) = hv[u];
+        } else {
+#pragma unroll
+          for (int i = 0; i < 4; i++) {
+            const int d = lane + kWave * i, r = d / kSubCpr, c = d % kSubCpr;
+            int kk;
+            const h8 hv = quant::decode_h<T>(quant::at<T>(w, row0 + r, cols, ks / quant::kChunk + c, &kk), kk);
+            *(h8*) (slds + r * kSubRowLds + c * quant::kChunk) = hv;
+          }
+        }
+        osmos_wave_barrier();
+#pragma unroll
+        for (int g = 0; g < 4; g++) {
+          const osmos_fa ag = osmos_load_a_lds(slds + g * kTile, kSubRowLds);
+          const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (ks / kTile + g) * kFrag);
+          acc[0] = osmos_mma(ag, bg, acc[0]);
+        }
+        osmos_wave_barrier();
+      }
     }
   } else
   for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
@@ -233,19 +295,19 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       }
     }
     osmos_wave_barrier();  // the wave's LDS in order: its writes, then its reads
-    if constexpr (CT == 1 && (T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kMXFP8)) {
+    if constexpr (CT == 1 && (osmos_cuda || T == quant::kBF16R || T == quant::kFP8_128 || T == quant::kMXFP8)) {
       // Stream one 16x16 fragment at a time at CT==1: cuts ~100 VGPRs (a[G]+bx[G]) for higher wave occupancy while
       // running the exact same osmos_mma chain in g = 0..G-1 order (0-ULP identical)
 #pragma unroll
       for (int g = 0; g < G; g++) {
-        const osmos_fa ag = osmos_load_a(lds + g * kTile, S::kRowLds);
+        const osmos_fa ag = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
         const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
         acc[0] = osmos_mma(ag, bg, acc[0]);
       }
       osmos_wave_barrier();
     } else {
       osmos_fa a[G];
-      for (int g = 0; g < G; g++) a[g] = osmos_load_a(lds + g * kTile, S::kRowLds);
+      for (int g = 0; g < G; g++) a[g] = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
       osmos_wave_barrier();
       if (kPipe<G, CT> && tiles == CT) {  // every tile real: the next tile's x loaded under this one's WMMAs
         osmos_fb bc[G], bn[G];
@@ -329,7 +391,7 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
     const uint32_t rem = (slabs - 1u - s) / (uint32_t) W + 1u;
     return rem < (uint32_t) SP ? (int) rem : SP;
   };
-  auto decode_runs = [&](uint32_t s0, int step, h8 (*out)[NR]) {
+  auto decode_runs = [&](uint32_t s0, int step, h8 (*out)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int idx = threadIdx.x + 256 * c;
@@ -343,7 +405,7 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
       quant::decode_hn<T, NR>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk, out[c]);
     }
   };
-  auto put_runs = [&](_Float16* buf, int step, h8 (*v)[NR]) {
+  auto put_runs = [&](_Float16* buf, int step, h8 (*v)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int idx = threadIdx.x + 256 * c;
@@ -356,7 +418,7 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
       for (int x = 0; x < NR; x++) *(h8*) (dst + r * RL + (ck + x) * quant::kChunk) = v[c][x];
     }
   };
-  auto decode = [&](uint32_t s0, int step, h8 (*out)[CH]) {
+  auto decode = [&](uint32_t s0, int step, h8 (*out)[CH]) osmos_cuda_inline {
 #pragma unroll
     for (int sp = 0; sp < SP; sp++) {
       if (sp >= step) break;
@@ -370,7 +432,7 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
       }
     }
   };
-  auto put = [&](_Float16* buf, int step, const h8 (*v)[CH]) {
+  auto put = [&](_Float16* buf, int step, const h8 (*v)[CH]) osmos_cuda_inline {
 #pragma unroll
     for (int sp = 0; sp < SP; sp++) {
       if (sp >= step) break;
@@ -383,7 +445,9 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
     }
   };
   f8 acc[RM][RN];
+#pragma unroll
   for (int i = 0; i < RM; i++)
+#pragma unroll
     for (int j = 0; j < RN; j++) acc[i][j] = f8{};
   int cur_step = stage_len(0);
   if constexpr (NR > 1) {
@@ -419,20 +483,26 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
       const uint64_t g_base = (uint64_t) (k0 / kTile) * kFrag;
       if constexpr (PipeB) {
         osmos_fb bc[RN];
+#pragma unroll
         for (int j = 0; j < RN; j++) bc[j] = osmos_load_b(xb[j] + g_base);
 #pragma unroll
         for (int g = 0; g < G; g++) {
           osmos_fa a[RM];
           osmos_fb bn[RN];
-          for (int i = 0; i < RM; i++) a[i] = osmos_load_a(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
+#pragma unroll
+          for (int i = 0; i < RM; i++) a[i] = osmos_load_a_lds(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
           if (g + 1 < G) {
             const uint64_t gn_off = g_base + (uint64_t) (g + 1) * kFrag;
+#pragma unroll
             for (int j = 0; j < RN; j++) bn[j] = osmos_load_b(xb[j] + gn_off);
           }
+#pragma unroll
           for (int j = 0; j < RN; j++)
             if (live[j])
+#pragma unroll
               for (int i = 0; i < RM; i++) acc[i][j] = osmos_mma(a[i], bc[j], acc[i][j]);
           if (g + 1 < G)
+#pragma unroll
             for (int j = 0; j < RN; j++) bc[j] = bn[j];
         }
       } else {
@@ -440,22 +510,29 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
         for (int g = 0; g < G; g++) {
           osmos_fa a[RM];
           osmos_fb b[RN];
-          for (int i = 0; i < RM; i++) a[i] = osmos_load_a(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
+#pragma unroll
+          for (int i = 0; i < RM; i++) a[i] = osmos_load_a_lds(lds + (wr * RM + i) * kTile * RL + g * kTile, RL);
           const uint64_t g_off = g_base + (uint64_t) g * kFrag;
+#pragma unroll
           for (int j = 0; j < RN; j++) b[j] = osmos_load_b(xb[j] + g_off);
           // Guarded WMMA keeps per-j vmcnt waits overlapped with b[j+1..RN-1] loads and prevents LLVM from hoisting
           // all G iterations' global loads at once.
+#pragma unroll
           for (int j = 0; j < RN; j++)
             if (live[j])
+#pragma unroll
               for (int i = 0; i < RM; i++) acc[i][j] = osmos_mma(a[i], b[j], acc[i][j]);
         }
       }
     }
     if (!more_p) {  // the partition's sum done: into the running sum, the next from zero
+#pragma unroll
       for (int i = 0; i < RM; i++)
+#pragma unroll
         for (int j = 0; j < RN; j++) {
           if (p == 0) run[i][j] = acc[i][j];
           else
+#pragma unroll
             for (int e = 0; e < 8; e++) run[i][j][e] += acc[i][j][e];
           acc[i][j] = f8{};
         }
@@ -499,6 +576,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
   const int wave = threadIdx.x / kWave, wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
   bool live[RN];
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t0 = c0 + (wc * RN + j) * kTile;
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
@@ -506,15 +584,17 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
   f8 run[RM][RN];
   gemm_body<T, S, RM, RN, WR, WC, true, PipeB>(w, row0, rows, cols, xb, live, wr, lds2, run);
   const uint32_t slabs = cols / SL;
-  if constexpr (!osmos_cuda && (T == quant::kBF16 || T == quant::kBF16R)) {
+  if constexpr (osmos_cuda || T == quant::kBF16 || T == quant::kBF16R) {
     constexpr int kEpiStride = kTile + 1;
     static_assert(8 * kTile * kEpiStride * sizeof(float) <= sizeof(lds2), "lds2 fits per-wave 16x17 float tile");
     __syncthreads();
     float (*epi)[kEpiStride] = (float (*)[kEpiStride]) ((uint8_t*) lds2 + wave * kTile * kEpiStride * sizeof(float));
     const int lane = threadIdx.x & 31, half_w = lane >> 4, dr = lane & 15;
+#pragma unroll
     for (int j = 0; j < RN; j++) {
       const uint32_t t_tile = c0 + (wc * RN + j) * kTile;
       if (t_tile >= n) continue;
+#pragma unroll
       for (int i = 0; i < RM; i++) {
         const uint32_t r = row0 + (wr * RM + i) * kTile;
         if (r >= rows) continue;
@@ -534,10 +614,13 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
     }
     return;
   }
+#pragma unroll
   for (int j = 0; j < RN; j++)
+#pragma unroll
     for (int i = 0; i < RM; i++) {
       const uint32_t r = row0 + (wr * RM + i) * kTile;
       if (r >= rows) continue;
+#pragma unroll
       for (int e = 0; e < 8; e++) {
         const uint32_t t = c0 + (wc * RN + j) * kTile + osmos_acc_col(e);
         if (t < n) y[(uint64_t) t * ys + r + osmos_acc_row(e)] = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
@@ -570,10 +653,11 @@ __global__ __launch_bounds__(256) void gemm_crelu2_kernel(const uint8_t* __restr
   }
   const uint32_t row0 = bx * BM, c0 = bz * BN;
   if (row0 >= rows) return;
-  const int wave = threadIdx.x / kWave, lane = threadIdx.x & 31, col = lane & 15;
+  const int wave = threadIdx.x / kWave, lane = threadIdx.x & 31;
   const int wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
   bool live[RN];
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t0 = c0 + (wc * RN + j) * kTile;
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
@@ -584,7 +668,7 @@ __global__ __launch_bounds__(256) void gemm_crelu2_kernel(const uint8_t* __restr
   const uint32_t n16 = (n + kTile - 1) / kTile * kTile;
   constexpr int kHStride = kTile + 2;
   static_assert(8 * kTile * kHStride * sizeof(_Float16) <= sizeof(lds2), "lds2 fits per-wave 16x18 f16 tile");
-  const bool fast_store = !osmos_cuda && (((uintptr_t) xe16 & 15u) == 0u);
+  const bool fast_store = (((uintptr_t) xe16 & 15u) == 0u);
   if (fast_store) __syncthreads();
   _Float16 (*hepi)[kHStride] = (_Float16 (*)[kHStride]) ((uint8_t*) lds2 + wave * kTile * kHStride * sizeof(_Float16));
   bool over = false;
@@ -597,19 +681,19 @@ __global__ __launch_bounds__(256) void gemm_crelu2_kernel(const uint8_t* __restr
       const uint32_t r0 = row0 + (wr * RM + i) * kTile;
       if (r0 >= rows) continue;
       if (fast_store) {
-        const uint32_t t = t_tile + (uint32_t) col;
-        if (t < n) {
 #pragma unroll
-          for (int e = 0; e < 8; e++) {
+        for (int e = 0; e < 8; e++) {
+          const uint32_t ce = (uint32_t) osmos_acc_col(e);
+          const uint32_t t = t_tile + ce;
+          _Float16 hv = (_Float16) 0.0f;
+          if (t < n) {
             const float uv = slabs < (uint32_t) W ? run[i][j][e] + 0.0f : run[i][j][e];
             float val = m5act::clamped_relu2(uv, clamp_scale, inv_clamp);
             over |= !(fabsf(val) <= kF16Max);
             osmos_keep(val);
-            hepi[col][osmos_acc_row(e)] = (_Float16) val;
+            hv = (_Float16) val;
           }
-        } else {
-#pragma unroll
-          for (int e = 0; e < 8; e++) hepi[col][osmos_acc_row(e)] = (_Float16) 0.0f;
+          hepi[ce][osmos_acc_row(e)] = hv;
         }
         osmos_wave_barrier();
         const int tk = lane >> 1, c_off = (lane & 1) * 8;
@@ -661,6 +745,7 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
   const int wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
   bool live[RN];
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t0 = c0 + (wc * RN + j) * kTile;
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
@@ -673,7 +758,7 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
     const uint32_t rem = (slabs - 1u - s) / (uint32_t) W + 1u;
     return rem < (uint32_t) SP ? (int) rem : SP;
   };
-  auto decode_w = [&](const uint8_t* w, uint32_t s0, int step, h8 (*out)[NR]) {
+  auto decode_w = [&](const uint8_t* w, uint32_t s0, int step, h8 (*out)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int idx = threadIdx.x + 256 * c;
@@ -690,7 +775,7 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
         out[c][0] = quant::decode_h<T>(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk);
     }
   };
-  auto put_w = [&](_Float16* buf, int step, h8 (*v)[NR]) {
+  auto put_w = [&](_Float16* buf, int step, h8 (*v)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int idx = threadIdx.x + 256 * c;
@@ -711,7 +796,9 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
       }
     }
   };
+#pragma unroll
   for (int i = 0; i < RM; i++)
+#pragma unroll
     for (int j = 0; j < RN; j++) acc_g[i][j] = f8{}, acc_u[i][j] = f8{};
   int p = 0;
   uint32_t sl = 0;
@@ -731,6 +818,7 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
       const _Float16* lu = lds2[1] + sp * BM * RL;
       const uint64_t g_base = (uint64_t) (k0 / kTile) * kFrag;
       osmos_fb bc[RN];
+#pragma unroll
       for (int j = 0; j < RN; j++) bc[j] = osmos_load_b(xb[j] + g_base);
 #pragma unroll
       for (int g = 0; g < G; g++) {
@@ -738,8 +826,10 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
         osmos_fa ag[RM], au[RM];
         if (g + 1 < G) {
           const uint64_t gn_off = g_base + (uint64_t) (g + 1) * kFrag;
+#pragma unroll
           for (int j = 0; j < RN; j++) bn[j] = osmos_load_b(xb[j] + gn_off);
         }
+#pragma unroll
         for (int i = 0; i < RM; i++) {
           if constexpr (kSwiz) {
             const int lr = (wr * RM + i) * kTile + (threadIdx.x & 15);
@@ -747,16 +837,20 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
             ag[i] = *(const osmos_h16*) (lg + lr * RL + gs * 16);
             au[i] = *(const osmos_h16*) (lu + lr * RL + gs * 16);
           } else {
-            ag[i] = osmos_load_a(lg + (wr * RM + i) * kTile * RL + g * kTile, RL);
-            au[i] = osmos_load_a(lu + (wr * RM + i) * kTile * RL + g * kTile, RL);
+            ag[i] = osmos_load_a_lds(lg + (wr * RM + i) * kTile * RL + g * kTile, RL);
+            au[i] = osmos_load_a_lds(lu + (wr * RM + i) * kTile * RL + g * kTile, RL);
           }
         }
+#pragma unroll
         for (int j = 0; j < RN; j++)
           if (live[j]) {
+#pragma unroll
             for (int i = 0; i < RM; i++) acc_g[i][j] = osmos_mma(ag[i], bc[j], acc_g[i][j]);
+#pragma unroll
             for (int i = 0; i < RM; i++) acc_u[i][j] = osmos_mma(au[i], bc[j], acc_u[i][j]);
           }
         if (g + 1 < G)
+#pragma unroll
           for (int j = 0; j < RN; j++) bc[j] = bn[j];
       }
     }
@@ -765,10 +859,13 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
     const int np = more_p ? p : p + 1;
     const uint32_t nsl = more_p ? next_in_p : (uint32_t) np;
     if (!more_p) {
+#pragma unroll
       for (int i = 0; i < RM; i++)
+#pragma unroll
         for (int j = 0; j < RN; j++) {
           if (p == 0) run_g[i][j] = acc_g[i][j], run_u[i][j] = acc_u[i][j];
           else
+#pragma unroll
             for (int e = 0; e < 8; e++) run_g[i][j][e] += acc_g[i][j][e], run_u[i][j][e] += acc_u[i][j][e];
           acc_g[i][j] = f8{}, acc_u[i][j] = f8{};
         }
@@ -785,9 +882,11 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
   _Float16 (*hepi)[kHStride] = (_Float16 (*)[kHStride]) ((uint8_t*) lds2 + wave * kTile * kHStride * sizeof(_Float16));
   const int lane = threadIdx.x & 31;
   bool over = false;
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t_base = c0 + (wc * RN + j) * kTile;
     if (t_base >= n16) continue;
+#pragma unroll
     for (int i = 0; i < RM; i++) {
       const uint32_t r0 = row0 + (wr * RM + i) * kTile;
       if (r0 >= rows) continue;
@@ -831,7 +930,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void kernel(const uint8_t* __rest
                                                             const _Float16* __restrict__ x16, uint32_t n,
                                                             float* __restrict__ y0, float* __restrict__ y1,
                                                             uint32_t ys0, uint32_t ys1) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<T, S, CT>()];
   const uint32_t row0 = blockIdx.x * kTile;
   if (row0 >= (blockIdx.y ? rows1 : rows0)) return;  // the whole block
   tile<T, S, CT>(blockIdx.y ? w1 : w0, row0, cols, x16, cols, blockIdx.z * kTile * CT, n, blockIdx.y ? y1 : y0,
@@ -848,7 +947,7 @@ struct Parts {
 };
 template <quant::Type T, class S, int CT>
 __global__ __launch_bounds__(kWave* S::kWaves) void batch_kernel(Parts p, uint32_t count, uint32_t cols, uint32_t n) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<T, S, CT>()];
   const uint32_t ti = blockIdx.x;
   uint32_t b = 0;
   while (b + 1 < count && ti >= p.tile_end[b]) b++;
@@ -865,7 +964,7 @@ struct PartsX16 {
 template <quant::Type T, class S, int CT>
 __global__ __launch_bounds__(kWave* S::kWaves) void batch_x16_kernel(PartsX16 px, uint32_t count, uint32_t cols,
                                                                      uint32_t n) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<T, S, CT>()];
   const uint32_t ti = blockIdx.x;
   uint32_t b = 0;
   while (b + 1 < count && ti >= px.p.tile_end[b]) b++;
@@ -881,11 +980,335 @@ __global__ __launch_bounds__(kWave* S::kWaves) void kernel_silu(const uint8_t* _
                                                                  uint32_t cols, const _Float16* __restrict__ x16,
                                                                  uint32_t n, float* __restrict__ y, uint32_t ys,
                                                                  Silu ep) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<T, S, CT>()];
   const uint32_t row0 = blockIdx.x * kTile;
   if (row0 >= rows) return;
   tile<T, S, CT, true>(w, row0, cols, x16, cols, blockIdx.z * kTile * CT, n, y, ys, lds, ep);
 }
+
+#if defined(__CUDACC__)
+__device__ __forceinline__ float mm_ldcg(const float* p) {
+  float v;
+  asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p));
+  return v;
+}
+__device__ __forceinline__ void mm_stcg(float* p, float v) {
+  asm volatile("st.global.cg.f32 [%0], %1;" :: "l"(p), "f"(v));
+}
+
+// Register-direct single-wave Q8_0 m16n8k16 accumulator for CUDA n <= 8: zero LDS, zero ldmatrix, zero wave barriers,
+// half the MMAs (n <= 8), exact same K-order as wave `wave` of tile<kQ8_0, Shape<128, W, 8>, 1> -> 0-ULP bit-exact.
+template <class S>
+__device__ __forceinline__ osmos_f4 tile_wave_q8_n8_cuda(const uint8_t* __restrict__ w, uint32_t row0, uint32_t cols,
+                                                         const _Float16* __restrict__ x16, int wave, int lane) {
+  const int g = lane >> 2, q = lane & 3;
+  const size_t rb = (size_t) (cols >> 5) * 34u;
+  const uint8_t* p0 = w + (size_t) (row0 + g) * rb;
+  const uint8_t* p1 = w + (size_t) (row0 + g + 8) * rb;
+  osmos_f4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint32_t k0 = (uint32_t) wave * 128u; k0 < cols; k0 += (uint32_t) S::kWaves * 128u) {
+    const size_t blk_off = (size_t) (k0 >> 5) * 34u;
+    const uint8_t *b0 = p0 + blk_off, *b1 = p1 + blk_off;
+    const _Float16* xb = x16 + (uint64_t) (k0 / kTile) * kFrag;
+#pragma unroll
+    for (int blk = 0; blk < 4; blk++) {
+      const uint8_t *c0 = b0 + blk * 34, *c1 = b1 + blk * 34;
+      const uint32_t sc0 = osmos_f16_splat(*(const uint16_t*) c0);
+      const uint32_t sc1 = osmos_f16_splat(*(const uint16_t*) c1);
+      const uint32_t r0_lo = (uint32_t) (*(const uint16_t*) (c0 + 2 + 2 * q)) |
+                             ((uint32_t) (*(const uint16_t*) (c0 + 10 + 2 * q)) << 16);
+      const uint32_t r1_lo = (uint32_t) (*(const uint16_t*) (c1 + 2 + 2 * q)) |
+                             ((uint32_t) (*(const uint16_t*) (c1 + 10 + 2 * q)) << 16);
+      const uint32_t r0_hi = (uint32_t) (*(const uint16_t*) (c0 + 18 + 2 * q)) |
+                             ((uint32_t) (*(const uint16_t*) (c0 + 26 + 2 * q)) << 16);
+      const uint32_t r1_hi = (uint32_t) (*(const uint16_t*) (c1 + 18 + 2 * q)) |
+                             ((uint32_t) (*(const uint16_t*) (c1 + 26 + 2 * q)) << 16);
+      osmos_fa a;
+      osmos_q8_dequant4_u32(r0_lo, sc0, a.r[0], a.r[2]);
+      osmos_q8_dequant4_u32(r1_lo, sc1, a.r[1], a.r[3]);
+      acc = osmos_mma_n8(a, osmos_load_b_n8(xb + (uint64_t) (2 * blk) * kFrag), acc);
+      osmos_q8_dequant4_u32(r0_hi, sc0, a.r[0], a.r[2]);
+      osmos_q8_dequant4_u32(r1_hi, sc1, a.r[1], a.r[3]);
+      acc = osmos_mma_n8(a, osmos_load_b_n8(xb + (uint64_t) (2 * blk + 1) * kFrag), acc);
+    }
+  }
+  return acc;
+}
+
+__device__ __forceinline__ uint32_t bf16x2_to_f16x2_cuda(uint32_t b2) {
+  typedef _Float16 h2v __attribute__((ext_vector_type(2)));
+  float f0 = __uint_as_float((b2 & 0xFFFFu) << 16);
+  float f1 = __uint_as_float(b2 & 0xFFFF0000u);
+  osmos_keep(f0);
+  osmos_keep(f1);
+  return __builtin_bit_cast(uint32_t, h2v{(_Float16) f0, (_Float16) f1});
+}
+
+// Register-direct single-wave BF16/BF16R m16n8k16 accumulator for CUDA n <= 8: 64-bit coalesced loads (32 B full
+// sector per 4-lane quad -> 100% DRAM sector efficiency), in-warp quad shuffle, zero LDS/ldmatrix/barriers (0-ULP).
+template <quant::Type T, class S>
+__device__ __forceinline__ osmos_f4 tile_wave_bf16_n8_cuda(const uint8_t* __restrict__ w, uint32_t row0, uint32_t cols,
+                                                           const _Float16* __restrict__ x16, int wave, int lane) {
+  constexpr int SL = S::kSlab, G = SL / kTile;
+  static_assert((T == quant::kBF16 || T == quant::kBF16R) && (G == 4 || G == 8), "BF16/BF16R 64/128 slab");
+  const int gr = lane >> 2, q = lane & 3, base = lane & ~3;
+  const int src_lo = base + (q >> 1), src_hi = src_lo + 2;
+  const uint32_t r0 = row0 + (uint32_t) gr, r1 = r0 + 8u;
+  const uint32_t cpr = cols >> 3;
+  const uint8_t* p0 = w + (size_t) r0 * cols * 2u;
+  const uint8_t* p1 = w + (size_t) r1 * cols * 2u;
+  const uint32_t rot0 = (T == quant::kBF16R) ? ((r0 & 15u) << 4) : 0u;
+  const uint32_t rot1 = (T == quant::kBF16R) ? ((r1 & 15u) << 4) : 0u;
+  osmos_f4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint32_t k0 = (uint32_t) wave * (uint32_t) SL; k0 < cols; k0 += (uint32_t) S::kWaves * (uint32_t) SL) {
+    const uint8_t *b0, *b1;
+    if constexpr (T == quant::kBF16R) {
+      const uint32_t c = k0 >> 3;
+      b0 = p0 + (size_t) ((c + rot0) & (cpr - 1u)) * 16u + (size_t) q * 8u;
+      b1 = p1 + (size_t) ((c + rot1) & (cpr - 1u)) * 16u + (size_t) q * 8u;
+    } else {
+      b0 = p0 + (size_t) k0 * 2u + (size_t) q * 8u;
+      b1 = p1 + (size_t) k0 * 2u + (size_t) q * 8u;
+    }
+    const _Float16* xb = x16 + (uint64_t) (k0 / kTile) * kFrag;
+#pragma unroll
+    for (int g0 = 0; g0 < G; g0 += 4) {
+      uint2 v0[4], v1[4];
+#pragma unroll
+      for (int u = 0; u < 4; u++) {
+        const size_t off = (size_t) (g0 + u) * 32u;
+        v0[u] = *(const uint2*) (b0 + off);
+        v1[u] = *(const uint2*) (b1 + off);
+      }
+#pragma unroll
+      for (int u = 0; u < 4; u++) {
+        const uint32_t f0x = bf16x2_to_f16x2_cuda(v0[u].x);
+        const uint32_t f0y = bf16x2_to_f16x2_cuda(v0[u].y);
+        const uint32_t f1x = bf16x2_to_f16x2_cuda(v1[u].x);
+        const uint32_t f1y = bf16x2_to_f16x2_cuda(v1[u].y);
+        const uint32_t a0l0 = __shfl_sync(0xffffffffu, f0x, src_lo);
+        const uint32_t a0l1 = __shfl_sync(0xffffffffu, f0y, src_lo);
+        const uint32_t a0h0 = __shfl_sync(0xffffffffu, f0x, src_hi);
+        const uint32_t a0h1 = __shfl_sync(0xffffffffu, f0y, src_hi);
+        const uint32_t a1l0 = __shfl_sync(0xffffffffu, f1x, src_lo);
+        const uint32_t a1l1 = __shfl_sync(0xffffffffu, f1y, src_lo);
+        const uint32_t a1h0 = __shfl_sync(0xffffffffu, f1x, src_hi);
+        const uint32_t a1h1 = __shfl_sync(0xffffffffu, f1y, src_hi);
+        osmos_fa a;
+        a.r[0] = (q & 1) ? a0l1 : a0l0;
+        a.r[1] = (q & 1) ? a1l1 : a1l0;
+        a.r[2] = (q & 1) ? a0h1 : a0h0;
+        a.r[3] = (q & 1) ? a1h1 : a1h0;
+        acc = osmos_mma_n8(a, osmos_load_b_n8(xb + (uint64_t) (g0 + u) * kFrag), acc);
+      }
+    }
+  }
+  return acc;
+}
+
+// Single-wave slab accumulator for CUDA n <= 8 (half-MMA: 4 floats/lane instead of 8 -> 2x fewer MMAs & B loads, 0-ULP).
+template <quant::Type T, class S>
+__device__ __forceinline__ osmos_f4 tile_wave_acc_n8_cuda(const uint8_t* __restrict__ w, uint32_t row0, uint32_t cols,
+                                                          const _Float16* __restrict__ x16, int wave, int lane,
+                                                          _Float16* __restrict__ slds) {
+  if constexpr (T == quant::kQ8_0 && S::kSlab == 128)
+    return tile_wave_q8_n8_cuda<S>(w, row0, cols, x16, wave, lane);
+  if constexpr ((T == quant::kBF16 || T == quant::kBF16R) && (S::kSlab == 64 || S::kSlab == 128))
+    return tile_wave_bf16_n8_cuda<T, S>(w, row0, cols, x16, wave, lane);
+  constexpr int SL = S::kSlab, G = SL / kTile;
+  osmos_f4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+  if constexpr (SL == 128 && T != quant::kFP8_128) {
+    constexpr int kSub = 64, kSubRowLds = kSub + kPad, kSubCpr = kSub / quant::kChunk;
+    for (uint32_t k0 = (uint32_t) wave * SL; k0 < cols; k0 += S::kWaves * SL) {
+#pragma unroll 1
+      for (int sub = 0; sub < SL; sub += kSub) {
+        const uint32_t ks = k0 + (uint32_t) sub;
+        if constexpr (kRuns<T>) {
+          const int r = lane >> 1, c = (lane & 1) * 4;
+          int kk;
+          h8 hv[4];
+          quant::decode_hn<T, 4>(quant::at<T>(w, row0 + r, cols, ks / quant::kChunk + c, &kk), kk, hv);
+#pragma unroll
+          for (int u = 0; u < 4; u++) *(h8*) (slds + r * kSubRowLds + (c + u) * quant::kChunk) = hv[u];
+        } else {
+#pragma unroll
+          for (int i = 0; i < 4; i++) {
+            const int d = lane + kWave * i, r = d / kSubCpr, c = d % kSubCpr;
+            int kk;
+            const h8 hv = quant::decode_h<T>(quant::at<T>(w, row0 + r, cols, ks / quant::kChunk + c, &kk), kk);
+            *(h8*) (slds + r * kSubRowLds + c * quant::kChunk) = hv;
+          }
+        }
+        osmos_wave_barrier();
+#pragma unroll
+        for (int g = 0; g < 4; g++) {
+          const osmos_fa ag = osmos_load_a_lds(slds + g * kTile, kSubRowLds);
+          const osmos_fb4 bg = osmos_load_b_n8(x16 + (uint64_t) (ks / kTile + g) * kFrag);
+          acc = osmos_mma_n8(ag, bg, acc);
+        }
+        osmos_wave_barrier();
+      }
+    }
+  } else {
+    constexpr int CPR = SL / quant::kChunk, NR = run_chunks<T, CPR, S::kLane>();
+    for (uint32_t k0 = (uint32_t) wave * SL; k0 < cols; k0 += S::kWaves * SL) {
+      if constexpr (T == quant::kFP8_128 && SL == 128) {
+        quant::fp8_128_slab_to_lds(w, row0, cols, k0, lane, slds, S::kRowLds);
+      } else if constexpr (NR > 1) {
+        constexpr int RU = S::kUnroll > NR ? S::kUnroll / NR : 1;
+#pragma unroll 1
+        for (int i0 = 0; i0 < S::kLane / NR; i0 += RU) {
+#pragma unroll
+          for (int i = i0; i < i0 + RU; i++) {
+            const int d = lane + kWave * i, r = d / (CPR / NR), c = (d % (CPR / NR)) * NR;
+            int kk;
+            h8 hv[NR];
+            quant::decode_hn<T, NR>(quant::at<T>(w, row0 + r, cols, k0 / quant::kChunk + c, &kk), kk, hv);
+            for (int u = 0; u < NR; u++) *(h8*) (slds + r * S::kRowLds + (c + u) * quant::kChunk) = hv[u];
+          }
+        }
+      } else {
+#pragma unroll 1
+        for (int i0 = 0; i0 < S::kLane; i0 += S::kUnroll) {
+#pragma unroll
+          for (int i = i0; i < i0 + S::kUnroll; i++) {
+            const int d = lane + kWave * i, r = d / CPR, c = d % CPR;
+            int kk;
+            const h8 hv = quant::decode_h<T>(quant::at<T>(w, row0 + r, cols, k0 / quant::kChunk + c, &kk), kk);
+            *(h8*) (slds + r * S::kRowLds + c * quant::kChunk) = hv;
+          }
+        }
+      }
+      osmos_wave_barrier();
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        const osmos_fa ag = osmos_load_a_lds(slds + g * kTile, S::kRowLds);
+        const osmos_fb4 bg = osmos_load_b_n8(x16 + (uint64_t) (k0 / kTile + g) * kFrag);
+        acc = osmos_mma_n8(ag, bg, acc);
+      }
+      osmos_wave_barrier();
+    }
+  }
+  return acc;
+}
+
+template <quant::Type T, class S, bool E>
+__device__ __forceinline__ void tile_split_run_n8(const uint8_t* __restrict__ w, uint32_t row0, uint32_t cols,
+                                                  const _Float16* __restrict__ x16, uint32_t n, float* __restrict__ y,
+                                                  uint32_t ys, Silu ep, float* __restrict__ part,
+                                                  uint32_t* __restrict__ done, uint32_t slot_ti) {
+  constexpr bool kNoLds = (T == quant::kQ8_0 && S::kSlab == 128) ||
+                          ((T == quant::kBF16 || T == quant::kBF16R) && (S::kSlab == 64 || S::kSlab == 128));
+  const int lane = threadIdx.x, wave = (int) blockIdx.y;
+  osmos_f4 acc;
+  if constexpr (kNoLds) {
+    acc = tile_wave_acc_n8_cuda<T, S>(w, row0, cols, x16, wave, lane, nullptr);
+  } else {
+    constexpr int kSub = tile_sub_slab<T, S, 1>();
+    __shared__ __attribute__((aligned(32))) _Float16 slds[kTile * (kSub + kPad)];
+    acc = tile_wave_acc_n8_cuda<T, S>(w, row0, cols, x16, wave, lane, slds);
+  }
+  float* dst = part + ((size_t) slot_ti * S::kWaves + (size_t) wave) * (4u * kWave);
+#pragma unroll
+  for (int j = 0; j < 4; j++) mm_stcg(dst + j * kWave + lane, acc[j]);
+  __threadfence();
+  uint32_t prev = 0;
+  if (lane == 0) prev = atomicAdd(&done[slot_ti], 1u);
+  prev = (uint32_t) __shfl_sync(0xffffffffu, (int) prev, 0);
+  if (prev != (uint32_t) (S::kWaves - 1)) return;
+  __threadfence();
+  const float* base = part + (size_t) slot_ti * S::kWaves * (4u * kWave);
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const uint32_t t = osmos_acc_col(j);
+    if (t < n || (E && ep.plain)) {
+      float s = mm_ldcg(base + j * kWave + lane);
+#pragma unroll
+      for (int v = 1; v < S::kWaves; v++) s += mm_ldcg(base + (v * 4 + j) * kWave + lane);
+      if constexpr (E) {
+        if (t < n) {
+          if (!ep.plain) {
+            const float u = s * ep.scale;
+            s = silu(u);
+          }
+          x16_put(ep.x16, t, row0 + osmos_acc_row(j), ep.cols, s, ep.overflow);
+        } else if (ep.plain) {
+          ep.x16[x16_at(t, row0 + osmos_acc_row(j), ep.cols)] = (_Float16) 0.0f;
+        }
+      }
+      if (y && t < n) y[(uint64_t) t * ys + row0 + osmos_acc_row(j)] = s;
+    }
+  }
+  if constexpr (E) {
+    if (ep.plain) {
+      // Zero padded token columns 8..15 matching tile<..., true> plain epilogue
+#pragma unroll
+      for (int j = 4; j < 8; j++)
+        ep.x16[x16_at(osmos_acc_col(j), row0 + osmos_acc_row(j), ep.cols)] = (_Float16) 0.0f;
+    }
+  }
+  __syncwarp();
+  if (lane == 0) atomicExch(&done[slot_ti], 0u);
+}
+
+// Split-wave small-row matmul on CUDA n <= 8: launches (row_tiles, S::kWaves, n_mats) 1-wave CTAs with register-direct
+// Q8_0 (0 LDS) + half-MMA + L2 last-CTA reduction (0-ULP bit-identical to kernel / kernel_silu).
+template <quant::Type T, class S>
+__global__ __launch_bounds__(kWave) void kernel_split(const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
+                                                      uint32_t rows0, uint32_t rows1, uint32_t cols,
+                                                      const _Float16* __restrict__ x16, uint32_t n,
+                                                      float* __restrict__ y0, float* __restrict__ y1, uint32_t ys0,
+                                                      uint32_t ys1, float* __restrict__ part,
+                                                      uint32_t* __restrict__ done) {
+  const uint32_t row0 = blockIdx.x * kTile;
+  const bool second = blockIdx.z != 0;
+  if (row0 >= (second ? rows1 : rows0)) return;
+  const uint32_t slot_ti = blockIdx.z * gridDim.x + blockIdx.x;
+  tile_split_run_n8<T, S, false>(second ? w1 : w0, row0, cols, x16, n, second ? y1 : y0, second ? ys1 : ys0, Silu{},
+                                 part, done, slot_ti);
+}
+
+template <quant::Type T, class S>
+__global__ __launch_bounds__(kWave) void kernel_silu_split(const uint8_t* __restrict__ w, uint32_t rows, uint32_t cols,
+                                                           const _Float16* __restrict__ x16, uint32_t n,
+                                                           float* __restrict__ y, uint32_t ys, Silu ep,
+                                                           float* __restrict__ part, uint32_t* __restrict__ done) {
+  const uint32_t row0 = blockIdx.x * kTile;
+  if (row0 >= rows) return;
+  tile_split_run_n8<T, S, true>(w, row0, cols, x16, n, y, ys, ep, part, done, blockIdx.x);
+}
+
+// Register-direct multi-wave n <= 8 kernel for Q8_0 / BF16 / BF16R: zero weight LDS, zero ldmatrix, half the MMAs,
+// 4 KB reduction SMEM (vs 19.5 KB in tile<..., 1>), 0-ULP bit-identical to kernel<T, S, 1>.
+template <quant::Type T, class S>
+__global__ __launch_bounds__(kWave* S::kWaves) void kernel_n8(const uint8_t* __restrict__ w0,
+                                                              const uint8_t* __restrict__ w1, uint32_t rows0,
+                                                              uint32_t rows1, uint32_t cols,
+                                                              const _Float16* __restrict__ x16, uint32_t n,
+                                                              float* __restrict__ y0, float* __restrict__ y1,
+                                                              uint32_t ys0, uint32_t ys1) {
+  __shared__ float part[S::kWaves * 4 * kWave];
+  const uint32_t row0 = blockIdx.x * kTile;
+  const bool second = blockIdx.y != 0;
+  if (row0 >= (second ? rows1 : rows0)) return;
+  const int wave = threadIdx.x / kWave, lane = threadIdx.x & 31;
+  const osmos_f4 acc = tile_wave_acc_n8_cuda<T, S>(second ? w1 : w0, row0, cols, x16, wave, lane, nullptr);
+#pragma unroll
+  for (int j = 0; j < 4; j++) part[(wave * 4 + j) * kWave + lane] = acc[j];
+  __syncthreads();
+  float* y = second ? y1 : y0;
+  const uint32_t ys = second ? ys1 : ys0;
+  for (int j = wave; j < 4; j += S::kWaves) {
+    const uint32_t t = osmos_acc_col(j);
+    if (t < n) {
+      float s = part[j * kWave + lane];
+#pragma unroll
+      for (int v = 1; v < S::kWaves; v++) s += part[(v * 4 + j) * kWave + lane];
+      y[(uint64_t) t * ys + row0 + osmos_acc_row(j)] = s;
+    }
+  }
+}
+#endif
 
 // the hyper-connection mixer's up with q4x_hc_gated_mean's mean as its epilogue: up's rows hc streams of dim, a
 // block one 16-row tile of each stream in turn (tile's own sums, the same bits as mm_run's), each wave keeping its rows'
@@ -902,7 +1325,7 @@ template <quant::Type T, class S, int CT>
 __global__ __launch_bounds__(kWave* S::kWaves) void kernel_gated_mean(const uint8_t* __restrict__ w, uint32_t cols,
                                                                       const _Float16* __restrict__ x16, uint32_t n,
                                                                       GatedMean gm) {
-  __shared__ __attribute__((aligned(32))) _Float16 lds[S::kLdsHalves];
+  __shared__ __attribute__((aligned(32))) _Float16 lds[tile_lds_halves<T, S, CT>()];
   const uint32_t d0 = blockIdx.x * kTile, c0 = blockIdx.z * kTile * CT;
 
   float sum[CT][8] = {};
@@ -925,6 +1348,79 @@ __global__ __launch_bounds__(kWave* S::kWaves) void kernel_gated_mean(const uint
     }
 }
 
+#if defined(__CUDACC__)
+// Register-direct multi-wave n <= 8 gated-mean kernel for Q8_0 / BF16 / BF16R: zero weight LDS, half the MMAs,
+// 2-4 KB reduction SMEM, wave-spread sigmoid accumulation in exact stream order -> 0-ULP bit-exact.
+template <quant::Type T, class S>
+__global__ __launch_bounds__(kWave* S::kWaves) void kernel_gated_mean_n8(const uint8_t* __restrict__ w, uint32_t cols,
+                                                                         const _Float16* __restrict__ x16, uint32_t n,
+                                                                         GatedMean gm) {
+  __shared__ float part[S::kWaves * 4 * kWave];
+  const uint32_t d0 = blockIdx.x * kTile;
+  const int wave = threadIdx.x / kWave, lane = threadIdx.x & 31;
+  if constexpr (S::kWaves >= 4) {
+    const uint32_t t = wave < 4 ? (uint32_t) osmos_acc_col(wave) : n;
+    const uint32_t d = wave < 4 ? d0 + (uint32_t) osmos_acc_row(wave) : 0u;
+    float sum = 0.0f;
+    for (uint32_t s = 0; s < gm.hc; s++) {
+      const osmos_f4 acc = tile_wave_acc_n8_cuda<T, S>(w, s * gm.dim + d0, cols, x16, wave, lane, nullptr);
+#pragma unroll
+      for (int j = 0; j < 4; j++) part[(wave * 4 + j) * kWave + lane] = acc[j];
+      __syncthreads();
+      if (wave < 4 && t < n) {
+        float g = part[wave * kWave + lane];
+#pragma unroll
+        for (int v = 1; v < S::kWaves; v++) g += part[(v * 4 + wave) * kWave + lane];
+        sum += gm.xn[((uint64_t) t * gm.hc + s) * gm.dim + d] * sigmoid(g);
+      }
+      __syncthreads();
+    }
+    if (wave < 4 && t < n) {
+      const float v = sum / (float) gm.hc;
+      gm.out[(uint64_t) t * gm.dim + d] = v;
+      if (gm.x16) x16_put(gm.x16, gm.row0 + t, d, gm.dim, v, gm.overflow);
+    }
+  } else {
+    float sum0 = 0.0f, sum1 = 0.0f, sum2 = 0.0f, sum3 = 0.0f;
+    for (uint32_t s = 0; s < gm.hc; s++) {
+      const osmos_f4 acc = tile_wave_acc_n8_cuda<T, S>(w, s * gm.dim + d0, cols, x16, wave, lane, nullptr);
+#pragma unroll
+      for (int j = 0; j < 4; j++) part[(wave * 4 + j) * kWave + lane] = acc[j];
+      __syncthreads();
+      if (wave == 0) {
+        auto acc_j = [&](int j, float& sj) __attribute__((always_inline)) {
+          const uint32_t t = osmos_acc_col(j);
+          if (t < n) {
+            float g = part[j * kWave + lane];
+#pragma unroll
+            for (int v = 1; v < S::kWaves; v++) g += part[(v * 4 + j) * kWave + lane];
+            sj += gm.xn[((uint64_t) t * gm.hc + s) * gm.dim + d0 + osmos_acc_row(j)] * sigmoid(g);
+          }
+        };
+        acc_j(0, sum0);
+        acc_j(1, sum1);
+        acc_j(2, sum2);
+        acc_j(3, sum3);
+      }
+      __syncthreads();
+    }
+    if (wave == 0) {
+      auto put_j = [&](int j, float sj) __attribute__((always_inline)) {
+        const uint32_t t = osmos_acc_col(j), d = d0 + osmos_acc_row(j);
+        if (t >= n) return;
+        const float v = sj / (float) gm.hc;
+        gm.out[(uint64_t) t * gm.dim + d] = v;
+        if (gm.x16) x16_put(gm.x16, gm.row0 + t, d, gm.dim, v, gm.overflow);
+      };
+      put_j(0, sum0);
+      put_j(1, sum1);
+      put_j(2, sum2);
+      put_j(3, sum3);
+    }
+  }
+}
+#endif
+
 // prompt-sized GEMM for the hyper-connection mixer's up + gated mean: gemm_body's exact partition schedule per
 // stream, accumulating sum += xn * sigmoid(up) in stream order without materializing up's F32 output (0-ULP identical
 // to mm_run + q4x_hc_gated_mean). Hoisting all 8 gm.xn loads ahead of the sigmoid loop overlaps DRAM fetches with ALU.
@@ -944,6 +1440,7 @@ __global__ __launch_bounds__(256) void gemm_gated_mean_kernel(const uint8_t* __r
   const int wave = threadIdx.x / kWave, wr = wave / WC, wc = wave % WC;
   const _Float16* xb[RN];
   bool live[RN];
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t0 = c0 + (wc * RN + j) * kTile;
     live[j] = t0 < n, xb[j] = x16 + x16_at(t0 < n ? t0 : c0, 0, cols);
@@ -965,9 +1462,11 @@ __global__ __launch_bounds__(256) void gemm_gated_mean_kernel(const uint8_t* __r
     f8 run[RM][RN];
     gemm_body<T, S, RM, RN, WR, WC, true, true>(w, s * gm.dim + d0, (s + 1) * gm.dim, cols, xb, live, wr, smem.lds2, run);
     __syncthreads();  // all waves done reading smem.lds2 in gemm_body
+#pragma unroll
     for (int j = 0; j < RN; j++) {
       const uint32_t t_tile = c0 + (wc * RN + j) * kTile;
       if (t_tile >= n) continue;
+#pragma unroll
       for (int i = 0; i < RM; i++) {
         const uint32_t d_base = d0 + (wr * RM + i) * kTile;
         if (d_base >= gm.dim) continue;
@@ -997,9 +1496,11 @@ __global__ __launch_bounds__(256) void gemm_gated_mean_kernel(const uint8_t* __r
     if (s + 1 < gm.hc) __syncthreads();  // smem free for the next stream's gemm_body
   }
   bool over = false;
+#pragma unroll
   for (int j = 0; j < RN; j++) {
     const uint32_t t_tile = c0 + (wc * RN + j) * kTile;
     if (t_tile >= n) continue;
+#pragma unroll
     for (int i = 0; i < RM; i++) {
       const uint32_t d_base = d0 + (wr * RM + i) * kTile;
       if (d_base >= gm.dim) continue;

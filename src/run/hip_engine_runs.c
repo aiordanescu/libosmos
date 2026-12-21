@@ -1,10 +1,12 @@
 /* the families' shared engine glue (engine_impl.h): a batch's runs, the GPU's room, picks files */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <hip/hip_runtime_api.h>
 
 #include "engine_impl.h"
+#include "osmos/gpu/w4a4.h"
 
 bool osmos_runs_consecutive(OsmosSeq *const *seqs, uint32_t n, char err[OSMOS_ERR])
 {
@@ -64,4 +66,37 @@ uint64_t *osmos_read_picks(const char *path, size_t n, char err[OSMOS_ERR])
   if (!ok)
     return free(p), osmos_fail(err, "the picks file could not be read, or is not this model's"), NULL;
   return p;
+}
+
+void osmos_gguf_bytes(const Gguf *g, const Gguf *extra, uint64_t *raw_out, uint64_t *int4_out)
+{
+  uint64_t raw = 0, w4 = 0;
+  const Gguf *gs[2] = {g, extra};
+  for (int k = 0; k < 2; k++)
+  {
+    const Gguf *x = gs[k];
+    if (!x)
+      continue;
+    for (int i = 0; i < x->n_files; i++)
+      raw += x->sizes[i];
+    for (size_t i = 0; i < x->n_tensors; i++)
+    {
+      const GgufTensor *t = &x->tensors[i];
+      uint64_t tb = t->bytes;
+      if (k == 0 && t->n_dims >= 2 && (t->dims[0] % W4A4_GROUP) == 0 && (t->dims[1] % W4A4_TILE_ROWS) == 0 &&
+          strcmp(t->name, "token_embd.weight") != 0 && strcmp(t->name, "output.weight") != 0 &&
+          w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+      {
+        const uint64_t v = gguf_values(t);
+        const uint64_t packed = (v / ((uint64_t)W4A4_TILE_ROWS * W4A4_GROUP)) * W4A4_SUBTILE_BYTES;
+        if (packed)
+          tb = packed;
+      }
+      w4 += tb;
+    }
+  }
+  if (raw_out)
+    *raw_out = raw;
+  if (int4_out)
+    *int4_out = w4;
 }

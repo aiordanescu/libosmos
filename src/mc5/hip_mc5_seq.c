@@ -80,6 +80,8 @@ bool mc5_seq_rollback(Mc5Seq *s, uint32_t n)
 {
   if (!s || s->broken || n > mc5_seq_reach(s))
     return false;
+  if (!n)
+    return true;
   if (!drain_if_busy(s->f))
     return s->broken = true, false;
   s->pos -= (int32_t)n, s->back -= n;
@@ -147,7 +149,7 @@ bool mc5_seq_save_to(const Mc5Seq *s, StateSink sink, void *ctx, char err[OSMOS_
     return osmos_fail(err, "a sequence after a failed step: load it, or make another");
   Header h = {STATE_MAGIC, STATE_VERSION, mc5_identity(s->f), s->pos, 0};
   StatePart p[2 * MC5_MAX_LAYERS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx, (void *)s->f->st);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx, (void *)s->f->st, s->f->ledger);
   if (!why)
     ((Mc5Forward *)s->f)->st_busy = false;
   return !why || osmos_fail(err, "%s", why);
@@ -183,7 +185,7 @@ bool mc5_seq_load_from(Mc5Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
     return (void)mc5_seq_reset(s, NULL), false;
   const int m = parts(s, h.pos, p); /* (the pages now reserved: their addresses the parts') */
-  const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx, (void *)s->f->st);
+  const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx, (void *)s->f->st, s->f->ledger);
   if (why)
     return refuse(s, err, why);
   s->f->st_busy = false;

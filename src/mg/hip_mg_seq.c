@@ -89,6 +89,8 @@ bool mg_seq_rollback(MgSeq *s, uint32_t n)
 {
   if (!s || s->broken || n > mg_seq_reach(s))
     return false;
+  if (!n)
+    return true;
   if (!mg_drain_if_busy(s->f))
     return s->broken = true, false;
   s->pos -= (int32_t)n, s->back -= n;

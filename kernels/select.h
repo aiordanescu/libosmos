@@ -173,14 +173,17 @@ inline bool chunked(uint32_t n_tok, uint32_t items, uint32_t k) {
 }
 
 // candidate i's slot in a token's chunk scratch, from its chunks' offsets (off[m]: the candidates before chunk m)
-__device__ inline uint32_t chunk_slot(const uint32_t* off, uint32_t stride_k, uint32_t i) {
-  uint32_t lo = 0, hi = kChunks;  // the chunk m with off[m] <= i < off[m + 1]
+__device__ inline uint32_t chunk_slot(const uint32_t* off, uint32_t stride_k, uint32_t n_chunks, uint32_t i) {
+  uint32_t lo = 0, hi = n_chunks;  // the chunk m with off[m] <= i < off[m + 1]
   while (hi - lo > 1) {
     const uint32_t mid = (lo + hi) / 2;
     if (off[mid] <= i) lo = mid;
     else hi = mid;
   }
   return lo * stride_k + (i - off[lo]);
+}
+__device__ inline uint32_t chunk_slot(const uint32_t* off, uint32_t stride_k, uint32_t i) {
+  return chunk_slot(off, stride_k, kChunks, i);
 }
 
 }  // namespace sel

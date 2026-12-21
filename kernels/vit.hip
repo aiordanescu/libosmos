@@ -100,8 +100,9 @@ __global__ void layernorm_kernel(const float* __restrict__ x, uint32_t n, uint32
       const float d = xv[k] - mean;
       v += d * d;
     }
-    const float rstd = 1.0f / sqrtf(block_sum<kThreads>(v, lds) / (float) dim + eps);
-    bool bad = false;
+    const float var = block_sum<kThreads>(v, lds) / (float) dim + eps;
+    const float rstd = 1.0f / sqrtf(var);
+    bool bad = !isfinite(mean) || !isfinite(var) || !isfinite(rstd);
     for (uint32_t k = 0, c = threadIdx.x; c < dim; c += kThreads, k++) {
       const float o = (xv[k] - mean) * rstd * w[c] + b[c];
       if (y) y[(uint64_t) t * dim + c] = o;
@@ -110,7 +111,7 @@ __global__ void layernorm_kernel(const float* __restrict__ x, uint32_t n, uint32
         x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) o;
       }
     }
-    if (bad) atomicOr(overflow, 1);
+    if (bad && overflow) atomicOr(overflow, 1);
     return;
   }
   float s = 0.0f;
@@ -121,8 +122,9 @@ __global__ void layernorm_kernel(const float* __restrict__ x, uint32_t n, uint32
     const float d = xr[c] - mean;
     v += d * d;
   }
-  const float rstd = 1.0f / sqrtf(block_sum<kThreads>(v, lds) / (float) dim + eps);
-  bool bad = false;
+  const float var = block_sum<kThreads>(v, lds) / (float) dim + eps;
+  const float rstd = 1.0f / sqrtf(var);
+  bool bad = !isfinite(mean) || !isfinite(var) || !isfinite(rstd);
   for (uint32_t c = threadIdx.x; c < dim; c += kThreads) {
     const float o = (xr[c] - mean) * rstd * w[c] + b[c];
     if (y) y[(uint64_t) t * dim + c] = o;
@@ -131,7 +133,7 @@ __global__ void layernorm_kernel(const float* __restrict__ x, uint32_t n, uint32
       x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) o;
     }
   }
-  if (bad) atomicOr(overflow, 1);
+  if (bad && overflow) atomicOr(overflow, 1);
 }
 
 // ---- RMSNorm (Pixtral pre_ln, ln1, ln2, post_ln): exact analog of layernorm_kernel ----
@@ -153,8 +155,9 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x, uint32_t n, uint32_t
       xv[k] = val;
       v = fmaf(val, val, v);
     }
-    const float rstd = rsqrtf(block_sum<kThreads>(v, lds) / (float) dim + eps);
-    bool bad = false;
+    const float ms = block_sum<kThreads>(v, lds) / (float) dim + eps;
+    const float rstd = rsqrtf(ms);
+    bool bad = !isfinite(ms) || !isfinite(rstd);
     for (uint32_t k = 0, c = threadIdx.x; c < dim; c += kThreads, k++) {
       const float o = xv[k] * rstd * w[c];
       if (y) y[(uint64_t) t * dim + c] = o;
@@ -163,13 +166,14 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x, uint32_t n, uint32_t
         x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) o;
       }
     }
-    if (bad) atomicOr(overflow, 1);
+    if (bad && overflow) atomicOr(overflow, 1);
     return;
   }
   float v = 0.0f;
   for (uint32_t c = threadIdx.x; c < dim; c += kThreads) v = fmaf(xr[c], xr[c], v);
-  const float rstd = rsqrtf(block_sum<kThreads>(v, lds) / (float) dim + eps);
-  bool bad = false;
+  const float ms = block_sum<kThreads>(v, lds) / (float) dim + eps;
+  const float rstd = rsqrtf(ms);
+  bool bad = !isfinite(ms) || !isfinite(rstd);
   for (uint32_t c = threadIdx.x; c < dim; c += kThreads) {
     const float o = xr[c] * rstd * w[c];
     if (y) y[(uint64_t) t * dim + c] = o;
@@ -178,7 +182,7 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x, uint32_t n, uint32_t
       x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) o;
     }
   }
-  if (bad) atomicOr(overflow, 1);
+  if (bad && overflow) atomicOr(overflow, 1);
 }
 
 // ---- the MLP's bias and GELU, vectorized 8 columns/thread into contiguous 16-byte fragment-row stores ----
@@ -243,38 +247,149 @@ __global__ void bias_act_vec_kernel(const float* __restrict__ y, uint32_t n, uin
   if (x16_lo) *(uint4*) (x16_lo + off) = *(const uint4*) lo;
 }
 
-// ---- Pixtral SwiGLU (silu(g) * u) -> dual-part tiled f16 ----
-__global__ void swiglu_vec_kernel(const float* __restrict__ g, const float* __restrict__ u, uint32_t n, uint32_t cols,
-                                  _Float16* __restrict__ x16, _Float16* __restrict__ x16_lo, uint32_t xts,
-                                  int32_t* overflow) {
-  const uint32_t c = (blockIdx.x * kThreads + threadIdx.x) * kActVec;
-  const uint32_t t = blockIdx.y;
-  if (c >= xts) return;
-  float v[kActVec] = {};
-  if (t < n && c < cols) {
-    const float* gr = g + (uint64_t) t * cols;
-    const float* ur = u + (uint64_t) t * cols;
+// ---- Pixtral SwiGLU (silu(g) * u) -> dual-part tiled f16 with optional per-token exact power-of-two scaling ----
+// 1 block of 256 threads per row t: register-cached 1-pass for xts <= 6144 (3 stripes x 8 cols), 2-pass fallback wider.
+// exact IEEE-754 power-of-two scale (1.0f when row_max <= kF16Max, else 2^k mapping row_max into [16384, 32768))
+// keeps 0-ULP on every in-range token and full ~22-bit dual-f16 precision past kF16Max.
+constexpr uint32_t kSwigluStripes = 3;
+constexpr uint32_t kSwigluStride = kThreads * kActVec;
+
+__device__ inline void swiglu_load8(const float* gr, const float* ur, uint32_t c, uint32_t cols, bool aligned,
+                                    float out[kActVec]) {
+  if (aligned && c + kActVec <= cols) {
+    const float4* gp = (const float4*) (gr + c);
+    const float4* up = (const float4*) (ur + c);
+    const float4 g0 = gp[0], g1 = gp[1], u0 = up[0], u1 = up[1];
+    out[0] = silu(g0.x) * u0.x, out[1] = silu(g0.y) * u0.y, out[2] = silu(g0.z) * u0.z, out[3] = silu(g0.w) * u0.w;
+    out[4] = silu(g1.x) * u1.x, out[5] = silu(g1.y) * u1.y, out[6] = silu(g1.z) * u1.z, out[7] = silu(g1.w) * u1.w;
+  } else {
 #pragma unroll
     for (uint32_t e = 0; e < kActVec; e++)
-      if (c + e < cols) v[e] = silu(gr[c + e]) * ur[c + e];
+      out[e] = c + e < cols ? silu(gr[c + e]) * ur[c + e] : 0.0f;
   }
+}
+
+__device__ inline bool swiglu_store8(const float v[kActVec], float inv_s, uint32_t t, uint32_t c, uint32_t xts,
+                                     _Float16* x16, _Float16* x16_lo) {
   __attribute__((aligned(16))) _Float16 hi[kActVec], lo[kActVec];
   bool bad = false;
 #pragma unroll
   for (uint32_t e = 0; e < kActVec; e++) {
-    bad |= !(fabsf(v[e]) <= mm::kF16Max);
-    const _Float16 h = (_Float16) v[e];
+    float vs = v[e] * inv_s;
+    osmos_keep(vs);  // keep F32 product before f16 cast: no v_fma_mixlo_f16 (0-ULP with unscaled & CUDA)
+    bad |= !(fabsf(vs) <= mm::kF16Max);
+    const _Float16 h = (_Float16) vs;
     hi[e] = h;
-    if (x16_lo) lo[e] = (_Float16) (v[e] - (float) h);
+    if (x16_lo) lo[e] = (_Float16) (vs - (float) h);
   }
-  if (bad) atomicOr(overflow, 1);
   const uint64_t off = mm::x16_at(t, c, xts);
   *(uint4*) (x16 + off) = *(const uint4*) hi;
   if (x16_lo) *(uint4*) (x16_lo + off) = *(const uint4*) lo;
+  return bad;
+}
+
+__device__ inline void swiglu_pow2_scale(float rmax, float* s_out, float* inv_out) {
+  if (rmax > mm::kF16Max) {
+    // IEEE-754 binary32: finite rmax > 65504.0f has biased exponent e in [142, 254]; k = e - 141 in [1, 113]
+    // maps rmax * 2^-k into [2^14, 2^15) = [16384, 32768) < kF16Max with both 2^k and 2^-k exact normal F32.
+    const int k = (int) ((__float_as_uint(rmax) >> 23) & 0xffu) - 141;
+    *s_out = __uint_as_float((uint32_t) (127 + k) << 23);
+    *inv_out = __uint_as_float((uint32_t) (127 - k) << 23);
+  } else {
+    *s_out = 1.0f;
+    *inv_out = 1.0f;
+  }
+}
+
+__global__ __launch_bounds__(kThreads) void swiglu_row_kernel(const float* __restrict__ g,
+                                                              const float* __restrict__ u, uint32_t n, uint32_t cols,
+                                                              _Float16* __restrict__ x16,
+                                                              _Float16* __restrict__ x16_lo, uint32_t xts,
+                                                              bool aligned, float* __restrict__ row_scale,
+                                                              int32_t* overflow) {
+  __shared__ float lds[kThreads];
+  const uint32_t t = blockIdx.x;
+  if (t >= n) {
+    const uint4 z = make_uint4(0, 0, 0, 0);
+    for (uint32_t c = threadIdx.x * kActVec; c < xts; c += kSwigluStride) {
+      const uint64_t off = mm::x16_at(t, c, xts);
+      *(uint4*) (x16 + off) = z;
+      if (x16_lo) *(uint4*) (x16_lo + off) = z;
+    }
+    return;
+  }
+  const float* gr = g + (uint64_t) t * cols;
+  const float* ur = u + (uint64_t) t * cols;
+  if (!row_scale) {
+    bool bad = false;
+    for (uint32_t c = threadIdx.x * kActVec; c < xts; c += kSwigluStride) {
+      float v[kActVec] = {};
+      if (c < cols) swiglu_load8(gr, ur, c, cols, aligned, v);
+      bad |= swiglu_store8(v, 1.0f, t, c, xts, x16, x16_lo);
+    }
+    if (bad) atomicOr(overflow, 1);
+    return;
+  }
+  if (xts <= kSwigluStripes * kSwigluStride) {
+    float vc[kSwigluStripes][kActVec];
+    float tmax = 0.0f;
+    bool bad = false;
+#pragma unroll
+    for (uint32_t st = 0; st < kSwigluStripes; st++) {
+      const uint32_t c = st * kSwigluStride + threadIdx.x * kActVec;
+      if (c < xts) {
+        if (c < cols) {
+          swiglu_load8(gr, ur, c, cols, aligned, vc[st]);
+#pragma unroll
+          for (uint32_t e = 0; e < kActVec; e++) {
+            const float val = vc[st][e];
+            if (!isfinite(val)) bad = true;
+            else tmax = fmaxf(tmax, fabsf(val));
+          }
+        } else {
+#pragma unroll
+          for (uint32_t e = 0; e < kActVec; e++) vc[st][e] = 0.0f;
+        }
+      }
+    }
+    const float rmax = block_max<kThreads>(tmax, lds);
+    float s = 1.0f, inv_s = 1.0f;
+    swiglu_pow2_scale(rmax, &s, &inv_s);
+    if (threadIdx.x == 0) row_scale[t] = s;
+#pragma unroll
+    for (uint32_t st = 0; st < kSwigluStripes; st++) {
+      const uint32_t c = st * kSwigluStride + threadIdx.x * kActVec;
+      if (c < xts) bad |= swiglu_store8(vc[st], inv_s, t, c, xts, x16, x16_lo);
+    }
+    if (bad) atomicOr(overflow, 1);
+    return;
+  }
+  float tmax = 0.0f;
+  bool bad = false;
+  for (uint32_t c = threadIdx.x * kActVec; c < cols; c += kSwigluStride) {
+    float v[kActVec];
+    swiglu_load8(gr, ur, c, cols, aligned, v);
+#pragma unroll
+    for (uint32_t e = 0; e < kActVec; e++) {
+      const float val = v[e];
+      if (!isfinite(val)) bad = true;
+      else tmax = fmaxf(tmax, fabsf(val));
+    }
+  }
+  const float rmax = block_max<kThreads>(tmax, lds);
+  float s = 1.0f, inv_s = 1.0f;
+  swiglu_pow2_scale(rmax, &s, &inv_s);
+  if (threadIdx.x == 0) row_scale[t] = s;
+  for (uint32_t c = threadIdx.x * kActVec; c < xts; c += kSwigluStride) {
+    float v[kActVec] = {};
+    if (c < cols) swiglu_load8(gr, ur, c, cols, aligned, v);
+    bad |= swiglu_store8(v, inv_s, t, c, xts, x16, x16_lo);
+  }
+  if (bad) atomicOr(overflow, 1);
 }
 
 __global__ void residual_vec_kernel(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ y2,
-                                    const float* __restrict__ b, uint32_t dim4) {
+                                    const float* __restrict__ b, const float* __restrict__ row_scale, uint32_t dim4) {
   const uint32_t c4 = blockIdx.x * kThreads + threadIdx.x;
   const uint32_t t = blockIdx.y;
   if (c4 >= dim4) return;
@@ -286,6 +401,10 @@ __global__ void residual_vec_kernel(float* __restrict__ h, const float* __restri
     const float4 y2v = ((const float4*) y2)[idx];
     sum.x = yv.x + y2v.x, sum.y = yv.y + y2v.y, sum.z = yv.z + y2v.z, sum.w = yv.w + y2v.w;
   }
+  if (row_scale) {
+    const float sc = row_scale[t];
+    sum.x *= sc, sum.y *= sc, sum.z *= sc, sum.w *= sc;
+  }
   if (b) {
     const float4 bv = ((const float4*) b)[c4];
     sum.x = sum.x + bv.x, sum.y = sum.y + bv.y, sum.z = sum.z + bv.z, sum.w = sum.w + bv.w;
@@ -294,11 +413,12 @@ __global__ void residual_vec_kernel(float* __restrict__ h, const float* __restri
   ((float4*) h)[idx] = hv;
 }
 
-__global__ void residual_kernel(float* h, const float* y, const float* y2, const float* b, uint32_t dim,
-                                uint64_t total) {
+__global__ void residual_kernel(float* h, const float* y, const float* y2, const float* b,
+                                const float* row_scale, uint32_t dim, uint64_t total) {
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
   if (i >= total) return;
-  const float sum = y2 ? y[i] + y2[i] : y[i];
+  float sum = y2 ? y[i] + y2[i] : y[i];
+  if (row_scale) sum *= row_scale[i / dim];
   const float add = b ? sum + b[i % dim] : sum;
   h[i] = h[i] + add;
 }
@@ -567,7 +687,9 @@ __global__ __launch_bounds__(256) void up_bias_act_kernel(const uint8_t* __restr
 __global__ __launch_bounds__(256) void down_dual_residual_kernel(const uint8_t* __restrict__ w, uint32_t rows,
                                                                  uint32_t cols, const _Float16* __restrict__ x16_hi,
                                                                  const _Float16* __restrict__ x16_lo, uint32_t n,
-                                                                 const float* __restrict__ bias, float* __restrict__ h) {
+                                                                 const float* __restrict__ bias,
+                                                                 const float* __restrict__ row_scale,
+                                                                 float* __restrict__ h) {
   using S = mm::Shape<128, 8, 8>;
   constexpr int RM = 2, RN = 2, WR = 2, WC = 4;
   constexpr int SL = S::kSlab, G = SL / kTile, W = S::kWaves;
@@ -703,7 +825,8 @@ __global__ __launch_bounds__(256) void down_dual_residual_kernel(const uint8_t* 
       for (uint32_t c = 0; c < kTile; c++) {
         const uint32_t t = t0 + c;
         if (t < n) {
-          const float sum = ep[c * (RM * kTile) + lane];
+          const float raw = ep[c * (RM * kTile) + lane];
+          const float sum = row_scale ? raw * row_scale[t] : raw;
           const float add = bias ? sum + bv : sum;
           const uint64_t idx = (uint64_t) t * rows + row_out;
           h[idx] = h[idx] + add;
@@ -1199,28 +1322,27 @@ extern "C" bool vit_bias_act(const float* y, uint32_t n, uint32_t cols, uint32_t
 }
 
 extern "C" bool vit_swiglu(const float* g, const float* u, uint32_t n, uint32_t cols, void* x16, void* x16_lo,
-                           uint32_t xts, int32_t* overflow, void* stream) {
-  if (!g || !u || !n || !cols || !x16 || x16_lo == x16 || xts < cols || xts % kTile || !overflow ||
-      whole(n, kTile) > launches::kMaxGridY)
-    return false;
+                           uint32_t xts, float* row_scale, int32_t* overflow, void* stream) {
+  if (!g || !u || !n || !cols || !x16 || x16_lo == x16 || xts < cols || xts % kTile || !overflow) return false;
   const uint32_t rows = whole(n, kTile);
-  const uint32_t gx = (xts / kActVec + kThreads - 1) / kThreads;
-  swiglu_vec_kernel<<<dim3(gx, rows), kThreads, 0, st(stream)>>>(
-      g, u, n, cols, (_Float16*) x16, (_Float16*) x16_lo, xts, overflow);
+  const bool aligned = ((uintptr_t) g % 16 == 0) && ((uintptr_t) u % 16 == 0) && (cols % 4 == 0);
+  swiglu_row_kernel<<<rows, kThreads, 0, st(stream)>>>(
+      g, u, n, cols, (_Float16*) x16, (_Float16*) x16_lo, xts, aligned, row_scale, overflow);
   return ok();
 }
 
-extern "C" bool vit_residual(float* h, const float* y, const float* y2, const float* b, uint32_t n, uint32_t dim,
-                             void* stream) {
+extern "C" bool vit_residual(float* h, const float* y, const float* y2, const float* b, const float* row_scale,
+                             uint32_t n, uint32_t dim, void* stream) {
   if (!h || !y || !n || !dim) return false;
   if (n <= launches::kMaxGridY && dim % 4 == 0 && (uintptr_t) h % 16 == 0 && (uintptr_t) y % 16 == 0 &&
       (!y2 || (uintptr_t) y2 % 16 == 0) && (!b || (uintptr_t) b % 16 == 0)) {
     const uint32_t dim4 = dim / 4;
-    residual_vec_kernel<<<dim3((dim4 + kThreads - 1) / kThreads, n), kThreads, 0, st(stream)>>>(h, y, y2, b, dim4);
+    residual_vec_kernel<<<dim3((dim4 + kThreads - 1) / kThreads, n), kThreads, 0, st(stream)>>>(
+        h, y, y2, b, row_scale, dim4);
     return ok();
   }
   const uint64_t total = (uint64_t) n * dim;
-  residual_kernel<<<launches::grid(total), kThreads, 0, st(stream)>>>(h, y, y2, b, dim, total);
+  residual_kernel<<<launches::grid(total), kThreads, 0, st(stream)>>>(h, y, y2, b, row_scale, dim, total);
   return ok();
 }
 
@@ -1251,12 +1373,12 @@ extern "C" bool vit_up_bias_act(const void* w, uint32_t rows, uint32_t cols, con
 }
 
 extern "C" bool vit_down_residual(const void* w, uint32_t rows, uint32_t cols, const void* x16, const void* x16_lo,
-                                  uint32_t n, const float* b, float* h, void* stream) {
+                                  uint32_t n, const float* b, const float* row_scale, float* h, void* stream) {
   if (!w || !x16 || !x16_lo || !h || !n || !rows || !cols || rows % kTile || cols % 128) return false;
   constexpr uint32_t kBm = 64, kBn = 128;
   if ((n + kBn - 1) / kBn > launches::kMaxGridY) return false;
   down_dual_residual_kernel<<<dim3((rows + kBm - 1) / kBm, (n + kBn - 1) / kBn), 256, 0, st(stream)>>>(
-      (const uint8_t*) w, rows, cols, (const _Float16*) x16, (const _Float16*) x16_lo, n, b, h);
+      (const uint8_t*) w, rows, cols, (const _Float16*) x16, (const _Float16*) x16_lo, n, b, row_scale, h);
   return ok();
 }
 

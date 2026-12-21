@@ -103,7 +103,8 @@ bool hy4_seq_save_to(const Hy4Seq *s, StateSink sink, void *ctx, char err[OSMOS_
   for (int j = 0; j < HISTORY; j++)
     h.last[j] = s->pos > j ? s->tokens[(uint32_t)(s->pos - 1 - j) & HY4_TOK_MASK] : -1;
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, state_parts_of(s, s->pos, p), sink, ctx, (void *)s->f->st);
+  const char *why =
+      state_parts_save(&h, sizeof h, p, state_parts_of(s, s->pos, p), sink, ctx, (void *)s->f->st, s->f->ledger);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -143,7 +144,7 @@ bool hy4_seq_load_from(Hy4Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
     return (void)hy4_seq_reset(s, NULL), false;
-  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx, (void *)s->f->st);
+  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx, (void *)s->f->st, s->f->ledger);
   if (why)
     return refuse(s, err, why);
   for (int j = 0; j < HISTORY && h.pos > j; j++)

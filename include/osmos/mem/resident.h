@@ -11,8 +11,11 @@
 #define RESIDENT_ARENA (1ull << 30) /* an allocation's bytes (or one unit's, if larger): few for the driver to keep */
 
 typedef struct Resident Resident;
+typedef bool (*ResidentUpload)(void *dev, const void *host, uint64_t bytes, void *ctx);
 
 Resident *resident_create(const PoolUnit *units, size_t n_units, Slots slots, int threads, char err[OSMOS_ERR]);
+Resident *resident_create_upload(const PoolUnit *units, size_t n_units, Slots slots, ResidentUpload upload, int threads,
+                                 char err[OSMOS_ERR]);
 void resident_destroy(Resident *r);
 
 bool resident_dev(const Resident *r, size_t unit, const void *dev[POOL_PARTS]);

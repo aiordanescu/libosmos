@@ -63,7 +63,7 @@ static bool check(const PoolUnit *u, size_t i, uint64_t *size, FdSize *cache, si
 
 /* every unit its place, arena by arena: a unit never spans two; each arena is clamped to the remaining units that fit
    within RESIDENT_ARENA so the final arena does not over-allocate up to 2 GiB */
-static bool lay_out(Resident *r, char *err)
+static bool lay_out(Resident *r, uint64_t *arena_cap, size_t *unit_arena, uint64_t *unit_off, char *err)
 {
   uint64_t *sizes = r->n ? malloc(r->n * sizeof *sizes) : NULL;
   if (r->n && !sizes)
@@ -87,9 +87,15 @@ static bool lay_out(Resident *r, char *err)
       uint8_t *a = r->slots.alloc(cap, r->slots.ctx);
       if (!a)
         return free(sizes), osmos_fail(err, "GPU memory refused (%llu bytes held)", (unsigned long long)r->bytes), false;
+      if (arena_cap)
+        arena_cap[r->n_arena] = cap;
       r->arena[r->n_arena++] = a, r->bytes += cap, used = 0;
     }
     r->dev[i] = r->arena[r->n_arena - 1] + used;
+    if (unit_arena)
+      unit_arena[i] = r->n_arena - 1;
+    if (unit_off)
+      unit_off[i] = used;
     uint64_t at = 0; /* (not an int: a first part of 2 GiB or more wraps one) */
     for (int k = 0; k < r->u[i].n_parts; k++)
       r->off[i][k] = at, at += up(r->u[i].part[k].bytes);
@@ -99,7 +105,8 @@ static bool lay_out(Resident *r, char *err)
   return true;
 }
 
-Resident *resident_create(const PoolUnit *units, size_t n_units, Slots slots, int threads, char err[OSMOS_ERR])
+Resident *resident_create_upload(const PoolUnit *units, size_t n_units, Slots slots, ResidentUpload upload, int threads,
+                                 char err[OSMOS_ERR])
 {
   osmos_clear(err);
   if ((n_units && !units) || n_units > UINT32_MAX || !slots.alloc || !slots.free)
@@ -121,40 +128,104 @@ Resident *resident_create(const PoolUnit *units, size_t n_units, Slots slots, in
   }
   for (size_t i = 0; i < n_units; i++)
     r->u[i] = units[i];
+  uint64_t *arena_cap = upload ? calloc(m, sizeof *arena_cap) : NULL;
+  size_t *unit_arena = upload ? calloc(m, sizeof *unit_arena) : NULL;
+  uint64_t *unit_off = upload ? calloc(m, sizeof *unit_off) : NULL;
+  if (upload && (!arena_cap || !unit_arena || !unit_off))
+  {
+    free(arena_cap), free(unit_arena), free(unit_off);
+    osmos_fail(err, "out of memory");
+    resident_destroy(r);
+    return NULL;
+  }
   Fetchq *q = NULL;
-  bool ok = lay_out(r, err);
+  bool ok = lay_out(r, arena_cap, unit_arena, unit_off, err);
   if (ok && n_units && !(q = fetchq_create(threads, (uint32_t)n_units, on_read, r)))
   {
     osmos_fail(err, "the readers could not start");
     ok = false;
   }
-  for (size_t i = 0; ok && i < n_units; i++)
+  if (ok && n_units && upload)
   {
-    void *dst[POOL_PARTS] = {0};
-    PoolRange read[POOL_PARTS];
-    int n = 0;
-    for (int k = 0; k < r->u[i].n_parts; k++) /* a room part (no file) is memory only: nothing read */
-      if (r->u[i].part[k].fd >= 0)
-        read[n] = r->u[i].part[k], dst[n++] = r->dev[i] + r->off[i][k];
-    if (!fetchq_read(q, (uint32_t)i, read, n, dst, false, 1)) /* the queue could not grow: the unit's read failed */
-      on_read((uint32_t)i, false, r);
+    /* Discrete VRAM arenas: read one <= RESIDENT_ARENA slab into temporary host RAM in parallel, then H2D upload */
+    for (size_t a = 0; ok && a < r->n_arena; a++)
+    {
+      uint8_t *stage = malloc(arena_cap[a]);
+      if (!stage)
+      {
+        osmos_fail(err, "out of memory (VRAM staging buffer)");
+        ok = false;
+        break;
+      }
+      r->done = 0, r->failed = 0;
+      size_t batch = 0;
+      for (size_t i = 0; i < n_units; i++)
+      {
+        if (unit_arena[i] != a)
+          continue;
+        void *dst[POOL_PARTS] = {0};
+        PoolRange read[POOL_PARTS];
+        int n = 0;
+        for (int k = 0; k < r->u[i].n_parts; k++)
+          if (r->u[i].part[k].fd >= 0)
+            read[n] = r->u[i].part[k], dst[n++] = stage + unit_off[i] + r->off[i][k];
+        batch++;
+        if (!fetchq_read(q, (uint32_t)i, read, n, dst, false, 1))
+          on_read((uint32_t)i, false, r);
+      }
+      pthread_mutex_lock(&r->mu);
+      while (r->done < batch)
+        pthread_cond_wait(&r->cv, &r->mu);
+      pthread_mutex_unlock(&r->mu);
+      if (r->failed)
+      {
+        osmos_fail(err, "%zu of %zu reads failed", r->failed, batch);
+        ok = false;
+      }
+      else if (!upload(r->arena[a], stage, arena_cap[a], r->slots.ctx))
+      {
+        osmos_fail(err, "GPU upload failed (%llu bytes)", (unsigned long long)arena_cap[a]);
+        ok = false;
+      }
+      free(stage);
+    }
   }
-  pthread_mutex_lock(&r->mu);
-  while (ok && r->done < n_units)
-    pthread_cond_wait(&r->cv, &r->mu);
-  pthread_mutex_unlock(&r->mu);
+  else
+  {
+    for (size_t i = 0; ok && i < n_units; i++)
+    {
+      void *dst[POOL_PARTS] = {0};
+      PoolRange read[POOL_PARTS];
+      int n = 0;
+      for (int k = 0; k < r->u[i].n_parts; k++) /* a room part (no file) is memory only: nothing read */
+        if (r->u[i].part[k].fd >= 0)
+          read[n] = r->u[i].part[k], dst[n++] = r->dev[i] + r->off[i][k];
+      if (!fetchq_read(q, (uint32_t)i, read, n, dst, false, 1)) /* the queue could not grow: the unit's read failed */
+        on_read((uint32_t)i, false, r);
+    }
+    pthread_mutex_lock(&r->mu);
+    while (ok && r->done < n_units)
+      pthread_cond_wait(&r->cv, &r->mu);
+    pthread_mutex_unlock(&r->mu);
+    if (ok && r->failed)
+    {
+      osmos_fail(err, "%zu of %zu reads failed", r->failed, n_units);
+      ok = false;
+    }
+  }
   fetchq_destroy(q);
-  if (ok && r->failed)
-  {
-    osmos_fail(err, "%zu of %zu reads failed", r->failed, n_units);
-    ok = false;
-  }
+  free(arena_cap), free(unit_arena), free(unit_off);
   if (!ok)
   {
     resident_destroy(r);
     return NULL;
   }
   return r;
+}
+
+Resident *resident_create(const PoolUnit *units, size_t n_units, Slots slots, int threads, char err[OSMOS_ERR])
+{
+  return resident_create_upload(units, n_units, slots, NULL, threads, err);
 }
 
 void resident_destroy(Resident *r)

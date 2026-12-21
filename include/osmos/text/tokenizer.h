@@ -20,6 +20,10 @@ bool tokenizer_has_special(const Tokenizer *t, const char *s, size_t len);
 size_t tokenizer_defuse(const Tokenizer *t, char *s, size_t len);
 int64_t tokenizer_encode_shaped(const Tokenizer *t, const char *text, const char *shape, size_t len, int32_t *ids,
                                 size_t cap);
+/* unified encode/shaped-encode that also records the last special-token boundary (sync_tok, sync_byte) with
+   end-byte <= max_byte during the single fragment pass (shape == NULL: plain encode with parse_special) */
+int64_t tokenizer_encode_mark(const Tokenizer *t, const char *text, const char *shape, size_t len, bool parse_special,
+                              int32_t *ids, size_t cap, size_t max_byte, size_t *sync_tok, size_t *sync_byte);
 int tokenizer_piece(const Tokenizer *t, int32_t id, bool special, char out[TOKENIZER_PIECE_MAX]);
 int32_t tokenizer_find(const Tokenizer *t, const char *text);
 bool tokenizer_special(const Tokenizer *t, int32_t id);

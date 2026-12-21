@@ -232,11 +232,14 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   f->n_slots = 0;
   f->step_q8 = f->q8_any && !f->reading && q8_enabled();
   f->steps++;
+  f->st_busy = true;
   bool ok = run(f, seqs, lens, runs, tokens, (uint32_t)total, err);
-  ok = ok && (gpu_stream_wait(f->wait_ev, f->st, total <= MV_MAX_TOKENS) || osmos_fail(err, "a GPU call failed"));
+  ok = ok && (gpu_stream_wait(f->wait_ev, f->st, total <= 64u) || osmos_fail(err, "a GPU call failed"));
   bool drained = ok;
   if (!ok)
     drained = gpu_stream_drain((void *)f->st);
+  if (drained)
+    f->st_busy = false;
   if (drained && f->mem)
     membrane_end(f->mem);
   const int32_t overflow = ok ? *f->pin_overflow : 0;
@@ -269,8 +272,11 @@ const float *ink2_logits(const Ink2Forward *f) { return f ? f->logits : NULL; }
 
 static bool kept_settle(void *ctx)
 {
-  const Ink2Forward *f = ctx;
-  return gpu_stream_wait(f->wait_ev, f->st, true);
+  Ink2Forward *f = ctx;
+  const bool ok = gpu_stream_wait(f->wait_ev, f->st, true);
+  if (ok)
+    f->st_busy = false;
+  return ok;
 }
 
 void ink2_kept_view(const Ink2Forward *f, KeptView *k)

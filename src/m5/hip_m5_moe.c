@@ -1,6 +1,8 @@
 /* Mistral 5 Shortcut Latent MoE (2-part MXFP4 routed experts + clamped squared-ReLU + shared expert) */
 #include <hip/hip_runtime_api.h>
+#include <string.h>
 
+#include "lane.h"
 #include "m5_impl.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mm.h"
@@ -10,6 +12,7 @@
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
+#include "osmos/run/gpu.h"
 
 static MoeHostScratch host_scratch(M5Forward *f)
 {
@@ -17,14 +20,21 @@ static MoeHostScratch host_scratch(M5Forward *f)
                           f->h_estart, f->rkey, f->h_ent, f->moe_build, f->moe_pin, f->moe_dev, f->moe_cap, f->h_ex};
 }
 
-static void count_host_picks(M5Forward *f, uint32_t moe_slot, uint32_t nk, uint32_t E)
+static void count_host_picks_buf(M5Forward *f, uint32_t moe_slot, const int32_t *idx, uint32_t nk, uint32_t E)
 {
   if (!f->picks_all || moe_slot >= f->n_moe_slots)
     return;
-  uint64_t *dst = f->picks_all + (size_t)moe_slot * E;
+  const uint32_t dst_slot =
+      (f->is_primary && f->has_mtp && moe_slot == f->mtp_moe_slot) ? (uint32_t)f->w->geo.n_moe : moe_slot;
+  uint64_t *dst = f->picks_all + (size_t)dst_slot * E;
   for (uint32_t i = 0; i < nk; i++)
-    if ((uint32_t)f->pin_idx[i] < E)
-      dst[(uint32_t)f->pin_idx[i]]++;
+    if ((uint32_t)idx[i] < E)
+      dst[(uint32_t)idx[i]]++;
+}
+
+static void count_host_picks(M5Forward *f, uint32_t moe_slot, uint32_t nk, uint32_t E)
+{
+  count_host_picks_buf(f, moe_slot, f->pin_idx, nk, E);
 }
 
 static bool stage_decode(M5Forward *f, uint32_t moe_slot, uint32_t n, uint32_t chunk, const M5MoePrefetch *pf,
@@ -84,7 +94,7 @@ bool m5_moe_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *router_b
       !moe_stage_picks(f->idx, f->wtok, nk, K, E, &sc, f->st, f->wait_ev, read, &pf->rt, NULL))
     return false;
   count_host_picks(f, moe_slot, nk, E);
-  if (!moe_experts_begin(f->ex.mem, false, moe_slot, E, &pf->rt, nk, NULL))
+  if (!moe_experts_begin(f->ex.mem, false, f->h_tab, moe_slot, E, &pf->rt, nk, NULL))
     return false;
   return (pf->active = true);
 }
@@ -136,14 +146,27 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
     const W4a4Act x_act = {f->w4_q, f->w4_sx, lat, n};
     const W4a4Act h_act = {f->w4_hq, f->w4_hsx, ffe, nk};
     *sidx_out = f->sidx;
-    return ops_router_scored(logit, router_bias, E, K, g->routed_scale, rscore, n, f->idx, f->wtok, f->st) &&
-           w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->w4_gidx, f->sidx, f->wsel, NULL, NULL,
-                      f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, picks_slot, f->st) &&
-           w4a4_quant_x(rin, lat, n, lat, &x_act, f->st) &&
-           w4a4_group(f->w4_wptr, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, ffe, lat, &x_act, f->eg_u, ffe,
-                      f->st) &&
-           m5_clamped_relu2(f->eg_u, nk, ffe, g->clamp_scale, f->wsel, f->eg_u, NULL, f->st) &&
-           w4a4_quant_x(f->eg_u, ffe, nk, ffe, &h_act, f->st) &&
+    const bool can_fuse_route = !f->probe && K <= OPS_MAX_TOPK && E <= W4A4_ROUTE_SCORED_MAX_EXPERTS;
+    const bool can_fuse_up = !f->probe && (ffe % W4A4_GROUP) == 0u;
+    const bool route_ok =
+        can_fuse_route
+            ? w4a4_route_scored_quant(logit, router_bias, n, K, E, g->routed_scale, (int)rscore, chunk, tab,
+                                      nk > W4A4_ROUTE_MAX_EXPERTS ? f->idx : NULL,
+                                      nk > W4A4_ROUTE_MAX_EXPERTS ? f->wtok : NULL, f->w4_gidx, f->sidx, f->wsel,
+                                      f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, picks_slot, rin, lat, &x_act, f->st)
+            : (ops_router_scored(logit, router_bias, E, K, g->routed_scale, rscore, n, f->idx, f->wtok, f->st) &&
+               w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->w4_gidx, f->sidx, f->wsel, NULL, NULL,
+                          f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, picks_slot, f->st) &&
+               w4a4_quant_x(rin, lat, n, lat, &x_act, f->st));
+    const bool up_ok =
+        can_fuse_up
+            ? w4a4_group_up_crelu2(f->w4_wptr, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, ffe, lat, &x_act,
+                                   g->clamp_scale, f->wsel, &h_act, f->st)
+            : (w4a4_group(f->w4_wptr, f->w4_cnt, f->w4_xrow, f->w4_gidx, max_ent, chunk, ffe, lat, &x_act, f->eg_u, ffe,
+                          f->st) &&
+               m5_clamped_relu2(f->eg_u, nk, ffe, g->clamp_scale, f->wsel, f->eg_u, NULL, f->st) &&
+               w4a4_quant_x(f->eg_u, ffe, nk, ffe, &h_act, f->st));
+    return route_ok && up_ok &&
            w4a4_group(f->w4_wptr + max_ent, f->w4_cnt, f->w4_xrow, NULL, max_ent, chunk, lat, ffe, &h_act, f->eg_y,
                       lat, f->st);
   }
@@ -232,11 +255,201 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
 }
 
 static bool shared_run(M5Forward *f, const M5MoeTensors *mt, uint32_t n, bool read, const float *x_ffn, bool on_ffn,
+                       float *out_sh);
+
+/* Shortcut MoE CPU-offload early router + lat_down + 3 KB D2H: runs BEFORE GDP/DSA mixer using dedicated 48 KB
+   buffers (zero scratch aliasing), so CPU workers execute Tier-1 RAM experts in parallel with GDP/DSA + shared + VRAM */
+bool m5_moe_cpu_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot,
+                         int layer_id, uint32_t n, const float *x_sc, M5MoePrefetch *pf)
+{
+  const M5Geometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
+  const uint32_t lat = (uint32_t)g->latent_dim, nk = n * K;
+  pf->cpu_pre = false;
+  if (!f->cpu || !f->whole || f->probe || n > M5_MV_TOKENS || nk > f->cpu_max_rows ||
+      !f->cpu_slot || moe_slot >= f->n_moe_slots || !f->cpu_slot[moe_slot])
+    return true;
+  const OpsScore rscore = g->router_logit_bias ? OPS_SCORE_SIGMOID_LOGIT_BIAS : OPS_SCORE_SIGMOID;
+  bool sc_ready = false;
+  const void *j_moe = layer_id >= 0 ? f->j_moe[g->moe_idx[layer_id]] : f->j_mtp_moe;
+  const MvOut outs[2] = {{f->cpu_logit_r, E, E}, {f->cpu_rin_d, lat, lat}};
+  const bool ok =
+      (j_moe ? mv_joint(mt->router->type, j_moe, D, x_sc, D, n, outs, 2u, f->st)
+             : m5_mat_pair(f, mt->router, E, f->cpu_logit_r, mt->lat_down, lat, f->cpu_rin_d, x_sc, D, n, false,
+                           &sc_ready)) &&
+      ops_router_scored(f->cpu_logit_r, router_bias, E, K, g->routed_scale, rscore, n, f->cpu_idx_d, f->cpu_wtok_d,
+                        f->st) &&
+      q8_round(f->cpu_rin_d, n, lat, lat, f->cpu_xq_d, f->cpu_xqd_d, f->st) &&
+      hipMemcpyAsync(f->cpu_rin, f->cpu_rin_d, (size_t)n * lat * M5_F, hipMemcpyDeviceToHost,
+                     (hipStream_t)f->st) == hipSuccess &&
+      hipEventRecord((hipEvent_t)f->wait_ev, (hipStream_t)f->st) == hipSuccess;
+  if (ok)
+    pf->cpu_pre = true;
+  return ok;
+}
+
+/* Hybrid Tier-0 VRAM (GPU) + Tier-1 pinned-RAM (AVX-512 VNNI CPU) decode MoE:
+   When called from m5_layer with pf->cpu_pre, router + lat_down + D2H already ran BEFORE GDP/DSA; otherwise queues
+   them inline before shared_run. Waits on wait_ev after queuing shared_run so GPU stays 100% busy while CPU runs. */
+static bool m5_moe_cpu_decode(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot,
+                              int layer_id, uint32_t n, const float *x_ffn, bool on_ffn, const float *x_sc,
+                              float *out_sh, bool cpu_pre, const int32_t **sidx_out)
+{
+  const M5Geometry *g = &f->w->geo;
+  const uint32_t E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
+  const uint32_t lat = (uint32_t)g->latent_dim, ffe = (uint32_t)g->ff_exp, nk = n * K;
+  bool ok = true;
+  if (!cpu_pre)
+  {
+    M5MoePrefetch tmp = {0};
+    ok = m5_moe_cpu_prefetch(f, mt, router_bias, moe_slot, layer_id, n, x_sc, &tmp) && tmp.cpu_pre;
+  }
+  /* Queue shared_run immediately so GPU stays busy (on top of GDP/DSA when cpu_pre) while host launches CPU workers */
+  ok = ok && shared_run(f, mt, n, false, x_ffn, on_ffn, out_sh);
+  if (!ok || !gpu_event_wait(f->wait_ev, true))
+    return false;
+
+  count_host_picks_buf(f, moe_slot, f->cpu_idx, nk, E);
+
+  /* Sort (expert_id, pair) ascending (nk <= 256: tiny insertion sort, ~0.2 us) */
+  int32_t rows[M5_CPU_MAX_ROWS][2];
+  for (uint32_t m = 0; m < nk; m++)
+  {
+    const int32_t eid = f->cpu_idx[m];
+    if ((uint32_t)eid >= E)
+      return false;
+    uint32_t pos = m;
+    while (pos > 0 && (rows[pos - 1][0] > eid || (rows[pos - 1][0] == eid && rows[pos - 1][1] > (int32_t)m)))
+      rows[pos][0] = rows[pos - 1][0], rows[pos][1] = rows[pos - 1][1], pos--;
+    rows[pos][0] = eid, rows[pos][1] = (int32_t)m;
+  }
+
+  /* Partition sorted groups into Tier-0 VRAM (rows [0..n_gpu)) and Tier-1 RAM (rows [n_gpu..nk)) */
+  const void *const *tab = f->h_tab + (size_t)moe_slot * 3u * E;
+  uint32_t g_lo[M5_CPU_MAX_ROWS], g_cnt[M5_CPU_MAX_ROWS], c_lo[M5_CPU_MAX_ROWS], c_cnt[M5_CPU_MAX_ROWS];
+  uint32_t ng_grp = 0, nc_grp = 0, n_gpu = 0;
+  for (uint32_t i = 0; i < nk;)
+  {
+    const int32_t eid = rows[i][0];
+    uint32_t j = i + 1;
+    while (j < nk && rows[j][0] == eid)
+      j++;
+    const void *up_ptr = tab[eid];
+    if (!up_ptr || !tab[E + eid])
+      return false;
+    const uintptr_t up_addr = (uintptr_t)up_ptr;
+    if (up_addr >= f->ram_lo && up_addr < f->ram_hi)
+      c_lo[nc_grp] = i, c_cnt[nc_grp] = j - i, nc_grp++;
+    else
+      g_lo[ng_grp] = i, g_cnt[ng_grp] = j - i, ng_grp++, n_gpu += j - i;
+    i = j;
+  }
+
+  M5CpuGpuTab *th = f->cpu_tab_h, *td = f->cpu_tab_d;
+  const uint32_t chunk = q8_decode_chunk(n);
+  uint32_t ng = 0, r_gpu = 0;
+  for (uint32_t gi = 0; gi < ng_grp; gi++)
+  {
+    const uint32_t i0 = g_lo[gi], cnt = g_cnt[gi];
+    const int32_t eid = rows[i0][0];
+    const void *up_ptr = tab[eid], *dn_ptr = tab[E + eid];
+    for (uint32_t off = 0; off < cnt; off += chunk)
+    {
+      const uint32_t c = cnt - off < chunk ? cnt - off : chunk;
+      th->wg[ng] = up_ptr, th->wu[ng] = dn_ptr;
+      th->cnt[ng] = (int32_t)c, th->xrow[ng] = (int32_t)r_gpu;
+      ng++;
+      for (uint32_t t = 0; t < c; t++)
+      {
+        const int32_t pair = rows[i0 + off + t][1];
+        th->gidx[r_gpu] = pair / (int32_t)K;
+        th->wsel[r_gpu] = f->cpu_wtok[pair];
+        th->sidx[pair] = (int32_t)r_gpu;
+        r_gpu++;
+      }
+    }
+  }
+
+  uint32_t nc = 0, n_cpu = 0, r_cpu = n_gpu;
+  if (nc_grp > 0)
+  {
+    if (!cpu_lane_wait(f->cpu))
+      return false;
+    for (uint32_t ci = 0; ci < nc_grp; ci++)
+    {
+      const uint32_t i0 = c_lo[ci], cnt = c_cnt[ci];
+      const int32_t eid = rows[i0][0];
+      f->cpu_e[nc++] = (CpuLaneExpert){NULL, tab[eid], tab[E + eid], r_cpu, cnt};
+      for (uint32_t t = 0; t < cnt; t++)
+      {
+        const int32_t pair = rows[i0 + t][1];
+        const uint32_t tok = (uint32_t)pair / K;
+        memcpy(f->cpu_x + (size_t)r_cpu * lat, f->cpu_rin + (size_t)tok * lat, (size_t)lat * sizeof(float));
+        f->cpu_w[r_cpu] = f->cpu_wtok[pair];
+        th->cpu_row[n_cpu++] = (int32_t)r_cpu;
+        th->sidx[pair] = (int32_t)r_cpu;
+        r_cpu++;
+      }
+    }
+    const CpuLaneJob job = {mt->exp_up->type, mt->exp_down->type, lat, ffe, g->clamp_scale, f->cpu_x, f->cpu_w, nk,
+                            f->cpu_e,         nc,                 f->cpu_y, f->cpu_seq,    ++f->cpu_value};
+    if (!cpu_lane_submit_m5(f->cpu, &job))
+      return false;
+  }
+
+  /* Sort GPU entries ascending by cnt (q8_group_by_count groups contiguous equal-cnt runs) */
+  for (uint32_t a = 1; a < ng; a++)
+  {
+    const void *wg = th->wg[a], *wu = th->wu[a];
+    const int32_t cc = th->cnt[a], xr = th->xrow[a];
+    uint32_t c = a;
+    while (c > 0 && th->cnt[c - 1] > cc)
+    {
+      th->wg[c] = th->wg[c - 1], th->wu[c] = th->wu[c - 1], th->cnt[c] = th->cnt[c - 1], th->xrow[c] = th->xrow[c - 1];
+      c--;
+    }
+    th->wg[c] = wg, th->wu[c] = wu, th->cnt[c] = cc, th->xrow[c] = xr;
+  }
+
+  /* Mirror routing table to VRAM in one tiny H2D copy so GPU kernels avoid uncached PCIe reads */
+  *sidx_out = td->sidx;
+  ok = ok && hipMemcpyAsync(td, th, sizeof(M5CpuGpuTab), hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess;
+  if (ng > 0)
+  {
+    ok = ok &&
+         q8_group_by_count(mt->exp_up->type, td->wg, th->cnt, td->cnt, td->xrow, td->gidx, ng, chunk, 0u, false, ffe,
+                           lat, f->cpu_xq_d, f->cpu_xqd_d, f->eg_u, ffe, f->st) &&
+         m5_clamped_relu2_q8(f->eg_u, n_gpu, ffe, ffe, g->clamp_scale, td->wsel, f->hq, f->hqd, f->st) &&
+         q8_group_by_count(mt->exp_down->type, td->wu, th->cnt, td->cnt, td->xrow, NULL, ng, chunk, 0u, false, lat, ffe,
+                           f->hq, f->hqd, f->eg_y, lat, f->st);
+  }
+  if (nc > 0)
+    ok = ok && ops_wait(f->cpu_seq_dev, f->cpu_value, f->st) &&
+         ops_copy_rows(f->eg_y, f->cpu_y_dev, td->cpu_row, n_cpu, lat, f->st);
+  return ok;
+}
+
+static bool shared_run(M5Forward *f, const M5MoeTensors *mt, uint32_t n, bool read, const float *x_ffn, bool on_ffn,
                        float *out_sh)
 {
   const M5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, sh = (uint32_t)(g->ff_exp * g->n_shared);
   const uint32_t sut = m5_type(f, mt->sh_up), sdt = m5_type(f, mt->sh_down);
+  if (f->int4 && !f->probe && m5_is_w4a4(f, mt->sh_up) && m5_is_w4a4(f, mt->sh_down) && (sh % W4A4_GROUP) == 0u &&
+      (D % W4A4_GROUP) == 0u && f->w4_hq && f->w4_hsx)
+  {
+    const uint64_t nk = (uint64_t)n * (uint64_t)g->n_used;
+    const uint64_t w4_ffe = ((uint64_t)g->ff_exp + W4A4_GROUP - 1u) & ~((uint64_t)W4A4_GROUP - 1u);
+    if (w4a4_act_q_bytes(n, sh) <= w4a4_act_q_bytes((uint32_t)nk, (uint32_t)w4_ffe) &&
+        w4a4_act_sx_bytes(n, sh) <= w4a4_act_sx_bytes((uint32_t)nk, (uint32_t)w4_ffe))
+    {
+      const W4a4Act in_act = {f->w4_q, f->w4_sx, D, n};
+      const W4a4Act mid_act = {f->w4_hq, f->w4_hsx, sh, n};
+      return w4a4_quant_x(x_ffn, D, n, D, &in_act, f->st) &&
+             w4a4_mat_crelu2(m5_dev(f, mt->sh_up), sh, D, &in_act, n, g->clamp_scale, &mid_act, f->st) &&
+             w4a4_mat(m5_dev(f, mt->sh_down), D, sh, &mid_act, n, out_sh, D, f->st);
+    }
+  }
   const bool sh_dn_side = read && n <= f->x16_tokens && m5_mm_known(sdt) && mm_fits(sdt, D, sh);
   const bool sh_fused = on_ffn && sh_dn_side && n > MM_BATCH_TOKENS && !f->probe && mm_clamped_relu2_x16_ok(sut, sh, D);
   if (sh_fused)
@@ -294,6 +507,12 @@ bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, 
     for (uint32_t r = 0; ok && r < Q4X_TILE_RUNS; r++)
       live[r] = rl[r] < bd.count[r] ? rl[r] : bd.count[r];
     ok = ok && whole_exp_mm(f, mt, &bd, &et, live, nk, f->rin, true);
+  }
+  else if (!read && f->cpu && f->whole && !f->probe && n <= M5_MV_TOKENS && nk <= f->cpu_max_rows &&
+           f->cpu_slot && moe_slot < f->n_moe_slots && f->cpu_slot[moe_slot])
+  {
+    ok = m5_moe_cpu_decode(f, mt, router_bias, moe_slot, layer_id, n, x_ffn, on_ffn, x_sc, out_sh,
+                           apf && apf->cpu_pre, &sidx);
   }
   else
   {

@@ -47,7 +47,7 @@ static uint8_t *state(int k, uint64_t bytes)
 
 static SlotsOptions opts(const char *d, uint32_t cap, double gb, double days, uint64_t id)
 {
-  return (SlotsOptions){d, cap, UINT64_MAX, gb, 1024, days, id};
+  return (SlotsOptions){d, cap, UINT64_MAX, gb, 1024, days, id, false};
 }
 
 static void put(Slots *s, int k, uint32_t n, uint64_t bytes, bool want_kept)
@@ -693,6 +693,97 @@ int main(void)
     free(cs1), free(cs2);
     slots_destroy(s);
     printf("  0.31.3: slots_pinned, non-destructive RAM-trim replace, and indexed last_stamp monotonicity ok\n");
+  }
+
+  /* 0.34.3: non-destructive slots_read_stream (RAM + disk + LRU bump) and async background spill writer */
+  {
+    /* 1) slots_read_stream keeps slot alive across repeated reads (RAM and disk) and bumps LRU recency */
+    clear();
+    SlotsOptions ro = opts(dir, 2, 0, 0, 7);
+    assert((s = slots_create(&ro, err)));
+    put(s, 1, N, STATE, true);
+    put(s, 2, N, STATE, true);
+    int32_t *p1 = conv(1, N + 50), *p2 = conv(2, N + 50);
+    int64_t id1 = slots_find(s, p1, N + 50, 0, &len);
+    assert(id1 >= 0 && len == N);
+    for (int rep = 0; rep < 3; rep++)
+    {
+      Taken t = {0};
+      assert(slots_read_stream(s, id1, take_load, &t, err) && t.bytes == STATE);
+      uint8_t *want = state(1, STATE);
+      assert(memcmp(t.got, want, STATE) == 0);
+      free(t.got), free(want);
+      assert(slots_in_ram(s) == 2 && slots_find(s, p1, N + 50, 0, &len) == id1);
+    }
+    /* Reading slot 1 bumped its recency past slot 2, so putting slot 3 spills slot 2 (not slot 1) to disk */
+    put(s, 3, N, STATE, true);
+    assert(slots_in_ram(s) == 2 && slots_in_dir(s) == 1);
+    int64_t id2 = slots_find(s, p2, N + 50, 0, &len);
+    assert(id2 >= 0);
+    /* Non-destructive read from disk keeps files intact for repeated reads */
+    for (int rep = 0; rep < 2; rep++)
+    {
+      Taken t = {0};
+      assert(slots_read_stream(s, id2, take_load, &t, err) && t.bytes == STATE);
+      uint8_t *want = state(2, STATE);
+      assert(memcmp(t.got, want, STATE) == 0);
+      free(t.got), free(want);
+      assert(slots_in_dir(s) == 1 && files(".bin") == 1 && files(".meta") == 1);
+    }
+    free(p1), free(p2);
+    slots_destroy(s);
+
+    /* 2) async_spill: background disk spills, immediate RAM read while spilling, replace/take during spill, flush */
+    clear();
+    SlotsOptions ao = opts(dir, 1, 0, 0, 7);
+    ao.async_spill = true;
+    assert((s = slots_create(&ao, err)));
+    const uint64_t big = 256u * 1024u;
+    for (int k = 1; k <= 6; k++)
+      put(s, k, N, big, true); /* cap=1 -> spills 1..5 asynchronously while 6 stays in RAM */
+    assert(slots_in_ram(s) == 1 && slots_in_dir(s) == 5 && slots_dir_bytes(s) == 5 * big);
+    /* Immediate non-destructive read of every spilled entry (some still in-flight in RAM, some on disk) */
+    for (int k = 1; k <= 6; k++)
+    {
+      int32_t *pk = conv(k, N + 50);
+      int64_t idk = slots_find(s, pk, N + 50, 0, &len);
+      assert(idk >= 0 && len == N);
+      Taken t = {0};
+      assert(slots_read_stream(s, idk, take_load, &t, err) && t.bytes == big);
+      uint8_t *want = state(k, big);
+      assert(memcmp(t.got, want, big) == 0);
+      free(t.got), free(want), free(pk);
+    }
+    /* Replace an entry that may be spilling, and take another while spilling */
+    put(s, 3, N, big, true);
+    take_back(s, 4, N, big);
+    assert(slots_flush(s, err));
+    assert(slots_in_ram(s) == 0 && slots_in_dir(s) == 5 && files(".bin") == 5 && files(".meta") == 5);
+    slots_destroy(s);
+    /* Reopen and verify all 5 persisted entries load bit-identically */
+    assert((s = slots_create(&ao, err)) && slots_in_dir(s) == 5);
+    for (int k = 1; k <= 6; k++)
+    {
+      if (k == 4)
+        continue;
+      int32_t *pk = conv(k, N + 50);
+      int64_t idk = slots_find(s, pk, N + 50, 0, &len);
+      assert(idk >= 0 && len == N);
+      Taken t = {0};
+      assert(slots_read_stream(s, idk, take_load, &t, err) && t.bytes == big);
+      uint8_t *want = state(k, big);
+      assert(memcmp(t.got, want, big) == 0);
+      free(t.got), free(want), free(pk);
+    }
+    slots_destroy(s);
+
+    /* 3) async_spill destroy mid-flight without flush: no leaks, no races, clean shutdown */
+    clear();
+    assert((s = slots_create(&ao, err)));
+    for (int k = 1; k <= 8; k++)
+      put(s, k, N, big, true);
+    slots_destroy(s);
+    printf("  0.34.3: slots_read_stream (non-destructive + LRU) and async_spill background writer ok\n");
   }
 
   printf("[test_slots] ok\n");

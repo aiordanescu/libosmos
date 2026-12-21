@@ -443,6 +443,93 @@ int main() {
            spec_out.size(), total_acc, total_dr);
   }
 
+  // 9b. 0.34.2 Q1/Q2/Q7: MTP rollback-after-seed 0-ULP parity, spec=0->spec=1 fail-closed guard, & adversarial state/mark headers!
+  if (m5_forward_has_mtp(f)) {
+    // Q1: seed [0..6), step+seed [6..9), rollback 2 to pos=7 -> MUST stay draft_ready and match fresh [0..7) 0-ULP!
+    CHECK(m5_seq_reset_to(s2, err));
+    CHECK(m5_seq_reset_to(s3, err));
+    uint32_t l6 = g.n_prompt, l3 = 3, l1 = 1;
+    CHECK(m5_step(f, &s2, &l6, 1, g.prompt_ids.data(), nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s2, 0, (int32_t) l6, err));
+    CHECK(m5_step(f, &s2, &l3, 1, dec_toks.data(), nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s2, (int32_t) l6, (int32_t) (l6 + l3), err));
+    CHECK(m5_seq_rollback(s2, 2));
+    CHECK(m5_seq_position(s2) == (int32_t) (l6 + 1));
+    CHECK(m5_seq_draft_ready(s2));
+
+    CHECK(m5_step(f, &s3, &l6, 1, g.prompt_ids.data(), nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s3, 0, (int32_t) l6, err));
+    CHECK(m5_step(f, &s3, &l1, 1, &dec_toks[0], nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s3, (int32_t) l6, (int32_t) (l6 + 1), err));
+
+    int32_t d_rb[M5_MTP_BLOCK] = {0}, d_ref[M5_MTP_BLOCK] = {0};
+    float c_rb[M5_MTP_BLOCK] = {0}, c_ref[M5_MTP_BLOCK] = {0};
+    int k_rb = 0, k_ref = 0;
+    CHECK(m5_mtp_draft_all(f, &s2, &dec_toks[1], 1, g.n_mtp, 0.0f, 0.0f, d_rb, c_rb, M5_MTP_BLOCK, &k_rb, err));
+    CHECK(m5_mtp_draft_all(f, &s3, &dec_toks[1], 1, g.n_mtp, 0.0f, 0.0f, d_ref, c_ref, M5_MTP_BLOCK, &k_ref, err));
+    CHECK(k_rb == (int) g.n_mtp && k_rb == k_ref);
+    for (int i = 0; i < k_ref; i++)
+      CHECK(d_rb[i] == d_ref[i] && memcmp(&c_rb[i], &c_ref[i], 4) == 0);
+    // And stepping+seeding after rollback must also match fresh s3 stepping+seeding!
+    CHECK(m5_step(f, &s2, &l1, 1, &dec_toks[1], nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s2, (int32_t) (l6 + 1), (int32_t) (l6 + 2), err));
+    CHECK(m5_step(f, &s3, &l1, 1, &dec_toks[1], nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s3, (int32_t) (l6 + 1), (int32_t) (l6 + 2), err));
+    CHECK(m5_mtp_draft_all(f, &s2, &dec_toks[2], 1, g.n_mtp, 0.0f, 0.0f, d_rb, c_rb, M5_MTP_BLOCK, &k_rb, err));
+    CHECK(m5_mtp_draft_all(f, &s3, &dec_toks[2], 1, g.n_mtp, 0.0f, 0.0f, d_ref, c_ref, M5_MTP_BLOCK, &k_ref, err));
+    CHECK(k_rb == k_ref && k_rb == (int) g.n_mtp);
+    for (int i = 0; i < k_ref; i++)
+      CHECK(d_rb[i] == d_ref[i] && memcmp(&c_rb[i], &c_ref[i], 4) == 0);
+    printf("PASS 0.34.2 Q1: 0-ULP MTP rollback-after-seed & re-seed parity\n");
+
+    // Q2: spec=0 -> spec=1 unseeded gap keeps drafting (the gap zeroed): draft_ready now and after the next round
+    CHECK(m5_seq_reset_to(s2, err));
+    uint32_t l4 = 4, l2 = 2;
+    CHECK(m5_step(f, &s2, &l4, 1, g.prompt_ids.data(), nullptr, err));
+    /* deliberately skip seeding [0..4) (simulating spec=0 history) */
+    CHECK(m5_step(f, &s2, &l2, 1, g.prompt_ids.data() + 4, nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s2, 4, 6, err));
+    CHECK(m5_seq_draft_ready(s2));
+    CHECK(m5_mtp_draft_all(f, &s2, &dec_toks[0], 1, g.n_mtp, 0.0f, 0.0f, d_rb, c_rb, M5_MTP_BLOCK, &k_rb, err));
+    CHECK(k_rb == (int) g.n_mtp);
+    CHECK(m5_step(f, &s2, &l1, 1, &dec_toks[0], nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s2, 6, 7, err));
+    CHECK(m5_seq_draft_ready(s2));
+    printf("PASS 0.34.2 Q2: spec=0->spec=1 unseeded gap keeps drafting (gap zeroed, draft_ready)\n");
+
+    // Q7: save/load + mark_save/mark_load with seeded MTP + adversarial header checks
+    CHECK(m5_seq_reset_to(s2, err));
+    CHECK(m5_step(f, &s2, &l6, 1, g.prompt_ids.data(), nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s2, 0, (int32_t) l6, err));
+    MemBuf st_mtp = {{}, 0};
+    const uint64_t stb = m5_seq_state_bytes(s2);
+    CHECK(m5_seq_save_to(s2, mem_sink, &st_mtp, err) && st_mtp.data.size() == stb);
+    const uint64_t mkb = m5_seq_mark_bytes(s2);
+    std::vector<uint8_t> mk_mtp(mkb);
+    CHECK(m5_seq_mark_save(s2, mk_mtp.data(), mkb, err));
+
+    // Load valid MTP state onto s3 and verify post-load drafts match 0-ULP
+    CHECK(m5_seq_load_from(s3, stb, mem_src, &st_mtp, err));
+    CHECK(m5_seq_draft_ready(s3));
+    CHECK(m5_mtp_draft_all(f, &s3, &top1, 1, g.n_mtp, 0.0f, 0.0f, d_rb, c_rb, M5_MTP_BLOCK, &k_rb, err));
+    CHECK(k_rb == (int) g.n_mtp);
+    for (int i = 0; i < (int) g.n_mtp; i++)
+      CHECK(d_rb[i] == drafts[i] && memcmp(&c_rb[i], &confs[i], 4) == 0);
+
+    // Adversarial Q7a: mark_load onto an unseeded sequence (s2 reset + stepped without seed -> s2->mtp_pos == 0 < h.mtp_pos == 5)
+    CHECK(m5_seq_reset_to(s2, err));
+    CHECK(m5_step(f, &s2, &l6, 1, g.prompt_ids.data(), nullptr, err));
+    CHECK(!m5_seq_mark_load(s2, mk_mtp.data(), mkb, err));
+
+    // Adversarial Q7b: forged header with mtp_pos == pos (pos=6, mtp_pos=6) must be refused by mark_load
+    std::vector<uint8_t> bad_mk = mk_mtp;
+    /* M5StateHeader layout: u32 magic, u32 ver, u64 id, i32 pos (@16), i32 mtp_pos (@20), i32 mtp_pend_pos (@24), u32 mtp_ready (@28) */
+    int32_t bad_mtp_pos = (int32_t) l6;
+    memcpy(bad_mk.data() + 20, &bad_mtp_pos, 4);
+    CHECK(!m5_seq_mark_load(s3, bad_mk.data(), mkb, err));
+    printf("PASS 0.34.2 Q7: state/mark MTP load parity & adversarial header checks\n");
+  }
+
   const uint64_t* pk_res = m5_forward_picks(f);
   CHECK(pk_res != nullptr);
   const size_t n_slots = (size_t) w->geo.n_moe + (m5_forward_has_mtp(f) ? 1u : 0u);

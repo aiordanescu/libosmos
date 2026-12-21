@@ -263,6 +263,66 @@ static void shape(const Gguf* g, const Shape& s) {
   CHECK(hipFree(w) == hipSuccess && hipFree(x) == hipSuccess && hipFree(y) == hipSuccess && hipFree(y1) == hipSuccess);
 }
 
+// 0.34.2 synthetic wide-tile 0-ULP parity for BF16, MXFP8, and Q8_0 across M=1..77 (covers NW=12/16/20/24/32!)
+static void test_wide_synthetic() {
+  constexpr uint32_t R = 192u, C = 768u, kMaxM = 77u;
+  struct Case { uint32_t type; uint32_t bsz; const char* name; };
+  const Case cases[] = {{30u, 64u, "BF16"}, {43u, 33u, "MXFP8"}, {8u, 34u, "Q8_0"}};
+  std::vector<float> hx((size_t) kMaxM * C);
+  for (float& v : hx) v = uniform();
+  float *dx = nullptr, *dy = nullptr, *dy1 = nullptr;
+  CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess);
+  CHECK(hipMalloc(&dy, (size_t) kMaxM * R * 4) == hipSuccess);
+  CHECK(hipMalloc(&dy1, (size_t) kMaxM * R * 4) == hipSuccess);
+  CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+
+  for (const Case& cs : cases) {
+    const uint64_t nb = (uint64_t) R * (C / 32u);
+    std::vector<uint8_t> hw(nb * cs.bsz);
+    for (size_t i = 0; i < hw.size(); i++) hw[i] = (uint8_t) ((i * 53u + 17u) ^ (i >> 4));
+    if (cs.type == 30u) {
+      for (uint64_t i = 0; i < (uint64_t) R * C; i++) {
+        uint16_t b = (uint16_t) (((i & 1u) ? 0x8000u : 0u) | (0x3C00u + (i % 512u)));
+        std::memcpy(hw.data() + i * 2u, &b, 2);
+      }
+    } else if (cs.type == 43u) {
+      for (uint64_t b = 0; b < nb; b++) {
+        uint8_t* p = hw.data() + b * 33u;
+        p[0] = (uint8_t) (118u + (b % 9u));
+        for (uint32_t j = 1; j < 33u; j++)
+          if ((p[j] & 0x7Fu) == 0x7Fu) p[j] &= 0xFEu;
+      }
+    } else if (cs.type == 8u) {
+      for (uint64_t b = 0; b < nb; b++) {
+        uint16_t h = (uint16_t) (((b & 1u) ? 0x8000u : 0u) | (0x2400u + (b & 0x03FFu)));
+        std::memcpy(hw.data() + b * 34u, &h, 2);
+      }
+    }
+    uint8_t* dw = nullptr;
+    CHECK(hipMalloc(&dw, hw.size()) == hipSuccess);
+    CHECK(hipMemcpy(dw, hw.data(), hw.size(), hipMemcpyHostToDevice) == hipSuccess);
+    for (uint32_t t = 0; t < kMaxM; t++)
+      CHECK(mv_strided(cs.type, dw, R, C, dx + (size_t) t * C, C, 1, dy1 + (size_t) t * R, R, nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess);
+    std::vector<float> ref((size_t) kMaxM * R);
+    CHECK(hipMemcpy(ref.data(), dy1, ref.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+
+    for (uint32_t M : {2u, 4u, 8u, 9u, 12u, 16u, 17u, 20u, 24u, 25u, 32u, 33u, 40u, 48u, 64u, 77u}) {
+      CHECK(mv_strided(cs.type, dw, R, C, dx, C, M, dy, R, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      std::vector<float> got((size_t) M * R);
+      CHECK(hipMemcpy(got.data(), dy, got.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      if (std::memcmp(got.data(), ref.data(), got.size() * 4) != 0) {
+        std::fprintf(stderr, "0-ULP FAIL mv wide synthetic %s M=%u\n", cs.name, M);
+        std::exit(1);
+      }
+    }
+    CHECK(hipFree(dw) == hipSuccess);
+  }
+  CHECK(hipFree(dx) == hipSuccess && hipFree(dy) == hipSuccess && hipFree(dy1) == hipSuccess);
+  std::printf("  synthetic BF16/MXFP8/Q8_0 wide tiles (M=1..77, NW=12/16/20/24/32) 0-ULP == solo\n");
+}
+
 int main() {
   std::printf("[test_mv_gpu] start\n");
   char path[512];
@@ -279,6 +339,7 @@ int main() {
   CHECK(!mv_run(8, nullptr, 8, 256, nullptr, 0, nullptr, nullptr) && !mv_run(8, nullptr, 8, 256, nullptr, 9, nullptr,
                                                                                 nullptr));
   std::printf("  refusals: unknown type, cols not whole blocks, 0 or 9 tokens\n");
+  test_wide_synthetic();
   char err[OSMOS_ERR] = "";
   Gguf* g = nullptr;
   if (which != TestModel::kNone) {

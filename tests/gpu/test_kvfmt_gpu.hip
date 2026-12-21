@@ -237,6 +237,39 @@ static void verify_fused_fp4() {
   std::printf("  fused FP4 kernels (ops_rms_rope_fp4, ops_rope_fp4): bit-exact vs separate ops\n");
 }
 
+// every E4M3 code's three decodes (round.h): e4m3_value_finite never NaN (0x7F/0xFF its normal neighbours' bits,
+// +-480 - the sm_89+ hardware cvt makes them NaN, 2026-12-20), e4m3_value NaN exactly there, and ue4m3_value as ggml
+// reads an NVFP4 scale (0x7F zero, 0xFF 480)
+__global__ void e4m3_codes_kernel(float* fin, float* val, float* ue) {
+  const uint32_t c = threadIdx.x;
+  fin[c] = rnd::e4m3_value_finite(c);
+  val[c] = rnd::e4m3_value(c);
+  ue[c] = rnd::ue4m3_value(c);
+}
+static float e4m3_ref(uint32_t c) {  // the code's value by its definition: sign, exponent bias 7, 3 mantissa bits
+  const uint32_t m = c & 7, e = (c >> 3) & 15;
+  const float v = e ? std::ldexp(1.0f + m / 8.0f, (int) e - 7) : std::ldexp((float) m, -9);
+  return c & 0x80 ? -v : v;
+}
+static void e4m3_codes() {
+  float *fin = nullptr, *val = nullptr, *ue = nullptr;
+  CHECK(hipMalloc(&fin, 256 * 4) == hipSuccess && hipMalloc(&val, 256 * 4) == hipSuccess &&
+        hipMalloc(&ue, 256 * 4) == hipSuccess);
+  e4m3_codes_kernel<<<1, 256>>>(fin, val, ue);
+  std::vector<float> f = host(fin, 256), v = host(val, 256), u = host(ue, 256);
+  for (uint32_t c = 0; c < 256; c++) {
+    const float r = e4m3_ref(c);
+    uint32_t fb, rb;
+    std::memcpy(&fb, &f[c], 4), std::memcpy(&rb, &r, 4);
+    CHECK(fb == rb);  // (bits: -0 kept)
+    CHECK((c & 0x7F) == 0x7F ? std::isnan(v[c]) : std::memcmp(&v[c], &r, 4) == 0);
+    CHECK(c == 0x7F ? u[c] == 0.0f : u[c] == e4m3_ref(c & 0x7F));
+  }
+  CHECK(f[0xFF] == -480.0f && u[0xFF] == 480.0f);
+  CHECK(hipFree(fin) == hipSuccess && hipFree(val) == hipSuccess && hipFree(ue) == hipSuccess);
+  std::printf("  E4M3 decodes: 256 codes, finite never NaN (0xFF scale 480), NaN only at 0x7F/0xFF\n");
+}
+
 int main() {
   std::printf("[test_kvfmt_gpu] start\n");
   int ndev = 0;
@@ -252,6 +285,7 @@ int main() {
         !ops_kv_unpack(KV_FP4_E4M3, x, 1, 40, x, nullptr) && !ops_kv_unpack(9, x, 1, 512, x, nullptr));
   CHECK(hipFree(x) == hipSuccess);
   std::printf("  refusals: a row not whole blocks, n not whole rows, an unknown format\n");
+  e4m3_codes();
   trip("FP8", KV_FP8, 512);
   trip("FP4 E4M3/16", KV_FP4_E4M3, 512);
   trip("FP4 pow2/32", KV_FP4_POW2, 128);

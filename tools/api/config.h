@@ -23,6 +23,9 @@ typedef struct Config
   bool preserve_thinking;
   bool stream_ngram;
   bool kv_q8;
+  bool kv_q4;
+  char devices[64];
+  unsigned cpu_threads;
   bool no_int8;
   bool int4;
   bool int4_dense; /* "int4": "dense" (int4 set too) */

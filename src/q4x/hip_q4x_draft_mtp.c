@@ -174,6 +174,8 @@ static bool seed_chunk(Q4xForward *f, Q4xSeq *const *todo_s, const int32_t *todo
     ok = copy(todo_s[i]->pend, rows + (uint64_t)(todo_to[i] - 1 - todo_s[i]->step_pos0) * hd, hd * F);
   }
   f->b.overflow = saved_ovf;
+  if (ok)
+    f->st_busy = true;
   if (!ok) /* fail closed: drain async work, reset drafter overflow, and clear pend_pos / mtp_seed_from */
   {
     (void)q4x_drain_streams(f);
@@ -345,6 +347,7 @@ static bool step(Q4xForward *f, Q4xSeq *const *s, const int32_t *tok, const int3
       gpu_stream_wait(f->wait_ev, NULL, true);
   if (!ok)
     return false;
+  f->st_busy = false;
   if (*f->df_pin_overflow)
   {
     *ovf_hit = true;
@@ -391,6 +394,23 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
   f->b.overflow = f->df_overflow;
   bool ok = true, ovf_hit = false;
   const char *stage = "the MTP head's h";
+  /* Pre-reserve MTP draft pages across all eligible lanes in one batched call (fallback per-lane if pool near full) */
+  KvSeqPages *need_kv[Q4X_MAX_RUNS];
+  uint64_t need_tok[Q4X_MAX_RUNS];
+  uint32_t n_need = 0;
+  for (uint32_t i = 0; i < n; i++)
+  {
+    if (df_ovf_is_poisoned(&f->mtp_ovf_tr, s[i]->mtp_seed_gen) || !max_d || (uint32_t)s[i]->pos + 1 >= f->max_ctx)
+      continue;
+    const uint32_t room = f->max_ctx - 1u - (uint32_t)s[i]->pos;
+    const uint32_t lane_max = max_d < room ? max_d : room;
+    const uint64_t want = (uint64_t)s[i]->pos + lane_max;
+    if (want > (uint64_t)s[i]->kv.n_pages * KV_PAGE_TOKENS)
+      need_kv[n_need] = &s[i]->kv, need_tok[n_need] = want, n_need++;
+  }
+  if (n_need && !kv_pool_reserve_gpu(f->kv_pool, need_kv, need_tok, n_need, NULL, NULL, NULL))
+    for (uint32_t i = 0; i < n_need; i++)
+      (void)kv_pool_reserve_one_gpu(f->kv_pool, need_kv[i], need_tok[i], NULL, NULL, NULL);
   for (uint32_t i = 0; i < n; i++)
   {
     counts[i] = 0, limit[i] = 0;
@@ -404,11 +424,6 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
       continue;
     const uint32_t room = f->max_ctx - 1u - (uint32_t)s[i]->pos;
     const uint32_t lane_max = max_d < room ? max_d : room;
-    /* MTP writes draft rows at pos .. pos + lane_max - 1 into mkc_pool/mvc_pool/mixk_pool: best-effort pre-reserve
-       pages past s[i]->pos (trimmed back on exit). If the pool is full, cap this lane's drafts to its owned pages. */
-    const uint64_t want = (uint64_t)s[i]->pos + lane_max;
-    if (want > (uint64_t)s[i]->kv.n_pages * KV_PAGE_TOKENS)
-      (void)kv_pool_reserve_one_gpu(f->kv_pool, &s[i]->kv, want, NULL, NULL, NULL);
     const uint64_t cap = (uint64_t)s[i]->kv.n_pages * KV_PAGE_TOKENS;
     const uint32_t avail = cap > (uint64_t)s[i]->pos ? (uint32_t)(cap - (uint64_t)s[i]->pos) : 0;
     limit[i] = lane_max < avail ? lane_max : avail;
@@ -510,7 +525,12 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
   }
   for (uint32_t i = 0; i < n; i++)
     if (drained)
+    {
       kv_pool_trim(f->kv_pool, &s[i]->kv, (uint64_t)s[i]->pos);
+      for (uint32_t d = 1; d < f->n_stages; d++)
+        if (s[i]->stage_seq[d] && s[i]->stage_seq[d]->kv_synced > s[i]->kv.n_pages)
+          s[i]->stage_seq[d]->kv_synced = s[i]->kv.n_pages;
+    }
     else
       s[i]->broken = true;
   if (ovf_hit)

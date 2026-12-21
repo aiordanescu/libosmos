@@ -24,18 +24,20 @@ bool round_lane_will_step(const Multi *m, const Lane *ln)
 {
   if (ln->st != ANSWERING)
     return false;
+  if (ln->t_emitted)
+    return true;
   return !server_eos(m->sv, ln->t) && ln->produced + 1 < ln->limit &&
          (uint32_t)oseq_position(ln->c->s) + 1 < m->sv->max_ctx;
 }
 
-/* emit already-sampled pending token and judge whether the lane continues into this round's batch */
+/* emit already-sampled pending token (if not already emitted) and judge whether the lane continues into this batch */
 static bool greedy_goes_on(Multi *m, Lane *ln)
 {
-  emit_tok_q(m, ln, ln->t), ln->produced++;
-  if (server_eos(m->sv, ln->t))
-    return lane_finish_q(m, ln, "stop"), false;
-  if (ln->produced >= ln->limit || (uint32_t)oseq_position(ln->c->s) + 1 >= m->sv->max_ctx)
-    return lane_finish_q(m, ln, "length"), false;
+  if (ln->t_emitted)
+    return ln->t_emitted = false, true;
+  if (!multi_emit_pending(m, ln))
+    return false;
+  ln->t_emitted = false;
   return true;
 }
 
@@ -112,7 +114,8 @@ int round_plan_lanes(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float 
     Lane *ln = &m->lane[i];
     if (ln->st != ANSWERING)
       continue;
-    emitted = true;
+    if (!ln->t_emitted)
+      emitted = true;
     if (!greedy_goes_on(m, ln))
       continue;
     k[n] = 0, go[n] = ln;
@@ -145,10 +148,7 @@ int round_plan_lanes(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float 
       const uint32_t extra = pd > p1 ? pd - p1 : 0;
       if (extra > 0)
       {
-        if (free_p < need_draft + extra)
-          free_p = multi_reclaim_idle(m, need_draft + extra, -1);
-        if (m->fatal)
-          return *need1_out = 0, 0;
+        /* never evict a warm IDLE conversation just for an optional speculative page boundary */
         if (free_p < need_draft + extra)
           continue;
         need_draft += extra;

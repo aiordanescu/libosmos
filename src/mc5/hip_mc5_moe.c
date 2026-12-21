@@ -186,9 +186,10 @@ static bool read_experts(Mc5Forward *f, int l, uint32_t n, bool x16_ready, const
                        D, f->st);
 }
 
-static bool w4a4_routed_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sidx)
+static bool w4a4_routed_experts(Mc5Forward *f, int l, uint32_t n, const int32_t **sidx, bool fused_router)
 {
   const Mc5Geometry *g = &f->w->geo;
+  const Mc5Layer *L = &f->w->layer[l];
   const uint32_t K = (uint32_t)g->n_used, E = (uint32_t)g->n_experts, nk = n * K;
   const uint32_t D = (uint32_t)g->n_embd, ffe = (uint32_t)g->ff_exp;
   const uint32_t chunk = n < W4A4_GROUP_CHUNK ? n : W4A4_GROUP_CHUNK;
@@ -197,9 +198,16 @@ static bool w4a4_routed_experts(Mc5Forward *f, int l, uint32_t n, const int32_t 
   const W4a4Act x_act = {f->w4_q, f->w4_sx, D, n};
   const W4a4Act h_act = {f->w4_hq, f->w4_hsx, ffe, nk};
   *sidx = f->sidx;
-  return w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->gidx, f->sidx, f->wsel, NULL, NULL, f->cnt, f->xrow,
-                    (const void **)f->wptr, f->fault, NULL, f->st) &&
-         w4a4_quant_x(f->xn, D, n, D, &x_act, f->st) &&
+  const bool routed =
+      fused_router
+          ? w4a4_route_scored_quant(f->logit_r, mc5_fv(f, L->router_bias), n, K, E, g->expert_scale, OPS_SCORE_SIGMOID,
+                                    chunk, tab, nk > W4A4_ROUTE_MAX_EXPERTS ? f->idx : NULL,
+                                    nk > W4A4_ROUTE_MAX_EXPERTS ? f->wtok : NULL, f->gidx, f->sidx, f->wsel, f->cnt,
+                                    f->xrow, (const void **)f->wptr, f->fault, NULL, f->xn, D, &x_act, f->st)
+          : (w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->gidx, f->sidx, f->wsel, NULL, NULL, f->cnt,
+                        f->xrow, (const void **)f->wptr, f->fault, NULL, f->st) &&
+             w4a4_quant_x(f->xn, D, n, D, &x_act, f->st));
+  return routed &&
          w4a4_group_gate_up_swiglu((const void *const *)f->wptr, (const void *const *)f->wptr + max_ent, f->cnt,
                                    f->xrow, f->gidx, max_ent, chunk, ffe, D, &x_act, INFINITY, f->wsel, &h_act,
                                    f->st) &&
@@ -232,9 +240,11 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
      kernels, same read-only xn, disjoint buffers (x16/ga_sh/up_sh/act_sh/sh vs router F32 & q8 xq/xqd), bit-exact
      with st (including mixed-type shared experts via mc5_mat_pair_on) */
   const bool side = !read && !f->probe && f->pf.on < 2 && (!f->int4 || n <= MC5_W4_SIDE_TOKENS);
+  const bool w4_fused_ok = f->w4a4_experts && !f->probe && E <= OPS_MAX_EXPERTS &&
+                           E <= W4A4_ROUTE_SCORED_MAX_EXPERTS && K <= OPS_MAX_TOPK && K <= W4A4_ROUTE_MAX_K;
   if (side)
   {
-    const bool fused_router = f->whole && !f->w4a4_experts;
+    const bool fused_router = f->w4a4_experts ? w4_fused_ok : f->whole;
     bool sh_ready = ready;
     const W4a4Act sh_in = {f->w4_sq, f->w4_ssx, D, n}, sh_mid = {f->w4_shq, f->w4_shsx, sh, n};
     const bool ok =
@@ -264,7 +274,7 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
         mv_strided(L->router->type, mc5_dev(f, L->router), E, D, f->xn, D, n, f->logit_r, E, f->st) &&
         (fused_router || ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale,
                                            OPS_SCORE_SIGMOID, n, f->idx, f->wtok, f->st)) &&
-        (f->w4a4_experts ? w4a4_routed_experts(f, l, n, &sidx) : decode_experts(f, l, n, &sidx, fused_router)) &&
+        (f->w4a4_experts ? w4a4_routed_experts(f, l, n, &sidx, fused_router) : decode_experts(f, l, n, &sidx, fused_router)) &&
         hipStreamWaitEvent((hipStream_t)f->st, f->e_sh_out, 0) == hipSuccess &&
         (fuse_post ? ops_gather_sum_add_rms_x16(f->h, f->eg_y, sidx, K, n, D, f->sh,
                                                 next_w ? mc5_fv(f, next_w) : NULL, g->rms_eps, next_xn,
@@ -277,14 +287,14 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next
   const W4a4Act sh_in = {f->w4_q, f->w4_sx, D, n}, sh_mid = {f->w4_hq, f->w4_hsx, sh, n};
   return mc5_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
          mv_strided(L->router->type, mc5_dev(f, L->router), E, D, f->xn, D, n, f->logit_r, E, f->st) &&
-         ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID, n, f->idx,
-                           f->wtok, f->st) &&
+         (w4_fused_ok || ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale,
+                                           OPS_SCORE_SIGMOID, n, f->idx, f->wtok, f->st)) &&
          mc5_part(f, 5, &t) &&
-         (f->w4a4_experts ? w4a4_routed_experts(f, l, n, &sidx)
+         (f->w4a4_experts ? w4a4_routed_experts(f, l, n, &sidx, w4_fused_ok)
           : read          ? read_experts(f, l, n, ready, &sidx)
                           : decode_experts(f, l, n, &sidx, false)) &&
          mc5_part(f, 6, &t) &&
-         (sh_w4 ? (w4a4_quant_x(f->xn, D, n, D, &sh_in, f->st) &&
+         (sh_w4 ? ((f->w4a4_experts || w4a4_quant_x(f->xn, D, n, D, &sh_in, f->st)) &&
                    w4a4_gate_up_swiglu(mc5_dev(f, L->sh_gate), mc5_dev(f, L->sh_up), sh, D, &sh_in, n, &sh_mid, f->st) &&
                    w4a4_mat(mc5_dev(f, L->sh_down), D, sh, &sh_mid, n, f->sh, D, f->st))
           : fused_sh

@@ -289,6 +289,7 @@ int main() {
     osmos_clear(err);
     Lfm3Forward* ft = lfm3_forward_create(w, &ot, err);
     CHECK(ft && lfm3_forward_kv_pages(ft) == 1 && lfm3_forward_kv_used(ft) == 0);
+    CHECK(lfm3_forward_kv_bytes(ft) == lfm3_kv_page_bytes(&w->geo, false));  // dense: a page's keys and values
     osmos_clear(err);
     Lfm3Seq* st = lfm3_seq_create(ft, err);
     CHECK(st && lfm3_step(ft, st, ids.data(), 400, 1, err) && lfm3_seq_pages(st) == 1 && lfm3_forward_kv_used(ft) == 1);
@@ -365,6 +366,9 @@ int main() {
       osmos_clear(err);
       Lfm3Forward* fs = lfm3_forward_create(w, &os, err);
       CHECK(fs);
+      // the pool's bytes, LSA's slabs too, a page each what the engine's facts and --kv-bytes size it by
+      CHECK(lfm3_forward_kv_bytes(fs) == (uint64_t) lfm3_forward_kv_pages(fs) * lfm3_kv_page_bytes(&w->geo, true));
+      CHECK(lfm3_kv_page_bytes(&w->geo, true) > lfm3_kv_page_bytes(&w->geo, false));
       lfm3_forward_kv_shuffle(fs, 0x5a1a220ULL);
       osmos_clear(err);
       Lfm3Seq *one = lfm3_seq_create(fs, err), *three = lfm3_seq_create(fs, err);

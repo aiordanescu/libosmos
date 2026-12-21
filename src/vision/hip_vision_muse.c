@@ -135,7 +135,7 @@ static bool block_muse(OsmosVision *v, const VitLayer *L, uint32_t layer_idx, ui
                          v->overflow, v->stream),
         "attn_window");
   RUN(mm_tokens_x16(L->out_type, L->out_w, e, v->a, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_out");
-  RUN(vit_residual(v->h, v->a, NULL, L->out_b, n, e, v->stream), "attn_residual");
+  RUN(vit_residual(v->h, v->a, NULL, L->out_b, NULL, n, e, v->stream), "attn_residual");
 
   RUN(vit_layernorm(v->h, n, e, L->ln2_w, L->ln2_b, s->eps, NULL, v->x16, 1, v->overflow, v->stream), "ln2");
   RUN(mm_tokens_x16(L->up_type, L->up_w, ff, v->t, ff, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "ffn_up");
@@ -145,7 +145,7 @@ static bool block_muse(OsmosVision *v, const VitLayer *L, uint32_t layer_idx, ui
       "ffn_down_hi");
   RUN(mm_tokens_x16(L->down_type, L->down_w, e, v->t, e, NULL, 0, NULL, 0, L->down_cols, v->x16_lo, n, v->stream),
       "ffn_down_lo");
-  RUN(vit_residual(v->h, v->a, v->t, L->down_b, n, e, v->stream), "ffn_residual");
+  RUN(vit_residual(v->h, v->a, v->t, L->down_b, NULL, n, e, v->stream), "ffn_residual");
   return ok;
 }
 

@@ -204,6 +204,7 @@ bool http_send_h(const Http *h, int status, const char *type, const char *body, 
 bool http_send_head(const Http *h, int status, const char *type, size_t n, const char *head);
 bool http_preflight(const Http *h);
 bool http_stream_open_h(const Http *h, const char *head);
+bool http_stream_open_raw_h(const Http *h, const char *head, const char *first, size_t n);
 bool http_stream_raw(int fd, const char *data, size_t n);
 bool http_stream_event(int fd, const char *data, size_t n);
 bool http_stream_comment(int fd);

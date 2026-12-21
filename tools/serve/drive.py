@@ -176,6 +176,12 @@ def pack_serve_args(cfg, include_drafter=True):
         args.append("--no-guess")
     if cfg.get("kv_q8"):
         args.append("--kv-q8")
+    if cfg.get("kv_q4"):
+        args.append("--kv-q4")
+    if cfg.get("devices"):
+        args += ["--devices", str(cfg["devices"])]
+    if cfg.get("cpu_threads"):
+        args += ["--cpu-threads", str(cfg["cpu_threads"])]
     if cfg.get("int8") is False:
         args.append("--no-int8")
     if cfg.get("int4") == "dense":

@@ -108,6 +108,8 @@ bool lfm3_seq_rollback(Lfm3Seq *s, uint32_t n)
   lfm3_join_closer(s->f);
   if (s->broken || n > lfm3_seq_reach(s))
     return false;
+  if (!n)
+    return true;
   if (!lfm3_drain_st(s->f))
   {
     s->broken = true;

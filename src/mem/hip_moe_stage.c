@@ -7,8 +7,8 @@
 #include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/run/gpu.h"
 
-bool moe_experts_begin(Membrane *mem, bool whole, uint32_t ml, uint32_t E, const MoeRoute *rt, uint32_t picks,
-                       char err[OSMOS_ERR])
+bool moe_experts_begin(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
+                       const MoeRoute *rt, uint32_t picks, char err[OSMOS_ERR])
 {
   if (whole)
     return true;
@@ -17,11 +17,19 @@ bool moe_experts_begin(Membrane *mem, bool whole, uint32_t ml, uint32_t E, const
   if (!membrane_visit(mem, ml, picks >= E, merr))
     return false;
   for (uint32_t j = 0; picks < E && j < rt->runs; j++)
+  {
+    if (h_tab && h_tab[(uint64_t)ml * 3u * E + rt->expert[j]])
+      continue; /* Tier 0 VRAM resident: never tracked in membrane */
     for (uint32_t q = 0; q < rt->count[j]; q++)
       membrane_score(mem, ml * E + rt->expert[j]);
-  for (uint32_t j = 0; j < rt->runs; j++) /* hold every distinct pick first so cold reads overlap */
+  }
+  for (uint32_t j = 0; j < rt->runs; j++) /* hold every distinct non-VRAM pick first so cold reads overlap */
+  {
+    if (h_tab && h_tab[(uint64_t)ml * 3u * E + rt->expert[j]])
+      continue;
     if (!membrane_hold(mem, ml * E + rt->expert[j], merr))
       return false;
+  }
   return true;
 }
 
@@ -38,15 +46,24 @@ bool moe_experts_finish(Membrane *mem, bool whole, const void *const *h_tab, uin
   char local[OSMOS_ERR] = "";
   char *merr = err ? err : local;
   for (uint32_t j = 0; j < rt->runs; j++)
+  {
+    const uint64_t base = (uint64_t)ml * 3u * E + rt->expert[j];
+    if (h_tab && h_tab[base])
+    {
+      for (int k = 0; k < 3; k++)
+        h_ex[j][k] = h_tab[base + (uint64_t)k * E];
+      continue;
+    }
     if (!membrane_wait(mem, ml * E + rt->expert[j], h_ex[j], merr))
       return false;
+  }
   return true;
 }
 
 bool moe_experts_in_memory(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
                            const MoeRoute *rt, uint32_t picks, const void *(*h_ex)[3], char err[OSMOS_ERR])
 {
-  return moe_experts_begin(mem, whole, ml, E, rt, picks, err) &&
+  return moe_experts_begin(mem, whole, h_tab, ml, E, rt, picks, err) &&
          moe_experts_finish(mem, whole, h_tab, ml, E, rt, h_ex, err);
 }
 

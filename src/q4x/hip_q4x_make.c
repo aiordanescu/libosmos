@@ -21,16 +21,16 @@
 
 #define F sizeof(float)
 
-void q4x_forward_destroy(Q4xForward *f)
+void q4x_stage_destroy_body(Q4xForward *f)
 {
   if (!f)
     return;
   (void)hipDeviceSynchronize(); /* a failed step's kernels done: the experts' host memory is unmapped below */
   q4x_npu_destroy(f);            /* its imports of the buffers and weights first: freed below */
   q4x_recur_destroy(f);
-  membrane_destroy(f->mem); /* its readers stopped, then its memory */
-  host_slots_destroy(f->exp_slots), host_slots_destroy(f->exp_stream);
+  experts_destroy(&f->ex); /* its readers stopped, then its memory (VRAM slabs + pinned host slots) */
   w4a4_experts_destroy(&f->w4_ex);
+  free((void *)f->h_tab);
   for (int i = 0; f->exp_fds && i < f->w->model->n_files; i++)
     if (f->exp_fds[i] >= 0)
       close(f->exp_fds[i]);
@@ -42,11 +42,11 @@ void q4x_forward_destroy(Q4xForward *f)
   q4x_free_table(f, f->w->model, f->dev);
   if (f->w->table && f->tab_dev)
     q4x_free_table(f, f->w->table, f->tab_dev);
-  if (f->w->overlay)
+  if (f->w->overlay && f->ov_dev)
     q4x_free_table(f, f->w->overlay, f->ov_dev);
   if (f->mtp && f->mtp_dev)
     q4x_free_table(f, f->mtp->model, f->mtp_dev);
-  if (f->df)
+  if (f->df && f->df_dev)
     q4x_free_table(f, f->df->model, f->df_dev);
   df_buffers_free(&f->d);
   if (f->stream_ngram)
@@ -83,6 +83,14 @@ void q4x_forward_destroy(Q4xForward *f)
                               the experts' table, the n-gram stage): from the record - the readers stopped above */
   kv_pool_destroy(f->kv_pool);
   free(f->sub_seq);
+}
+
+void q4x_forward_destroy(Q4xForward *f)
+{
+  if (!f)
+    return;
+  q4x_mgpu_destroy_stages(f);
+  q4x_stage_destroy_body(f);
   free(f);
 }
 
@@ -109,6 +117,19 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
     return osmos_fail(err, "q4x: --int4 cannot be combined with --no-int8"), NULL;
   if (o->int4 && o->npu)
     return osmos_fail(err, "q4x: --int4 cannot be combined with --npu"), NULL;
+  if (o->n_devices >= 2u && o->recur.path)
+    return osmos_fail(err, "q4x: --devices cannot be combined with --recur"), NULL;
+  if (o->n_devices >= 2u && o->npu)
+    return osmos_fail(err, "q4x: --devices cannot be combined with --npu"), NULL;
+  int dev0 = 0;
+  if (o->n_devices >= 1u)
+  {
+    dev0 = o->devices[0];
+    if (hipSetDevice(dev0) != hipSuccess)
+      return osmos_fail(err, "q4x: hipSetDevice(%d) failed", dev0), NULL;
+  }
+  else
+    (void)hipGetDevice(&dev0);
   Q4xForward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
@@ -117,10 +138,17 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   f->bf16_mm = w->output->type == QTYPE_BF16;
   f->int4 = o->int4;
   f->int4_dense = o->int4_dense;
+  f->lanes = o->lanes;
   f->no_int8 = o->no_int8;
   f->draft_depth = !o->no_draft_depth;
   f->vision = o->vision;
   f->ledger = o->ledger;
+  f->device_id = dev0;
+  f->layer_lo = 0;
+  f->layer_hi = w->geo.n_layers;
+  f->is_primary = true;
+  f->n_stages = 1u;
+  f->stages[0] = f;
   const Q4xDflash *df = o->dflash;
   /* a drafter's: its geometry these weights' (q4x_dflash_create's checks), its codebooks the selector's Q8_0 */
   const bool df_ok = !df || (df->geo.n_embd == w->geo.n_embd && df->geo.n_vocab == w->geo.n_vocab &&
@@ -181,6 +209,22 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   if (f->recur && o->npu)
     return osmos_fail(err, "recur: not beside the NPU (its experts' share not run under a looped core)"),
            q4x_forward_destroy(f), NULL;
+  uint32_t kv_tokens = o->kv_tokens ? o->kv_tokens : max_ctx;
+  uint32_t full_attn_slots = q4x_attn_slots(f);
+  if (o->kv_bytes && !kv_tokens_from_bytes(o->kv_bytes, q4x_kv_page_bytes(&w->geo, mtp != NULL, full_attn_slots),
+                                           &kv_tokens, err))
+    return q4x_forward_destroy(f), NULL;
+  uint32_t layer_lo[OSMOS_MAX_GPUS] = {0}, layer_hi[OSMOS_MAX_GPUS] = {(uint32_t)w->geo.n_layers};
+  const uint32_t n_stages = o->n_devices >= 2u ? o->n_devices : 1u;
+  if (n_stages > 1u)
+  {
+    const uint32_t kv_pages = kv_pages_for(kv_tokens, KV_PAGE_TOKENS);
+    if (!q4x_mgpu_plan(f, o, kv_pages, layer_lo, layer_hi, err))
+      return q4x_forward_destroy(f), NULL;
+    f->layer_lo = (int)layer_lo[0];
+    f->layer_hi = (int)layer_hi[0];
+    f->n_stages = n_stages;
+  }
   /* the weights' bytes - every file's tensors (but skipped/shadowed/membrane/unused inline MTP) - against the memory
      left, before any is read: a forward that cannot fit takes nothing */
   f->exp_units = q4x_weights_experts(w, NULL, NULL, 0) > 0;
@@ -191,9 +235,10 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   if (w->table && !f->stream_ngram)
     for (size_t i = 0; i < w->table->n_tensors; i++)
       weights += w->table->tensors[i].bytes;
+  const GgufTensor *ov_skip = f->stream_ngram ? w->ple_table : NULL;
   if (w->overlay)
     for (size_t i = 0; i < w->overlay->n_tensors; i++)
-      if (!f->stream_ngram || &w->overlay->tensors[i] != w->ple_table)
+      if (!q4x_skip_overlay(f, &w->overlay->tensors[i], ov_skip))
         weights += w->overlay->tensors[i].bytes;
   if (mtp && mtp->model != w->model)
     for (size_t i = 0; i < mtp->model->n_tensors; i++)
@@ -204,18 +249,13 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
       weights += f->df->model->tensors[i].bytes;
   if (w->layer[w->geo.ple_layer].ple_conv->type != QTYPE_F32)
     weights += gguf_values(w->layer[w->geo.ple_layer].ple_conv) * F;
-  uint32_t kv_tokens = o->kv_tokens ? o->kv_tokens : max_ctx;
   const uint32_t attn_slots = q4x_attn_slots(f);
-  if (o->kv_bytes && !kv_tokens_from_bytes(o->kv_bytes, q4x_kv_page_bytes(&w->geo, mtp != NULL, attn_slots),
-                                           &kv_tokens, err))
-    return q4x_forward_destroy(f), NULL;
   const uint64_t kv_est = q4x_kv_pool_bytes(&w->geo, mtp != NULL, attn_slots, kv_tokens);
   if (!q4x_room_left_past(f, weights + kv_est, "the forward", err))
     return q4x_forward_destroy(f), NULL;
-  const GgufTensor *ov_skip = f->stream_ngram ? w->ple_table : NULL;
   if (!q4x_upload(f->ledger, f, w->model, w->overlay, NULL, &f->dev, err) ||
       (w->table && !f->stream_ngram && !q4x_upload(f->ledger, NULL, w->table, NULL, NULL, &f->tab_dev, err)) ||
-      (w->overlay && !q4x_upload(f->ledger, NULL, w->overlay, NULL, ov_skip, &f->ov_dev, err)) ||
+      (w->overlay && !q4x_upload_overlay(f->ledger, f, w->overlay, ov_skip, &f->ov_dev, err)) ||
       !q4x_ple_conv(f, err) || !q4x_buffers(f, err) || !q4x_kv_pool_make(f, kv_tokens, err) ||
       (f->stream_ngram && !q4x_ple_stream(f, err)) ||
       (mtp && ((mtp->model != w->model && !q4x_upload_mtp(f->ledger, mtp->model, &f->mtp_dev, err)) ||
@@ -225,7 +265,6 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
     return q4x_forward_destroy(f), NULL;
   /* the fixed part, counted (experts_plan's): the tables read, the records' buffers (incl. kv_pool) and recur - not
      the GPU's free memory before and after, which anything else moves */
-  const uint64_t bufs_pre_exp = f->bufs.bytes;
   const uint64_t raw_fixed = gpu_table_bytes(w->model, f->dev, NULL) +
                              (w->table && f->tab_dev ? gpu_table_bytes(w->table, f->tab_dev, NULL) : 0) +
                              gpu_table_bytes(w->overlay, f->ov_dev, NULL) +
@@ -233,21 +272,60 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
                              (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->d.bufs.bytes : 0) +
                              f->bufs.bytes + recur_device_bytes(f->recur) + rowread_cache_bytes(f->ple_read);
   f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
-  const uint64_t budget = o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget;
-  if (!q4x_experts(f, budget, o->npu != NULL, err) ||
-      (o->npu && !q4x_npu_make(f, o->npu, o->npu_share, err)) ||
-      !q4x_room_left(f, "the forward", err)) /* room check after NPU allocs so NPU cannot bypass FIT_HEADROOM */
+  if (n_stages > 1u && !q4x_mgpu_create_stages(f, o, kv_tokens, layer_lo, layer_hi, err))
     return q4x_forward_destroy(f), NULL;
-  f->fixed_bytes += (f->bufs.bytes - bufs_pre_exp) + f->w4_ex.bytes + f->npu_bytes;
-  const bool q8_dims = !f->no_int8 && f->b.q_gidx && w->geo.n_embd % 32 == 0 && w->geo.ff_exp % 32 == 0;
-  if (q8_dims && !f->w4a4_experts && (f->exp_tab || f->mem))
-    for (int l = 0; l < w->geo.n_layers; l++)
+  uint64_t total_fixed = 0, total_moe = 0;
+  for (uint32_t d = 0; d < n_stages; d++)
+    total_fixed += f->stages[d]->fixed_bytes, total_moe += f->stages[d]->stage_moe_bytes;
+  /* fit-now over several GPUs: each stage's ledger reads the machine's whole host RAM, so the first stage sized alone
+     would pin it all and leave the next none - the RAM split between them up front */
+  uint64_t ram_cap[OSMOS_MAX_GPUS];
+  for (uint32_t d = 0; d < n_stages; d++)
+    ram_cap[d] = UINT64_MAX;
+  if (o->budget == FIT_BUDGET_NOW && n_stages > 1u)
+  {
+    OsmosLedger *sl[OSMOS_MAX_GPUS];
+    uint64_t sm[OSMOS_MAX_GPUS];
+    for (uint32_t d = 0; d < n_stages; d++)
+      sl[d] = f->stages[d]->ledger, sm[d] = f->stages[d]->stage_moe_bytes;
+    experts_fit_now_split(sl, sm, n_stages, ram_cap);
+  }
+  for (uint32_t d = 0; d < n_stages; d++)
+  {
+    Q4xForward *st = f->stages[d];
+    if (n_stages > 1u && hipSetDevice(st->device_id) != hipSuccess)
+      return (void)hipSetDevice(f->device_id), osmos_fail(err, "q4x: hipSetDevice(%d) failed", st->device_id),
+             q4x_forward_destroy(f), NULL;
+    uint64_t sb = 0;
+    if (o->budget == FIT_BUDGET_NOW)
+      sb = experts_fit_now_ram(st->ledger, st->fixed_bytes, ram_cap[d]);
+    else if (n_stages == 1u)
+      sb = o->budget;
+    else if (o->budget > 0u)
     {
-      const Q4xLayer *L = &w->layer[l];
-      f->q8_ok[l] = L->exp_gate->type == L->exp_up->type && q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type);
-      if (f->q8_ok[l])
-        f->q8_any = true;
+      const uint64_t extra = o->budget > total_fixed ? o->budget - total_fixed : 0u;
+      sb = st->fixed_bytes +
+           (total_moe ? (uint64_t)((__uint128_t)extra * st->stage_moe_bytes / total_moe) : 0u);
     }
+    const uint64_t bufs_pre_exp = st->bufs.bytes;
+    if (!q4x_experts(st, sb, d == 0u && o->npu != NULL, err) ||
+        (d == 0u && o->npu && !q4x_npu_make(st, o->npu, o->npu_share, err)) ||
+        !q4x_room_left(st, "the forward", err))
+      return (void)(n_stages > 1u && hipSetDevice(f->device_id)), q4x_forward_destroy(f), NULL;
+    st->fixed_bytes += (st->bufs.bytes - bufs_pre_exp) + st->w4_ex.bytes + st->npu_bytes;
+    const bool q8_dims = !st->no_int8 && st->b.q_gidx && w->geo.n_embd % 32 == 0 && w->geo.ff_exp % 32 == 0;
+    if (q8_dims && !st->w4a4_experts && (st->exp_tab || st->ex.mem))
+      for (int l = st->layer_lo; l < st->layer_hi; l++)
+      {
+        const Q4xLayer *L = &w->layer[l];
+        st->q8_ok[l] = L->exp_gate->type == L->exp_up->type && q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type);
+        if (st->q8_ok[l])
+          st->q8_any = true, f->q8_any = true;
+      }
+  }
+  if (n_stages > 1u)
+    (void)hipSetDevice(f->device_id);
+  const bool q8_dims = !f->no_int8 && f->b.q_gidx && w->geo.n_embd % 32 == 0 && w->geo.ff_exp % 32 == 0;
   if (q8_dims && f->mtp && f->mtp_exp_tab)
   {
     const Q4xLayer *L = &f->mtp->layer;
@@ -273,8 +351,28 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   return f;
 }
 
-uint64_t q4x_forward_bytes(const Q4xForward *f) { return f ? f->fixed_bytes + f->pinned_bytes : 0; }
-uint64_t q4x_forward_kv_bytes(const Q4xForward *f) { return f ? f->kv_bytes : 0; }
+uint64_t q4x_forward_bytes(const Q4xForward *f)
+{
+  if (!f)
+    return 0;
+  uint64_t b = 0;
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; d < ns; d++)
+    if (f->stages[d])
+      b += f->stages[d]->fixed_bytes + f->stages[d]->pinned_bytes;
+  return b;
+}
+uint64_t q4x_forward_kv_bytes(const Q4xForward *f)
+{
+  if (!f)
+    return 0;
+  uint64_t b = 0;
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; d < ns; d++)
+    if (f->stages[d])
+      b += f->stages[d]->kv_bytes;
+  return b;
+}
 uint32_t q4x_forward_kv_pages(const Q4xForward *f) { return f ? kv_pool_total(f->kv_pool) : 0; }
 uint32_t q4x_forward_kv_used(const Q4xForward *f) { return f ? kv_pool_used(f->kv_pool) : 0; }
 bool q4x_forward_kv_full(const Q4xForward *f) { return f && f->kv_full; }
@@ -284,10 +382,76 @@ void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed)
     kv_pool_shuffle(f->kv_pool, seed);
 }
 
-bool q4x_forward_whole(const Q4xForward *f) { return f && (!f->mem || membrane_whole(f->mem)); }
+bool q4x_forward_whole(const Q4xForward *f)
+{
+  if (!f)
+    return false;
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; d < ns; d++)
+  {
+    const Q4xForward *st = f->stages[d];
+    if (st && !(st->whole || !st->ex.mem || membrane_whole(st->ex.mem)))
+      return false;
+  }
+  return true;
+}
 float q4x_forward_resident_frac(const Q4xForward *f)
 {
-  return !f ? 0.0f : !f->mem ? 1.0f : membrane_resident_frac(f->mem);
+  if (!f)
+    return 0.0f;
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  if (ns <= 1u)
+    return experts_resident_frac(&f->ex, f->whole);
+  double num = 0.0, den = 0.0;
+  for (uint32_t d = 0; d < ns; d++)
+  {
+    const Q4xForward *st = f->stages[d];
+    if (!st)
+      continue;
+    const double w = (double)(st->layer_hi - st->layer_lo);
+    num += w * (double)experts_resident_frac(&st->ex, st->whole);
+    den += w;
+  }
+  return den > 0.0 ? (float)(num / den) : 1.0f;
+}
+
+void q4x_forward_extra_mem(const Q4xForward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
+                           size_t note_cap)
+{
+  uint64_t ev = 0, er = 0, eh = 0;
+  if (f && f->n_stages > 1u)
+  {
+    for (uint32_t d = 1; d < f->n_stages; d++)
+    {
+      const Q4xForward *st = f->stages[d];
+      if (!st || !st->ledger)
+        continue;
+      eh += ledger_taken(st->ledger);
+      if (ledger_is_discrete(st->ledger))
+        ev += ledger_vram_taken(st->ledger), er += ledger_ram_taken(st->ledger);
+    }
+    if (note && note_cap)
+    {
+      int off = snprintf(note, note_cap, "%u GPUs [", f->n_stages);
+      for (uint32_t d = 0; d < f->n_stages && off > 0 && (size_t)off < note_cap; d++)
+      {
+        const Q4xForward *st = f->stages[d];
+        const double gb = st && st->ledger ? (double)ledger_vram_taken(st->ledger) / (double)(1ull << 30) : 0.0;
+        off += snprintf(note + off, note_cap - (size_t)off, "%s%d:L%d..%d (%.1f GiB)", d ? ", " : "",
+                        st->device_id, st->layer_lo, st->layer_hi - 1, gb);
+      }
+      if (off > 0 && (size_t)off + 1u < note_cap)
+        note[off] = ']', note[off + 1] = '\0';
+    }
+  }
+  else if (note && note_cap)
+    note[0] = '\0';
+  if (vram)
+    *vram = ev;
+  if (ram)
+    *ram = er;
+  if (held)
+    *held = eh;
 }
 
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us)
@@ -317,6 +481,7 @@ void q4x_seq_destroy(Q4xSeq *s)
   if (!s)
     return;
   (void)q4x_drain_streams(s->f); /* drain async GPU work (e.g. MTP/DFlash seed) before freeing pages/buffers */
+  q4x_mgpu_seq_destroy(s);
   kv_seq_pages_free(s->f->kv_pool, &s->kv, s->f->ledger);
   gpu_bufs_free(&s->bufs); /* every GPU buffer it made: from its record */
   free(s->step_tok);
@@ -333,17 +498,25 @@ Q4xSeq *q4x_seq_create(Q4xForward *f, char err[OSMOS_ERR])
   if (!s)
     return osmos_fail(err, "out of memory"), NULL;
   s->f = f;
+  s->stage_seq[0] = s;
   const Q4xSeqBytes sb = q4x_seq_bytes(g);
   bool ok = kv_seq_pages_alloc(&s->kv, f->ledger, kv_pages_for(f->max_ctx, KV_PAGE_TOKENS)) &&
             q4x_seq_alloc(s, &s->ple_hist, Q4X_SLOTS * sb.ple);
-  for (int k = 0; ok && k < f->n_slots; k++) /* every state slot: a layer's own, a looped core's passes' past them */
-    ok = g->recurrent[q4x_slot_layer(f, k)]
+  for (int k = 0; ok && k < f->n_slots; k++) /* every state slot on stage 0 */
+  {
+    const int l = q4x_slot_layer(f, k);
+    if (l < f->layer_lo || l >= f->layer_hi)
+      continue;
+    ok = g->recurrent[l]
              ? q4x_seq_alloc(s, &s->ssm[k], Q4X_SLOTS * sb.ssm) && q4x_seq_alloc(s, &s->conv[k], Q4X_SLOTS * sb.conv)
              : q4x_seq_alloc(s, &s->ixr[k], sb.ix_ring);
+  }
   if (ok && f->mtp) /* the head's O(1) raw keys ring, its pending h, its last step's tokens (KV/ixk live in f->kv_pool) */
     ok = q4x_seq_alloc(s, &s->mixr, sb.ix_ring) &&
          q4x_seq_alloc(s, &s->pend, (uint64_t)g->hc * g->n_embd * F) && (s->step_tok = calloc(f->max_tokens, 4));
   ok = ok && df_rings_alloc(&s->bufs, f->ledger, f->df ? &f->df->geo : NULL, f->df_ring, s->dk, s->dv);
+  if (ok && f->n_stages > 1u && !q4x_mgpu_seq_create(f, s, err))
+    return q4x_seq_destroy(s), NULL;
   if (!ok || !q4x_seq_reset(s))
     return q4x_seq_destroy(s), osmos_fail(err, "GPU memory refused (a sequence's state)"), NULL;
   if (!q4x_room_left(s->f, "the sequence", err))

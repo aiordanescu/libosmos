@@ -2,9 +2,12 @@
 #pragma once
 #include <stdint.h>
 
-// the GPU's constant memory under HIP; plain constants in C (src/cpu: the CPU lane's decode)
-#if defined(__HIPCC__) || defined(__CUDACC__)
+// HIP: __constant__ (scalar cache); CUDA: __device__ const (L1/TEX read-only, avoids 32-way LDC serialization on
+// divergent per-lane codebook lookups); host C (src/cpu): plain const
+#if defined(__HIP__)
 #define QUANT_GRID __constant__
+#elif defined(__CUDACC__)
+#define QUANT_GRID __device__
 #else
 #define QUANT_GRID const
 #endif

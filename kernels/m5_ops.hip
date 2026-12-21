@@ -164,7 +164,7 @@ __global__ __launch_bounds__(kThreads) void wide_read_norm_f4_kernel(const float
                                                                      const float* r2, const float* g2, float eps,
                                                                      uint32_t S_arg, uint32_t D, float* out1,
                                                                      Q4xX16 side1, float* out2, Q4xX16 side2) {
-  __shared__ float lds[kThreads];
+  __shared__ float lds[HasR2 ? (2u * kThreads) : kThreads];
   __shared__ float a1[kMaxStreams], a2[kMaxStreams];
   const uint32_t S = FixedS ? FixedS : S_arg;
   const uint32_t t = blockIdx.x, tid = threadIdx.x, D4 = D >> 2;
@@ -211,8 +211,32 @@ __global__ __launch_bounds__(kThreads) void wide_read_norm_f4_kernel(const float
         }
       }
     }
-    const float inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
-    const float inv2 = HasR2 ? rsqrtf(block_sum<kThreads>(ss2, lds) / (float) D + eps) : 0.0f;
+    float inv1, inv2 = 0.0f;
+    if constexpr (HasR2) {
+      // Fused 2-channel block_sum<256> (exact same binary reduction tree, 2 __syncthreads() instead of 4, 0-ULP)
+      lds[tid] = ss1;
+      lds[kThreads + tid] = ss2;
+      __syncthreads();
+      if (tid < 32u) {
+        float u1 = ((lds[tid] + lds[tid + 128u]) + (lds[tid + 64u] + lds[tid + 192u])) +
+                   ((lds[tid + 32u] + lds[tid + 160u]) + (lds[tid + 96u] + lds[tid + 224u]));
+        float u2 = ((lds[kThreads + tid] + lds[kThreads + tid + 128u]) +
+                    (lds[kThreads + tid + 64u] + lds[kThreads + tid + 192u])) +
+                   ((lds[kThreads + tid + 32u] + lds[kThreads + tid + 160u]) +
+                    (lds[kThreads + tid + 96u] + lds[kThreads + tid + 224u]));
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+          u1 += __shfl_down(u1, s, 32);
+          u2 += __shfl_down(u2, s, 32);
+        }
+        if (tid == 0u) lds[0] = u1, lds[1] = u2;
+      }
+      __syncthreads();
+      inv1 = rsqrtf(lds[0] / (float) D + eps);
+      inv2 = rsqrtf(lds[1] / (float) D + eps);
+    } else {
+      inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
+    }
 #pragma unroll
     for (uint32_t j = 0; j < RegVecs; j++) {
       const uint32_t d4 = tid + j * kThreads;
@@ -286,7 +310,7 @@ __global__ __launch_bounds__(kThreads) void wide_write_read_norm_f4_kernel(
     float* R, const float* u, const float* extra_u, const float* wl, const float* rl, float max_forget, const float* r1,
     const float* g1, const float* r2, const float* g2, float eps, uint32_t S_arg, uint32_t D, float* out1, Q4xX16 side1,
     float* out2, Q4xX16 side2) {
-  __shared__ float lds[kThreads];
+  __shared__ float lds[HasR2 ? (2u * kThreads) : kThreads];
   __shared__ float ws[kMaxStreams], rhos[kMaxStreams], a1[kMaxStreams], a2[kMaxStreams];
   const uint32_t S = FixedS ? FixedS : S_arg;
   const uint32_t t = blockIdx.x, tid = threadIdx.x, D4 = D >> 2;
@@ -310,10 +334,16 @@ __global__ __launch_bounds__(kThreads) void wide_write_read_norm_f4_kernel(
   if (cached) {
     float4 reg1[RegVecs];
     float4 reg2[HasR2 ? RegVecs : 1];
+    float4 g1r[osmos_cuda ? RegVecs : 1];
+    float4 g2r[(osmos_cuda && HasR2) ? RegVecs : 1];
 #pragma unroll
     for (uint32_t j = 0; j < RegVecs; j++) {
       const uint32_t d4 = tid + j * kThreads;
       if (d4 < D4) {
+        if constexpr (osmos_cuda) {
+          g1r[j] = __ldg(g1v + d4);
+          if constexpr (HasR2) g2r[j] = __ldg(g2v + d4);
+        }
         float4 upd = uv[d4];
         if (ev) {
           const float4 e = ev[d4];
@@ -346,21 +376,45 @@ __global__ __launch_bounds__(kThreads) void wide_write_read_norm_f4_kernel(
         }
       }
     }
-    const float inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
-    const float inv2 = HasR2 ? rsqrtf(block_sum<kThreads>(ss2, lds) / (float) D + eps) : 0.0f;
+    float inv1, inv2 = 0.0f;
+    if constexpr (HasR2) {
+      // Fused 2-channel block_sum<256> (exact same binary reduction tree, 2 __syncthreads() instead of 4, 0-ULP)
+      lds[tid] = ss1;
+      lds[kThreads + tid] = ss2;
+      __syncthreads();
+      if (tid < 32u) {
+        float u1 = ((lds[tid] + lds[tid + 128u]) + (lds[tid + 64u] + lds[tid + 192u])) +
+                   ((lds[tid + 32u] + lds[tid + 160u]) + (lds[tid + 96u] + lds[tid + 224u]));
+        float u2 = ((lds[kThreads + tid] + lds[kThreads + tid + 128u]) +
+                    (lds[kThreads + tid + 64u] + lds[kThreads + tid + 192u])) +
+                   ((lds[kThreads + tid + 32u] + lds[kThreads + tid + 160u]) +
+                    (lds[kThreads + tid + 96u] + lds[kThreads + tid + 224u]));
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+          u1 += __shfl_down(u1, s, 32);
+          u2 += __shfl_down(u2, s, 32);
+        }
+        if (tid == 0u) lds[0] = u1, lds[1] = u2;
+      }
+      __syncthreads();
+      inv1 = rsqrtf(lds[0] / (float) D + eps);
+      inv2 = rsqrtf(lds[1] / (float) D + eps);
+    } else {
+      inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
+    }
 #pragma unroll
     for (uint32_t j = 0; j < RegVecs; j++) {
       const uint32_t d4 = tid + j * kThreads;
       if (d4 < D4) {
         const float4 m1 = reg1[j];
-        const float4 gg1 = g1v[d4];
+        const float4 gg1 = osmos_cuda ? g1r[j] : g1v[d4];
         const float4 y1 =
             make_float4(m1.x * inv1 * gg1.x, m1.y * inv1 * gg1.y, m1.z * inv1 * gg1.z, m1.w * inv1 * gg1.w);
         if (o1v) o1v[d4] = y1;
         if (side1.x16) mm::x16_put4((_Float16*) side1.x16, side1.row0 + t, d4 * 4u, side1.cols, y1, side1.overflow);
         if constexpr (HasR2) {
           const float4 m2 = reg2[j];
-          const float4 gg2 = g2v[d4];
+          const float4 gg2 = osmos_cuda ? g2r[j] : g2v[d4];
           const float4 y2 =
               make_float4(m2.x * inv2 * gg2.x, m2.y * inv2 * gg2.y, m2.z * inv2 * gg2.z, m2.w * inv2 * gg2.w);
           if (o2v) o2v[d4] = y2;
@@ -503,7 +557,7 @@ __global__ __launch_bounds__(kThreads) void clamped_relu2_q8_kernel(const float*
   if (scale) v *= scale[r];
   const float amax = rnd::wave_amax(fabsf(v));
   const float inv = lane_q8_inv(amax);
-  const float sc = inv > 0.0f ? amax / LANE_Q8_MAX : 0.0f;
+  const float sc = lane_q8_scale(amax);
   q[(uint64_t) r * cols + col] = (int8_t) (int) rintf(v * inv);
   if (lane == 0u) d[(uint64_t) r * nb + b] = sc;
 }
@@ -696,6 +750,24 @@ __global__ __launch_bounds__(kThreads) void concat2_kernel(const float* a, const
   const float v = c < D ? a[(uint64_t) t * D + c] : b[(uint64_t) t * D + (c - D)];
   if (out) out[i] = v;
   if (side.x16) x16_side_rc(side, t, c, v);
+}
+
+struct TailCopyBatch {
+  M5TailCopy c[M5_TAIL_BATCH_MAX];
+};
+
+__global__ __launch_bounds__(kThreads) void copy_rows4_kernel(TailCopyBatch b, uint32_t dim4) {
+  const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+  if (i >= dim4) return;
+  const M5TailCopy& cp = b.c[blockIdx.y];
+  ((float4*) cp.dst)[i] = ((const float4*) cp.src)[i];
+}
+
+__global__ __launch_bounds__(kThreads) void copy_rows_kernel(TailCopyBatch b, uint32_t dim) {
+  const uint32_t i = blockIdx.x * kThreads + threadIdx.x;
+  if (i >= dim) return;
+  const M5TailCopy& cp = b.c[blockIdx.y];
+  cp.dst[i] = cp.src[i];
 }
 
 }  // namespace
@@ -931,6 +1003,24 @@ extern "C" bool m5_embed_overwrite(float* x, uint32_t t0, const float* rows, uin
   const uint64_t total = (uint64_t) n_rows * dim;
   embed_overwrite_kernel<<<(uint32_t) ((total + kThreads - 1) / kThreads), kThreads, 0, st(stream)>>>(x, t0, rows,
                                                                                                       n_rows, dim);
+  return ok();
+}
+
+extern "C" bool m5_copy_rows(const M5TailCopy* copies, uint32_t count, uint32_t dim, void* stream) {
+  if (!copies || !count || count > M5_TAIL_BATCH_MAX || !dim) return false;
+  TailCopyBatch b{};
+  bool all16 = (dim & 3u) == 0u;
+  for (uint32_t i = 0u; i < count; i++) {
+    if (!copies[i].dst || !copies[i].src) return false;
+    b.c[i] = copies[i];
+    if (!aligned16(copies[i].dst) || !aligned16(copies[i].src)) all16 = false;
+  }
+  if (all16) {
+    const uint32_t dim4 = dim >> 2;
+    copy_rows4_kernel<<<dim3((dim4 + kThreads - 1u) / kThreads, count), kThreads, 0, st(stream)>>>(b, dim4);
+  } else {
+    copy_rows_kernel<<<dim3((dim + kThreads - 1u) / kThreads, count), kThreads, 0, st(stream)>>>(b, dim);
+  }
   return ok();
 }
 

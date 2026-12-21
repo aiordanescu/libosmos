@@ -146,8 +146,8 @@ static void sub_end(Q4xForward *f, const Q4xBuf *saved) { f->b = *saved; }
    this layer's: out). a step past MM_MAX_TOKENS: its part a sub-batch of MM_MAX_TOKENS at a time - a 2K step's
    activations stay in the cache, the bigger step's would not - then its experts over the step whole (each expert's
    weights read once for all its tokens: more of them a read). the same bits as steps of MM_MAX_TOKENS */
-static bool layer(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisit *v, uint32_t n, bool *pending,
-                  char err[OSMOS_ERR])
+bool q4x_layer_run(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisit *v, uint32_t n, bool *pending,
+                   char err[OSMOS_ERR])
 {
   const int l = v->layer, slot = v->slot;
   f->visit = f->recur ? v : NULL; /* (its LoRAs: q4x_lora's) */
@@ -238,6 +238,9 @@ static void advance(Q4xForward *f, const Q4xRun *r, uint32_t runs, const int32_t
     s->pos += (int32_t)n;
     s->cur = (s->cur + n) % Q4X_SLOTS; /* the rings' latest: the step's last token's (q4x_ops.h) */
     s->back = s->back + n < Q4X_MAX_BACK ? s->back + n : Q4X_MAX_BACK;
+    for (uint32_t d = 1; d < f->n_stages; d++)
+      if (s->stage_seq[d])
+        s->stage_seq[d]->pos = s->pos, s->stage_seq[d]->cur = s->cur, s->stage_seq[d]->back = s->back;
     s->broken = false;
   }
 }
@@ -474,16 +477,26 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   bool pending = false;
   /* the visits: the layers in order (the stock forward), or a looped adapter's schedule - the module around each */
   const RecurSchedule *sch = recur_schedule_of(f->recur);
-  const int visits = sch ? sch->n_visits : g->n_layers;
+  const int visits = f->n_stages > 1u ? f->layer_hi : (sch ? sch->n_visits : g->n_layers);
   for (int i = 0; ok && i < visits; i++)
   {
     const RecurVisit stock = {.layer = (int16_t)i, .slot = (int16_t)i, .core_step = -1};
     const RecurVisit *v = sch ? &sch->v[i] : &stock;
     stage = "a layer";
-    ok = q4x_recur_in(f, v, n, &pending, err) && layer(f, r, runs, v, n, &pending, err) &&
+    ok = q4x_recur_in(f, v, n, &pending, err) && q4x_layer_run(f, r, runs, v, n, &pending, err) &&
          q4x_recur_out(f, v, n, &pending, err);
     if (ok)
       q4x_seen(f, "l_last", v->layer, b->h, n * hd);
+  }
+  if (ok && f->n_stages > 1u)
+  {
+    if (pending)
+      stage = "the stage combine",
+      ok = q4x_inj_wait(f) &&
+           q4x_hc_combine(b->h, b->out, b->inj, n, (uint32_t)g->hc, (uint32_t)g->n_embd, 1.0f / (float)g->hc, NULL),
+      pending = false;
+    if (ok)
+      stage = "a multi-GPU stage", ok = q4x_mgpu_step(f, r, runs, n, pos_rows, err);
   }
   f->visit = NULL; /* (the MTP head's layer, after: no visit's) */
   const bool narrow_mix = !f->probe && kept < n;
@@ -531,19 +544,27 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   const bool x16_head = ns == 1 && sp_k[0] <= MM_MAX_TOKENS && (narrow_mix || (sp_t[0] == 0 && sp_k[0] == n));
   const bool done = ok && head(f, sp_t, sp_k, ns, kept, row0, x16_head) &&
                     gpu_stream_wait(f->wait_ev, NULL, n <= Q4X_SIDE_STEP);
+  if (done)
+    f->st_busy = false;
   if (!done)
   {
-    (void)hipDeviceSynchronize(); /* drain any side-stream work before releasing membrane holds */
+    if (hipDeviceSynchronize() == hipSuccess) /* drain any side-stream work before releasing membrane holds */
+      f->st_busy = false;
     f->inj_side = false;
     f->moe_side = false;
     f->st = NULL;
   }
-  if (f->mem)
-    membrane_end(f->mem); /* the step's holds ended (its experts' kernels done) */
+  if (f->ex.mem)
+    membrane_end(f->ex.mem); /* the step's holds ended (its experts' kernels done) */
   if (!done)
   {
     for (uint32_t i = 0; i < runs; i++)
+    {
       kv_pool_trim(f->kv_pool, &r[i].s->kv, (uint64_t)r[i].s->pos);
+      for (uint32_t d = 1; d < f->n_stages; d++)
+        if (r[i].s->stage_seq[d] && r[i].s->stage_seq[d]->kv_synced > r[i].s->kv.n_pages)
+          r[i].s->stage_seq[d]->kv_synced = r[i].s->kv.n_pages;
+    }
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&f->ovf, rerr);
     return (err && err[0]) ? false : osmos_fail(err, "a GPU call failed (%s)", stage);
@@ -551,7 +572,12 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   if (!q4x_overflow_ok(f, err))
   {
     for (uint32_t i = 0; i < runs; i++)
+    {
       kv_pool_trim(f->kv_pool, &r[i].s->kv, (uint64_t)r[i].s->pos);
+      for (uint32_t d = 1; d < f->n_stages; d++)
+        if (r[i].s->stage_seq[d] && r[i].s->stage_seq[d]->kv_synced > r[i].s->kv.n_pages)
+          r[i].s->stage_seq[d]->kv_synced = r[i].s->kv.n_pages;
+    }
     return false;
   }
   if (f->logit_rows < f->max_tokens)
@@ -577,13 +603,22 @@ bool q4x_batch(Q4xForward *f, Q4xSeq *s, const int32_t *tokens, uint32_t n, uint
   return q4x_step(f, &s, &n, 1, tokens, row0, err);
 }
 
+static bool q4x_kept_settle(void *ctx)
+{
+  Q4xForward *f = ctx;
+  const bool ok = gpu_stream_wait(f->wait_ev, NULL, true);
+  if (ok)
+    f->st_busy = false;
+  return ok;
+}
+
 const float *q4x_logits(const Q4xForward *f) { return f ? f->b.logits : NULL; }
 void q4x_kept_view(const Q4xForward *f, KeptView *k)
 {
   *k = (KeptView){0};
   if (f) /* (the picks' scratch: b->tok is always max_tokens * 4 and free between steps) */
     *k = (KeptView){f->b.slot, f->max_tokens, f->b.logits, (uint32_t)f->w->geo.n_vocab, f->b.tok, f->b.top_part, NULL,
-                    NULL, NULL, NULL};
+                    f->b.pin_ids, q4x_kept_settle, (void *)f};
 }
 
 bool q4x_kept(const Q4xForward *f, uint32_t row)

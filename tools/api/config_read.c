@@ -155,6 +155,18 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return bool_field(v, &c->stream_ngram, false, k, err);
   if (!strcmp(k, "kv_q8"))
     return bool_field(v, &c->kv_q8, false, k, err);
+  if (!strcmp(k, "kv_q4"))
+    return bool_field(v, &c->kv_q4, false, k, err);
+  if (!strcmp(k, "devices"))
+    return config_str_val(v, c->devices, sizeof c->devices, k, err);
+  if (!strcmp(k, "cpu_threads"))
+  {
+    const long nt = v->type == JSON_INT && v->s[0] != '-' && v->len <= 9 ? atol(v->s) : -1;
+    if (nt < 0 || nt > 64)
+      return config_fail(err, "an integer from 0 (off) to 64", k);
+    c->cpu_threads = (unsigned)nt;
+    return true;
+  }
   if (!strcmp(k, "int8"))
     return bool_field(v, &c->no_int8, true, k, err);
   if (!strcmp(k, "int4")) /* true: --int4 (a MoE's routed experts too); "dense": --int4-dense */

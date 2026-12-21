@@ -36,8 +36,10 @@ bool vit_layernorm(const float *x, uint32_t n, uint32_t dim, const float *w, con
    the same layout - a matmul run on both and summed takes the F32 value to ~2^-22, not f16's 2^-11 */
 bool vit_bias_act(const float *y, uint32_t n, uint32_t cols, uint32_t ys, const float *b, VitAct act, void *x16,
                   void *x16_lo, uint32_t xts, int32_t *overflow, void *stream);
-/* h[t][c] = h[t][c] + ((y[t][c] + y2[t][c]) + b[c]) - a block's residual; y2 NULL: y alone, b NULL: no bias */
-bool vit_residual(float *h, const float *y, const float *y2, const float *b, uint32_t n, uint32_t dim, void *stream);
+/* h[t][c] = h[t][c] + (((y[t][c] + y2[t][c]) * s) + b[c]) - a block's residual; y2 NULL: y alone, b NULL: no bias,
+   row_scale NULL: s = 1.0f (else s = row_scale[t]) */
+bool vit_residual(float *h, const float *y, const float *y2, const float *b, const float *row_scale, uint32_t n,
+                  uint32_t dim, void *stream);
 /* the attention's operands from qkv (n rows of 3 heads head_dim: q, k, v) plus b: q and k turned by the 2-D rotary
    (the first quarter of a head's dims by its row's angles, the second by its column's, each pair (i, i + head_dim /
    2)), all three as f16 in the attention's tiles - n_pad rows (a multiple of VIT_QUERIES), head_dim padded to
@@ -62,19 +64,21 @@ bool vit_out_residual(const void *w, uint32_t rows, uint32_t cols, const void *x
    (x16, x16_lo) = act((w * x16_in) + b) (bit-exact with mm_tokens_x16 + vit_bias_act, zero F32 intermediate write) */
 bool vit_up_bias_act(const void *w, uint32_t rows, uint32_t cols, const void *x16_in, uint32_t n, const float *b,
                      VitAct act, void *x16_out, void *x16_lo, uint32_t xts, int32_t *overflow, void *stream);
-/* fused BF16 ffn_down dual-input matmul + bias + residual:
-   h[t][r] += ((w * x16)[t][r] + (w * x16_lo)[t][r]) + b[r], reading w (rows x cols BF16, rows % 16 == 0,
+/* fused BF16 ffn_down dual-input matmul + optional per-token scale + bias + residual:
+   h[t][r] += (((w * x16)[t][r] + (w * x16_lo)[t][r]) * s) + b[r], reading w (rows x cols BF16, rows % 16 == 0,
    cols % 128 == 0) once and summing in mm's Shape<128, 8, 8> partition order (bit-exact with two mm_tokens_x16
-   calls + vit_residual) */
+   calls + vit_residual); row_scale NULL: s = 1.0f (else s = row_scale[t]) */
 bool vit_down_residual(const void *w, uint32_t rows, uint32_t cols, const void *x16, const void *x16_lo, uint32_t n,
-                       const float *b, float *h, void *stream);
+                       const float *b, const float *row_scale, float *h, void *stream);
 /* RMSNorm of x's rows (n of dim): x * rsqrt(mean(x^2) + eps) * w, into y (NULL: not) and tiled f16 x16 (NULL: not);
    group merges group consecutive rows into one wide x16 row (Pixtral pre_ln, ln1, ln2, post_ln) */
 bool vit_rmsnorm(const float *x, uint32_t n, uint32_t dim, const float *w, float eps, float *y, void *x16,
                  uint32_t group, int32_t *overflow, void *stream);
-/* silu(g) * u -> dual-part tiled f16 (x16, x16_lo) of width xts (Pixtral SwiGLU FFN) */
+/* silu(g) * u -> dual-part tiled f16 (x16, x16_lo) of width xts (Pixtral SwiGLU FFN); row_scale (NULL: unscaled,
+   values past f16 set *overflow): per-token exact power-of-two scale (1.0f when row max <= f16 max, else 2^k mapping
+   row max into [16384, 32768)); non-finite values always set *overflow */
 bool vit_swiglu(const float *g, const float *u, uint32_t n, uint32_t cols, void *x16, void *x16_lo, uint32_t xts,
-                int32_t *overflow, void *stream);
+                float *row_scale, int32_t *overflow, void *stream);
 /* vit_qkv_rope with optional bias (b may be NULL) and separate height/width rotary tables (Pixtral 2-D RoPE) */
 bool vit_qkv_rope_2d(const float *qkv, const float *b, uint32_t n, uint32_t n_pad, uint32_t heads, uint32_t head_dim,
                      uint32_t gw, uint32_t merge, const float *cos_h, const float *sin_h, const float *cos_w,

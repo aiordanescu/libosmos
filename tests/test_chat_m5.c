@@ -236,12 +236,57 @@ static void check_parse_and_header(void)
       "[TOOL_CALLS]f[ARGS][1,2]</s>",
       "[TOOL_CALLS]f[ARGS]{notjson}</s>",
       "[TOOL_CALLS]f[ARGS]{}trailing</s>",
+      /* 0.34.2 Q5/Q6: banned structural tokens & non-round-tripping tool call names */
+      "[THINK]a[THINK]b[/THINK]c</s>",
+      "[THINK]a[/THINK][THINK]b[/THINK]c</s>",
+      "[THINK]a[TOOL_CALLS]f[ARGS]{}[/THINK]c</s>",
+      "hi[ARGS]{}</s>",
+      "hi[CALL_ID]x</s>",
+      "[TOOL_CALLS]bad\nname[ARGS]{}</s>",
+      "[TOOL_CALLS]bad[name[ARGS]{}</s>",
+      "[TOOL_CALLS]bad<name[ARGS]{}</s>",
+      "[TOOL_CALLS]bad\x01name[ARGS]{}</s>",
   };
   for (size_t i = 0; i < sizeof bad_p / sizeof *bad_p; i++)
   {
     JsonBuf out = {0};
     assert(!m5chat_parse(bad_p[i], strlen(bad_p[i]), &out, err) && err[0]);
     free(out.p);
+  }
+
+  /* 0.34.2 Q4: parallel tool_calls with omitted tool result must fail closed (never shift positional [TOOL_RESULTS]) */
+  {
+    const char *partial_tools =
+        "[{\"role\":\"user\",\"content\":\"go\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+        "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f1\",\"arguments\":\"{}\"}},"
+        "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"f2\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"only-second\"}]";
+    Json *m = json_parse(partial_tools, strlen(partial_tools), err);
+    assert(m);
+    JsonBuf out = {0};
+    assert(!m5chat_render(m, NULL, NULL, &out, err) && err[0]);
+    free(out.p), json_free(m);
+  }
+
+  /* 0.34.2 Q8a: mid-conversation system/developer messages after assistant and after tool results */
+  {
+    const char *mid_dev =
+        "[{\"role\":\"user\",\"content\":\"u1\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+        "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f1\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"res\"},"
+        "{\"role\":\"developer\",\"content\":\"keep concise\"},"
+        "{\"role\":\"assistant\",\"content\":\"done\"},"
+        "{\"role\":\"system\",\"content\":\"new rule\"},"
+        "{\"role\":\"user\",\"content\":\"u2\"}]";
+    Json *m = json_parse(mid_dev, strlen(mid_dev), err);
+    assert(m);
+    JsonBuf out = {0};
+    assert(m5chat_render(m, NULL, NULL, &out, err));
+    assert(strstr(out.p, "[TOOL_RESULTS]res[/TOOL_RESULTS][SYSTEM_PROMPT]keep concise[/SYSTEM_PROMPT]") != NULL);
+    assert(strstr(out.p, "done</s>[SYSTEM_PROMPT]new rule[/SYSTEM_PROMPT][INST]u2[/INST]") != NULL);
+    free(out.p), json_free(m);
   }
   /* 7. m5chat_header streaming classification */
   M5chatBlock k;

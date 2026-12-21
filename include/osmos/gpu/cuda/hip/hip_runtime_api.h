@@ -8,18 +8,23 @@
 typedef cudaError_t hipError_t;
 typedef cudaStream_t hipStream_t;
 typedef cudaEvent_t hipEvent_t;
+#define hipMemcpyKind cudaMemcpyKind
 #define hipSuccess cudaSuccess
 #define hipErrorNotReady cudaErrorNotReady
+#define hipErrorOutOfMemory cudaErrorMemoryAllocation
+#define hipErrorInvalidValue cudaErrorInvalidValue
 #define hipGetErrorString cudaGetErrorString
 #define hipGetLastError cudaGetLastError
 
 #define hipMalloc cudaMalloc
 #define hipGetDevice cudaGetDevice
+#define hipSetDevice cudaSetDevice
 #define hipFree cudaFree
 #define hipMemset cudaMemset
 #define hipMemsetAsync cudaMemsetAsync
 #define hipMemcpy cudaMemcpy
 #define hipMemcpyAsync cudaMemcpyAsync
+#define hipMemcpy2DAsync cudaMemcpy2DAsync
 #define hipMemcpyHostToDevice cudaMemcpyHostToDevice
 #define hipMemcpyDeviceToHost cudaMemcpyDeviceToHost
 #define hipMemcpyDeviceToDevice cudaMemcpyDeviceToDevice
@@ -34,13 +39,16 @@ typedef cudaEvent_t hipEvent_t;
 #define hipHostMalloc(p, n, flags) cudaHostAlloc((p), (n), (flags))
 #define hipHostMallocDefault cudaHostAllocDefault
 #define hipHostMallocMapped cudaHostAllocMapped
+#define hipHostMallocPortable cudaHostAllocPortable
 #define hipHostMallocCoherent 0u
 #define hipHostFree cudaFreeHost
 #define hipHostRegister cudaHostRegister
 #define hipHostRegisterMapped cudaHostRegisterMapped
+#define hipHostRegisterPortable cudaHostRegisterPortable
 #define hipHostUnregister cudaHostUnregister
 #define hipHostGetDevicePointer cudaHostGetDevicePointer
 
+#define hipStreamCreate cudaStreamCreate
 #define hipStreamCreateWithFlags cudaStreamCreateWithFlags
 #define hipStreamNonBlocking cudaStreamNonBlocking
 #define hipStreamDestroy cudaStreamDestroy
@@ -57,17 +65,35 @@ typedef cudaEvent_t hipEvent_t;
 #define hipEventElapsedTime cudaEventElapsedTime
 #define hipLaunchKernel cudaLaunchKernel
 
+/* CUDA Graph capture & replay (discrete GPU decode launch-overhead elimination) */
+#define OSMOS_HAS_CUDA_GRAPHS 1
+typedef cudaGraph_t hipGraph_t;
+typedef cudaGraphExec_t hipGraphExec_t;
+#define hipStreamCaptureModeThreadLocal cudaStreamCaptureModeThreadLocal
+#define hipStreamBeginCapture cudaStreamBeginCapture
+#define hipStreamEndCapture cudaStreamEndCapture
+#define hipGraphInstantiate(exec, graph) cudaGraphInstantiate((exec), (graph), 0)
+#define hipGraphLaunch cudaGraphLaunch
+#define hipGraphExecDestroy cudaGraphExecDestroy
+#define hipGraphDestroy cudaGraphDestroy
+
 #define hipSetDeviceFlags cudaSetDeviceFlags
 #define hipDeviceScheduleBlockingSync cudaDeviceScheduleBlockingSync
 #define hipInit(flags) cudaFree(0) /* (the runtime's context made: CUDA starts it on first use) */
 
 /* the device clock's rate: port.h's osmos_wall_clock is %globaltimer, nanoseconds - 1,000,000 kHz */
+typedef struct cudaDeviceProp hipDeviceProp_t;
+#define hipGetDeviceProperties cudaGetDeviceProperties
+
 typedef enum
 {
   hipDeviceAttributeWallClockRate,
   hipDeviceAttributeComputeCapabilityMajor,
   hipDeviceAttributeComputeCapabilityMinor,
-  hipDeviceAttributeMultiprocessorCount
+  hipDeviceAttributeMultiprocessorCount,
+  hipDeviceAttributeIntegrated,
+  hipDeviceAttributeMemoryClockRate,
+  hipDeviceAttributeMemoryBusWidth
 } hipDeviceAttribute_t;
 static inline hipError_t hipDeviceGetAttribute(int *v, hipDeviceAttribute_t a, int dev)
 { /* a compute capability CUDA's own */
@@ -77,6 +103,12 @@ static inline hipError_t hipDeviceGetAttribute(int *v, hipDeviceAttribute_t a, i
     return cudaDeviceGetAttribute(v, cudaDevAttrComputeCapabilityMinor, dev);
   if (a == hipDeviceAttributeMultiprocessorCount)
     return cudaDeviceGetAttribute(v, cudaDevAttrMultiProcessorCount, dev);
+  if (a == hipDeviceAttributeIntegrated)
+    return cudaDeviceGetAttribute(v, cudaDevAttrIntegrated, dev);
+  if (a == hipDeviceAttributeMemoryClockRate)
+    return cudaDeviceGetAttribute(v, cudaDevAttrMemoryClockRate, dev);
+  if (a == hipDeviceAttributeMemoryBusWidth)
+    return cudaDeviceGetAttribute(v, cudaDevAttrGlobalMemoryBusWidth, dev);
   if (a != hipDeviceAttributeWallClockRate) return cudaErrorInvalidValue;
   (void)dev;
   *v = 1000000;

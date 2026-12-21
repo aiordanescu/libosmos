@@ -216,7 +216,7 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
 
   const double t0 = f->pf.on > 0 ? mg_now() : 0.0;
   bool ok = launches(f, run, runs, n, kept, spans, n_spans);
-  const bool drained = gpu_stream_wait(f->wait_ev, f->st, n <= 32u);
+  const bool drained = gpu_stream_wait(f->wait_ev, f->st, n <= 96u);
   if (drained)
     f->st_busy = false;
   ok = ok && drained;

@@ -15,6 +15,7 @@
 extern "C" {
 #include "osmos/ds4/drafter.h"
 #include "osmos/ds4/forward.h"
+#include "osmos/gpu/state_parts.h"
 #include "osmos/err.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/model/engram.h"
@@ -31,12 +32,6 @@ extern "C" {
       std::exit(1);                                                              \
     }                                                                            \
   } while (0)
-
-static uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-  const uint8_t* b = (const uint8_t*) p;
-  for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
-  return h;
-}
 
 static void check_null_guards() {
   char err[OSMOS_ERR] = "";
@@ -198,7 +193,7 @@ int main() {
     auto tamper_state = [&](size_t off, int32_t val) {
       std::vector<uint8_t> bad = st;
       std::memcpy(bad.data() + off, &val, 4);
-      const uint64_t sum = fnv(bad.data(), bad.size() - 8);
+      const uint64_t sum = state_parts_hash(bad.data(), bad.size() - 8);
       std::memcpy(bad.data() + bad.size() - 8, &sum, 8);
       osmos_clear(err);
       CHECK(!load_buf(seq_load_from, s, bad.data(), bad.size(), err));
@@ -211,7 +206,7 @@ int main() {
       std::memcpy(bad.data() + off, &val, 4);
       osmos_clear(err);
       CHECK(!seq_mark_load(s, bad.data(), bad.size(), err));  // raw tamper: checksum mismatch
-      const uint64_t sum = fnv(bad.data(), bad.size() - 8);
+      const uint64_t sum = state_parts_hash(bad.data(), bad.size() - 8);
       std::memcpy(bad.data() + bad.size() - 8, &sum, 8);
       osmos_clear(err);
       CHECK(!seq_mark_load(s, bad.data(), bad.size(), err));  // checksum-updated tamper: header check
@@ -226,7 +221,7 @@ int main() {
       CHECK(seq_mark_save(s, mk0.data(), mk0.size(), err));
       uint32_t one = 1;
       std::memcpy(mk0.data() + 32 + (ENGRAM_MAX_NGRAM + SEQ_MAX_BACK) * 4, &one, 4);
-      const uint64_t sum = fnv(mk0.data(), mk0.size() - 8);
+      const uint64_t sum = state_parts_hash(mk0.data(), mk0.size() - 8);
       std::memcpy(mk0.data() + mk0.size() - 8, &sum, 8);
       osmos_clear(err);
       CHECK(!seq_mark_load(s, mk0.data(), mk0.size(), err));

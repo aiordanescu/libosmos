@@ -89,6 +89,7 @@ static void df_cleanup_err(void *ctx)
   if (drained)
   {
     f->st_busy = false;
+    f->tok_busy = false;
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&f->df_ovf, rerr);
   }
@@ -125,8 +126,8 @@ static DfBatchCtx make_batch(Lfm3Forward *f, DfLfm3Ctx *hc)
                       .df_ring = f->df_ring,
                       .max_ctx = f->max_ctx,
                       .max_draft_cap = UINT32_MAX,
-                      .seed_mm_min = MV_MAX_TOKENS,
-                      .seed_mm_retry = true,
+                      .seed_mm_min = 0,
+                      .seed_mm_retry = false,
                       .draft_mm_retry = false,
                       .require_seeded = true,
                       .f_steps = f->steps,
@@ -210,7 +211,10 @@ bool lfm3_dflash_draft_all(Lfm3Forward *f, Lfm3Seq *const *s, const int32_t *y, 
     return false;
   DfLfm3Ctx hc = {f, {0}};
   const DfBatchCtx b = make_batch(f, &hc);
-  return df_draft_all_exec(&b, views, y, lanes, max, conf_min, cum_min, drafts, conf, stride, counts, err);
+  const bool ok = df_draft_all_exec(&b, views, y, lanes, max, conf_min, cum_min, drafts, conf, stride, counts, err);
+  if (!f->st_busy)
+    f->tok_busy = false;
+  return ok;
 }
 
 int lfm3_dflash_draft(Lfm3Forward *f, Lfm3Seq *s, int32_t y, uint32_t max, float conf_min, float cum_min,

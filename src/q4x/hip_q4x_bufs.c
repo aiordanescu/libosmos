@@ -52,18 +52,34 @@ static AttnCoreDesc attn_desc(const Q4xForward *f)
                         .page_size = KV_PAGE_TOKENS};
 }
 
+bool q4x_stage_has_taps(const Q4xForward *f)
+{
+  if (!f || !f->n_taps)
+    return false;
+  if (f->is_primary)
+    return true;
+  const int off = f->tap_feature == Q4X_DF_FEATURE_HC_MIXED ? 1 : 0;
+  for (uint32_t k = 0; k < f->n_taps; k++)
+  {
+    const int l = f->tap_layer[k] + off;
+    if (l >= f->layer_lo && l < f->layer_hi)
+      return true;
+  }
+  return false;
+}
+
 static bool any_q8_layer(const Q4xForward *f)
 {
   const Q4xGeometry *g = &f->w->geo;
   if (f->no_int8 || g->n_embd % 32 != 0 || g->ff_exp % 32 != 0)
     return false;
-  for (int l = 0; f->exp_units && l < g->n_layers; l++)
+  for (int l = f->layer_lo; f->exp_units && l < f->layer_hi; l++)
   {
     const Q4xLayer *L = &f->w->layer[l];
     if (L->exp_gate->type == L->exp_up->type && q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type))
       return true;
   }
-  if (f->mtp)
+  if (f->is_primary && f->mtp)
   {
     const Q4xLayer *L = &f->mtp->layer;
     if (L->exp_gate->type == L->exp_up->type && q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type))
@@ -179,6 +195,8 @@ bool q4x_buffers(Q4xForward *f, char *err)
   b->xe16_bytes = xe16;
 
   const AttnCoreDesc ad = attn_desc(f);
+  const bool prim = f->is_primary;
+  const bool need_taps = q4x_stage_has_taps(f);
   const struct
   {
     void *p;
@@ -190,7 +208,7 @@ bool q4x_buffers(Q4xForward *f, char *err)
       {&b->mixed, n * D * F, 1},
       {&b->inj, n * g->hc * F, 1},
       {&b->out, n * D * F, 1},
-      {&b->x, n * D * F, 0},
+      {&b->x, prim ? n * D * F : 0, 0},
       {&b->part_scratch, pool, 0},
       {&b->fa, attn_core_scratch(&ad), 0},
       {&b->rl, n * (uint64_t)g->n_experts * F, 0},
@@ -238,13 +256,13 @@ bool q4x_buffers(Q4xForward *f, char *err)
       {&b->w4_wptr, f->int4 ? 3 * w4_ent * sizeof(void *) : 0, 0},
       {&b->x16b, (uint64_t)MM_SILU_MAX_TOKENS * max_u64(sff, (uint64_t)g->hc_rank) * 2, 0},
       {&b->ptr, Q4X_GROUP_TENSORS * entries * sizeof(void *), 0},
-      {&b->ple_rows, f->stream_ngram ? 0 : n * (uint64_t)g->ple_heads * 4, 1},
-      {&b->ple_sbuf, f->stream_ngram ? n * (uint64_t)g->ple_heads * q4x_ple_row_bytes(f) : 0, 1},
-      {&b->ple_iota, f->stream_ngram ? pn * (uint64_t)g->ple_heads * 4 : 0, 0},
-      {&b->taps, n * (uint64_t)f->n_taps * D * F, 0},
-      {&b->tok, n * 4, 0},
-      {&b->top_part, ops_argmax_scratch(f->logit_rows), 0},
-      {&b->logits, (uint64_t)f->logit_rows * (uint64_t)g->n_vocab * F, 0},
+      {&b->ple_rows, prim && !f->stream_ngram ? n * (uint64_t)g->ple_heads * 4 : 0, 1},
+      {&b->ple_sbuf, prim && f->stream_ngram ? n * (uint64_t)g->ple_heads * q4x_ple_row_bytes(f) : 0, 1},
+      {&b->ple_iota, prim && f->stream_ngram ? pn * (uint64_t)g->ple_heads * 4 : 0, 0},
+      {&b->taps, need_taps ? n * (uint64_t)f->n_taps * D * F : 0, 0},
+      {&b->tok, prim ? n * 4 : 0, 0},
+      {&b->top_part, prim ? ops_argmax_scratch(f->logit_rows) : 0, 0},
+      {&b->logits, prim ? (uint64_t)f->logit_rows * (uint64_t)g->n_vocab * F : 0, 0},
   };
   _Static_assert(sizeof want / sizeof *want <= Q4X_ROW_BUFS, "Q4X_ROW_BUFS: the table's");
   for (size_t i = 0; i < sizeof want / sizeof *want; i++)
@@ -266,7 +284,7 @@ bool q4x_buffers(Q4xForward *f, char *err)
   f->ovf = (OverflowFlag){f->main_overflow, 4, false, NULL};
   if (!overflow_reset(&f->ovf, err))
     return false;
-  if (f->mtp || f->df)
+  if (prim && (f->mtp || f->df))
   {
     if (!q4x_mapped(f, &f->df_pin_overflow, &f->df_overflow, 4))
       return osmos_fail(err, "mapped memory refused (the drafter's overflow flag)");
@@ -275,7 +293,7 @@ bool q4x_buffers(Q4xForward *f, char *err)
     if (!overflow_reset(&f->df_ovf, err))
       return false;
   }
-  if (f->stream_ngram)
+  if (prim && f->stream_ngram)
   {
     const uint64_t ni = pn * (uint64_t)g->ple_heads;
     int32_t *iota = malloc(ni * 4);
@@ -291,15 +309,18 @@ bool q4x_buffers(Q4xForward *f, char *err)
   if (f->vision)
   {
     const uint64_t pos = Q4X_POS_ROWS(f) * MROPE_AXES * 4;
-    if (!q4x_alloc(f, &b->mpos, pos) || !q4x_pinned(f, &b->pin_mpos, pos) ||
-        !q4x_alloc(f, &b->vrow, n * D * F) || !(f->vspan = calloc(n, sizeof *f->vspan)) ||
-        !(f->vtok = calloc(n, sizeof *f->vtok)) || !(f->mspan = calloc(n, sizeof *f->mspan)))
+    if (!q4x_alloc(f, &b->mpos, pos) ||
+        (prim && (!q4x_pinned(f, &b->pin_mpos, pos) || !q4x_alloc(f, &b->vrow, n * D * F) ||
+                  !(f->vspan = calloc(n, sizeof *f->vspan)) || !(f->vtok = calloc(n, sizeof *f->vtok)) ||
+                  !(f->mspan = calloc(n, sizeof *f->mspan)))))
       return osmos_fail(err, "memory refused (a vision build's rotary tables and image rows)");
   }
+  if (!prim)
+    return true;
   const bool rows_ok = f->stream_ngram ? (b->pin_rows = malloc(n * (uint64_t)g->ple_heads * 4)) != NULL
                                        : q4x_pinned(f, &b->pin_rows, n * (uint64_t)g->ple_heads * 4);
-  return (rows_ok && q4x_pinned(f, &b->pin_tok, n * 4) && (b->slot = malloc(n * sizeof *b->slot)) &&
-          memset(b->slot, 0xff, n * sizeof *b->slot)) ||
+  return (rows_ok && q4x_pinned(f, &b->pin_tok, n * 4) && q4x_pinned(f, &b->pin_ids, (uint64_t)f->logit_rows * 4) &&
+          (b->slot = malloc(n * sizeof *b->slot)) && memset(b->slot, 0xff, n * sizeof *b->slot)) ||
          osmos_fail(err, "pinned memory refused (a step's tokens)");
 }
 

@@ -12,9 +12,21 @@
 const char *const m5chat_refused[] = {
     M5CHAT_BOS,      M5CHAT_EOS,         M5CHAT_INST,      M5CHAT_INST_END,     M5CHAT_SYS,    M5CHAT_SYS_END,
     M5CHAT_TOOLS,    M5CHAT_TOOLS_END,   M5CHAT_SETTINGS,  M5CHAT_SETTINGS_END, M5CHAT_RESULTS, M5CHAT_RESULTS_END,
-    "[TOOL_CONTENT]", M5CHAT_IMAGE_PAD,  "[IMG_BREAK]",    "[IMG_END]",         NULL};
+    "[TOOL_CONTENT]", M5CHAT_IMAGE_PAD,  "[IMG_BREAK]",    "[IMG_END]",         M5CHAT_THINK,  M5CHAT_ARGS,
+    M5CHAT_CALL_ID,  M5CHAT_CALLS,       NULL};
 
-static const char *const kBodyBanned[] = {M5CHAT_THINK, M5CHAT_ARGS, M5CHAT_CALL_ID, NULL};
+static bool name_ok(const char *s, size_t n)
+{
+  if (!s || !n)
+    return false;
+  for (size_t i = 0; i < n; i++)
+  {
+    const unsigned char c = (unsigned char)s[i];
+    if (c < 0x20u || c == '[' || c == '<')
+      return false;
+  }
+  return true;
+}
 
 static bool begins(const char *p, size_t n, const char *lit)
 {
@@ -97,25 +109,22 @@ static bool parse_calls(Span s, const char *shape, const char *text, JsonBuf *ca
       return osmos_fail(err, "tool call missing " M5CHAT_ARGS);
     const char *at_id = memmem(s.p, (size_t)(at_args - s.p), M5CHAT_CALL_ID, strlen(M5CHAT_CALL_ID));
     const Span name_sh = {s.p, (size_t)((at_id ? at_id : at_args) - s.p)};
-    if (!name_sh.n || !cspan_clean(name_sh, m5chat_refused) || !cspan_clean(name_sh, kBodyBanned) ||
-        memmem(name_sh.p, name_sh.n, M5CHAT_CALLS, strlen(M5CHAT_CALLS)))
+    const Span name_tx = cspan_on(name_sh, shape, text);
+    if (!name_sh.n || !cspan_clean(name_sh, m5chat_refused) || !name_ok(name_tx.p, name_tx.n))
       return osmos_fail(err, "invalid tool call name");
     if (at_id)
     {
       const Span id_sh = {at_id + strlen(M5CHAT_CALL_ID), (size_t)(at_args - (at_id + strlen(M5CHAT_CALL_ID)))};
-      if (!cspan_clean(id_sh, m5chat_refused) || !cspan_clean(id_sh, kBodyBanned) ||
-          memmem(id_sh.p, id_sh.n, M5CHAT_CALLS, strlen(M5CHAT_CALLS)))
+      if (!cspan_clean(id_sh, m5chat_refused))
         return osmos_fail(err, "invalid tool call id");
     }
-    const Span name_tx = cspan_on(name_sh, shape, text);
     s = cspan_past(s, (size_t)(at_args - s.p) + strlen(M5CHAT_ARGS));
     const Span arg_src = cspan_on(s, shape, text);
     const size_t obj_n = scan_json_object(arg_src.p, arg_src.n);
     if (!obj_n)
       return osmos_fail(err, "tool call arguments must be a valid JSON object");
     const Span obj_sh = {s.p, obj_n};
-    if (!cspan_clean(obj_sh, m5chat_refused) || !cspan_clean(obj_sh, kBodyBanned) ||
-        memmem(obj_sh.p, obj_sh.n, M5CHAT_CALLS, strlen(M5CHAT_CALLS)))
+    if (!cspan_clean(obj_sh, m5chat_refused))
       return osmos_fail(err, "a special token in tool call arguments");
     char jerr[OSMOS_ERR] = "";
     Json *v = json_parse_within(arg_src.p, obj_n, CHAT_ARGS_BUDGET, NULL, jerr);
@@ -156,14 +165,13 @@ bool m5chat_parse_shaped(const char *text, const char *shape, size_t len, JsonBu
     Span r_sh;
     if (!cspan_upto(&s, M5CHAT_THINK_END, &r_sh))
       return osmos_fail(err, "unclosed " M5CHAT_THINK " block");
-    if (!cspan_clean(r_sh, m5chat_refused) || !cspan_clean(r_sh, kBodyBanned) ||
-        memmem(r_sh.p, r_sh.n, M5CHAT_CALLS, strlen(M5CHAT_CALLS)))
+    if (!cspan_clean(r_sh, m5chat_refused))
       return osmos_fail(err, "a special token in reasoning text");
     reason = cspan_on(r_sh, shape, text);
   }
   const char *at_call = memmem(s.p, s.n, M5CHAT_CALLS, strlen(M5CHAT_CALLS));
   const Span content_sh = {s.p, at_call ? (size_t)(at_call - s.p) : s.n};
-  if (!cspan_clean(content_sh, m5chat_refused) || !cspan_clean(content_sh, kBodyBanned))
+  if (!cspan_clean(content_sh, m5chat_refused))
     return osmos_fail(err, "a special token in completion text");
   const Span content = cspan_on(content_sh, shape, text);
 

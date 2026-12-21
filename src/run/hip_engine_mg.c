@@ -51,7 +51,10 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
     return m_close(m), NULL;
   const MgGeometry *geo = &m->w->geo;
   *facts = (OsmosFacts){"muse-glimmer", (uint32_t)geo->n_vocab, geo->native_ctx, MG_LOGIT_ROWS,
-                        Q4X_DFLASH_WINDOW_MAX, false, 0, 0, false, true, (uint32_t)geo->n_embd};
+                        Q4X_DFLASH_WINDOW_MAX, false, 0, 0, false, true, (uint32_t)geo->n_embd, 0, 0, 0, 0};
+  osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
+  facts->kv_page_bytes =
+      2ull * (uint64_t)geo->n_global * KV_PAGE_TOKENS * (uint64_t)geo->n_kv_heads * (uint64_t)geo->head_dim * 2u;
   return m;
 }
 

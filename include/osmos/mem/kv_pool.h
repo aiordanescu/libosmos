@@ -26,6 +26,7 @@ typedef struct KvSeqPages
   int32_t *d_pages;   /* device mirror [cap_pages] (managed by kv_pool_hip.h; NULL in host-only tests) */
   uint32_t cap_pages; /* ceil(max_ctx / page_tokens) */
   uint32_t n_pages;   /* pages currently owned in [0, cap_pages] */
+  bool h_pinned;      /* true when h_pages is pinned via ledger_host_malloc (kv_pool_hip.h) */
 } KvSeqPages;
 
 /* logical pages required to cover `tokens` positions (0 for tokens == 0) */

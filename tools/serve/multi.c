@@ -11,7 +11,6 @@
 #include "osmos/mem/kv_pool.h"
 
 #define SERVE_WAIT_MAX 4096
-#define SERVE_SHORT_STREAK_MAX 4 /* max consecutive pieces given to shorter READING lanes ahead of the oldest one */
 #define SERVE_IMG_EXTRA_LANES 16u /* extra queued api connections staging images before GEN */
 
 static void turn(void *scope);
@@ -113,7 +112,7 @@ void lane_finish_q(Multi *m, Lane *ln, const char *why)
   const double decode_ms = ln->st == ANSWERING ? now_ms() - ln->t1 : 0.0;
   emit_done_q(m, ln->g.rid, ln->produced, ln->g.n, prompt_ms, decode_ms, why, ln->accepted, ln->drafted, ln->reused);
   gen_free(&ln->g);
-  ln->st = IDLE;
+  ln->st = IDLE, ln->t_emitted = false;
 }
 
 void lane_finish(Multi *m, Lane *ln, const char *why)
@@ -126,22 +125,38 @@ void lane_fail(Multi *m, Lane *ln)
 {
   emit_err(m, true, ln->g.rid, ln->c->err);
   gen_free(&ln->g);
-  ln->st = IDLE;
+  ln->st = IDLE, ln->t_emitted = false, ln->used = 0;
   char fwhy[OSMOS_ERR] = "";
   if (!conv_failed(ln->c, m->sv, fwhy))
     multi_fatal(m, fwhy);
 }
 
+bool multi_emit_pending(Multi *m, Lane *ln)
+{
+  emit_tok_q(m, ln, ln->t), ln->produced++;
+  if (server_eos(m->sv, ln->t))
+    return lane_finish_q(m, ln, "stop"), false;
+  if (ln->produced >= ln->limit || (uint32_t)oseq_position(ln->c->s) + 1 >= m->sv->max_ctx)
+    return lane_finish_q(m, ln, "length"), false;
+  ln->t_emitted = true;
+  return true;
+}
+
 static int pick_lane(const Multi *m, const Gen *g)
 {
-  int best = -1, lru = -1;
+  int best = -1, empty = -1, lru = -1;
   uint32_t reach = 0;
   for (int i = 0; i < m->n; i++)
   {
     const Lane *ln = &m->lane[i];
     if (ln->st != IDLE)
       continue;
-    if (ln->c->held.n > reach)
+    if (!ln->c->held.n)
+    {
+      if (empty < 0)
+        empty = i;
+    }
+    else if (ln->c->held.n > reach)
     {
       const uint32_t r = conv_reach(ln->c, m->sv, g->ids, g->n);
       if (r > reach)
@@ -150,14 +165,23 @@ static int pick_lane(const Multi *m, const Gen *g)
     if (lru < 0 || ln->used < m->lane[lru].used)
       lru = i;
   }
-  return best >= 0 ? best : lru;
+  if (best >= 0)
+  {
+    /* if Slots holds a strictly longer prefix than the best warm lane, conv_continue will discard that lane anyway:
+       prefer an already-empty lane (or LRU) so we keep the warm lane alive */
+    uint32_t slot_len = 0;
+    if (m->sv->slots && g->n > 1 && slots_find(m->sv->slots, g->ids, g->n - 1, reach, &slot_len) >= 0)
+      return empty >= 0 ? empty : lru;
+    return best;
+  }
+  return empty >= 0 ? empty : lru;
 }
 
 static void admit(Multi *m, int i, Gen *g)
 {
   Lane *ln = &m->lane[i];
   osmos_clear(ln->c->err);
-  ln->g = *g, ln->st = READING, ln->produced = ln->accepted = ln->drafted = 0;
+  ln->g = *g, ln->st = READING, ln->t_emitted = false, ln->produced = ln->accepted = ln->drafted = 0;
   ln->t0 = now_ms(), ln->t1 = ln->t0, ln->used = ++m->clock;
   ln->limit = g->max_new > 0 ? g->max_new : (long long)m->sv->max_ctx - g->n;
   if (!conv_continue(ln->c, m->sv, g->ids, g->n))
@@ -178,11 +202,33 @@ static void admit_waiting(Multi *m)
   while (m->nwait && !m->fatal && !m->stdout_closed)
   {
     const Gen *front = multi_wait_at(m, 0);
-    const int i = pick_lane(m, front);
-    if (i < 0 || !multi_can_admit(m, front, i))
+    const int i0 = pick_lane(m, front);
+    if (i0 >= 0 && multi_can_admit(m, front, i0))
+    {
+      m->wait_backfill_streak = 0;
+      Gen g = multi_wait_pop_front(m);
+      admit(m, i0, &g);
+      continue;
+    }
+    if (m->wait_backfill_streak >= SERVE_SHORT_STREAK_MAX)
       return;
-    Gen g = multi_wait_pop_front(m);
-    admit(m, i, &g);
+    int picked_pos = -1, picked_lane = -1;
+    for (int pos = 1; pos < m->nwait; pos++)
+    {
+      const Gen *cand = multi_wait_at(m, pos);
+      const int ic = pick_lane(m, cand);
+      if (ic >= 0 && multi_can_admit(m, cand, ic))
+      {
+        picked_pos = pos, picked_lane = ic;
+        break;
+      }
+    }
+    if (picked_pos < 0)
+      return;
+    m->wait_backfill_streak++;
+    Gen g = *multi_wait_at(m, picked_pos);
+    multi_wait_remove_at(m, picked_pos);
+    admit(m, picked_lane, &g);
   }
 }
 
@@ -232,10 +278,49 @@ static void stop_lanes(Multi *m, bool all, long long rid, bool drop_wait)
   }
 }
 
+static void cmd_gen_parsed(Multi *m, Gen *g)
+{
+  char ierr[OSMOS_ERR] = "";
+  uint32_t total_p = 0;
+  multi_kv_free(m, &total_p);
+  const bool dup_rid = m->framed && g->has_rid && (lane_of(m, g->rid) || waiting_rid(m, g->rid));
+  const char *bad = m->framed && !g->has_rid ? "this engine runs several conversations: GEN needs rid=<id>"
+                    : dup_rid ? "a rid already running"
+                    : g->spec > 0 && !osmos_block(m->sv->e) ? "spec=1 without a drafter (--dspark)"
+                    : g->n >= m->sv->max_ctx ? "a prompt past the context"
+                    : total_p && kv_pages_for((uint64_t)g->n + 1, multi_kv_page_tokens(m)) > total_p
+                        ? "a prompt past the KV cache pool (its answer's first token included)"
+                        : NULL;
+  if (bad)
+  {
+    emit_err(m, g->has_rid, g->rid, bad);
+    if (!dup_rid && (!m->framed || g->has_rid))
+      images_drop(&m->sv->img, m->framed ? g->rid : -1);
+    gen_free(g);
+    return;
+  }
+  if ((g->n_img || m->sv->img.n) &&
+      (!images_take(&m->sv->img, m->framed ? g->rid : -1, g, ierr) || !gen_keys(g, ierr, sizeof ierr)))
+  {
+    emit_err(m, g->has_rid, g->rid, ierr);
+    gen_free(g);
+    return;
+  }
+  g->spec = server_spec(m->sv, g);
+  const int i = !m->nwait ? pick_lane(m, g) : -1;
+  if (i >= 0 && multi_can_admit(m, g, i))
+    admit(m, i, g);
+  else if (m->nwait >= SERVE_WAIT_MAX || !multi_wait_push_back(m, g))
+  {
+    emit_err(m, true, g->rid, m->nwait >= SERVE_WAIT_MAX ? "wait queue full" : "out of memory");
+    gen_free(g);
+  }
+}
+
 static void cmd_gen(Multi *m, char *line)
 {
   Gen g;
-  char why[256], ierr[OSMOS_ERR] = "";
+  char why[256];
   if (!gen_parse(line, &g, why, sizeof why))
   {
     emit_err(m, g.has_rid, g.rid, why);
@@ -243,40 +328,7 @@ static void cmd_gen(Multi *m, char *line)
       images_drop(&m->sv->img, m->framed ? g.rid : -1);
     return;
   }
-  uint32_t total_p = 0;
-  multi_kv_free(m, &total_p);
-  const bool dup_rid = m->framed && g.has_rid && (lane_of(m, g.rid) || waiting_rid(m, g.rid));
-  const char *bad = m->framed && !g.has_rid ? "this engine runs several conversations: GEN needs rid=<id>"
-                    : dup_rid ? "a rid already running"
-                    : g.spec > 0 && !osmos_block(m->sv->e) ? "spec=1 without a drafter (--dspark)"
-                    : g.n >= m->sv->max_ctx ? "a prompt past the context"
-                    : total_p && kv_pages_for((uint64_t)g.n + 1, multi_kv_page_tokens(m)) > total_p
-                        ? "a prompt past the KV cache pool (its answer's first token included)"
-                        : NULL;
-  if (bad)
-  {
-    emit_err(m, g.has_rid, g.rid, bad);
-    if (!dup_rid && (!m->framed || g.has_rid))
-      images_drop(&m->sv->img, m->framed ? g.rid : -1);
-    gen_free(&g);
-    return;
-  }
-  if ((g.n_img || m->sv->img.n) &&
-      (!images_take(&m->sv->img, m->framed ? g.rid : -1, &g, ierr) || !gen_keys(&g, ierr, sizeof ierr)))
-  {
-    emit_err(m, g.has_rid, g.rid, ierr);
-    gen_free(&g);
-    return;
-  }
-  g.spec = server_spec(m->sv, &g);
-  const int i = !m->nwait ? pick_lane(m, &g) : -1;
-  if (i >= 0 && multi_can_admit(m, &g, i))
-    admit(m, i, &g);
-  else if (m->nwait >= SERVE_WAIT_MAX || !multi_wait_push_back(m, &g))
-  {
-    emit_err(m, true, g.rid, m->nwait >= SERVE_WAIT_MAX ? "wait queue full" : "out of memory");
-    gen_free(&g);
-  }
+  cmd_gen_parsed(m, &g);
 }
 
 static void cmd_img(Multi *m, char *line)
@@ -307,10 +359,13 @@ void multi_on_line(void *scope)
   const bool has_rid = ev->has_rid;
   const long long rid = ev->rid;
   char *line = ev->line;
+  Gen gen = ev->gen;
   stdin_reader_release_ev(&m->reader, ev);
   free(ev);
   if (kind == LINE_QUIT || stdin_reader_sig_stopped(&m->reader))
   {
+    if (kind == LINE_GEN)
+      gen_free(&gen);
     stop_lanes(m, true, 0, true);
     images_drop_all(&m->sv->img);
     stdin_reader_signal_stop(&m->reader);
@@ -318,7 +373,9 @@ void multi_on_line(void *scope)
     free(line);
     return;
   }
-  if (kind == LINE_ERR)
+  if (kind == LINE_GEN)
+    cmd_gen_parsed(m, &gen);
+  else if (kind == LINE_ERR)
   {
     emit_err(m, has_rid, rid, line ? line : "command error");
     if ((!m->framed || has_rid) && (!m->framed || (!lane_of(m, rid) && !waiting_rid(m, rid))))
@@ -359,14 +416,14 @@ void multi_on_line(void *scope)
 /* pick the READING lane to advance: shortest remaining prompt first (tie-break oldest admission) so simultaneous
    multi-chunk cold prompts finish sequentially instead of multiplying every lane's TTFT via round-robin chunking,
    while capping deferral of the oldest READING lane at SERVE_SHORT_STREAK_MAX pieces (zero starvation) */
-static int pick_reading_lane(Multi *m, uint32_t pt, uint32_t reach, uint32_t n_ans)
+static int pick_reading_lane(Multi *m, uint32_t pt, uint32_t reach, uint32_t n_ans, uint32_t budget, int *oldest_out)
 {
   int oldest = -1, shortest = -1;
   uint32_t shortest_rem = UINT32_MAX;
   for (int i = 0; i < m->n; i++)
   {
     const Lane *ln = &m->lane[i];
-    if (ln->st != READING || !multi_piece_fits(m, ln, pt, reach, n_ans))
+    if (ln->st != READING || !multi_piece_len(m, ln, pt, reach, n_ans, budget))
       continue;
     const uint32_t rem = ln->g.n - ln->c->held.n;
     if (oldest < 0 || ln->used < m->lane[oldest].used)
@@ -374,12 +431,16 @@ static int pick_reading_lane(Multi *m, uint32_t pt, uint32_t reach, uint32_t n_a
     if (shortest < 0 || rem < shortest_rem || (rem == shortest_rem && ln->used < m->lane[shortest].used))
       shortest = i, shortest_rem = rem;
   }
+  if (oldest_out)
+    *oldest_out = oldest;
   if (oldest < 0)
   {
     if (!n_ans)
       for (int i = 0; i < m->n; i++)
         if (m->lane[i].st == READING && (oldest < 0 || m->lane[i].used < m->lane[oldest].used))
           oldest = i;
+    if (oldest_out)
+      *oldest_out = oldest;
     if (oldest >= 0)
       m->short_streak = 0;
     return oldest;
@@ -391,52 +452,14 @@ static int pick_reading_lane(Multi *m, uint32_t pt, uint32_t reach, uint32_t n_a
   return m->short_streak = 0, oldest;
 }
 
-static void piece(Multi *m)
+static bool lane_has_pending_mark(const Lane *ln, uint32_t k)
+{
+  return ln->g.mark > ln->c->held.n && ln->g.mark < ln->g.n - 1 && ln->g.mark <= ln->c->held.n + k;
+}
+
+static void finish_prefill_lane(Multi *m, Lane *ln, uint32_t row)
 {
   Server *sv = m->sv;
-  const uint32_t pt = multi_kv_page_tokens(m);
-  const uint32_t n_ans = multi_count_state(m, ANSWERING), reach = multi_pages_reachable(m);
-  const int pick = pick_reading_lane(m, pt, reach, n_ans);
-  if (pick < 0)
-    return;
-  Lane *ln = &m->lane[pick];
-  const uint32_t n = ln->g.n;
-  const uint32_t end = ln->c->held.n + (n - ln->c->held.n < sv->max_tokens ? n - ln->c->held.n : sv->max_tokens);
-  const uint32_t need = m->kv_pages ? multi_piece_need(m, ln, pt) : 0;
-  if (need)
-  {
-    uint32_t free_p = multi_reclaim_idle(m, need + n_ans, -1);
-    while (!m->fatal && !n_ans && free_p < need && multi_preempt_reading(m, ln->used))
-      free_p = multi_kv_free(m, NULL);
-    if (m->fatal)
-      return;
-  }
-  uint32_t row = 0;
-  for (;;)
-  {
-    if (conv_read(ln->c, sv, &ln->g, end - ln->c->held.n, n, ln->g.mark, ln->g.spec, &row))
-      break;
-    if (osmos_kv_full(sv->e))
-    {
-      if (multi_reclaim_any(m, !n_ans, ln->used))
-        continue;
-      if (m->fatal)
-        return;
-      if (n_ans)
-      {
-        osmos_clear(ln->c->err);
-        return;
-      }
-      osmos_fail(ln->c->err, "KV cache pool full");
-    }
-    lane_fail(m, ln);
-    return;
-  }
-  emit_pp(m, ln, n, now_ms() - ln->t0);
-  if (ferror(stdout) && !multi_flush(m))
-    return;
-  if (ln->c->held.n < n)
-    return;
   if (!osmos_sample_batch(sv->e, row, 1, &ln->g.samp, (uint64_t)ln->c->held.n, &ln->t, ln->c->err) ||
       !server_answer(sv, &ln->g.samp, &ln->c->held, NULL, 0, row, &ln->t, ln->c->err))
   {
@@ -444,6 +467,178 @@ static void piece(Multi *m)
     return;
   }
   ln->st = ANSWERING, ln->t1 = now_ms();
+  (void)multi_emit_pending(m, ln);
+}
+
+static void piece(Multi *m)
+{
+  Server *sv = m->sv;
+  const uint32_t pt = multi_kv_page_tokens(m);
+  const uint32_t n_ans = multi_count_state(m, ANSWERING), reach = multi_pages_reachable(m);
+  const uint32_t budget = multi_piece_budget(m, n_ans);
+  int oldest = -1;
+  const int pick = pick_reading_lane(m, pt, reach, n_ans, budget, &oldest);
+  if (pick < 0)
+    return;
+  Lane *bl[OSMOS_MAX_RUNS];
+  uint32_t bk[OSMOS_MAX_RUNS], bneed[OSMOS_MAX_RUNS];
+  bool in_batch[OSMOS_MAX_LANES] = {false};
+  bl[0] = &m->lane[pick];
+  in_batch[pick] = true;
+  uint32_t k0 = multi_piece_len(m, bl[0], pt, reach, n_ans, budget);
+  if (!k0)
+  {
+    const uint32_t rem0 = bl[0]->g.n - bl[0]->c->held.n;
+    k0 = rem0 < budget ? rem0 : budget;
+  }
+  bk[0] = k0;
+  bneed[0] = m->kv_pages ? multi_piece_need_k(bl[0], k0, pt) : 0;
+  uint32_t nb = 1, total_tok = k0, total_need = bneed[0];
+  uint32_t n_fin = bl[0]->c->held.n + k0 == bl[0]->g.n ? 1u : 0u;
+  bool has_oldest = oldest < 0 || pick == oldest;
+
+  const uint32_t batch_budget =
+      (osmos_block(sv->e) && sv->window && sv->window < 2048u && budget > 2048u) ? 2048u : budget;
+  const bool primary_batchable =
+      !lane_has_pending_mark(bl[0], k0) && !(bl[0]->g.n_img && conv_piece_has_images(&bl[0]->g, bl[0]->c->held.n, k0));
+  if (primary_batchable && total_tok < batch_budget)
+  {
+    while (nb < OSMOS_MAX_RUNS && n_fin < sv->round_tokens)
+    {
+      const uint32_t rem_budget = batch_budget - total_tok;
+      int best_j = -1;
+      uint32_t best_rem = UINT32_MAX, best_need = 0;
+      for (int j = 0; j < m->n; j++)
+      {
+        if (in_batch[j] || m->lane[j].st != READING)
+          continue;
+        if (!has_oldest && j != oldest && m->short_streak >= SERVE_SHORT_STREAK_MAX)
+          continue;
+        const Lane *cand = &m->lane[j];
+        const uint32_t rem_j = cand->g.n - cand->c->held.n;
+        if (!rem_j || rem_j > rem_budget)
+          continue;
+        if (lane_has_pending_mark(cand, rem_j))
+          continue;
+        if (cand->g.n_img && conv_piece_has_images(&cand->g, cand->c->held.n, rem_j))
+          continue;
+        const uint32_t add_need = m->kv_pages ? multi_piece_need_k(cand, rem_j, pt) : 0;
+        if (m->kv_pages && total_need + add_need + n_ans > reach)
+          continue;
+        if (best_j < 0 || rem_j < best_rem || (rem_j == best_rem && cand->used < m->lane[best_j].used))
+          best_j = j, best_rem = rem_j, best_need = add_need;
+      }
+      if (best_j < 0)
+        break;
+      in_batch[best_j] = true;
+      bl[nb] = &m->lane[best_j], bk[nb] = best_rem, bneed[nb] = best_need;
+      nb++, total_tok += best_rem, total_need += best_need, n_fin++;
+      if (best_j == oldest)
+        has_oldest = true, m->short_streak = 0;
+      else if (!has_oldest)
+        m->short_streak++;
+    }
+  }
+
+  if (total_need)
+  {
+    uint32_t free_p = multi_reclaim_idle(m, total_need + n_ans, -1);
+    while (!m->fatal && !n_ans && free_p < total_need && nb == 1 && multi_preempt_reading(m, bl[0]->used))
+      free_p = multi_kv_free(m, NULL);
+    if (m->fatal)
+      return;
+  }
+
+  if (nb == 1)
+  {
+    Lane *ln = bl[0];
+    const uint32_t n = ln->g.n, end = ln->c->held.n + bk[0];
+    uint32_t row = 0;
+    for (;;)
+    {
+      if (conv_read(ln->c, sv, &ln->g, end - ln->c->held.n, n, ln->g.mark, ln->g.spec, &row))
+        break;
+      if (osmos_kv_full(sv->e))
+      {
+        if (multi_reclaim_any(m, !n_ans, ln->used))
+          continue;
+        if (m->fatal)
+          return;
+        if (n_ans)
+        {
+          osmos_clear(ln->c->err);
+          return;
+        }
+        osmos_fail(ln->c->err, "KV cache pool full");
+      }
+      lane_fail(m, ln);
+      return;
+    }
+    emit_pp(m, ln, n, now_ms() - ln->t0);
+    if (ferror(stdout) && !multi_flush(m))
+      return;
+    if (ln->c->held.n < n)
+      return;
+    finish_prefill_lane(m, ln, row);
+    (void)multi_flush(m);
+    return;
+  }
+
+  uint32_t ends[OSMOS_MAX_RUNS], rows[OSMOS_MAX_RUNS];
+  for (uint32_t i = 0; i < nb; i++)
+    ends[i] = bl[i]->c->held.n + bk[i];
+  char berr[OSMOS_ERR] = "";
+  for (;;)
+  {
+    Conv *cs[OSMOS_MAX_RUNS];
+    const Gen *gs[OSMOS_MAX_RUNS];
+    uint32_t rem_k[OSMOS_MAX_RUNS];
+    for (uint32_t i = 0; i < nb; i++)
+      cs[i] = bl[i]->c, gs[i] = &bl[i]->g, rem_k[i] = ends[i] - bl[i]->c->held.n;
+    if (conv_read_batch(cs, gs, rem_k, nb, sv, rows, berr))
+      break;
+    if (osmos_kv_full(sv->e))
+    {
+      /* never preempt within a batch: a member could be the victim, its ids then gone (one lane may, as above) */
+      if (multi_reclaim_any(m, !n_ans && nb == 1, bl[0]->used))
+        continue;
+      if (m->fatal)
+        return;
+      if (nb > 1)
+      {
+        nb = 1;
+        continue;
+      }
+      if (n_ans)
+        return;
+      snprintf(berr, sizeof berr, "KV cache pool full");
+    }
+    for (uint32_t i = 0; i < nb; i++)
+    {
+      snprintf(bl[i]->c->err, sizeof bl[i]->c->err, "%s", berr[0] ? berr : "prefill failed");
+      lane_fail(m, bl[i]);
+      if (m->fatal)
+        return;
+    }
+    return;
+  }
+  const double done_ms = now_ms();
+  for (uint32_t i = 0; i < nb; i++)
+    emit_pp(m, bl[i], bl[i]->g.n, done_ms - bl[i]->t0);
+  if (ferror(stdout) && !multi_flush(m))
+    return;
+  bool any_fin = false;
+  for (uint32_t i = 0; i < nb; i++)
+  {
+    if (bl[i]->c->held.n < bl[i]->g.n)
+      continue;
+    finish_prefill_lane(m, bl[i], rows[i]);
+    any_fin = true;
+    if (m->fatal)
+      return;
+  }
+  if (any_fin)
+    (void)multi_flush(m);
 }
 
 static void turn(void *scope)

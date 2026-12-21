@@ -88,7 +88,7 @@ static bool layer_out_(Forward *f, int l, char *err)
 {
   Scratch *b = &f->b;
   const uint32_t hc = f->g->hc, D = f->g->n_embd, n = f->n;
-  f->hcp_next = f->n_sub == 1 && !f->probe && f->next < f->n_layers && !f->g->engram[f->next] && l != f->dec &&
+  f->hcp_next = f->n_sub == 1 && !f->probe && f->next < f->layer_hi && !f->g->engram[f->next] && l != f->dec &&
                 !fwd_recur_edge(f);
   const bool ok = f->hcp_next ? ops_hc_post_dot(b->moe, b->mid, b->f_post, b->f_comb, hc, D, n, b->h,
                                                 fwd_f32(f, f->w->layer[f->next].hc_attn_fn), b->hcp, NULL)
@@ -233,21 +233,89 @@ static bool begin(Forward *f, char *err)
   return true;
 }
 
+static void overflow_reset_all(Forward *f)
+{
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; d < ns; d++)
+  {
+    Forward *st = f->stages[d];
+    if (!st)
+      continue;
+    if (ns > 1u)
+      (void)hipSetDevice(st->device_id);
+    char rerr_[OSMOS_ERR] = "";
+    overflow_reset(&st->ovf, rerr_);
+  }
+  if (ns > 1u)
+    (void)hipSetDevice(f->device_id);
+}
+
+static bool overflow_settle_all(Forward *f, char *err)
+{
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; d < ns; d++)
+  {
+    Forward *st = f->stages[d];
+    if (!st)
+      continue;
+    if (ns > 1u && hipSetDevice(st->device_id) != hipSuccess)
+      return (void)hipSetDevice(f->device_id), osmos_fail(err, "ds4: hipSetDevice(%d) failed", st->device_id);
+    if (!overflow_settle(&st->ovf, err))
+    {
+      if (ns > 1u)
+        (void)hipSetDevice(f->device_id);
+      return false;
+    }
+  }
+  if (ns > 1u)
+    (void)hipSetDevice(f->device_id);
+  return true;
+}
+
 static bool fail_held(Forward *f)
 {
   if (f->eg_layers)
     (void)rowstream_wait(&f->eg_rs);
-  (void)hipDeviceSynchronize();
+  (void)ds4_mgpu_drain_all(f);
   drafter_note_settled(f->drafter);
   if (f->cpu)
     (void)cpu_lane_wait(f->cpu);
-  {
-    char rerr_[OSMOS_ERR] = "";
-    overflow_reset(&f->ovf, rerr_);
-  }
+  overflow_reset_all(f);
   if (f->mem)
     membrane_end(f->mem);
   return false;
+}
+
+static bool run_visit(Forward *f, int v, int *nth, char *err)
+{
+  const Geometry *g = f->g;
+  int pass;
+  const int l = fwd_visit(f, v, &pass);
+  uint32_t rows = 0;
+  f->tap_rows = 0;
+  for (uint32_t k = 0; k < f->n_sub; k++)
+    f->tap_rows += f->sub[k].n;
+  bool ok = true;
+  for (uint32_t k = 0; ok && k < f->n_sub; k++)
+  {
+    f->sub[k].xrow = rows;
+    enter(f, k);
+    int at_nth = *nth;
+    if (f->n)
+      ok = fwd_recur_in(f, err) && layer_in(f, l, l ? f->b.f_pre : f->b.pre0, &at_nth, err);
+    rows += f->n;
+    leave(f, k);
+  }
+  ok = ok && layer_experts(f, l, rows, err);
+  for (uint32_t k = 0; ok && k < f->n_sub; k++)
+  {
+    enter(f, k);
+    if (f->n)
+      ok = layer_out(f, l, err) && (l != f->dec || fwd_compact(f, err)) && fwd_recur_out(f, err);
+    leave(f, k);
+  }
+  *nth += pass ? 0 : g->engram[l];
+  return ok;
 }
 
 static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t n, bool *placed, char err[OSMOS_ERR]);
@@ -263,17 +331,22 @@ bool forward_batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t
   for (uint32_t i = 0; i < n; i++)
     if (seqs[i] && seqs[i]->broken)
       return osmos_fail(err, "a sequence a failed step left (its history past its position): reset or load it");
-  if (!overflow_settle(&f->ovf, err))
+  if (!overflow_settle_all(f, err))
     return false;
   bool placed = false;
   const bool ok = batch(f, seqs, tokens, n, &placed, err);
   if (!ok && placed)
   {
-    const bool synced = hipDeviceSynchronize() == hipSuccess;
+    const bool synced = ds4_mgpu_drain_all(f);
     for (uint32_t i = 0; i < n; i++)
     {
       if (synced)
+      {
         kv_pool_trim(f->kv_pool, &seqs[i]->kv, (uint64_t)seqs[i]->pos);
+        for (uint32_t d = 1; d < f->n_stages; d++)
+          if (seqs[i]->stage_seq[d] && seqs[i]->stage_seq[d]->kv_synced > seqs[i]->kv.n_pages)
+            seqs[i]->stage_seq[d]->kv_synced = seqs[i]->kv.n_pages;
+      }
       seqs[i]->broken = true;
     }
   }
@@ -282,10 +355,17 @@ bool forward_batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t
 
 static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t n, bool *placed, char err[OSMOS_ERR])
 {
-  const Geometry *g = f->g;
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
   if (f->mem && !membrane_warm(f->mem, err))
     return false;
-  fwd_whole_init(f);
+  for (uint32_t d = 0; d < ns; d++)
+  {
+    if (ns > 1u)
+      (void)hipSetDevice(f->stages[d]->device_id);
+    fwd_whole_init(f->stages[d]);
+  }
+  if (ns > 1u)
+    (void)hipSetDevice(f->device_id);
   f->vocab_rows = 0, f->tap_n = 0;
   f->ckv_f_seq = NULL, f->ckv_f_src = -1, f->ckv_f_valid = 0;
   f->clist_sub = -1;
@@ -306,38 +386,45 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
     leave(f, k);
   }
   (void)fwd_part(f, 0, &pt);
-  for (int v = 0, nth = 0; ok && v < f->n_visits; v++)
+  if (ns == 1u)
   {
-    int pass;
-    const int l = fwd_visit(f, v, &pass);
-    uint32_t rows = 0;
-    f->tap_rows = 0;
-    for (uint32_t k = 0; k < f->n_sub; k++)
-      f->tap_rows += f->sub[k].n;
-    for (uint32_t k = 0; ok && k < f->n_sub; k++)
-    {
-      f->sub[k].xrow = rows;
-      enter(f, k);
-      int at_nth = nth;
-      if (f->n)
-        ok = fwd_recur_in(f, err) && layer_in(f, l, l ? f->b.f_pre : f->b.pre0, &at_nth, err);
-      rows += f->n;
-      leave(f, k);
-    }
-    ok = ok && layer_experts(f, l, rows, err);
-    for (uint32_t k = 0; ok && k < f->n_sub; k++)
-    {
-      enter(f, k);
-      if (f->n)
-        ok = layer_out(f, l, err) && (l != f->dec || fwd_compact(f, err)) && fwd_recur_out(f, err);
-      leave(f, k);
-    }
-    nth += pass ? 0 : g->engram[l];
+    for (int v = 0, nth = 0; ok && v < f->n_visits; v++)
+      ok = run_visit(f, v, &nth, err);
   }
-  for (uint32_t k = f->probe ? 0 : f->n_sub - 1; ok && k < f->n_sub; k++)
+  else
+  {
+    int nth = 0;
+    for (uint32_t d = 0; ok && d < ns; d++)
+    {
+      Forward *cur = f->stages[d];
+      if (d > 0u)
+      {
+        ok = ds4_mgpu_handoff_to(f, d - 1u, d, err);
+        if (!ok || f->ovf_host[0] || f->ovf_host[1])
+          break;
+      }
+      for (int l = cur->layer_lo; ok && l < cur->layer_hi; l++)
+        ok = run_visit(cur, l, &nth, err);
+      if (f->pf.on && d > 0u)
+        for (int p = 0; p < 8; p++)
+          f->pf.s[f->pf.kind][p] += cur->pf.s[cur->pf.kind][p], cur->pf.s[cur->pf.kind][p] = 0.0;
+    }
+    if (ok && !f->ovf_host[0] && !f->ovf_host[1])
+      ok = ds4_mgpu_handoff_back(f, ns - 1u, err);
+  }
+  memset(f->slot, 0xff, f->step_n * sizeof *f->slot);
+  f->vocab_rows = 0;
+  uint32_t total_want = 0;
+  for (uint32_t k = 0; k < f->n_sub; k++)
+    for (uint32_t j = 0; j < f->sub[k].n; j++)
+      total_want += f->sub[k].want[j];
+  const uint32_t vocab_cap = (f->logit_rows && f->logit_rows < FWD_MAX_BATCH) ? f->logit_rows : FWD_MAX_BATCH;
+  const bool compact_head = !f->probe && f->logit_rows && total_want <= vocab_cap;
+  for (uint32_t k = (f->probe || compact_head) ? 0 : f->n_sub - 1;
+       ok && !f->ovf_host[0] && !f->ovf_host[1] && k < f->n_sub; k++)
   {
     enter(f, k);
-    ok = fwd_head(f, err);
+    ok = fwd_head(f, compact_head, err);
     leave(f, k);
   }
   pt = f->pf.on ? fwd_now() : 0;
@@ -354,10 +441,10 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
   if (f->mem)
     membrane_end(f->mem);
   if (f->ovf_host[1])
-    return overflow_reset(&f->ovf, NULL),
+    return overflow_reset_all(f),
            osmos_fail(err, "a pruned expert asked for: the router's mask let it through");
   if (f->ovf_host[0])
-    return overflow_reset(&f->ovf, NULL),
+    return overflow_reset_all(f),
            osmos_fail(err, "an activation past f16's range: the step's results are not to be trusted");
   for (uint32_t i = 0; i < n; i++)
     seqs[i]->pos++, seqs[i]->hi = seqs[i]->pos > seqs[i]->hi ? seqs[i]->pos : seqs[i]->hi;

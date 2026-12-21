@@ -135,7 +135,7 @@ static DfBatchCtx make_batch(Q4xForward *f, Q4xDfCtx *ctx)
                       .stage_buf = f->b.ga,
                       .stage_floats = ga_floats,
                       .stream = NULL,
-                      .st_busy = NULL,
+                      .st_busy = &f->st_busy,
                       .df_pin_overflow = f->df_pin_overflow,
                       .ovf = &f->df_ovf_tr,
                       .host_ctx = ctx,

@@ -1,18 +1,29 @@
 #define _GNU_SOURCE
 #include <immintrin.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "lane.h"
 #include "osmos/cpu/lane.h"
 #include "osmos/cpu/q8.h"
 
 /* the pool: workers asleep between jobs (a condition), within one moving through its phases together (a spinning
-   barrier: a phase is short) - x to int8; gate, up and the activation; the activations to int8; down. each phase's
-   rows split evenly over the workers, the experts' rows one range: any split the same bits (each row's sums its own) */
+   barrier: a phase is short) - x to int8; gate, up, the activation and its int8 rounding fused per 32-row block;
+   down. each phase's rows split evenly over the workers, the experts' rows one range: any split the same bits */
 
 #define QK 256
+#define LANE_SPIN_IDLE_NS 2000000ull /* 2 ms user-space spin before sleeping in futex (covers inter-layer gaps) */
+
+static uint64_t lane_now_ns(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 struct CpuLane
 {
@@ -25,8 +36,11 @@ struct CpuLane
   pthread_mutex_t mu;
   pthread_cond_t wake, idle;
   CpuLaneJob job;
-  uint64_t gen;            /* jobs given out: a worker runs each once */
-  bool busy, quit, all_ok; /* (mu's) */
+  bool job_m5;             /* 2-part M5 clamped-relu2 mode (cpu_lane_submit_m5) */
+  bool x_pre_rounded;      /* small job: submit_impl already quantized j->x in L1 */
+  uint64_t gen;            /* jobs given out: a worker runs each once (atomic) */
+  bool busy, quit, all_ok; /* busy/quit atomic; all_ok written before busy=false */
+  int sleeping, waiters;   /* atomic counts of threads sleeping on wake / idle condvars */
   int left;                /* workers yet to finish the job (atomic) */
   bool failed;             /* a step refused (atomic) */
   int arrived;             /* the barrier: workers at it, and its phase (atomic) */
@@ -67,22 +81,53 @@ static void parts(CpuLane *c, uint32_t rows, uint64_t a, uint64_t b, part_fn fn)
   }
 }
 
+static float cpu_clamped_relu2(float x, float clamp_scale, float inv_clamp, float scale)
+{
+  return lane_clamped_relu2(x, clamp_scale, inv_clamp) * scale;
+}
+
 static void gate_up(CpuLane *c, const CpuLaneExpert *e, uint32_t r0, uint32_t r1)
 {
   const CpuLaneJob *j = &c->job;
-  const uint32_t D = j->dim, F = j->ff;
+  const uint32_t D = j->dim, F = j->ff, nr = r1 - r0;
   const int8_t *q = c->q + (uint64_t)e->row0 * D;
   const float *qd = c->qd + (uint64_t)e->row0 * (D / LANE_Q8_VALUES);
-  float *g = c->g + (uint64_t)e->row0 * F, *u = c->u + (uint64_t)e->row0 * F, *h = c->h + (uint64_t)e->row0 * F;
+  float *u = c->u + (uint64_t)e->row0 * F, *h = c->h + (uint64_t)e->row0 * F;
+  if (c->job_m5)
+  {
+    if (!cpu_q8_rows(j->type_gu, e->up, D, r0, r1, q, qd, e->cnt, u, F))
+      return fail(c);
+    const float inv_clamp = 1.0f / j->lim;
+    for (uint32_t t = 0; t < e->cnt; t++)
+    {
+      const uint32_t row = e->row0 + t;
+      const float sc = j->scale[row];
+      float *ht = h + (uint64_t)t * F;
+      const float *ut = u + (uint64_t)t * F;
+      for (uint32_t r = r0; r < r1; r++)
+        ht[r] = cpu_clamped_relu2(ut[r], j->lim, inv_clamp, sc);
+      if (!cpu_q8_round(ht + r0, 1, nr, nr, c->qh + (uint64_t)row * F + r0,
+                        c->qhd + (uint64_t)row * (F / LANE_Q8_VALUES) + r0 / LANE_Q8_VALUES))
+        return fail(c);
+    }
+    return;
+  }
+  float *g = c->g + (uint64_t)e->row0 * F;
   if (!cpu_q8_rows(j->type_gu, e->gate, D, r0, r1, q, qd, e->cnt, g, F) ||
       !cpu_q8_rows(j->type_gu, e->up, D, r0, r1, q, qd, e->cnt, u, F))
     return fail(c);
   for (uint32_t t = 0; t < e->cnt; t++)
+  {
+    const uint32_t row = e->row0 + t;
+    const float sc = j->scale[row];
+    float *ht = h + (uint64_t)t * F;
+    const float *gt = g + (uint64_t)t * F, *ut = u + (uint64_t)t * F;
     for (uint32_t r = r0; r < r1; r++)
-    {
-      const uint64_t i = (uint64_t)t * F + r;
-      h[i] = lane_swiglu(g[i], u[i], j->lim, j->scale[e->row0 + t]);
-    }
+      ht[r] = lane_swiglu(gt[r], ut[r], j->lim, sc);
+    if (!cpu_q8_round(ht + r0, 1, nr, nr, c->qh + (uint64_t)row * F + r0,
+                      c->qhd + (uint64_t)row * (F / LANE_Q8_VALUES) + r0 / LANE_Q8_VALUES))
+      return fail(c);
+  }
 }
 
 static void down(CpuLane *c, const CpuLaneExpert *e, uint32_t r0, uint32_t r1)
@@ -99,30 +144,23 @@ static void run(CpuLane *c, int id)
   const CpuLaneJob *j = &c->job;
   const uint32_t D = j->dim, F = j->ff;
   uint64_t a, b;
-  uint32_t idx = 0;
-  for (uint32_t k = 0; k < j->n_e; k++) /* only rows owned by this job's experts: x to int8 */
-    for (uint32_t t = 0; t < j->e[k].cnt; t++, idx++)
-      if (idx % (uint32_t)c->n == (uint32_t)id)
-      {
-        const uint32_t r = j->e[k].row0 + t;
-        if (!cpu_q8_round(j->x + (uint64_t)r * D, 1, D, D, c->q + (uint64_t)r * D,
-                          c->qd + (uint64_t)r * (D / LANE_Q8_VALUES)))
-          fail(c);
-      }
-  barrier(c);
-  share(id, c->n, (uint64_t)j->n_e * F, &a, &b);
-  parts(c, F, a, b, gate_up);
-  barrier(c);
-  idx = 0;
-  for (uint32_t k = 0; k < j->n_e; k++) /* only rows written by gate_up: activations to int8 */
-    for (uint32_t t = 0; t < j->e[k].cnt; t++, idx++)
-      if (idx % (uint32_t)c->n == (uint32_t)id)
-      {
-        const uint32_t r = j->e[k].row0 + t;
-        if (!cpu_q8_round(c->h + (uint64_t)r * F, 1, F, F, c->qh + (uint64_t)r * F,
-                          c->qhd + (uint64_t)r * (F / LANE_Q8_VALUES)))
-          fail(c);
-      }
+  if (!c->x_pre_rounded)
+  {
+    uint32_t idx = 0;
+    for (uint32_t k = 0; k < j->n_e; k++) /* only rows owned by this job's experts: x to int8 */
+      for (uint32_t t = 0; t < j->e[k].cnt; t++, idx++)
+        if (idx % (uint32_t)c->n == (uint32_t)id)
+        {
+          const uint32_t r = j->e[k].row0 + t;
+          if (!cpu_q8_round(j->x + (uint64_t)r * D, 1, D, D, c->q + (uint64_t)r * D,
+                            c->qd + (uint64_t)r * (D / LANE_Q8_VALUES)))
+            fail(c);
+        }
+    barrier(c);
+  }
+  /* Split gate_up in 32-row Q8-block units so each worker fuses h -> qh/qhd in L1 with zero barrier #2 */
+  share(id, c->n, (uint64_t)j->n_e * (F / LANE_Q8_VALUES), &a, &b);
+  parts(c, F, a * LANE_Q8_VALUES, b * LANE_Q8_VALUES, gate_up);
   barrier(c);
   share(id, c->n, (uint64_t)j->n_e * D, &a, &b);
   parts(c, D, a, b, down);
@@ -143,25 +181,54 @@ static void *worker(void *p)
   uint64_t seen = 0;
   for (;;)
   {
-    pthread_mutex_lock(&c->mu);
-    while (c->gen == seen && !c->quit)
-      pthread_cond_wait(&c->wake, &c->mu);
-    if (c->quit)
+    /* Spin up to LANE_SPIN_IDLE_NS (~2 ms) between layers to avoid futex wake latency, then sleep cleanly at idle */
+    bool got = false;
+    uint64_t spin_t0 = 0;
+    for (uint32_t spin = 0;;)
     {
-      pthread_mutex_unlock(&c->mu);
-      return NULL;
+      if (__atomic_load_n(&c->gen, __ATOMIC_ACQUIRE) != seen)
+      {
+        got = true;
+        break;
+      }
+      if (__atomic_load_n(&c->quit, __ATOMIC_ACQUIRE))
+        return NULL;
+      _mm_pause();
+      if ((++spin & 2047u) == 0u)
+      {
+        const uint64_t now = lane_now_ns();
+        if (!spin_t0)
+          spin_t0 = now;
+        else if (now - spin_t0 >= LANE_SPIN_IDLE_NS)
+          break;
+      }
     }
-    seen = c->gen;
-    pthread_mutex_unlock(&c->mu);
+    if (!got)
+    {
+      pthread_mutex_lock(&c->mu);
+      __atomic_fetch_add(&c->sleeping, 1, __ATOMIC_SEQ_CST);
+      while (__atomic_load_n(&c->gen, __ATOMIC_SEQ_CST) == seen && !__atomic_load_n(&c->quit, __ATOMIC_ACQUIRE))
+        pthread_cond_wait(&c->wake, &c->mu);
+      __atomic_fetch_sub(&c->sleeping, 1, __ATOMIC_RELAXED);
+      const bool quit = __atomic_load_n(&c->quit, __ATOMIC_ACQUIRE);
+      pthread_mutex_unlock(&c->mu);
+      if (quit)
+        return NULL;
+    }
+    seen = __atomic_load_n(&c->gen, __ATOMIC_ACQUIRE);
     run(c, id);
     if (__atomic_sub_fetch(&c->left, 1, __ATOMIC_ACQ_REL) == 0) /* the last one done: post, then the pool idle */
     {
       const bool failed = __atomic_load_n(&c->failed, __ATOMIC_RELAXED);
       __atomic_store_n(c->job.seq, c->job.value | (failed ? CPU_LANE_FAILED : 0), __ATOMIC_RELEASE);
-      pthread_mutex_lock(&c->mu);
-      c->all_ok = c->all_ok && !failed, c->busy = false;
-      pthread_cond_broadcast(&c->idle);
-      pthread_mutex_unlock(&c->mu);
+      c->all_ok = c->all_ok && !failed;
+      __atomic_store_n(&c->busy, false, __ATOMIC_SEQ_CST);
+      if (__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST) > 0)
+      {
+        pthread_mutex_lock(&c->mu);
+        pthread_cond_broadcast(&c->idle);
+        pthread_mutex_unlock(&c->mu);
+      }
     }
   }
 }
@@ -218,7 +285,7 @@ void cpu_lane_destroy(CpuLane *c)
     return;
   cpu_lane_wait(c);
   pthread_mutex_lock(&c->mu);
-  c->quit = true;
+  __atomic_store_n(&c->quit, true, __ATOMIC_RELEASE);
   pthread_cond_broadcast(&c->wake);
   pthread_mutex_unlock(&c->mu);
   for (int i = 0; i < c->n; i++)
@@ -228,14 +295,15 @@ void cpu_lane_destroy(CpuLane *c)
   free(c);
 }
 
-static bool valid(const CpuLane *c, const CpuLaneJob *j)
+static bool valid(const CpuLane *c, const CpuLaneJob *j, bool m5)
 {
   if (!lane_q8_type(j->type_gu) || !lane_q8_type(j->type_down) || j->dim != c->dim || j->ff != c->ff || !j->x ||
-      !j->scale || !j->e || !j->n_e || !j->y || !j->seq || !j->n_rows || j->n_rows > c->max_rows)
+      !j->scale || !j->e || !j->n_e || !j->y || !j->seq || !j->n_rows || j->n_rows > c->max_rows ||
+      (m5 && !(j->lim > 0.0f)))
     return false;
   for (uint32_t k = 0; k < j->n_e; k++)
   {
-    if (!j->e[k].gate || !j->e[k].up || !j->e[k].down || !j->e[k].cnt || j->e[k].row0 > j->n_rows ||
+    if ((!m5 && !j->e[k].gate) || !j->e[k].up || !j->e[k].down || !j->e[k].cnt || j->e[k].row0 > j->n_rows ||
         j->e[k].cnt > j->n_rows - j->e[k].row0)
       return false;
     const uint32_t a0 = j->e[k].row0, a1 = a0 + j->e[k].cnt;
@@ -249,32 +317,112 @@ static bool valid(const CpuLane *c, const CpuLaneJob *j)
   return true;
 }
 
-bool cpu_lane_submit(CpuLane *c, const CpuLaneJob *job)
+static bool submit_impl(CpuLane *c, const CpuLaneJob *job, bool m5)
 {
-  if (!c || !job || !valid(c, job))
+  if (!c || !job || !valid(c, job, m5))
     return false;
-  pthread_mutex_lock(&c->mu);
-  const bool free_ = !c->busy;
-  if (free_)
+  if (__atomic_exchange_n(&c->busy, true, __ATOMIC_ACQ_REL))
+    return false;
+  uint32_t total_rows = 0;
+  for (uint32_t k = 0; k < job->n_e; k++)
+    total_rows += job->e[k].cnt;
+  const bool pre_round = total_rows <= 16u && (uint64_t)total_rows * job->dim <= 16384ull;
+  if (pre_round)
   {
-    c->job = *job, c->busy = true, c->gen++;
-    __atomic_store_n(&c->failed, false, __ATOMIC_RELAXED);
-    __atomic_store_n(&c->left, c->n, __ATOMIC_RELEASE);
-    pthread_cond_broadcast(&c->wake);
+    const uint32_t D = job->dim;
+    for (uint32_t k = 0; k < job->n_e; k++)
+      for (uint32_t t = 0; t < job->e[k].cnt; t++)
+      {
+        const uint32_t r = job->e[k].row0 + t;
+        if (!cpu_q8_round(job->x + (uint64_t)r * D, 1, D, D, c->q + (uint64_t)r * D,
+                          c->qd + (uint64_t)r * (D / LANE_Q8_VALUES)))
+        {
+          __atomic_store_n(&c->busy, false, __ATOMIC_SEQ_CST);
+          if (__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST) > 0)
+          {
+            pthread_mutex_lock(&c->mu);
+            pthread_cond_broadcast(&c->idle);
+            pthread_mutex_unlock(&c->mu);
+          }
+          return false;
+        }
+      }
   }
-  pthread_mutex_unlock(&c->mu);
-  return free_;
+  c->job = *job, c->job_m5 = m5, c->x_pre_rounded = pre_round;
+  __atomic_store_n(&c->failed, false, __ATOMIC_RELAXED);
+  __atomic_store_n(&c->left, c->n, __ATOMIC_RELEASE);
+  __atomic_store_n(&c->gen, c->gen + 1, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n(&c->sleeping, __ATOMIC_SEQ_CST) > 0)
+  {
+    pthread_mutex_lock(&c->mu);
+    pthread_cond_broadcast(&c->wake);
+    pthread_mutex_unlock(&c->mu);
+  }
+  return true;
 }
+
+bool cpu_lane_submit(CpuLane *c, const CpuLaneJob *job) { return submit_impl(c, job, false); }
+bool cpu_lane_submit_m5(CpuLane *c, const CpuLaneJob *job) { return submit_impl(c, job, true); }
 
 bool cpu_lane_wait(CpuLane *c)
 {
   if (!c)
     return false;
-  pthread_mutex_lock(&c->mu);
-  while (c->busy)
-    pthread_cond_wait(&c->idle, &c->mu);
+  for (int spin = 0; spin < 512 && __atomic_load_n(&c->busy, __ATOMIC_ACQUIRE); spin++)
+    _mm_pause();
+  if (__atomic_load_n(&c->busy, __ATOMIC_ACQUIRE))
+  {
+    pthread_mutex_lock(&c->mu);
+    __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&c->busy, __ATOMIC_SEQ_CST))
+      pthread_cond_wait(&c->idle, &c->mu);
+    __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&c->mu);
+  }
   const bool ok = c->all_ok;
   c->all_ok = true;
-  pthread_mutex_unlock(&c->mu);
   return ok;
+}
+
+bool cpu_lane_pick_cores(int threads, int *cores)
+{
+  if (threads < 1 || threads > CPU_LANE_THREADS_MAX || !cores)
+    return false;
+  cpu_set_t mask;
+  if (sched_getaffinity(0, sizeof mask, &mask) != 0)
+    return false;
+  int prim[CPU_SETSIZE], smt[CPU_SETSIZE];
+  int n_prim = 0, n_smt = 0;
+  for (int cpu = 0; cpu < CPU_SETSIZE; cpu++)
+  {
+    if (!CPU_ISSET(cpu, &mask))
+      continue;
+    int first_sib = cpu;
+    char path[96];
+    snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+    FILE *fp = fopen(path, "r");
+    if (fp)
+    {
+      int v = cpu;
+      if (fscanf(fp, "%d", &v) == 1 && v >= 0)
+        first_sib = v;
+      fclose(fp);
+    }
+    if (first_sib == cpu)
+      prim[n_prim++] = cpu;
+    else
+      smt[n_smt++] = cpu;
+  }
+  if (n_prim + n_smt < threads)
+    return false;
+  /* When fewer workers than physical cores are requested, leave prim[0] free for CUDA/host submission */
+  const int p_off = (threads < n_prim) ? 1 : 0;
+  int out = 0;
+  for (int i = p_off; i < n_prim && out < threads; i++)
+    cores[out++] = prim[i];
+  for (int i = 0; i < p_off && out < threads; i++)
+    cores[out++] = prim[i];
+  for (int i = 0; i < n_smt && out < threads; i++)
+    cores[out++] = smt[i];
+  return out == threads;
 }

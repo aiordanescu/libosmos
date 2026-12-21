@@ -114,7 +114,8 @@ static void run_line(Engine *e, Run *r, const char *what, const char *l, char pp
     r->prompt_n = total, r->prompt_done = computed, r->prompt_ms = ms, r->reused = reused;
     r->pp_held = held, r->pp_seq++;
     snprintf(r->via, sizeof r->via, "%s", via);
-    pthread_cond_broadcast(&r->cv);
+    if (held < total) /* final PP (held >= total) emits no SSE progress comment; first T wakes the worker */
+      pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
     snprintf(pp_log, 192, "osmos-api: request %lld: a %u-token prompt, %u reused (%s), %u of %u read in %.1f s\n", rid,
              total, reused, via, computed, to_read, ms / 1e3);

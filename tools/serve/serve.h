@@ -145,10 +145,15 @@ void conv_take_point(Conv *c, Point *pt, const char *what);
 uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t n);
 bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n);
 uint32_t conv_prompt_end(const Conv *c, uint32_t n, uint32_t mark);
+bool conv_piece_has_images(const Gen *g, uint32_t at, uint32_t k);
 bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, uint32_t mark, bool seed,
                uint32_t *row);
+bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32_t nb, const Server *sv,
+                     uint32_t *row_out, char err[OSMOS_ERR]);
 
 /* build.c / multi.c */
+uint32_t serve_auto_kv_tokens(uint32_t max_ctx, int lanes, uint64_t start_room, uint64_t model_bytes,
+                              uint64_t kv_page_bytes, uint64_t budget_cap, bool streams);
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR]);
 void serve_unbuild(Server *sv, Conv *conv, int lanes);
 /* serve_multi's ends: SERVE_FATAL alone (a GPU failure) leaves the lanes not to be set aside into the slots; a cut

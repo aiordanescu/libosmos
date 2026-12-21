@@ -72,6 +72,7 @@ uint32_t multi_reclaim_idle(Multi *m, uint32_t want, int skip_lane)
         break;
       }
     }
+    ln->used = 0;
     free_p = multi_kv_free(m, NULL);
     out("NOTE kv-pool: evicted idle lane %d (%u pages freed, %u free)\n", victim, had, free_p);
   }
@@ -106,6 +107,7 @@ bool multi_preempt_reading(Multi *m, uint64_t after)
   conv_set_aside(ln->c, m->sv);
   if (!conv_restart(ln->c, m->sv) && !conv_failed(ln->c, m->sv, fwhy))
     return multi_fatal(m, fwhy), false;
+  ln->used = 0;
   out("NOTE kv-pool: preempted reading lane %d rid=%lld (%u pages freed, %u free)\n", victim, saved.rid, had,
       multi_kv_free(m, NULL));
   return true;
@@ -159,23 +161,68 @@ bool multi_can_admit(Multi *m, const Gen *g, int lane_idx)
   const uint32_t target = want_p + committed + reserve;
   if (multi_pages_reachable(m) < target)
     return false;
-  const uint32_t need_before = target > had_i ? target - had_i : 0;
-  return multi_reclaim_idle(m, need_before, lane_idx) >= need_before;
+  /* lazy reclaim: only reclaim pages immediately required by conv_continue's slot load (if any);
+     piece() reclaims remaining pages lazily as chunks execute */
+  uint32_t need_now = 0;
+  if (m->sv->slots && g->n > 1)
+  {
+    const uint32_t local = conv_reach(m->lane[lane_idx].c, m->sv, g->ids, g->n);
+    uint32_t slot_len = 0;
+    if (slots_find(m->sv->slots, g->ids, g->n - 1, local, &slot_len) >= 0)
+    {
+      const uint32_t sp = kv_pages_for(slot_len, pt);
+      need_now = sp + reserve > had_i ? sp + reserve - had_i : 0;
+    }
+  }
+  return !need_now || multi_reclaim_idle(m, need_now, lane_idx) >= need_now;
+}
+
+uint32_t multi_piece_budget(const Multi *m, uint32_t n_ans)
+{
+  const uint32_t max_tok = m->sv->max_tokens;
+  if (!m->sv->whole || !n_ans)
+    return max_tok;
+  const uint32_t pt = multi_kv_page_tokens(m);
+  const uint32_t cap = SERVE_INTERLEAVE_CHUNK_PAGES * pt;
+  return cap < max_tok ? cap : max_tok;
+}
+
+uint32_t multi_piece_need_k(const Lane *ln, uint32_t k, uint32_t pt)
+{
+  const uint32_t cur = oseq_pages(ln->c->s), want = kv_pages_for((uint64_t)ln->c->held.n + k, pt);
+  return want > cur ? want - cur : 0;
+}
+
+uint32_t multi_piece_len(const Multi *m, const Lane *ln, uint32_t pt, uint32_t reach, uint32_t reserve,
+                         uint32_t budget)
+{
+  const uint32_t rem = ln->g.n - ln->c->held.n;
+  const uint32_t k = rem < budget ? rem : budget;
+  if (!k || !m->kv_pages)
+    return k;
+  const uint32_t need = multi_piece_need_k(ln, k, pt);
+  if (!need || reach >= need + reserve)
+    return k;
+  /* partial-page chunking when reach cannot cover full budget: advance up to available pages without stealing reserve */
+  const uint32_t cur = oseq_pages(ln->c->s);
+  const uint32_t avail_p = reach > reserve ? reach - reserve : 0;
+  const uint64_t max_pos = (uint64_t)(cur + avail_p) * pt;
+  if (max_pos <= ln->c->held.n)
+    return 0;
+  const uint64_t cap = max_pos - ln->c->held.n;
+  const uint32_t lim = cap < (uint64_t)rem ? (uint32_t)cap : rem;
+  return lim < k ? lim : k;
 }
 
 uint32_t multi_piece_need(const Multi *m, const Lane *ln, uint32_t pt)
 {
   const uint32_t rem = ln->g.n - ln->c->held.n, k = rem < m->sv->max_tokens ? rem : m->sv->max_tokens;
-  const uint32_t cur = oseq_pages(ln->c->s), want = kv_pages_for((uint64_t)ln->c->held.n + k, pt);
-  return want > cur ? want - cur : 0;
+  return multi_piece_need_k(ln, k, pt);
 }
 
 bool multi_piece_fits(const Multi *m, const Lane *ln, uint32_t pt, uint32_t reach, uint32_t reserve)
 {
-  if (!m->kv_pages)
-    return true;
-  const uint32_t need = multi_piece_need(m, ln, pt);
-  return !need || reach >= need + reserve;
+  return multi_piece_len(m, ln, pt, reach, reserve, multi_piece_budget(m, reserve)) > 0;
 }
 
 bool multi_can_read_piece(const Multi *m)

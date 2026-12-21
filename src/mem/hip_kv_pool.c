@@ -1,6 +1,7 @@
 /* osmos/mem/kv_pool_hip.h: device page-table allocation & incremental H2D upload for KvPool */
 #include <hip/hip_runtime_api.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
@@ -8,19 +9,26 @@
 
 bool kv_seq_pages_alloc(KvSeqPages *s, OsmosLedger *l, uint32_t cap_pages)
 {
-  if (!kv_seq_pages_init(s, cap_pages))
+  if (!s || !cap_pages)
     return false;
+  memset(s, 0, sizeof *s);
   const size_t bytes = (size_t)cap_pages * sizeof(int32_t);
+  /* Pin host page mirror so incremental H2D page-table uploads never stall on pageable staging */
+  if (ledger_host_malloc(l, (void **)&s->h_pages, bytes, hipHostMallocDefault) == hipSuccess && s->h_pages)
+    s->h_pinned = true;
+  else if (!(s->h_pages = malloc(bytes)))
+    return false;
+  for (uint32_t i = 0; i < cap_pages; i++)
+    s->h_pages[i] = -1;
+  s->cap_pages = cap_pages;
   if (ledger_malloc(l, (void **)&s->d_pages, bytes) != hipSuccess)
   {
-    kv_seq_pages_fini(NULL, s);
+    kv_seq_pages_free(NULL, s, l);
     return false;
   }
   if (hipMemset(s->d_pages, 0xFF, bytes) != hipSuccess)
   {
-    (void)ledger_free(l, s->d_pages);
-    s->d_pages = NULL;
-    kv_seq_pages_fini(NULL, s);
+    kv_seq_pages_free(NULL, s, l);
     return false;
   }
   return true;
@@ -32,7 +40,16 @@ void kv_seq_pages_free(KvPool *p, KvSeqPages *s, OsmosLedger *l)
     return;
   if (s->d_pages)
     (void)ledger_free(l, s->d_pages), s->d_pages = NULL;
-  kv_seq_pages_fini(p, s);
+  if (p)
+    kv_pool_release(p, s);
+  if (s->h_pinned)
+  {
+    if (s->h_pages)
+      (void)ledger_host_free(l, s->h_pages);
+    s->h_pages = NULL, s->h_pinned = false, s->cap_pages = 0, s->n_pages = 0;
+  }
+  else
+    kv_seq_pages_fini(NULL, s);
 }
 
 bool kv_pool_reserve_gpu(KvPool *p, KvSeqPages *const *seqs, const uint64_t *target_tokens, uint32_t n, void *stream,

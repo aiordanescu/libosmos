@@ -14,8 +14,9 @@
 #define M5_MAX_CONV 8
 #define M5_MTP_MAX_DEPTH 8
 #define M5_KV_FP8_GROUP 128
-#define M5_KV_FP8_BYTES 528 /* 256 B K_e4m3 + 256 B V_e4m3 + 16 B (4 x F32 power-of-2 scales) */
-#define M5_IX_FP8_BYTES 132 /* 128 B K_e4m3 + 4 B F32 power-of-2 scale */
+#define M5_KV_FP8_BYTES 528  /* 256 B K_e4m3 + 256 B V_e4m3 + 16 B (4 x F32 power-of-2 scales) */
+#define M5_KV_Q4_0_BYTES 288 /* 128 B K_q4 + 128 B V_q4 + 16 B K_f16_d + 16 B V_f16_d (8 x 32-val ggml Q4_0 blocks each) */
+#define M5_IX_FP8_BYTES 132  /* 128 B K_e4m3 + 4 B F32 power-of-2 scale */
 
 /* the shapes the m5 GPU kernels are built for (kernels/m5_{dsa,gdp}.hip): a model past them is refused at
    m5_forward_create, not at its first step */

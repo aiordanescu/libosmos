@@ -274,7 +274,7 @@ uint64_t hy4_forward_bytes(const Hy4Forward *f) { return f ? f->fixed_bytes + f-
 bool hy4_forward_whole(const Hy4Forward *f) { return f && f->whole; }
 float hy4_forward_resident_frac(const Hy4Forward *f)
 {
-  return !f ? 0.0f : (f->whole || !f->ex.mem) ? 1.0f : membrane_resident_frac(f->ex.mem);
+  return !f ? 0.0f : experts_resident_frac(&f->ex, f->whole);
 }
 uint64_t hy4_forward_kv_bytes(const Hy4Forward *f) { return f ? f->kv_bytes : 0; }
 uint32_t hy4_forward_kv_pages(const Hy4Forward *f) { return f && f->kv_pool ? kv_pool_total(f->kv_pool) : 0; }

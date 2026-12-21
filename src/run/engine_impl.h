@@ -4,6 +4,7 @@
 
 #include "osmos/mem/kv_pool.h"
 #include "osmos/mem/ledger.h"
+#include "osmos/model/gguf.h"
 #include "osmos/gpu/kept.h"
 #include "osmos/run/engine.h"
 
@@ -56,6 +57,9 @@ enum
   OSMOS_TAKES_DRAFTER_FEATURE = 1u << 13, /* a llama.cpp-layout DFlash2 drafter's feature (Qwen's) */
   OSMOS_TAKES_VISION = 1u << 12, /* image rows (osmos/run/engine.h's vision): its step_spans, its facts' vision */
   OSMOS_TAKES_INT4 = 1u << 14,   /* opt-in whole-engine W4A4 execution (osmos/gpu/w4a4.h) */
+  OSMOS_TAKES_KV_Q4 = 1u << 15,  /* native Q4_0 KV cache (Mistral 5) */
+  OSMOS_TAKES_DEVICES = 1u << 16, /* multi-GPU pipeline split (--devices, Mistral 5) */
+  OSMOS_TAKES_CPU_THREADS = 1u << 17, /* CPU offload worker threads (--cpu-threads, DeepSeek & Mistral 5) */
 };
 
 typedef struct OsmosFamily
@@ -210,6 +214,7 @@ uint32_t osmos_runs(OsmosSeq *const *seqs, uint32_t n, uint32_t at, uint32_t fir
                     uint32_t len[OSMOS_FAMILY_RUNS], uint32_t *runs);
 bool osmos_gpu_room(uint64_t *bytes);
 uint64_t *osmos_read_picks(const char *path, size_t n, char err[OSMOS_ERR]);
+void osmos_gguf_bytes(const Gguf *g, const Gguf *extra, uint64_t *raw_out, uint64_t *int4_out);
 
 extern const OsmosFamily osmos_ds4, osmos_q4x, osmos_ink2, osmos_lfm3, osmos_hy4, osmos_mc5, osmos_m5, osmos_mg;
 

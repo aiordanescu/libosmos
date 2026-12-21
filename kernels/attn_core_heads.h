@@ -311,7 +311,8 @@ __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float*
                                                                     const int32_t* pages, uint32_t page_shift,
                                                                     float scale, float* ml, float* po) {
   constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kHalfCols = HD / kTile / 2;  // a wave's O tiles
-  __shared__ __attribute__((aligned(32))) _Float16 qs[kWholeRows * kRowLds], ks[kTile * kRowLds], vt[kHead * kKeyLds];
+  extern __shared__ _Float16 qs[];
+  __shared__ __attribute__((aligned(32))) _Float16 ks[kTile * kRowLds], vt[kHead * kKeyLds];
   __shared__ __attribute__((aligned(32))) _Float16 ps[kWholeTiles][kTile * kKeyLds];
   __shared__ float alpha_s[kWholeTiles][kTile];
   const uint32_t G = heads / kv_heads, t0 = blockIdx.x * tt, kvh = blockIdx.y, c0 = blockIdx.z * kWholeChunks;
@@ -2546,10 +2547,14 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
 #if defined(__CUDACC__)
     const uint32_t tt = pick || sh.window ? 0 : kWholeRows / (heads / kv_heads);
     if (tt && (p0 + n) / kChunk) {  // some group's first token past a whole chunk (fa_kernel skips them all the same)
+      constexpr size_t qs_bytes = (size_t) kWholeRows * attn_q4x::kRowLds<HD> * sizeof(_Float16);
+      if (qs_bytes + (size_t) (kTile * attn_q4x::kRowLds<HD> + HD * kKeyLds + kWholeTiles * kTile * kKeyLds) * 2u >
+          48u * 1024u)
+        cudaFuncSetAttribute(fa_whole_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qs_bytes);
       fa_whole_kernel<HD><<<dim3((n + tt - 1) / tt, kv_heads, ((p0 + n) / kChunk + kWholeChunks - 1) / kWholeChunks),
-                            kWholeWaves * 32, 0, st(stream)>>>(q + at, (const uint8_t*) kc, (const uint8_t*) vc, n,
-                                                               heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
-                                                               po);
+                            kWholeWaves * 32, qs_bytes, st(stream)>>>(q + at, (const uint8_t*) kc, (const uint8_t*) vc,
+                                                                      n, heads, kv_heads, p0, tt, pages, page_shift,
+                                                                      scale, ml, po);
       if (!ok()) return false;
     }
 #else

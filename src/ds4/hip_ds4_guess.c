@@ -14,7 +14,7 @@ static bool small(const Forward *f, int l)
   const uint32_t E = (uint32_t)f->g->n_experts;
   /* (so n < E: within r_guess's rows) */
   (void)l; /* the next visit's layer: f->next (the loop's core revisited, or l + 1) */
-  return !f->no_guess && !f->reading && f->next < f->n_layers && f->n * (uint32_t)f->g->n_used < E;
+  return !f->no_guess && !f->reading && f->next < f->layer_hi && f->n * (uint32_t)f->g->n_used < E;
 }
 
 /* a prompt's step (its picks a layer's experts at least) with a layer after it: its read ahead the union of the next
@@ -23,7 +23,7 @@ static bool small(const Forward *f, int l)
 bool fwd_prompt_ahead(const Forward *f, int l)
 {
   (void)l;
-  return f->next < f->n_layers && f->n * (uint32_t)f->g->n_used >= (uint32_t)f->g->n_experts;
+  return f->next < f->layer_hi && f->n * (uint32_t)f->g->n_used >= (uint32_t)f->g->n_experts;
 }
 
 #define FWD_PROMPT_GUESS_K 6u
@@ -40,7 +40,7 @@ static inline uint32_t guess_k(const Forward *f, uint32_t cap)
 
 bool fwd_guess_queue(Forward *f, int l)
 {
-  if (membrane_whole(f->mem))
+  if (!f->mem || membrane_whole(f->mem))
     return true;
   if (fwd_prompt_ahead(f, l))
   {
@@ -78,7 +78,7 @@ bool fwd_guess_queue(Forward *f, int l)
    at the next visit (the next layer's), each marked for the score (membrane_guess) */
 void fwd_guess_want_from(Forward *f, int l, const int32_t *r_guess, uint32_t k_max)
 {
-  if (membrane_whole(f->mem) || !small(f, l) || !r_guess)
+  if (!f->mem || membrane_whole(f->mem) || !small(f, l) || !r_guess)
     return;
   const uint32_t E = (uint32_t)f->g->n_experts, next = (uint32_t)f->next * E;
   const uint32_t stride = guess_k(f, FWD_GUESS_K);
@@ -127,11 +127,11 @@ bool fwd_lookahead_ready(const Forward *f, int l, uint32_t picks, uint64_t cold_
 {
   const Geometry *g = f->g;
   const LayerWeights *L = &f->w->layer[l];
-  if (!f->look_on || membrane_whole(f->mem) || !small(f, l))
+  if (!f->look_on || !f->mem || membrane_whole(f->mem) || !small(f, l))
     return false;
   if (cold_bytes < FWD_LOOK_MIN_BYTES || f->probe || f->cpu || f->recur || f->n_sub != 1)
     return false;
-  if (!f->n || f->n > FWD_LOOK_MAX_TOK || f->next != l + 1 || f->next >= f->n_layers)
+  if (!f->n || f->n > FWD_LOOK_MAX_TOK || f->next != l + 1 || f->next >= f->layer_hi)
     return false;
   if (l == f->dec || g->engram[l + 1])
     return false;

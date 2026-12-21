@@ -47,6 +47,7 @@ void experts_destroy(Experts *e)
     return;
   membrane_destroy(e->mem); /* its readers stopped, then its memory */
   host_slots_destroy(e->stream), host_slots_destroy(e->slots);
+  dev_experts_destroy(&e->dev);
   w4a4_experts_destroy(&e->w4);
   memset(e, 0, sizeof *e);
 }
@@ -57,6 +58,8 @@ bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR])
   const uint32_t ML = s->n_moe_layers, E = s->n_experts;
   if (!ML)
     return true;
+  if (ledger_is_discrete(s->ledger) && s->budget > s->fixed_bytes)
+    return experts_setup_discrete(s, err);
   const size_t n = (size_t)ML * E;
   PoolUnit *units = calloc(n, sizeof *units);
   uint32_t *order = experts_order(ML, E, s->picks, s->picks_per_layer);
@@ -97,14 +100,54 @@ bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR])
   return ok;
 }
 
-uint64_t experts_fit_now(OsmosLedger *l, uint64_t fixed)
+uint64_t experts_fit_now(OsmosLedger *l, uint64_t fixed) { return experts_fit_now_ram(l, fixed, UINT64_MAX); }
+
+uint64_t experts_fit_now_ram(OsmosLedger *l, uint64_t fixed, uint64_t ram_cap)
 {
   char err[OSMOS_ERR] = "";
   OsmosLedger *own = l ? NULL : ledger_create(FIT_RAM_FREE, err); /* (a caller with none: the machine as it stands) */
   if (!l && !own)
     return 1;
-  const uint64_t left = ledger_left_settled(l ? l : own);
+  OsmosLedger *use = l ? l : own;
+  uint64_t avail = 0;
+  if (ledger_is_discrete(use))
+  {
+    const uint64_t vl = ledger_vram_left_settled(use);
+    const uint64_t rl = ledger_ram_left_settled(use);
+    const uint64_t vu = vl > FIT_SLACK ? vl - FIT_SLACK : 0;
+    const uint64_t ru0 = rl > FIT_SLACK ? rl - FIT_SLACK : 0;
+    const uint64_t ru = ru0 < ram_cap ? ru0 : ram_cap;
+    avail = vu <= UINT64_MAX - ru ? vu + ru : UINT64_MAX;
+  }
+  else
+  {
+    const uint64_t left = ledger_left_settled(use);
+    avail = left > FIT_SLACK ? left - FIT_SLACK : 0;
+  }
   ledger_destroy(own);
+  if (!avail)
+    return 1;
   /* leave FIT_SLACK past FIT_HEADROOM: hipHostRegister page tables (~5 MiB/GiB) plus MemAvailable wobble */
-  return left > FIT_SLACK ? fixed + (left - FIT_SLACK) : 1;
+  return fixed <= UINT64_MAX - avail ? fixed + avail : UINT64_MAX;
+}
+
+void experts_fit_now_split(OsmosLedger *const *ls, const uint64_t *moe, uint32_t n, uint64_t *ram_caps)
+{
+  /* the machine's host RAM, read once before any stage pins its share (each stage's ledger re-reads the machine, so
+     a stage sized alone sees all of it and the first takes everything) */
+  const uint64_t rl = n && ls[0] ? ledger_ram_left_settled(ls[0]) : 0;
+  const uint64_t ram = rl > FIT_SLACK ? rl - FIT_SLACK : 0;
+  uint64_t need_sum = 0, moe_sum = 0;
+  for (uint32_t d = 0; d < n; d++)
+  {
+    const uint64_t vl = ledger_vram_left_settled(ls[d]);
+    const uint64_t vu = vl > FIT_SLACK ? vl - FIT_SLACK : 0;
+    ram_caps[d] = moe[d] > vu ? moe[d] - vu : 0; /* what this stage's experts spill past its GPU */
+    need_sum += ram_caps[d], moe_sum += moe[d];
+  }
+  for (uint32_t d = 0; d < n; d++)
+  {
+    const uint64_t w = need_sum ? ram_caps[d] : moe[d], sum = need_sum ? need_sum : moe_sum;
+    ram_caps[d] = sum ? (uint64_t)((__uint128_t)ram * w / sum) : ram / (n ? n : 1);
+  }
 }

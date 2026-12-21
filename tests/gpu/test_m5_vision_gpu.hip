@@ -15,6 +15,7 @@ extern "C" {
 #include "osmos/vision/pixtral.h"
 #include "osmos/vision/qwen3vl.h"
 #include "osmos/vision/vision.h"
+#include "../../src/vision/hip_vision_impl.h"
 }
 
 #define CHECK(cond)                                                              \
@@ -140,6 +141,80 @@ int main() {
   osmos_vision_embeds_free(&e2);
   osmos_vision_embeds_free(&e1);
   vision_image_destroy(im);
+
+  // Issue #150 regression: real PNGs whose Pixtral Layer 29 SwiGLU exceeds f16 max (65504) must encode cleanly,
+  // deterministically (0-ULP across repeats and multi-image sequences), and allocate 0 extra GPU bytes. The chart is a
+  // frozen copy (docs/charts is regenerated each release, and a new one may not overflow); the last layer's row_scale
+  // is checked to have scaled a token, so the test cannot pass without the scaled path running
+  const char* chart_path = "tests/fixtures/vision_pixtral_l29_overflow.png";
+  FILE* cf = fopen(chart_path, "rb");
+  CHECK(cf != nullptr);
+  {
+    fseek(cf, 0, SEEK_END);
+    const long clen = ftell(cf);
+    fseek(cf, 0, SEEK_SET);
+    std::vector<uint8_t> cbytes((size_t) clen);
+    CHECK(clen > 0 && fread(cbytes.data(), 1, cbytes.size(), cf) == cbytes.size());
+    fclose(cf);
+
+    // Match default osmos-serve 1024-token Pixtral cap (802,816 px) where 1200x900 chart hits L29 SwiGLU > 65504
+    VisionImage* cim = vision_image_decode(cbytes.data(), cbytes.size(), 1ull << 26, err);
+    CHECK(cim != nullptr);
+    VisionImage* r1200 = vision_image_resize(cim, 1200, 900, err);
+    CHECK(r1200 != nullptr);
+    uint32_t rh = 0, rw = 0;
+    CHECK(pixtral_resize(r1200->height, r1200->width, patch * merge, 1540, 1024ull * 28ull * 28ull, &rh, &rw, err));
+    VisionImage* sized = vision_image_resize(r1200, rw, rh, err);
+    CHECK(sized != nullptr);
+    const uint32_t cgh = rh / patch, cgw = rw / patch;
+    std::vector<float> cpx((size_t) cgh * cgw * 3u * patch * patch);
+    CHECK(qwen3vl_patches(sized, patch, merge, mean, stdv, cpx.data(), err));
+
+    OsmosVisionEmbeds ce1 = {}, ce2 = {}, ce3 = {}, orig1 = {}, orig2 = {};
+    if (!osmos_vision_encode_patches(v, cpx.data(), cgh, cgw, nullptr, &ce1, err)) {
+      fprintf(stderr, "FAIL Issue #150 overflowing chart encode: %s\n", err);
+      return 1;
+    }
+    for (size_t i = 0; i < (size_t) ce1.n_tokens * ce1.n_embd; i++) CHECK(std::isfinite(ce1.rows[i]));
+    {
+      // the last block (layer 29) left its per-token scales in row_scale: one past 1.0 means a token went past f16's
+      // range and the scaled path carried it; every scale a power of two, at least 1.0
+      std::vector<float> scales((size_t) cgh * cgw);
+      CHECK(v->row_scale && hipMemcpy(scales.data(), v->row_scale, scales.size() * sizeof(float),
+                                      hipMemcpyDeviceToHost) == hipSuccess);
+      uint32_t scaled = 0;
+      for (const float sc : scales) {
+        int ex = 0;
+        CHECK(sc >= 1.0f && std::frexp(sc, &ex) == 0.5f);
+        scaled += sc > 1.0f;
+      }
+      CHECK(scaled > 0);
+      printf("  layer 29: %u of %zu tokens scaled past f16's range\n", scaled, scales.size());
+    }
+    // Interleave a different full-resolution PNG encode, then repeat both -> must remain 0-ULP bit-identical
+    CHECK(osmos_vision_encode(v, cbytes.data(), cbytes.size(), &orig1, err));
+    CHECK(osmos_vision_encode_patches(v, cpx.data(), cgh, cgw, nullptr, &ce2, err));
+    CHECK(osmos_vision_encode(v, cbytes.data(), cbytes.size(), &orig2, err));
+    CHECK(osmos_vision_encode_patches(v, cpx.data(), cgh, cgw, nullptr, &ce3, err));
+    CHECK(ce1.n_tokens == ce2.n_tokens && ce1.n_tokens == ce3.n_tokens);
+    CHECK(memcmp(ce1.rows, ce2.rows, (size_t) ce1.n_tokens * ce1.n_embd * sizeof(float)) == 0);
+    CHECK(memcmp(ce1.rows, ce3.rows, (size_t) ce1.n_tokens * ce1.n_embd * sizeof(float)) == 0);
+    CHECK(orig1.n_tokens == orig2.n_tokens &&
+          memcmp(orig1.rows, orig2.rows, (size_t) orig1.n_tokens * orig1.n_embd * sizeof(float)) == 0);
+    CHECK(ledger_taken(ledger) == expected_b);
+    printf("PASS Issue #150 multi-image & L29 SwiGLU>65504 regression (%ux%u -> %u tokens, 0-ULP)\n", rw, rh,
+           ce1.n_tokens);
+
+    osmos_vision_embeds_free(&ce3);
+    osmos_vision_embeds_free(&ce2);
+    osmos_vision_embeds_free(&ce1);
+    osmos_vision_embeds_free(&orig2);
+    osmos_vision_embeds_free(&orig1);
+    vision_image_destroy(sized);
+    vision_image_destroy(r1200);
+    vision_image_destroy(cim);
+  }
+
   osmos_vision_destroy(v);
   CHECK(ledger_taken(ledger) == 0);
   ledger_destroy(ledger);

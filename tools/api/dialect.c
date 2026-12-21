@@ -256,7 +256,7 @@ static const Dialect kDialects[] = {
     {"inkling2_loop", ICHAT_EOS, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
      NULL, NULL, ink2_header, ICHAT_END, ichat_loose, false, false, false, NULL, NULL},
     {"mistral5", M5CHAT_EOS, M5CHAT_THINK_END, M5CHAT_CALLS, false, m5chat_refused, request_m5, m5_render, m5_parse,
-     NULL, M5CHAT_THINK_END, m5_header, NULL, m5chat_loose, false, false, false, M5CHAT_IMAGE_PAD, NULL},
+     NULL, M5CHAT_THINK_END, m5_header, NULL, m5chat_loose, true, false, false, M5CHAT_IMAGE_PAD, NULL},
     {"muse-glimmer", MUSECHAT_EOT, MUSECHAT_EOM, MUSECHAT_CALLS_OPEN, false, musechat_refused, request_muse,
      muse_render, muse_parse, NULL, NULL, muse_header, MUSECHAT_EOM, musechat_loose, false, false, true,
      MUSECHAT_IMAGE_PAD, NULL},

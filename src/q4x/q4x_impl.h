@@ -10,6 +10,7 @@
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/mem/experts.h"
+#include "osmos/mem/tier.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/npu_moe.h"
@@ -64,7 +65,7 @@ typedef struct Q4xBuf
   int32_t *ple_iota; /* their places 0 .. : q4x_rows' row indices over ple_sbuf */
   float *taps;       /* device: the step's taps, [token][n_taps][n_embd] (Q4xOptions' tap_layers; NULL: none) */
   void *top_part;                                                     /* q4x_greedy's slices' bests (ops_argmax) */
-  int32_t *pin_rows, *pin_tok, *pin_overflow;                         /* their pinned host copies */
+  int32_t *pin_rows, *pin_tok, *pin_ids, *pin_overflow;               /* their pinned host copies */
   float *logits;
   int32_t *slot; /* host, [max_tokens]: a row's logits slot (its own row), or -1 - its last step's (osmos/gpu/kept.h) */
   /* a vision build's (Q4xOptions' vision; NULL without): a step's rotary tables, each run's cells from its first
@@ -164,6 +165,8 @@ struct Q4xForward
   bool inj_side;           /* an inject on s2 not yet waited for (q4x_inj_wait) */
   bool moe_side;           /* a shared expert on s2 not yet waited for (q4x_moe) */
   bool sh_x16_ready;       /* fused shared expert preserved b.x16 (b.mixed's f16) for q4x_moe at n <= MM_MAX_TOKENS */
+  bool sh_w4_ready;        /* W4A4 shared expert already quantized b.mixed into (b.w4_q, b.w4_sx) for q4x_moe */
+  bool st_busy;            /* true while async work (MTP/DFlash seed) may still be in flight on NULL/s2 */
   hipEvent_t pin_free; /* the pinned buffers' last copy to the GPU done (q4x_pin_wait, q4x_pin_sent) */
   void *wait_ev;       /* spin-wait on decode/draft steps, blocking sleep on prompt reads (osmos/run/gpu.h) */
   /* stream_ngram: the n-gram table's file and readers, a step's rows read into ple_stage (pinned) at its embed, copied
@@ -189,14 +192,16 @@ struct Q4xForward
   bool draft_depth; /* the MTP head's drafts a round by their cost (Q4X_MTP_DEPTH; Q4xOptions' no_draft_depth off) */
   bool reading; /* the steps a prompt's read (q4x_forward_reading): the matrix cores at any size, never int8 */
   int ple_fd;
-  /* the experts on a membrane (q4x_forward_whole): its memory, the model's files opened O_DIRECT, the device table
-     [layer][gate, up, down][expert] of their addresses; mem NULL: the experts their tensors', uploaded whole */
-  struct Membrane *mem;
-  struct HostSlots *exp_slots, *exp_stream;
+  /* the experts' store (q4x_forward_whole): Tier-0 VRAM slabs + Tier-1/2 pinned host slots & membrane, the model's
+     files opened O_DIRECT when streamed, and the device/host tables [layer][gate, up, down][expert] of their addresses */
+  Experts ex;
   int *exp_fds;
   const void **exp_tab;         /* every expert resident: their addresses' device table [layer][tensor][expert] */
+  const void **h_tab;           /* host mirror of exp_tab (whole, or Tier-0 VRAM pointers when streamed) */
   const void **mtp_exp_tab;     /* MTP head's experts' device table [tensor][expert] (for route_tok + q8_experts) */
-  bool exp_units;               /* the experts the membrane's (q4x_weights_experts: none an overlay's) */
+  bool exp_units;               /* the experts behind the store (q4x_weights_experts: none an overlay's) */
+  bool whole;                   /* every expert resident in GPU/RAM (no NVMe membrane streaming) */
+  uint32_t lanes;               /* planned concurrent sequence lanes (Q4xOptions.lanes; 0: 1) */
   const void *(*h_ex)[POOL_PARTS]; /* streamed: a step's runs' experts' addresses (the membrane's) */
   uint32_t *h_by, *h_row, *h_run, *h_est; /* their routing (moe_route): picks, rows, runs, the sort's scratch */
   int32_t *h_gidx, *h_hidx, *h_cnt;       /* moe_route's slot scratch and the step's entry counts */
@@ -244,6 +249,16 @@ struct Q4xForward
   const void **npu_w0, **npu_w1;   /* host [npu_batch] */
   uint64_t npu_bytes;              /* GPU + mapped host bytes allocated in q4x_npu_make (counted in fixed_bytes) */
   uint64_t npu_wanted, npu_taken;  /* summed: parts pre-packed, and parts statically selected */
+  /* multi-GPU pipeline layer split (hip_q4x_mgpu.c; single-GPU: n_stages 1, layer_lo 0, layer_hi n_layers) */
+  int device_id;
+  int layer_lo, layer_hi;
+  bool is_primary;
+  uint32_t n_stages;
+  Q4xForward *stages[OSMOS_MAX_GPUS];
+  OsmosLedger *stage_ledger; /* owned ledger on secondary stages (d >= 1); NULL on stage 0 */
+  uint64_t stage_moe_bytes;
+  float *h_bounce_h;    /* pinned [max_tokens][hc][D] on stage 0 for inter-stage residual bounce */
+  float *h_bounce_taps; /* pinned [n_taps][max_tokens][D] on stage 0 for secondary-stage DFlash2 taps */
 };
 
 #define Q4X_SLOTS (Q4X_MAX_BACK + 1) /* a ring's states: the latest and those behind it */
@@ -280,6 +295,8 @@ struct Q4xSeq
   /* a step failed after its GPU work began (q4x_step): its DeltaNet and n-gram rings part written - refused by every
      step, rollback, save and draft until a load (q4x_seq_reset: refuse() and a new sequence clear it) */
   bool broken;
+  Q4xSeq *stage_seq[OSMOS_MAX_GPUS]; /* stage 0: self; stages 1..n_stages-1: per-stage KV page table & recurrent rings */
+  uint32_t kv_synced;                /* secondary stage: how many kv.h_pages entries have been synced to kv.d_pages */
 };
 
 /* a sequence's buffers' bytes: a DeltaNet layer's state and conv history, an attention cache's row, the n-gram
@@ -407,12 +424,28 @@ bool q4x_room_left(Q4xForward *f, const char *after, char *err);
 bool q4x_room_left_past(Q4xForward *f, uint64_t more, const char *after, char *err);
 bool q4x_seq_alloc(Q4xSeq *s, void *p, uint64_t bytes);
 bool q4x_skip_model(const Q4xForward *f, const GgufTensor *t);
+bool q4x_skip_overlay(const Q4xForward *f, const GgufTensor *t, const GgufTensor *skip);
 bool q4x_skip_mtp(const GgufTensor *t);
 bool q4x_upload(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const Gguf *shadow, const GgufTensor *skip, void ***dev, char *err);
+bool q4x_upload_overlay(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const GgufTensor *skip, void ***dev, char *err);
 bool q4x_upload_mtp(OsmosLedger *l, const Gguf *g, void ***dev, char *err);
 bool q4x_mtp_own_rows(Q4xForward *f, Q4xSeq *s, int32_t from);
 bool q4x_drain_streams(const Q4xForward *f);
 uint64_t q4x_compute_identity(const Q4xForward *f);
+bool q4x_stage_has_taps(const Q4xForward *f);
+void q4x_stage_destroy_body(Q4xForward *f);
+bool q4x_layer_run(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisit *v, uint32_t n, bool *pending,
+                   char err[OSMOS_ERR]);
+bool q4x_mgpu_plan(const Q4xForward *f, const Q4xOptions *o, uint32_t kv_pages, uint32_t layer_lo[OSMOS_MAX_GPUS],
+                   uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR]);
+bool q4x_mgpu_create_stages(Q4xForward *f, const Q4xOptions *o, uint32_t kv_tokens,
+                            const uint32_t layer_lo[OSMOS_MAX_GPUS], const uint32_t layer_hi[OSMOS_MAX_GPUS],
+                            char err[OSMOS_ERR]);
+void q4x_mgpu_destroy_stages(Q4xForward *f);
+const Q4xForward *q4x_mgpu_stage_for_layer(const Q4xForward *f, int l, uint32_t *idx_out);
+bool q4x_mgpu_seq_create(Q4xForward *f, Q4xSeq *s, char err[OSMOS_ERR]);
+void q4x_mgpu_seq_destroy(Q4xSeq *s);
+bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, char err[OSMOS_ERR]);
 
 /* hip_q4x_layers.c's, for hip_q4x_moe.c, hip_q4x_attn.c, hip_q4x_step.c, drafters */
 const float *q4x_fv(const Q4xForward *f, const GgufTensor *t);

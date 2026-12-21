@@ -173,7 +173,6 @@ __device__ __attribute__((always_inline)) inline int wave_pick(const float* v, u
 #pragma unroll
   for (int r = 0; r < R; r++) { /* ascending ids: a strict > keeps the lowest among equals */
     const uint32_t e = lane + 32u * (uint32_t) r;
-    if (32u * (uint32_t) r >= n) break; /* (no lane has an id this far: the wave leaves together) */
     if (e < n && !(*taken >> r & 1) && (bi == kPickNone || v[r] > bv)) bv = v[r], bi = (int) e;
   }
   for (int o = 16; o > 0; o >>= 1) {

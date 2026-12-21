@@ -69,6 +69,28 @@ constexpr uint32_t kE4m3Nan = 0x7F;  // E4M3's NaN (its only one, with the sign)
 // a code's value from its bits: a normal one's exponent rebiased (127 - 7) and its mantissa moved up (23 - 3 bits);
 // a subnormal one m 2^-9 (a small integer times a power of two: exact); the sign its own bit
 // a value's code (never NaN's: rounding clamps to 448, code 0x7E) without a branch: both forms, one selected
+#if !defined(__HIP__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+// Hardware E4M3FN -> F16x2 -> F32 (sm_89+ / sm_120): 0-ULP exact for all 256 codes including subnormals, -0, and NaN (0x7F/0xFF).
+__device__ inline void e4m3x2_to_f32(uint16_t c2, float& f0, float& f1) {
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(c2));
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"((uint16_t) h2));
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"((uint16_t) (h2 >> 16)));
+}
+__device__ inline float e4m3_value(uint32_t c) {
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((uint16_t) (c & 0xFFu)));
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((uint16_t) h2));
+  return f;
+}
+// finite: the hardware cvt (hot in m5_dsa's KV reads), except the code 0x7F - which cvt makes NaN - read as the normal
+// it would be, +-480 (ggml's ue4m3 reads 0xFF without its sign as 480; HIP/CPU's bit form gives the same)
+__device__ inline float e4m3_value_finite(uint32_t c) {
+  const float f = e4m3_value(c);
+  return (c & 0x7Fu) == kE4m3Nan ? ((c & 0x80u) ? -480.0f : 480.0f) : f;
+}
+#else
 __device__ inline float e4m3_value_finite(uint32_t c) {
   const uint32_t mag = c & 0x7F, sign = (c & 0x80) << 24;
   const uint32_t normal = (mag << (23 - kFp8Mant)) + kE4m3Rebias;
@@ -82,6 +104,11 @@ __device__ inline float e4m3_value(uint32_t c) {
     return __uint_as_float(sign | ((mag << (23 - kFp8Mant)) + kE4m3Rebias));
   return __uint_as_float(sign | __float_as_uint((float) mag * 0.001953125f));  // m 2^-9
 }
+__device__ inline void e4m3x2_to_f32(uint16_t c2, float& f0, float& f1) {
+  f0 = e4m3_value(c2 & 0xFFu);
+  f1 = e4m3_value(c2 >> 8);
+}
+#endif
 // an unsigned E4M3 scale's value as ggml reads one (ggml_ue4m3_to_fp32, before its 0.5): the sign bit not read, the
 // code 0x7F zero (E4M3's NaN; 0xFF, read without its sign, is 0x7F's finite neighbour's 480 - as ggml)
 __device__ inline float ue4m3_value(uint32_t c) {

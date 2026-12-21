@@ -5,7 +5,7 @@
 #include "osmos/err.h"
 #include "serve.h"
 
-static bool piece_has_images(const Gen *g, uint32_t at, uint32_t k)
+bool conv_piece_has_images(const Gen *g, uint32_t at, uint32_t k)
 {
   for (uint32_t i = 0; i < g->n_img; i++)
   {
@@ -36,11 +36,14 @@ static bool read_piece(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint
     OsmosSeq **nseq = realloc(c->read_seqs, (size_t)ncap * sizeof *nseq);
     if (!nseq)
       return osmos_fail(c->err, "out of memory"), false;
-    for (uint32_t i = old_cap; i < ncap; i++)
-      nseq[i] = c->s;
+    if (!old_cap || nseq[0] != c->s)
+      nseq[0] = NULL; /* force full refill below */
+    else
+      for (uint32_t i = old_cap; i < ncap; i++)
+        nseq[i] = c->s;
     c->read_seqs = nseq, c->read_seqs_cap = ncap;
   }
-  else if (c->read_seqs[0] != c->s)
+  if (c->read_seqs[0] != c->s)
   {
     for (uint32_t i = 0; i < c->read_seqs_cap; i++)
       c->read_seqs[i] = c->s;
@@ -48,7 +51,7 @@ static bool read_piece(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint
   const int32_t *p = g->ids;
   const uint32_t at = c->held.n;
   bool ok;
-  if (g->n_img && piece_has_images(g, at, k))
+  if (g->n_img && conv_piece_has_images(g, at, k))
   {
     if (k > c->read_toks_cap)
     {
@@ -103,14 +106,15 @@ bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, 
 {
   if (!k)
     return osmos_fail(c->err, "empty prompt read"), false;
+  const bool apart = osmos_reads_apart(sv->e);
   if (mark && mark < n - 1 && mark == c->prompt.n && mark != c->user.n)
   {
     const Point t = c->user;
     c->user = c->prompt, c->prompt = t, c->prompt.n = 0;
   }
-  if (n > 1 && c->held.n == n - 1 && c->prompt.n != n - 1)
+  if (apart && n > 1 && c->held.n == n - 1 && c->prompt.n != n - 1)
     conv_take_point(c, &c->prompt, "prompt's");
-  const uint32_t end = c->held.n + k, stops[2] = {mark < n - 1 ? mark : 0, n - 1};
+  const uint32_t end = c->held.n + k, stops[2] = {mark < n - 1 ? mark : 0, apart ? n - 1 : 0};
   uint32_t len = 0, at_end = conv_prompt_end(c, n, mark);
   for (int i = 0; i < 2; i++)
     if (stops[i] > c->held.n && stops[i] <= end)
@@ -131,4 +135,102 @@ bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, 
   }
   *row = len - 1;
   return true;
+}
+
+static bool batch_phase(Conv **cs, const Gen *const *gs, const uint32_t *lens, uint32_t nb, const Server *sv,
+                        bool record_rows, uint32_t *row_out, char err[OSMOS_ERR])
+{
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < nb; i++)
+    total += lens[i];
+  if (!total)
+    return true;
+  Conv *scr = cs[0];
+  if (total > scr->read_seqs_cap)
+  {
+    const uint32_t ncap = grow_cap(scr->read_seqs_cap, total);
+    OsmosSeq **nseq = realloc(scr->read_seqs, (size_t)ncap * sizeof *nseq);
+    if (!nseq)
+      return osmos_fail(err, "out of memory"), false;
+    nseq[0] = NULL; /* invalidate single-lane cache before further allocations can fail */
+    scr->read_seqs = nseq, scr->read_seqs_cap = ncap;
+  }
+  if (total > scr->read_toks_cap)
+  {
+    const uint32_t ncap = grow_cap(scr->read_toks_cap, total);
+    int32_t *nt = realloc(scr->read_toks, (size_t)ncap * sizeof *nt);
+    if (!nt)
+      return osmos_fail(err, "out of memory"), false;
+    scr->read_toks = nt, scr->read_toks_cap = ncap;
+  }
+  uint32_t at0[OSMOS_MAX_RUNS], off = 0;
+  for (uint32_t i = 0; i < nb; i++)
+  {
+    at0[i] = cs[i]->held.n;
+    const uint32_t k = lens[i];
+    if (!k)
+      continue;
+    for (uint32_t t = 0; t < k; t++)
+      scr->read_seqs[off + t] = cs[i]->s;
+    memcpy(scr->read_toks + off, gs[i]->ids + at0[i], (size_t)k * sizeof *scr->read_toks);
+    if (record_rows && at0[i] + k == gs[i]->n)
+      row_out[i] = off + k - 1;
+    off += k;
+  }
+  const bool ok = osmos_read(sv->e, scr->read_seqs, scr->read_toks, total, err);
+  /* invalidate single-lane seqs[] cache on scr so a later solo read_piece() refills every entry */
+  scr->read_seqs[0] = NULL;
+  if (!ok)
+    return false;
+  OsmosSeq *seed_s[OSMOS_MAX_RUNS];
+  int32_t seed_lo[OSMOS_MAX_RUNS], seed_hi[OSMOS_MAX_RUNS];
+  uint32_t ns = 0;
+  const uint32_t back = sv->window ? sv->window + 1 : 0;
+  for (uint32_t i = 0; i < nb; i++)
+  {
+    const uint32_t k = lens[i];
+    if (!k)
+      continue;
+    if (!ids_push_n(&cs[i]->held, gs[i]->ids + at0[i], k))
+      return osmos_fail(err, "out of memory"), false;
+    cs[i]->prompt_len = cs[i]->held.n;
+    const uint32_t n = gs[i]->n;
+    const uint32_t lo = n > back && n - back > at0[i] ? n - back : at0[i];
+    if (gs[i]->spec && lo < at0[i] + k)
+      seed_s[ns] = cs[i]->s, seed_lo[ns] = (int32_t)lo, seed_hi[ns] = (int32_t)(at0[i] + k), ns++;
+  }
+  return !ns || oseq_seed_all(seed_s, seed_lo, seed_hi, ns, err);
+}
+
+bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32_t nb, const Server *sv,
+                     uint32_t *row_out, char err[OSMOS_ERR])
+{
+  if (!nb || nb > OSMOS_MAX_RUNS)
+    return osmos_fail(err, "invalid batch prefill lane count"), false;
+  for (uint32_t i = 0; i < nb; i++)
+    row_out[i] = UINT32_MAX;
+  if (!osmos_reads_apart(sv->e))
+    return batch_phase(cs, gs, ks, nb, sv, true, row_out, err);
+  uint32_t k1[OSMOS_MAX_RUNS] = {0}, k2[OSMOS_MAX_RUNS] = {0};
+  for (uint32_t i = 0; i < nb; i++)
+  {
+    const uint32_t held = cs[i]->held.n, n = gs[i]->n, end = held + ks[i];
+    if (n > 1 && held == n - 1 && cs[i]->prompt.n != n - 1)
+      conv_take_point(cs[i], &cs[i]->prompt, "prompt's");
+    if (end == n && n > 1)
+    {
+      k1[i] = held < n - 1 ? (n - 1) - held : 0;
+      k2[i] = 1;
+    }
+    else if (end == n && n == 1)
+      k2[i] = 1;
+    else
+      k1[i] = ks[i];
+  }
+  if (!batch_phase(cs, gs, k1, nb, sv, false, row_out, err))
+    return false;
+  for (uint32_t i = 0; i < nb; i++)
+    if (k2[i] && gs[i]->n > 1 && cs[i]->held.n == gs[i]->n - 1 && cs[i]->prompt.n != gs[i]->n - 1)
+      conv_take_point(cs[i], &cs[i]->prompt, "prompt's");
+  return batch_phase(cs, gs, k2, nb, sv, true, row_out, err);
 }

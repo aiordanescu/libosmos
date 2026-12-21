@@ -85,11 +85,19 @@ __device__ inline uint32_t mxfp4_high_bytes(uint32_t codes) {
   return osmos_perm(kMxfp4HiHi, kMxfp4HiLo, mag) | ((codes & 0x08080808u) << 4 & nonzero);
 }
 template <> __device__ inline h8 decode_h<kMXFP4>(const uint8_t* b, int k) {
+#if defined(__CUDACC__)
+  const uint32_t e = __ldg(b);
+#else
   const uint32_t e = b[0];
+#endif
   if (__builtin_expect(e > 133u, 0)) return mxfp4_decode_slow(b, k);
   typedef _Float16 h2v __attribute__((ext_vector_type(2)));
   const uint8_t* qs = b + 1 + (k % 2) * kChunk;
+#if defined(__CUDACC__)
+  const uint64_t q64 = ldg64_u(qs);
+#else
   const uint64_t q64 = ld64_u(qs);
+#endif
   const uint32_t q0 = (uint32_t) q64, q1 = (uint32_t) (q64 >> 32), sh = 4u * (uint32_t) (k / 2);
   const _Float16 d = mxfp4_scale_f16(e);
   const h2v dd = {d, d};
@@ -158,8 +166,13 @@ __device__ inline void mxfp8_decode_raw(const uint8_t* b, int k, uint32_t e, con
 
 template <> __device__ inline h8 decode_h<kMXFP8>(const uint8_t* b, int k) {
   const uint8_t* qs = b + 1 + k * kChunk;
+#if defined(__CUDACC__)
+  const uint64_t q64 = ldg64_u(qs);
+  const uint32_t q0 = (uint32_t) q64, q1 = (uint32_t) (q64 >> 32), e = __ldg(b);
+#else
   const uint64_t q64 = ld64_u(qs);
   const uint32_t q0 = (uint32_t) q64, q1 = (uint32_t) (q64 >> 32), e = b[0];
+#endif
   const uint32_t nan = (((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
   if (__builtin_expect(nan != 0u || e == 94u || e > 134u, 0)) return mxfp8_decode_slow(b, k);
   typedef _Float16 h2v __attribute__((ext_vector_type(2)));
@@ -181,21 +194,7 @@ template <> __device__ inline h8 decode_h<kMXFP8>(const uint8_t* b, int k) {
 // (normal or subnormal) shifted 7 into an f16 is exact value * 2^-8; multiplying by d * 2^8 (exponent + 8, exact for
 // normal d with exponent in [-111, +111]) produces the exact F32 product d * e4m3_value(c) bit-for-bit, then rounds
 // once to f16. NaN codes (0x7F, 0xFF) or extreme/subnormal/Inf/NaN scales fall back to generic decode<kFP8_128>
-__device__ inline h8 fp8_128_chunk_h(const uint8_t* b, int k, uint32_t du, uint32_t exp_d, float d256) {
-  const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
-  const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
-  const uint32_t nan = (((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
-  if (nan || exp_d < 16u || exp_d > 238u) {
-    float v[kChunk];
-    decode<kFP8_128>(b, k, v);
-    h8 h;
-    for (int j = 0; j < kChunk; j++) {
-      osmos_keep(v[j]);
-      h[j] = (_Float16) v[j];
-    }
-    return h;
-  }
-  (void) du;
+__device__ inline h8 fp8_128_words_h(uint32_t q0, uint32_t q1, float d256) {
   h8 out;
 #pragma unroll
   for (int w = 0; w < 2; w++) {
@@ -213,6 +212,65 @@ __device__ inline h8 fp8_128_chunk_h(const uint8_t* b, int k, uint32_t du, uint3
     }
   }
   return out;
+}
+
+__device__ inline h8 fp8_128_chunk_h(const uint8_t* b, int k, uint32_t du, uint32_t exp_d, float d256) {
+  const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
+  const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
+  const uint32_t nan = (((q0 & 0x7F7F7F7Fu) + 0x01010101u) | ((q1 & 0x7F7F7F7Fu) + 0x01010101u)) & 0x80808080u;
+  if (nan || exp_d < 16u || exp_d > 238u) {
+    float v[kChunk];
+    decode<kFP8_128>(b, k, v);
+    h8 h;
+    for (int j = 0; j < kChunk; j++) {
+      osmos_keep(v[j]);
+      h[j] = (_Float16) v[j];
+    }
+    return h;
+  }
+  (void) du;
+  return fp8_128_words_h(q0, q1, d256);
+}
+
+// Preload two rows (r0 = lane/4, r1 = r0 + 8; c = (lane%4)*4, 4 chunks = 32 vals each) of a 128-col FP8_128 slab
+// in one unbranched memory burst before checking NaN/extreme scale -> eliminates serialized PCIe round-trips (0-ULP).
+__device__ __forceinline__ void fp8_128_slab_to_lds(const uint8_t* __restrict__ w, uint32_t row0, uint32_t cols,
+                                                    uint32_t k0, int lane, _Float16* __restrict__ lds, int row_lds) {
+  const int r0 = lane >> 2, r1 = r0 + 8, c = (lane & 3) * 4;
+  int kk0, kk1;
+  const uint8_t* b0 = at<kFP8_128>(w, row0 + r0, cols, k0 / kChunk + c, &kk0);
+  const uint8_t* b1 = at<kFP8_128>(w, row0 + r1, cols, k0 / kChunk + c, &kk1);
+  const uint32_t du0 = *(const uint32_t*) b0, du1 = *(const uint32_t*) b1;
+  const uint32_t* qp0 = (const uint32_t*) (b0 + 4 + kk0 * kChunk);
+  const uint32_t* qp1 = (const uint32_t*) (b1 + 4 + kk1 * kChunk);
+  uint32_t q0[8], q1[8];
+#pragma unroll
+  for (int i = 0; i < 8; i++) q0[i] = qp0[i], q1[i] = qp1[i];
+  const uint32_t e0 = (du0 >> 23) & 0xFFu, e1 = (du1 >> 23) & 0xFFu;
+  uint32_t nan0 = 0, nan1 = 0;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    nan0 |= (q0[i] & 0x7F7F7F7Fu) + 0x01010101u;
+    nan1 |= (q1[i] & 0x7F7F7F7Fu) + 0x01010101u;
+  }
+  const float f0 = __uint_as_float(du0 + (8u << 23)), f1 = __uint_as_float(du1 + (8u << 23));
+  const bool bad0 = (nan0 & 0x80808080u) || e0 < 16u || e0 > 238u;
+  const bool bad1 = (nan1 & 0x80808080u) || e1 < 16u || e1 > 238u;
+  if (!bad0 && !bad1) {
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+      *(h8*) (lds + r0 * row_lds + (c + u) * kChunk) = fp8_128_words_h(q0[2 * u], q0[2 * u + 1], f0);
+      *(h8*) (lds + r1 * row_lds + (c + u) * kChunk) = fp8_128_words_h(q1[2 * u], q1[2 * u + 1], f1);
+    }
+  } else {
+#pragma unroll
+    for (int u = 0; u < 4; u++) {
+      *(h8*) (lds + r0 * row_lds + (c + u) * kChunk) =
+          bad0 ? fp8_128_chunk_h(b0, kk0 + u, du0, e0, f0) : fp8_128_words_h(q0[2 * u], q0[2 * u + 1], f0);
+      *(h8*) (lds + r1 * row_lds + (c + u) * kChunk) =
+          bad1 ? fp8_128_chunk_h(b1, kk1 + u, du1, e1, f1) : fp8_128_words_h(q1[2 * u], q1[2 * u + 1], f1);
+    }
+  }
 }
 
 template <> __device__ inline h8 decode_h<kFP8_128>(const uint8_t* b, int k) {
@@ -338,10 +396,17 @@ template <> __device__ inline h8 decode_h<kQ5_K>(const uint8_t* b, int k) {
 template <> __device__ inline h8 decode_h<kQ5_KR>(const uint8_t* b, int k) {
   const int r = k / 32, c = k % 32, g = c / 4, half = c % 2, gg = (c % 4) / 2, slot = half * kQ5rRows + r;
   const uint8_t* seg = b + kQ5rHead + g * kQ5rSeg;
+#if defined(__CUDACC__)
+  const uint32_t dd = __ldg((const uint32_t*) (b + r * 4));
+  const uint32_t qs = __ldg((const uint32_t*) (seg + slot * 8 + gg * 4));
+  const uint32_t qh = __ldg(seg + kQ5rQh + slot * 2 + gg);
+  const uint32_t sm = __ldg((const uint16_t*) (seg + kQ5rSm + r * 2));
+#else
   const uint32_t dd = *(const uint32_t*) (b + r * 4);
   const uint32_t qs = *(const uint32_t*) (seg + slot * 8 + gg * 4);
   const uint32_t qh = seg[kQ5rQh + slot * 2 + gg];
   const uint32_t sm = ld16(seg + kQ5rSm + r * 2);
+#endif
   const float d = mul(f16(dd & 0xFFFF), (float) (sm & 0xFF)), ndm = -mul(f16(dd >> 16), (float) (sm >> 8));
   h8 out;
 #pragma unroll
@@ -432,7 +497,7 @@ constexpr SignMasks make_sign_masks() {
   }
   return t;
 }
-static __constant__ SignMasks kSignMasks = make_sign_masks();
+static QUANT_GRID SignMasks kSignMasks = make_sign_masks();
 
 // any 8 sign bits as f16 sign masks: byte i's bit j negative - bit 15 of half j (IQ2_S's explicit signs)
 struct SignMasks8 {
@@ -445,7 +510,7 @@ constexpr SignMasks8 make_sign_masks8() {
       t.m[i][p] = (uint32_t) ((i >> (2 * p)) & 1) << 15 | (uint32_t) ((i >> (2 * p + 1)) & 1) << 31;
   return t;
 }
-static __constant__ SignMasks8 kSignMasks8 = make_sign_masks8();
+static QUANT_GRID SignMasks8 kSignMasks8 = make_sign_masks8();
 
 // the grid's |values| a chunk rounded to f16, then the signs (db's and the chunk's) one xor a pair:
 // a = |db| >= +0 so a * grid never produces -0, allowing fused v_fma_mixlo_f16 / v_fma_mixhi_f16 with 0-ULP exact bits
@@ -495,7 +560,7 @@ template <> __device__ inline h8 decode_h<kIQ2_S>(const uint8_t* b, int k) {
 struct Iq1Halves {
   uint32_t s0, s1;  // the permutes' sources: s0 = hm << 16, s1 = hz | hp << 16
 };
-__device__ inline Iq1Halves iq1_halves(float dl, float delta) {
+__device__ __attribute__((always_inline)) inline Iq1Halves iq1_halves(float dl, float delta) {
   float z = mul(dl, 0.0f + delta), p = mul(dl, 1.0f + delta), m = mul(dl, -1.0f + delta);
   osmos_keep3(z, p, m);  // decode_h's: each product, then f16 - not a fused v_fma_mixlo_f16
   const _Float16 hz = (_Float16) z, hp = (_Float16) p, hm = (_Float16) m;
@@ -504,32 +569,40 @@ __device__ inline Iq1Halves iq1_halves(float dl, float delta) {
 }
 // a chunk's 8 f16s picked from the halves by permutes: each grid byte's value index as a byte offset 0, 2, 4 (IQ1's
 // grid bytes hold it in bits 0-1: << 1; IQ2's magnitude byte 8 / 25 / 43 in bits 4-5 after its sign: >> 3)
-template <bool IQ1> __device__ inline u4 grid_pick(uint64_t grid, Iq1Halves v) {
+template <bool IQ1> __device__ __attribute__((always_inline)) inline u4 grid_pick(uint64_t grid, Iq1Halves v) {
   u4 out;
+#pragma unroll
   for (int w = 0; w < 2; w++) {
     const uint32_t g = (uint32_t) (grid >> (32 * w));
     const uint32_t base = (IQ1 ? g << 1 : g >> 3) & 0x06060606u; /* the 4 values' byte offsets */
+#if defined(__CUDACC__)
+    const uint32_t nib0 = (base & 0x0606u) * 17u + 0x1010u;
+    const uint32_t nib1 = (base >> 16) * 17u + 0x1010u;
+    out[2 * w] = __byte_perm(v.s1, v.s0, nib0);
+    out[2 * w + 1] = __byte_perm(v.s1, v.s0, nib1);
+#else
     /* a pair's selector: its two offsets each twice (bytes 0, 0, 1, 1 of base), the high byte of each half +1 */
     const uint32_t sel0 = osmos_perm(0, base, 0x01010000u) | 0x01000100u;
     const uint32_t sel1 = osmos_perm(0, base, 0x03030202u) | 0x01000100u;
     out[2 * w] = osmos_perm(v.s0, v.s1, sel0), out[2 * w + 1] = osmos_perm(v.s0, v.s1, sel1);
+#endif
   }
   return out;
 }
-__device__ inline h8 iq1_pick(uint64_t grid, Iq1Halves v) { return __builtin_bit_cast(h8, grid_pick<true>(grid, v)); }
-__device__ inline h8 iq1_h(uint64_t grid, float dl, float delta) { return iq1_pick(grid, iq1_halves(dl, delta)); }
+__device__ __attribute__((always_inline)) inline h8 iq1_pick(uint64_t grid, Iq1Halves v) { return __builtin_bit_cast(h8, grid_pick<true>(grid, v)); }
+__device__ __attribute__((always_inline)) inline h8 iq1_h(uint64_t grid, float dl, float delta) { return iq1_pick(grid, iq1_halves(dl, delta)); }
 
 // the IQ2 grids' |values| are 8, 25 and 43 alone: a scale's three f16 products made once, a chunk's halves picked by
 // permutes (grid_pick's, a byte's offset (c >> 3) & 6: 0 for 8, 2 for 25, 4 for 43) - each value the product's f16,
 // grid_h's bits (the product exact in F32: 16 bits by 6)
-__device__ inline Iq1Halves iq2_mags(float db) {
+__device__ __attribute__((always_inline)) inline Iq1Halves iq2_mags(float db) {
   float x = mul(db, 8.0f), y = mul(db, 25.0f), z = mul(db, 43.0f);
   osmos_keep3(x, y, z);  // grid_h's: the product, then f16 - not a fused v_fma_mixlo_f16 (a -0's +0)
   const _Float16 a = (_Float16) x, b = (_Float16) y, c = (_Float16) z;
   return {(uint32_t) __builtin_bit_cast(uint16_t, c),
           (uint32_t) __builtin_bit_cast(uint16_t, a) | (uint32_t) __builtin_bit_cast(uint16_t, b) << 16};
 }
-__device__ inline u4 iq2_pick(uint64_t grid, Iq1Halves v) { return grid_pick<false>(grid, v); }
+__device__ __attribute__((always_inline)) inline u4 iq2_pick(uint64_t grid, Iq1Halves v) { return grid_pick<false>(grid, v); }
 
 // Q2_K's 4 exact f16 values per 16-value sub-group, looked up via byte permutes (0-ULP identical to decode<kQ2_K>)
 __device__ inline void q2k_lut_h(float dl, float ml, uint32_t& lut_lo, uint32_t& lut_hi) {
@@ -568,6 +641,52 @@ template <> __device__ inline h8 decode_h<kQ2_K>(const uint8_t* b, int k) {
   return q2k_chunk_h(qw[0], qw[1], shift, lut_lo, lut_hi);
 }
 
+#if defined(__CUDACC__)
+// Q3_K's 8 exact f16 values {-4..+3} * dl looked up via 8-entry byte permutes (0-ULP identical to decode<kQ3_K>)
+__device__ inline void q3k_lut_h(float dl, uint32_t& lo0, uint32_t& lo1, uint32_t& hi0, uint32_t& hi1) {
+  const uint16_t h4 = __builtin_bit_cast(uint16_t, (_Float16) mul(dl, 0.0f));
+  const uint16_t h5 = __builtin_bit_cast(uint16_t, (_Float16) mul(dl, 1.0f));
+  const uint16_t h6 = __builtin_bit_cast(uint16_t, (_Float16) mul(dl, 2.0f));
+  const uint16_t h7 = __builtin_bit_cast(uint16_t, (_Float16) mul(dl, 3.0f));
+  const uint16_t h0 = __builtin_bit_cast(uint16_t, (_Float16) mul(dl, -4.0f));
+  const uint16_t h1 = (uint16_t) (h7 ^ 0x8000u);
+  const uint16_t h2 = (uint16_t) (h6 ^ 0x8000u);
+  const uint16_t h3 = (uint16_t) (h5 ^ 0x8000u);
+  lo0 = (uint32_t) (h0 & 0xFFu) | ((uint32_t) (h1 & 0xFFu) << 8) | ((uint32_t) (h2 & 0xFFu) << 16) |
+        ((uint32_t) (h3 & 0xFFu) << 24);
+  lo1 = (uint32_t) (h4 & 0xFFu) | ((uint32_t) (h5 & 0xFFu) << 8) | ((uint32_t) (h6 & 0xFFu) << 16) |
+        ((uint32_t) (h7 & 0xFFu) << 24);
+  hi0 = (uint32_t) (h0 >> 8) | ((uint32_t) (h1 >> 8) << 8) | ((uint32_t) (h2 >> 8) << 16) | ((uint32_t) (h3 >> 8) << 24);
+  hi1 = (uint32_t) (h4 >> 8) | ((uint32_t) (h5 >> 8) << 8) | ((uint32_t) (h6 >> 8) << 16) | ((uint32_t) (h7 >> 8) << 24);
+}
+template <> __device__ inline h8 decode_h<kQ3_K>(const uint8_t* b, int k) {
+  const int n = k >> 4, r = k & 15, j = r >> 2, sub = (r >> 1) & 1, l0 = (r & 1) * kChunk;
+  const int g = 8 * n + 2 * j + sub, grp = g >> 2, w = g & 3;
+  const uint8_t* sc = b + 96;
+  const int low = (__ldg(sc + ((grp & 1) ? (4 + w) : w)) >> ((grp & 2) ? 4 : 0)) & 0x0F;
+  const int sc6 = low | (((__ldg(sc + 8 + w) >> (2 * grp)) & 0x03) << 4);
+  const float dl = mul(f16(__ldg((const uint16_t*) (b + 108))), (float) (sc6 - 32));
+  uint32_t lo0, lo1, hi0, hi1;
+  q3k_lut_h(dl, lo0, lo1, hi0, hi1);
+  const uint64_t qs64 = ldg64_u(b + 32 + 32 * n + 16 * sub + l0);
+  const uint64_t hm64 = ldg64_u(b + 16 * sub + l0);
+  const int bit = 4 * n + j;
+  const uint32_t q0 = (((uint32_t) qs64 >> (2 * j)) & 0x03030303u) | ((((uint32_t) hm64 >> bit) & 0x01010101u) << 2);
+  const uint32_t q1 =
+      (((uint32_t) (qs64 >> 32) >> (2 * j)) & 0x03030303u) | ((((uint32_t) (hm64 >> 32) >> bit) & 0x01010101u) << 2);
+  u4 o;
+#pragma unroll
+  for (int ww = 0; ww < 2; ww++) {
+    const uint32_t c = ww ? q1 : q0;
+    const uint32_t lo = osmos_perm(lo1, lo0, c);
+    const uint32_t hi = osmos_perm(hi1, hi0, c);
+    o[2 * ww] = osmos_perm(hi, lo, 0x05010400u);
+    o[2 * ww + 1] = osmos_perm(hi, lo, 0x07030602u);
+  }
+  return __builtin_bit_cast(h8, o);
+}
+#endif
+
 template <> __device__ inline h8 decode_h<kQ6_K>(const uint8_t* b, int k) {
   const int g = k / 4, h = g / 4, r = g % 4, l0 = (k % 4) * kChunk;
   const float d = mul(f16(ld16(b + 208)), (float) ((const int8_t*) (b + 192))[(g * 32 + l0) / 16]);
@@ -604,7 +723,7 @@ template <> __device__ inline h8 decode_h<kIQ1_M>(const uint8_t* b, int k) {
 // N chunks k .. k + N - 1 of one block as f16 (decode_h's each): one at a time, but Q4_K's group's scales once
 // (N chunks of one 32-value group: k a multiple of N, k % 4 + N <= 4)
 template <Type T, int N>
-__device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
+__device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b, int k, h8* out) {
   if constexpr (T == kQ5_K && N > 1) {
     static_assert(N == 2 || N == 4, "a run within one group");
     const int g = k / 4, l0 = (k % 4) * kChunk, h = 8 * (g % 4);
@@ -637,8 +756,13 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
     static_assert(N == 2 || N == 4, "a run within one group");
     const int r = k / 32, c = k % 32, g = c / 4;
     const uint8_t* seg = b + kQ5rHead + g * kQ5rSeg;
+#if defined(__CUDACC__)
+    const uint32_t dd = __ldg((const uint32_t*) (b + r * 4));
+    const uint32_t sm = __ldg((const uint16_t*) (seg + kQ5rSm + r * 2));
+#else
     const uint32_t dd = *(const uint32_t*) (b + r * 4);
     const uint32_t sm = ld16(seg + kQ5rSm + r * 2);
+#endif
     const float d = mul(f16(dd & 0xFFFF), (float) (sm & 0xFF)), ndm = -mul(f16(dd >> 16), (float) (sm >> 8));
     auto chunk_h = [&](uint32_t qs, uint32_t qh) {
       h8 out_c;
@@ -652,20 +776,34 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
       return out_c;
     };
     if constexpr (N == 4) {
+#if defined(__CUDACC__)
+      const uint64_t qs0 = __ldg((const uint64_t*) (seg + r * 8));
+      const uint64_t qs1 = __ldg((const uint64_t*) (seg + (kQ5rRows + r) * 8));
+      const uint32_t qh0 = __ldg((const uint16_t*) (seg + kQ5rQh + r * 2));
+      const uint32_t qh1 = __ldg((const uint16_t*) (seg + kQ5rQh + (kQ5rRows + r) * 2));
+#else
       const uint64_t qs0 = *(const uint64_t*) (seg + r * 8);
       const uint64_t qs1 = *(const uint64_t*) (seg + (kQ5rRows + r) * 8);
       const uint32_t qh0 = ld16(seg + kQ5rQh + r * 2);
       const uint32_t qh1 = ld16(seg + kQ5rQh + (kQ5rRows + r) * 2);
+#endif
       out[0] = chunk_h((uint32_t) qs0, qh0);
       out[1] = chunk_h((uint32_t) qs1, qh1);
       out[2] = chunk_h((uint32_t) (qs0 >> 32), qh0 >> 8);
       out[3] = chunk_h((uint32_t) (qs1 >> 32), qh1 >> 8);
     } else {
       const int gg = (c % 4) / 2;
+#if defined(__CUDACC__)
+      const uint32_t qs0 = __ldg((const uint32_t*) (seg + r * 8 + gg * 4));
+      const uint32_t qs1 = __ldg((const uint32_t*) (seg + (kQ5rRows + r) * 8 + gg * 4));
+      const uint32_t qh0 = __ldg(seg + kQ5rQh + r * 2 + gg);
+      const uint32_t qh1 = __ldg(seg + kQ5rQh + (kQ5rRows + r) * 2 + gg);
+#else
       const uint32_t qs0 = *(const uint32_t*) (seg + r * 8 + gg * 4);
       const uint32_t qs1 = *(const uint32_t*) (seg + (kQ5rRows + r) * 8 + gg * 4);
       const uint32_t qh0 = seg[kQ5rQh + r * 2 + gg];
       const uint32_t qh1 = seg[kQ5rQh + (kQ5rRows + r) * 2 + gg];
+#endif
       out[0] = chunk_h(qs0, qh0);
       out[1] = chunk_h(qs1, qh1);
     }
@@ -800,7 +938,14 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
     }
   } else if constexpr (T == kMXFP4 && N > 1) {  // a 32-value block's E8M0 scale and 16 code bytes loaded once
     static_assert(N == 2 || N == 4, "a run within one block");
-    const uint32_t e = b[0];
+    uint32_t e;
+    uint64_t qw[2];
+#if defined(__CUDACC__)
+    ldg_mxfp4_block(b, e, qw[0], qw[1]);
+#else
+    e = b[0];
+    __builtin_memcpy(qw, b + 1, sizeof qw);
+#endif
     if (__builtin_expect(e > 133u, 0)) {
 #pragma unroll
       for (int i = 0; i < N; i++) out[i] = mxfp4_decode_slow(b, k + i);
@@ -809,8 +954,6 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
     typedef _Float16 h2v __attribute__((ext_vector_type(2)));
     const _Float16 d = mxfp4_scale_f16(e);
     const h2v dd = {d, d};
-    uint64_t qw[2];
-    __builtin_memcpy(qw, b + 1, sizeof qw);
     const uint32_t w[4] = {(uint32_t) qw[0], (uint32_t) (qw[0] >> 32), (uint32_t) qw[1], (uint32_t) (qw[1] >> 32)};
 #pragma unroll
     for (int i = 0; i < N; i++) {  // k even: chunk k + i's bytes w[2 (i % 2)] on, its nibble (k + i) / 2's
@@ -826,17 +969,40 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
     }
   } else if constexpr (T == kMXFP8 && N > 1) {  // a 32-value block's E8M0 scale loaded once for N chunks
     static_assert(N == 2 || N == 4, "a run within one block");
-    const uint32_t e = b[0];
+    uint32_t e;
     uint64_t qw[N];
+#if defined(__CUDACC__)
+    if constexpr (N == 4) {
+      ldg_mxfp8_block4(b, e, qw);
+    } else {
+      e = __ldg(b);
+      qw[0] = ldg64_u(b + 1 + k * kChunk);
+      qw[1] = ldg64_u(b + 1 + (k + 1) * kChunk);
+    }
+#else
+    e = b[0];
     __builtin_memcpy(qw, b + 1 + k * kChunk, sizeof qw);
+#endif
     mxfp8_decode_raw<N>(b, k, e, qw, out);
-  } else if constexpr (T == kFP8_128 && N > 1) {  // a 128-value block's F32 scale loaded once for N chunks
+  } else if constexpr (T == kFP8_128 && N > 1) {  // a 128-value block's F32 scale + N chunks loaded in one burst
     static_assert(N == 2 || N == 4, "a run within one block");
     const uint32_t du = *(const uint32_t*) b;
+    const uint32_t* qp = (const uint32_t*) (b + 4 + k * kChunk);
+    uint32_t q[2 * N];
+#pragma unroll
+    for (int i = 0; i < 2 * N; i++) q[i] = qp[i];
     const uint32_t exp_d = (du >> 23) & 0xFFu;
     const float d256 = __uint_as_float(du + (8u << 23));
+    uint32_t nan = 0;
 #pragma unroll
-    for (int i = 0; i < N; i++) out[i] = fp8_128_chunk_h(b, k + i, du, exp_d, d256);
+    for (int i = 0; i < 2 * N; i++) nan |= ((q[i] & 0x7F7F7F7Fu) + 0x01010101u);
+    if ((nan & 0x80808080u) || exp_d < 16u || exp_d > 238u) {
+#pragma unroll
+      for (int i = 0; i < N; i++) out[i] = fp8_128_chunk_h(b, k + i, du, exp_d, d256);
+    } else {
+#pragma unroll
+      for (int i = 0; i < N; i++) out[i] = fp8_128_words_h(q[2 * i], q[2 * i + 1], d256);
+    }
   } else if constexpr (T == kQ2_0 && N > 1) {  // a 64-value block's 4-entry f16 LUT built once for N chunks
     static_assert(N == 2 || N == 4, "a run within one block");
     uint32_t lut_lo, lut_hi;
@@ -851,9 +1017,21 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
     }
   } else if constexpr (T == kQ8_0 && N > 1) {  // a 32-value block's f16 scale loaded once for N chunks
     static_assert(N == 2 || N == 4, "a run within one block");
-    const uint32_t d2 = osmos_f16_splat((uint16_t) ld16(b));
+    uint16_t d_bits;
     uint32_t qw[2 * N];
+#if defined(__CUDACC__)
+    if constexpr (N == 4) {
+      ldg_q8_block4(b, d_bits, qw);
+    } else {
+      d_bits = __ldg((const uint16_t*) b);
+      const uint64_t q0 = ldg64_u(b + 2 + k * kChunk), q1 = ldg64_u(b + 2 + (k + 1) * kChunk);
+      qw[0] = (uint32_t) q0, qw[1] = (uint32_t) (q0 >> 32), qw[2] = (uint32_t) q1, qw[3] = (uint32_t) (q1 >> 32);
+    }
+#else
+    d_bits = (uint16_t) ld16(b);
     __builtin_memcpy(qw, b + 2 + k * kChunk, sizeof qw);
+#endif
+    const uint32_t d2 = osmos_f16_splat(d_bits);
 #pragma unroll
     for (int i = 0; i < N; i++) {
       u4 o;
@@ -908,6 +1086,23 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
   } else if constexpr (T == kQ2_K && N > 1) {  // a 32-value span's d/dmin once + 4-entry f16 LUT permute (0-ULP)
     static_assert(N == 2 || N == 4, "a run within one 32-value span");
     const int g = k / 2, l0 = (k % 4) * kChunk, shift = 2 * ((k % 16) / 4);
+#if defined(__CUDACC__)
+    const uint32_t dd = __ldg((const uint32_t*) (b + 80));
+    const float d = f16(dd & 0xFFFFu), dmin = f16(dd >> 16);
+    const uint32_t sc0 = __ldg(b + g);
+    uint32_t lo0, hi0, lo1, hi1;
+    q2k_lut_h(mul(d, (float) (sc0 & 0x0Fu)), mul(dmin, (float) (sc0 >> 4)), lo0, hi0);
+    if constexpr (N == 4) {
+      const uint32_t sc1 = __ldg(b + g + 1);
+      q2k_lut_h(mul(d, (float) (sc1 & 0x0Fu)), mul(dmin, (float) (sc1 >> 4)), lo1, hi1);
+    } else {
+      lo1 = lo0, hi1 = hi0;
+    }
+    const uint32_t* qp = (const uint32_t*) (b + 16 + 32 * (k / 16) + l0);
+    uint32_t qw[2 * N];
+#pragma unroll
+    for (int i = 0; i < 2 * N; i++) qw[i] = __ldg(qp + i);
+#else
     const float d = f16(ld16(b + 80)), dmin = f16(ld16(b + 82));
     uint32_t lo0, hi0, lo1, hi1;
     q2k_lut_h(mul(d, (float) (b[g] & 0x0F)), mul(dmin, (float) (b[g] >> 4)), lo0, hi0);
@@ -917,19 +1112,61 @@ __device__ inline void decode_hn(const uint8_t* b, int k, h8* out) {
       lo1 = lo0, hi1 = hi0;
     uint32_t qw[2 * N];
     __builtin_memcpy(qw, b + 16 + 32 * (k / 16) + l0, sizeof qw);
+#endif
 #pragma unroll
     for (int i = 0; i < N; i++)
       out[i] = q2k_chunk_h(qw[2 * i], qw[2 * i + 1], shift, i < 2 ? lo0 : lo1, i < 2 ? hi0 : hi1);
+#if defined(__CUDACC__)
+  } else if constexpr (T == kQ3_K && N > 1) {  // 16- or 32-value span: d once, 8-entry f16 LUT once per 16 values (0-ULP)
+    static_assert(N == 2 || N == 4, "a run within one 32-value span");
+    const int n = k >> 4, r = k & 15, j = r >> 2, sub0 = (r >> 1) & 1;
+    const int bit = 4 * n + j;
+    const float d0 = f16(__ldg((const uint16_t*) (b + 108)));
+    const uint8_t* sc = b + 96;
+#pragma unroll
+    for (int s2 = 0; s2 < N / 2; s2++) {
+      const int sub = sub0 + s2;
+      const int g = 8 * n + 2 * j + sub, grp = g >> 2, w = g & 3;
+      const int low = (__ldg(sc + ((grp & 1) ? (4 + w) : w)) >> ((grp & 2) ? 4 : 0)) & 0x0F;
+      const int sc6 = low | (((__ldg(sc + 8 + w) >> (2 * grp)) & 0x03) << 4);
+      uint32_t lo0, lo1, hi0, hi1;
+      q3k_lut_h(mul(d0, (float) (sc6 - 32)), lo0, lo1, hi0, hi1);
+#pragma unroll
+      for (int c2 = 0; c2 < 2; c2++) {
+        const uint64_t qs64 = ldg64_u(b + 32 + 32 * n + 16 * sub + 8 * c2);
+        const uint64_t hm64 = ldg64_u(b + 16 * sub + 8 * c2);
+        const uint32_t q0 = (((uint32_t) qs64 >> (2 * j)) & 0x03030303u) | ((((uint32_t) hm64 >> bit) & 0x01010101u) << 2);
+        const uint32_t q1 =
+            (((uint32_t) (qs64 >> 32) >> (2 * j)) & 0x03030303u) | ((((uint32_t) (hm64 >> 32) >> bit) & 0x01010101u) << 2);
+        u4 o;
+#pragma unroll
+        for (int ww = 0; ww < 2; ww++) {
+          const uint32_t c = ww ? q1 : q0;
+          const uint32_t lo = osmos_perm(lo1, lo0, c);
+          const uint32_t hi = osmos_perm(hi1, hi0, c);
+          o[2 * ww] = osmos_perm(hi, lo, 0x05010400u);
+          o[2 * ww + 1] = osmos_perm(hi, lo, 0x07030602u);
+        }
+        out[2 * s2 + c2] = __builtin_bit_cast(h8, o);
+      }
+    }
+#endif
   } else if constexpr (T == kIQ1_M && N > 1) {  // a block's 8-byte scale word once + iq1_pick permute (0-ULP)
     static_assert(N == 2 || N == 4, "a run within one 32-value group");
+#if defined(__CUDACC__)
+    const uint64_t sc = __ldg((const uint64_t*) (b + 48));
+    const uint32_t qs = N == 4 ? __ldg((const uint32_t*) (b + k)) : (uint32_t) __ldg((const uint16_t*) (b + k));
+    const uint32_t qh = N == 4 ? (uint32_t) __ldg((const uint16_t*) (b + 32 + k / 2)) : (uint32_t) __ldg(b + 32 + k / 2);
+#else
     const uint64_t sc = *(const uint64_t*) (b + 48);
+    const uint32_t qs = N == 4 ? ld32(b + k) : ld16(b + k);
+    const uint32_t qh = N == 4 ? ld16(b + 32 + k / 2) : b[32 + k / 2];
+#endif
     const uint32_t s0 = (uint32_t) sc & 0xFFFF, s1 = (uint32_t) (sc >> 16) & 0xFFFF;
     const uint32_t s2 = (uint32_t) (sc >> 32) & 0xFFFF, s3 = (uint32_t) (sc >> 48);
     const float d = f16((s0 >> 12) | ((s1 >> 8) & 0x00F0) | ((s2 >> 4) & 0x0F00) | (s3 & 0xF000));
     const float dl0 = mul(d, (float) (2 * (int) ((sc >> (16 * (k / 8) + 3 * ((k / 2) % 4))) & 0x07) + 1));
     const float dl1 = N == 4 ? mul(d, (float) (2 * (int) ((sc >> (16 * (k / 8) + 3 * (((k + 2) / 2) % 4))) & 0x07) + 1)) : dl0;
-    const uint32_t qs = N == 4 ? ld32(b + k) : ld16(b + k);
-    const uint32_t qh = N == 4 ? ld16(b + 32 + k / 2) : b[32 + k / 2];
 #pragma unroll
     for (int i = 0; i < N; i++) {
       const uint32_t h = (qh >> (4 * i)) & 0x0Fu;

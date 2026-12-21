@@ -17,7 +17,10 @@ static void drop_existing(Slots *s, const int32_t *tokens, uint32_t n, const cha
   for (uint32_t i = 0; i < s->n;)
     if (same(&s->e[i], tokens, n) || !strcmp(s->e[i].name, name))
     {
-      if (!s->e[i].state && (unlink_disk || strcmp(s->e[i].name, name) != 0))
+      const bool rm = unlink_disk || strcmp(s->e[i].name, name) != 0;
+      if (s->e[i].spill)
+        (void)slots_async_wait_entry(s, i, true, rm);
+      else if (!s->e[i].state && rm)
         slots_unlink_entry(s, s->e[i].name);
       slots_drop(s, i);
     }
@@ -79,13 +82,14 @@ static bool make_ram_space_before_put(Slots *s, const int32_t *tokens, uint32_t 
       s->evictions++;
       continue;
     }
-    if (!slots_to_dir(s, (uint32_t)victim))
+    uint32_t idx = (uint32_t)victim;
+    if (!slots_to_dir(s, &idx))
     {
-      slots_drop(s, (uint32_t)victim);
+      slots_drop(s, idx);
       s->evictions++;
       return false;
     }
-    slots_trim_dir(s, victim);
+    slots_trim_dir(s, (int64_t)idx);
   }
 }
 
@@ -98,18 +102,20 @@ bool slots_put(Slots *s, const int32_t *tokens, uint32_t n, void *state, uint64_
     *kept = false;
   if (!s || !tokens || !n || !state || !bytes)
     return free(state), slots_fail(err, "no store, tokens or state");
+  slots_async_reap(s);
   const bool past_ram = bytes > s->o.ram_bytes; /* RAM could not hold it alone: the folder's, or not kept */
   if (n < s->o.min_tokens || (past_ram && !s->dir))
     return free(state), true;
   char name[SLOTS_NAME_CAP];
   slots_name_of(s, tokens, n, name);
-  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, state, bytes, slots_stamp(s), {0}};
+  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, state, NULL, bytes, slots_stamp(s), {0}};
   if (!e.tokens || !slots_grow(s))
     return free(e.tokens), free(state), slots_fail(err, "out of memory");
   memcpy(e.tokens, tokens, (uint64_t)n * sizeof *tokens);
   memcpy(e.name, name, sizeof e.name);
   if (past_ram) /* straight to the folder atomically BEFORE dropping any prior entry */
   {
+    slots_async_cancel_name(s, name);
     const bool bin = slots_write_bin(s, e.name, state, bytes);
     free(state);
     if (!bin) /* (the tmp file's: any prior .bin of this name untouched) */
@@ -195,11 +201,13 @@ bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t byte
     *kept = false;
   if (!s || !tokens || !n || !save || !bytes)
     return slots_fail(err, "no store, tokens or save");
+  slots_async_reap(s);
   if (n < s->o.min_tokens || !s->dir)
     return true;
   char name[SLOTS_NAME_CAP];
   slots_name_of(s, tokens, n, name);
-  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, NULL, bytes, slots_stamp(s), {0}};
+  slots_async_cancel_name(s, name);
+  Entry e = {malloc((uint64_t)n * sizeof *tokens), n, NULL, NULL, bytes, slots_stamp(s), {0}};
   if (!e.tokens || !slots_grow(s))
     return free(e.tokens), slots_fail(err, "out of memory");
   memcpy(e.tokens, tokens, (uint64_t)n * sizeof *tokens);
@@ -213,34 +221,53 @@ bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t byte
   return commit_dir_entry(s, &e, tokens, n, name, kept, err);
 }
 
+static bool load_entry_bytes(const Slots *s, const Entry *e, SlotsLoad load, void *ctx)
+{
+  const uint8_t *ram = e->state ? e->state : (e->spill ? e->spill->state : NULL);
+  if (ram)
+  {
+    MemPieces m = {ram, 0, e->bytes};
+    return load(ctx, e->bytes, mem_source, &m) && m.at == e->bytes;
+  }
+  FilePieces fp = {slots_open_bin_read(s, e->name), 0};
+  const bool ok = fp.f && load(ctx, e->bytes, file_source, &fp) && fp.done == e->bytes;
+  if (fp.f)
+    fclose(fp.f);
+  return ok;
+}
+
 bool slots_take_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err[OSMOS_ERR])
 {
   if (!s || id < 0 || (uint64_t)id >= s->n || !load)
     return slots_fail(err, "no such conversation, or no load");
   Entry *e = &s->e[id];
-  bool ok;
-  if (e->state)
-  {
-    MemPieces m = {e->state, 0, e->bytes};
-    ok = load(ctx, e->bytes, mem_source, &m) && m.at == e->bytes;
-  }
-  else
-  {
-    FilePieces fp = {slots_open_bin_read(s, e->name), 0};
-    ok = fp.f && load(ctx, e->bytes, file_source, &fp) && fp.done == e->bytes;
-    if (fp.f)
-      fclose(fp.f);
+  const bool ok = load_entry_bytes(s, e, load, ctx);
+  if (e->spill)
+    (void)slots_async_wait_entry(s, (uint32_t)id, true, true);
+  else if (!e->state)
     slots_unlink_entry(s, e->name);
-  }
   slots_drop(s, (uint32_t)id);
   return ok || slots_fail(err, "a kept conversation's state could not be taken back");
+}
+
+bool slots_read_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err[OSMOS_ERR])
+{
+  if (!s || id < 0 || (uint64_t)id >= s->n || !load)
+    return slots_fail(err, "no such conversation, or no load");
+  Entry *e = &s->e[id];
+  const bool ok = load_entry_bytes(s, e, load, ctx);
+  if (ok)
+    e->used = slots_stamp(s);
+  return ok || slots_fail(err, "a kept conversation's state could not be read back");
 }
 
 bool slots_flush(Slots *s, char err[OSMOS_ERR])
 {
   if (!s || !s->dir)
     return slots_fail(err, "no folder");
-  bool ok = true;
+  slots_async_drain(s);
+  bool ok = !s->async_err;
+  s->async_err = false;
   for (uint32_t i = 0; i < s->n;)
   {
     if (!s->e[i].state)
@@ -248,13 +275,18 @@ bool slots_flush(Slots *s, char err[OSMOS_ERR])
       i++;
       continue;
     }
-    if (!slots_to_dir(s, i))
+    Entry *e = &s->e[i];
+    if (!slots_write_bin(s, e->name, e->state, e->bytes) || !slots_write_meta(s, e))
     {
+      slots_unlink_entry(s, e->name);
       slots_drop(s, i);
       s->evictions++;
       ok = false;
       continue; /* flush remaining RAM entries & still enforce folder cap below */
     }
+    free(e->state);
+    e->state = NULL;
+    s->n_ram--, s->ram_bytes -= e->bytes, s->dir_bytes += e->bytes;
     i++;
   }
   int64_t last = -1;
@@ -271,6 +303,7 @@ bool slots_room(Slots *s, uint64_t bytes, char err[OSMOS_ERR])
 {
   if (!s || bytes > s->o.ram_bytes)
     return slots_fail(err, "a state larger than RAM's room for kept conversations");
+  slots_async_reap(s);
   while (s->n_ram >= s->o.cap || s->ram_bytes > s->o.ram_bytes - bytes)
   {
     if (slots_lru(s, false, -1) < 0)

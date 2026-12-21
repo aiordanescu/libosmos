@@ -41,7 +41,7 @@ struct OsmosVision
   void *merger_w, *fc1_w, *fc1b_w, *fc2_w;
   uint32_t fc1_type, fc1b_type, fc2_type;
   float *img_break_h, *img_end_h; /* Pixtral host-side F32 separator rows [proj_dim] */
-  float *h, *t, *a, *px, *wts, *cos_t, *sin_t, *out;
+  float *h, *t, *a, *px, *wts, *cos_t, *sin_t, *out, *row_scale;
   int32_t *taps, *muse_idx, *overflow; /* muse_idx: 5 * max_n i32s [rpos_w|rpos_h|win_lo|win_hi|inv_perm] */
   void *x16, *x16_lo, *q16, *k16, *vt16;
   uint8_t *pin; /* pinned: an image's inputs up, its rows down */

@@ -93,8 +93,8 @@ static bool transition_ok(int prev, int next)
   if (prev == R_USER)
     return next == R_ASST || next == R_SYS || next == R_USER;
   if (prev == R_ASST)
-    return next == R_ASST || next == R_USER || next == R_TOOL;
-  return prev == R_TOOL && (next == R_ASST || next == R_TOOL || next == R_USER);
+    return next == R_ASST || next == R_USER || next == R_TOOL || next == R_SYS;
+  return prev == R_TOOL && (next == R_ASST || next == R_TOOL || next == R_USER || next == R_SYS);
 }
 
 static const Json *str_field(const Json *o, const char *k)
@@ -378,6 +378,8 @@ static bool order_tools(const Json *msgs, const Json *branch, size_t g0, size_t 
                         size_t np, size_t *ord, char err[OSMOS_ERR])
 {
   const size_t nt = g1 - g0;
+  if (nt != np)
+    return osmos_fail(err, "Tool result count (%zu) does not match pending tool calls (%zu)", nt, np);
   bool *used = calloc(np ? np : 1, sizeof *used);
   size_t *slot = malloc(nt * sizeof *slot);
   if (!used || !slot)

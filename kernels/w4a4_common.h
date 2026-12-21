@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "m5_act.h"
 #include "port.h"
 
 extern "C" {
@@ -21,6 +22,10 @@ constexpr uint32_t kSubTileBytes = W4A4_SUBTILE_BYTES;  // 288 B = 256 B nibbles
 
 static_assert(kTile == 16u && kGroup == 32u && kSubTileBytes == 288u, "W4H32 sub-tile geometry");
 
+// MoE group count buckets (w4a4_route orders entries by these; the group launches split at the same bounds):
+// counts 2..kCntSmall take the small kernel, kCntSmall+1..kCntMid the BN=32 blds, past kCntMid the BN=64 blds
+constexpr int32_t kCntSmall = 16;
+constexpr int32_t kCntMid = 32;
 constexpr float kF16Max = 65504.0f;                // f16's largest finite
 constexpr float kF16MinSub = 5.9604644775390625e-8f;  // f16's least subnormal, 2^-24
 
@@ -82,6 +87,56 @@ __device__ inline int i4_sext4(uint32_t u) {
   return (int) (u | ((u & 0x08080808u) * 0x1Eu));
 }
 
+#if defined(__CUDACC__)
+// Native CUDA mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 primitives for W4H32 (0-ULP bit-exact):
+// Uses permutation-invariance of integer dot products to place even nibbles in k[0..15] and odd nibbles in k[16..31],
+// avoiding byte-interleave overhead and emitting 1 full-width IMMA.16832.S8.S8 per 16x8x32 tile on sm_120.
+struct W4A32 {
+  int32_t r[4];
+};
+struct W4B32 {
+  int32_t r[4];
+};
+struct W4B32_N8 {
+  int32_t r[2];
+};
+
+__device__ inline W4A32 w4a4_load_a32(const uint8_t* sub, uint32_t g_row, uint32_t q_col) {
+  const uint32_t w_lo = *(const uint32_t*) (sub + g_row * 16u + q_col * 4u);
+  const uint32_t w_hi = *(const uint32_t*) (sub + (g_row + 8u) * 16u + q_col * 4u);
+  return {{i4_sext4(w_lo & 0x0F0F0F0Fu), i4_sext4(w_hi & 0x0F0F0F0Fu),
+           i4_sext4((w_lo >> 4) & 0x0F0F0F0Fu), i4_sext4((w_hi >> 4) & 0x0F0F0F0Fu)}};
+}
+
+__device__ inline W4B32 w4a4_unpack_b32(uint32_t x_lo, uint32_t x_hi) {
+  return {{i4_sext4(x_lo & 0x0F0F0F0Fu), i4_sext4((x_lo >> 4) & 0x0F0F0F0Fu),
+           i4_sext4(x_hi & 0x0F0F0F0Fu), i4_sext4((x_hi >> 4) & 0x0F0F0F0Fu)}};
+}
+
+__device__ inline W4B32_N8 w4a4_unpack_b32_n8(uint32_t x_lo) {
+  return {{i4_sext4(x_lo & 0x0F0F0F0Fu), i4_sext4((x_lo >> 4) & 0x0F0F0F0Fu)}};
+}
+
+__device__ inline osmos_i8 w4a4_mma_s8_k32(W4A32 a, W4B32 b) {
+  int d[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[0]), "r"(b.r[1]));
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
+      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[2]), "r"(b.r[3]));
+  return osmos_i8{d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]};
+}
+
+__device__ inline osmos_i4 w4a4_mma_s8_k32_n8(W4A32 a, W4B32_N8 b) {
+  int d[4] = {0, 0, 0, 0};
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[0]), "r"(b.r[1]));
+  return osmos_i4{d[0], d[1], d[2], d[3]};
+}
+#endif
+
 // Exact 16-element signed 4-bit dot product via 4x sudot4 / __dp4a (0-ULP identical to v_wmma_i32_16x16x16_iu4_w32).
 __device__ inline int32_t dot16_i4(uint2 w, uint2 x) {
   int d = 0;
@@ -114,6 +169,62 @@ __device__ inline float swiglu_act(float gi, float ui, float lim, bool has_scale
   const float uv = u1 > lim ? lim : u1;
   const float v = __fmul_rn(silu_f(gv), uv);
   return has_scale ? __fmul_rn(v, sc) : v;
+}
+
+__device__ inline float crelu2_act(float u, float clamp_scale, float inv_clamp, bool has_scale, float sc) {
+  const float v = m5act::clamped_relu2(u, clamp_scale, inv_clamp);
+  return has_scale ? __fmul_rn(v, sc) : v;
+}
+
+// Shared 1-token burst-pipelined (8 groups in flight) dot16_i4 helper (0-ULP ascending g order).
+__device__ inline float tile_dot1(const uint8_t* wp, uint32_t ng, const uint8_t* aqp, const float* sxp, uint32_t r,
+                                  uint32_t hf) {
+  const uint32_t sc_off = 256u + ((r & 1u) * 8u + (r >> 1)) * 2u;
+  float acc = 0.0f;
+  uint32_t g0 = 0u;
+  for (; g0 + 8u <= ng; g0 += 8u) {
+    uint4 ww[4], xx[4];
+    float dw[4], sx[4];
+#pragma unroll
+    for (uint32_t p = 0u; p < 4u; p++) {
+      const uint32_t g = g0 + p * 2u + hf;
+      const uint8_t* sub = wp + (uint64_t) g * kSubTileBytes;
+      ww[p] = *(const uint4*) (sub + r * 16u);
+      dw[p] = (float) (*(const _Float16*) (sub + sc_off));
+      xx[p] = *(const uint4*) (aqp + g * 16u);
+      sx[p] = sxp[g];
+    }
+#pragma unroll
+    for (uint32_t p = 0u; p < 4u; p++) {
+      const int32_t tot = dot16_i4(make_uint2(ww[p].x, ww[p].y), make_uint2(xx[p].x, xx[p].y)) +
+                          dot16_i4(make_uint2(ww[p].z, ww[p].w), make_uint2(xx[p].z, xx[p].w));
+      const float pv = __fmul_rn((float) tot, sx[p]);
+      const float dw1 = osmos_shfl_xor_f(dw[p], 16), p1 = osmos_shfl_xor_f(pv, 16);
+      if (hf == 0u) {
+        acc = fmaf(dw[p], pv, acc);
+        acc = fmaf(dw1, p1, acc);
+      }
+    }
+  }
+  for (; g0 < ng; g0 += 2u) {
+    const uint32_t g = g0 + hf;
+    float dw = 0.0f, p = 0.0f;
+    if (g < ng) {
+      const uint8_t* sub = wp + (uint64_t) g * kSubTileBytes;
+      const uint4 ww = *(const uint4*) (sub + r * 16u);
+      const uint4 xx = *(const uint4*) (aqp + g * 16u);
+      const int32_t tot = dot16_i4(make_uint2(ww.x, ww.y), make_uint2(xx.x, xx.y)) +
+                          dot16_i4(make_uint2(ww.z, ww.w), make_uint2(xx.z, xx.w));
+      dw = (float) (*(const _Float16*) (sub + sc_off));
+      p = __fmul_rn((float) tot, sxp[g]);
+    }
+    const float dw1 = osmos_shfl_xor_f(dw, 16), p1 = osmos_shfl_xor_f(p, 16);
+    if (hf == 0u) {
+      acc = fmaf(dw, p, acc);
+      if (g0 + 1u < ng) acc = fmaf(dw1, p1, acc);
+    }
+  }
+  return acc;
 }
 
 template <int SWIZ>

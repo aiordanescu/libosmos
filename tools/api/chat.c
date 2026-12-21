@@ -347,9 +347,8 @@ void api_chat(Api *a, Http *h)
   snprintf(s.id, sizeof s.id, "chatcmpl-osmos-%s%lld", a->boot_tag, r->rid);
   char head[768];
   reply_loop_head(head, sizeof head, &s);
-  if (rq.stream && !http_stream_open_h(h, head))
-    s.gone = true;
-  answer_chunk(&s, "{\"role\": \"assistant\", \"content\": \"\"}", NULL, "");
+  if (rq.stream)
+    (void)answer_open_stream(&s, head);
   size_t seen = 0;
   while (reply_more(a, r, &seen, &s) && !s.gone)
     if (rq.stream)

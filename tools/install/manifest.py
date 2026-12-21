@@ -16,8 +16,8 @@ dflash2_feature (optional, beside dflash2: mean or hc_mixed - the drafter's taps
 osmos.json's drafter_feature with --dflash2: the published Qwen4 Q8_0 has no target_feature, its checkpoint trained on
 hc_mixed), rig (its
 row's: max_tokens, reserve, efforts, effort - one of them - and aliases), settings, gpu_gib (optional: its engine's smallest build - every expert streamed,
-before a conversation, measured - the installer's need; without, host.GPU_GIB_MEASURED). aliases (optional): {an old pack id: the pack it names now} - osmos-evo-a,
-osmos-evo since 0.7.6.
+before a conversation, measured - the installer's need; without, host.GPU_GIB_MEASURED). aliases (optional): {an old pack id: the pack it names now} - vibes1.7b, osmos1.7b-q8 since 0.31.1. deprecated (optional):
+{a retired pack id: why / replacement} - not shown by --list, refused with its notice when named to install.
 
 a derived file: made, not downloaded - derive {with: the converter, its inputs (file ids of published files), mode},
 path, bytes and sha256 (its result's, pinned as a download's is), no repo nor revision. overlay_q4x's: patch, key
@@ -288,6 +288,14 @@ def check(m):
     for old, new in al.items():
         if old in m["packs"] or new not in m["packs"]:
             raise ManifestError(f"alias {old!r} -> {new!r}: an old id must name no pack, and its target a pack")
+    dep = m.get("deprecated", {})
+    if not isinstance(dep, dict):
+        raise ManifestError("deprecated: not {a retired pack id: notice}")
+    for old, note in dep.items():
+        if not isinstance(old, str) or not old or old in m["packs"] or old in al:
+            raise ManifestError(f"deprecated {old!r}: must not name an active pack or alias")
+        if not isinstance(note, str) or not note.strip():
+            raise ManifestError(f"deprecated {old!r}: notice must be a non-empty string")
     ids = [p.get("rig", {}).get("id") for p in m["packs"].values() if isinstance(p.get("rig"), dict)]
     for i in {i for i in ids if ids.count(i) > 1}:
         raise ManifestError(f"rig id {i!r}: two packs' (rig keys a row by it)")

@@ -99,6 +99,12 @@ static bool back_to_prompt(Conv *c, const Server *sv, const char **via)
 
 bool conv_cancel_read(Conv *c, const Server *sv)
 {
+  if (!osmos_reads_apart(sv->e))
+  {
+    if ((uint32_t)oseq_position(c->s) == c->held.n)
+      return true;
+    return conv_restart(c, sv);
+  }
   const uint32_t a = c->prompt.n && c->prompt.n <= c->held.n ? c->prompt.n : 0;
   const uint32_t b = c->user.n && c->user.n <= c->held.n ? c->user.n : 0;
   if (!a && !b)
@@ -139,21 +145,24 @@ void conv_set_aside(Conv *c, const Server *sv)
   if (!sv->slots || !c->held.n)
     return;
   const uint64_t ev0 = slots_evictions(sv->slots);
-  if (c->prompt.n && c->held.n > c->prompt.n)
+  if (osmos_reads_apart(sv->e))
   {
-    if (!slots_keeps(sv->slots, c->prompt.n))
-      return;
-    bool loaded = false;
-    if (!go_back(c, sv, &c->prompt, &loaded) || !loaded)
-      return;
-  }
-  else if (c->held.n > c->prompt_len)
-  {
-    if (!c->user.n || c->user.n > c->prompt_len || !slots_keeps(sv->slots, c->user.n))
-      return;
-    bool loaded = false;
-    if (!go_back(c, sv, &c->user, &loaded) || !loaded)
-      return;
+    if (c->prompt.n && c->held.n > c->prompt.n)
+    {
+      if (!slots_keeps(sv->slots, c->prompt.n))
+        return;
+      bool loaded = false;
+      if (!go_back(c, sv, &c->prompt, &loaded) || !loaded)
+        return;
+    }
+    else if (c->held.n > c->prompt_len)
+    {
+      if (!c->user.n || c->user.n > c->prompt_len || !slots_keeps(sv->slots, c->user.n))
+        return;
+      bool loaded = false;
+      if (!go_back(c, sv, &c->user, &loaded) || !loaded)
+        return;
+    }
   }
   if (!c->held.n || !slots_keeps(sv->slots, c->held.n))
     return;
@@ -280,7 +289,7 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
   c->via = "slot";
   char serr[OSMOS_ERR] = "";
   c->err[0] = '\0';
-  if (!slots_take_stream(sv->slots, id, conv_load, c, serr))
+  if (!slots_read_stream(sv->slots, id, conv_load, c, serr))
   {
     out("NOTE slots: a kept conversation of %u tokens not taken back (%s%s)\n", len, serr, c->err);
     return c->via = "none", conv_restart(c, sv);
@@ -288,6 +297,7 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n)
   if (!ids_push_n(&c->held, p, len))
     return osmos_fail(c->err, "out of memory (a kept conversation's tokens)"), false;
   c->prompt_len = len;
-  conv_take_point(c, &c->prompt, "prompt's");
+  if (osmos_reads_apart(sv->e))
+    conv_take_point(c, &c->prompt, "prompt's");
   return true;
 }

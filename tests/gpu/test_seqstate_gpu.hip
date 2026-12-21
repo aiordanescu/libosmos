@@ -23,6 +23,7 @@ extern "C" {
 #include "osmos/model/weights.h"
 #include "osmos/ds4/drafter.h"
 #include "osmos/ds4/forward.h"
+#include "osmos/gpu/state_parts.h"
 }
 #include "test_model.h"
 #include "test_fit.h"
@@ -43,12 +44,6 @@ constexpr uint64_t kBudget = 100ull << 30;  // (its experts mostly held: test_fi
 static Forward* g_f;
 static uint32_t g_vocab;
 static char g_err[OSMOS_ERR] = "";
-
-static uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-  const uint8_t* b = (const uint8_t*) p;
-  for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull;
-  return h;
-}
 
 static std::vector<int32_t> ids(uint32_t n, uint32_t seed) {
   std::vector<int32_t> v(n);
@@ -211,7 +206,7 @@ int main() {
       std::memcpy(&id, bad.data() + 8, 8);
       id ^= 1;
       std::memcpy(bad.data() + 8, &id, 8);
-      const uint64_t sum = fnv(bad.data(), bad.size() - 8);
+      const uint64_t sum = state_parts_hash(bad.data(), bad.size() - 8);
       std::memcpy(bad.data() + bad.size() - 8, &sum, 8);
       CHECK(id != forward_identity(g_f));
       osmos_clear(g_err);

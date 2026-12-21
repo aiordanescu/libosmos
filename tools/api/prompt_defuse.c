@@ -151,7 +151,7 @@ static bool arg_may_hide_special(const char *s, size_t n)
     if (!bs || bs + 1 >= end)
       return false;
     const char next = bs[1];
-    if (next == 'u' || next == '/' || next == '\\')
+    if (next == 'u' || next == '/' || (next == '\\' && bs + 2 < end && (bs[2] == 'u' || bs[2] == '/')))
       return true;
     p = bs + 2;
   }

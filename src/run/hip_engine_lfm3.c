@@ -57,7 +57,10 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   const Lfm3Geometry *geo = &m->w->geo;
   /* seed_window: a DFlash2 drafter's context the prompt's last Q4X_DFLASH_WINDOW_MAX positions (its sliding window at
      most, the loader's check) - 0 would leave every prompt unseeded, a drafted turn refused */
-  *facts = (OsmosFacts){"lfm3", (uint32_t)geo->n_vocab, geo->native_ctx, LFM3_LOGIT_ROWS, Q4X_DFLASH_WINDOW_MAX, false, 0, 0, false, false, 0};
+  *facts = (OsmosFacts){"lfm3", (uint32_t)geo->n_vocab, geo->native_ctx, LFM3_LOGIT_ROWS, Q4X_DFLASH_WINDOW_MAX, false,
+                        0, 0, false, false, 0, 0, 0, 0, 0};
+  osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
+  facts->kv_page_bytes = lfm3_kv_page_bytes(geo, m->lsa != NULL);
   return m;
 }
 
@@ -96,15 +99,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   uint32_t kv_tokens = o->kv_tokens;
   if (o->kv_bytes)
   {
-    const Lfm3Geometry *g = &m->w->geo;
-    const uint64_t kv_slab = (uint64_t)KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
-    const uint64_t lsa_slab = m->lsa ? (uint64_t)LSA_WINDOW * LSA_DIM * 4u + (uint64_t)LSA_BUCKETS * LSA_DIM * 4u +
-                                           (uint64_t)LSA_BUCKETS * LSA_CAP * 4u
-                                     : 0;
-    uint64_t page_b = 0;
-    for (int l = 0; l < g->n_layers; l++)
-      if (g->kind[l] == LFM3_FULL)
-        page_b += 2 * kv_slab + lsa_slab;
+    const uint64_t page_b = lfm3_kv_page_bytes(&m->w->geo, m->lsa != NULL);
     if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }

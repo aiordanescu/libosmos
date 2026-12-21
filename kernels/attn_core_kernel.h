@@ -156,7 +156,7 @@ __device__ __attribute__((always_inline)) inline void fa_body(AttnArgs a, const 
   // splitting Q halves across half=0 (g=0..3) and half=1 (g=4..7) via ds_bpermute frees 32 VGPRs/lane at zero LDS cost
   constexpr bool kQHalf = !SPLIT && !kQLds;
   // cache each wave's 16x16 relative-position query vectors in LDS when W <= 24 (fits in 64 KB with ST=2)
-  constexpr bool kRelLds = !SPLIT && W <= 24;
+  constexpr bool kRelLds = !osmos_cuda && !SPLIT && W <= 24;
   __shared__ __attribute__((aligned(32))) _Float16 ks[kKD ? 8 : kStage * kFaRow], vt[kFaHead * kVKey];
   __shared__ __attribute__((aligned(32))) _Float16 ps[W][kFaTile * kFaKey];
   __shared__ __attribute__((aligned(32))) _Float16 qs[kQLds ? W : 1][kQLds ? kFaTile * kFaRow : 8];

@@ -130,12 +130,16 @@ Ink2Seq *ink2_seq_create(Ink2Forward *f, char err[OSMOS_ERR])
     ok = ledger_malloc(f->ledger, &s->conv_slab, conv_bytes) == hipSuccess &&
          hipMemsetAsync(s->conv_slab, 0, conv_bytes, (hipStream_t)f->st) == hipSuccess;
     s->conv_slab_bytes = conv_bytes;
+    if (ok)
+      f->st_busy = true;
   }
   if (ok && win_bytes)
   {
     ok = ledger_malloc(f->ledger, &s->win_slab, win_bytes) == hipSuccess &&
          hipMemsetAsync(s->win_slab, 0, win_bytes, (hipStream_t)f->st) == hipSuccess;
     s->win_slab_bytes = win_bytes;
+    if (ok)
+      f->st_busy = true;
   }
   if (ok)
   {
@@ -171,7 +175,8 @@ void ink2_seq_destroy(Ink2Seq *s)
 {
   if (!s)
     return;
-  (void)gpu_stream_drain((void *)s->f->st);
+  if (s->f->st_busy && gpu_stream_drain((void *)s->f->st))
+    s->f->st_busy = false;
   OsmosLedger *led = s->f->ledger;
   kv_seq_pages_free(s->f->kv_pool, &s->kv, led);
   if (s->conv_slab)
@@ -216,8 +221,14 @@ bool ink2_seq_rollback(Ink2Seq *s, uint32_t n)
 {
   if (!s || s->failed || n > s->reach)
     return false;
-  if (!gpu_stream_drain((void *)s->f->st))
-    return false;
+  if (!n)
+    return true;
+  if (s->f->st_busy)
+  {
+    if (!gpu_stream_drain((void *)s->f->st))
+      return false;
+    s->f->st_busy = false;
+  }
   const Ink2Geometry *g = &s->f->w->geo;
   for (int l = 0; l < g->n_slots; l++)
   {
@@ -248,12 +259,18 @@ bool ink2_seq_reset(Ink2Seq *s, char err[OSMOS_ERR])
   if (!s)
     return osmos_fail(err, "no sequence");
   const Ink2Geometry *g = &s->f->w->geo;
-  if (!gpu_stream_drain((void *)s->f->st))
-    return s->failed = true, osmos_fail(err, "a GPU call failed (before sequence reset)");
+  if (s->f->st_busy)
+  {
+    if (!gpu_stream_drain((void *)s->f->st))
+      return s->failed = true, osmos_fail(err, "a GPU call failed (before sequence reset)");
+    s->f->st_busy = false;
+  }
   kv_pool_release(s->f->kv_pool, &s->kv);
   const bool ok =
       !s->conv_slab_bytes ||
       osmos_hip(hipMemsetAsync(s->conv_slab, 0, s->conv_slab_bytes, (hipStream_t)s->f->st), err, "the sequence's reset");
+  if (ok && s->conv_slab_bytes)
+    s->f->st_busy = true;
   const uint32_t c0 = ink2_conv_need(s->f);
   for (int l = 0; l < g->n_slots; l++)
   {

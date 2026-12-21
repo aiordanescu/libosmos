@@ -265,13 +265,24 @@ static int64_t raw(const Tokenizer *t, RawScratch *sc, const unsigned char *s, s
   return (int64_t)n;
 }
 
-int64_t tokenizer_encode(const Tokenizer *t, const char *text, size_t len, bool parse_special, int32_t *ids,
-                         size_t cap)
+int64_t tokenizer_encode_mark(const Tokenizer *t, const char *text, const char *shape, size_t len, bool parse_special,
+                              int32_t *ids, size_t cap, size_t max_byte, size_t *sync_tok, size_t *sync_byte)
 {
-  if (!t || (!text && len) || (cap && !ids))
+  if (sync_tok)
+    *sync_tok = 0;
+  if (sync_byte)
+    *sync_byte = 0;
+  if (!t || (len && !text) || (shape && len && !shape) || (cap && !ids))
     return -1;
+  if (shape)
+  {
+    for (size_t i = 0; i < len; i++) /* the shape is the text defused: a byte apart by one bit at most */
+      if (((unsigned char)text[i] ^ (unsigned char)shape[i]) > 1)
+        return -1;
+    parse_special = true;
+  }
   size_t nf = 0, n = 0;
-  Frag *f = len ? partition(t, text, len, parse_special, &nf) : NULL;
+  Frag *f = len ? partition(t, shape ? shape : text, len, parse_special, &nf) : NULL;
   if (len && !f)
     return -1;
   RawScratch sc = {0};
@@ -279,9 +290,13 @@ int64_t tokenizer_encode(const Tokenizer *t, const char *text, size_t len, bool 
   {
     if (f[i].id >= 0)
     {
+      if (shape && memcmp(text + f[i].off, shape + f[i].off, f[i].len)) /* a special token the text doesn't have */
+        return scratch_free(&sc), free(f), -1;
       if (n < cap)
         ids[n] = f[i].id;
       n++;
+      if (sync_tok && sync_byte && f[i].off + f[i].len <= max_byte && tokenizer_special(t, f[i].id))
+        *sync_tok = n, *sync_byte = f[i].off + f[i].len;
     }
     else
     {
@@ -294,6 +309,12 @@ int64_t tokenizer_encode(const Tokenizer *t, const char *text, size_t len, bool 
   }
   scratch_free(&sc), free(f);
   return (int64_t)n;
+}
+
+int64_t tokenizer_encode(const Tokenizer *t, const char *text, size_t len, bool parse_special, int32_t *ids,
+                         size_t cap)
+{
+  return tokenizer_encode_mark(t, text, NULL, len, parse_special, ids, cap, 0, NULL, NULL);
 }
 
 bool tokenizer_has_special(const Tokenizer *t, const char *s, size_t len)
@@ -346,35 +367,7 @@ size_t tokenizer_defuse(const Tokenizer *t, char *s, size_t len)
 int64_t tokenizer_encode_shaped(const Tokenizer *t, const char *text, const char *shape, size_t len, int32_t *ids,
                                 size_t cap)
 {
-  if (!t || (len && (!text || !shape)) || (cap && !ids))
+  if (len && !shape)
     return -1;
-  for (size_t i = 0; i < len; i++) /* the shape is the text defused: a byte apart by one bit at most */
-    if (((unsigned char)text[i] ^ (unsigned char)shape[i]) > 1)
-      return -1;
-  size_t nf = 0, n = 0;
-  Frag *f = len ? partition(t, shape, len, true, &nf) : NULL;
-  if (len && !f)
-    return -1;
-  RawScratch sc = {0};
-  for (size_t i = 0; i < nf; i++)
-  {
-    if (f[i].id >= 0)
-    {
-      if (memcmp(text + f[i].off, shape + f[i].off, f[i].len)) /* a special token the text doesn't have */
-        return scratch_free(&sc), free(f), -1;
-      if (n < cap)
-        ids[n] = f[i].id;
-      n++;
-    }
-    else
-    {
-      const int64_t added =
-          raw(t, &sc, (const unsigned char *)text + f[i].off, f[i].len, ids + (n < cap ? n : cap), n < cap ? cap - n : 0);
-      if (added < 0)
-        return scratch_free(&sc), free(f), -1;
-      n += (size_t)added;
-    }
-  }
-  scratch_free(&sc), free(f);
-  return (int64_t)n;
+  return tokenizer_encode_mark(t, text, shape, len, true, ids, cap, 0, NULL, NULL);
 }

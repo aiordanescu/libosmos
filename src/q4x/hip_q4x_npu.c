@@ -47,7 +47,7 @@ bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ER
   const Q4xGeometry *g = &f->w->geo;
   if (!dir || !(share > 0.0f && share < 1.0f))
     return osmos_fail(err, "the NPU: a directory and a share in (0, 1)");
-  if (f->mem && !q4x_forward_whole(f)) /* its weights read in place: every expert's pages fixed */
+  if (f->ex.mem && !q4x_forward_whole(f)) /* its weights read in place: every expert's pages fixed */
     return osmos_fail(err, "the NPU: the experts streamed (a budget under every expert's) - the NPU reads every "
                          "one in place");
   /* the kernels' shapes (fused_ds.py MODEL=qwen): 2560 -> 640 -> 2560 */
@@ -83,8 +83,8 @@ bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ER
             npu_device(f->npu, b->y, n * k * D * sizeof(float), nerr) &&
             npu_moe_tail_register(&f->npu_tail, f->npu, (uint32_t)D, (uint32_t)ff, nerr) &&
             /* the experts on a membrane (q4x_forward_whole): its host pages, every expert in them */
-            (!f->mem || (npu_region(f->npu, host_slots_base(f->exp_slots), host_slots_bytes(f->exp_slots), nerr) &&
-                         npu_region(f->npu, host_slots_base(f->exp_stream), host_slots_bytes(f->exp_stream), nerr)));
+            (!f->ex.mem || (npu_region(f->npu, host_slots_base(f->ex.slots), host_slots_bytes(f->ex.slots), nerr) &&
+                            npu_region(f->npu, host_slots_base(f->ex.stream), host_slots_bytes(f->ex.stream), nerr)));
   int layers = 0;
   for (int l = 0; ok && l < g->n_layers; l++)
   {
@@ -100,7 +100,7 @@ bool q4x_npu_make(Q4xForward *f, const char *dir, float share, char err[OSMOS_ER
     uint32_t lk = npu_expert_count((uint32_t)g->n_experts, lshare);
     f->npu_exp_k[l] = lk ? lk : 1u;
     const GgufTensor *t[3] = {L->exp_gate, L->exp_up, L->exp_down};
-    for (int i = 0; ok && !f->mem && i < 3; i++) /* resident: its weights read in place, the tensor's own hipMalloc */
+    for (int i = 0; ok && !f->ex.mem && i < 3; i++) /* resident: its weights read in place, the tensor's own hipMalloc */
       ok = npu_device(f->npu, (void *)q4x_dev(f, t[i]), t[i]->bytes, nerr);
   }
   if (!ok)

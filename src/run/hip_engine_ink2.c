@@ -49,7 +49,9 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   /* a decode round's most tokens below every expert's read (a step past it reads them all, as a prompt's) */
   *facts = (OsmosFacts){"inkling2", (uint32_t)geo->n_vocab, geo->native_ctx,
                         osmos_stream_round_tokens(geo->n_experts, geo->n_used), geo->native_ctx, true,
-                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0};
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0};
+  osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
+  facts->kv_page_bytes = ink2_kv_page_bytes(geo, true, NULL);
   /* (seed_window: a drafter's context every position - its full layer's attention reads them all) */
   return m;
 }

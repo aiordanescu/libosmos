@@ -69,6 +69,9 @@ typedef struct Q4xOptions
   bool int4;         /* opt-in W4A4 (--int4): repack eligible dense + resident routed MoE experts to W4H32 */
   bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
                      W4H32 or the build refused - the maths never depend on the budget */
+  uint32_t lanes;  /* planned concurrent sequence lanes for discrete-GPU VRAM reserve sizing (0: 1 lane) */
+  int devices[8];  /* explicit GPU device IDs for multi-GPU layer split (n_devices <= 1: single current device) */
+  uint32_t n_devices;
 } Q4xOptions;
 
 /* a step's image rows (osmos/run/engine.h's OsmosSpan): the step's tokens t .. t + n - 1 take rows [n][n_embd] F32
@@ -86,6 +89,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
 void q4x_forward_destroy(Q4xForward *f);
 void q4x_forward_probe(Q4xForward *f, OsmosProbe fn, void *arg);
 /* the build's bytes (its fixed part and its experts' pinned host slots) */
+uint64_t q4x_kv_page_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t attn_slots);
 uint64_t q4x_forward_bytes(const Q4xForward *f);
 uint64_t q4x_forward_kv_bytes(const Q4xForward *f);
 uint32_t q4x_forward_kv_pages(const Q4xForward *f);
@@ -95,6 +99,8 @@ bool q4x_forward_kv_full(const Q4xForward *f);
 void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed);
 bool q4x_forward_whole(const Q4xForward *f);
 float q4x_forward_resident_frac(const Q4xForward *f);
+void q4x_forward_extra_mem(const Q4xForward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
+                           size_t note_cap);
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us);
 /* npu_run's calls, launches and the host's time in them; the parts wanted, and those the tables' whole entries gave */
 void q4x_forward_npu_stats(const Q4xForward *f, uint64_t *calls, uint64_t *parts, double *wait_us, uint64_t *wanted,
@@ -217,10 +223,10 @@ q4x_identity
 q4x_seq_state_bytes .. q4x_seq_load_from
   a sequence as one byte string: a header (format, identity, position, last tokens), the n-gram conv history, each
   DeltaNet layer's state and conv history, each attention layer's cache rows below the position, then a 64-bit
-  FNV-1a of everything before it - its bytes, save (to a sink in pieces of at most STATE_CHUNK: osmos/model/
-  state_io.h), load (from a source, the same). load refuses another identity or format, a size not the state's of
-  its position, a position past max_ctx, a damaged state (the checksum read last, the parts sent as they come): the
-  sequence then empty, position 0 (never part one state and part another).
+  sum (StatePartsHash) of everything before it - its bytes, save (to a sink in pieces of at most STATE_CHUNK:
+  osmos/model/state_io.h), load (from a source, the same). load refuses another identity or format, a size not the
+  state's of its position, a position past max_ctx, a damaged state (the checksum read last, the parts sent as they
+  come): the sequence then empty, position 0 (never part one state and part another).
 
 q4x_seq_mark_bytes .. q4x_seq_mark_load
   a point the sequence goes back to (a conversation's prompt end): what a later token changes -

@@ -4,6 +4,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -252,8 +253,8 @@ static void test_fq4_w4a8_invariance() {
   // Must match exact CPU int32 W4A8 reference to <= 1e-5 (0-ULP if exact order matches!)
   for (size_t i = 0; i < y1.size(); i++) CHECK(std::fabs(y1[i] - cpu_y[i]) < 1e-4f);
 
-  // Strict 0-ULP invariance across M = 2, 7, 16, 17, 64, 128, 513 (sudot4, wmma, blds<2>, blds<4> coal)!
-  const uint32_t ms[] = {2, 7, 16, 17, 64, 128, 513};
+  // Strict 0-ULP invariance across every partial WMMA tile M = 2..16 and B-in-LDS / split-wave boundaries!
+  const uint32_t ms[] = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 513};
   for (uint32_t m : ms) {
     CHECK(hipMemset(dy_m, 0, m * R * sizeof(float)) == hipSuccess);
     CHECK(fq4_mat(dfq4, R, C, &act, m, dy_m, R, nullptr));
@@ -276,7 +277,7 @@ static void test_fq4_w4a8_invariance() {
   {
     float* dy_big = nullptr;
     CHECK(hipMalloc(&dy_big, 2 * MAX_N * R * sizeof(float)) == hipSuccess);
-    const uint32_t mm_ms[] = {16, 64, 520};
+    const uint32_t mm_ms[] = {2, 7, 15, 16, 31, 64, 520};
     for (uint32_t m : mm_ms) {
       // Straddling 64+64 slices inside 128-row CTA (!coal_ok)
       constexpr uint32_t RH = R / 2;
@@ -329,7 +330,7 @@ static void test_fq4_w4a8_invariance() {
     CHECK(hipMemcpy(dqg, hwg.data(), hwg.size(), hipMemcpyHostToDevice) == hipSuccess);
     CHECK(hipMemcpy(dqu, hwu.data(), hwu.size(), hipMemcpyHostToDevice) == hipSuccess);
     CHECK(fq4_repack_q4k(dqg, RF, C, dfg, nullptr) && fq4_repack_q4k(dqu, RF, C, dfu, nullptr));
-    const uint32_t gu_ms[] = {M_MAX, 1, 2, 7, 16, 17};
+    const uint32_t gu_ms[] = {M_MAX, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 33, 63};
     std::vector<int8_t> big_q(M_MAX * RF);
     std::vector<float> big_sx(M_MAX * NSF), big_xs(M_MAX * NBF);
     for (uint32_t m : gu_ms) {
@@ -364,6 +365,80 @@ static void test_fq4_w4a8_invariance() {
           CHECK(std::memcmp(big_xs.data(), hxs2.data(), hxs2.size() * 4) == 0);
         }
       }
+    }
+
+    // Adversarial poisoned-tail & OOB-canary test: rows >= m carry q=127, sx=NaN, xsum=NaN and output rows >= m carry
+    // sentinel bytes; inactive lanes must neither taint active rows nor write past row m.
+    {
+      constexpr uint32_t CAP = 80;
+      int8_t *dpq = nullptr, *dpoq = nullptr;
+      float *dpsx = nullptr, *dpxs = nullptr, *dpy = nullptr, *dpos = nullptr, *dpox = nullptr, *dppart = nullptr;
+      CHECK(hipMalloc(&dpq, CAP * C) == hipSuccess && hipMalloc(&dpsx, CAP * NS * 4) == hipSuccess &&
+            hipMalloc(&dpxs, CAP * NB * 4) == hipSuccess && hipMalloc(&dpy, CAP * R * 4) == hipSuccess);
+      CHECK(hipMalloc(&dpoq, CAP * RF) == hipSuccess && hipMalloc(&dpos, CAP * NSF * 4) == hipSuccess &&
+            hipMalloc(&dpox, CAP * NBF * 4) == hipSuccess && hipMalloc(&dppart, CAP * NSF * 4) == hipSuccess);
+      const uint32_t poison_ms[] = {2, 3, 7, 13, 14, 15, 17, 31, 33, 63};
+      std::vector<int8_t> pq(CAP * C);
+      std::vector<float> psx(CAP * NS), pxs(CAP * NB);
+      const uint32_t canary_u32 = 0x5AA53CC3u;
+      float canary_f = 0.0f;
+      std::memcpy(&canary_f, &canary_u32, 4);
+      for (uint32_t m : poison_ms) {
+        std::memcpy(pq.data(), haq.data(), m * C);
+        std::memset(pq.data() + m * C, 127, (CAP - m) * C);
+        std::memcpy(psx.data(), hasx.data(), m * NS * 4);
+        std::fill(psx.begin() + m * NS, psx.end(), NAN);
+        std::memcpy(pxs.data(), haxsum.data(), m * NB * 4);
+        std::fill(pxs.begin() + m * NB, pxs.end(), NAN);
+        CHECK(hipMemcpy(dpq, pq.data(), pq.size(), hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(hipMemcpy(dpsx, psx.data(), psx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(hipMemcpy(dpxs, pxs.data(), pxs.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+        Fq4Act pact = {dpq, dpsx, dpxs, C, CAP, nullptr};
+
+        // fq4_mat + fq4_mat_multi (straddling 64+64 slices)
+        std::vector<float> py(CAP * R, canary_f);
+        CHECK(hipMemcpy(dpy, py.data(), py.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(fq4_mat(dfq4, R, C, &pact, m, dpy, R, nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        CHECK(hipMemcpy(py.data(), dpy, py.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(std::memcmp(py.data(), y1.data(), m * R * 4) == 0);
+        for (size_t i = (size_t) m * R; i < py.size(); i++) CHECK(std::memcmp(&py[i], &canary_f, 4) == 0);
+
+        constexpr uint32_t RH = R / 2;
+        const uint8_t* dfq4_hi = dfq4 + FQ4_MAT_BYTES(RH, C);
+        Fq4Out outs_p[2] = {{dfq4, RH, dpy, R}, {dfq4_hi, RH, dpy + RH, R}};
+        std::fill(py.begin(), py.end(), canary_f);
+        CHECK(hipMemcpy(dpy, py.data(), py.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+        CHECK(fq4_mat_multi(outs_p, 2, C, &pact, m, nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        CHECK(hipMemcpy(py.data(), dpy, py.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(std::memcmp(py.data(), y1.data(), m * R * 4) == 0);
+        for (size_t i = (size_t) m * R; i < py.size(); i++) CHECK(std::memcmp(&py[i], &canary_f, 4) == 0);
+
+        // fq4_gate_up_swiglu (both 2-pass wmma and 1-pass split-wave)
+        for (int use_split = 0; use_split < 2; use_split++) {
+          std::vector<int8_t> poq(CAP * RF, (int8_t) 0x5A);
+          std::vector<float> pos(CAP * NSF, canary_f), pox(CAP * NBF, canary_f);
+          CHECK(hipMemcpy(dpoq, poq.data(), poq.size(), hipMemcpyHostToDevice) == hipSuccess);
+          CHECK(hipMemcpy(dpos, pos.data(), pos.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+          CHECK(hipMemcpy(dpox, pox.data(), pox.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+          Fq4Act pout = {dpoq, dpos, dpox, RF, CAP, use_split ? dppart : nullptr};
+          CHECK(fq4_gate_up_swiglu(dfg, dfu, RF, C, &pact, m, &pout, nullptr));
+          CHECK(hipDeviceSynchronize() == hipSuccess);
+          CHECK(hipMemcpy(poq.data(), dpoq, poq.size(), hipMemcpyDeviceToHost) == hipSuccess);
+          CHECK(hipMemcpy(pos.data(), dpos, pos.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+          CHECK(hipMemcpy(pox.data(), dpox, pox.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+          CHECK(std::memcmp(poq.data(), big_q.data(), m * RF) == 0);
+          CHECK(std::memcmp(pos.data(), big_sx.data(), m * NSF * 4) == 0);
+          CHECK(std::memcmp(pox.data(), big_xs.data(), m * NBF * 4) == 0);
+          for (size_t i = (size_t) m * RF; i < poq.size(); i++) CHECK(poq[i] == (int8_t) 0x5A);
+          for (size_t i = (size_t) m * NSF; i < pos.size(); i++) CHECK(std::memcmp(&pos[i], &canary_f, 4) == 0);
+          for (size_t i = (size_t) m * NBF; i < pox.size(); i++) CHECK(std::memcmp(&pox[i], &canary_f, 4) == 0);
+        }
+      }
+      CHECK(hipFree(dpq) == hipSuccess && hipFree(dpsx) == hipSuccess && hipFree(dpxs) == hipSuccess &&
+            hipFree(dpy) == hipSuccess && hipFree(dpoq) == hipSuccess && hipFree(dpos) == hipSuccess &&
+            hipFree(dpox) == hipSuccess && hipFree(dppart) == hipSuccess);
     }
     CHECK(hipFree(dqg) == hipSuccess && hipFree(dqu) == hipSuccess && hipFree(dfg) == hipSuccess &&
           hipFree(dfu) == hipSuccess && hipFree(dga) == hipSuccess && hipFree(dup) == hipSuccess &&

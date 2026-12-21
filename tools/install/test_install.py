@@ -69,13 +69,20 @@ class Manifest(unittest.TestCase):
     def test_real(self):
         m = manifest.load(REAL)
         self.assertRegex(m["rig"]["version"], r"^v[0-9]+\.[0-9]+\.[0-9]+$")
-        self.assertEqual(set(m["packs"]), {"osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214", "osmos-evo-1017", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs", "gsq-rco-coder", "gsq-rco-coder-uncensored", "qwen38-ud-iq3_xxs",
-                                           "qwen38-ud-q4_k_xl", "osmos-evo-inkling", "osmos1.7b-q8", "osmos1.7b-q4", "osmos-evo-hy4", "hy4-flash",
+        self.assertEqual(set(m["packs"]), {"osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214",
+                                           "osmos-evo-inkling", "osmos1.7b-q8", "osmos1.7b-q4",
                                            "inkling-2-mini", "inkling-2-mini-liberated",
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
                                            "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs", "osmos35b",
-                                           "nemochonk-nano", "nemochonk-flash", "muse-glimmer-1.5"})  # 0.6.10: one Qwen context, 512K - no 1M pack
-        for nid in ("npu-ds", "npu-qwen", "npu-lfm3"):
+                                           "nemochonk-nano", "nemochonk-nano-liberated", "nemochonk-nano-liberated-q1",
+                                           "nemochonk-flash", "muse-glimmer-1.5"})
+        self.assertEqual(set(m.get("deprecated", {})), {
+            "hy4-flash", "osmos-evo-hy4",
+            "osmos-evo-1017", "osmos-evo-a", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs",
+            "gsq-rco-coder", "gsq-rco-coder-uncensored",
+            "qwen38-ud-iq3_xxs", "qwen38-ud-q4_k_xl",
+        })
+        for nid in ("npu-ds", "npu-lfm3"):
             self.assertEqual(m["files"][nid]["release"], "v0.21.0", nid)
         o17_settings = {"max_context": 524288, "max_tokens": 4096, "preserve_thinking": True, "temperature": 0.1,
                         "top_k": 50}  # 0.31.1: v-r20+EI2+RL1, 512K LSA, Q4_0-QAT DFlash2 drafter
@@ -111,11 +118,8 @@ class Manifest(unittest.TestCase):
         # DeepSeek (kept it); greedy where it did not and drafts faster - Qwen, Hy4-flash; osmos1.7b its card's (free:
         # no drafter). Inkling-2-Small's states none: Mini's 1.0, its family's
         release = {"osmos-evo-1214": (1.0, 1.0, None), "osmos-evo-1214-s": (1.0, 1.0, None), "ud-iq1_m-1214": (1.0, 1.0, None), "ud-q2_k_xl-1214": (1.0, 1.0, None),
-                   "osmos-evo-1017": (1.0, 1.0, None), "osmos-evo-1017-fast": (1.0, 1.0, None), "ud-iq1_s": (1.0, 1.0, None), "ud-iq1_m": (1.0, 1.0, None),
-                   "ud-iq2_xxs": (1.0, 1.0, None), "gsq-rco-coder": (1.0, 1.0, None),
-                   "gsq-rco-coder-uncensored": (1.0, 1.0, None), "qwen38-ud-iq3_xxs": (None, None, None),
-                   "qwen38-ud-q4_k_xl": (None, None, None), "osmos-evo-inkling": (1.0, None, None),
-                   "osmos1.7b-q8": (0.1, None, 50), "osmos1.7b-q4": (0.1, None, 50), "hy4-flash": (None, None, None), "osmos-evo-hy4": (None, None, None),
+                   "osmos-evo-inkling": (1.0, None, None),
+                   "osmos1.7b-q8": (0.1, None, 50), "osmos1.7b-q4": (0.1, None, 50),
                    "inkling-2-mini": (1.0, None, None),
                    "inkling-2-mini-liberated": (1.0, None, None), "inkling-2-mini-liberated-s": (1.0, None, None),
                    "minicpm5": (1.0, 0.95, None),  # (0.23.0: its card's thinking mode - the pack thinks by default)
@@ -124,6 +128,8 @@ class Manifest(unittest.TestCase):
                    "qwen4-35b-a3b-gsq-iq3xxs": (1.0, 0.95, 20),  # (ISTA-DASLab's GSQ-RCO: Qwen4's card's sampling)
                    "osmos35b": (1.0, 0.95, 20),  # (0.29.2: Q2_0-QAT-Q8_0 post-trained Qwen4-35B-A3B, Qwen4's sampling)
                    "nemochonk-nano": (1.0, 1.0, None),  # (0.32.0: Mistral 5 NemoChonk-Nano-95B, T=1.0, top_p=1.0, min_p=0.005)
+                   "nemochonk-nano-liberated": (1.0, 1.0, None),  # (0.35.0: Liberated NemoChonk-Nano-95B lossless MXFP4)
+                   "nemochonk-nano-liberated-q1": (1.0, 1.0, None),  # (0.35.0: Liberated QAT IQ1_M + native Q4_0 KV)
                    "nemochonk-flash": (1.0, 1.0, None),  # (0.32.1: Mistral 5 NemoChonk-Flash-422B, T=1.0, top_p=1.0, min_p=0.005)
                    "muse-glimmer-1.5": (1.0, 0.95, 64)}  # (0.33.0: Meta Muse-Glimmer-1.5-30B, T=1.0, top_p=0.95, top_k=64)
         for pid, (t, p, k) in release.items():
@@ -163,16 +169,14 @@ class Manifest(unittest.TestCase):
         self.assertEqual(m["files"][q4f["engram"]]["repo"], "unsloth/Qwen4-35B-A3B-GGUF")
         self.assertTrue(osmos_install.parser().parse_args(["qwen4-35b-a3b-fp8", "--liberated"]).abliterated)
         # the vision encoder's projectors (src/vision), pinned beside the packs they serve: unsloth's mmproj-BF16.gguf,
-        # each Qwen pack's (laid out with --vision)
-        for fid, repo, size in (("qwen4-35b-mmproj-bf16", "unsloth/Qwen4-35B-A3B-GGUF", 902822144),
-                                ("qwen38-mmproj-bf16", "unsloth/Qwen3.8-Flash-Next-GGUF", 907542944)):
-            f = m["files"][fid]
-            self.assertEqual((f["repo"], f["path"], f["bytes"]), (repo, "mmproj-BF16.gguf", size), fid)
+        # each Qwen4 pack's (laid out with --vision)
+        f = m["files"]["qwen4-35b-mmproj-bf16"]
+        self.assertEqual((f["repo"], f["path"], f["bytes"]), ("unsloth/Qwen4-35B-A3B-GGUF", "mmproj-BF16.gguf", 902822144))
         self.assertEqual({pid: p["mmproj"] for pid, p in m["packs"].items() if p.get("mmproj")},
                          {"qwen4-35b-a3b-q4": "qwen4-35b-mmproj-bf16", "qwen4-35b-a3b-fp8": "qwen4-35b-mmproj-bf16",
                           "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-mmproj-bf16", "osmos35b": "qwen4-35b-mmproj-bf16",
-                          "qwen38-ud-iq3_xxs": "qwen38-mmproj-bf16", "qwen38-ud-q4_k_xl": "qwen38-mmproj-bf16",
-                          "nemochonk-nano": "m5-nano-mmproj-bf16", "nemochonk-flash": "m5-flash-mmproj-bf16",
+                          "nemochonk-nano": "m5-nano-mmproj-bf16", "nemochonk-nano-liberated": "m5-nano-lib-mmproj-bf16",
+                          "nemochonk-nano-liberated-q1": "m5-nano-lib-mmproj-bf16", "nemochonk-flash": "m5-flash-mmproj-bf16",
                           "muse-glimmer-1.5": "muse-glimmer-1.5-mmproj"})
         gsq = m["packs"]["qwen4-35b-a3b-gsq-iq3xxs"]  # ISTA-DASLab's GSQ-RCO IQ3_XXS: IQ1_M .. IQ3_S experts, the same Engram
         self.assertEqual((gsq["shards"], gsq["gpu_gib"], gsq["engram"], gsq["table"], gsq["drafter"], gsq["drafter_kind"], gsq["overlay"]),
@@ -229,6 +233,24 @@ class Manifest(unittest.TestCase):
                          ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4", "m5-nano-dense-q8"])
         self.assertEqual(osmos_install.needed(m, ["nemochonk-nano"], False, q8_dense=True, vision=True),
                          ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4", "m5-nano-dense-q8", "m5-nano-mmproj-bf16"])
+        m5l = m["packs"]["nemochonk-nano-liberated"]  # 0.35.0: Liberated NemoChonk-Nano-95B lossless + Q5_K/Q8_0 & Pixtral 30L
+        self.assertEqual((m5l["shards"], m5l["gpu_gib"], m5l["table"], m5l["drafter"], m5l["drafter_kind"], m5l["overlay"],
+                          m5l["dense_q5k"], m5l["dense_q8"], m5l["mmproj"]),
+                         ([f"m5-nano-lib-{i}" for i in range(1, 5)], 22, None, [], "inline", None,
+                          "m5-nano-lib-dense-q5k", "m5-nano-lib-dense-q8", "m5-nano-lib-mmproj-bf16"))
+        self.assertEqual(m5l["settings"], m5["settings"])
+        self.assertEqual({m["files"][f]["repo"] for f in m5l["shards"] + [m5l["dense_q5k"], m5l["dense_q8"], m5l["mmproj"]]},
+                         {"mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF"})
+        self.assertEqual({m["files"][f]["revision"] for f in m5l["shards"] + [m5l["dense_q5k"], m5l["dense_q8"], m5l["mmproj"]]},
+                         {"a784da183b323d4c7418acaf1e8aa9de38cbb5dc"})
+        m5q = m["packs"]["nemochonk-nano-liberated-q1"]  # 0.35.0: Liberated QAT IQ1_M + native Q4_0 KV + Q5_K/Q8_0 & Pixtral 30L
+        self.assertEqual((m5q["shards"], m5q["gpu_gib"], m5q["table"], m5q["drafter"], m5q["drafter_kind"], m5q["overlay"],
+                          m5q["dense_q5k"], m5q["dense_q8"], m5q["mmproj"]),
+                         (["m5-nano-lib-q1-1", "m5-nano-lib-q1-2"], 22, None, [], "inline", None,
+                          "m5-nano-lib-q1-dense-q5k", "m5-nano-lib-q1-dense-q8", "m5-nano-lib-mmproj-bf16"))
+        self.assertEqual(m5q["settings"], dict(m5["settings"], kv_q4=True))
+        self.assertEqual(osmos_install.needed(m, ["nemochonk-nano-liberated-q1"], False, q5k_dense=True),
+                         ["m5-nano-lib-q1-1", "m5-nano-lib-q1-2", "m5-nano-lib-q1-dense-q5k"])
         m5f = m["packs"]["nemochonk-flash"]  # 0.32.1: Mistral 5 NemoChonk-Flash-422B lossless + picks + Q5_K/Q8_0 & Pixtral 30L
         self.assertEqual((m5f["shards"], m5f["gpu_gib"], m5f["table"], m5f["picks"], m5f["drafter"], m5f["drafter_kind"],
                           m5f["overlay"], m5f["dense_q5k"], m5f["dense_q8"], m5f["mmproj"]),
@@ -266,24 +288,8 @@ class Manifest(unittest.TestCase):
         self.assertEqual((g1["repo"], g1["revision"], g1["sha256"]), ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
                          "5ad37d0645bfce69cab202c1077fad1243e25bed",
                          "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"))
-        h = m["packs"]["hy4-flash"]  # 0.11.0: AngelSlim's Q3_K (the Engram table its shard 2), Tencent's own DFly2
-        self.assertEqual((h["drafter"], h["drafter_kind"], h["table"]), (["hy4-dfly2"], "dfly", None))
-        self.assertEqual({m["files"][f]["repo"] for f in h["shards"]}, {"AngelSlim/Hy4-flash-GGUF"})
-        self.assertEqual((m["files"]["hy4-dfly2"]["repo"], m["files"]["hy4-dfly2"]["path"]),
-                         ("tencent/Hy4-flash", "model-00148-of-00148.safetensors"))
-        self.assertEqual(h["rig"]["efforts"], ["none", "low", "high", "max"])  # its template's levels
-        self.assertTrue(all(m["files"][f]["bytes"] > 50 * 10 ** 9 for f in h["shards"]))  # (fetch.py's direct path)
-        eh = m["packs"]["osmos-evo-hy4"]  # 0.22.3: AngelSlim's Q3_K with osmos's delta in (Q6_K dense, IQ4_XS experts)
-        self.assertEqual((eh["drafter"], eh["drafter_kind"], eh["table"], eh["rig"]["efforts"]),
-                         (h["drafter"], "dfly", None, h["rig"]["efforts"]))
-        self.assertEqual({(m["files"][f]["derive"]["with"], tuple(m["files"][f]["derive"]["base"])) for f in eh["shards"]},
-                         {("gguf_assemble", tuple(h["shards"]))})
-        parts = manifest.deltas(m["files"][eh["shards"][0]]["derive"])
-        self.assertEqual({m["files"][p]["repo"] for p in parts}, {"mrsirg97-rgb/osmos-evo-hy4"})
-        self.assertTrue(all(m["files"][p]["bytes"] < 50 * 10 ** 9 for p in parts))  # (the hub's 50 GB a file)
-        self.assertEqual(m["files"][eh["shards"][1]]["sha256"], m["files"][h["shards"][1]]["sha256"])  # (shard 2: the base's)
-        self.assertEqual(manifest.pack_id(m, "osmos-evo-a"), "osmos-evo-1017")  # 0.7.6's old name
         self.assertNotIn("osmos-evo", m.get("aliases", {}))  # 0.30.0: removed (1017 & 1214 are distinct models)
+        self.assertNotIn("osmos-evo-a", m.get("aliases", {}))  # 0.34.3: 1017 deprecated
         e12 = m["packs"]["osmos-evo-1214"]  # 0.30.0/0.30.3: DeepSeek-V4.1-Flash-1214 (external --engram, zero stamping)
         self.assertEqual((e12["shards"], e12["gpu_gib"], e12["table"], e12["engram"], e12["picks"], e12["drafter"],
                           e12["overlay"], e12["npu"]),
@@ -326,78 +332,36 @@ class Manifest(unittest.TestCase):
                           ["ds1214-q2", "ds1214-ud-q2"]))
         for pid in ("osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214"):  # 0.30.2/0.31.2: shared opt-in Q5_K dense overlay
             self.assertEqual(m["packs"][pid]["dense_q5k"], "evo-1214-dense-q5k", pid)
-        evo = m["packs"]["osmos-evo-1017"]  # osmos's own: evo-A's shards with evo-A2's patch in, evo-A UD-IQ1_M's + its delta
-        self.assertEqual({m["files"][f]["derive"]["with"] for f in evo["shards"]}, {"gguf_assemble"})
-        a = [f"evo-a-{k}" for k in range(1, 5)]
-        self.assertEqual({tuple(m["files"][f]["derive"]["base"]) for f in evo["shards"]}, {tuple(a)})
-        self.assertEqual({tuple(m["files"][f]["derive"]["base"]) for f in a}, {tuple(m["packs"]["ud-iq1_m"]["shards"])})
-        self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017"], False)[:6],
-                         m["packs"]["ud-iq1_m"]["shards"] + ["evo-a-delta", "evo-a2-patch"])
-        self.assertEqual((evo["table"], evo["engram"], evo["overlay"]),
-                         (None, "engram-mxfp8", m["packs"]["ud-iq1_m"]["overlay"]))
-        fast = m["packs"]["osmos-evo-1017-fast"]  # 0.26.0: evo pruned (keep 271) - evo's every file, none its own
-        self.assertEqual({k: v for k, v in fast.items() if k not in ("title", "rig", "settings", "quality")},
-                         {k: v for k, v in evo.items() if k not in ("title", "rig", "settings", "quality")})
-        self.assertEqual(fast["settings"], dict(evo["settings"], keep=271))  # (271: whole at its 1M here, 1.5 GiB left)
-        self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017", "osmos-evo-1017-fast"], False),
-                         osmos_install.needed(m, ["osmos-evo-1017"], False))  # nothing more fetched
-        self.assertEqual((fast["rig"]["id"], fast["rig"]["efforts"], fast["rig"]["effort"]),
-                         ("deepseek-1017-evo-fast", evo["rig"]["efforts"], evo["rig"]["effort"]))
-        q4 = m["packs"]["qwen38-ud-q4_k_xl"]  # the larger Qwen: its n-gram table streamed to fit, huihui's overlay its own
-        self.assertTrue(q4["settings"]["stream_ngram"])
-        self.assertEqual(q4["overlay"], "abl-qwen38-ud-q4_k_xl")
-        d = m["files"]["abl-qwen38-ud-q4_k_xl"]["derive"]  # the same patch and key, made from Q4_K_XL's own shards
-        self.assertEqual((d["with"], d["patch"], d["key"], d["model"], d["mode"]),
-                         ("overlay_q4x", "qwen38-abl-patch", "qwen38-abl-key", q4["shards"], 2))
-        self.assertEqual(q4["drafter"], m["packs"]["qwen38-ud-iq3_xxs"]["drafter"])
-        self.assertEqual(q4["settings"], {"max_context": 524288, "max_tokens": 4096, "stream_ngram": True})
-        self.assertEqual((m["packs"]["ud-iq1_s"]["table"], m["packs"]["ud-iq1_s"]["engram"]), (None, "engram-mxfp8"))
-        for ds in ("ud-iq1_s", "ud-iq1_m", "osmos-evo-1017"):  # 0.6.10: 4,096-token steps in buffers of their own; 1M
-            # (0.7.3: --ctx for less - a prompt cached, a long session reads a turn at a time)
-            self.assertEqual(m["packs"][ds]["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,
-                                                       "temperature": 1.0, "top_p": 1.0})  # (0.15.2: its release's)
-        x = m["packs"]["ud-iq2_xxs"]  # six-shard split: 5 weight shards + shared external MXFP8 Engram (zero stamping)
-        self.assertEqual((x["table"], x["engram"]), (None, "engram-mxfp8"))
-        self.assertEqual([m["files"][f]["bytes"] for f in x["shards"]],
-                         [5780923, 49955895008, 49950675200, 48971469632, 16419622240])
-        self.assertEqual(x["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,  # 0.5.7: off is
-                                         "temperature": 1.0, "top_p": 1.0})  # fastest (DESIGN.md); 0.15.2 its release's
-        self.assertEqual((x["overlay"], x["drafter"]), ("abl-ud-iq2_xxs", ["drafter-bin", "drafter-json"]))
-        for pid, rid, alias in (("gsq-rco-coder", "deepseek-1017-coder", "ds-coder"),
-                                ("gsq-rco-coder-uncensored", "deepseek-1017-coder-uncensored",
-                                 "ds-coder-uncensored")):
-            g = m["packs"][pid]  # GSQ-RCO Coder: 5 shards + shared external MXFP8 Engram (zero stamping)
-            self.assertEqual(len(g["shards"]), 5)
-            self.assertEqual((g["table"], g["engram"]), (None, "engram-mxfp8"))
-            self.assertEqual((g["picks"], g["overlay"]), (None, None))
-            self.assertEqual((g["drafter"], g["npu"]), (["drafter-bin", "drafter-json"], "npu-ds"))
-            self.assertEqual((g["rig"]["id"], g["rig"]["efforts"], g["rig"]["effort"], g["rig"]["aliases"]),
-                             (rid, ["low", "high", "max"], "low", [alias]))  # low: budget 50, the card's (HE-164 155 vs 144 at max)
-            self.assertEqual(g["settings"], {"no_guess": True, "max_context": 1048576, "max_tokens": 4096,
-                                             "temperature": 1.0, "top_p": 1.0})
         self.assertNotIn("engram-iq4_nl", m["files"])  # one Engram for every DeepSeek pack: none of its own
-        self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017", "gsq-rco-coder", "gsq-rco-coder-uncensored"],
-                                              False).count("engram-mxfp8"), 1)  # fetched once for them all
-        # 0.30.3: zero ext4 copy bytes across mixed 5-shard & 6-shard DeepSeek packs (no split-stamping), while
-        # retaining published "stamp" so previously stamped .hf caches still match via canonical SHA-256
-        self.assertEqual(m["files"]["engram-mxfp8"]["stamp"], [1, 1])
+        self.assertEqual(osmos_install.needed(m, ["osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214"],
+                                              False).count("engram-1214-mxfp8"), 1)  # fetched once for them all
         self.assertEqual(m["files"]["engram-1214-mxfp8"]["stamp"], [6, 6])
-        self.assertEqual(osmos_install.table_copy_bytes(m, ["osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214",
-                                                            "osmos-evo-1017", "ud-iq2_xxs", "gsq-rco-coder"],
-                                                        "/nonexistent", {}, reflink=False), 0)
-        q = m["packs"]["qwen38-ud-iq3_xxs"]
-        self.assertEqual(q["drafter_kind"], "mtp")                            # its MTP head: one GGUF
-        self.assertEqual((q["table"], q["picks"]), (None, None))                 # resident: no table, no picks
-        self.assertEqual(q["overlay"], "abl-qwen38-ud-iq3_xxs")                # huihui's, made by overlay_q4x
-        ov = m["files"]["abl-qwen38-ud-iq3_xxs"]
-        self.assertEqual((ov["derive"]["mode"], ov["derive"]["model"], ov["bytes"]),
-                         (2, ["qwen38-iq3xxs-1", "qwen38-iq3xxs-2", "qwen38-iq3xxs-3", "qwen38-iq3xxs-4"], 702879904))
-        self.assertEqual(m["files"]["qwen38-abl-patch"]["bytes"], 3561572544)
-        self.assertEqual(q["settings"], {"max_context": 524288, "max_tokens": 4096})  # no budget or guess: the family
-        # 0.6.10: 512K (YaRN 2) the one context - its perplexity the native 262K's (DESIGN.md, "0.6.10")
-        # refuses; 4K prompt steps: prompts +5-7%, drafted answers the same (every weight resident), +4 GiB
-        self.assertEqual([m["files"][f]["bytes"] for f in q["shards"]],
-                         [10946618, 49946027488, 4869325888, 28800138432])
+        self.assertEqual(osmos_install.table_copy_bytes(m, ["osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214",
+                                                            "ud-q2_k_xl-1214"], "/nonexistent", {}, reflink=False), 0)
+        # Every file and recur adapter in packs.json must be referenced by at least one active pack (zero orphans)
+        used_recur = {r for p in m["packs"].values() for r in manifest.pack_adapters(p)}
+        self.assertEqual(set(m.get("recur", {})), used_recur)
+        used_files = set()
+        def _mark(fid):
+            if not fid or fid in used_files:
+                return
+            used_files.add(fid)
+            d = m["files"][fid].get("derive")
+            if d:
+                for dep in osmos_install.inputs(m, fid):
+                    _mark(dep)
+        for p in m["packs"].values():
+            for fid in p["shards"] + (p.get("drafter") or []):
+                _mark(fid)
+            if p.get("table"):
+                _mark(p["table"]["file"])
+            for k in ("picks", "overlay", "dense_q5k", "dense_q8", "lsa", "engram", "mmproj", "dflash2", "npu"):
+                _mark(p.get(k))
+        for lid in used_recur:
+            for ck in m["recur"][lid]["checkpoints"].values():
+                for fid in ck["files"]:
+                    _mark(fid)
+        self.assertEqual(set(m["files"]), used_files)
 
     def refused(self, mutate, why):
         m = json.load(open(REAL))
@@ -406,27 +370,47 @@ class Manifest(unittest.TestCase):
             manifest.check(m)
 
     def test_refusals(self):
-        self.refused(lambda m: m.update(aliases={"ud-iq1_s": "osmos-evo-1017"}), "alias")    # an old id naming a pack
+        self.refused(lambda m: m.update(aliases={"osmos-evo-1214": "ud-iq1_m-1214"}), "alias")    # an old id naming a pack
         self.refused(lambda m: m.update(aliases={"gone": "nope"}), "alias")             # a target no pack
-        self.refused(lambda m: m["files"]["ud-iq1_s-2"].update(revision="main"), "pinned")
-        self.refused(lambda m: m["files"]["ud-iq1_s-2"].update(sha256="abc"), "sha256")
-        self.refused(lambda m: m["files"]["ud-iq1_s-2"].pop("bytes"), "bytes")
-        self.refused(lambda m: m["packs"]["ud-iq1_s"]["shards"].append("nope"), "nope")
-        self.refused(lambda m: m["packs"]["ud-iq1_s"].update(engram=None, table={"file": "engram-mxfp8", "slot": [6, 5]}), "slot")
-        self.refused(lambda m: m["packs"]["ud-iq1_s"].update(table={"file": "engram-mxfp8", "slot": [5, 5]}), "table and engram")
-        self.refused(lambda m: m["packs"]["ud-iq1_s"].update(shards=[]), "shards")
+        self.refused(lambda m: m.update(deprecated="bad"), "deprecated")
+        self.refused(lambda m: m["deprecated"].update({"minicpm5": "still active"}), "deprecated")
+        self.refused(lambda m: m["deprecated"].update({"osmos1.7b": "alias collision"}), "deprecated")
+        self.refused(lambda m: m["deprecated"].update({"old-pack": ""}), "deprecated")
+        self.refused(lambda m: m["files"]["evo-1214-2"].update(revision="main"), "pinned")
+        self.refused(lambda m: m["files"]["evo-1214-2"].update(sha256="abc"), "sha256")
+        self.refused(lambda m: m["files"]["evo-1214-2"].pop("bytes"), "bytes")
+        self.refused(lambda m: m["packs"]["osmos-evo-1214"]["shards"].append("nope"), "nope")
+        self.refused(lambda m: m["packs"]["osmos-evo-1214"].update(engram=None, table={"file": "engram-1214-mxfp8", "slot": [7, 6]}), "slot")
+        self.refused(lambda m: m["packs"]["osmos-evo-1214"].update(table={"file": "engram-1214-mxfp8", "slot": [6, 6]}), "table and engram")
+        self.refused(lambda m: m["packs"]["osmos-evo-1214"].update(shards=[]), "shards")
         self.refused(lambda m: m["rig"].update(version="latest"), "rig")             # a tag, not a moving name
         self.refused(lambda m: m["rig"].update(install_sha256="abc"), "rig")
         self.refused(lambda m: m.pop("rig"), "rig")
         self.refused(lambda m: m.update(version=2), "version")
-        q = "qwen38-ud-iq3_xxs"
+        q = "inkling-2-mini"
         self.refused(lambda m: m["packs"][q].update(drafter_kind="eagle"), "drafter_kind")
         self.refused(lambda m: m["packs"][q]["drafter"].append(m["packs"][q]["drafter"][0]), "one")  # mtp: one file
-        self.refused(lambda m: m["packs"]["hy4-flash"]["drafter"].append("hy4-q3k-1"), "one")  # dfly: one file
+        self.refused(lambda m: m["packs"][q].update(drafter_kind="dfly", drafter=["ink2-mini-mtp", "ink2-mini-1"]), "one")  # dfly: one file
         self.refused(lambda m: m["packs"]["minicpm5"]["drafter"].append("minicpm5-q8_0"), "one")  # dflash: one
         self.refused(lambda m: m["packs"][q].pop("rig"), "rig")              # every pack its rig row's settings
-        self.refused(lambda m: m["packs"][q]["rig"].update(effort="max"), "effort")  # not among its efforts
+        self.refused(lambda m: m["packs"][q]["rig"].update(effort="xhigh"), "effort")  # not among its efforts
         self.refused(lambda m: m["packs"][q]["rig"].update(reserve=0), "reserve")
+
+    def test_deprecated_cli_and_list(self):
+        import io
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["osmos_install.py", "--list"]), mock.patch.object(sys, "stdout", out):
+            self.assertEqual(osmos_install.run(), 0)
+        listed = out.getvalue()
+        self.assertIn("osmos-evo-1214", listed)
+        for dep in ("hy4-flash", "osmos-evo-hy4", "osmos-evo-1017", "osmos-evo-a", "gsq-rco-coder",
+                    "qwen38-ud-iq3_xxs", "qwen38-ud-q4_k_xl"):
+            self.assertNotIn(dep, listed)
+            with mock.patch.object(sys, "argv", ["osmos_install.py", dep, "--dry-run"]):
+                with self.assertRaises(SystemExit) as cm:
+                    osmos_install.run()
+            self.assertIn("deprecated", str(cm.exception), dep)
+            self.assertIn(dep, str(cm.exception), dep)
 
 
 class Stamp(unittest.TestCase):
@@ -1321,34 +1305,6 @@ class Recur(unittest.TestCase):
     NAMES = ["loop.json", "entry.safetensors", "core/adapter_config.json", "core/adapter.safetensors",
              "coda/adapter_config.json", "coda/adapter.safetensors"]
 
-    def test_real(self):
-        m = manifest.load(REAL)
-        r5a = m["recur"]["r5a"]
-        self.assertEqual(r5a["format"], "r5a")
-        self.assertEqual(r5a["since"], "0.27.0")
-        self.assertEqual((r5a["default"], sorted(r5a["checkpoints"])),
-                         ("v41-000060", ["r5a-000250", "r5a-000300", "v41-000060"]))
-        r5a_rev, v41_rev = "fd4a69459657a8198257ce1c171ab2e52b606562", "832ac223f41c95ecef5dd46530cb4558cb9f662e"
-        # each checkpoint's omega and passes, the commit it is pinned at, its megabytes (v41-000060's coda: 2 layers of 4)
-        for ck, (cd, passes, rev, mb) in {"r5a-000250": (0.3, 2, r5a_rev, 141), "r5a-000300": (0, 2, r5a_rev, 141),
-                                          "v41-000060": (0, 2, v41_rev, 125)}.items():
-            c = r5a["checkpoints"][ck]
-            self.assertEqual((c["cd"], c["passes"]), (cd, passes), ck)
-            self.assertEqual([m["files"][f]["path"] for f in c["files"]], [f"checkpoints/{ck}/{n}" for n in self.NAMES])
-            self.assertEqual({m["files"][f]["repo"] for f in c["files"]}, {"sliderforthewin/Looped-DeepSeek-V4.1-Flash"})
-            self.assertEqual({m["files"][f]["revision"] for f in c["files"]}, {rev}, ck)
-            self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, mb, ck)
-        self.assertEqual(m["packs"]["osmos-evo-1017"]["recur"], "r5a")
-        self.assertEqual(m["packs"]["osmos-evo-1017-fast"]["recur"], "r5a")
-        self.assertEqual(osmos_install.needed(m, ["ud-iq1_s"], False, recur=None), osmos_install.needed(m, ["ud-iq1_s"], False))
-        ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={})
-        self.assertEqual(ids[-6:], r5a["checkpoints"]["v41-000060"]["files"])  # (the default: v41-000060, omega 0)
-        for df in m["packs"]["osmos-evo-1017"]["drafter"]:  # (DSpark beside the adapter: its taps outside the core)
-            self.assertIn(df, ids)
-        self.assertEqual(osmos_install.needed(m, ["osmos-evo-1017-fast"], False, recur={}), ids)
-        ids = osmos_install.needed(m, ["osmos-evo-1017"], False, recur={"checkpoint": "r5a-000300"})
-        self.assertEqual(ids[-6:], r5a["checkpoints"]["r5a-000300"]["files"])  # (the one before it, on request)
-
     def test_real_qwen4(self):
         """Qwen4's alesha-v3 adapters: Jason Titus's (the default, T 3) and xupremix's (T 2), each a checkpoint and its
         sidecar at its repo's top, pinned; both Qwen4 packs name them"""
@@ -1378,28 +1334,6 @@ class Recur(unittest.TestCase):
         self.assertIn(df, ids)
         self.assertEqual(ids[-2:], v3["checkpoints"]["titus"]["files"])
         self.assertNotIn(df, osmos_install.needed(m, [pid], False, recur={}))  # (opt-in: the inline head otherwise)
-
-    def test_real_qwen38(self):
-        """Qwen3.8-Flash-Next's alesha-v3 adapters: Jason Titus's merged one (the default, T 2) and alesha-pro's (T 2),
-        each a checkpoint and its sidecar at its repo's top, pinned; both Qwen3.8 packs name them"""
-        m = manifest.load(REAL)
-        v3 = m["recur"]["alesha-v3-qwen38"]
-        self.assertEqual((v3["format"], v3["default"], sorted(v3["checkpoints"])), ("alesha-v3", "titus", ["alesha", "titus"]))
-        for ck, (repo, rev) in {
-                "titus": ("sliderforthewin/Looped-Qwen3.8-Flash-Next", "a54edcdd16e8336bb41bb128c9a1451f8b56bc1b"),
-                "alesha": ("alesha-pro/Looped-Qwen3.8-Flash-Next", "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec")}.items():
-            c = v3["checkpoints"][ck]
-            self.assertEqual((c["root"], c["passes"], c["cd"]), ("", 2, 0), ck)
-            self.assertEqual([m["files"][f]["path"] for f in c["files"]], ["ckpt_final.safetensors", "ckpt_final.json"], ck)
-            self.assertEqual({(m["files"][f]["repo"], m["files"][f]["revision"]) for f in c["files"]}, {(repo, rev)}, ck)
-            self.assertEqual(sum(m["files"][f]["bytes"] for f in c["files"]) // 10 ** 6, 280, ck)
-            self.assertTrue(all(len(m["files"][f]["sha256"]) == 64 for f in c["files"]), ck)
-            self.assertEqual(manifest.recur_checkpoint(v3, c, m), "ckpt_final.safetensors", ck)
-        for pid in ("qwen38-ud-iq3_xxs", "qwen38-ud-q4_k_xl"):
-            self.assertEqual(m["packs"][pid]["recur"], "alesha-v3-qwen38", pid)
-            self.assertEqual(osmos_install.needed(m, [pid], False, recur={})[-2:], v3["checkpoints"]["titus"]["files"])
-            self.assertEqual(osmos_install.needed(m, [pid], False, recur={"checkpoint": "alesha"})[-2:],
-                             v3["checkpoints"]["alesha"]["files"])
 
     def test_v3_laid_out(self):
         """an alesha-v3 checkpoint laid out as its two files under <pack>/recur/, osmos.json's recur path the
@@ -1568,8 +1502,10 @@ class RecurLoop4HC(unittest.TestCase):
             self.assertEqual(manifest.recur_choice(m, p, {})[0], "titus")  # (the pack's default: its first adapter's)
             with self.assertRaisesRegex(manifest.ManifestError, "not alesha-v3's"):
                 manifest.recur_choice(m, p, {"prompt_split": True})
-        with self.assertRaisesRegex(manifest.ManifestError, "Prompt-Split: not r5a's"):
-            manifest.recur_choice(m, m["packs"]["osmos-evo-1017"], {"prompt_split": True})
+        with tempfile.TemporaryDirectory() as d:
+            _, _, rm = Recur().fixture(d)
+            with self.assertRaisesRegex(manifest.ManifestError, "Prompt-Split: not r5a's"):
+                manifest.recur_choice(rm, rm["packs"]["p"], {"prompt_split": True})
 
     def fixture(self, d):
         have, models = os.path.join(d, "have"), os.path.join(d, "models")
@@ -2315,14 +2251,14 @@ class Quality(unittest.TestCase):
 
     def test_quality(self):
         m = manifest.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "packs.json"))
-        self.assertIn("wiki_kld", m["packs"]["ud-iq2_xxs"]["quality"])
+        self.assertIn("wiki_kld", m["packs"]["minicpm5"]["quality"])
         for bad in ({"wiki_kld": -1}, {"wiki_kld": "x"}, {"perplexity": 2.0}, [0.1], {"agent_kld": True}):
             m2 = json.loads(json.dumps(m))
-            m2["packs"]["ud-iq2_xxs"]["quality"] = bad
+            m2["packs"]["minicpm5"]["quality"] = bad
             with self.assertRaises(manifest.ManifestError):
                 manifest.check(m2)
         m2 = json.loads(json.dumps(m))
-        del m2["packs"]["ud-iq2_xxs"]["quality"]
+        del m2["packs"]["minicpm5"]["quality"]
         manifest.check(m2)  # optional
 
 
@@ -2414,9 +2350,9 @@ class Doctor(unittest.TestCase):
 
 
 class Rig(unittest.TestCase):
-    CFG = {"pack": "ud-iq1_s", "model": "/m/ud-iq1_s/M-00001-of-00005.gguf", "max_context": 1048576}
+    CFG = {"pack": "osmos-evo-1214", "model": "/m/osmos-evo-1214/M-00001-of-00005.gguf", "max_context": 1048576}
     PACKS = manifest.load(REAL)["packs"]
-    DS = PACKS["ud-iq1_s"]["rig"]
+    DS = PACKS["osmos-evo-1214"]["rig"]
 
     PIN = {"repo": "mrsirg97-rgb/rig", "version": "v3.5.0", "install_sha256": hashlib.sha256(b"echo hi\n").hexdigest()}
 
@@ -2458,13 +2394,13 @@ class Rig(unittest.TestCase):
                        "command": "llama-server --port ${PORT}", "port": 8090}]
             with open(os.path.join(home, "models.json"), "w") as f:
                 json.dump(theirs, f)
-            row = rig.register(home, self.CFG, "/opt/osmos/bin/osmos-api", "/m/ud-iq1_s/osmos.json", default=False,
+            row = rig.register(home, self.CFG, "/opt/osmos/bin/osmos-api", "/m/osmos-evo-1214/osmos.json", default=False,
                                row=self.DS)
             with open(os.path.join(home, "models.json")) as f:
                 rows = json.load(f)
             self.assertEqual(rows[0], theirs[0])                          # theirs, as it was
             self.assertEqual(rows[1], row)
-            self.assertEqual(row["id"], "deepseek-1017-ud-s")
+            self.assertEqual(row["id"], "deepseek-1214-evo")
             self.assertIn("${PORT}", row["command"])
             self.assertEqual(row["efforts"], ["low", "high", "max"])      # the levels osmos-api maps
             self.assertEqual(row["effort"], "max")                           # the default: the most thinking
@@ -2472,21 +2408,21 @@ class Rig(unittest.TestCase):
             self.assertEqual((row["maxTokens"], row["reserve"]), (262144, 131072))  # a 256K thinking budget; 0.7.3: 128K kept for it at 512K
             self.assertTrue(row["port"] != 8090 and row["window"] == 1048576)
             self.assertFalse(os.path.exists(os.path.join(home, "settings.json")))
-            again = rig.register(home, self.CFG, "/opt/osmos/bin/osmos-api", "/m/ud-iq1_s/osmos.json", default=False,
+            again = rig.register(home, self.CFG, "/opt/osmos/bin/osmos-api", "/m/osmos-evo-1214/osmos.json", default=False,
                                row=self.DS)
             with open(os.path.join(home, "models.json")) as f:
                 self.assertEqual(len(json.load(f)), 2)                    # its own row replaced, not doubled
             self.assertEqual(again["port"], row["port"])
 
     def test_qwen_row(self):
-        with tempfile.TemporaryDirectory() as home:          # its 512K window, a 128K reply (0.7.3), its efforts, alias
-            cfg = {"pack": "qwen38-ud-iq3_xxs", "model": "/m/q/Q-00001-of-00004.gguf", "max_context": 524288}
+        with tempfile.TemporaryDirectory() as home:
+            cfg = {"pack": "qwen4-35b-a3b-fp8", "model": "/m/q/Q-00001-of-00001.gguf", "max_context": 1048576}
             row = rig.register(home, cfg, "/b/osmos-api", "/m/q/osmos.json", default=False,
-                               row=self.PACKS["qwen38-ud-iq3_xxs"]["rig"])
+                               row=self.PACKS["qwen4-35b-a3b-fp8"]["rig"])
             self.assertEqual((row["id"], row["window"], row["maxTokens"], row["reserve"], row["keepRecent"]),
-                             ("qwen3.8-flash-next", 524288, 131072, 131072, 131072))
-            self.assertEqual((row["efforts"], row["effort"], row["aliases"]), (["low", "medium", "xhigh"], "xhigh",
-                                                                               ["qwen"]))
+                             ("qwen4-35b-a3b-fp8", 1048576, 131072, 131072, 262144))
+            self.assertEqual((row["efforts"], row["effort"], row["aliases"]), (["none", "low", "high", "xhigh"], "high",
+                                                                               ["qwen4", "qwen4-fp8"]))
             # 0.7.3: a 128K reserve fits a 256K window (128K of history, a quarter kept recent)...
             self.assertEqual(rig.register(home, dict(cfg, max_context=262144), "/b/osmos-api", "/m/q/osmos.json",
                                           default=False, row=self.DS)["reserve"], 131072)
@@ -2501,27 +2437,22 @@ class Rig(unittest.TestCase):
             rig.register(home, self.CFG, "/b/osmos-api", "/m/osmos.json", default=True, row=self.DS)
             with open(os.path.join(home, "settings.json")) as f:
                 s = json.load(f)
-            self.assertEqual(s, {"model": "deepseek-1017-ud-s", "theme": "dark"})
+            self.assertEqual(s, {"model": "deepseek-1214-evo", "theme": "dark"})
 
     def test_each_packs_id(self):                        # rig's names: the model, its date, the quant's size
         ids = {pid: p["rig"]["id"] for pid, p in self.PACKS.items()}
         self.assertEqual(ids, {"osmos-evo-1214": "deepseek-1214-evo", "osmos-evo-1214-s": "deepseek-1214-evo-s",
                                "ud-iq1_m-1214": "deepseek-1214-ud-m", "ud-q2_k_xl-1214": "deepseek-1214-ud-q2",
-                               "osmos-evo-1017": "deepseek-1017-evo", "osmos-evo-1017-fast": "deepseek-1017-evo-fast",
-                               "ud-iq1_s": "deepseek-1017-ud-s",
-                               "ud-iq1_m": "deepseek-1017-ud-m",
-                               "ud-iq2_xxs": "deepseek-1017-ud-l", "gsq-rco-coder": "deepseek-1017-coder",
-                               "gsq-rco-coder-uncensored": "deepseek-1017-coder-uncensored",
-                               "qwen38-ud-iq3_xxs": "qwen3.8-flash-next",
-                               "qwen38-ud-q4_k_xl": "qwen3.8-flash-next-l",
-                           "osmos-evo-inkling": "inkling-2-small-evo", "osmos1.7b-q8": "osmos1.7b-q8", "osmos1.7b-q4": "osmos1.7b-q4",
-                       "osmos-evo-hy4": "hy4-flash-evo", "hy4-flash": "hy4-flash", "inkling-2-mini": "inkling-2-mini",
-                       "inkling-2-mini-liberated": "inkling-2-mini-liberated",
-                       "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s",
-                       "minicpm5": "minicpm5", "qwen4-35b-a3b-q4": "qwen4-35b-a3b-q4",
-                       "qwen4-35b-a3b-fp8": "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-a3b-gsq-iq3xxs",
-                       "osmos35b": "osmos35b", "nemochonk-nano": "nemochonk-nano", "nemochonk-flash": "nemochonk-flash",
-                       "muse-glimmer-1.5": "muse-glimmer-1.5"})
+                               "osmos-evo-inkling": "inkling-2-small-evo", "osmos1.7b-q8": "osmos1.7b-q8", "osmos1.7b-q4": "osmos1.7b-q4",
+                               "inkling-2-mini": "inkling-2-mini",
+                               "inkling-2-mini-liberated": "inkling-2-mini-liberated",
+                               "inkling-2-mini-liberated-s": "inkling-2-mini-liberated-s",
+                               "minicpm5": "minicpm5", "qwen4-35b-a3b-q4": "qwen4-35b-a3b-q4",
+                               "qwen4-35b-a3b-fp8": "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-a3b-gsq-iq3xxs",
+                               "osmos35b": "osmos35b", "nemochonk-nano": "nemochonk-nano",
+                               "nemochonk-nano-liberated": "nemochonk-nano-liberated",
+                               "nemochonk-nano-liberated-q1": "nemochonk-nano-liberated-q1", "nemochonk-flash": "nemochonk-flash",
+                               "muse-glimmer-1.5": "muse-glimmer-1.5"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'
 
@@ -2529,32 +2460,32 @@ class Rig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             theirs = {"id": "local", "window": 32768, "maxTokens": 4096, "reserve": 4096, "keepRecent": 8192,
                       "command": "llama-server --port ${PORT}", "port": 8090}
-            old = dict(theirs, id="osmos-ud-iq1_s", port=8095)
+            old = dict(theirs, id="osmos-osmos-evo-1214", port=8095)
             put(os.path.join(home, "models.json"), json.dumps([theirs, old]).encode())
-            put(os.path.join(home, "settings.json"), json.dumps({"model": "osmos-ud-iq1_s", "theme": "dark"}).encode())
+            put(os.path.join(home, "settings.json"), json.dumps({"model": "osmos-osmos-evo-1214", "theme": "dark"}).encode())
             row = rig.register(home, self.CFG, "/b/osmos-api", "/m/osmos.json", default=False, row=self.DS)
             with open(os.path.join(home, "models.json")) as f:
                 rows = json.load(f)
-            self.assertEqual([r["id"] for r in rows], ["local", "deepseek-1017-ud-s"])
+            self.assertEqual([r["id"] for r in rows], ["local", "deepseek-1214-evo"])
             self.assertEqual(rows[0], theirs)
             self.assertEqual(row["port"], 8095)
             with open(os.path.join(home, "settings.json")) as f:
-                self.assertEqual(json.load(f), {"model": "deepseek-1017-ud-s", "theme": "dark"})
+                self.assertEqual(json.load(f), {"model": "deepseek-1214-evo", "theme": "dark"})
 
-    def test_a_renamed_row_moved(self):                  # 0.7.6: deepseek-1017-evo-a, now osmos-evo's alias
+    def test_a_renamed_row_moved(self):                  # a renamed row matching a new pack's alias: replaced, port kept
         with tempfile.TemporaryDirectory() as home:
-            evo = self.PACKS["osmos-evo-1017"]["rig"]
-            old = {"id": "deepseek-1017-evo-a", "window": 1048576, "maxTokens": 262144, "reserve": 131072,
+            evo = self.PACKS["osmos-evo-1214"]["rig"]
+            old = {"id": "ds-evo-1214", "window": 1048576, "maxTokens": 262144, "reserve": 131072,
                    "keepRecent": 262144, "command": "/old/osmos-api --config /m/old.json --port ${PORT}", "port": 8097}
             put(os.path.join(home, "models.json"), json.dumps([old]).encode())
-            put(os.path.join(home, "settings.json"), json.dumps({"model": "deepseek-1017-evo-a"}).encode())
-            cfg = dict(self.CFG, pack="osmos-evo-1017", max_context=1048576)
+            put(os.path.join(home, "settings.json"), json.dumps({"model": "ds-evo-1214"}).encode())
+            cfg = dict(self.CFG, pack="osmos-evo-1214", max_context=1048576)
             row = rig.register(home, cfg, "/b/osmos-api", "/m/osmos.json", default=False, row=evo)
             with open(os.path.join(home, "models.json")) as f:
-                self.assertEqual([r["id"] for r in json.load(f)], ["deepseek-1017-evo"])
-            self.assertEqual((row["port"], "deepseek-1017-evo-a" in row["aliases"]), (8097, True))
+                self.assertEqual([r["id"] for r in json.load(f)], ["deepseek-1214-evo"])
+            self.assertEqual((row["port"], "ds-evo-1214" in row["aliases"]), (8097, True))
             with open(os.path.join(home, "settings.json")) as f:
-                self.assertEqual(json.load(f), {"model": "deepseek-1017-evo"})
+                self.assertEqual(json.load(f), {"model": "deepseek-1214-evo"})
 
     def test_osmos17b_row_moves_to_q8(self):  # 0.31.1: osmos1.7b split into -q8 / -q4; the old row (its port) the q8's
         with tempfile.TemporaryDirectory() as home:
@@ -2624,11 +2555,11 @@ class Rig(unittest.TestCase):
     def test_ids_checked(self):                          # a pack's id rig's name for it: present, rig-safe, its own
         for bad in (None, "", "Has Space", "osmos/x"):
             m = manifest.load(REAL)
-            m["packs"]["ud-iq1_s"]["rig"]["id"] = bad
+            m["packs"]["osmos-evo-1214"]["rig"]["id"] = bad
             with self.assertRaisesRegex(manifest.ManifestError, "rig id"):
                 manifest.check(m)
         m = manifest.load(REAL)
-        m["packs"]["ud-iq1_m"]["rig"]["id"] = m["packs"]["ud-iq1_s"]["rig"]["id"]
+        m["packs"]["ud-iq1_m-1214"]["rig"]["id"] = m["packs"]["osmos-evo-1214"]["rig"]["id"]
         with self.assertRaisesRegex(manifest.ManifestError, "rig id"):
             manifest.check(m)
 
@@ -2753,6 +2684,15 @@ class Versions(unittest.TestCase):
             versions.upgrade(rig_home, h, "0.9.2", log=lambda m: None)
             with open(os.path.join(pack, "osmos.0.9.2.json")) as f:
                 self.assertEqual(json.load(f)["temperature"], 0)
+            # a deprecated pack absent from the target's packs.json still upgrades cleanly, keeping its own osmos.json
+            with open(os.path.join(pack, "osmos.json"), "w") as f:
+                json.dump({"pack": "hy4-flash", "model": "/m.gguf", "max_context": 262144}, f)
+            os.remove(os.path.join(pack, "osmos.0.9.2.json"))
+            versions.rollback(rig_home, h, log=lambda m: None)
+            moved = versions.upgrade(rig_home, h, "0.9.2", log=lambda m: None)
+            self.assertEqual([m["id"] for m in moved], ["new"])
+            with open(os.path.join(pack, "osmos.0.9.2.json")) as f:
+                self.assertEqual(json.load(f), {"pack": "hy4-flash", "model": "/m.gguf", "max_context": 262144})
 
     def test_dry_run_writes_nothing(self):  # 0.12.2: --upgrade --dry-run built the version and moved the rows
         with tempfile.TemporaryDirectory() as d:

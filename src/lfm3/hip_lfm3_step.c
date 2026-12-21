@@ -24,7 +24,7 @@ static bool kept_settle(void *ctx)
   Lfm3Forward *f = ctx;
   const bool ok = gpu_stream_wait(f->wait_ev, f->st, true);
   if (ok)
-    f->st_busy = false;
+    f->st_busy = false, f->tok_busy = false;
   return ok;
 }
 
@@ -108,8 +108,8 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     if (ok && stage[r] != s->stage)
       s->stage = stage[r], s->back = 0;
   }
-  /* Drain any async work (e.g. DFlash2 seed) before overwriting coherent mapped pin_tok */
-  if (ok && f->st_busy)
+  /* Drain only if an earlier deferred step may still read coherent mapped pin_tok (async DFlash2 seed never reads it) */
+  if (ok && f->tok_busy)
     ok = lfm3_drain_st(f);
   if (ok)
     memcpy(f->pin_tok, tokens, (size_t)n * 4);
@@ -158,7 +158,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   if (ok && need_sync)
     ok = gpu_stream_wait(f->wait_ev, f->st, !read);
   if (ok)
-    f->st_busy = !need_sync;
+    f->st_busy = !need_sync, f->tok_busy = !need_sync;
   if (f->prof.level >= 2)
     f->prof.t_wait += now_us() - part_t0;
   const int32_t over = ok && read ? *f->pin_overflow : 0;
@@ -169,7 +169,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     const bool npu_drained = !f->npu_st || gpu_stream_drain(f->npu_st);
     const bool st_drained = gpu_stream_drain((void *)f->st);
     if (st_drained)
-      f->st_busy = false;
+      f->st_busy = false, f->tok_busy = false;
     for (uint32_t r = 0; r < runs; r++)
     {
       run[r].s->stage = prev_stage[r];

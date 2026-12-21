@@ -2,7 +2,8 @@
 // 1. Verifies kv_seq_pages_alloc / free exact OsmosLedger accounting and device table contents.
 // 2. Verifies kv_pool_reserve_gpu incremental H2D upload and all-or-nothing refusal (leaving tables intact).
 // 3. Verifies state_parts_save / state_parts_load / to_host / from_host on shuffled non-contiguous pages
-//    produces the exact same byte stream and FNV-1a checksum as a contiguous StatePart.
+//    produces the exact same byte stream and checksum as a contiguous StatePart; the save's and load's pinned
+//    STATE_CHUNK bounce counted on the ledger while held; a mark refused for its parts' pages writes no part.
 #include <hip/hip_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -29,10 +30,17 @@ extern "C" {
 struct VecSink {
   std::vector<uint8_t> buf;
   size_t at = 0;
+  OsmosLedger* l = nullptr;  // the ledger's taken bytes seen in the sink and source (the bounce held then)
+  uint64_t taken_max = 0;
 };
+
+static void see_taken(VecSink* v) {
+  if (v->l && ledger_taken(v->l) > v->taken_max) v->taken_max = ledger_taken(v->l);
+}
 
 static bool sink_write(void* ctx, const void* data, uint64_t bytes) {
   auto* v = (VecSink*) ctx;
+  see_taken(v);
   const uint8_t* p = (const uint8_t*) data;
   v->buf.insert(v->buf.end(), p, p + bytes);
   return true;
@@ -40,6 +48,7 @@ static bool sink_write(void* ctx, const void* data, uint64_t bytes) {
 
 static bool src_read(void* ctx, void* out, uint64_t bytes) {
   auto* v = (VecSink*) ctx;
+  see_taken(v);
   if (v->at + bytes > v->buf.size()) return false;
   std::memcpy(out, v->buf.data() + v->at, bytes);
   v->at += bytes;
@@ -60,7 +69,7 @@ int main() {
 
   KvSeqPages a = {}, b = {};
   CHECK(kv_seq_pages_alloc(&a, l, 6) && kv_seq_pages_alloc(&b, l, 6));
-  CHECK(ledger_taken(l) == 2 * 6 * sizeof(int32_t));
+  CHECK(ledger_taken(l) == (uint64_t) (2 + (a.h_pinned ? 1 : 0) + (b.h_pinned ? 1 : 0)) * 6 * sizeof(int32_t));
 
   // Verify initial device page table is all -1
   std::vector<int32_t> dt(6, 0);
@@ -114,9 +123,21 @@ int main() {
   CHECK(state_parts_bytes(sizeof hdr, p_contig, 1) == state_parts_bytes(sizeof hdr, p_paged, 1));
 
   VecSink s_contig, s_paged;
-  CHECK(state_parts_save(hdr, sizeof hdr, p_contig, 1, sink_write, &s_contig, nullptr) == nullptr);
-  CHECK(state_parts_save(hdr, sizeof hdr, p_paged, 1, sink_write, &s_paged, nullptr) == nullptr);
+  const uint64_t taken0 = ledger_taken(l);
+  s_contig.l = l;
+  CHECK(state_parts_save(hdr, sizeof hdr, p_contig, 1, sink_write, &s_contig, nullptr, l) == nullptr);
+  CHECK(s_contig.taken_max == taken0 + STATE_CHUNK && ledger_taken(l) == taken0);  // the bounce, then given back
+  CHECK(state_parts_save(hdr, sizeof hdr, p_paged, 1, sink_write, &s_paged, nullptr, l) == nullptr);
   CHECK(s_contig.buf == s_paged.buf);
+
+  // Tight ledger (< STATE_CHUNK left): falls back to pageable bounce without taking ledger bytes or setting ledger_why
+  OsmosLedger* tight = ledger_create_room(0, 0);
+  CHECK(tight);
+  VecSink s_tight;
+  s_tight.l = tight;
+  CHECK(state_parts_save(hdr, sizeof hdr, p_paged, 1, sink_write, &s_tight, nullptr, tight) == nullptr);
+  CHECK(s_tight.buf == s_paged.buf && s_tight.taken_max == 0 && ledger_taken(tight) == 0 && ledger_why(tight)[0] == 0);
+  ledger_destroy(tight);
 
   // Load saved stream into a SECOND sequence `b` (different shuffled physical pages!)
   CHECK(kv_pool_reserve_one_gpu(pool, &b, logical_rows, nullptr, &full, err) && !full && b.n_pages == 4);
@@ -124,12 +145,36 @@ int main() {
   uint64_t got_hdr[2] = {0};
   CHECK(src_read(&s_paged, got_hdr, sizeof got_hdr));
   CHECK(std::memcmp(got_hdr, hdr, sizeof hdr) == 0);
-  CHECK(state_parts_load(got_hdr, sizeof got_hdr, p_load, 1, src_read, &s_paged, nullptr) == nullptr);
+  const uint64_t taken1 = ledger_taken(l);
+  s_paged.l = l, s_paged.taken_max = 0;
+  CHECK(state_parts_load(got_hdr, sizeof got_hdr, p_load, 1, src_read, &s_paged, nullptr, l) == nullptr);
+  CHECK(s_paged.taken_max == taken1 + STATE_CHUNK && ledger_taken(l) == taken1);
 
   // Verify via state_parts_to_host and state_parts_from_host round-trip too
   std::vector<uint8_t> back(logical_bytes, 0);
   CHECK(state_parts_to_host(p_load, 1, back.data()) == nullptr);
   CHECK(back == ref);
+
+  // a mark whose second part's pages are unusable (no page_bytes; a page unmapped) refused before any copy: its
+  // first part, whole and first in the mark, not written
+  for (int bad = 0; bad < 2; bad++) {
+    std::vector<uint8_t> was(logical_bytes);
+    CHECK(hipMemcpy(was.data(), d_contig, logical_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+    const int32_t unmapped[4] = {b.h_pages[0], -1, b.h_pages[2], b.h_pages[3]};
+    StatePart pm[2] = {{d_contig, logical_bytes, nullptr, 0},
+                       {d_pool_dst, logical_bytes, bad ? unmapped : b.h_pages, bad ? page_bytes : 0}};
+    const uint64_t mark_bytes = state_parts_bytes(sizeof hdr, pm, 2);
+    std::vector<uint8_t> mk(mark_bytes);
+    std::memcpy(mk.data(), hdr, sizeof hdr);
+    for (uint64_t i = sizeof hdr; i < mark_bytes; i++) mk[i] = (uint8_t) (~was[(i - sizeof hdr) % logical_bytes]);
+    const uint64_t sum = state_parts_hash(mk.data(), mark_bytes - sizeof sum);
+    std::memcpy(mk.data() + mark_bytes - sizeof sum, &sum, sizeof sum);
+    const char* why = state_parts_mark_load(hdr, sizeof hdr, pm, 2, mk.data(), mark_bytes, nullptr);
+    CHECK(why && !std::strstr(why, "GPU copy"));
+    std::vector<uint8_t> now(logical_bytes);
+    CHECK(hipMemcpy(now.data(), d_contig, logical_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(now == was);
+  }
 
   CHECK(ledger_free(l, d_contig) == hipSuccess);
   CHECK(ledger_free(l, d_pool) == hipSuccess);
@@ -139,6 +184,7 @@ int main() {
   CHECK(kv_pool_used(pool) == 0 && ledger_taken(l) == 0);
   kv_pool_destroy(pool);
   ledger_destroy(l);
-  std::printf("kv_pool_gpu: alloc/sync/refusal + paged StatePart byte-exact save/load ok\n");
+  std::printf("kv_pool_gpu: alloc/sync/refusal + paged StatePart byte-exact save/load, bounce counted, a bad mark "
+              "nothing written ok\n");
   return 0;
 }

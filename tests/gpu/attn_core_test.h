@@ -59,7 +59,7 @@ static std::vector<float> rnd(size_t n, float s) {
   return v;
 }
 // a buffer's FNV-1a (64-bit)
-static uint64_t fnv(const std::vector<uint8_t>& b) {
+static inline uint64_t fnv(const std::vector<uint8_t>& b) {
   uint64_t h = 1469598103934665603ull;
   for (uint8_t c : b) h = (h ^ c) * 1099511628211ull;
   return h;

@@ -13,76 +13,157 @@ extern "C" {
 namespace router {
 constexpr float kRouteEps = 1e-20f;
 constexpr uint32_t kLane = OPS_MAX_EXPERTS / 32;  // a lane's experts at most
-template <int Score>
+template <int Score, int R = (int) kLane>
 __device__ inline void token(const float* logits, const float* bias, uint32_t n_exp, uint32_t k, float scale,
                              uint32_t t, uint32_t threads, float* sc, float* keys, int32_t* idx, float* w,
                              int32_t* idx_lds) {
   for (uint32_t e = threadIdx.x; e < n_exp; e += threads) {
     const float l = logits[(uint64_t) t * n_exp + e];
-    sc[e] = (Score == OPS_SCORE_SIGMOID || Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) ? sigmoid(l) : sqrtf(softplus(l));
-    keys[e] = pick_key((Score == OPS_SCORE_SIGMOID_LOGIT_BIAS ? l : sc[e]) + bias[e]);
+    if constexpr (Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) {
+      keys[e] = pick_key(l + bias[e]);
+    } else {
+      const float sv = (Score == OPS_SCORE_SIGMOID) ? sigmoid(l) : sqrtf(softplus(l));
+      sc[e] = sv;
+      keys[e] = pick_key(sv + bias[e]);
+    }
   }
   __syncthreads();
   if (threadIdx.x < 32u) {
     const uint32_t lane = threadIdx.x;
-    float key[kLane];
-    for (uint32_t r = 0; r < kLane; r++) key[r] = lane + 32 * r < n_exp ? keys[lane + 32 * r] : 0.0f;
+    float key[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) key[r] = lane + 32u * (uint32_t) r < n_exp ? keys[lane + 32u * (uint32_t) r] : 0.0f;
     uint32_t taken = 0;
-    int32_t pick[OPS_MAX_TOPK];
+    float sum = 0.0f;
     for (uint32_t s = 0; s < k; s++) {
       float best;
-      pick[s] = wave_pick<kLane>(key, n_exp, &taken, &best);
-    }
-    if (!lane) {
-      float wt[OPS_MAX_TOPK], sum = 0;
-      for (uint32_t s = 0; s < k; s++) sum += (wt[s] = (uint32_t) pick[s] < n_exp ? sc[pick[s]] : 0.0f);
-      for (uint32_t s = 0; s < k; s++) {
-        if (idx) idx[t * k + s] = pick[s];
-        if (w) w[t * k + s] = wt[s] / (sum + kRouteEps) * scale;
-        if (idx_lds) idx_lds[t * k + s] = pick[s];
+      const int32_t ps = wave_pick<R>(key, n_exp, &taken, &best);
+      if (!lane) {
+        if (idx) idx[t * k + s] = ps;
+        if (idx_lds) idx_lds[t * k + s] = ps;
+        if (w) {
+          float wv = 0.0f;
+          if ((uint32_t) ps < n_exp) {
+            if constexpr (Score == OPS_SCORE_SIGMOID_LOGIT_BIAS)
+              wv = sigmoid(logits[(uint64_t) t * n_exp + (uint32_t) ps]);
+            else
+              wv = sc[(uint32_t) ps];
+          }
+          w[t * k + s] = wv;
+          sum += wv;
+        }
       }
+    }
+    if (!lane && w) {
+      const float denom = sum + kRouteEps;
+      for (uint32_t s = 0; s < k; s++) w[t * k + s] = w[t * k + s] / denom * scale;
     }
   }
 }
 
-// the same picks by one wave alone, its token's: a lane's experts' scores and keys in its registers (lane + 32 r -
-// the layout wave_pick reads), a pick's score fetched from its expert's lane - every value token()'s expression, so
-// the same bits; a block's waves each a token at once (no barrier: the wave's registers and shuffles alone)
+// the same picks by one wave alone, its token's: a lane's experts' keys in registers (lane + 32 r - the layout
+// wave_pick reads); winner scores are evaluated directly from logits[t * n_exp + ps] in lane 0 (eliminating the sc[R]
+// array and 16-reg stack spills while staying 0-ULP bit-identical to token()).
 template <int Score, int R>
 __device__ inline void token_wave(const float* logits, const float* bias, uint32_t n_exp, uint32_t k, float scale,
                                   uint32_t t, int32_t* idx, float* w, int32_t* idx_lds, float* w_lds = nullptr) {
   const uint32_t lane = threadIdx.x % 32;
-  float sc[R], key[R];
+  float* w_dst = w_lds ? w_lds : w;
+  float key[R];
 #pragma unroll
   for (int r = 0; r < R; r++) {
     const uint32_t e = lane + 32u * (uint32_t) r;
     const float l = e < n_exp ? logits[(uint64_t) t * n_exp + e] : 0.0f;
-    sc[r] = (Score == OPS_SCORE_SIGMOID || Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) ? sigmoid(l) : sqrtf(softplus(l));
-    key[r] = e < n_exp ? pick_key((Score == OPS_SCORE_SIGMOID_LOGIT_BIAS ? l : sc[r]) + bias[e]) : 0.0f;
+    if constexpr (Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) {
+      key[r] = e < n_exp ? pick_key(l + bias[e]) : 0.0f;
+    } else {
+      const float sv = (Score == OPS_SCORE_SIGMOID) ? sigmoid(l) : sqrtf(softplus(l));
+      key[r] = e < n_exp ? pick_key(sv + bias[e]) : 0.0f;
+    }
   }
   uint32_t taken = 0;
-  int32_t pick[OPS_MAX_TOPK];
-  float wt[OPS_MAX_TOPK];
+  float sum = 0.0f;
   for (uint32_t s = 0; s < k; s++) {
     float best;
-    pick[s] = wave_pick<R>(key, n_exp, &taken, &best);
-    const uint32_t p = (uint32_t) pick[s] < n_exp ? (uint32_t) pick[s] : 0u;
-    float mine = 0.0f;
-#pragma unroll
-    for (int r = 0; r < R; r++)
-      if ((uint32_t) r == p / 32) mine = sc[r];
-    const float v = __shfl(mine, (int) (p % 32), 32);
-    wt[s] = (uint32_t) pick[s] < n_exp ? v : 0.0f;
+    const int32_t ps = wave_pick<R>(key, n_exp, &taken, &best);
+    if (!lane) {
+      if (idx) idx[t * k + s] = ps;
+      if (idx_lds) idx_lds[t * k + s] = ps;
+      if (w_dst) {
+        float wv = 0.0f;
+        if ((uint32_t) ps < n_exp) {
+          const float lw = logits[(uint64_t) t * n_exp + (uint32_t) ps];
+          wv = (Score == OPS_SCORE_SIGMOID || Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) ? sigmoid(lw) : sqrtf(softplus(lw));
+        }
+        w_dst[t * k + s] = wv;
+        sum += wv;
+      }
+    }
   }
-  if (lane) return;
-  float sum = 0;
-  for (uint32_t s = 0; s < k; s++) sum += wt[s];
+  if (lane || !w_dst) return;
+  const float denom = sum + kRouteEps;
   for (uint32_t s = 0; s < k; s++) {
-    const float ws = wt[s] / (sum + kRouteEps) * scale;
-    if (idx) idx[t * k + s] = pick[s];
+    const float ws = w_dst[t * k + s] / denom * scale;
     if (w) w[t * k + s] = ws;
-    if (idx_lds) idx_lds[t * k + s] = pick[s];
     if (w_lds) w_lds[t * k + s] = ws;
   }
 }
+
+#if defined(__CUDACC__)
+// Block-parallel small-batch (n * n_exp <= cap, e.g. 4096) scored routing over 1024 threads (0-ULP identical to
+// token_wave): all 1024 threads evaluate sigmoid()/sqrt(softplus()) in parallel (1..4/thread instead of 16..32 in a
+// single wave), then wave t picks top-k from keys_s[t * n_exp ..].
+template <int Score, int R>
+__device__ inline void tokens_parallel(const float* logits, const float* bias, uint32_t n, uint32_t n_exp, uint32_t k,
+                                       float scale, float* keys_s, int32_t* idx, float* w, int32_t* idx_lds,
+                                       float* w_lds) {
+  const uint32_t tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
+  const uint32_t tot = n * n_exp;
+  for (uint32_t i = tid; i < tot; i += 1024u) {
+    const uint32_t e = i % n_exp;
+    const float l = logits[i];
+    const float sv = (Score == OPS_SCORE_SIGMOID) ? sigmoid(l) : sqrtf(softplus(l));
+    keys_s[i] = pick_key(sv + bias[e]);
+  }
+  __syncthreads();
+  if (wave < n) {
+    const uint32_t t = wave;
+    float* w_dst = w_lds ? w_lds : w;
+    const float* kt = keys_s + (uint64_t) t * n_exp;
+    float key[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      const uint32_t e = lane + 32u * (uint32_t) r;
+      key[r] = e < n_exp ? kt[e] : 0.0f;
+    }
+    uint32_t taken = 0;
+    float sum = 0.0f;
+    for (uint32_t s = 0; s < k; s++) {
+      float best;
+      const int32_t ps = wave_pick<R>(key, n_exp, &taken, &best);
+      if (!lane) {
+        if (idx) idx[t * k + s] = ps;
+        if (idx_lds) idx_lds[t * k + s] = ps;
+        if (w_dst) {
+          float wv = 0.0f;
+          if ((uint32_t) ps < n_exp) {
+            const float lw = logits[(uint64_t) t * n_exp + (uint32_t) ps];
+            wv = (Score == OPS_SCORE_SIGMOID) ? sigmoid(lw) : sqrtf(softplus(lw));
+          }
+          w_dst[t * k + s] = wv;
+          sum += wv;
+        }
+      }
+    }
+    if (!lane && w_dst) {
+      const float denom = sum + kRouteEps;
+      for (uint32_t s = 0; s < k; s++) {
+        const float ws = w_dst[t * k + s] / denom * scale;
+        if (w) w[t * k + s] = ws;
+        if (w_lds) w_lds[t * k + s] = ws;
+      }
+    }
+  }
+}
+#endif
 }  // namespace router

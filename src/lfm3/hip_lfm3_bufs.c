@@ -28,7 +28,7 @@ bool lfm3_drain_st(Lfm3Forward *f)
     return true;
   const bool ok = gpu_stream_drain((void *)f->st);
   if (ok)
-    f->st_busy = false;
+    f->st_busy = false, f->tok_busy = false;
   return ok;
 }
 
@@ -56,6 +56,23 @@ AttnCoreDesc lfm3_attn_desc(const Lfm3Forward *f, bool sliding)
   };
 }
 
+/* a page's slabs, per full layer: keys and values (each), and LSA's index keys, centroids and bucket members */
+static uint64_t kv_page_slab(const Lfm3Geometry *g)
+{
+  return (uint64_t)KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
+}
+static const uint64_t ik_page_slab = (uint64_t)LSA_WINDOW * LSA_DIM * F;
+static const uint64_t cent_page_slab = (uint64_t)LSA_BUCKETS * LSA_DIM * F;
+static const uint64_t mem_page_slab = (uint64_t)LSA_BUCKETS * LSA_CAP * 4;
+
+uint64_t lfm3_kv_page_bytes(const Lfm3Geometry *g, bool lsa)
+{
+  uint64_t full = 0;
+  for (int l = 0; l < g->n_layers; l++)
+    full += g->kind[l] == LFM3_FULL;
+  return full * (2 * kv_page_slab(g) + (lsa ? ik_page_slab + cent_page_slab + mem_page_slab : 0));
+}
+
 bool lfm3_kv_pool_make(Lfm3Forward *f, uint32_t kv_tokens, char *err)
 {
   const Lfm3Geometry *g = &f->w->geo;
@@ -64,11 +81,8 @@ bool lfm3_kv_pool_make(Lfm3Forward *f, uint32_t kv_tokens, char *err)
   if (!(f->kv_pool = kv_pool_create(pages ? pages : 1u, KV_PAGE_TOKENS, err)))
     return false;
   const uint64_t np = kv_pool_total(f->kv_pool);
-  const uint64_t row = q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
-  const uint64_t kv_slab = np * KV_PAGE_TOKENS * row;
-  const uint64_t ik_slab = np * LSA_WINDOW * LSA_DIM * F;
-  const uint64_t cent_slab = np * LSA_BUCKETS * LSA_DIM * F;
-  const uint64_t mem_slab = np * LSA_BUCKETS * LSA_CAP * 4;
+  const uint64_t kv_slab = np * kv_page_slab(g);
+  const uint64_t ik_slab = np * ik_page_slab, cent_slab = np * cent_page_slab, mem_slab = np * mem_page_slab;
   uint64_t bytes = 0;
   for (int l = 0; l < g->n_layers; l++)
   {

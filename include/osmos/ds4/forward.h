@@ -58,6 +58,8 @@ typedef struct ForwardOptions
   bool int4;             /* opt-in W4A4 (--int4): RHT32 + gs=32 symmetric signed INT4 resident dense & routed experts */
   bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
                      W4H32 or the build refused - the maths never depend on the budget */
+  int devices[8];  /* explicit GPU device IDs for multi-GPU pipeline split (n_devices <= 1: single current device) */
+  uint32_t n_devices;
 } ForwardOptions;
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);
@@ -114,6 +116,7 @@ bool forward_room(const Forward *f, uint64_t *bytes);
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read);
 uint64_t forward_cpu_picks(const Forward *f);
 void forward_waits(const Forward *f, uint64_t n[2], uint64_t ns[2]);
+void forward_extra_mem(const Forward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note, size_t note_cap);
 
 #endif
 

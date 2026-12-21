@@ -5,9 +5,9 @@
 #include "osmos/gpu/mv.h"
 
 bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const float *ix_qnb, const float *ix_knw,
-                const float *ix_knb, uint8_t *kv_base, uint8_t *ix_base, uint64_t kv_page_stride, bool fp8_kv,
-                uint32_t n_seqs, uint32_t n, uint32_t max_pos, const float *x_in, bool on_x, bool read, float *out,
-                int layer_id)
+                const float *ix_knb, uint8_t *kv_base, uint8_t *ix_base, uint64_t kv_page_stride, M5KvFmt kv_fmt,
+                uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint32_t max_pos, uint32_t max_len, const float *x_in,
+                bool on_x, bool read, float *out, int layer_id)
 {
   const M5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, HQ = (uint32_t)g->n_heads, HD = (uint32_t)g->head_dim;
@@ -48,9 +48,12 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
     ok = ok && m5_mat_on(f, dt->ix_k, ID, f->dsa_ik, x_in, D, n, read, &ready);
   }
   f->x16 = f->x16_dsa;
-  const M5DsaBatch db = {n_seqs, n, KV_PAGE_SHIFT, kv_page_stride, f->ix_page_stride, kv_base, ix_base,
-                         f->seq_of, f->pos_of, f->d_pages};
-  ok = ok && m5_dsa_kv_store(&db, f->dsa_k, f->dsa_v, HD, fp8_kv, f->st) &&
+  const M5DsaBatch db = {.n_seqs = n_seqs, .n_tokens = n, .page_shift = KV_PAGE_SHIFT, .kv_page_stride = kv_page_stride,
+                         .ix_page_stride = f->ix_page_stride, .kv_base = kv_base, .ix_base = ix_base,
+                         .seq_of = f->seq_of, .pos_of = f->pos_of, .pages = f->d_pages, .min_pos = min_pos,
+                         .max_pos = max_pos, .tok_off = f->tok_off, .tok_len = f->tok_len, .max_len = max_len,
+                         .overflow = f->overflow};
+  ok = ok && m5_dsa_kv_store(&db, f->dsa_k, f->dsa_v, HD, kv_fmt, f->st) &&
        m5_dsa_ix_k_store(&db, f->dsa_ik, ix_knw, ix_knb, g->ix_eps, ID, f->st);
 
   /* 2. Indexer Q + sparse top-K selection ONLY when at least one token has pos + 1 > topk */
@@ -81,8 +84,13 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
     for (uint32_t a = 0; ok && a < n; a += chunk)
     {
       const uint32_t c = n - a < chunk ? n - a : chunk;
-      const M5DsaBatch sub = {n_seqs, c, KV_PAGE_SHIFT, kv_page_stride, f->ix_page_stride, kv_base, ix_base,
-                              f->seq_of + a, f->pos_of + a, f->d_pages};
+      const bool whole_b = (a == 0u && c == n);
+      const M5DsaBatch sub = {.n_seqs = n_seqs, .n_tokens = c, .page_shift = KV_PAGE_SHIFT,
+                              .kv_page_stride = kv_page_stride, .ix_page_stride = f->ix_page_stride,
+                              .kv_base = kv_base, .ix_base = ix_base, .seq_of = f->seq_of + a,
+                              .pos_of = f->pos_of + a, .pages = f->d_pages, .min_pos = min_pos, .max_pos = max_pos,
+                              .tok_off = whole_b ? f->tok_off : NULL, .tok_len = whole_b ? f->tok_len : NULL,
+                              .max_len = whole_b ? max_len : 0u, .overflow = f->overflow};
       ok = m5_dsa_ix_select(&sub, f->dsa_iq_deq + (uint64_t)a * IH * ID, f->dsa_iw_sc + (uint64_t)a * IH, IH, ID, TOPK,
                             max_ctx_step, read, f->dsa_sel + (uint64_t)a * TOPK, f->dsa_npick + a, f->dsa_ix_scr, f->st);
     }
@@ -96,7 +104,7 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
   if (ok && read)
   {
     const Q4xX16 s_ao = {f->x16_dsa, f->overflow, HQ * HD, 0};
-    ok = m5_dsa_attn(&db, f->dsa_q, sparse ? f->dsa_sel : NULL, sparse ? f->dsa_npick : NULL, HQ, HD, TOPK, fp8_kv,
+    ok = m5_dsa_attn(&db, f->dsa_q, sparse ? f->dsa_sel : NULL, sparse ? f->dsa_npick : NULL, HQ, HD, TOPK, kv_fmt,
                      true, ao_need_f32 ? f->dsa_ao : NULL, ao_side ? &s_ao : NULL, NULL, f->st);
   }
   else
@@ -104,11 +112,14 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
     for (uint32_t a = 0; ok && a < n; a += f->attn_chunk)
     {
       const uint32_t c = n - a < f->attn_chunk ? n - a : f->attn_chunk;
-      const M5DsaBatch sub = {n_seqs, c, KV_PAGE_SHIFT, kv_page_stride, f->ix_page_stride, kv_base, ix_base,
-                              f->seq_of + a, f->pos_of + a, f->d_pages};
+      const M5DsaBatch sub = {.n_seqs = n_seqs, .n_tokens = c, .page_shift = KV_PAGE_SHIFT,
+                              .kv_page_stride = kv_page_stride, .ix_page_stride = f->ix_page_stride,
+                              .kv_base = kv_base, .ix_base = ix_base, .seq_of = f->seq_of + a,
+                              .pos_of = f->pos_of + a, .pages = f->d_pages, .min_pos = min_pos, .max_pos = max_pos,
+                              .overflow = f->overflow};
       const Q4xX16 s_ao = {f->x16_dsa, f->overflow, HQ * HD, a};
       ok = m5_dsa_attn(&sub, f->dsa_q + (uint64_t)a * HQ * HD, sparse ? f->dsa_sel + (uint64_t)a * TOPK : NULL,
-                       sparse ? f->dsa_npick + a : NULL, HQ, HD, TOPK, fp8_kv, false, f->dsa_ao + (uint64_t)a * HQ * HD,
+                       sparse ? f->dsa_npick + a : NULL, HQ, HD, TOPK, kv_fmt, false, f->dsa_ao + (uint64_t)a * HQ * HD,
                        ao_side ? &s_ao : NULL, f->dsa_attn_scr, f->st);
     }
   }
@@ -129,7 +140,7 @@ static bool gdp_db_mm(const M5Forward *f, int l, uint32_t n, bool read)
          m5_mm_known(dbt) && mm_fits(dbt, H + H * P, D);
 }
 
-static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, bool on_x, bool read)
+static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t max_len, bool on_x, bool read)
 {
   const M5Geometry *g = &f->w->geo;
   const M5Layer *L = &f->w->layer[l];
@@ -158,6 +169,11 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, bool on_x,
       ok = (ready || mm_x16_whole(f->xn, D, n, D, f->x16, f->overflow, f->st)) &&
            mm_tokens_x16(L->gdp_decay->type, f->j_gdp_db[gi], H + H * P, f->gdp_og, H + H * P, NULL, 0, NULL, 0, D,
                          f->x16, n, f->st);
+    else if (ok && !read && f->j_gdp_db[gi])
+    {
+      const MvOut db_outs[2] = {{f->gdp_decay, H, H}, {f->gdp_beta, H * P, H * P}};
+      ok = mv_joint(L->gdp_decay->type, f->j_gdp_db[gi], D, f->xn, D, n, db_outs, 2u, f->st);
+    }
     else if (ok)
       ok = m5_mat_on(f, L->gdp_decay, H, f->gdp_decay, f->xn, D, n, read, &ready) &&
            m5_mat_on(f, L->gdp_beta, H * P, f->gdp_beta, f->xn, D, n, read, &ready);
@@ -165,7 +181,8 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, bool on_x,
   f->x16 = f->x16_gdp;
 
   const M5GdpBatch gb = {n_seqs, f->tok_off, f->tok_len, f->pos0, M5_RING_SLOTS,
-                         f->d_conv_ptrs + (uint64_t)gi * M5_MAX_RUNS, f->d_ssm_ptrs + (uint64_t)gi * M5_MAX_RUNS, n};
+                         f->d_conv_ptrs + (uint64_t)gi * M5_MAX_RUNS, f->d_ssm_ptrs + (uint64_t)gi * M5_MAX_RUNS,
+                         max_len};
   const uint32_t ogt = m5_type(f, L->gdp_out);
   const bool og_side = read && n <= f->x16_tokens && m5_mm_known(ogt) && mm_fits(ogt, D, HV);
   const Q4xX16 s_og = {f->x16_gdp, f->overflow, HV, 0};
@@ -211,7 +228,7 @@ static bool write_next(M5Forward *f, int l, uint32_t n, bool read, const float *
   const M5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, S = (uint32_t)g->n_streams;
   *on_x = false;
-  if (l + 1 < g->n_layers)
+  if (l + 1 < f->layer_hi)
   {
     const M5LayerF32 *N = &f->lf[l + 1];
     const bool n_moe = g->ffn_kind[l + 1] == M5_FFN_MOE, use_s2 = m5_sc_side_ok(f, l + 1, n, read);
@@ -224,23 +241,26 @@ static bool write_next(M5Forward *f, int l, uint32_t n, bool read, const float *
                                    skip_f32 ? NULL : f->xn, use_s1 ? &s1 : NULL, (n_moe && !use_s2) ? f->x_sc : NULL,
                                    use_s2 ? &s2 : NULL, f->st);
   }
+  if (!f->is_last)
+    /* Stage boundary: write R on this GPU; next GPU runs m5_layer_prep_at (0-ULP identical to fused write_read_norm) */
+    return m5_wide_write(f->R, u, extra_u, wl, rl, g->max_forget, n, S, D, f->st);
   return m5_wide_write_read_norm(f->R, u, extra_u, wl, rl, g->max_forget, f->out_res_read_f, f->out_norm_f, NULL, NULL,
                                  g->rms_eps, n, S, D, f->h_out, NULL, NULL, NULL, f->st);
 }
 
-bool m5_layer_prep0(M5Forward *f, uint32_t n, bool read, bool *on_x)
+bool m5_layer_prep_at(M5Forward *f, int l, uint32_t n, bool read, bool *on_x)
 {
   const M5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, S = (uint32_t)g->n_streams;
   *on_x = false;
   if (!g->n_layers)
     return m5_wide_read_norm(f->R, f->out_res_read_f, f->out_norm_f, g->rms_eps, n, S, D, f->h_out, NULL, f->st);
-  const M5LayerF32 *F = &f->lf[0];
+  const M5LayerF32 *F = &f->lf[l];
   Q4xX16 s1 = {0}, s2 = {(void *)f->x_sc, f->overflow, D, 0};
   bool skip_f32 = false;
-  const bool use_s1 = mix_side(f, 0, n, read, &s1, &skip_f32), use_s2 = m5_sc_side_ok(f, 0, n, read);
+  const bool use_s1 = mix_side(f, l, n, read, &s1, &skip_f32), use_s2 = m5_sc_side_ok(f, l, n, read);
   *on_x = use_s1;
-  return (g->ffn_kind[0] == M5_FFN_MOE)
+  return (g->ffn_kind[l] == M5_FFN_MOE)
              ? m5_wide_read_norm2(f->R, F->attn_res_read, F->attn_norm, F->sc_res_read, F->sc_norm, g->rms_eps, n, S, D,
                                   skip_f32 ? NULL : f->xn, use_s1 ? &s1 : NULL, use_s2 ? NULL : f->x_sc,
                                   use_s2 ? &s2 : NULL, f->st)
@@ -248,7 +268,10 @@ bool m5_layer_prep0(M5Forward *f, uint32_t n, bool read, bool *on_x)
                                  use_s1 ? &s1 : NULL, f->st);
 }
 
-bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_pos, int l, bool read, bool *on_x)
+bool m5_layer_prep0(M5Forward *f, uint32_t n, bool read, bool *on_x) { return m5_layer_prep_at(f, 0, n, read, on_x); }
+
+bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint32_t max_pos, uint32_t max_len, int l,
+              bool read, bool *on_x)
 {
   const M5Geometry *g = &f->w->geo;
   const M5Layer *L = &f->w->layer[l];
@@ -257,19 +280,23 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_pos, int l
   const bool is_gdp = g->is_gdp[l];
   const uint8_t ffn = g->ffn_kind[l];
 
-  /* 0. Streamed Shortcut MoE exact prefetch: x_sc is already ready before the mixer, so start exact cold NVMe
-        expert reads BEFORE GDP/DSA + Shared Expert run on GPU (0% wasted reads, 0-ULP bit-exact!) */
+  /* 0. Shortcut MoE exact prefetch: x_sc is already ready before the mixer, so start either cold NVMe reads
+        (streamed builds) or early router + lat_down + D2H (CPU-offload decode) BEFORE GDP/DSA runs on GPU! */
   M5MoePrefetch pf = {0};
   if (!f->whole && ffn == M5_FFN_MOE &&
-      !m5_moe_prefetch(f, &L->moe, F->router_bias, (uint32_t)g->moe_idx[l], l, n, read, f->x_sc, &pf))
+      !m5_moe_prefetch(f, &L->moe, F->router_bias, (uint32_t)g->moe_idx[l] - f->moe_slot_base, l, n, read, f->x_sc,
+                       &pf))
+    return false;
+  if (!read && f->cpu && f->whole && ffn == M5_FFN_MOE &&
+      !m5_moe_cpu_prefetch(f, &L->moe, F->router_bias, (uint32_t)g->moe_idx[l] - f->moe_slot_base, l, n, f->x_sc, &pf))
     return false;
 
   /* 1. Run mixer (GDP or DSA) on pre-prepared f->xn */
   const float *mix_out = is_gdp ? f->gdp_out : f->dsa_out;
-  bool ok = is_gdp ? gdp_run(f, l, n_seqs, n, *on_x, read)
+  bool ok = is_gdp ? gdp_run(f, l, n_seqs, n, max_len, *on_x, read)
                    : m5_dsa_run(f, &L->dsa, F->ix_q_norm_w, F->ix_q_norm_b, F->ix_k_norm_w, F->ix_k_norm_b,
                                 f->kv_pool_dev[g->dsa_idx[l]], f->ix_pool_dev[g->dsa_idx[l]], f->kv_page_stride,
-                                g->fp8_kv_cache, n_seqs, n, max_pos, f->xn, *on_x, read, f->dsa_out, l);
+                                f->kv_fmt, n_seqs, n, min_pos, max_pos, max_len, f->xn, *on_x, read, f->dsa_out, l);
   if (!ok)
     return false;
 
@@ -283,12 +310,22 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_pos, int l
     const Q4xX16 s_in = {(void *)f->h_out, f->overflow, D, 0};
     const bool dn_side = read && n <= f->x16_tokens && m5_mm_known(dnt) && mm_fits(dnt, D, FF);
     const bool fused_dn = in_side && dn_side && n > MM_BATCH_TOKENS && !f->probe && mm_clamped_relu2_x16_ok(upt, FF, D);
+    const bool fused_w4 = f->int4 && !f->probe && m5_is_w4a4(f, L->ffn_up) && m5_is_w4a4(f, L->ffn_down) &&
+                          (FF % W4A4_GROUP) == 0u && (D % W4A4_GROUP) == 0u;
     const Q4xX16 s_act = {f->x16_dense, f->overflow, FF, 0};
     bool in_ready = in_side, act_ready = dn_side;
     ok = m5_wide_write_read_norm(f->R, mix_out, NULL, F->attn_res_write, F->attn_res_ret, g->max_forget,
                                  F->ffn_res_read, F->ffn_norm, NULL, NULL, g->rms_eps, n, S, D,
                                  in_side ? NULL : f->xn, in_side ? &s_in : NULL, NULL, NULL, f->st);
-    if (ok && fused_dn)
+    if (ok && fused_w4)
+    {
+      const W4a4Act in_act = {f->w4_q, f->w4_sx, D, n};
+      const W4a4Act mid_act = {(uint8_t *)f->ff_u, f->ff_a, FF, n};
+      ok = w4a4_quant_x(f->xn, D, n, D, &in_act, f->st) &&
+           w4a4_mat_crelu2(m5_dev(f, L->ffn_up), FF, D, &in_act, n, g->clamp_scale, &mid_act, f->st) &&
+           w4a4_mat(m5_dev(f, L->ffn_down), D, FF, &mid_act, n, f->ff_o, D, f->st);
+    }
+    else if (ok && fused_dn)
       ok = mm_tokens_clamped_relu2_x16(upt, m5_dev(f, L->ffn_up), FF, D, f->h_out, n, g->clamp_scale, f->ff_u,
                                        f->overflow, f->st) &&
            mm_tokens_x16(dnt, m5_dev(f, L->ffn_down), D, f->ff_o, D, NULL, 0, NULL, 0, FF, f->ff_u, n, f->st);
@@ -311,8 +348,8 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_pos, int l
     ok = m5_wide_write_read_norm(f->R, mix_out, NULL, F->attn_res_write, F->attn_res_ret, g->max_forget,
                                  F->ffn_res_read, F->ffn_norm, NULL, NULL, g->rms_eps, n, S, D,
                                  in_side ? NULL : f->xn, in_side ? &s_in : NULL, NULL, NULL, f->st) &&
-         m5_moe_run(f, &L->moe, F->router_bias, F->lat_norm, (uint32_t)g->moe_idx[l], n, read, f->xn, in_side, f->x_sc,
-                    m5_sc_side_ok(f, l, n, read), f->out_moe, f->sh_o, l, &pf) &&
+         m5_moe_run(f, &L->moe, F->router_bias, F->lat_norm, (uint32_t)g->moe_idx[l] - f->moe_slot_base, n, read,
+                    f->xn, in_side, f->x_sc, m5_sc_side_ok(f, l, n, read), f->out_moe, f->sh_o, l, &pf) &&
          write_next(f, l, n, read, f->out_moe, f->sh_o, F->ffn_res_write, F->ffn_res_ret, on_x);
   }
   return ok && m5_seen(f, "block_R", l, f->R, (uint64_t)n * S * D, false);

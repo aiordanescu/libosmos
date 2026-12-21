@@ -74,7 +74,8 @@ bool mc5_experts(Mc5Forward *f, uint64_t budget, char *err)
       return f->whole = true, true;
   }
   const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, MC5_EXPERT_READERS, f->ledger, &f->bufs,
-                          &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL, false};
+                          &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL, false,
+                          0};
   return experts_setup_tensors(&s, err);
 }
 
@@ -234,7 +235,7 @@ uint64_t mc5_forward_bytes(const Mc5Forward *f) { return f ? f->fixed_bytes + f-
 bool mc5_forward_whole(const Mc5Forward *f) { return f && f->whole; }
 float mc5_forward_resident_frac(const Mc5Forward *f)
 {
-  return !f ? 0.0f : (f->whole || !f->ex.mem) ? 1.0f : membrane_resident_frac(f->ex.mem);
+  return !f ? 0.0f : experts_resident_frac(&f->ex, f->whole);
 }
 uint64_t mc5_forward_kv_bytes(const Mc5Forward *f) { return f ? f->kv_bytes : 0; }
 uint32_t mc5_forward_kv_pages(const Mc5Forward *f) { return f ? (uint32_t)kv_pool_total(f->kv_pool) : 0; }

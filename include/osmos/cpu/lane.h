@@ -10,7 +10,7 @@
 typedef struct CpuLane CpuLane;
 
 /* an expert of a job: its three matrices in host memory (a GGUF's slices: gate and up FF rows of D, down D rows of
-   FF) and its rows of the job's x, row0 .. row0 + cnt */
+   FF; for 2-part no_gate M5 experts, gate is NULL) and its rows of the job's x, row0 .. row0 + cnt */
 typedef struct CpuLaneExpert
 {
   const void *gate, *up, *down;
@@ -35,7 +35,10 @@ typedef struct CpuLaneJob
 CpuLane *cpu_lane_create(int threads, const int *cores, uint32_t max_rows, uint32_t dim, uint32_t ff);
 void cpu_lane_destroy(CpuLane *c);
 bool cpu_lane_submit(CpuLane *c, const CpuLaneJob *job);
+bool cpu_lane_submit_m5(CpuLane *c, const CpuLaneJob *job);
 bool cpu_lane_wait(CpuLane *c);
+/* Pick `threads` distinct physical cores from current process affinity (SMT siblings only if needed) */
+bool cpu_lane_pick_cores(int threads, int *cores);
 
 #endif
 

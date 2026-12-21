@@ -4,11 +4,14 @@
 
 #include "engine_impl.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/mem/tier.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/q4x/dflash_llama.h"
 #include "osmos/q4x/forward.h"
 #include "osmos/q4x/weights.h"
+#include "osmos/run/fit.h"
+#include "osmos/run/gpu.h"
 
 #define Q4X_STEP_TOKENS 4096 /* a step's most tokens at max_tokens 0: the Qwen packs' own (packs.json) */
 
@@ -65,9 +68,14 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"qwen4exp", (uint32_t)geo->n_vocab,
                         geo->native_ctx > 0 ? (uint32_t)geo->native_ctx : 0,
                         osmos_stream_round_tokens(geo->n_experts, geo->n_used), 0, true,
-                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0};
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0};
   facts->seed_window = facts->native_ctx; /* the MTP head's cache: every position seeded, as llama.cpp's process() */
   facts->vision = q4x_vision(geo, NULL), facts->embd = (uint32_t)geo->n_embd; /* (interleaved M-RoPE: image rows) */
+  osmos_gguf_bytes(m->g, m->table, &facts->model_bytes, &facts->int4_bytes);
+  uint32_t n_attn = 0;
+  for (int l = 0; l < geo->n_layers; l++)
+    n_attn += !geo->recurrent[l];
+  facts->kv_page_bytes = q4x_kv_page_bytes(geo, geo->has_mtp, n_attn);
   if (!facts->native_ctx)
     return osmos_fail(err, "qwen4exp.context_length: missing"), m_close(m), NULL;
   return m;
@@ -83,6 +91,35 @@ static void e_destroy(void *p)
   q4x_dflash_destroy(e->df);
   gguf_destroy(e->mg);
   free(e);
+}
+
+static uint64_t q4x_total_need_est(const Model *m, const OsmosOptions *o)
+{
+  uint64_t raw_b = 0, w4_b = 0;
+  osmos_gguf_bytes(m->g, NULL, &raw_b, &w4_b);
+  const uint64_t bytes = (o->int4 && !o->int4_dense && w4_b) ? w4_b : raw_b;
+  const uint32_t nl = o->lanes ? o->lanes : 1u;
+  return bytes + (uint64_t)nl * (600ull << 20) + (2ull << 30);
+}
+
+static bool resolve_q4x_devices(const Model *m, const OsmosOptions *o, int out_devs[OSMOS_MAX_GPUS], uint32_t *out_n,
+                                char err[OSMOS_ERR])
+{
+  *out_n = 0;
+  if (!o->devices || !o->devices[0])
+    return true;
+  const int ng = gpu_device_count();
+  bool is_auto = false;
+  if (!mem_parse_devices(o->devices, ng, out_devs, out_n, &is_auto, err))
+    return false;
+  if (!is_auto)
+    return true;
+  if (ng <= 0)
+    return osmos_fail(err, "devices: no GPU devices available");
+  const uint64_t need = q4x_total_need_est(m, o);
+  if (!gpu_auto_devices(need, out_devs, OSMOS_MAX_GPUS, out_n))
+    return osmos_fail(err, "devices: could not query GPU device info");
+  return true;
 }
 
 static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger, char err[OSMOS_ERR])
@@ -134,25 +171,27 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
      expert resident) */
   /* (kv_bytes: the forward's to turn into tokens - a looped adapter's extra attention slots are a page's too) */
   const uint32_t step = osmos_step_tokens(o, Q4X_STEP_TOKENS);
-  const Q4xOptions qo = {.max_ctx = o->max_ctx,
-                         .max_tokens = step,
-                         .stream_ngram = o->stream_ngram,
-                         .dflash = e->df,
-                         .budget = o->budget,
-                         .ledger = ledger,
-                         .npu = o->npu,
-                         .npu_share = o->npu_share == 0.0f ? OSMOS_NPU_SHARE_QWEN : o->npu_share,
-                         .no_int8 = o->no_int8,
-                         .no_draft_depth = o->no_draft_depth,
-                         .kv_tokens = o->kv_tokens,
-                         .kv_bytes = o->kv_bytes,
-                         .recur = {o->recur, o->recur_passes, o->recur_cd, o->recur_cd_first,
-                                   o->recur_prompt_split},
-                         .vision = o->vision,
-                         .df_vocab = e->df ? Q4X_DF_VOCAB : 0,
-                         .logit_rows = OSMOS_LOGIT_ROWS,
-                         .int4 = o->int4,
-                         .int4_dense = o->int4_dense};
+  Q4xOptions qo = {.max_ctx = o->max_ctx,
+                   .max_tokens = step,
+                   .stream_ngram = o->stream_ngram,
+                   .dflash = e->df,
+                   .budget = o->budget,
+                   .ledger = ledger,
+                   .npu = o->npu,
+                   .npu_share = o->npu_share == 0.0f ? OSMOS_NPU_SHARE_QWEN : o->npu_share,
+                   .no_int8 = o->no_int8,
+                   .no_draft_depth = o->no_draft_depth,
+                   .kv_tokens = o->kv_tokens,
+                   .kv_bytes = o->kv_bytes,
+                   .recur = {o->recur, o->recur_passes, o->recur_cd, o->recur_cd_first, o->recur_prompt_split},
+                   .vision = o->vision,
+                   .df_vocab = e->df ? Q4X_DF_VOCAB : 0,
+                   .logit_rows = OSMOS_LOGIT_ROWS,
+                   .int4 = o->int4,
+                   .int4_dense = o->int4_dense,
+                   .lanes = o->lanes};
+  if (!resolve_q4x_devices(m, o, qo.devices, &qo.n_devices, err))
+    return e_destroy(e), NULL;
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
   const uint32_t whole_r = OSMOS_LOGIT_ROWS < step ? OSMOS_LOGIT_ROWS : step;
@@ -174,6 +213,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_used = q4x_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = q4x_forward_resident_frac(f);
   snprintf(s->recur, sizeof s->recur, "%s", q4x_forward_recur_line(f));
+  q4x_forward_extra_mem(f, &s->vram_held, &s->ram_held, &s->held, s->devices_note, sizeof s->devices_note);
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run, at their rows), Q4X_MAX_RUNS at a time; a
@@ -275,7 +315,7 @@ const OsmosFamily osmos_q4x = {
     /* its options (engine_impl.h) */
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_STREAM_NGRAM | OSMOS_TAKES_NPU | OSMOS_TAKES_DRAFT_DEPTH |
         OSMOS_TAKES_DRAFTER_FEATURE |
-        OSMOS_TAKES_RECUR | OSMOS_TAKES_VISION | OSMOS_TAKES_INT4,
+        OSMOS_TAKES_RECUR | OSMOS_TAKES_VISION | OSMOS_TAKES_INT4 | OSMOS_TAKES_DEVICES,
     OSMOS_FILES_TABLE | OSMOS_FILES_OVERLAY,
     m_open,     m_close,       e_create, e_destroy, e_identity, e_stats,
     e_step,     e_kept,      e_block,  s_create,  s_destroy, s_reset,  s_prompt,   s_rollback,

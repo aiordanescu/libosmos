@@ -22,18 +22,19 @@ CUDA_LINK = -L$(CUDA)/lib64 -lcudart -Wl,-rpath,$(CUDA)/lib64 -lpthread -lm
 # the vision encoder (src/vision/hip_vision.c, kernels/vit.hip) out: its attention's softmax rows are RDNA's WMMA
 # lane layout (a lane's 8 rows, port.h's osmos_slots); CUDA's when vision comes to it
 CUDA_HOST_SRCS := $(filter-out $(SRC_DIR)/vision/%,$(filter-out $(SRC_DIR)/mem/hip_slots.c,$(filter-out $(SRC_DIR)/npu/%,$(shell find $(SRC_DIR) -name 'hip_*.c')))) \
-	$(SRC_DIR)/npu/hip_npu_none.c $(SRC_DIR)/mem/cuda_slots.c
+	$(SRC_DIR)/npu/hip_npu_none.c $(SRC_DIR)/vision/cuda_vision_none.c $(SRC_DIR)/mem/cuda_slots.c
 CUDA_HOST_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CUDA_OBJ)/%.o,$(CUDA_HOST_SRCS))
-# q4x_qsa.hip (Qwen-Next's indexer) out: its tiles' 57.6 KB of static shared memory past CUDA's 48 KB (RDNA's LDS
-# is 64 KB) - dynamic shared memory when Qwen-Next comes to CUDA. -Wno-pass-failed: an unroll clang's CUDA pipeline
-# declines (the MoE routers') is a speed, not a result
-CUDA_KERNEL_SRCS := $(filter-out $(KERNEL_DIR)/q4x_qsa.hip $(KERNEL_DIR)/vit.hip,$(wildcard $(KERNEL_DIR)/*.hip))
+# -Wno-pass-failed: an unroll clang's CUDA pipeline declines (the MoE routers') is a speed, not a result
+CUDA_KERNEL_SRCS := $(filter-out $(KERNEL_DIR)/vit.hip,$(wildcard $(KERNEL_DIR)/*.hip))
 CUDA_KERNEL_OBJS := $(patsubst $(KERNEL_DIR)/%.hip,$(CUDA_OBJ)/kernels/%.o,$(CUDA_KERNEL_SRCS))
 CUDA_LIB := $(LIB_DIR)/libosmos_cuda.a
-CUDA_TESTS ?= test_kvfmt_gpu test_mv_gpu test_mv_f32_wide_gpu test_mm_gpu test_q8_gpu test_quant_gpu \
-	test_attn_gpu test_select_gpu test_argmax_gpu test_fuse_gpu test_copy_gpu test_gated_mean_gpu \
-	test_wait_gpu test_q4x_attn_gpu test_q4x_deltanet_gpu test_q4x_conv_sum_gpu test_lsa_gpu test_mm_fp4_gpu test_lfm3_rope_gpu test_w4a4_gpu
+CUDA_TESTS ?= test_kvfmt_gpu test_mv_gpu test_mv_f32_wide_gpu test_mm_gpu test_q8_gpu test_cpu_q8_gpu test_quant_gpu \
+	test_attn_gpu test_attn_dec16_gpu test_mg_attn_gpu test_fq4_gpu test_select_gpu test_argmax_gpu \
+	test_fuse_gpu test_copy_gpu test_gated_mean_gpu test_wait_gpu test_q4x_attn_gpu test_q4x_deltanet_gpu \
+	test_q4x_conv_sum_gpu test_q4x_qsa_gpu test_lsa_gpu test_mm_fp4_gpu test_lfm3_rope_gpu test_w4a4_gpu \
+	test_m5_ops_gpu test_m5_dsa_gpu test_ledger_discrete_gpu test_gpu_info_cuda_gpu
 CUDA_TEST_BINS := $(patsubst %,$(BIN_DIR)/cuda/%,$(CUDA_TESTS))
+CUDA_SERVE := $(BIN_DIR)/cuda/osmos-serve
 
 $(CUDA_VIEW)/.made: tools/cuda/fatbinary
 	rm -rf $(CUDA_VIEW) && mkdir -p $(CUDA_VIEW)/bin
@@ -59,7 +60,13 @@ $(BIN_DIR)/cuda/%: $(TEST_DIR)/gpu/%.hip $(LIB) $(CUDA_LIB) $(CUDA_VIEW)/.made
 	$(CLANG_CUDA) $(CUDA_GPUFLAGS) $(DEPFLAGS) -MF $(CUDA_OBJ)/tests/gpu/$*.d $< -L$(LIB_DIR) -losmos_cuda -losmos \
 		$(CUDA_LINK) -o $@
 
+$(CUDA_SERVE): $(SERVE_OBJS) $(LIB) $(CUDA_LIB)
+	@mkdir -p $(dir $@)
+	$(CLANG_CUDA) $(SERVE_OBJS) -L$(LIB_DIR) -losmos_cuda -losmos $(CUDA_LINK) -o $@
+
 cuda: $(LIB) $(CUDA_LIB)
+
+cuda-serve: $(CUDA_SERVE)
 
 cuda-tests-build: $(CUDA_TEST_BINS)
 
@@ -69,7 +76,7 @@ cuda-tests: $(CUDA_TEST_BINS)
 		$$t; rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 77 ] || exit 1; \
 	done
 
-.PHONY: cuda cuda-tests cuda-tests-build
+.PHONY: cuda cuda-serve cuda-tests cuda-tests-build
 
 # the FP4 matrix cores' instructions are sm_120a's (the arch-specific target), not sm_120's: that file alone
 $(CUDA_OBJ)/kernels/mm_fp4.o: CUDA_ARCH = sm_120a

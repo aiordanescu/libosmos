@@ -15,11 +15,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "cli.h"
 #include "fit_hint.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
+#include "osmos/mem/tier.h"
 #include "osmos/model/fnv.h"
 #include "osmos/model/gguf.h"
 #include "osmos/run/fit.h"
@@ -53,7 +55,7 @@ static bool open_slots(Server *sv, const char *model, const SlotFlags *sf, uint6
   const double cap_gb = sf->ram_gb;
   const uint64_t cap_b = cap_gb >= 0.0 ? serve_gib_to_bytes(cap_gb) : UINT64_MAX;
   const uint64_t ram = cap_gb >= 0.0 && cap_b < room ? cap_b : room;
-  const SlotsOptions so = {dir, sf->cap, ram, sf->gb, sf->min, sf->days, identity};
+  const SlotsOptions so = {dir, sf->cap, ram, sf->gb, sf->min, sf->days, identity, true};
   char serr[OSMOS_ERR] = "";
   if (!(sv->slots = slots_create(&so, serr)))
     return osmos_fail(err, "%s", serr);
@@ -83,6 +85,47 @@ static bool answer_of(Server *sv, const char *model, const char *after, char err
     out("NOTE answer-after %d\n", sv->answer.after);
   tokenizer_destroy(t), gguf_destroy(g);
   return ok;
+}
+
+/* Free GPU VRAM available for KV pool auto-sizing. On unified APUs (Strix Halo), falls back to osmos_machine_room
+   (min of GPU free and host RAM past ram_kept). On discrete GPUs, osmos_machine_room includes host RAM for tiered
+   expert offloading; since the KV cache lives strictly in GPU VRAM, sum only the selected GPU(s)' free VRAM here. */
+static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, int lanes, uint64_t weight_est)
+{
+  const int ng = gpu_device_count();
+  GpuDeviceInfo info;
+  if (ng <= 0 || !gpu_device_info(0, &info) || info.integrated)
+  {
+    uint64_t room = 0;
+    return osmos_machine_room(ram_kept, &room) ? room : 0;
+  }
+  /* Reserve per-lane recurrent/SSM sequence state + step scratch so auto-KV never crowds out lanes on discrete VRAM
+     (Qwen4 DeltaNet + QSA is ~566 MiB/lane). */
+  const uint64_t lane_res = (uint64_t)(lanes > 0 ? lanes : 1) * (600ull << 20);
+  uint64_t tot = info.free_bytes;
+  int devs[OSMOS_MAX_GPUS] = {0};
+  uint32_t nd = 0;
+  bool is_auto = false;
+  char derr[OSMOS_ERR] = "";
+  if (devices && devices[0] && mem_parse_devices(devices, ng, devs, &nd, &is_auto, derr))
+  {
+    /* auto: the GPUs the engine will pick (same rule, gpu_auto_devices, with weights + lane state + ~2 GiB margin)
+       - not every GPU in the machine, which sized the pool for VRAM the engine never uses */
+    const uint64_t need = weight_est + lane_res + (2ull << 30);
+    if (is_auto && !gpu_auto_devices(need, devs, OSMOS_MAX_GPUS, &nd))
+      nd = 0;
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < nd; i++)
+    {
+      if (!gpu_device_info(devs[i], &info))
+        continue;
+      sum = info.free_bytes <= UINT64_MAX - sum ? sum + info.free_bytes : UINT64_MAX;
+    }
+    if (sum > 0)
+      tot = sum;
+  }
+  const uint64_t reserve = lane_res + (1ull << 30); /* +1 GiB discrete forward/MTP scratch past FIT_FIRST_COST */
+  return tot > reserve ? tot - reserve : 0;
 }
 
 int main(int argc, char **argv)
@@ -159,9 +202,19 @@ int main(int argc, char **argv)
   }
   sv.vision_reserve = enc_reserve;
   sv.embd = fx.embd, sv.round_tokens = fx.round_tokens, sv.window = fx.seed_window;
-  const uint64_t min_auto = (uint64_t)a.lanes * KV_PAGE_TOKENS;
-  const uint32_t auto_kv = (uint64_t)sv.max_ctx >= min_auto ? sv.max_ctx : (uint32_t)min_auto;
   const uint64_t build_fill = enc_reserve <= UINT64_MAX - sv.ram_kept ? sv.ram_kept + enc_reserve : UINT64_MAX;
+  uint64_t weight_est = (a.int4 && !a.int4_dense && fx.int4_bytes) ? fx.int4_bytes : fx.model_bytes;
+  if (a.stream_ngram && a.engram)
+  {
+    struct stat st;
+    if (stat(a.engram, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size < weight_est)
+      weight_est -= (uint64_t)st.st_size;
+  }
+  const uint64_t start_room =
+      (!a.kv_bytes && !a.kv_tokens && a.lanes > 1) ? kv_vram_room(a.devices, build_fill, a.lanes, weight_est) : 0;
+  const uint64_t kv_page_b = (a.kv_q4 && fx.kv_q4_page_bytes) ? fx.kv_q4_page_bytes : fx.kv_page_bytes;
+  const uint32_t auto_kv = serve_auto_kv_tokens(sv.max_ctx, a.lanes, start_room, weight_est, kv_page_b,
+                                                a.budget_bytes, fx.streams);
   const OsmosOptions o = {.max_ctx = sv.max_ctx,
                           .max_tokens = sv.max_tokens,
                           .budget = a.budget_bytes,
@@ -175,6 +228,9 @@ int main(int argc, char **argv)
                           .npu = a.npu,
                           .npu_share = a.npu_share,
                           .kv_q8 = a.kv_q8,
+                          .kv_q4 = a.kv_q4,
+                          .devices = a.devices,
+                          .cpu_threads = a.cpu_threads,
                           .profile = a.profile,
                           .rope_stages = a.rope_stages,
                           .no_int8 = a.no_int8,
@@ -226,6 +282,12 @@ int main(int argc, char **argv)
       out("NOTE kv-pool: %u pages (%llu tokens, %.2f GiB; page=%u)\n", kst.kv_pages,
           (unsigned long long)kst.kv_pages * kst.kv_page_tokens, (double)kst.kv_bytes / (double)(1ull << 30),
           kst.kv_page_tokens);
+    if (kst.vram_held || kst.ram_held)
+      out("NOTE memory: %.2f GiB VRAM + %.2f GiB pinned RAM (whole=%s)\n",
+          (double)kst.vram_held / (double)(1ull << 30), (double)kst.ram_held / (double)(1ull << 30),
+          sv.whole ? "yes" : "no");
+    if (kst.devices_note[0])
+      out("NOTE devices: %s\n", kst.devices_note);
     if (kst.recur[0])
       out("NOTE recur: %s\n", kst.recur);
   }

@@ -160,7 +160,7 @@ static void residual() {
   for (auto& v : y2) v = noise(0.01f);
   for (auto& v : b) v = noise(1.0f);
   float *dh = dev(h), *dy = dev(y), *dy2 = dev(y2), *db = dev(b);
-  CHECK(vit_residual(dh, dy, dy2, db, n, dim, nullptr));
+  CHECK(vit_residual(dh, dy, dy2, db, nullptr, n, dim, nullptr));
   auto got = host(dh, n * dim);
   for (uint32_t i = 0; i < n * dim; i++) {
     volatile float sum = y[i] + y2[i];
@@ -211,14 +211,14 @@ static void fused_bf16() {
     _Float16* dx = dev(x);
     float *dh_ref = dev(h0), *dh_got = dev(h0), *db = dev(b), *dy = (float*) zeros((size_t) n * rows * 4);
     CHECK(mm_tokens_x16(QTYPE_BF16, dw, rows, dy, rows, nullptr, 0, nullptr, 0, cols, dx, n, nullptr));
-    CHECK(vit_residual(dh_ref, dy, nullptr, db, n, rows, nullptr));
+    CHECK(vit_residual(dh_ref, dy, nullptr, db, nullptr, n, rows, nullptr));
     CHECK(vit_out_residual(dw, rows, cols, dx, n, db, dh_got, nullptr));
     auto r = host(dh_ref, (size_t) n * rows), g = host(dh_got, (size_t) n * rows);
     CHECK(std::memcmp(r.data(), g.data(), r.size() * 4) == 0);
     // also NULL bias
     float* dh_nb_ref = dev(h0);
     float* dh_nb_got = dev(h0);
-    CHECK(vit_residual(dh_nb_ref, dy, nullptr, nullptr, n, rows, nullptr));
+    CHECK(vit_residual(dh_nb_ref, dy, nullptr, nullptr, nullptr, n, rows, nullptr));
     CHECK(vit_out_residual(dw, rows, cols, dx, n, nullptr, dh_nb_got, nullptr));
     auto rnb = host(dh_nb_ref, (size_t) n * rows), gnb = host(dh_nb_got, (size_t) n * rows);
     CHECK(std::memcmp(rnb.data(), gnb.data(), rnb.size() * 4) == 0);
@@ -271,8 +271,8 @@ static void fused_bf16() {
       float *dy1 = (float*) zeros((size_t) n * rows * 4), *dy2 = (float*) zeros((size_t) n * rows * 4);
       CHECK(mm_tokens_x16(QTYPE_BF16, dw, rows, dy1, rows, nullptr, 0, nullptr, 0, cols, dxh, n, nullptr));
       CHECK(mm_tokens_x16(QTYPE_BF16, dw, rows, dy2, rows, nullptr, 0, nullptr, 0, cols, dxl, n, nullptr));
-      CHECK(vit_residual(dh_ref, dy1, dy2, db, n, rows, nullptr));
-      CHECK(vit_down_residual(dw, rows, cols, dxh, dxl, n, db, dh_got, nullptr));
+      CHECK(vit_residual(dh_ref, dy1, dy2, db, nullptr, n, rows, nullptr));
+      CHECK(vit_down_residual(dw, rows, cols, dxh, dxl, n, db, nullptr, dh_got, nullptr));
       auto r = host(dh_ref, (size_t) n * rows), g = host(dh_got, (size_t) n * rows);
       CHECK(std::memcmp(r.data(), g.data(), r.size() * 4) == 0);
       (void) hipFree(dw), (void) hipFree(dxh), (void) hipFree(dxl), (void) hipFree(dh_ref), (void) hipFree(dh_got),
@@ -280,6 +280,175 @@ static void fused_bf16() {
     }
   }
   std::printf("  fused BF16 (out+res, up+gelu, down+res): bit for bit against mm_tokens_x16 + vit_residual/bias_act\n");
+}
+
+static void swiglu_scaled() {
+  // Test per-token exact power-of-two scaling in vit_swiglu -> vit_down_residual & unfused vit_residual across:
+  // - padded cols (cols=2000 -> xts=2176, Tuned<kBF16> Shape<128,8,8>), exact Pixtral width (6144), and wide fallback (>6144: 8192)
+  // - normal rows (0-ULP with unscaled), boundary (65484.8 / 65504.5 / 65536), Pixtral L29 (65813 / 330k), 2.5M
+  struct Case {
+    uint32_t n, cols, xts, rows;
+  } cases[] = {{19, 2000, 2176, 64}, {19, 6144, 6144, 64}, {13, 8192, 8192, 64}};
+  for (const auto& cs : cases) {
+    const uint32_t n = cs.n, cols = cs.cols, xts = cs.xts, rows = cs.rows, npad = whole(n, 16);
+    std::vector<float> gv((size_t) n * cols), uv((size_t) n * cols), h0((size_t) n * rows), b(rows);
+    for (auto& v : gv) v = noise(4.0f);
+    for (auto& v : uv) v = noise(4.0f);
+    for (auto& v : h0) v = noise(5.0f);
+    for (auto& v : b) v = noise(0.5f);
+    // Inject exact F16 subnormal/halfway-tie values on row 0 (catches AMDGPU v_fma_mixlo_f16 fusion vs v_cvt_f16_f32)
+    for (uint32_t k = 0; k < 256 && k < cols; k++) {
+      gv[k] = 64.0f;  // silu(64.0f) == 64.0f exact
+      uv[k] = std::ldexp((float) (2u * k + 1u), -31) * ((k & 1u) ? -1.0f : 1.0f);  // (2k+1) * 2^-25
+    }
+    // Inject boundary & overflowing spikes on rows 5..11 (rows 0..4 and >=12 stay in f16 range)
+    auto set_spike = [&](uint32_t t, uint32_t c, float g, float u) {
+      if (t < n && c < cols) gv[(size_t) t * cols + c] = g, uv[(size_t) t * cols + c] = u;
+    };
+    set_spike(5, 17, 255.9f, 255.9f);     // ~65484.8 <= 65504 -> scale 1
+    set_spike(6, 33, 256.0f, 256.0f);     // 65536.0 > 65504  -> scale 4
+    set_spike(7, 51, 65504.5f, 1.0f);     // 65504.5 > 65504  -> scale 2 (e=142)
+    set_spike(8, 123, 195.44f, 336.75f);  // 65813.23 (Pixtral L29 ch=5135) -> scale 4
+    set_spike(9, 513, 952.4f, 346.4f);    // ~329911 (Pixtral theoretical max) -> scale 16
+    set_spike(10, 777, 2000.0f, 1250.0f); // 2.5e6 -> scale 128
+    set_spike(11, 999, 500.0f, -400.0f);  // -200000 -> scale 8
+
+    auto w = bf16_weights(rows, xts, 0.05f);
+    float *dg = dev(gv), *du = dev(uv), *db = dev(b);
+    uint16_t* dw = dev(w);
+    const size_t xbytes = (size_t) npad * xts * 2;
+    _Float16 *xhi = (_Float16*) zeros(xbytes), *xlo = (_Float16*) zeros(xbytes);
+    float* dscale = (float*) zeros((size_t) n * 4);
+    int32_t* ovf = (int32_t*) zeros(4);
+
+    // 1. Unscaled (row_scale == nullptr) MUST still refuse overflowing batch
+    CHECK(vit_swiglu(dg, du, n, cols, xhi, xlo, xts, nullptr, ovf, nullptr));
+    CHECK(host(ovf, 1)[0] != 0);
+
+    // 2. Unscaled on pure in-range prefix (n=5) vs scaled (n=5) MUST be 0-ULP bit-exact
+    const size_t xbytes5 = (size_t) whole(5, 16) * xts * 2;
+    _Float16 *u_hi = (_Float16*) zeros(xbytes5), *u_lo = (_Float16*) zeros(xbytes5);
+    _Float16 *s_hi = (_Float16*) zeros(xbytes5), *s_lo = (_Float16*) zeros(xbytes5);
+    (void) hipMemset(ovf, 0, 4);
+    CHECK(vit_swiglu(dg, du, 5, cols, u_hi, u_lo, xts, nullptr, ovf, nullptr));
+    CHECK(host(ovf, 1)[0] == 0);
+    CHECK(vit_swiglu(dg, du, 5, cols, s_hi, s_lo, xts, dscale, ovf, nullptr));
+    CHECK(host(ovf, 1)[0] == 0);
+    auto uh = host(u_hi, xbytes5 / 2), ul = host(u_lo, xbytes5 / 2);
+    auto sh = host(s_hi, xbytes5 / 2), sl = host(s_lo, xbytes5 / 2);
+    CHECK(std::memcmp(uh.data(), sh.data(), xbytes5) == 0 && std::memcmp(ul.data(), sl.data(), xbytes5) == 0);
+    auto sc5 = host(dscale, 5);
+    for (int t = 0; t < 5; t++) CHECK(sc5[t] == 1.0f);
+    (void) hipFree(u_hi), (void) hipFree(u_lo), (void) hipFree(s_hi), (void) hipFree(s_lo);
+
+    // 3. Scaled on full overflowing batch: zero overflow, exact pad zeros, exact power-of-2 scales, 0-ULP repeat
+    (void) hipMemset(ovf, 0, 4);
+    (void) hipMemset(xhi, 0x7b, xbytes), (void) hipMemset(xlo, 0x7b, xbytes);
+    CHECK(vit_swiglu(dg, du, n, cols, xhi, xlo, xts, dscale, ovf, nullptr));
+    CHECK(host(ovf, 1)[0] == 0);
+    auto h1_hi = host(xhi, (size_t) npad * xts), h1_lo = host(xlo, (size_t) npad * xts);
+    auto sc = host(dscale, n);
+    CHECK(sc[5] == 1.0f && sc[6] == 4.0f && sc[7] == 2.0f && sc[8] == 4.0f && sc[9] == 16.0f && sc[10] == 128.0f &&
+          sc[11] == 8.0f);
+    for (uint32_t t = 0; t < npad; t++)
+      for (uint32_t c = (t < n ? cols : 0); c < xts; c++) {
+        const uint64_t off = mm::x16_at(t, c, xts);
+        CHECK(h2f(h1_hi[off]) == 0.0f && h2f(h1_lo[off]) == 0.0f);
+      }
+
+    // 4. Fused vit_down_residual vs unfused mm_tokens_x16 + vit_residual (0-ULP bit-exact) and vs double reference
+    float *dh_fused = dev(h0), *dh_fused2 = dev(h0), *dh_unfused = dev(h0);
+    float *dy1 = (float*) zeros((size_t) n * rows * 4), *dy2 = (float*) zeros((size_t) n * rows * 4);
+    CHECK(vit_down_residual(dw, rows, xts, xhi, xlo, n, db, dscale, dh_fused, nullptr));
+    CHECK(vit_down_residual(dw, rows, xts, xhi, xlo, n, db, dscale, dh_fused2, nullptr));
+    CHECK(mm_tokens_x16(QTYPE_BF16, dw, rows, dy1, rows, nullptr, 0, nullptr, 0, xts, xhi, n, nullptr));
+    CHECK(mm_tokens_x16(QTYPE_BF16, dw, rows, dy2, rows, nullptr, 0, nullptr, 0, xts, xlo, n, nullptr));
+    CHECK(vit_residual(dh_unfused, dy1, dy2, db, dscale, n, rows, nullptr));
+    auto rf1 = host(dh_fused, (size_t) n * rows), rf2 = host(dh_fused2, (size_t) n * rows),
+         ru = host(dh_unfused, (size_t) n * rows);
+    CHECK(std::memcmp(rf1.data(), rf2.data(), rf1.size() * 4) == 0);
+    CHECK(std::memcmp(rf1.data(), ru.data(), rf1.size() * 4) == 0);
+
+    // Double-precision oracle over BF16 weights
+    double worst_rel = 0.0, worst_bwd = 0.0;
+    uint32_t wt = 0, wr = 0;
+    double wgot = 0.0, wref = 0.0;
+    for (uint32_t t = 0; t < n; t++) {
+      std::vector<double> sw(cols);
+      for (uint32_t c = 0; c < cols; c++) {
+        const double g = gv[(size_t) t * cols + c], u = uv[(size_t) t * cols + c];
+        sw[c] = (g / (1.0 + std::exp(-g))) * u;
+      }
+      for (uint32_t r = 0; r < rows; r++) {
+        double acc = 0.0, sum_sq = 0.0;
+        for (uint32_t c = 0; c < cols; c++) {
+          const uint32_t u32 = (uint32_t) w[(size_t) r * xts + c] << 16;
+          float wf = 0.0f;
+          std::memcpy(&wf, &u32, 4);
+          const double term = (double) wf * sw[c];
+          acc += term;
+          sum_sq += term * term;
+        }
+        const double ref = (double) h0[(size_t) t * rows + r] + acc + (double) b[r];
+        const double got = (double) rf1[(size_t) t * rows + r];
+        const double err = std::fabs(got - ref);
+        const double rel = err / (1.0 + std::fabs(ref));
+        const double bwd = err / (1.0 + std::fabs(ref) + std::sqrt(sum_sq));
+        if (rel > worst_rel) worst_rel = rel, wt = t, wr = r, wgot = got, wref = ref;
+        worst_bwd = std::fmax(worst_bwd, bwd);
+      }
+    }
+    if (!(worst_rel < 1e-4 && worst_bwd < 1e-5)) {
+      std::fprintf(stderr, "cols=%u xts=%u worst_rel=%.3e worst_bwd=%.3e at t=%u (sc=%.1f) r=%u got=%.9g ref=%.9g\n",
+                   cols, xts, worst_rel, worst_bwd, wt, sc[wt], wr, wgot, wref);
+    }
+    CHECK(worst_rel < 1e-4 && worst_bwd < 1e-5);
+
+    // 5. Adversarial non-finite values MUST STILL set *overflow with row_scale != nullptr
+    const float bad_pairs[4][2] = {{NAN, 1.0f}, {INFINITY, 1.0f}, {-INFINITY, 1.0f}, {1e20f, 1e20f}};
+    for (int bi = 0; bi < 4; bi++) {
+      std::vector<float> bg = gv, bu = uv;
+      bg[cols + 3] = bad_pairs[bi][0], bu[cols + 3] = bad_pairs[bi][1];
+      float *dbg = dev(bg), *dbu = dev(bu);
+      (void) hipMemset(ovf, 0, 4);
+      CHECK(vit_swiglu(dbg, dbu, n, cols, xhi, xlo, xts, dscale, ovf, nullptr));
+      CHECK(host(ovf, 1)[0] != 0);
+      (void) hipFree(dbg), (void) hipFree(dbu);
+    }
+    (void) hipFree(dg), (void) hipFree(du), (void) hipFree(db), (void) hipFree(dw), (void) hipFree(xhi),
+        (void) hipFree(xlo), (void) hipFree(dscale), (void) hipFree(ovf), (void) hipFree(dh_fused),
+        (void) hipFree(dh_fused2), (void) hipFree(dh_unfused), (void) hipFree(dy1), (void) hipFree(dy2);
+  }
+  std::printf("  swiglu scaled (2000->2176, 6144, 8192): 0-ULP in-range & fused==unfused, <1e-5 bwd to 2.5e6, NaN/Inf refused\n");
+}
+
+static void norm_nonfinite() {
+  // 1e20f^2 overflows F32 to +inf -> rsqrt(+inf) = 0 must set *overflow (never silently zero), for both rmsnorm & layernorm
+  const uint32_t n = 4, dim = 64;
+  std::vector<float> x(n * dim, 1.0f), w(dim, 1.0f), b(dim, 0.0f);
+  float *dw = dev(w), *db = dev(b), *dy = (float*) zeros(n * dim * 4);
+  _Float16* x16 = (_Float16*) zeros((size_t) whole(n, 16) * dim * 2);
+  int32_t* ovf = (int32_t*) zeros(4);
+  for (float badv : {1e20f, (float) NAN}) {
+    std::vector<float> bx = x;
+    bx[dim + 5] = badv;
+    float* dx = dev(bx);
+    (void) hipMemset(ovf, 0, 4);
+    CHECK(vit_rmsnorm(dx, n, dim, dw, 1e-5f, dy, nullptr, 1, ovf, nullptr));
+    CHECK(host(ovf, 1)[0] != 0);
+    (void) hipMemset(ovf, 0, 4);
+    CHECK(vit_rmsnorm(dx, n, dim, dw, 1e-5f, nullptr, x16, 1, ovf, nullptr));
+    CHECK(host(ovf, 1)[0] != 0);
+    (void) hipMemset(ovf, 0, 4);
+    CHECK(vit_layernorm(dx, n, dim, dw, db, 1e-5f, dy, nullptr, 1, ovf, nullptr));
+    CHECK(host(ovf, 1)[0] != 0);
+    (void) hipMemset(ovf, 0, 4);
+    CHECK(vit_layernorm(dx, n, dim, dw, db, 1e-5f, nullptr, x16, 1, ovf, nullptr));
+    CHECK(host(ovf, 1)[0] != 0);
+    (void) hipFree(dx);
+  }
+  (void) hipFree(dw), (void) hipFree(db), (void) hipFree(dy), (void) hipFree(x16), (void) hipFree(ovf);
+  std::printf("  norm non-finite (rmsnorm, layernorm): 1e20^2 overflow and NaN refused\n");
 }
 
 // the rotary and the tiles, then the attention on them, against double over the same f16 operands
@@ -381,6 +550,8 @@ int main() {
   bias_act();
   residual();
   fused_bf16();
+  swiglu_scaled();
+  norm_nonfinite();
   attention(64, 2, 72, 8);
   attention(100, 4, 72, 10);
   attention(336, 2, 72, 24);
@@ -390,7 +561,7 @@ int main() {
                       nullptr));
   CHECK(!vit_out_residual(nullptr, 64, 64, nullptr, 1, nullptr, nullptr, nullptr));
   CHECK(!vit_up_bias_act(nullptr, 64, 64, nullptr, 1, nullptr, VIT_GELU_TANH, nullptr, nullptr, 64, nullptr, nullptr));
-  CHECK(!vit_down_residual(nullptr, 64, 128, nullptr, nullptr, 1, nullptr, nullptr, nullptr));
+  CHECK(!vit_down_residual(nullptr, 64, 128, nullptr, nullptr, 1, nullptr, nullptr, nullptr, nullptr));
   std::printf("[test_vit_ops_gpu] ok\n");
   return 0;
 }

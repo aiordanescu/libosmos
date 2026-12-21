@@ -222,6 +222,7 @@ struct Ink2Forward
   uint32_t logit_rows, n_slots, n, x16_rows;
   void *st;
   void *wait_ev;
+  bool st_busy; /* true while async work on f->st (e.g., conv_slab memset or DFlash2 seed) may be in flight */
 };
 
 enum

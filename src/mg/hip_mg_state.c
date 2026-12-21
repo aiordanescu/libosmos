@@ -84,7 +84,7 @@ bool mg_seq_save_to(const MgSeq *s, StateSink sink, void *ctx, char err[OSMOS_ER
     return osmos_fail(err, "mg: cannot save broken sequence");
   MgStateHeader h = {MG_STATE_MAGIC, MG_STATE_VER, mg_identity(s->f), s->pos, 0};
   StatePart p[MG_MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, state_parts_of(s, s->pos, p), sink, ctx, s->f->st);
+  const char *why = state_parts_save(&h, sizeof h, p, state_parts_of(s, s->pos, p), sink, ctx, s->f->st, s->f->ledger);
   if (!why)
     ((MgForward *)s->f)->st_busy = false;
   return !why || osmos_fail(err, "%s", why);
@@ -123,7 +123,7 @@ bool mg_seq_load_from(MgSeq *s, uint64_t bytes, StateSource src, void *ctx, char
       return (void)mg_seq_reset(s, NULL), false;
   }
   const int m = state_parts_of(s, h.pos, p);
-  const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx, s->f->st);
+  const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx, s->f->st, s->f->ledger);
   if (why)
     return refuse(s, err, why);
   s->f->st_busy = false;

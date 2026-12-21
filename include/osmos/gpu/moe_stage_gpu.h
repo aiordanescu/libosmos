@@ -58,10 +58,11 @@ static inline uint64_t moe_read_slots(uint64_t n, uint32_t n_used, uint32_t n_ex
   return (raw + MM_TILE - 1u) / MM_TILE * MM_TILE;
 }
 
-/* acquire each run's 3 expert pointers into h_ex[0..rt->runs-1]: from h_tab when whole, else membrane visit/score/hold/wait;
-   split begin/finish variants allow starting cold NVMe reads before independent GPU work (e.g. M5 Shortcut MoE) */
-bool moe_experts_begin(Membrane *mem, bool whole, uint32_t ml, uint32_t E, const MoeRoute *rt, uint32_t picks,
-                       char err[OSMOS_ERR]);
+/* acquire each run's 3 expert pointers into h_ex[0..rt->runs-1]: from h_tab when whole or Tier 0 VRAM-resident,
+   else membrane visit/score/hold/wait; split begin/finish variants allow starting cold NVMe reads before
+   independent GPU work (e.g. M5 Shortcut MoE) */
+bool moe_experts_begin(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
+                       const MoeRoute *rt, uint32_t picks, char err[OSMOS_ERR]);
 bool moe_experts_finish(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
                         const MoeRoute *rt, const void *(*h_ex)[3], char err[OSMOS_ERR]);
 bool moe_experts_in_memory(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,

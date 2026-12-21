@@ -225,7 +225,7 @@ static bool shapes(const OsmosVision *v, const Mmproj *m, char *err)
   return true;
 }
 
-#define SCRATCH_BUFS 16
+#define SCRATCH_BUFS 17
 
 /* shared scratch plan: one shape for both exact byte accounting (osmos_vision_bytes) and GPU allocation (scratch) */
 static void scratch_plan(OsmosVision *v, GpuWant want[SCRATCH_BUFS], uint64_t *tables_out, uint64_t *pin_out)
@@ -255,6 +255,7 @@ static void scratch_plan(OsmosVision *v, GpuWant want[SCRATCH_BUFS], uint64_t *t
       {&v->q16, 2 * head},   {&v->k16, 2 * head},      {&v->vt16, head},
       {&v->x16, (uint64_t)whole((uint32_t)n, VIT_TILE) * x16_cols * 2},
       {&v->x16_lo, (uint64_t)whole((uint32_t)n, VIT_TILE) * v->ffp * 2},
+      {&v->row_scale, is_pixtral ? n * F : 0},
   };
   memcpy(want, w, sizeof w);
   const uint64_t in_pin = n * k * F + (is_pixtral ? 0 : n * 4 * 4 + n * 4 * F) + (is_muse ? n * 24u : 0);
@@ -478,19 +479,19 @@ static bool block_pixtral(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_
   RUN(vit_attn(v->q16, v->k16, v->vt16, n, n_pad, s->n_head, s->head_dim, scale, v->x16, v->overflow, v->stream),
       "attention");
   RUN(mm_tokens_x16(QTYPE_BF16, L->out_w, e, v->a, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_out");
-  RUN(vit_residual(v->h, v->a, NULL, NULL, n, e, v->stream), "residual");
+  RUN(vit_residual(v->h, v->a, NULL, NULL, NULL, n, e, v->stream), "residual");
 
   RUN(vit_rmsnorm(v->h, n, e, L->ln2_w, s->eps, NULL, v->x16, 1, v->overflow, v->stream), "ln2");
   float *g_ptr = v->t, *u_ptr = v->t + (uint64_t)n * ff;
   RUN(mm_tokens_x16(QTYPE_BF16, L->gate_w, ff, g_ptr, ff, L->up_w, ff, u_ptr, ff, e, v->x16, n, v->stream), "gate_up");
-  RUN(vit_swiglu(g_ptr, u_ptr, n, ff, v->x16, v->x16_lo, v->ffp, v->overflow, v->stream), "swiglu");
+  RUN(vit_swiglu(g_ptr, u_ptr, n, ff, v->x16, v->x16_lo, v->ffp, v->row_scale, v->overflow, v->stream), "swiglu");
   if (e % VIT_TILE == 0 && v->ffp >= 2048 && v->ffp % 128 == 0)
-    RUN(vit_down_residual(L->down_w, e, v->ffp, v->x16, v->x16_lo, n, NULL, v->h, v->stream), "down");
+    RUN(vit_down_residual(L->down_w, e, v->ffp, v->x16, v->x16_lo, n, NULL, v->row_scale, v->h, v->stream), "down");
   else
   {
     RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->a, e, NULL, 0, NULL, 0, v->ffp, v->x16, n, v->stream), "down");
     RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->t, e, NULL, 0, NULL, 0, v->ffp, v->x16_lo, n, v->stream), "down");
-    RUN(vit_residual(v->h, v->a, v->t, NULL, n, e, v->stream), "residual");
+    RUN(vit_residual(v->h, v->a, v->t, NULL, v->row_scale, n, e, v->stream), "residual");
   }
   return ok;
 }
@@ -513,7 +514,7 @@ static bool block(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_t gw, ch
   else
   {
     RUN(mm_tokens_x16(QTYPE_BF16, L->out_w, e, v->a, e, NULL, 0, NULL, 0, e, v->x16, n, v->stream), "attn_out");
-    RUN(vit_residual(v->h, v->a, NULL, L->out_b, n, e, v->stream), "residual");
+    RUN(vit_residual(v->h, v->a, NULL, L->out_b, NULL, n, e, v->stream), "residual");
   }
   /* up + bias + GELU fused into dual-part f16 (x16, x16_lo) when Short<kBF16> applies (zero intermediate v->t write;
      ln2 stages its tiled f16 into v->t which is strictly larger than whole(n,16)*e*2 for all n >= 4);
@@ -535,12 +536,12 @@ static bool block(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_t gw, ch
         "gelu");
   }
   if (e % VIT_TILE == 0 && v->ffp >= 2048 && v->ffp % 128 == 0)
-    RUN(vit_down_residual(L->down_w, e, v->ffp, v->x16, v->x16_lo, n, L->down_b, v->h, v->stream), "down");
+    RUN(vit_down_residual(L->down_w, e, v->ffp, v->x16, v->x16_lo, n, L->down_b, NULL, v->h, v->stream), "down");
   else
   {
     RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->a, e, NULL, 0, NULL, 0, v->ffp, v->x16, n, v->stream), "down");
     RUN(mm_tokens_x16(QTYPE_BF16, L->down_w, e, v->t, e, NULL, 0, NULL, 0, v->ffp, v->x16_lo, n, v->stream), "down");
-    RUN(vit_residual(v->h, v->a, v->t, L->down_b, n, e, v->stream), "residual");
+    RUN(vit_residual(v->h, v->a, v->t, L->down_b, NULL, n, e, v->stream), "residual");
   }
   return ok;
 }

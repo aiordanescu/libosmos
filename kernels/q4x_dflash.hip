@@ -173,16 +173,103 @@ __global__ __launch_bounds__(kThreads) void conv_add_rms_kernel(const float* __r
   const float r = 1.0f / sqrtf(block_sum<kThreads>(ss2, lds) / (float) dim + eps);
   const uint32_t out_row = SKIP_ANCHOR ? (ln * (block - 1u) + (t - 1u)) : row;
   float* xr = xn ? xn + (uint64_t) out_row * dim : nullptr;
+  if (w_next) {
 #pragma unroll
-  for (uint32_t j = 0; j < REGS; j++) {
-    const uint32_t c = threadIdx.x + j * kThreads;
+    for (uint32_t j = 0; j < REGS; j++) {
+      const uint32_t c = threadIdx.x + j * kThreads;
+      if (c < dim) {
+        const float ov = (hv[j] * r) * w_next[c];
+        if (xr) xr[c] = ov;
+        if constexpr (X16) x16_side_rc(side, out_row, c, ov);
+      }
+    }
+  }
+}
+
+#if defined(__CUDACC__)
+// CUDA 1024-thread (4x256 parallel-load, zero-spill, 0-ULP bit-exact to 256-thread block_sum) wide conv+add+RMSNorm.
+template <bool X16, bool SKIP_ANCHOR>
+__global__ __launch_bounds__(1024, 1) void conv_add_rms_wide_cuda_kernel(
+    const float* __restrict__ x, uint32_t total, uint32_t out_rows, uint32_t block, uint32_t dim, uint32_t group,
+    const float* __restrict__ base, const float* __restrict__ dyn, uint32_t dyn_stride, float* __restrict__ h,
+    const float* __restrict__ w_next, float eps, float* __restrict__ xn, Q4xX16 side) {
+  constexpr uint32_t kPerT = (kConvRmsWide + 3u) / 4u;
+  const uint32_t tid = threadIdx.x, sub_g = tid >> 8, lt = tid & 255u;
+  if constexpr (X16) {
+    if (blockIdx.x >= total) {
+      const uint32_t pad_row = out_rows + (blockIdx.x - total);
+      for (uint32_t c = tid; c < dim; c += 1024u) x16_side_rc(side, pad_row, c, 0.0f);
+      return;
+    }
+  }
+  __shared__ float sh_sq[kConvRmsWide][256];
+  __shared__ float lds[256];
+  __shared__ float sh_r;
+  const uint32_t row = blockIdx.x;
+  const uint32_t ln = row / block, t = row % block;
+  const uint32_t groups = dim / group;
+  const float* a0 = x + (uint64_t) row * dim;
+  const float* a1 = t > 0u ? x + (uint64_t) (row - 1u) * dim : nullptr;
+  const float* drow = dyn + (uint64_t) row * dyn_stride;
+  float* hr = h + (uint64_t) row * dim;
+  float hv[kPerT], wn_r[kPerT];
+  const uint32_t nb_blk = (dim + kThreads - 1u) / kThreads;
+#pragma unroll
+  for (uint32_t k = 0; k < kPerT; k++) {
+    const uint32_t j = sub_g + k * 4u;
+    const uint32_t c = lt + j * kThreads;
     if (c < dim) {
-      const float ov = (hv[j] * r) * w_next[c];
+      const float v0 = a0[c];
+      const float v1 = a1 ? a1[c] : 0.0f;
+      const uint32_t grp = c / group;
+      float z = 0.0f;
+      z = z + base[c] * v0;
+      z = z + drow[grp] * v0;
+      z = z + base[(uint64_t) dim + c] * v1;
+      z = z + drow[(uint64_t) groups + grp] * v1;
+      const float nv = hr[c] + z;
+      hv[k] = nv;
+      hr[c] = nv;
+      wn_r[k] = w_next ? w_next[c] : 0.0f;
+      sh_sq[j][lt] = nv * nv;
+    }
+  }
+  if (!w_next) return;
+  if constexpr (SKIP_ANCHOR) {
+    if (t == 0u) return;
+  }
+  __syncthreads();
+  if (tid < 256u) {
+    float ss2 = 0.0f;
+    for (uint32_t j = 0; j < nb_blk; j++) {
+      if (tid + j * kThreads < dim) ss2 += sh_sq[j][tid];
+    }
+    lds[tid] = ss2;
+  }
+  __syncthreads();
+  if (tid < 32u) {
+    float u = ((lds[tid] + lds[tid + 128u]) + (lds[tid + 64u] + lds[tid + 192u])) +
+              ((lds[tid + 32u] + lds[tid + 160u]) + (lds[tid + 96u] + lds[tid + 224u]));
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) u += __shfl_down(u, s, 32);
+    if (tid == 0u) sh_r = 1.0f / sqrtf(u / (float) dim + eps);
+  }
+  __syncthreads();
+  const float r = sh_r;
+  const uint32_t out_row = SKIP_ANCHOR ? (ln * (block - 1u) + (t - 1u)) : row;
+  float* xr = xn ? xn + (uint64_t) out_row * dim : nullptr;
+#pragma unroll
+  for (uint32_t k = 0; k < kPerT; k++) {
+    const uint32_t j = sub_g + k * 4u;
+    const uint32_t c = lt + j * kThreads;
+    if (c < dim) {
+      const float ov = (hv[k] * r) * wn_r[k];
       if (xr) xr[c] = ov;
       if constexpr (X16) x16_side_rc(side, out_row, c, ov);
     }
   }
 }
+#endif
 
 __global__ __launch_bounds__(kThreads) void ring_kernel(float* ring, uint32_t ring_rows, const float* x, uint32_t n,
                                                         uint32_t row, int32_t pos0) {
@@ -668,9 +755,10 @@ __global__ __launch_bounds__(32) void topk_merge_kernel(const TopkRowScratch* sc
 // 1 wave (32 threads) per lane: cooperatively precomputes ph[r] = q8(pred[prev][r]) * hp[j][r] into LDS in 256-float
 // chunks (16x fewer pred/hp reads; exact left-associative (pred * hp) * succ -> 0-ULP), hoists succ Q8_0 block scale,
 // and picks the winning candidate across the wave via shuffles (1 launch for all lanes)
-constexpr uint32_t kSelWave = 32;
 constexpr uint32_t kSelStage = 256;  // 8 Q8_0 blocks = 1 KB LDS
 
+#if !defined(__CUDACC__)
+constexpr uint32_t kSelWave = 32;
 template <bool BF16>
 __global__ __launch_bounds__(kSelWave) void select_lanes_kernel(
     const float* __restrict__ val, const int32_t* __restrict__ idx, uint32_t rows, uint32_t k,
@@ -746,6 +834,121 @@ __global__ __launch_bounds__(kSelWave) void select_lanes_kernel(
     prev = pick;
   }
 }
+#else
+// CUDA 16-warp (512-thread) coalesced candidate selector: 1 warp per candidate (k <= 16) bursts 512-byte coalesced
+// succ[cand] chunks into SMEM in parallel while threads 0..255 build ph[0..255], then lane 0 of each warp accumulates
+// in exact ascending i = 0..rank-1 order (0-ULP bit-exact to select_lanes_kernel, ~10x faster on BF16 rank=256).
+template <bool BF16>
+__global__ __launch_bounds__(512) void select_lanes_cuda_kernel(
+    const float* __restrict__ val, const int32_t* __restrict__ idx, uint32_t rows, uint32_t k,
+    const float* __restrict__ hp, uint32_t rank, const uint8_t* __restrict__ pred, const uint8_t* __restrict__ succ,
+    uint32_t vocab, const int32_t* __restrict__ anchors, int32_t anchor0, float post_softcap,
+    int32_t* __restrict__ path) {
+  __shared__ float ph[kSelStage];
+  __shared__ uint16_t sh_bf16[Q4X_DF_TOPK][BF16 ? kSelStage : 1];
+  __shared__ int8_t sh_q8[Q4X_DF_TOPK][BF16 ? 1 : kSelStage];
+  __shared__ float sh_q8s[Q4X_DF_TOPK][BF16 ? 1 : (kSelStage / Q4X_KV_BLOCK)];
+  __shared__ float sh_sc[Q4X_DF_TOPK];
+  __shared__ int32_t sh_bc[Q4X_DF_TOPK];
+  __shared__ int32_t sh_pick;
+
+  const uint32_t ln = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+  const uint64_t rb = BF16 ? (uint64_t) rank * 2u : (uint64_t) (rank / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
+  const uint64_t row_off = (uint64_t) ln * rows;
+  const float* lval = val + row_off * k;
+  const int32_t* lidx = idx + row_off * k;
+  const float* lhp = hp + row_off * rank;
+  int32_t* lpath = path + row_off;
+  int32_t prev = anchors ? anchors[ln] : anchor0;
+
+  for (uint32_t j = 0; j < rows; j++) {
+    const bool prev_ok = prev >= 0 && (uint32_t) prev < vocab;
+    const int32_t cand = warp < k ? lidx[(uint64_t) j * k + warp] : -1;
+    const bool cand_ok = prev_ok && warp < k && cand >= 0 && (uint32_t) cand < vocab;
+    const uint8_t* p_row = prev_ok ? pred + (uint64_t) (uint32_t) prev * rb : nullptr;
+    const uint8_t* s_row = cand_ok ? succ + (uint64_t) (uint32_t) cand * rb : nullptr;
+    const float* hp_j = lhp + (uint64_t) j * rank;
+    float s = 0.0f;
+    if (prev_ok) {
+      for (uint32_t r0 = 0; r0 < rank; r0 += kSelStage) {
+        const uint32_t chunk = rank - r0 < kSelStage ? rank - r0 : kSelStage;
+        const uint32_t nblk = chunk / Q4X_KV_BLOCK;
+        if (tid < chunk) {
+          if constexpr (BF16) {
+            const float pv = __uint_as_float((uint32_t) ((const uint16_t*) p_row)[r0 + tid] << 16);
+            ph[tid] = pv * hp_j[r0 + tid];
+          } else {
+            const uint32_t b = tid / Q4X_KV_BLOCK, bi = tid & (Q4X_KV_BLOCK - 1u);
+            const uint8_t* pb = p_row + (uint64_t) (r0 / Q4X_KV_BLOCK + b) * Q4X_KV_BLOCK_BYTES;
+            const float ps = __half2float(*(const __half*) pb);
+            ph[tid] = (ps * (float) (int8_t) pb[2u + bi]) * hp_j[r0 + tid];
+          }
+        }
+        if (cand_ok) {
+          if constexpr (BF16) {
+            const uint16_t* sp = (const uint16_t*) s_row + r0;
+            if (chunk == kSelStage && (((uintptr_t) sp) & 15u) == 0u) {
+              ((uint4*) sh_bf16[warp])[lane] = ((const uint4*) sp)[lane];
+            } else {
+              for (uint32_t off = lane; off < chunk; off += 32u) sh_bf16[warp][off] = sp[off];
+            }
+          } else {
+            for (uint32_t b = 0; b < nblk; b++) {
+              const uint8_t* sb = s_row + (uint64_t) (r0 / Q4X_KV_BLOCK + b) * Q4X_KV_BLOCK_BYTES;
+              if (lane == 0u) sh_q8s[warp][b] = __half2float(*(const __half*) sb);
+              sh_q8[warp][b * Q4X_KV_BLOCK + lane] = (int8_t) sb[2u + lane];
+            }
+          }
+        }
+        __syncthreads();
+        if (cand_ok && lane == 0u) {
+          if constexpr (BF16) {
+            for (uint32_t i = 0; i < chunk; i++)
+              s = s + ph[i] * __uint_as_float((uint32_t) sh_bf16[warp][i] << 16);
+          } else {
+            for (uint32_t b = 0; b < nblk; b++) {
+              const float ss = sh_q8s[warp][b];
+              const uint32_t off = b * Q4X_KV_BLOCK;
+#pragma unroll 8
+              for (uint32_t i = 0; i < Q4X_KV_BLOCK; i++)
+                s = s + ph[off + i] * (ss * (float) sh_q8[warp][off + i]);
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
+    if (lane == 0u && warp < Q4X_DF_TOPK) {
+      float sc = -INFINITY;
+      int32_t bc = INT32_MAX;
+      if (cand_ok) {
+        float v = lval[(uint64_t) j * k + warp] + s;
+        if (post_softcap > 0.0f) v = post_softcap * tanhf(v / post_softcap);
+        if (!isnan(v)) sc = v, bc = (int32_t) warp;
+      }
+      sh_sc[warp] = sc;
+      sh_bc[warp] = bc;
+    }
+    __syncthreads();
+    if (warp == 0u) {
+      float sc = lane < k ? sh_sc[lane] : -INFINITY;
+      int32_t best_c = lane < k ? sh_bc[lane] : INT32_MAX;
+      for (int o = 16; o > 0; o >>= 1) {
+        const float os = __shfl_xor(sc, o, 32);
+        const int32_t oc = __shfl_xor(best_c, o, 32);
+        if (oc != INT32_MAX && (best_c == INT32_MAX || os > sc || (os == sc && oc < best_c))) sc = os, best_c = oc;
+      }
+      if (lane == 0u) {
+        const int32_t pick = best_c != INT32_MAX ? lidx[(uint64_t) j * k + (uint32_t) best_c] : -1;
+        lpath[j] = pick;
+        sh_pick = pick;
+      }
+    }
+    __syncthreads();
+    prev = sh_pick;
+  }
+}
+#endif
 
 template <bool X16, bool SKIP_ANCHOR>
 bool launch_conv_add_rms(uint32_t blocks, bool narrow, const float* x, uint32_t total, uint32_t out_rows,
@@ -755,9 +958,15 @@ bool launch_conv_add_rms(uint32_t blocks, bool narrow, const float* x, uint32_t 
   if (narrow)
     conv_add_rms_kernel<X16, SKIP_ANCHOR, kConvRmsNarrow><<<blocks, kThreads, 0, s>>>(
         x, total, out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-  else
+  else {
+#if defined(__CUDACC__)
+    conv_add_rms_wide_cuda_kernel<X16, SKIP_ANCHOR><<<blocks, 1024, 0, s>>>(
+        x, total, out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+#else
     conv_add_rms_kernel<X16, SKIP_ANCHOR, kConvRmsWide><<<blocks, kThreads, 0, s>>>(
         x, total, out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
+#endif
+  }
   return ok();
 }
 
@@ -1015,9 +1224,15 @@ extern "C" bool q4x_df_select(const float* val, const int32_t* idx, uint32_t row
       rank % Q4X_KV_BLOCK || !vocab || anchor < 0 || (uint32_t) anchor >= vocab || !std::isfinite(post_softcap) ||
       !(post_softcap >= 0.0f))
     return false;
+#if defined(__CUDACC__)
+  select_lanes_cuda_kernel<false><<<1, 512, 0, st(stream)>>>(val, idx, rows, k, hp, rank, (const uint8_t*) pred,
+                                                             (const uint8_t*) succ, vocab, nullptr, anchor,
+                                                             post_softcap, path);
+#else
   select_lanes_kernel<false><<<1, kSelWave, 0, st(stream)>>>(val, idx, rows, k, hp, rank, (const uint8_t*) pred,
                                                              (const uint8_t*) succ, vocab, nullptr, anchor,
                                                              post_softcap, path);
+#endif
   return ok();
 }
 
@@ -1029,6 +1244,18 @@ extern "C" bool q4x_df_select_lanes_typed(const float* val, const int32_t* idx, 
       k > Q4X_DF_TOPK || !rank || rank % Q4X_KV_BLOCK || !vocab || !std::isfinite(post_softcap) ||
       !(post_softcap >= 0.0f))
     return false;
+#if defined(__CUDACC__)
+  if (cb_type == QTYPE_Q8_0)
+    select_lanes_cuda_kernel<false><<<lanes, 512, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
+                                                                   (const uint8_t*) pred, (const uint8_t*) succ, vocab,
+                                                                   anchors, -1, post_softcap, path);
+  else if (cb_type == QTYPE_BF16)
+    select_lanes_cuda_kernel<true><<<lanes, 512, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
+                                                                  (const uint8_t*) pred, (const uint8_t*) succ, vocab,
+                                                                  anchors, -1, post_softcap, path);
+  else
+    return false;
+#else
   if (cb_type == QTYPE_Q8_0)
     select_lanes_kernel<false><<<lanes, kSelWave, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
                                                                    (const uint8_t*) pred, (const uint8_t*) succ, vocab,
@@ -1039,6 +1266,7 @@ extern "C" bool q4x_df_select_lanes_typed(const float* val, const int32_t* idx, 
                                                                   anchors, -1, post_softcap, path);
   else
     return false;
+#endif
   return ok();
 }
 

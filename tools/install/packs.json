@@ -1,856 +1,1700 @@
 {
   "version": 1,
-  "rig": {"repo": "mrsirg97-rgb/rig", "version": "v3.5.0",
-          "install_sha256": "a64eea6c64ca7705a7b852e63805e4e57babbe36cbb64a71a7c9c25acf03ca4b"},
+  "rig": {
+    "repo": "mrsirg97-rgb/rig",
+    "version": "v3.5.0",
+    "install_sha256": "a64eea6c64ca7705a7b852e63805e4e57babbe36cbb64a71a7c9c25acf03ca4b"
+  },
   "files": {
-    "ud-iq1_m-1": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                   "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf", "bytes": 5780868,
-                   "sha256": "5197c309479c7be06e3612dc696d7f18e13e5942cfe52e70c3c586b7e585a5ac"},
-    "ud-iq1_m-2": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                   "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00002-of-00005.gguf", "bytes": 49707332128,
-                   "sha256": "fbfb546557a33f41332ffbed7f15fbed249b9f7796975d9db571c8cf3870f335"},
-    "ud-iq1_m-3": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                   "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00003-of-00005.gguf", "bytes": 49292777280,
-                   "sha256": "394b7a06e04d4b1b96b6028ec3d4dec49e4716900c26a493e8c2aa38a357ea1a"},
-    "ud-iq1_m-4": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                   "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00004-of-00005.gguf", "bytes": 40803165856,
-                   "sha256": "323a7f59a2938879eaac82b37c443c85151e518071ad44c79b1e4580c91d0ed7"},
-    "evo-a-delta": {"repo": "mrsirg97-rgb/osmos-evo-1017", "revision": "b7393f97a7ca7c2ea4b835b39f0d8e21127f5ff9",
-                    "path": "evo-A/DeepSeek-V4.1-Flash-1017-osmos-evo-A-delta.gguf", "bytes": 33664472480,
-                    "sha256": "4b0ae2aa7c7e47ce8d3bf377d20d1f170a3c52b384fa6d6a0dc24264245e3990"},
-    "evo-a-1": {"derive": {"with": "gguf_assemble", "base": ["ud-iq1_m-1", "ud-iq1_m-2", "ud-iq1_m-3", "ud-iq1_m-4"],
-                             "delta": "evo-a-delta", "shard": 1},
-                  "path": "DeepSeek-V4.1-Flash-1017-osmos-evo-A-00001-of-00005.gguf", "bytes": 5781120,
-                  "sha256": "bd9c39b115bc1e5d38a2a1c8ff7d6e48c91b33f3fa108283eaa7c58404bd508f"},
-    "evo-a-2": {"derive": {"with": "gguf_assemble", "base": ["ud-iq1_m-1", "ud-iq1_m-2", "ud-iq1_m-3", "ud-iq1_m-4"],
-                             "delta": "evo-a-delta", "shard": 2},
-                  "path": "DeepSeek-V4.1-Flash-1017-osmos-evo-A-00002-of-00005.gguf", "bytes": 49333744160,
-                  "sha256": "ab76ef27549279c27d8f721a0f503f72a201c096c1e5d2d2409c983a8047dec2"},
-    "evo-a-3": {"derive": {"with": "gguf_assemble", "base": ["ud-iq1_m-1", "ud-iq1_m-2", "ud-iq1_m-3", "ud-iq1_m-4"],
-                             "delta": "evo-a-delta", "shard": 3},
-                  "path": "DeepSeek-V4.1-Flash-1017-osmos-evo-A-00003-of-00005.gguf", "bytes": 49428264768,
-                  "sha256": "400cb264b3c2551878932ab5e33b32c1ff836bbbf7043cc5121f62b39f52b28b"},
-    "evo-a-4": {"derive": {"with": "gguf_assemble", "base": ["ud-iq1_m-1", "ud-iq1_m-2", "ud-iq1_m-3", "ud-iq1_m-4"],
-                             "delta": "evo-a-delta", "shard": 4},
-                  "path": "DeepSeek-V4.1-Flash-1017-osmos-evo-A-00004-of-00005.gguf", "bytes": 42404521612,
-                  "sha256": "859252b3908844a1270d4a4116e9ed10100d6f57075ac1f74875a82b1edfd7c4"},
-    "evo-a2-patch": {"repo": "mrsirg97-rgb/osmos-evo-1017", "revision": "b5cd0b98558b5744fdea0e2d240bd710cceafe33",
-                     "path": "evo-A2/DeepSeek-V4.1-Flash-1017-osmos-evo-A2-patch.gguf", "bytes": 23357055232,
-                     "sha256": "bfc4dc583f99ee9327d39f72fe6e4072ca874a0fecb0bec0908cb4d5be50866f"},
-    "evo-a2-1": {"derive": {"with": "gguf_assemble", "base": ["evo-a-1", "evo-a-2", "evo-a-3", "evo-a-4"],
-                             "delta": "evo-a2-patch", "shard": 1},
-                   "path": "DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00001-of-00005.gguf", "bytes": 5781120,
-                   "sha256": "bd9c39b115bc1e5d38a2a1c8ff7d6e48c91b33f3fa108283eaa7c58404bd508f"},
-    "evo-a2-2": {"derive": {"with": "gguf_assemble", "base": ["evo-a-1", "evo-a-2", "evo-a-3", "evo-a-4"],
-                             "delta": "evo-a2-patch", "shard": 2},
-                   "path": "DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00002-of-00005.gguf", "bytes": 52731179552,
-                   "sha256": "119694e9589a7febaafc76dece271ac12b0751b9ea62570164d9fc8a4597ec41"},
-    "evo-a2-3": {"derive": {"with": "gguf_assemble", "base": ["evo-a-1", "evo-a-2", "evo-a-3", "evo-a-4"],
-                             "delta": "evo-a2-patch", "shard": 3},
-                   "path": "DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00003-of-00005.gguf", "bytes": 51693221696,
-                   "sha256": "a0400f0c856193535ac8a7d7dcad4adbda4d17c1385a2269b660af2e82a5ffe5"},
-    "evo-a2-4": {"derive": {"with": "gguf_assemble", "base": ["evo-a-1", "evo-a-2", "evo-a-3", "evo-a-4"],
-                             "delta": "evo-a2-patch", "shard": 4},
-                   "path": "DeepSeek-V4.1-Flash-1017-osmos-evo-A2-00004-of-00005.gguf", "bytes": 42404521612,
-                   "sha256": "859252b3908844a1270d4a4116e9ed10100d6f57075ac1f74875a82b1edfd7c4"},
-    "ud-iq1_s-1": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                   "path": "UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00001-of-00005.gguf", "bytes": 5780868,
-                   "sha256": "5197c309479c7be06e3612dc696d7f18e13e5942cfe52e70c3c586b7e585a5ac"},
-    "ud-iq1_s-2": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                   "path": "UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00002-of-00005.gguf", "bytes": 49120285248,
-                   "sha256": "e83af39db628614d252d49a316af8cd5911d78ab96a9e7a5997b392ece26eaf7"},
-    "ud-iq1_s-3": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                   "path": "UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00003-of-00005.gguf", "bytes": 48899707008,
-                   "sha256": "6caa1da6302b532374d55da6510fc92a9031a0ee1bd2bb5bf7defca2477f3d98"},
-    "ud-iq1_s-4": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                   "path": "UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-00004-of-00005.gguf", "bytes": 24358544704,
-                   "sha256": "71c6c54dd1f20008e2130188cc655742d3738a365de4571d21a56de503b206b7"},
-    "ud-iq2_xxs-1": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                     "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf", "bytes": 5780923,
-                     "sha256": "22ad51c224e499883c1a753ad35719af44c296bbc8bcb9c931de6bdf950fa3aa"},
-    "ud-iq2_xxs-2": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                     "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00002-of-00006.gguf", "bytes": 49955895008,
-                     "sha256": "6880d0483490504a530b72686d79c92daa46e58ca5b71763bbfa3778d8a6131a"},
-    "ud-iq2_xxs-3": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                     "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00003-of-00006.gguf", "bytes": 49950675200,
-                     "sha256": "04b3ec7947255efaf789da77557da9180e93128948644828798d07b8a6e7a60a"},
-    "ud-iq2_xxs-4": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                     "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00004-of-00006.gguf", "bytes": 48971469632,
-                     "sha256": "318762f39cd7ebf03e3d7b30feaf938fab0464a9c2d6c0e0e99fc030bbfcd820"},
-    "ud-iq2_xxs-5": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                     "path": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00005-of-00006.gguf", "bytes": 16419622240,
-                     "sha256": "34fa48fbe2237b1b71a4f18a04bbe10946f6b1c76b7bbff21c76da630da677b6"},
-    "engram-mxfp8": {"repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF", "revision": "2688c0c3c2c3b052ec4f6d10a8417b0ef7ee4eba",
-                     "path": "engram/DeepSeek-V4.1-Flash-1017-engram-MXFP8.gguf_file", "bytes": 202758032592,
-                     "sha256": "475af55625456ed4e9dc64d44716adbd5a46bdfb0522a5c357164d322136125b",
-                     "stamp": [1, 1]},
-    "gsq-coder-1": {"repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF", "revision": "54229d38d588a66d1c6cff08af7b281b9326c656",
-                    "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf", "bytes": 5780704,
-                    "sha256": "108e63d27240da2d99846250727a7b282e05a7fdf2448435e81904b9a98d8a4a"},
-    "gsq-coder-2": {"repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF", "revision": "54229d38d588a66d1c6cff08af7b281b9326c656",
-                    "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00002-of-00006.gguf", "bytes": 19776064960,
-                    "sha256": "75079999eb3a492ad695f3466fd6a068a1cf1920980eac1c7f51406363fadf7a"},
-    "gsq-coder-3": {"repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF", "revision": "54229d38d588a66d1c6cff08af7b281b9326c656",
-                    "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00003-of-00006.gguf", "bytes": 19939989696,
-                    "sha256": "ea964e525922f36d3b984299c1a5bb8d896f50b9c2942364cd221c37863331f2"},
-    "gsq-coder-4": {"repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF", "revision": "54229d38d588a66d1c6cff08af7b281b9326c656",
-                    "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00004-of-00006.gguf", "bytes": 19682533472,
-                    "sha256": "2d95806d186597cb0ea32635c92f0b66a9a6afae1a399ff74b13aebaa4ac7a52"},
-    "gsq-coder-5": {"repo": "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF", "revision": "54229d38d588a66d1c6cff08af7b281b9326c656",
-                    "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00005-of-00006.gguf", "bytes": 12719198624,
-                    "sha256": "3665b48c3bd46330780caf286ee40a087ac11499e5b7df8c943b098d10f426d4"},
-    "gsq-coder-unc-1": {"repo": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF", "revision": "cfe5da6df1b4e22baf864e33f5132a6202c821e3",
-                    "path": "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf", "bytes": 5780704,
-                    "sha256": "108e63d27240da2d99846250727a7b282e05a7fdf2448435e81904b9a98d8a4a"},
-    "gsq-coder-unc-2": {"repo": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF", "revision": "cfe5da6df1b4e22baf864e33f5132a6202c821e3",
-                    "path": "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00002-of-00006.gguf", "bytes": 19776064960,
-                    "sha256": "a503855d07b92bb9cf87583791788019cc5dcf57e46c9f80b99ae597b69fc880"},
-    "gsq-coder-unc-3": {"repo": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF", "revision": "cfe5da6df1b4e22baf864e33f5132a6202c821e3",
-                    "path": "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00003-of-00006.gguf", "bytes": 19939989696,
-                    "sha256": "a402c6d3ff9ebe5213cef3e59c6e7bb95f00f749d07f5491276acc35d01bf0db"},
-    "gsq-coder-unc-4": {"repo": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF", "revision": "cfe5da6df1b4e22baf864e33f5132a6202c821e3",
-                    "path": "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00004-of-00006.gguf", "bytes": 19682533472,
-                    "sha256": "ca5e46dada8e6dd915532ddb0b5dd779d7cc59402ef8cb08fc0030671c559f43"},
-    "gsq-coder-unc-5": {"repo": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF", "revision": "cfe5da6df1b4e22baf864e33f5132a6202c821e3",
-                    "path": "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00005-of-00006.gguf", "bytes": 12719198624,
-                    "sha256": "f375be5b2b08d0f4cacbc09462b97f98e674c5a91e7104815d3b4b9139204f74"},
-    "abl-ud-iq1_m": {"repo": "huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF",
-                     "revision": "c59352db18acc847d9db6763df992d41b1d7d419",
-                     "path": "unsloth/patch-UD-IQ1_M/DeepSeek-V4.1-Flash-1017-UD-IQ1_M-patch.gguf", "bytes": 619316672,
-                     "sha256": "60a53b05c99cf71d9ec8dfd768f6735bf08c87692339bbb8feb83d6b85453f05"},
-    "abl-ud-iq1_s": {"repo": "huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF",
-                     "revision": "c59352db18acc847d9db6763df992d41b1d7d419",
-                     "path": "unsloth/patch-UD-IQ1_S/DeepSeek-V4.1-Flash-1017-UD-IQ1_S-patch.gguf", "bytes": 608175552,
-                     "sha256": "a24cb8eb5def5362a4baec2b411b2889dd38afdc633ac96e0496fb703f475021"},
-    "abl-ud-iq2_xxs": {"repo": "huihui-ai/Huihui-DeepSeek-V4.1-Flash-1017-abliterated-GGUF",
-                       "revision": "c59352db18acc847d9db6763df992d41b1d7d419",
-                       "path": "unsloth/patch-UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-patch.gguf", "bytes": 781845952,
-                       "sha256": "29d611267c5adb7291d2667a07636e66811cd9a08a50aac2533dc041d267b009"},
-    "drafter-bin": {"repo": "mrsirg97-rgb/osmos-evo-1017", "revision": "3c6b0aeb256c8625f418972ec23288877acc2556", "path": "dspark-iq2xs/dspark.bin",
-                    "bytes": 4676398848, "sha256": "43e5c4d54cd496ec63f5e77a52c645c761e48e82c5bb904aa3bbe03d00254d1a"},
-    "drafter-json": {"repo": "mrsirg97-rgb/osmos-evo-1017", "revision": "3c6b0aeb256c8625f418972ec23288877acc2556", "path": "dspark-iq2xs/dspark.json",
-                     "bytes": 98163, "sha256": "b4771d1481256c1b233b44816fd575675fafa3e7c274b1c60971afe5842b30e0"},
-    "picks-ud-iq1_m": {"repo": "mrsirg97-rgb/osmos-evo-1017", "revision": "3c6b0aeb256c8625f418972ec23288877acc2556", "path": "picks/UD-IQ1_M/osmos-picks.bin",
-                       "bytes": 122880, "sha256": "643856837683ad6356988e0b91062832a1ac387c1456cdb3d509c56d1d52cb66"},
-    "picks-ud-iq1_s": {"repo": "mrsirg97-rgb/osmos-evo-1017", "revision": "3c6b0aeb256c8625f418972ec23288877acc2556", "path": "picks/UD-IQ1_S/osmos-picks.bin",
-                       "bytes": 122880, "sha256": "502b43a6d6a30f0baeeccd08667a7d9a23538c463d96fce1671e745e0ef0e5a1"},
-    "evo-1214-1": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
-                   "path": "DeepSeek-V4.1-Flash-1214-osmos-evo-00001-of-00006.gguf", "bytes": 5780288,
-                   "sha256": "aa333ce6eb31f8e0dbc60b2cf37b5f5bfca90073f15b1c28f7e3abe51360c843"},
-    "evo-1214-2": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
-                   "path": "DeepSeek-V4.1-Flash-1214-osmos-evo-00002-of-00006.gguf", "bytes": 37986951552,
-                   "sha256": "5c69591037cf47f67e35cfaf275f5adf832176587f112f16b01a47837f5ffa26"},
-    "evo-1214-3": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
-                   "path": "DeepSeek-V4.1-Flash-1214-osmos-evo-00003-of-00006.gguf", "bytes": 36719238656,
-                   "sha256": "debce883ba98d21e1158f3c5c57e0b1018484025c4b47210b54d8b1e90b6e54e"},
-    "evo-1214-4": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
-                   "path": "DeepSeek-V4.1-Flash-1214-osmos-evo-00004-of-00006.gguf", "bytes": 39791566400,
-                   "sha256": "b8bf7b1e3d4adaaffd6c3dbed3d15385b19ce999db7a207303ad8a6942f7db8e"},
-    "evo-1214-5": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
-                   "path": "DeepSeek-V4.1-Flash-1214-osmos-evo-00005-of-00006.gguf", "bytes": 40341607104,
-                   "sha256": "c59735b7fc4cbbaf6baa8e6c5ffd9d780d2d233c90ace39ef18f70d2278a5315"},
-    "engram-1214-mxfp8": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
-                          "path": "engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file", "bytes": 202758032592,
-                          "sha256": "dd1e8295f0a80bcf5fccfbd4a6ac5ac60b2a17a9068fc2ef08bf1ac62065c956",
-                          "stamp": [6, 6]},
-    "drafter-1214-bin": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
-                         "path": "dspark-iq2xs/dspark.bin", "bytes": 4676398848,
-                         "sha256": "3edbee723e0bbb7b17ca4d1ccdf191e760967442666f5af0e8f9647eab187a20"},
-    "drafter-1214-json": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
-                          "path": "dspark-iq2xs/dspark.json", "bytes": 98052,
-                          "sha256": "24d93e35d83c3001a4b8d39598cb4998b92825da0fa4d29c93fcb983d2f7acc0"},
-    "picks-evo-1214": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
-                       "path": "picks/osmos-evo-1214/osmos-picks.bin", "bytes": 122880,
-                       "sha256": "15c8b537691a8a91f97389050e7b28ead0c968969af3e2db19c1ad732d18df24"},
-    "evo-1214-s-1": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "7af1e9579f942eaee0c388207f8c8aa1ba3a307f",
-                     "path": "evo-s/DeepSeek-V4.1-Flash-1214-osmos-evo-s-00001-of-00005.gguf", "bytes": 5780288,
-                     "sha256": "385f52cd39a222a7d432f222556fea7f4ad321d3b32dac6807de1ca78b3f722e"},
-    "evo-1214-s-2": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "7af1e9579f942eaee0c388207f8c8aa1ba3a307f",
-                     "path": "evo-s/DeepSeek-V4.1-Flash-1214-osmos-evo-s-00002-of-00005.gguf", "bytes": 42422272480,
-                     "sha256": "fef939dbeb4bb7ff08ee211959c8581523e5a8fb8eda337ebe8de80b11c30437"},
-    "evo-1214-s-3": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "7af1e9579f942eaee0c388207f8c8aa1ba3a307f",
-                     "path": "evo-s/DeepSeek-V4.1-Flash-1214-osmos-evo-s-00003-of-00005.gguf", "bytes": 41747794592,
-                     "sha256": "5851d5b192ba4dcde8d15971f90190185e82bb2a151ecbfb80146298067752af"},
-    "evo-1214-s-4": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "7af1e9579f942eaee0c388207f8c8aa1ba3a307f",
-                     "path": "evo-s/DeepSeek-V4.1-Flash-1214-osmos-evo-s-00004-of-00005.gguf", "bytes": 40517493632,
-                     "sha256": "ca05f48a8c48a3d4034b8c74bec179d37b858500f815702feb56f6bbe3ccacb1"},
-    "picks-evo-1214-s": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "7af1e9579f942eaee0c388207f8c8aa1ba3a307f",
-                         "path": "picks/osmos-evo-1214-s/osmos-picks.bin", "bytes": 122880,
-                         "sha256": "66a737ed6c07bf3609fb4b2d33e7458ba2c6910a84fc0230e30304e28787dbf0"},
-    "evo-1214-dense-q5k": {"repo": "mrsirg97-rgb/osmos-evo-1214", "revision": "b10d2d0c131e8a20f77fe7ec1e22445c9cfc7146",
-                           "path": "patches/DeepSeek-V4.1-Flash-1214-dense-Q5_K.gguf", "bytes": 4253301856,
-                           "sha256": "1b73ab3525bfc3bb37e086de6ae155636bd2b43d5b810e38b9a0092c84bf04cb"},
-    "ud-iq1_m-1214-1": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
-                        "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf", "bytes": 5782365,
-                        "sha256": "0043c09c0d63783321477d5fafd0193f005630fb1c57e949b491e33548cbb183"},
-    "ud-iq1_m-1214-2": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
-                        "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf", "bytes": 49707334240,
-                        "sha256": "36bc7270971093bad1e2300ef99302121973e85c5b124c96bbc5608fa4f406eb"},
-    "ud-iq1_m-1214-3": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
-                        "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf", "bytes": 49292779104,
-                        "sha256": "630f1151db692d98b0f40d3c24c780233f741e5de2be0379454b51c57e3e3dc4"},
-    "ud-iq1_m-1214-4": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
-                        "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf", "bytes": 40803169120,
-                        "sha256": "0d67a5048cb6c18923149553d6690c5baf0b7fa4870aaf356b88d43ffd06e751"},
-    "ud-q2_k_xl-1214-1": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
-                          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf", "bytes": 5782365,
-                          "sha256": "e26321148a0e05090dd88e49c97b002ab4eb4f1549430bdbc8f5198eb8dd4af2"},
-    "ud-q2_k_xl-1214-2": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
-                          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00002-of-00007.gguf", "bytes": 48556572320,
-                          "sha256": "318e9ebce04fa2311b245caf8b9ed8ff5109bb2d391728210e3925e455d1dad5"},
-    "ud-q2_k_xl-1214-3": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
-                          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00003-of-00007.gguf", "bytes": 49676109472,
-                          "sha256": "d1dc03f318e59c99fe8e914aca71167ed054ff2fcdba9640e108aa55297225d5"},
-    "ud-q2_k_xl-1214-4": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
-                          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00004-of-00007.gguf", "bytes": 49739174048,
-                          "sha256": "7b39913467f8da6fa0e40c40d06bae14af3473ef0445be823fc0590becc77408"},
-    "ud-q2_k_xl-1214-5": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
-                          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00005-of-00007.gguf", "bytes": 49896202912,
-                          "sha256": "56f1a7b5dba8d7eb872da03682d05229ee0e3a820c83c713857b21f90f11151a"},
-    "ud-q2_k_xl-1214-6": {"repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF", "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
-                          "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00006-of-00007.gguf", "bytes": 1747692448,
-                          "sha256": "fa9f09c83bb866e6a3eb503503cbed295bdc7fd338880090bdb8deac2b6a8b89"},
-    "qwen38-iq3xxs-1": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "d96201194f103c906994f283f504209dc8d2a10c",
-                       "path": "UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf", "bytes": 10946618,
-                       "sha256": "9d5644b371ffac921427c8021cc7242dab8e3ba37d7b48d1e79fe3770fbf9915"},
-    "qwen38-iq3xxs-2": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "d96201194f103c906994f283f504209dc8d2a10c",
-                       "path": "UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00002-of-00004.gguf", "bytes": 49946027488,
-                       "sha256": "aacaff3bdb9032c2c3be428167930809735f65d3cfb204eba07d85e421e7ddf4"},
-    "qwen38-iq3xxs-3": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "d96201194f103c906994f283f504209dc8d2a10c",
-                       "path": "UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00003-of-00004.gguf", "bytes": 4869325888,
-                       "sha256": "ef8f14e790ab471b363f146d5e8664eefbaf03e5776f317a1fb96a2bc7707b07"},
-    "qwen38-iq3xxs-4": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "d96201194f103c906994f283f504209dc8d2a10c",
-                       "path": "UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00004-of-00004.gguf", "bytes": 28800138432,
-                       "sha256": "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36"},
-    "qwen38-q4kxl-1": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "084c631ac221016019d6e0a863afe92d90edd3b0",
-                       "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf", "bytes": 10946618,
-                       "sha256": "acc44040f74d0e55fb89c3967056cce5dbda1bcc52e909c3ba6fc72b5e9c0858"},
-    "qwen38-q4kxl-2": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "084c631ac221016019d6e0a863afe92d90edd3b0",
-                       "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf", "bytes": 49720539552,
-                       "sha256": "45792ae869072d8229384c51c7c73dd959e191505252b41dd71852d9746f5ce4"},
-    "qwen38-q4kxl-3": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "084c631ac221016019d6e0a863afe92d90edd3b0",
-                       "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf", "bytes": 32803030176,
-                       "sha256": "8c76e79d444b16a663d9c8db54e585ed3b1da13eebd2619c37b0c355da803c82"},
-    "qwen38-q4kxl-4": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "084c631ac221016019d6e0a863afe92d90edd3b0",
-                       "path": "UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf", "bytes": 28800138432,
-                       "sha256": "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36"},
-    "qwen38-mtp": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "d96201194f103c906994f283f504209dc8d2a10c",
-                  "path": "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", "bytes": 2786568256,
-                  "sha256": "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6"},
-    "loop-q38-titus-ckpt": {"repo": "sliderforthewin/Looped-Qwen3.8-Flash-Next", "revision": "a54edcdd16e8336bb41bb128c9a1451f8b56bc1b",
-                            "path": "ckpt_final.safetensors", "bytes": 280990760,
-                            "sha256": "43d88b48fac6721978301cb424fdf7fffc5617653df03fd211b2a4fa467aca81"},
-    "loop-q38-titus-json": {"repo": "sliderforthewin/Looped-Qwen3.8-Flash-Next", "revision": "a54edcdd16e8336bb41bb128c9a1451f8b56bc1b",
-                            "path": "ckpt_final.json", "bytes": 920,
-                            "sha256": "b456965c35dcf15d9330eb2aafbd81dbe297bd7e0803e3c0b5e1231e9c89282e"},
-    "loop-q38-alesha-ckpt": {"repo": "alesha-pro/Looped-Qwen3.8-Flash-Next", "revision": "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec",
-                             "path": "ckpt_final.safetensors", "bytes": 280990961,
-                             "sha256": "021b46c882468bd623b81a887ebd3ed2dcbc4c3a00a53e1ebb3b7c1d21230602"},
-    "loop-q38-alesha-json": {"repo": "alesha-pro/Looped-Qwen3.8-Flash-Next", "revision": "6dd1db3e9e66ae80e29cfc816f604cc0960e0cec",
-                             "path": "ckpt_final.json", "bytes": 839,
-                             "sha256": "18abd13b055cfa771783d9141380b9f27cd800b1da2613f620a1fd86eacaf8b7"},
-    "qwen38-mmproj-bf16": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF", "revision": "d96201194f103c906994f283f504209dc8d2a10c",
-                           "path": "mmproj-BF16.gguf", "bytes": 907542944,
-                           "sha256": "2e788f8c511d8093c7b43cb87b2fd7e14228340318057f8fb20c86df2efe2355"},
-    "qwen4-35b-mmproj-bf16": {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
-                              "path": "mmproj-BF16.gguf", "bytes": 902822144,
-                              "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"},
-    "qwen4-35b-dflash2-q8": {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
-                             "path": "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", "bytes": 431124544,
-                             "sha256": "641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"},
-    "qwen4-35b-q4km-1": {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
-                         "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "bytes": 23664328800,
-                         "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"},
-    "qwen4-35b-gsq-iq3xxs-1": {"repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
-                               "path": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "bytes": 15537914144,
-                               "sha256": "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"},
-    "qwen4-35b-fp8": {"repo": "mrsirg97-rgb/Qwen4-35B-A3B-FP8-GGUF", "revision": "15ab7f32531d2fc54963c5dfc1fee8c75dbd9f8a",
-                      "path": "Qwen4-35B-A3B-FP8.gguf", "bytes": 39821326752,
-                      "sha256": "5ff253d0144b529fe16f947fce897a701a00f0012ce1e5ab2e8f22796cba59e3"},
-    "qwen4-35b-fp8-lib-kl2": {"repo": "mrsirg97-rgb/Qwen4-35B-A3B-FP8-liberated-kl2",
-                              "revision": "1d7840e228258f7d9fc1a5d8cfa89939f95c77f4",
-                              "path": "Qwen4-35B-A3B-FP8-liberated-kl2-overlay.gguf", "bytes": 1686120288,
-                              "sha256": "bd399bc8de39410ded76a4747f3337f4d8b0f44d75952d8ed2ed7e85736d8c57"},
-    "qwen4-35b-engram-bf16": {"repo": "unsloth/Qwen4-35B-A3B-GGUF", "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
-                              "path": "engram/Qwen4-35B-A3B-engram-BF16.gguf_file", "bytes": 40960917696,
-                              "sha256": "a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f"},
-    "osmos35b-q2_0-qat-q8_0": {"repo": "mrsirg97-rgb/osmos35b-GGUF", "revision": "c243c954fd22842cd63ce2ee8a3eb51773fc77e5",
-                               "path": "osmos35b-Q2_0-QAT-Q8_0.gguf", "bytes": 16588982688,
-                               "sha256": "2e2d96f4d6cd6ecd0e9a222da7f87444c830c02d029f2bc7f9066e14ea45f918"},
-    "qwen38-abl-patch": {"repo": "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF",
-      "revision": "6e298f56319a5735f88ae952dd27222369f2f44a",
-      "path": "patch-unsloth/patch-unsloth-all/Huihui-Qwen3.8-Flash-Next-abliterated-patch-all.gguf",
-      "bytes": 3561572544, "sha256": "f3a42f213edb9117fd7f3873e0b29a9a94033cb49b91e100e792f6344adec752"},
-    "qwen38-abl-key": {"repo": "huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF",
-      "revision": "6e298f56319a5735f88ae952dd27222369f2f44a",
-      "path": "patch-unsloth/patch-unsloth-all/Huihui-Qwen3.8-Flash-Next-abliterated-patch-all.gguf.key",
-      "bytes": 64, "sha256": "2ed56e36f9a9c4f806d9fb48f5ef9e06ed5d1ab3b4f6b8ee31e19ef5b8ea9667"},
-    "abl-qwen38-ud-iq3_xxs": {"derive": {"with": "overlay_q4x", "patch": "qwen38-abl-patch", "key": "qwen38-abl-key",
-      "model": ["qwen38-iq3xxs-1", "qwen38-iq3xxs-2", "qwen38-iq3xxs-3", "qwen38-iq3xxs-4"], "mode": 2},
-      "path": "qwen38-ud-iq3_xxs-abliterated-overlay.gguf", "bytes": 702879904,
-      "sha256": "501d94ef942aca834f8eb2854fd1ee2c7735fe2d1f8e01463772175ba301d71a"},
-    "abl-qwen38-ud-q4_k_xl": {"derive": {"with": "overlay_q4x", "patch": "qwen38-abl-patch", "key": "qwen38-abl-key",
-      "model": ["qwen38-q4kxl-1", "qwen38-q4kxl-2", "qwen38-q4kxl-3", "qwen38-q4kxl-4"], "mode": 2},
-      "path": "qwen38-ud-q4_k_xl-abliterated-overlay.gguf", "bytes": 885725344,
-      "sha256": "615be90af566d3563255feec4c81b5393390366d2b8857c300156b7460639c2c"},
-    "npu-ds": {"release": "v0.21.0", "path": "osmos-npu-ds-0.21.0.tar.gz", "bytes": 228809,
-                "sha256": "e13d5487dfde848411dd6698f7be92c7727f3e5105678995eacdd80a9c7fc454"},
-    "npu-qwen": {"release": "v0.21.0", "path": "osmos-npu-qwen-0.21.0.tar.gz", "bytes": 65882,
-                "sha256": "11cec7c4739c937616a4f55f4f3d072f57da9e9f104ddd8e638e51d02235b0e9"},
-    "npu-lfm3": {"release": "v0.21.0", "path": "osmos-npu-lfm3-0.21.0.tar.gz", "bytes": 16241,
-                "sha256": "2e8967cd98d2a6c1bce28c9d0f0f5d98b6e4b67c63985ccd98c64037cce1e4a7"},
-    "ink2-ud-iq1_s-1": {"repo": "unsloth/Inkling-2-Small-GGUF", "revision": "5ddb81898b5c4910680417d3b3bd8f56a57918a5",
-                        "path": "UD-IQ1_S/Inkling-2-Small-UD-IQ1_S-00001-of-00005.gguf", "bytes": 11974905,
-                        "sha256": "4d613fc2e8703260074b131809d806608f2bd3d7c4d5582a48f193439bbb0331"},
-    "ink2-ud-iq1_s-2": {"repo": "unsloth/Inkling-2-Small-GGUF", "revision": "5ddb81898b5c4910680417d3b3bd8f56a57918a5",
-                        "path": "UD-IQ1_S/Inkling-2-Small-UD-IQ1_S-00002-of-00005.gguf", "bytes": 49921626944,
-                        "sha256": "0d1c13320d2a95d71024017f42ee3f82f4222344156796b328ba6e963b511726"},
-    "ink2-ud-iq1_s-3": {"repo": "unsloth/Inkling-2-Small-GGUF", "revision": "5ddb81898b5c4910680417d3b3bd8f56a57918a5",
-                        "path": "UD-IQ1_S/Inkling-2-Small-UD-IQ1_S-00003-of-00005.gguf", "bytes": 49719671040,
-                        "sha256": "1444cf8b57daee9b92d239093fcb61b5191add08b6a4adff38ff4f98bbe06dfd"},
-    "ink2-ud-iq1_s-4": {"repo": "unsloth/Inkling-2-Small-GGUF", "revision": "5ddb81898b5c4910680417d3b3bd8f56a57918a5",
-                        "path": "UD-IQ1_S/Inkling-2-Small-UD-IQ1_S-00004-of-00005.gguf", "bytes": 49206136928,
-                        "sha256": "65172d58bf868900599a0c24c39c34d4523510b6885a5c7b62d7e072e55048e1"},
-    "ink2-ud-iq1_s-5": {"repo": "unsloth/Inkling-2-Small-GGUF", "revision": "5ddb81898b5c4910680417d3b3bd8f56a57918a5",
-                        "path": "UD-IQ1_S/Inkling-2-Small-UD-IQ1_S-00005-of-00005.gguf", "bytes": 22869555648,
-                        "sha256": "989cdc6aab4fdc213bd5118a8a50660a8925b214fd9346bbacaa42ff52a051ba"},
-    "evo-inkling-delta-1": {"repo": "mrsirg97-rgb/osmos-evo-inkling",
-                            "revision": "9e8b11f080fed8a9fc4213c53cc1117ee63263c3",
-                            "path": "Inkling-2-Small-osmos-evo-inkling-delta-00001-of-00002.gguf", "bytes": 29910188032,
-                            "sha256": "c69709a68e88818fb4ad3a5203da9478f4beee1495cdf5c7d03acb8cd6da970d"},
-    "evo-inkling-delta-2": {"repo": "mrsirg97-rgb/osmos-evo-inkling",
-                            "revision": "9e8b11f080fed8a9fc4213c53cc1117ee63263c3",
-                            "path": "Inkling-2-Small-osmos-evo-inkling-delta-00002-of-00002.gguf", "bytes": 25619243008,
-                            "sha256": "4470ad9949c66a37c0d1f387ee2d64b944a3b64293cf38825c10a8b6b66629e7"},
-    "evo-inkling-1": {"derive": {"with": "gguf_assemble", "base": ["ink2-ud-iq1_s-1", "ink2-ud-iq1_s-2", "ink2-ud-iq1_s-3", "ink2-ud-iq1_s-4", "ink2-ud-iq1_s-5"], "delta": ["evo-inkling-delta-1", "evo-inkling-delta-2"], "shard": 1},
-                      "path": "Inkling-2-Small-osmos-evo-inkling-00001-of-00005.gguf", "bytes": 11974905,
-                      "sha256": "4d613fc2e8703260074b131809d806608f2bd3d7c4d5582a48f193439bbb0331"},
-    "evo-inkling-2": {"derive": {"with": "gguf_assemble", "base": ["ink2-ud-iq1_s-1", "ink2-ud-iq1_s-2", "ink2-ud-iq1_s-3", "ink2-ud-iq1_s-4", "ink2-ud-iq1_s-5"], "delta": ["evo-inkling-delta-1", "evo-inkling-delta-2"], "shard": 2},
-                      "path": "Inkling-2-Small-osmos-evo-inkling-00002-of-00005.gguf", "bytes": 45693518656,
-                      "sha256": "feaaa6f0f43ce780d3522caf91b20805ba69220e84cf5a3b3b41531d89cb990b"},
-    "evo-inkling-3": {"derive": {"with": "gguf_assemble", "base": ["ink2-ud-iq1_s-1", "ink2-ud-iq1_s-2", "ink2-ud-iq1_s-3", "ink2-ud-iq1_s-4", "ink2-ud-iq1_s-5"], "delta": ["evo-inkling-delta-1", "evo-inkling-delta-2"], "shard": 3},
-                      "path": "Inkling-2-Small-osmos-evo-inkling-00003-of-00005.gguf", "bytes": 46868011264,
-                      "sha256": "a3d61843bf4291aa9e16225694cc8df4c961066c7ebc901f8b39e0434eeea1af"},
-    "evo-inkling-4": {"derive": {"with": "gguf_assemble", "base": ["ink2-ud-iq1_s-1", "ink2-ud-iq1_s-2", "ink2-ud-iq1_s-3", "ink2-ud-iq1_s-4", "ink2-ud-iq1_s-5"], "delta": ["evo-inkling-delta-1", "evo-inkling-delta-2"], "shard": 4},
-                      "path": "Inkling-2-Small-osmos-evo-inkling-00004-of-00005.gguf", "bytes": 45865840736,
-                      "sha256": "63d3fba135c8be53dd085429691b459c9e19ce1dc135be492c904209961e70ba"},
-    "evo-inkling-5": {"derive": {"with": "gguf_assemble", "base": ["ink2-ud-iq1_s-1", "ink2-ud-iq1_s-2", "ink2-ud-iq1_s-3", "ink2-ud-iq1_s-4", "ink2-ud-iq1_s-5"], "delta": ["evo-inkling-delta-1", "evo-inkling-delta-2"], "shard": 5},
-                      "path": "Inkling-2-Small-osmos-evo-inkling-00005-of-00005.gguf", "bytes": 19742558656,
-                      "sha256": "9240829d2003567acd5701a6125785767004e3fb59d7955685d3156dac3f8413"},
-    "ink2-mtp": {"repo": "mrsirg97-rgb/osmos-evo-inkling", "revision": "9e8b11f080fed8a9fc4213c53cc1117ee63263c3",
-                 "path": "mtp/ink2-mtp-q5k.gguf", "bytes": 1273306176,
-                 "sha256": "f46d500d702a67166bdec01a1d87593c71e77c6cab5cac9ab7640612dd533f71"},
-    "picks-evo-inkling": {"repo": "mrsirg97-rgb/osmos-evo-inkling",
-                          "revision": "9e8b11f080fed8a9fc4213c53cc1117ee63263c3", "path": "picks/osmos-picks.bin",
-                          "bytes": 147456, "sha256": "9c136d4387c284c9aa3edb08114ac054727dc98f70be41bfbdd5fc8673c48925"},
-    "osmos1.7b-q8_0": {"repo": "mrsirg97-rgb/osmos1.7b", "revision": "b2ffc31b71c4b03432e8f7be33b66fb7b35cb042",
-                       "path": "osmos1.7b-Q8_0.gguf", "bytes": 1846238432,
-                       "sha256": "89ae1f3b16eaec08f7e01ca8693030bcd18de54b494ccfd438e8a2243f824989"},
-    "osmos1.7b-q4_0": {"repo": "mrsirg97-rgb/osmos1.7b", "revision": "b2ffc31b71c4b03432e8f7be33b66fb7b35cb042",
-                       "path": "osmos1.7b-Q4_0-QAT.gguf", "bytes": 1113103584,
-                       "sha256": "7640726c7aac0e80340a8d8865da75c28f1c3b7b66e389b478885d6c0a2a16f1"},
-    "osmos1.7b-dflash2-q4": {"repo": "mrsirg97-rgb/osmos1.7b", "revision": "b2ffc31b71c4b03432e8f7be33b66fb7b35cb042",
-                             "path": "osmos1.7b-dflash2-Q4_0-QAT.gguf", "bytes": 190687936,
-                             "sha256": "b721cfd1e4b719e3a2f239108b34d2885f36457534e21a3500304ebc41c58669"},
-    "osmos1.7b-lsa": {"repo": "mrsirg97-rgb/osmos1.7b", "revision": "b2ffc31b71c4b03432e8f7be33b66fb7b35cb042",
-                      "path": "osmos1.7b-lsa-maps.safetensors", "bytes": 787784,
-                      "sha256": "cceb652e75f124501af9feea5957b91da957d0c56c9f65d6eff3bac4d9f73583"},
-    "hy4-q3k-1": {"repo": "AngelSlim/Hy4-flash-GGUF", "revision": "65acb8ae7f59847fe03a17291f1b72b89b141a9e",
-                  "path": "Hy4-flash-Q3_K-00001-of-00002.gguf", "bytes": 92010389504,
-                  "sha256": "987b2902813ad94919e3e46e375bd8144d36113cced62d25f13013ccc88a3abb"},
-    "hy4-q3k-2": {"repo": "AngelSlim/Hy4-flash-GGUF", "revision": "65acb8ae7f59847fe03a17291f1b72b89b141a9e",
-                  "path": "Hy4-flash-Q3_K-00002-of-00002.gguf", "bytes": 63360616128,
-                  "sha256": "ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839"},
-    "hy4-dfly2": {"repo": "tencent/Hy4-flash", "revision": "b2498eba6a1a3f9bbcab4190bc1313a3c7010c2f",
-                  "path": "model-00148-of-00148.safetensors", "bytes": 1691383434,
-                  "sha256": "9e65e4e71345913784004a081ea3831b34d666e46bb6ba36dc3c6d3798b76ac3"},
-    "evo-hy4-delta-1": {"repo": "mrsirg97-rgb/osmos-evo-hy4", "revision": "27f5bc71309e9ee595412ed150bd5fb1d9610569",
-                        "path": "Hy4-flash-osmos-evo-hy4-delta-00001-of-00002.gguf", "bytes": 43445809152,
-                        "sha256": "73bff413dec4545824527b304989cf52839d668df9c5189e9aae45c1f31e590b"},
-    "evo-hy4-delta-2": {"repo": "mrsirg97-rgb/osmos-evo-hy4", "revision": "27f5bc71309e9ee595412ed150bd5fb1d9610569",
-                        "path": "Hy4-flash-osmos-evo-hy4-delta-00002-of-00002.gguf", "bytes": 40428904448,
-                        "sha256": "914976517c3a88f9ecd07a6c0a9bab3898246c71f455d4ed495e9f7cd3ccfa31"},
-    "evo-hy4-1": {"derive": {"with": "gguf_assemble", "base": ["hy4-q3k-1", "hy4-q3k-2"], "delta": ["evo-hy4-delta-1", "evo-hy4-delta-2"], "shard": 1},
-                  "path": "Hy4-flash-osmos-evo-hy4-00001-of-00002.gguf", "bytes": 92620513280,
-                  "sha256": "fbc636a8fe9083679f7c3d44f1260d516ace31f88ea6ebe922e54f28b519c2d0"},
-    "evo-hy4-2": {"derive": {"with": "gguf_assemble", "base": ["hy4-q3k-1", "hy4-q3k-2"], "delta": ["evo-hy4-delta-1", "evo-hy4-delta-2"], "shard": 2},
-                  "path": "Hy4-flash-osmos-evo-hy4-00002-of-00002.gguf", "bytes": 63360616128,
-                  "sha256": "ecd6a0ecd7f258b1ee9211bf566261ae33efc1743ad40f58cb5004cf7b051839"},
-    "ink2-mini-1": {"repo": "mrsirg97-rgb/osmos-evo-inkling-mini", "revision": "88b0dcf07777c7a8489b7ec0d14a9734817b6661",
-                    "path": "Inkling-2-Mini-00001-of-00002.gguf", "bytes": 2527518496,
-                    "sha256": "115e06bba202be19c16698e9b366f782621c8cf5962c6a6dc82ed684ffa52167"},
-    "ink2-mini-2": {"repo": "mrsirg97-rgb/osmos-evo-inkling-mini", "revision": "88b0dcf07777c7a8489b7ec0d14a9734817b6661",
-                    "path": "Inkling-2-Mini-00002-of-00002.gguf", "bytes": 17035808928,
-                    "sha256": "45a60945c9a91f506fb050b8c5b1051bfa5faa3503a78da9a2c9d902f4ffdf1f"},
-    "ink2-mini-mtp": {"repo": "mrsirg97-rgb/osmos-evo-inkling-mini", "revision": "88b0dcf07777c7a8489b7ec0d14a9734817b6661",
-                      "path": "mtp/ink2-mini-mtp-q8.gguf", "bytes": 399393696,
-                      "sha256": "5bee2b62fd41797d19a4b2d95c827278650562ae2c4f68d57636c14eef9e8aba"},
-    "ink2-mini-lib-1": {"repo": "mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10", "revision": "10ec620f48dd5adacc33e51f553a7e053c5abb12",
-                        "path": "inkling-2-mini-liberated-s3bo2a10-00001-of-00002.gguf", "bytes": 2527518528,
-                        "sha256": "ef8570010a54959ddcf43e0c8ae32d72957dfc76f160ddaa0a395947b0e330ec"},
-    "ink2-mini-lib-2": {"repo": "mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10", "revision": "10ec620f48dd5adacc33e51f553a7e053c5abb12",
-                        "path": "inkling-2-mini-liberated-s3bo2a10-00002-of-00002.gguf", "bytes": 17035808928,
-                        "sha256": "afd1cc94b7b5f0be4708ea9fb12f7b555acd60e3d2cd198706b5f740099c2468"},
-    "ink2-mini-lib-s": {"repo": "mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10", "revision": "10ec620f48dd5adacc33e51f553a7e053c5abb12",
-                        "path": "inkling-2-mini-liberated-s3bo2a10-Q2_0-hybrid.gguf", "bytes": 12149669376,
-                        "sha256": "54cf24085630ab356091f381d039f1c2ba1108c534716d12d6bd44b788d4b0ab"},
-    "minicpm5-q8_0": {"repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF", "revision": "9f0e57b2c67d789c4d746ea10090653fa37886c9",
-                      "path": "MiniCPM5-15B-A2.5B-Q8_0.gguf", "bytes": 15971711008,
-                      "sha256": "ae49af3be3980a40dd8761b9674e73b1324ff1e51afe25044ae3480eb2180f03"},
-    "minicpm5-dspark": {"repo": "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF", "revision": "fbb7871fae0a29ca526185497e6aafe15e024e99",
-                        "path": "MiniCPM5-15B-A2.5B-DSpark.gguf", "bytes": 862445472,
-                        "sha256": "13841d58795d722acfe260b30f8ef2bcd7dfa83709309287d399bb7ecd46df9e"},
-    "loop-r5a-000250-loop-json": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                                 "path": "checkpoints/r5a-000250/loop.json", "bytes": 1464,
-                                 "sha256": "ab951b883eaeb93342ed4ca4a5dd5384e8883da7f91a058d74fd9710a35c5dad"},
-    "loop-r5a-000250-entry": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                             "path": "checkpoints/r5a-000250/entry.safetensors", "bytes": 16056988,
-                             "sha256": "53498f1399166113612770cf26347e4faecaa4bff1b80536cc50ef293c073f3e"},
-    "loop-r5a-000250-core-cfg": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                                "path": "checkpoints/r5a-000250/core/adapter_config.json", "bytes": 982,
-                                "sha256": "5dba4d49efc7eae746bb4c9c821b26786157c09f1f1196465d72f754466f13b2"},
-    "loop-r5a-000250-core": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                            "path": "checkpoints/r5a-000250/core/adapter.safetensors", "bytes": 94214156,
-                            "sha256": "dab4144218dc46d5c418f5eef554691289a76c08e1dfd0142e85310d66242de6"},
-    "loop-r5a-000250-coda-cfg": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                                "path": "checkpoints/r5a-000250/coda/adapter_config.json", "bytes": 918,
-                                "sha256": "f418588a02be8875b271677f1afad963caa0b10e9b3135dd8d2be20b9b4b9c8a"},
-    "loop-r5a-000250-coda": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                            "path": "checkpoints/r5a-000250/coda/adapter.safetensors", "bytes": 31404668,
-                            "sha256": "a933670c3b32839d98b5338172e0cd2cd63d4389ca050e13aa4f01f271bf6f5c"},
-    "loop-r5a-000300-loop-json": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                                 "path": "checkpoints/r5a-000300/loop.json", "bytes": 1464,
-                                 "sha256": "3761fc24dcb36dc24c1b8a59a5d0e081831c9e455690212575bd78d74b99abd7"},
-    "loop-r5a-000300-entry": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                             "path": "checkpoints/r5a-000300/entry.safetensors", "bytes": 16056988,
-                             "sha256": "70ff56c95a45de6434b079bccc87eb3eee0c307b599d73e5568a344af8b8a4fe"},
-    "loop-r5a-000300-core-cfg": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                                "path": "checkpoints/r5a-000300/core/adapter_config.json", "bytes": 982,
-                                "sha256": "a59c4749fc79b329659cf6fe781e850b30225273d1166eced045e4c9406e6e80"},
-    "loop-r5a-000300-core": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                            "path": "checkpoints/r5a-000300/core/adapter.safetensors", "bytes": 94214156,
-                            "sha256": "5118b7375c766ea66c1459e105b52d486d4a52c4a925fbeded68e8373ebd2c45"},
-    "loop-r5a-000300-coda-cfg": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                                "path": "checkpoints/r5a-000300/coda/adapter_config.json", "bytes": 918,
-                                "sha256": "8824d61d2540e226195e9f2a00a6524b59c44779cb0160253ed1761fc3fccc75"},
-    "loop-r5a-000300-coda": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "fd4a69459657a8198257ce1c171ab2e52b606562",
-                            "path": "checkpoints/r5a-000300/coda/adapter.safetensors", "bytes": 31404668,
-                            "sha256": "7515059ce1c5923f16a37031cbb6488cbe87f327d5e52e0aa511cdb697db539c"},
-    "loop-q4-titus-ckpt": {"repo": "sliderforthewin/Looped-Qwen4-35B-A3B", "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
-                           "path": "ckpt_best_alesha_v3.safetensors", "bytes": 104617112,
-                           "sha256": "cd1328a223cf9e8b30da5f44c8b051d909de5a1e7e6abf6f1cc3fb963c968494"},
-    "loop-q4-titus-json": {"repo": "sliderforthewin/Looped-Qwen4-35B-A3B", "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
-                           "path": "ckpt_best_alesha_v3.json", "bytes": 1240,
-                           "sha256": "c5c8f6f8e7a11d5189907bad32c18eab99f6aa59c918f5f86c9235837a5f1d1f"},
-    "loop-q4-xupremix-ckpt": {"repo": "xupremix/Looped-Qwen4-35B-A3B", "revision": "563e1c1591295459db4050ba9937d5b64eacfbcc",
-                              "path": "ckpt_final.safetensors", "bytes": 218662640,
-                              "sha256": "a5c25fa695c4e37fe6677d6246461904eb1c474aed169653a610b9815dc92fd2"},
-    "loop-q4-xupremix-json": {"repo": "xupremix/Looped-Qwen4-35B-A3B", "revision": "563e1c1591295459db4050ba9937d5b64eacfbcc",
-                              "path": "ckpt_final.json", "bytes": 7298,
-                              "sha256": "d28004f1700d039cb09e7d74c6290fb54c657e5cb3d9e7dca2e15b1a6a57f2f5"},
-    "loop-v41-000060-loop-json": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
-                                 "path": "checkpoints/v41-000060/loop.json", "bytes": 1615,
-                                 "sha256": "da3aa4ecf279c940e480c6846aea4a4f15980bb702979df7b128fc5cf6ea618e"},
-    "loop-v41-000060-entry": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
-                             "path": "checkpoints/v41-000060/entry.safetensors", "bytes": 16056988,
-                             "sha256": "43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251"},
-    "loop-v41-000060-core-cfg": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
-                                "path": "checkpoints/v41-000060/core/adapter_config.json", "bytes": 995,
-                                "sha256": "3f93602afe80b6b6f948a6e493ff34f04e9997b41062c69e5538ea2dfbe34359"},
-    "loop-v41-000060-core": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
-                            "path": "checkpoints/v41-000060/core/adapter.safetensors", "bytes": 94214156,
-                            "sha256": "c9e819bbc5da53267afc221b971edd38e34d9fa1f6a49cbbb48f27ea54c1facd"},
-    "loop-v41-000060-coda-cfg": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
-                                "path": "checkpoints/v41-000060/coda/adapter_config.json", "bytes": 915,
-                                "sha256": "6909c54587d3fbffa402dc0b08f12dedb1f48de34a2b7e2d7e7ac6b586275f5a"},
-    "loop-v41-000060-coda": {"repo": "sliderforthewin/Looped-DeepSeek-V4.1-Flash", "revision": "832ac223f41c95ecef5dd46530cb4558cb9f662e",
-                            "path": "checkpoints/v41-000060/coda/adapter.safetensors", "bytes": 15702312,
-                            "sha256": "83e16cf07321d0af1a066a51c054f05f4cdd4d52ac6a8dcf9422a08eb7227cd2"},
-    "loop4hc-v30-fp32": {"repo": "0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B", "revision": "4799cbc439b405d1bed9a0762da4fbe05c8da6c2",
-                         "path": "loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors", "bytes": 69637928,
-                         "sha256": "9f0f2f9bed59464da6517f306fb074369ce13741924af9cb97b3595462e99214"},
-    "loop4hc-v30-fp32-json": {"repo": "0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B", "revision": "4799cbc439b405d1bed9a0762da4fbe05c8da6c2",
-                              "path": "loop4hc_v30_qwen4_35b_zero_lora_fp32.json", "bytes": 579,
-                              "sha256": "1566697d8ee3682fbb585619c66dd22de6cc3f0ca9eb0a1f3b74107b0fe02ce9"},
-    "loop4hc-v30-bf16": {"repo": "0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B", "revision": "4799cbc439b405d1bed9a0762da4fbe05c8da6c2",
-                         "path": "loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors", "bytes": 34822816,
-                         "sha256": "4911eb3d5a60cf3180ec8a47d392547c050e84a1395c139c289a198360e8c151"},
-    "loop4hc-v30-bf16-json": {"repo": "0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B", "revision": "4799cbc439b405d1bed9a0762da4fbe05c8da6c2",
-                              "path": "loop4hc_v30_qwen4_35b_zero_lora_bf16.json", "bytes": 579,
-                              "sha256": "1566697d8ee3682fbb585619c66dd22de6cc3f0ca9eb0a1f3b74107b0fe02ce9"},
-    "m5-nano-1": {"repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF", "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
-                  "path": "m5-nano-00001-of-00004.gguf", "bytes": 16729747456,
-                  "sha256": "012663bf56cf09a22b5656bfec372a9e0a90e3a0a3800528f122a3ce34ae53ce"},
-    "m5-nano-2": {"repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF", "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
-                  "path": "m5-nano-00002-of-00004.gguf", "bytes": 17043206144,
-                  "sha256": "2fee9bb0908b2eb9ef5c9a5279d54be730745621843a7468e1290412bef080ea"},
-    "m5-nano-3": {"repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF", "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
-                  "path": "m5-nano-00003-of-00004.gguf", "bytes": 16826376192,
-                  "sha256": "342db44aa3f4d421716e4d0597deedb02636111412d56566b7b18c7553bfdaed"},
-    "m5-nano-4": {"repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF", "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
-                  "path": "m5-nano-00004-of-00004.gguf", "bytes": 7925874688,
-                  "sha256": "411c53aee08f85b00625e3be94d92a832674cef5ee09bdde6befee56b32c020d"},
-    "m5-nano-dense-q8": {"repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF", "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
-                         "path": "m5-nano-dense-q8.gguf", "bytes": 3096887296,
-                         "sha256": "55ab2fe14a50bb9efc18ecbca05eaf3a27af48300517553a209398701d49ba2d"},
-    "m5-nano-mmproj-bf16": {"repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF", "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
-                            "path": "mmproj-m5-nano-bf16.gguf", "bytes": 3341926400,
-                            "sha256": "c2aa1924dc7d1fb18d8273e71e97d69d7336e761d3edf39a06cc9a906e6796b5"},
-    "m5-flash-1": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                   "path": "m5-flash-00001-of-00008.gguf", "bytes": 34111193088,
-                   "sha256": "798b857bac673993ba6fb66fd51d358d83743c56a41bb9a6ffd0250a445464b2"},
-    "m5-flash-2": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                   "path": "m5-flash-00002-of-00008.gguf", "bytes": 33248395264,
-                   "sha256": "683e434427c3b52ab855d8aa6cc28beb662d76cf6fb0be31a30fbe3eb620c846"},
-    "m5-flash-3": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                   "path": "m5-flash-00003-of-00008.gguf", "bytes": 33248395264,
-                   "sha256": "30a4a8ce693ea0867c0d03ac494a89b393beb47f7b4806d609e2313769df8480"},
-    "m5-flash-4": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                   "path": "m5-flash-00004-of-00008.gguf", "bytes": 33421889536,
-                   "sha256": "9802ab1f13eb860d4a89b181c197b936bd7e051e9ba95dcef1533976e70f6ece"},
-    "m5-flash-5": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                   "path": "m5-flash-00005-of-00008.gguf", "bytes": 32871460864,
-                   "sha256": "dcf6a27b6c3b676b36227b4daf06f11c8553488f1024ac907187b2f90a17f743"},
-    "m5-flash-6": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                   "path": "m5-flash-00006-of-00008.gguf", "bytes": 33421889536,
-                   "sha256": "645a343b1054dd8c85a2ad3879ee242fac4cc95c8ee9b327984634a2264d01e4"},
-    "m5-flash-7": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                   "path": "m5-flash-00007-of-00008.gguf", "bytes": 32871460864,
-                   "sha256": "b301d71cf99d9e25718c40bd78fd4ceb5f02c4cbac31b6a519178aef3fb7ccab"},
-    "m5-flash-8": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                   "path": "m5-flash-00008-of-00008.gguf", "bytes": 21677293568,
-                   "sha256": "bdd89a32063c437aedc98bc62888958d5a496cdbc56f72f665cd079592fd6bdb"},
-    "m5-flash-dense-q5k": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                           "path": "m5-flash-dense-q5k.gguf", "bytes": 10293817344,
-                           "sha256": "6f95c64734bc64ad352acfafbbe9c610e1e0215bbc1baa6cf536c336ca53180f"},
-    "m5-flash-dense-q8": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                          "path": "m5-flash-dense-q8.gguf", "bytes": 15887609856,
-                          "sha256": "b191500f0c72092e3f57da696284da33c2c1c5ed8c10d3728dc2808ad5141f0f"},
-    "m5-flash-mmproj-bf16": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                             "path": "mmproj-m5-flash-bf16.gguf", "bytes": 3396984832,
-                             "sha256": "6ed7c1825f68bbe2d6e50895eac90935727ef437640edc8a3b34a3a06abeeb04"},
-    "picks-m5-flash": {"repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF", "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
-                       "path": "osmos-picks.bin", "bytes": 151552,
-                       "sha256": "323fb36af65772daebe2b43978ae8422407944aa97883dd18f8776f8c4c58c65"},
-    "muse-glimmer-1.5-q4k": {"repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF", "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
-                             "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "bytes": 15686273440,
-                             "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"},
-    "muse-glimmer-1.5-dflash2": {"repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF", "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
-                                 "path": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "bytes": 1883980192,
-                                 "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"},
-    "muse-glimmer-1.5-mmproj": {"repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF", "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
-                                "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "bytes": 1664293760,
-                                "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"}
+    "evo-1214-1": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
+      "path": "DeepSeek-V4.1-Flash-1214-osmos-evo-00001-of-00006.gguf",
+      "bytes": 5780288,
+      "sha256": "aa333ce6eb31f8e0dbc60b2cf37b5f5bfca90073f15b1c28f7e3abe51360c843"
+    },
+    "evo-1214-2": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
+      "path": "DeepSeek-V4.1-Flash-1214-osmos-evo-00002-of-00006.gguf",
+      "bytes": 37986951552,
+      "sha256": "5c69591037cf47f67e35cfaf275f5adf832176587f112f16b01a47837f5ffa26"
+    },
+    "evo-1214-3": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
+      "path": "DeepSeek-V4.1-Flash-1214-osmos-evo-00003-of-00006.gguf",
+      "bytes": 36719238656,
+      "sha256": "debce883ba98d21e1158f3c5c57e0b1018484025c4b47210b54d8b1e90b6e54e"
+    },
+    "evo-1214-4": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
+      "path": "DeepSeek-V4.1-Flash-1214-osmos-evo-00004-of-00006.gguf",
+      "bytes": 39791566400,
+      "sha256": "b8bf7b1e3d4adaaffd6c3dbed3d15385b19ce999db7a207303ad8a6942f7db8e"
+    },
+    "evo-1214-5": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
+      "path": "DeepSeek-V4.1-Flash-1214-osmos-evo-00005-of-00006.gguf",
+      "bytes": 40341607104,
+      "sha256": "c59735b7fc4cbbaf6baa8e6c5ffd9d780d2d233c90ace39ef18f70d2278a5315"
+    },
+    "engram-1214-mxfp8": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
+      "path": "engram/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
+      "bytes": 202758032592,
+      "sha256": "dd1e8295f0a80bcf5fccfbd4a6ac5ac60b2a17a9068fc2ef08bf1ac62065c956",
+      "stamp": [
+        6,
+        6
+      ]
+    },
+    "drafter-1214-bin": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
+      "path": "dspark-iq2xs/dspark.bin",
+      "bytes": 4676398848,
+      "sha256": "3edbee723e0bbb7b17ca4d1ccdf191e760967442666f5af0e8f9647eab187a20"
+    },
+    "drafter-1214-json": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
+      "path": "dspark-iq2xs/dspark.json",
+      "bytes": 98052,
+      "sha256": "24d93e35d83c3001a4b8d39598cb4998b92825da0fa4d29c93fcb983d2f7acc0"
+    },
+    "picks-evo-1214": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "8866d9451ff7f7b4d1d6b3cf9f197363bcc54ed4",
+      "path": "picks/osmos-evo-1214/osmos-picks.bin",
+      "bytes": 122880,
+      "sha256": "15c8b537691a8a91f97389050e7b28ead0c968969af3e2db19c1ad732d18df24"
+    },
+    "evo-1214-s-1": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "7af1e9579f942eaee0c388207f8c8aa1ba3a307f",
+      "path": "evo-s/DeepSeek-V4.1-Flash-1214-osmos-evo-s-00001-of-00005.gguf",
+      "bytes": 5780288,
+      "sha256": "385f52cd39a222a7d432f222556fea7f4ad321d3b32dac6807de1ca78b3f722e"
+    },
+    "evo-1214-s-2": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "7af1e9579f942eaee0c388207f8c8aa1ba3a307f",
+      "path": "evo-s/DeepSeek-V4.1-Flash-1214-osmos-evo-s-00002-of-00005.gguf",
+      "bytes": 42422272480,
+      "sha256": "fef939dbeb4bb7ff08ee211959c8581523e5a8fb8eda337ebe8de80b11c30437"
+    },
+    "evo-1214-s-3": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "7af1e9579f942eaee0c388207f8c8aa1ba3a307f",
+      "path": "evo-s/DeepSeek-V4.1-Flash-1214-osmos-evo-s-00003-of-00005.gguf",
+      "bytes": 41747794592,
+      "sha256": "5851d5b192ba4dcde8d15971f90190185e82bb2a151ecbfb80146298067752af"
+    },
+    "evo-1214-s-4": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "7af1e9579f942eaee0c388207f8c8aa1ba3a307f",
+      "path": "evo-s/DeepSeek-V4.1-Flash-1214-osmos-evo-s-00004-of-00005.gguf",
+      "bytes": 40517493632,
+      "sha256": "ca05f48a8c48a3d4034b8c74bec179d37b858500f815702feb56f6bbe3ccacb1"
+    },
+    "picks-evo-1214-s": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "7af1e9579f942eaee0c388207f8c8aa1ba3a307f",
+      "path": "picks/osmos-evo-1214-s/osmos-picks.bin",
+      "bytes": 122880,
+      "sha256": "66a737ed6c07bf3609fb4b2d33e7458ba2c6910a84fc0230e30304e28787dbf0"
+    },
+    "evo-1214-dense-q5k": {
+      "repo": "mrsirg97-rgb/osmos-evo-1214",
+      "revision": "b10d2d0c131e8a20f77fe7ec1e22445c9cfc7146",
+      "path": "patches/DeepSeek-V4.1-Flash-1214-dense-Q5_K.gguf",
+      "bytes": 4253301856,
+      "sha256": "1b73ab3525bfc3bb37e086de6ae155636bd2b43d5b810e38b9a0092c84bf04cb"
+    },
+    "ud-iq1_m-1214-1": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf",
+      "bytes": 5782365,
+      "sha256": "0043c09c0d63783321477d5fafd0193f005630fb1c57e949b491e33548cbb183"
+    },
+    "ud-iq1_m-1214-2": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf",
+      "bytes": 49707334240,
+      "sha256": "36bc7270971093bad1e2300ef99302121973e85c5b124c96bbc5608fa4f406eb"
+    },
+    "ud-iq1_m-1214-3": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf",
+      "bytes": 49292779104,
+      "sha256": "630f1151db692d98b0f40d3c24c780233f741e5de2be0379454b51c57e3e3dc4"
+    },
+    "ud-iq1_m-1214-4": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "path": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf",
+      "bytes": 40803169120,
+      "sha256": "0d67a5048cb6c18923149553d6690c5baf0b7fa4870aaf356b88d43ffd06e751"
+    },
+    "ud-q2_k_xl-1214-1": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf",
+      "bytes": 5782365,
+      "sha256": "e26321148a0e05090dd88e49c97b002ab4eb4f1549430bdbc8f5198eb8dd4af2"
+    },
+    "ud-q2_k_xl-1214-2": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00002-of-00007.gguf",
+      "bytes": 48556572320,
+      "sha256": "318e9ebce04fa2311b245caf8b9ed8ff5109bb2d391728210e3925e455d1dad5"
+    },
+    "ud-q2_k_xl-1214-3": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00003-of-00007.gguf",
+      "bytes": 49676109472,
+      "sha256": "d1dc03f318e59c99fe8e914aca71167ed054ff2fcdba9640e108aa55297225d5"
+    },
+    "ud-q2_k_xl-1214-4": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00004-of-00007.gguf",
+      "bytes": 49739174048,
+      "sha256": "7b39913467f8da6fa0e40c40d06bae14af3473ef0445be823fc0590becc77408"
+    },
+    "ud-q2_k_xl-1214-5": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00005-of-00007.gguf",
+      "bytes": 49896202912,
+      "sha256": "56f1a7b5dba8d7eb872da03682d05229ee0e3a820c83c713857b21f90f11151a"
+    },
+    "ud-q2_k_xl-1214-6": {
+      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+      "path": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00006-of-00007.gguf",
+      "bytes": 1747692448,
+      "sha256": "fa9f09c83bb866e6a3eb503503cbed295bdc7fd338880090bdb8deac2b6a8b89"
+    },
+    "qwen4-35b-mmproj-bf16": {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "path": "mmproj-BF16.gguf",
+      "bytes": 902822144,
+      "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+    },
+    "qwen4-35b-dflash2-q8": {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+      "path": "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf",
+      "bytes": 431124544,
+      "sha256": "641fb7844ce537112ac48b6a73d24dc5069eddb206e8a4f9e2fe21511640546c"
+    },
+    "qwen4-35b-q4km-1": {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+      "bytes": 23664328800,
+      "sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+    },
+    "qwen4-35b-gsq-iq3xxs-1": {
+      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+      "revision": "5ad37d0645bfce69cab202c1077fad1243e25bed",
+      "path": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "bytes": 15537914144,
+      "sha256": "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"
+    },
+    "qwen4-35b-fp8": {
+      "repo": "mrsirg97-rgb/Qwen4-35B-A3B-FP8-GGUF",
+      "revision": "15ab7f32531d2fc54963c5dfc1fee8c75dbd9f8a",
+      "path": "Qwen4-35B-A3B-FP8.gguf",
+      "bytes": 39821326752,
+      "sha256": "5ff253d0144b529fe16f947fce897a701a00f0012ce1e5ab2e8f22796cba59e3"
+    },
+    "qwen4-35b-fp8-lib-kl2": {
+      "repo": "mrsirg97-rgb/Qwen4-35B-A3B-FP8-liberated-kl2",
+      "revision": "1d7840e228258f7d9fc1a5d8cfa89939f95c77f4",
+      "path": "Qwen4-35B-A3B-FP8-liberated-kl2-overlay.gguf",
+      "bytes": 1686120288,
+      "sha256": "bd399bc8de39410ded76a4747f3337f4d8b0f44d75952d8ed2ed7e85736d8c57"
+    },
+    "qwen4-35b-engram-bf16": {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c",
+      "path": "engram/Qwen4-35B-A3B-engram-BF16.gguf_file",
+      "bytes": 40960917696,
+      "sha256": "a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f"
+    },
+    "osmos35b-q2_0-qat-q8_0": {
+      "repo": "mrsirg97-rgb/osmos35b-GGUF",
+      "revision": "c243c954fd22842cd63ce2ee8a3eb51773fc77e5",
+      "path": "osmos35b-Q2_0-QAT-Q8_0.gguf",
+      "bytes": 16588982688,
+      "sha256": "2e2d96f4d6cd6ecd0e9a222da7f87444c830c02d029f2bc7f9066e14ea45f918"
+    },
+    "npu-ds": {
+      "release": "v0.21.0",
+      "path": "osmos-npu-ds-0.21.0.tar.gz",
+      "bytes": 228809,
+      "sha256": "e13d5487dfde848411dd6698f7be92c7727f3e5105678995eacdd80a9c7fc454"
+    },
+    "npu-lfm3": {
+      "release": "v0.21.0",
+      "path": "osmos-npu-lfm3-0.21.0.tar.gz",
+      "bytes": 16241,
+      "sha256": "2e8967cd98d2a6c1bce28c9d0f0f5d98b6e4b67c63985ccd98c64037cce1e4a7"
+    },
+    "ink2-ud-iq1_s-1": {
+      "repo": "unsloth/Inkling-2-Small-GGUF",
+      "revision": "5ddb81898b5c4910680417d3b3bd8f56a57918a5",
+      "path": "UD-IQ1_S/Inkling-2-Small-UD-IQ1_S-00001-of-00005.gguf",
+      "bytes": 11974905,
+      "sha256": "4d613fc2e8703260074b131809d806608f2bd3d7c4d5582a48f193439bbb0331"
+    },
+    "ink2-ud-iq1_s-2": {
+      "repo": "unsloth/Inkling-2-Small-GGUF",
+      "revision": "5ddb81898b5c4910680417d3b3bd8f56a57918a5",
+      "path": "UD-IQ1_S/Inkling-2-Small-UD-IQ1_S-00002-of-00005.gguf",
+      "bytes": 49921626944,
+      "sha256": "0d1c13320d2a95d71024017f42ee3f82f4222344156796b328ba6e963b511726"
+    },
+    "ink2-ud-iq1_s-3": {
+      "repo": "unsloth/Inkling-2-Small-GGUF",
+      "revision": "5ddb81898b5c4910680417d3b3bd8f56a57918a5",
+      "path": "UD-IQ1_S/Inkling-2-Small-UD-IQ1_S-00003-of-00005.gguf",
+      "bytes": 49719671040,
+      "sha256": "1444cf8b57daee9b92d239093fcb61b5191add08b6a4adff38ff4f98bbe06dfd"
+    },
+    "ink2-ud-iq1_s-4": {
+      "repo": "unsloth/Inkling-2-Small-GGUF",
+      "revision": "5ddb81898b5c4910680417d3b3bd8f56a57918a5",
+      "path": "UD-IQ1_S/Inkling-2-Small-UD-IQ1_S-00004-of-00005.gguf",
+      "bytes": 49206136928,
+      "sha256": "65172d58bf868900599a0c24c39c34d4523510b6885a5c7b62d7e072e55048e1"
+    },
+    "ink2-ud-iq1_s-5": {
+      "repo": "unsloth/Inkling-2-Small-GGUF",
+      "revision": "5ddb81898b5c4910680417d3b3bd8f56a57918a5",
+      "path": "UD-IQ1_S/Inkling-2-Small-UD-IQ1_S-00005-of-00005.gguf",
+      "bytes": 22869555648,
+      "sha256": "989cdc6aab4fdc213bd5118a8a50660a8925b214fd9346bbacaa42ff52a051ba"
+    },
+    "evo-inkling-delta-1": {
+      "repo": "mrsirg97-rgb/osmos-evo-inkling",
+      "revision": "9e8b11f080fed8a9fc4213c53cc1117ee63263c3",
+      "path": "Inkling-2-Small-osmos-evo-inkling-delta-00001-of-00002.gguf",
+      "bytes": 29910188032,
+      "sha256": "c69709a68e88818fb4ad3a5203da9478f4beee1495cdf5c7d03acb8cd6da970d"
+    },
+    "evo-inkling-delta-2": {
+      "repo": "mrsirg97-rgb/osmos-evo-inkling",
+      "revision": "9e8b11f080fed8a9fc4213c53cc1117ee63263c3",
+      "path": "Inkling-2-Small-osmos-evo-inkling-delta-00002-of-00002.gguf",
+      "bytes": 25619243008,
+      "sha256": "4470ad9949c66a37c0d1f387ee2d64b944a3b64293cf38825c10a8b6b66629e7"
+    },
+    "evo-inkling-1": {
+      "derive": {
+        "with": "gguf_assemble",
+        "base": [
+          "ink2-ud-iq1_s-1",
+          "ink2-ud-iq1_s-2",
+          "ink2-ud-iq1_s-3",
+          "ink2-ud-iq1_s-4",
+          "ink2-ud-iq1_s-5"
+        ],
+        "delta": [
+          "evo-inkling-delta-1",
+          "evo-inkling-delta-2"
+        ],
+        "shard": 1
+      },
+      "path": "Inkling-2-Small-osmos-evo-inkling-00001-of-00005.gguf",
+      "bytes": 11974905,
+      "sha256": "4d613fc2e8703260074b131809d806608f2bd3d7c4d5582a48f193439bbb0331"
+    },
+    "evo-inkling-2": {
+      "derive": {
+        "with": "gguf_assemble",
+        "base": [
+          "ink2-ud-iq1_s-1",
+          "ink2-ud-iq1_s-2",
+          "ink2-ud-iq1_s-3",
+          "ink2-ud-iq1_s-4",
+          "ink2-ud-iq1_s-5"
+        ],
+        "delta": [
+          "evo-inkling-delta-1",
+          "evo-inkling-delta-2"
+        ],
+        "shard": 2
+      },
+      "path": "Inkling-2-Small-osmos-evo-inkling-00002-of-00005.gguf",
+      "bytes": 45693518656,
+      "sha256": "feaaa6f0f43ce780d3522caf91b20805ba69220e84cf5a3b3b41531d89cb990b"
+    },
+    "evo-inkling-3": {
+      "derive": {
+        "with": "gguf_assemble",
+        "base": [
+          "ink2-ud-iq1_s-1",
+          "ink2-ud-iq1_s-2",
+          "ink2-ud-iq1_s-3",
+          "ink2-ud-iq1_s-4",
+          "ink2-ud-iq1_s-5"
+        ],
+        "delta": [
+          "evo-inkling-delta-1",
+          "evo-inkling-delta-2"
+        ],
+        "shard": 3
+      },
+      "path": "Inkling-2-Small-osmos-evo-inkling-00003-of-00005.gguf",
+      "bytes": 46868011264,
+      "sha256": "a3d61843bf4291aa9e16225694cc8df4c961066c7ebc901f8b39e0434eeea1af"
+    },
+    "evo-inkling-4": {
+      "derive": {
+        "with": "gguf_assemble",
+        "base": [
+          "ink2-ud-iq1_s-1",
+          "ink2-ud-iq1_s-2",
+          "ink2-ud-iq1_s-3",
+          "ink2-ud-iq1_s-4",
+          "ink2-ud-iq1_s-5"
+        ],
+        "delta": [
+          "evo-inkling-delta-1",
+          "evo-inkling-delta-2"
+        ],
+        "shard": 4
+      },
+      "path": "Inkling-2-Small-osmos-evo-inkling-00004-of-00005.gguf",
+      "bytes": 45865840736,
+      "sha256": "63d3fba135c8be53dd085429691b459c9e19ce1dc135be492c904209961e70ba"
+    },
+    "evo-inkling-5": {
+      "derive": {
+        "with": "gguf_assemble",
+        "base": [
+          "ink2-ud-iq1_s-1",
+          "ink2-ud-iq1_s-2",
+          "ink2-ud-iq1_s-3",
+          "ink2-ud-iq1_s-4",
+          "ink2-ud-iq1_s-5"
+        ],
+        "delta": [
+          "evo-inkling-delta-1",
+          "evo-inkling-delta-2"
+        ],
+        "shard": 5
+      },
+      "path": "Inkling-2-Small-osmos-evo-inkling-00005-of-00005.gguf",
+      "bytes": 19742558656,
+      "sha256": "9240829d2003567acd5701a6125785767004e3fb59d7955685d3156dac3f8413"
+    },
+    "ink2-mtp": {
+      "repo": "mrsirg97-rgb/osmos-evo-inkling",
+      "revision": "9e8b11f080fed8a9fc4213c53cc1117ee63263c3",
+      "path": "mtp/ink2-mtp-q5k.gguf",
+      "bytes": 1273306176,
+      "sha256": "f46d500d702a67166bdec01a1d87593c71e77c6cab5cac9ab7640612dd533f71"
+    },
+    "picks-evo-inkling": {
+      "repo": "mrsirg97-rgb/osmos-evo-inkling",
+      "revision": "9e8b11f080fed8a9fc4213c53cc1117ee63263c3",
+      "path": "picks/osmos-picks.bin",
+      "bytes": 147456,
+      "sha256": "9c136d4387c284c9aa3edb08114ac054727dc98f70be41bfbdd5fc8673c48925"
+    },
+    "osmos1.7b-q8_0": {
+      "repo": "mrsirg97-rgb/osmos1.7b",
+      "revision": "b2ffc31b71c4b03432e8f7be33b66fb7b35cb042",
+      "path": "osmos1.7b-Q8_0.gguf",
+      "bytes": 1846238432,
+      "sha256": "89ae1f3b16eaec08f7e01ca8693030bcd18de54b494ccfd438e8a2243f824989"
+    },
+    "osmos1.7b-q4_0": {
+      "repo": "mrsirg97-rgb/osmos1.7b",
+      "revision": "b2ffc31b71c4b03432e8f7be33b66fb7b35cb042",
+      "path": "osmos1.7b-Q4_0-QAT.gguf",
+      "bytes": 1113103584,
+      "sha256": "7640726c7aac0e80340a8d8865da75c28f1c3b7b66e389b478885d6c0a2a16f1"
+    },
+    "osmos1.7b-dflash2-q4": {
+      "repo": "mrsirg97-rgb/osmos1.7b",
+      "revision": "b2ffc31b71c4b03432e8f7be33b66fb7b35cb042",
+      "path": "osmos1.7b-dflash2-Q4_0-QAT.gguf",
+      "bytes": 190687936,
+      "sha256": "b721cfd1e4b719e3a2f239108b34d2885f36457534e21a3500304ebc41c58669"
+    },
+    "osmos1.7b-lsa": {
+      "repo": "mrsirg97-rgb/osmos1.7b",
+      "revision": "b2ffc31b71c4b03432e8f7be33b66fb7b35cb042",
+      "path": "osmos1.7b-lsa-maps.safetensors",
+      "bytes": 787784,
+      "sha256": "cceb652e75f124501af9feea5957b91da957d0c56c9f65d6eff3bac4d9f73583"
+    },
+    "ink2-mini-1": {
+      "repo": "mrsirg97-rgb/osmos-evo-inkling-mini",
+      "revision": "88b0dcf07777c7a8489b7ec0d14a9734817b6661",
+      "path": "Inkling-2-Mini-00001-of-00002.gguf",
+      "bytes": 2527518496,
+      "sha256": "115e06bba202be19c16698e9b366f782621c8cf5962c6a6dc82ed684ffa52167"
+    },
+    "ink2-mini-2": {
+      "repo": "mrsirg97-rgb/osmos-evo-inkling-mini",
+      "revision": "88b0dcf07777c7a8489b7ec0d14a9734817b6661",
+      "path": "Inkling-2-Mini-00002-of-00002.gguf",
+      "bytes": 17035808928,
+      "sha256": "45a60945c9a91f506fb050b8c5b1051bfa5faa3503a78da9a2c9d902f4ffdf1f"
+    },
+    "ink2-mini-mtp": {
+      "repo": "mrsirg97-rgb/osmos-evo-inkling-mini",
+      "revision": "88b0dcf07777c7a8489b7ec0d14a9734817b6661",
+      "path": "mtp/ink2-mini-mtp-q8.gguf",
+      "bytes": 399393696,
+      "sha256": "5bee2b62fd41797d19a4b2d95c827278650562ae2c4f68d57636c14eef9e8aba"
+    },
+    "ink2-mini-lib-1": {
+      "repo": "mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10",
+      "revision": "10ec620f48dd5adacc33e51f553a7e053c5abb12",
+      "path": "inkling-2-mini-liberated-s3bo2a10-00001-of-00002.gguf",
+      "bytes": 2527518528,
+      "sha256": "ef8570010a54959ddcf43e0c8ae32d72957dfc76f160ddaa0a395947b0e330ec"
+    },
+    "ink2-mini-lib-2": {
+      "repo": "mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10",
+      "revision": "10ec620f48dd5adacc33e51f553a7e053c5abb12",
+      "path": "inkling-2-mini-liberated-s3bo2a10-00002-of-00002.gguf",
+      "bytes": 17035808928,
+      "sha256": "afd1cc94b7b5f0be4708ea9fb12f7b555acd60e3d2cd198706b5f740099c2468"
+    },
+    "ink2-mini-lib-s": {
+      "repo": "mrsirg97-rgb/inkling-2-mini-liberated-s3bo2a10",
+      "revision": "10ec620f48dd5adacc33e51f553a7e053c5abb12",
+      "path": "inkling-2-mini-liberated-s3bo2a10-Q2_0-hybrid.gguf",
+      "bytes": 12149669376,
+      "sha256": "54cf24085630ab356091f381d039f1c2ba1108c534716d12d6bd44b788d4b0ab"
+    },
+    "minicpm5-q8_0": {
+      "repo": "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+      "revision": "9f0e57b2c67d789c4d746ea10090653fa37886c9",
+      "path": "MiniCPM5-15B-A2.5B-Q8_0.gguf",
+      "bytes": 15971711008,
+      "sha256": "ae49af3be3980a40dd8761b9674e73b1324ff1e51afe25044ae3480eb2180f03"
+    },
+    "minicpm5-dspark": {
+      "repo": "openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF",
+      "revision": "fbb7871fae0a29ca526185497e6aafe15e024e99",
+      "path": "MiniCPM5-15B-A2.5B-DSpark.gguf",
+      "bytes": 862445472,
+      "sha256": "13841d58795d722acfe260b30f8ef2bcd7dfa83709309287d399bb7ecd46df9e"
+    },
+    "loop-q4-titus-ckpt": {
+      "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+      "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+      "path": "ckpt_best_alesha_v3.safetensors",
+      "bytes": 104617112,
+      "sha256": "cd1328a223cf9e8b30da5f44c8b051d909de5a1e7e6abf6f1cc3fb963c968494"
+    },
+    "loop-q4-titus-json": {
+      "repo": "sliderforthewin/Looped-Qwen4-35B-A3B",
+      "revision": "7b08957d6bf36562a825e3c248285c37f6c361b6",
+      "path": "ckpt_best_alesha_v3.json",
+      "bytes": 1240,
+      "sha256": "c5c8f6f8e7a11d5189907bad32c18eab99f6aa59c918f5f86c9235837a5f1d1f"
+    },
+    "loop-q4-xupremix-ckpt": {
+      "repo": "xupremix/Looped-Qwen4-35B-A3B",
+      "revision": "563e1c1591295459db4050ba9937d5b64eacfbcc",
+      "path": "ckpt_final.safetensors",
+      "bytes": 218662640,
+      "sha256": "a5c25fa695c4e37fe6677d6246461904eb1c474aed169653a610b9815dc92fd2"
+    },
+    "loop-q4-xupremix-json": {
+      "repo": "xupremix/Looped-Qwen4-35B-A3B",
+      "revision": "563e1c1591295459db4050ba9937d5b64eacfbcc",
+      "path": "ckpt_final.json",
+      "bytes": 7298,
+      "sha256": "d28004f1700d039cb09e7d74c6290fb54c657e5cb3d9e7dca2e15b1a6a57f2f5"
+    },
+    "loop4hc-v30-fp32": {
+      "repo": "0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B",
+      "revision": "4799cbc439b405d1bed9a0762da4fbe05c8da6c2",
+      "path": "loop4hc_v30_qwen4_35b_zero_lora_fp32.safetensors",
+      "bytes": 69637928,
+      "sha256": "9f0f2f9bed59464da6517f306fb074369ce13741924af9cb97b3595462e99214"
+    },
+    "loop4hc-v30-fp32-json": {
+      "repo": "0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B",
+      "revision": "4799cbc439b405d1bed9a0762da4fbe05c8da6c2",
+      "path": "loop4hc_v30_qwen4_35b_zero_lora_fp32.json",
+      "bytes": 579,
+      "sha256": "1566697d8ee3682fbb585619c66dd22de6cc3f0ca9eb0a1f3b74107b0fe02ce9"
+    },
+    "loop4hc-v30-bf16": {
+      "repo": "0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B",
+      "revision": "4799cbc439b405d1bed9a0762da4fbe05c8da6c2",
+      "path": "loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors",
+      "bytes": 34822816,
+      "sha256": "4911eb3d5a60cf3180ec8a47d392547c050e84a1395c139c289a198360e8c151"
+    },
+    "loop4hc-v30-bf16-json": {
+      "repo": "0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B",
+      "revision": "4799cbc439b405d1bed9a0762da4fbe05c8da6c2",
+      "path": "loop4hc_v30_qwen4_35b_zero_lora_bf16.json",
+      "bytes": 579,
+      "sha256": "1566697d8ee3682fbb585619c66dd22de6cc3f0ca9eb0a1f3b74107b0fe02ce9"
+    },
+    "m5-nano-1": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
+      "path": "m5-nano-00001-of-00004.gguf",
+      "bytes": 16729747456,
+      "sha256": "012663bf56cf09a22b5656bfec372a9e0a90e3a0a3800528f122a3ce34ae53ce"
+    },
+    "m5-nano-2": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
+      "path": "m5-nano-00002-of-00004.gguf",
+      "bytes": 17043206144,
+      "sha256": "2fee9bb0908b2eb9ef5c9a5279d54be730745621843a7468e1290412bef080ea"
+    },
+    "m5-nano-3": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
+      "path": "m5-nano-00003-of-00004.gguf",
+      "bytes": 16826376192,
+      "sha256": "342db44aa3f4d421716e4d0597deedb02636111412d56566b7b18c7553bfdaed"
+    },
+    "m5-nano-4": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
+      "path": "m5-nano-00004-of-00004.gguf",
+      "bytes": 7925874688,
+      "sha256": "411c53aee08f85b00625e3be94d92a832674cef5ee09bdde6befee56b32c020d"
+    },
+    "m5-nano-dense-q8": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
+      "path": "m5-nano-dense-q8.gguf",
+      "bytes": 3096887296,
+      "sha256": "55ab2fe14a50bb9efc18ecbca05eaf3a27af48300517553a209398701d49ba2d"
+    },
+    "m5-nano-mmproj-bf16": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+      "revision": "6871c8b93e49c12b3d68784932810b76f7abe18a",
+      "path": "mmproj-m5-nano-bf16.gguf",
+      "bytes": 3341926400,
+      "sha256": "c2aa1924dc7d1fb18d8273e71e97d69d7336e761d3edf39a06cc9a906e6796b5"
+    },
+    "m5-flash-1": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "m5-flash-00001-of-00008.gguf",
+      "bytes": 34111193088,
+      "sha256": "798b857bac673993ba6fb66fd51d358d83743c56a41bb9a6ffd0250a445464b2"
+    },
+    "m5-flash-2": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "m5-flash-00002-of-00008.gguf",
+      "bytes": 33248395264,
+      "sha256": "683e434427c3b52ab855d8aa6cc28beb662d76cf6fb0be31a30fbe3eb620c846"
+    },
+    "m5-flash-3": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "m5-flash-00003-of-00008.gguf",
+      "bytes": 33248395264,
+      "sha256": "30a4a8ce693ea0867c0d03ac494a89b393beb47f7b4806d609e2313769df8480"
+    },
+    "m5-flash-4": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "m5-flash-00004-of-00008.gguf",
+      "bytes": 33421889536,
+      "sha256": "9802ab1f13eb860d4a89b181c197b936bd7e051e9ba95dcef1533976e70f6ece"
+    },
+    "m5-flash-5": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "m5-flash-00005-of-00008.gguf",
+      "bytes": 32871460864,
+      "sha256": "dcf6a27b6c3b676b36227b4daf06f11c8553488f1024ac907187b2f90a17f743"
+    },
+    "m5-flash-6": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "m5-flash-00006-of-00008.gguf",
+      "bytes": 33421889536,
+      "sha256": "645a343b1054dd8c85a2ad3879ee242fac4cc95c8ee9b327984634a2264d01e4"
+    },
+    "m5-flash-7": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "m5-flash-00007-of-00008.gguf",
+      "bytes": 32871460864,
+      "sha256": "b301d71cf99d9e25718c40bd78fd4ceb5f02c4cbac31b6a519178aef3fb7ccab"
+    },
+    "m5-flash-8": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "m5-flash-00008-of-00008.gguf",
+      "bytes": 21677293568,
+      "sha256": "bdd89a32063c437aedc98bc62888958d5a496cdbc56f72f665cd079592fd6bdb"
+    },
+    "m5-flash-dense-q5k": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "m5-flash-dense-q5k.gguf",
+      "bytes": 10293817344,
+      "sha256": "6f95c64734bc64ad352acfafbbe9c610e1e0215bbc1baa6cf536c336ca53180f"
+    },
+    "m5-flash-dense-q8": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "m5-flash-dense-q8.gguf",
+      "bytes": 15887609856,
+      "sha256": "b191500f0c72092e3f57da696284da33c2c1c5ed8c10d3728dc2808ad5141f0f"
+    },
+    "m5-flash-mmproj-bf16": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "mmproj-m5-flash-bf16.gguf",
+      "bytes": 3396984832,
+      "sha256": "6ed7c1825f68bbe2d6e50895eac90935727ef437640edc8a3b34a3a06abeeb04"
+    },
+    "picks-m5-flash": {
+      "repo": "mrsirg97-rgb/NemoChonk-Flash-422B-A24B-Preview-GGUF",
+      "revision": "88b7cf69838dbc018f4543741d91be98336e045a",
+      "path": "osmos-picks.bin",
+      "bytes": 151552,
+      "sha256": "323fb36af65772daebe2b43978ae8422407944aa97883dd18f8776f8c4c58c65"
+    },
+    "muse-glimmer-1.5-q4k": {
+      "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+      "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "bytes": 15686273440,
+      "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"
+    },
+    "muse-glimmer-1.5-dflash2": {
+      "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+      "path": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+      "bytes": 1883980192,
+      "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2"
+    },
+    "muse-glimmer-1.5-mmproj": {
+      "repo": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+      "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+      "bytes": 1664293760,
+      "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827"
+    },
+    "m5-nano-lib-1": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-MXFP4-00001-of-00004.gguf",
+      "bytes": 16729747456,
+      "sha256": "d01fdd8bff28e39e5c86a94c4e7c01294b0a23e7dae3ff1b1eb695d4b010f932"
+    },
+    "m5-nano-lib-2": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-MXFP4-00002-of-00004.gguf",
+      "bytes": 17043206144,
+      "sha256": "dc4adedfe9f688921ee86444b40ae2e40b4181c03d0626556226db5a0ebc19bc"
+    },
+    "m5-nano-lib-3": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-MXFP4-00003-of-00004.gguf",
+      "bytes": 16826376192,
+      "sha256": "f4eacb47a360a2f89ebb66c8755de5480c30b8d15ed4e15428df9c478c1a1dd4"
+    },
+    "m5-nano-lib-4": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-MXFP4-00004-of-00004.gguf",
+      "bytes": 7925874688,
+      "sha256": "a403deb5fc7f084594cfee84e98249fc2685d870249728a1c89a0635aaeb24b7"
+    },
+    "m5-nano-lib-dense-q5k": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-dense-q5k.gguf",
+      "bytes": 2007482368,
+      "sha256": "d2b283fac96e6c1f3f108047675dfddf98a179ec55bb060b9c888e704fcad440"
+    },
+    "m5-nano-lib-dense-q8": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "MXFP4/NemoChonk-Nano-95B-liberated-dense-q8.gguf",
+      "bytes": 3096887296,
+      "sha256": "7b56506b673ce899f7ffe7a1b78eaa39a8f88d12f5fddad5c09c4c4016cb02d2"
+    },
+    "m5-nano-lib-q1-1": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "IQ1_M/NemoChonk-Nano-95B-liberated-QAT-IQ1_M-00001-of-00002.gguf",
+      "bytes": 16403009536,
+      "sha256": "350f4c78d8e25adde43da385fbba729ef3f2f9905db1be7a4eef53f60115b05e"
+    },
+    "m5-nano-lib-q1-2": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "IQ1_M/NemoChonk-Nano-95B-liberated-QAT-IQ1_M-00002-of-00002.gguf",
+      "bytes": 14590771200,
+      "sha256": "73795c6bdfc20b5ce6785ee951d5ade56409fea83e0584a753692b18751c9e56"
+    },
+    "m5-nano-lib-q1-dense-q5k": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "IQ1_M/NemoChonk-Nano-95B-liberated-QAT-dense-q5k.gguf",
+      "bytes": 2007482368,
+      "sha256": "1c94bf889727c19e01cd93aa287b2700017d226537ea6ade07fe56784f3117d4"
+    },
+    "m5-nano-lib-q1-dense-q8": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "IQ1_M/NemoChonk-Nano-95B-liberated-QAT-dense-q8.gguf",
+      "bytes": 3096887296,
+      "sha256": "0b691a13178477e4aebd5bcbe15093991df451f6acc23f2bffdea0c942a49427"
+    },
+    "m5-nano-lib-mmproj-bf16": {
+      "repo": "mrsirg97-rgb/NemoChonk-Nano-95B-A7B-Preview-liberated-GGUF",
+      "revision": "a784da183b323d4c7418acaf1e8aa9de38cbb5dc",
+      "path": "mmproj-NemoChonk-Nano-95B-BF16.gguf",
+      "bytes": 3341926400,
+      "sha256": "c2aa1924dc7d1fb18d8273e71e97d69d7336e761d3edf39a06cc9a906e6796b5"
+    }
   },
   "recur": {
-    "r5a": {
-      "title": "R5-A recurrent-depth adapter (sliderforthewin/Looped-DeepSeek-V4.1-Flash; v41-000060 ~126 MB, an r5a checkpoint ~141 MB): layers 24-35 run T times; --recur",
-      "format": "r5a",
-      "since": "0.27.0", "default": "v41-000060",
-      "checkpoints": {
-        "r5a-000250": {"root": "checkpoints/r5a-000250/", "passes": 2, "cd": 0.3,
-                       "note": "the adapter card's recipe for sushi's STQ-1.75bpw packs (T 2, LoopCD omega 0.3); on the packs here it degrades into word salad (#1)",
-                       "files": ["loop-r5a-000250-loop-json", "loop-r5a-000250-entry", "loop-r5a-000250-core-cfg", "loop-r5a-000250-core", "loop-r5a-000250-coda-cfg", "loop-r5a-000250-coda"]},
-        "r5a-000300": {"root": "checkpoints/r5a-000300/", "passes": 2, "cd": 0,
-                       "note": "the default before v41-000060: T 2, omega 0 (~24% fewer thinking tokens than stock on a reasoning prompt on osmos-evo-1017); on a ~2-bit pack some casual first turns under an agent's system prompt never close their reasoning",
-                       "files": ["loop-r5a-000300-loop-json", "loop-r5a-000300-entry", "loop-r5a-000300-core-cfg", "loop-r5a-000300-core", "loop-r5a-000300-coda-cfg", "loop-r5a-000300-coda"]},
-        "v41-000060": {"root": "checkpoints/v41-000060/", "passes": 2, "cd": 0,
-                       "note": "the default: T 2, omega 0; the coda's LoRAs on layers 36-37 alone (38-39 the stock layers), which clears r5a-000300's reasoning that never closes on casual agent turns (osmos-evo-1017, 15 seeds: 0 stalls against 1)",
-                       "files": ["loop-v41-000060-loop-json", "loop-v41-000060-entry", "loop-v41-000060-core-cfg", "loop-v41-000060-core", "loop-v41-000060-coda-cfg", "loop-v41-000060-coda"]}
-      }
-    },
-    "alesha-v3-qwen38": {
-      "title": "alesha-v3 recurrent-depth adapters for Qwen3.8-Flash-Next (Jason Titus's merged ckpt_final ~281 MB: the default; alesha-pro's ckpt_final ~281 MB, the one it was merged from): an entry, a mixer a core layer and LoRAs on 13 sites; layers 16-31 run T times; --recur",
-      "format": "alesha-v3", "since": "0.27.0", "default": "titus",
-      "checkpoints": {
-        "titus": {"root": "", "passes": 2, "cd": 0,
-                  "note": "the default: T 2 (its card's and its sidecar's), LoopCD off (omega 0); sliderforthewin's merge of alesha-pro's RLVR adapter with a direct-answer tuning (jasontitus/loopedqwen-next)",
-                  "files": ["loop-q38-titus-ckpt", "loop-q38-titus-json"]},
-        "alesha": {"root": "", "passes": 2, "cd": 0,
-                   "note": "T 2 (its card's runs; trained at 4); LoopCD off - its sidecar's loop_cd_thinking (LoopCD on thinking tokens alone) is refused with an omega",
-                   "files": ["loop-q38-alesha-ckpt", "loop-q38-alesha-json"]}
-      }
-    },
     "alesha-v3-qwen4": {
       "title": "alesha-v3 recurrent-depth adapters for Qwen4-35B-A3B (Jason Titus's ckpt_best_alesha_v3 ~105 MB, an entry and 4 mixers: the default; xupremix's ckpt_final ~219 MB, a mixer a core layer and LoRAs on 13 sites): layers 12-27 run T times; --recur",
-      "format": "alesha-v3", "since": "0.27.0", "default": "titus",
+      "format": "alesha-v3",
+      "since": "0.27.0",
+      "default": "titus",
       "checkpoints": {
-        "titus": {"root": "", "passes": 3, "cd": 0,
-                  "note": "the default: T 3 (its trained passes), LoopCD off (the sidecar's omega 0); every LoRA all zero, so the bridges alone run",
-                  "files": ["loop-q4-titus-ckpt", "loop-q4-titus-json"]},
-        "xupremix": {"root": "", "passes": 2, "cd": 0,
-                     "note": "T 2 (its card's looped run); LoopCD off - its sidecar's loop_cd_thinking (LoopCD on thinking tokens alone) is refused with an omega, and T 1 here is the stock model, not the card's 'T=1 (coda on)'",
-                     "files": ["loop-q4-xupremix-ckpt", "loop-q4-xupremix-json"]}
+        "titus": {
+          "root": "",
+          "passes": 3,
+          "cd": 0,
+          "note": "the default: T 3 (its trained passes), LoopCD off (the sidecar's omega 0); every LoRA all zero, so the bridges alone run",
+          "files": [
+            "loop-q4-titus-ckpt",
+            "loop-q4-titus-json"
+          ]
+        },
+        "xupremix": {
+          "root": "",
+          "passes": 2,
+          "cd": 0,
+          "note": "T 2 (its card's looped run); LoopCD off - its sidecar's loop_cd_thinking (LoopCD on thinking tokens alone) is refused with an omega, and T 1 here is the stock model, not the card's 'T=1 (coda on)'",
+          "files": [
+            "loop-q4-xupremix-ckpt",
+            "loop-q4-xupremix-json"
+          ]
+        }
       }
     },
     "loop4hc": {
       "title": "Loop4-HC v3.0 recurrent-depth adapter (0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B, Apache-2.0; FP32 ~70 MB, BF16 ~35 MB): layers 12-27 run T times, depth-attention bridges over the passes; --recur loop4hc [--recur-prompt-split]",
       "format": "loop4hc",
-      "since": "0.27.0", "default": "loop4hc",
+      "since": "0.27.0",
+      "default": "loop4hc",
       "checkpoints": {
-        "loop4hc": {"root": "", "passes": 3, "cd": 0, "cd_ref": "first",
-                    "note": "the FP32 export, T 3 (the card's Uniform T=3), LoopCD off (the card's 0.15 is for reasoning)",
-                    "files": ["loop4hc-v30-fp32", "loop4hc-v30-fp32-json"]},
-        "loop4hc-bf16": {"root": "", "passes": 3, "cd": 0, "cd_ref": "first",
-                         "note": "the BF16 export: the same adapter rounded to BF16 (widened to F32 at load), half the download",
-                         "files": ["loop4hc-v30-bf16", "loop4hc-v30-bf16-json"]}
+        "loop4hc": {
+          "root": "",
+          "passes": 3,
+          "cd": 0,
+          "cd_ref": "first",
+          "note": "the FP32 export, T 3 (the card's Uniform T=3), LoopCD off (the card's 0.15 is for reasoning)",
+          "files": [
+            "loop4hc-v30-fp32",
+            "loop4hc-v30-fp32-json"
+          ]
+        },
+        "loop4hc-bf16": {
+          "root": "",
+          "passes": 3,
+          "cd": 0,
+          "cd_ref": "first",
+          "note": "the BF16 export: the same adapter rounded to BF16 (widened to F32 at load), half the download",
+          "files": [
+            "loop4hc-v30-bf16",
+            "loop4hc-v30-bf16-json"
+          ]
+        }
       }
     }
   },
-  "aliases": {"osmos-evo-a": "osmos-evo-1017", "vibes1.7b": "osmos1.7b-q8", "osmos1.7b": "osmos1.7b-q8", "qwen4-35b-a3b": "qwen4-35b-a3b-q4"},
+  "aliases": {
+    "vibes1.7b": "osmos1.7b-q8",
+    "osmos1.7b": "osmos1.7b-q8",
+    "qwen4-35b-a3b": "qwen4-35b-a3b-q4"
+  },
+  "deprecated": {
+    "hy4-flash": "deprecated in v0.34.3 (engine and kernel support kept for existing installs); see --list for active packs",
+    "osmos-evo-hy4": "deprecated in v0.34.3 (engine and kernel support kept for existing installs); see --list for active packs",
+    "osmos-evo-1017": "deprecated in v0.34.3: superseded by osmos-evo-1214 (engine and kernel support kept for existing installs)",
+    "osmos-evo-a": "deprecated in v0.34.3: superseded by osmos-evo-1214 (engine and kernel support kept for existing installs)",
+    "osmos-evo-1017-fast": "deprecated in v0.34.3: superseded by osmos-evo-1214-s (engine and kernel support kept for existing installs)",
+    "ud-iq1_s": "deprecated in v0.34.3: superseded by ud-iq1_m-1214 (engine and kernel support kept for existing installs)",
+    "ud-iq1_m": "deprecated in v0.34.3: superseded by ud-iq1_m-1214 (engine and kernel support kept for existing installs)",
+    "ud-iq2_xxs": "deprecated in v0.34.3: superseded by ud-q2_k_xl-1214 (engine and kernel support kept for existing installs)",
+    "gsq-rco-coder": "deprecated in v0.34.3: superseded by osmos-evo-1214 (engine and kernel support kept for existing installs)",
+    "gsq-rco-coder-uncensored": "deprecated in v0.34.3: superseded by osmos-evo-1214 (engine and kernel support kept for existing installs)",
+    "qwen38-ud-iq3_xxs": "deprecated in v0.34.3: superseded by qwen4-35b-a3b-q4 / qwen4-35b-a3b-fp8 (engine and kernel support kept for existing installs)",
+    "qwen38-ud-q4_k_xl": "deprecated in v0.34.3: superseded by qwen4-35b-a3b-fp8 (engine and kernel support kept for existing installs)"
+  },
   "packs": {
     "osmos-evo-1214": {
-      "title": "DeepSeek-V4.1-Flash-1214 osmos-evo-1214 (zero 1-bit: IQ2_XXS/IQ2_XS/Q2_K experts + Q6_K/Q8_0 dense + MXFP8 Engram + IQ2_XS DSpark), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1601, "agent_kld": 0.0244},
-      "shards": ["evo-1214-1", "evo-1214-2", "evo-1214-3", "evo-1214-4", "evo-1214-5"], "gpu_gib": 28,
-      "table": null, "engram": "engram-1214-mxfp8",
-      "picks": "picks-evo-1214", "drafter": ["drafter-1214-bin", "drafter-1214-json"], "overlay": null, "dense_q5k": "evo-1214-dense-q5k", "npu": "npu-ds",
-      "rig": {"id": "deepseek-1214-evo", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
-              "aliases": ["ds-evo-1214", "ds1214"]},
-      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
+      "title": "DeepSeek-V4.1-Flash-1214 osmos-evo-1214 (zero 1-bit: IQ2_XXS/IQ2_XS/Q2_K experts + Q6_K/Q8_0 dense + MXFP8 Engram + IQ2_XS DSpark), 1M context (shorter: --ctx 512k)",
+      "quality": {
+        "wiki_kld": 0.1601,
+        "agent_kld": 0.0244
+      },
+      "shards": [
+        "evo-1214-1",
+        "evo-1214-2",
+        "evo-1214-3",
+        "evo-1214-4",
+        "evo-1214-5"
+      ],
+      "gpu_gib": 28,
+      "table": null,
+      "engram": "engram-1214-mxfp8",
+      "picks": "picks-evo-1214",
+      "drafter": [
+        "drafter-1214-bin",
+        "drafter-1214-json"
+      ],
+      "overlay": null,
+      "dense_q5k": "evo-1214-dense-q5k",
+      "npu": "npu-ds",
+      "rig": {
+        "id": "deepseek-1214-evo",
+        "max_tokens": 262144,
+        "reserve": 131072,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "max",
+        "aliases": [
+          "ds-evo-1214",
+          "ds1214"
+        ]
+      },
+      "settings": {
+        "no_guess": true,
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 1.0
+      }
     },
     "osmos-evo-1214-s": {
-      "title": "DeepSeek-V4.1-Flash-1214 osmos-evo-1214-s (124.7 GB, Strix Halo 128 GB edition: all 384 experts, IQ1_S/IQ2_XXS fast-path experts + Q6_K/Q8_0 dense + MXFP8 Engram + IQ2_XS DSpark), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.2926, "agent_kld": 0.0354},
-      "shards": ["evo-1214-s-1", "evo-1214-s-2", "evo-1214-s-3", "evo-1214-s-4"], "gpu_gib": 26,
-      "table": null, "engram": "engram-1214-mxfp8",
-      "picks": "picks-evo-1214-s", "drafter": ["drafter-1214-bin", "drafter-1214-json"], "overlay": null, "dense_q5k": "evo-1214-dense-q5k", "npu": "npu-ds",
-      "rig": {"id": "deepseek-1214-evo-s", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
-              "aliases": ["ds-evo-1214-s", "ds1214-s"]},
-      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
+      "title": "DeepSeek-V4.1-Flash-1214 osmos-evo-1214-s (124.7 GB, Strix Halo 128 GB edition: all 384 experts, IQ1_S/IQ2_XXS fast-path experts + Q6_K/Q8_0 dense + MXFP8 Engram + IQ2_XS DSpark), 1M context (shorter: --ctx 512k)",
+      "quality": {
+        "wiki_kld": 0.2926,
+        "agent_kld": 0.0354
+      },
+      "shards": [
+        "evo-1214-s-1",
+        "evo-1214-s-2",
+        "evo-1214-s-3",
+        "evo-1214-s-4"
+      ],
+      "gpu_gib": 26,
+      "table": null,
+      "engram": "engram-1214-mxfp8",
+      "picks": "picks-evo-1214-s",
+      "drafter": [
+        "drafter-1214-bin",
+        "drafter-1214-json"
+      ],
+      "overlay": null,
+      "dense_q5k": "evo-1214-dense-q5k",
+      "npu": "npu-ds",
+      "rig": {
+        "id": "deepseek-1214-evo-s",
+        "max_tokens": 262144,
+        "reserve": 131072,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "max",
+        "aliases": [
+          "ds-evo-1214-s",
+          "ds1214-s"
+        ]
+      },
+      "settings": {
+        "no_guess": true,
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 1.0
+      }
     },
     "ud-iq1_m-1214": {
       "title": "DeepSeek-V4.1-Flash-1214 UD-IQ1_M (Unsloth, 139.8 GB: IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S experts, zero IQ1_M + MXFP8 Engram + IQ2_XS DSpark), 1M context (shorter: --ctx 512k)",
-      "shards": ["ud-iq1_m-1214-1", "ud-iq1_m-1214-2", "ud-iq1_m-1214-3", "ud-iq1_m-1214-4"], "gpu_gib": 28,
-      "table": null, "engram": "engram-1214-mxfp8",
-      "picks": "picks-evo-1214", "drafter": ["drafter-1214-bin", "drafter-1214-json"], "overlay": null, "dense_q5k": "evo-1214-dense-q5k", "npu": "npu-ds",
-      "rig": {"id": "deepseek-1214-ud-m", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
-              "aliases": ["ds1214-m", "ds1214-ud-m"]},
-      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
+      "shards": [
+        "ud-iq1_m-1214-1",
+        "ud-iq1_m-1214-2",
+        "ud-iq1_m-1214-3",
+        "ud-iq1_m-1214-4"
+      ],
+      "gpu_gib": 28,
+      "table": null,
+      "engram": "engram-1214-mxfp8",
+      "picks": "picks-evo-1214",
+      "drafter": [
+        "drafter-1214-bin",
+        "drafter-1214-json"
+      ],
+      "overlay": null,
+      "dense_q5k": "evo-1214-dense-q5k",
+      "npu": "npu-ds",
+      "rig": {
+        "id": "deepseek-1214-ud-m",
+        "max_tokens": 262144,
+        "reserve": 131072,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "max",
+        "aliases": [
+          "ds1214-m",
+          "ds1214-ud-m"
+        ]
+      },
+      "settings": {
+        "no_guess": true,
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 1.0
+      }
     },
     "ud-q2_k_xl-1214": {
       "title": "DeepSeek-V4.1-Flash-1214 UD-Q2_K_XL (Unsloth, 199.6 GB: MXFP4/IQ3_S/IQ3_XXS/IQ2_S/IQ2_XS/IQ2_XXS experts, zero 1-bit + Q8_0/Q6_K dense + MXFP8 Engram + IQ2_XS DSpark), 1M context (shorter: --ctx 512k)",
-      "shards": ["ud-q2_k_xl-1214-1", "ud-q2_k_xl-1214-2", "ud-q2_k_xl-1214-3", "ud-q2_k_xl-1214-4", "ud-q2_k_xl-1214-5", "ud-q2_k_xl-1214-6"], "gpu_gib": 31,
-      "table": null, "engram": "engram-1214-mxfp8",
-      "picks": "picks-evo-1214", "drafter": ["drafter-1214-bin", "drafter-1214-json"], "overlay": null, "dense_q5k": "evo-1214-dense-q5k", "npu": "npu-ds",
-      "rig": {"id": "deepseek-1214-ud-q2", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
-              "aliases": ["ds1214-q2", "ds1214-ud-q2"]},
-      "settings": {"no_guess": false, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
-    },
-    "osmos-evo-1017": {
-      "title": "DeepSeek-V4.1-Flash-1017 osmos-evo-1017: halfway from UD-IQ1_M's quality to UD-IQ2_XXS's, faster than either, 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1578, "agent_kld": 0.0422},
-      "shards": ["evo-a2-1", "evo-a2-2", "evo-a2-3", "evo-a2-4"], "gpu_gib": 7,
-      "recur": "r5a",
-      "table": null, "engram": "engram-mxfp8",
-      "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_m", "npu": "npu-ds",
-      "rig": {"id": "deepseek-1017-evo", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
-              "aliases": ["ds-evo", "deepseek-1017-evo-a"]},
-      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
-    },
-    "osmos-evo-1017-fast": {
-      "title": "DeepSeek-V4.1-Flash-1017 osmos-evo-1017 pruned: each layer's 271 most-used experts of 384, wholly in memory on a 128 GB box - faster at depth and with many agents, weaker on general knowledge; evo's files (nothing more to fetch), 1M context (shorter: --ctx 512k)",
-      "shards": ["evo-a2-1", "evo-a2-2", "evo-a2-3", "evo-a2-4"], "gpu_gib": 7,
-      "recur": "r5a",
-      "table": null, "engram": "engram-mxfp8",
-      "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_m", "npu": "npu-ds",
-      "rig": {"id": "deepseek-1017-evo-fast", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
-              "aliases": ["ds-evo-fast"]},
-      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0, "keep": 271}
-    },
-    "ud-iq1_s": {
-      "title": "DeepSeek-V4.1-Flash-1017 UD-IQ1_S (speed), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.2592, "agent_kld": 0.0664},
-      "shards": ["ud-iq1_s-1", "ud-iq1_s-2", "ud-iq1_s-3", "ud-iq1_s-4"],
-      "table": null, "engram": "engram-mxfp8",
-      "picks": "picks-ud-iq1_s", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_s", "npu": "npu-ds",
-      "rig": {"id": "deepseek-1017-ud-s", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
-              "aliases": ["ds-s"]},
-      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
-    },
-    "ud-iq1_m": {
-      "title": "DeepSeek-V4.1-Flash-1017 UD-IQ1_M (quality), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1895, "agent_kld": 0.0479},
-      "shards": ["ud-iq1_m-1", "ud-iq1_m-2", "ud-iq1_m-3", "ud-iq1_m-4"], "gpu_gib": 8,
-      "table": null, "engram": "engram-mxfp8",
-      "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq1_m", "npu": "npu-ds",
-      "rig": {"id": "deepseek-1017-ud-m", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
-              "aliases": ["ds-m"]},
-      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
-    },
-    "ud-iq2_xxs": {
-      "title": "DeepSeek-V4.1-Flash-1017 UD-IQ2_XXS (slow, the closest to the model), 1M context (shorter: --ctx 512k)", "quality": {"wiki_kld": 0.1255, "agent_kld": 0.0361},
-      "shards": ["ud-iq2_xxs-1", "ud-iq2_xxs-2", "ud-iq2_xxs-3", "ud-iq2_xxs-4", "ud-iq2_xxs-5"],
-      "table": null, "engram": "engram-mxfp8",
-      "picks": "picks-ud-iq1_m", "drafter": ["drafter-bin", "drafter-json"], "overlay": "abl-ud-iq2_xxs", "npu": "npu-ds",
-      "rig": {"id": "deepseek-1017-ud-l", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "max",
-              "aliases": ["ds-l"]},
-      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
-    },
-    "gsq-rco-coder": {
-      "title": "DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder (ISTA-DASLab, 192 experts, 72.1 GB all-resident), 1M context (shorter: --ctx 512k)",
-      "shards": ["gsq-coder-1", "gsq-coder-2", "gsq-coder-3", "gsq-coder-4", "gsq-coder-5"], "gpu_gib": 23,
-      "table": null, "engram": "engram-mxfp8",
-      "picks": null, "drafter": ["drafter-bin", "drafter-json"], "overlay": null, "npu": "npu-ds",
-      "rig": {"id": "deepseek-1017-coder", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "low",
-              "aliases": ["ds-coder"]},
-      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
-    },
-    "gsq-rco-coder-uncensored": {
-      "title": "DeepSeek-V4.1-Flash-1017 Uncensored GSQ-RCO Coder (Abiray, 192 experts, 72.1 GB all-resident), 1M context (shorter: --ctx 512k)",
-      "shards": ["gsq-coder-unc-1", "gsq-coder-unc-2", "gsq-coder-unc-3", "gsq-coder-unc-4", "gsq-coder-unc-5"], "gpu_gib": 23,
-      "table": null, "engram": "engram-mxfp8",
-      "picks": null, "drafter": ["drafter-bin", "drafter-json"], "overlay": null, "npu": "npu-ds",
-      "rig": {"id": "deepseek-1017-coder-uncensored", "max_tokens": 262144, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "low",
-              "aliases": ["ds-coder-uncensored"]},
-      "settings": {"no_guess": true, "max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0}
-    },
-    "qwen38-ud-iq3_xxs": {
-      "title": "Qwen3.8-Flash-Next UD-IQ3_XXS (drafted by its MTP head), 512K context (1M: --ctx 1m, YaRN: slightly weaker on short text)",
-      "shards": ["qwen38-iq3xxs-1", "qwen38-iq3xxs-2", "qwen38-iq3xxs-3", "qwen38-iq3xxs-4"], "gpu_gib": 40,
-      "recur": "alesha-v3-qwen38",
-      "table": null, "picks": null, "drafter": ["qwen38-mtp"], "drafter_kind": "mtp", "overlay": "abl-qwen38-ud-iq3_xxs", "npu": "npu-qwen",
-      "mmproj": "qwen38-mmproj-bf16",
-      "rig": {"id": "qwen3.8-flash-next", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "medium", "xhigh"], "effort": "xhigh",
-              "aliases": ["qwen"]},
-      "settings": {"max_context": 524288, "max_tokens": 4096}
-    },
-    "qwen38-ud-q4_k_xl": {
-      "title": "Qwen3.8-Flash-Next UD-Q4_K_XL (the larger quant; slower, no better on our text), 512K context (1M: --ctx 1m, YaRN: slightly weaker on short text)",
-      "shards": ["qwen38-q4kxl-1", "qwen38-q4kxl-2", "qwen38-q4kxl-3", "qwen38-q4kxl-4"],
-      "recur": "alesha-v3-qwen38",
-      "table": null, "picks": null, "drafter": ["qwen38-mtp"], "drafter_kind": "mtp", "overlay": "abl-qwen38-ud-q4_k_xl",
-      "mmproj": "qwen38-mmproj-bf16",
-      "rig": {"id": "qwen3.8-flash-next-l", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "medium", "xhigh"], "effort": "xhigh",
-              "aliases": ["qwen-l"]},
-      "settings": {"max_context": 524288, "max_tokens": 4096, "stream_ngram": true}
+      "shards": [
+        "ud-q2_k_xl-1214-1",
+        "ud-q2_k_xl-1214-2",
+        "ud-q2_k_xl-1214-3",
+        "ud-q2_k_xl-1214-4",
+        "ud-q2_k_xl-1214-5",
+        "ud-q2_k_xl-1214-6"
+      ],
+      "gpu_gib": 31,
+      "table": null,
+      "engram": "engram-1214-mxfp8",
+      "picks": "picks-evo-1214",
+      "drafter": [
+        "drafter-1214-bin",
+        "drafter-1214-json"
+      ],
+      "overlay": null,
+      "dense_q5k": "evo-1214-dense-q5k",
+      "npu": "npu-ds",
+      "rig": {
+        "id": "deepseek-1214-ud-q2",
+        "max_tokens": 262144,
+        "reserve": 131072,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "max",
+        "aliases": [
+          "ds1214-q2",
+          "ds1214-ud-q2"
+        ]
+      },
+      "settings": {
+        "no_guess": false,
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 1.0
+      }
     },
     "osmos-evo-inkling": {
       "title": "Inkling-2-Small osmos-evo-inkling: UD-IQ1_S with its downs IQ2_S / IQ3_XXS and its attention and head Q5_K, drafted by its DSpark head, 512K context (q8/q8 KV; longer: --ctx 1m)",
-      "quality": {"wiki_kld": 0.1959},
-      "shards": ["evo-inkling-1", "evo-inkling-2", "evo-inkling-3", "evo-inkling-4", "evo-inkling-5"], "gpu_gib": 21,
+      "quality": {
+        "wiki_kld": 0.1959
+      },
+      "shards": [
+        "evo-inkling-1",
+        "evo-inkling-2",
+        "evo-inkling-3",
+        "evo-inkling-4",
+        "evo-inkling-5"
+      ],
+      "gpu_gib": 21,
       "table": null,
       "picks": "picks-evo-inkling",
-      "drafter": ["ink2-mtp"],
+      "drafter": [
+        "ink2-mtp"
+      ],
       "drafter_kind": "mtp",
       "overlay": null,
       "npu": null,
-      "rig": {"id": "inkling-2-small-evo", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "high", "aliases": ["inkling"]},
-      "settings": {"max_context": 524288, "max_tokens": 4096, "kv_q8": true, "temperature": 1.0}
+      "rig": {
+        "id": "inkling-2-small-evo",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "high",
+        "aliases": [
+          "inkling"
+        ]
+      },
+      "settings": {
+        "max_context": 524288,
+        "max_tokens": 4096,
+        "kv_q8": true,
+        "temperature": 1.0
+      }
     },
     "osmos1.7b-q8": {
       "title": "osmos1.7b v-r20+EI2+RL1 (LFM3-1.7B, Q8_0, trained against a Q4_0 KV cache) with Q4_0-QAT DFlash2 drafter and 512K latent sparse attention",
-      "shards": ["osmos1.7b-q8_0"], "gpu_gib": 9,
-      "table": null, "picks": null, "drafter": ["osmos1.7b-dflash2-q4"], "drafter_kind": "dflash2", "overlay": null, "lsa": "osmos1.7b-lsa", "npu": "npu-lfm3",
-      "rig": {"id": "osmos1.7b-q8", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "high"], "effort": "high", "aliases": ["osmos-1.7b-q8", "osmos1.7b", "vibes1.7b", "vibes"]},
-      "settings": {"max_context": 524288, "max_tokens": 4096, "preserve_thinking": true, "temperature": 0.1, "top_k": 50}
+      "shards": [
+        "osmos1.7b-q8_0"
+      ],
+      "gpu_gib": 9,
+      "table": null,
+      "picks": null,
+      "drafter": [
+        "osmos1.7b-dflash2-q4"
+      ],
+      "drafter_kind": "dflash2",
+      "overlay": null,
+      "lsa": "osmos1.7b-lsa",
+      "npu": "npu-lfm3",
+      "rig": {
+        "id": "osmos1.7b-q8",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "high"
+        ],
+        "effort": "high",
+        "aliases": [
+          "osmos-1.7b-q8",
+          "osmos1.7b",
+          "vibes1.7b",
+          "vibes"
+        ]
+      },
+      "settings": {
+        "max_context": 524288,
+        "max_tokens": 4096,
+        "preserve_thinking": true,
+        "temperature": 0.1,
+        "top_k": 50
+      }
     },
     "osmos1.7b-q4": {
       "title": "osmos1.7b v-r20+EI2+RL1 (LFM3-1.7B, Q4_0-QAT, trained against a Q4_0 KV cache) with Q4_0-QAT DFlash2 drafter and 512K latent sparse attention",
-      "shards": ["osmos1.7b-q4_0"], "gpu_gib": 8,
-      "table": null, "picks": null, "drafter": ["osmos1.7b-dflash2-q4"], "drafter_kind": "dflash2", "overlay": null, "lsa": "osmos1.7b-lsa", "npu": null,
-      "rig": {"id": "osmos1.7b-q4", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "high"], "effort": "high", "aliases": ["osmos-1.7b-q4"]},
-      "settings": {"max_context": 524288, "max_tokens": 4096, "preserve_thinking": true, "temperature": 0.1, "top_k": 50}
-    },
-    "osmos-evo-hy4": {
-      "title": "Tencent Hy4-flash osmos-evo-hy4: AngelSlim's Q3_K with its dense matrices and head Q6_K (GPTQ) and its routed experts IQ4_XS from the release's BF16 - closer to the release, faster plain - with its DFly2 drafter, 1M context", "quality": {"wiki_kld": 0.2541, "agent_kld": 0.0556},
-      "shards": ["evo-hy4-1", "evo-hy4-2"], "gpu_gib": 17,
-      "table": null, "picks": null, "drafter": ["hy4-dfly2"], "drafter_kind": "dfly", "overlay": null,
-      "rig": {"id": "hy4-flash-evo", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "max"], "effort": "high", "aliases": ["hy4-evo"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096}
-    },
-    "hy4-flash": {
-      "title": "Tencent Hy4-flash (AngelSlim's Q3_K) with its DFly2 drafter, 1M context", "quality": {"wiki_kld": 0.3321, "agent_kld": 0.0728},
-      "shards": ["hy4-q3k-1", "hy4-q3k-2"], "gpu_gib": 17,
-      "table": null, "picks": null, "drafter": ["hy4-dfly2"], "drafter_kind": "dfly", "overlay": null,
-      "rig": {"id": "hy4-flash", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "max"], "effort": "high", "aliases": ["hy4"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096}
+      "shards": [
+        "osmos1.7b-q4_0"
+      ],
+      "gpu_gib": 8,
+      "table": null,
+      "picks": null,
+      "drafter": [
+        "osmos1.7b-dflash2-q4"
+      ],
+      "drafter_kind": "dflash2",
+      "overlay": null,
+      "lsa": "osmos1.7b-lsa",
+      "npu": null,
+      "rig": {
+        "id": "osmos1.7b-q4",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "high"
+        ],
+        "effort": "high",
+        "aliases": [
+          "osmos-1.7b-q4"
+        ]
+      },
+      "settings": {
+        "max_context": 524288,
+        "max_tokens": 4096,
+        "preserve_thinking": true,
+        "temperature": 0.1,
+        "top_k": 50
+      }
     },
     "inkling-2-mini": {
       "title": "Inkling-2-Mini (Thinking Machines' release: NVFP4 / MXFP8 experts, BF16 dense) with its DSpark head, every expert in memory, 1M context",
-      "shards": ["ink2-mini-1", "ink2-mini-2"], "gpu_gib": 10,
-      "table": null, "picks": null, "drafter": ["ink2-mini-mtp"], "drafter_kind": "mtp", "overlay": null,
-      "rig": {"id": "inkling-2-mini", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "high", "aliases": ["mini"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096, "kv_q8": true, "temperature": 1.0, "int8": false}
+      "shards": [
+        "ink2-mini-1",
+        "ink2-mini-2"
+      ],
+      "gpu_gib": 10,
+      "table": null,
+      "picks": null,
+      "drafter": [
+        "ink2-mini-mtp"
+      ],
+      "drafter_kind": "mtp",
+      "overlay": null,
+      "rig": {
+        "id": "inkling-2-mini",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "high",
+        "aliases": [
+          "mini"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "kv_q8": true,
+        "temperature": 1.0,
+        "int8": false
+      }
     },
     "inkling-2-mini-liberated": {
       "title": "Inkling-2-Mini-liberated (s3bo2a10: NVFP4 / MXFP8 experts, BF16 dense) with its DSpark head, every expert in memory, 1M context",
-      "shards": ["ink2-mini-lib-1", "ink2-mini-lib-2"], "gpu_gib": 10,
-      "table": null, "picks": null, "drafter": ["ink2-mini-mtp"], "drafter_kind": "mtp", "overlay": null,
-      "rig": {"id": "inkling-2-mini-liberated", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "high", "aliases": ["mini-lib"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096, "kv_q8": true, "temperature": 1.0, "int8": false}
+      "shards": [
+        "ink2-mini-lib-1",
+        "ink2-mini-lib-2"
+      ],
+      "gpu_gib": 10,
+      "table": null,
+      "picks": null,
+      "drafter": [
+        "ink2-mini-mtp"
+      ],
+      "drafter_kind": "mtp",
+      "overlay": null,
+      "rig": {
+        "id": "inkling-2-mini-liberated",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "high",
+        "aliases": [
+          "mini-lib"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "kv_q8": true,
+        "temperature": 1.0,
+        "int8": false
+      }
     },
     "inkling-2-mini-liberated-s": {
       "title": "Inkling-2-Mini-liberated-s (s3bo2a10 Q2_0-hybrid: NVFP4 core, Q2_0 outer, Q8_0 dense) with its DSpark head, every expert in memory, 1M context",
-      "shards": ["ink2-mini-lib-s"], "gpu_gib": 7,
-      "table": null, "picks": null, "drafter": ["ink2-mini-mtp"], "drafter_kind": "mtp", "overlay": null,
-      "rig": {"id": "inkling-2-mini-liberated-s", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "high", "max"], "effort": "high", "aliases": ["mini-lib-s"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096, "kv_q8": true, "temperature": 1.0, "int8": false}
+      "shards": [
+        "ink2-mini-lib-s"
+      ],
+      "gpu_gib": 7,
+      "table": null,
+      "picks": null,
+      "drafter": [
+        "ink2-mini-mtp"
+      ],
+      "drafter_kind": "mtp",
+      "overlay": null,
+      "rig": {
+        "id": "inkling-2-mini-liberated-s",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "high",
+        "aliases": [
+          "mini-lib-s"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "kv_q8": true,
+        "temperature": 1.0,
+        "int8": false
+      }
     },
     "minicpm5": {
-      "title": "OpenBMB MiniCPM5-15B-A2.5B (OpenBMB's Q8_0) with its DSpark drafter, every expert in memory, 512K context", "quality": {"wiki_kld": 0.0047, "agent_kld": 0.0063},
-      "shards": ["minicpm5-q8_0"], "gpu_gib": 14,
-      "table": null, "picks": null, "drafter": ["minicpm5-dspark"], "drafter_kind": "dflash", "overlay": null,
-      "rig": {"id": "minicpm5", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "high"], "effort": "high", "aliases": ["minicpm5-q8"]},
-      "settings": {"max_context": 524288, "max_tokens": 4096, "temperature": 1.0, "top_p": 0.95}
+      "title": "OpenBMB MiniCPM5-15B-A2.5B (OpenBMB's Q8_0) with its DSpark drafter, every expert in memory, 512K context",
+      "quality": {
+        "wiki_kld": 0.0047,
+        "agent_kld": 0.0063
+      },
+      "shards": [
+        "minicpm5-q8_0"
+      ],
+      "gpu_gib": 14,
+      "table": null,
+      "picks": null,
+      "drafter": [
+        "minicpm5-dspark"
+      ],
+      "drafter_kind": "dflash",
+      "overlay": null,
+      "rig": {
+        "id": "minicpm5",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "high"
+        ],
+        "effort": "high",
+        "aliases": [
+          "minicpm5-q8"
+        ]
+      },
+      "settings": {
+        "max_context": 524288,
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 0.95
+      }
     },
     "qwen4-35b-a3b-q4": {
-      "title": "Qwen4-35B-A3B UD-Q4_K_M (fast; was qwen4-35b-a3b) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context", "quality": {"wiki_kld": 0.0338},
-      "shards": ["qwen4-35b-q4km-1"], "gpu_gib": 22,
-      "recur": ["alesha-v3-qwen4", "loop4hc"],
-      "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "dflash2": "qwen4-35b-dflash2-q8", "dflash2_feature": "hc_mixed", "overlay": null,
+      "title": "Qwen4-35B-A3B UD-Q4_K_M (fast; was qwen4-35b-a3b) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
+      "quality": {
+        "wiki_kld": 0.0338
+      },
+      "shards": [
+        "qwen4-35b-q4km-1"
+      ],
+      "gpu_gib": 22,
+      "recur": [
+        "alesha-v3-qwen4",
+        "loop4hc"
+      ],
+      "table": null,
+      "engram": "qwen4-35b-engram-bf16",
+      "picks": null,
+      "drafter": [],
+      "drafter_kind": "inline",
+      "dflash2": "qwen4-35b-dflash2-q8",
+      "dflash2_feature": "hc_mixed",
+      "overlay": null,
       "mmproj": "qwen4-35b-mmproj-bf16",
-      "rig": {"id": "qwen4-35b-a3b-q4", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4-s", "qwen4-q4", "qwen4-35b-a3b"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
+      "rig": {
+        "id": "qwen4-35b-a3b-q4",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "low",
+          "high",
+          "xhigh"
+        ],
+        "effort": "high",
+        "aliases": [
+          "qwen4-s",
+          "qwen4-q4",
+          "qwen4-35b-a3b"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "stream_ngram": true,
+        "preserve_thinking": true,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20
+      }
     },
     "qwen4-35b-a3b-gsq-iq3xxs": {
       "title": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS (ISTA-DASLab, 3.25 bpw: 100.2% of BF16 on its card's five benchmarks) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
-      "shards": ["qwen4-35b-gsq-iq3xxs-1"], "gpu_gib": 22,
-      "recur": ["alesha-v3-qwen4", "loop4hc"],
-      "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "dflash2": "qwen4-35b-dflash2-q8", "dflash2_feature": "hc_mixed", "overlay": null,
+      "shards": [
+        "qwen4-35b-gsq-iq3xxs-1"
+      ],
+      "gpu_gib": 22,
+      "recur": [
+        "alesha-v3-qwen4",
+        "loop4hc"
+      ],
+      "table": null,
+      "engram": "qwen4-35b-engram-bf16",
+      "picks": null,
+      "drafter": [],
+      "drafter_kind": "inline",
+      "dflash2": "qwen4-35b-dflash2-q8",
+      "dflash2_feature": "hc_mixed",
+      "overlay": null,
       "mmproj": "qwen4-35b-mmproj-bf16",
-      "rig": {"id": "qwen4-35b-a3b-gsq-iq3xxs", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4-gsq", "qwen4-iq3xxs"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
+      "rig": {
+        "id": "qwen4-35b-a3b-gsq-iq3xxs",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "low",
+          "high",
+          "xhigh"
+        ],
+        "effort": "high",
+        "aliases": [
+          "qwen4-gsq",
+          "qwen4-iq3xxs"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "stream_ngram": true,
+        "preserve_thinking": true,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20
+      }
     },
     "qwen4-35b-a3b-fp8": {
-      "title": "Qwen4-35B-A3B-FP8 (lossless FP8_128 experts + BF16 dense) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context", "quality": {"wiki_kld": 0.0},
-      "shards": ["qwen4-35b-fp8"], "gpu_gib": 30,
-      "recur": ["alesha-v3-qwen4", "loop4hc"],
-      "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "dflash2": "qwen4-35b-dflash2-q8", "dflash2_feature": "hc_mixed", "overlay": "qwen4-35b-fp8-lib-kl2",
+      "title": "Qwen4-35B-A3B-FP8 (lossless FP8_128 experts + BF16 dense) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
+      "quality": {
+        "wiki_kld": 0.0
+      },
+      "shards": [
+        "qwen4-35b-fp8"
+      ],
+      "gpu_gib": 30,
+      "recur": [
+        "alesha-v3-qwen4",
+        "loop4hc"
+      ],
+      "table": null,
+      "engram": "qwen4-35b-engram-bf16",
+      "picks": null,
+      "drafter": [],
+      "drafter_kind": "inline",
+      "dflash2": "qwen4-35b-dflash2-q8",
+      "dflash2_feature": "hc_mixed",
+      "overlay": "qwen4-35b-fp8-lib-kl2",
       "mmproj": "qwen4-35b-mmproj-bf16",
-      "rig": {"id": "qwen4-35b-a3b-fp8", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["qwen4", "qwen4-fp8"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
+      "rig": {
+        "id": "qwen4-35b-a3b-fp8",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "low",
+          "high",
+          "xhigh"
+        ],
+        "effort": "high",
+        "aliases": [
+          "qwen4",
+          "qwen4-fp8"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "stream_ngram": true,
+        "preserve_thinking": true,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20
+      }
     },
     "osmos35b": {
       "title": "osmos35b (Q2_0-QAT experts, 6 FP8_128 layers, Q8_0 dense; liberated + v-r20 + EI2 post-trained Qwen4-35B-A3B) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
-      "shards": ["osmos35b-q2_0-qat-q8_0"], "gpu_gib": 25,
-      "recur": ["alesha-v3-qwen4", "loop4hc"],
-      "table": null, "engram": "qwen4-35b-engram-bf16", "picks": null, "drafter": [], "drafter_kind": "inline", "dflash2": "qwen4-35b-dflash2-q8", "dflash2_feature": "hc_mixed", "overlay": null,
+      "shards": [
+        "osmos35b-q2_0-qat-q8_0"
+      ],
+      "gpu_gib": 25,
+      "recur": [
+        "alesha-v3-qwen4",
+        "loop4hc"
+      ],
+      "table": null,
+      "engram": "qwen4-35b-engram-bf16",
+      "picks": null,
+      "drafter": [],
+      "drafter_kind": "inline",
+      "dflash2": "qwen4-35b-dflash2-q8",
+      "dflash2_feature": "hc_mixed",
+      "overlay": null,
       "mmproj": "qwen4-35b-mmproj-bf16",
-      "rig": {"id": "osmos35b", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "xhigh"], "effort": "high", "aliases": ["osmos-35b", "osmos35b-q2"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": true, "preserve_thinking": true, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
+      "rig": {
+        "id": "osmos35b",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "low",
+          "high",
+          "xhigh"
+        ],
+        "effort": "high",
+        "aliases": [
+          "osmos-35b",
+          "osmos35b-q2"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "stream_ngram": true,
+        "preserve_thinking": true,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 20
+      }
     },
     "nemochonk-nano": {
       "title": "Mistral 5 NemoChonk-Nano-95B-A7B-Preview (lossless MXFP4 experts + MXFP8 attention/shared + BF16 GDP/dense/head, inline MoE MTP drafter; opt-in --q8-dense overlay & --vision Pixtral 30L), all-resident 1M native context",
-      "shards": ["m5-nano-1", "m5-nano-2", "m5-nano-3", "m5-nano-4"], "gpu_gib": 22,
-      "table": null, "picks": null, "drafter": [], "drafter_kind": "inline", "overlay": null, "dense_q8": "m5-nano-dense-q8",
+      "shards": [
+        "m5-nano-1",
+        "m5-nano-2",
+        "m5-nano-3",
+        "m5-nano-4"
+      ],
+      "gpu_gib": 22,
+      "table": null,
+      "picks": null,
+      "drafter": [],
+      "drafter_kind": "inline",
+      "overlay": null,
+      "dense_q8": "m5-nano-dense-q8",
       "mmproj": "m5-nano-mmproj-bf16",
-      "rig": {"id": "nemochonk-nano", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "max"], "effort": "high",
-              "aliases": ["nemochonk", "m5-nano", "mistral5-nano"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
+      "rig": {
+        "id": "nemochonk-nano",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "high",
+        "aliases": [
+          "nemochonk",
+          "m5-nano",
+          "mistral5-nano"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005
+      }
     },
     "nemochonk-flash": {
       "title": "Mistral 5 NemoChonk-Flash-422B-A24B-Preview (lossless MXFP4 experts + BF16 attention/shared/GDP/dense/head, inline MoE MTP drafter, osmos-picks.bin; opt-in --q5k-dense Q5_KR & --q8-dense overlays, --vision Pixtral 30L), streamed 1M native context",
-      "shards": ["m5-flash-1", "m5-flash-2", "m5-flash-3", "m5-flash-4", "m5-flash-5", "m5-flash-6", "m5-flash-7", "m5-flash-8"], "gpu_gib": 59,
-      "table": null, "picks": "picks-m5-flash", "drafter": [], "drafter_kind": "inline", "overlay": null, "dense_q5k": "m5-flash-dense-q5k", "dense_q8": "m5-flash-dense-q8",
+      "shards": [
+        "m5-flash-1",
+        "m5-flash-2",
+        "m5-flash-3",
+        "m5-flash-4",
+        "m5-flash-5",
+        "m5-flash-6",
+        "m5-flash-7",
+        "m5-flash-8"
+      ],
+      "gpu_gib": 59,
+      "table": null,
+      "picks": "picks-m5-flash",
+      "drafter": [],
+      "drafter_kind": "inline",
+      "overlay": null,
+      "dense_q5k": "m5-flash-dense-q5k",
+      "dense_q8": "m5-flash-dense-q8",
       "mmproj": "m5-flash-mmproj-bf16",
-      "rig": {"id": "nemochonk-flash", "max_tokens": 131072, "reserve": 131072, "efforts": ["none", "low", "high", "max"], "effort": "high",
-              "aliases": ["m5-flash", "mistral5-flash", "flash-422b"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
+      "rig": {
+        "id": "nemochonk-flash",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "high",
+        "aliases": [
+          "m5-flash",
+          "mistral5-flash",
+          "flash-422b"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005
+      }
     },
     "muse-glimmer-1.5": {
       "title": "Meta Muse-Glimmer-1.5-30B (official INT4-QAT Q4_K, W4A8 FQ4, hybrid F16 SWA-2048 + Q4_1 global 1M KV) with official DFlash-2 (B=16) drafter & opt-in --vision ViT-G/14, all-resident 1M native context",
-      "shards": ["muse-glimmer-1.5-q4k"], "gpu_gib": 25,
-      "table": null, "picks": null, "drafter": ["muse-glimmer-1.5-dflash2"], "drafter_kind": "dflash2", "overlay": null,
+      "shards": [
+        "muse-glimmer-1.5-q4k"
+      ],
+      "gpu_gib": 25,
+      "table": null,
+      "picks": null,
+      "drafter": [
+        "muse-glimmer-1.5-dflash2"
+      ],
+      "drafter_kind": "dflash2",
+      "overlay": null,
       "mmproj": "muse-glimmer-1.5-mmproj",
-      "rig": {"id": "muse-glimmer-1.5", "max_tokens": 131072, "reserve": 131072, "efforts": ["low", "medium", "high", "xhigh"], "effort": "high",
-              "aliases": ["muse", "muse-glimmer", "glimmer"]},
-      "settings": {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0, "top_p": 0.95, "top_k": 64}
+      "rig": {
+        "id": "muse-glimmer-1.5",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "effort": "high",
+        "aliases": [
+          "muse",
+          "muse-glimmer",
+          "glimmer"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 0.95,
+        "top_k": 64
+      }
+    },
+    "nemochonk-nano-liberated": {
+      "title": "Mistral 5 NemoChonk-Nano-95B-A7B-Preview Liberated (lossless MXFP4 experts + MXFP8 attention/shared + BF16 GDP/dense/head, inline MoE MTP drafter; opt-in --q5k-dense, --q8-dense & --vision Pixtral 30L), 1M native context",
+      "shards": [
+        "m5-nano-lib-1",
+        "m5-nano-lib-2",
+        "m5-nano-lib-3",
+        "m5-nano-lib-4"
+      ],
+      "gpu_gib": 22,
+      "table": null,
+      "picks": null,
+      "drafter": [],
+      "drafter_kind": "inline",
+      "overlay": null,
+      "dense_q5k": "m5-nano-lib-dense-q5k",
+      "dense_q8": "m5-nano-lib-dense-q8",
+      "mmproj": "m5-nano-lib-mmproj-bf16",
+      "rig": {
+        "id": "nemochonk-nano-liberated",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "high",
+        "aliases": [
+          "nemochonk-lib",
+          "m5-nano-lib"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005
+      }
+    },
+    "nemochonk-nano-liberated-q1": {
+      "title": "Mistral 5 NemoChonk-Nano-95B-A7B-Preview Liberated QAT IQ1_M (QAT IQ1_M + 2 MXFP4 + 4 IQ2_XS sensitive layers, native Q4_0 KV cache, inline MoE MTP drafter; opt-in --q5k-dense, --q8-dense & --vision Pixtral 30L), single-32GB 1M context",
+      "shards": [
+        "m5-nano-lib-q1-1",
+        "m5-nano-lib-q1-2"
+      ],
+      "gpu_gib": 22,
+      "table": null,
+      "picks": null,
+      "drafter": [],
+      "drafter_kind": "inline",
+      "overlay": null,
+      "dense_q5k": "m5-nano-lib-q1-dense-q5k",
+      "dense_q8": "m5-nano-lib-q1-dense-q8",
+      "mmproj": "m5-nano-lib-mmproj-bf16",
+      "rig": {
+        "id": "nemochonk-nano-liberated-q1",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "effort": "high",
+        "aliases": [
+          "nemochonk-q1",
+          "m5-nano-q1",
+          "nemochonk-lib-q1"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "kv_q4": true,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "min_p": 0.005
+      }
     }
   }
 }

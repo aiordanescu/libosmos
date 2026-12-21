@@ -40,7 +40,7 @@ bool fwd_keep_routers(Forward *f, char *err)
     return true;
   float *bias = malloc(E * sizeof *bias);
   bool ok = bias || osmos_fail(err, "out of memory (a router's bias)");
-  for (int l = 0; ok && l < f->n_layers; l++)
+  for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
   {
     float *d = (float *)fwd_dev(f, f->w->layer[l].router_bias);
     ok = hipMemcpy(bias, d, E * sizeof *bias, hipMemcpyDeviceToHost) == hipSuccess;

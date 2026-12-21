@@ -33,10 +33,16 @@ static int gdp_parts_of(const M5Seq *s, int32_t pos, StatePart *p)
   const uint64_t conv_slot_b = (uint64_t)f->d_conv * (uint64_t)(g->gdp_conv - 1) * M5_F;
   const uint64_t ssm_slot_b = (uint64_t)g->gdp_v_heads * (uint64_t)g->gdp_v_dim * (uint64_t)g->gdp_qk_dim * M5_F;
   int n = 0;
-  for (int gi = 0; gi < g->n_gdp; gi++)
+  for (int l = 0; l < g->n_layers; l++)
   {
-    p[n++] = state_part((uint8_t *)s->conv_st[gi] + (uint64_t)slot * conv_slot_b, conv_slot_b);
-    p[n++] = state_part((uint8_t *)s->ssm_st[gi] + (uint64_t)slot * ssm_slot_b, ssm_slot_b);
+    if (!g->is_gdp[l])
+      continue;
+    uint32_t sd = 0;
+    (void)m5_mgpu_stage_for_layer(f, l, &sd);
+    const M5Seq *ss = s->stage_seq[sd] ? s->stage_seq[sd] : s;
+    const int gi = g->gdp_idx[l];
+    p[n++] = state_part((uint8_t *)ss->conv_st[gi] + (uint64_t)slot * conv_slot_b, conv_slot_b);
+    p[n++] = state_part((uint8_t *)ss->ssm_st[gi] + (uint64_t)slot * ssm_slot_b, ssm_slot_b);
   }
   return n;
 }
@@ -48,23 +54,28 @@ static int state_parts_of(const M5Seq *s, int32_t pos, int32_t mtp_pos, int32_t 
   int n = gdp_parts_of(s, pos, p);
   if (pos > 0)
   {
-    const uint64_t kv_row = g->fp8_kv_cache ? (uint64_t)M5_KV_FP8_BYTES : (uint64_t)g->head_dim * 4u;
+    const uint64_t kv_row = (uint64_t)m5_kv_row_bytes(f->kv_fmt, (uint32_t)g->head_dim);
     const uint64_t ix_row = (uint64_t)M5_IX_FP8_BYTES;
-    for (int di = 0; di < g->n_dsa; di++)
+    for (int l = 0; l < g->n_layers; l++)
     {
-      p[n++] = state_part_paged(f->kv_pool_dev[di], (uint64_t)pos * kv_row, s->kv.h_pages, f->kv_page_stride);
-      p[n++] = state_part_paged(f->ix_pool_dev[di], (uint64_t)pos * ix_row, s->kv.h_pages, f->ix_page_stride);
+      if (g->is_gdp[l])
+        continue;
+      const M5Forward *st = m5_mgpu_stage_for_layer(f, l, NULL);
+      const int di = g->dsa_idx[l];
+      p[n++] = state_part_paged(st->kv_pool_dev[di], (uint64_t)pos * kv_row, s->kv.h_pages, f->kv_page_stride);
+      p[n++] = state_part_paged(st->ix_pool_dev[di], (uint64_t)pos * ix_row, s->kv.h_pages, f->ix_page_stride);
     }
   }
   if (f->has_mtp && mtp_pos > 0)
   {
-    const uint64_t mtp_kv_row = g->mtp_fp8_kv ? (uint64_t)M5_KV_FP8_BYTES : (uint64_t)g->head_dim * 4u;
+    const uint64_t mtp_kv_row = (uint64_t)m5_kv_row_bytes(f->mtp_kv_fmt, (uint32_t)g->head_dim);
     const uint64_t ix_row = (uint64_t)M5_IX_FP8_BYTES;
     p[n++] = state_part_paged(f->mtp_kv_pool, (uint64_t)mtp_pos * mtp_kv_row, s->kv.h_pages, f->mtp_kv_page_stride);
     p[n++] = state_part_paged(f->mtp_ix_pool, (uint64_t)mtp_pos * ix_row, s->kv.h_pages, f->ix_page_stride);
   }
   if (f->has_mtp && mtp_pend_pos >= 0)
-    p[n++] = state_part(s->mtp_pend_h, (uint64_t)g->n_embd * M5_F);
+    p[n++] = state_part(s->mtp_pend_h + (uint64_t)((uint32_t)mtp_pend_pos % M5_RING_SLOTS) * (uint64_t)g->n_embd,
+                        (uint64_t)g->n_embd * M5_F);
   return n;
 }
 
@@ -72,7 +83,9 @@ static int mark_parts_of(const M5Seq *s, int32_t pos, int32_t mtp_pend_pos, Stat
 {
   int n = gdp_parts_of(s, pos, p);
   if (s->f->has_mtp && mtp_pend_pos >= 0)
-    p[n++] = state_part(s->mtp_pend_h, (uint64_t)s->f->w->geo.n_embd * M5_F);
+    p[n++] = state_part(
+        s->mtp_pend_h + (uint64_t)((uint32_t)mtp_pend_pos % M5_RING_SLOTS) * (uint64_t)s->f->w->geo.n_embd,
+        (uint64_t)s->f->w->geo.n_embd * M5_F);
   return n;
 }
 
@@ -91,11 +104,13 @@ bool m5_seq_save_to(const M5Seq *s, StateSink sink, void *ctx, char err[OSMOS_ER
     return osmos_fail(err, "m5: no sequence or sink");
   if (s->broken)
     return osmos_fail(err, "m5: cannot save broken sequence");
+  if (!m5_mgpu_drain_all(s->f))
+    return osmos_fail(err, "m5: GPU call failed before state save");
   M5StateHeader h = {M5_STATE_MAGIC, M5_STATE_VER, m5_identity(s->f), s->pos, s->mtp_pos, s->mtp_pend_pos,
                      s->mtp_ready ? 1u : 0u};
   StatePart p[M5_MAX_PARTS];
   const char *why = state_parts_save(&h, sizeof h, p, state_parts_of(s, s->pos, s->mtp_pos, s->mtp_pend_pos, p), sink,
-                                     ctx, s->f->st);
+                                     ctx, s->f->st, s->f->ledger);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -119,7 +134,8 @@ bool m5_seq_load_from(M5Seq *s, uint64_t bytes, StateSource src, void *ctx, char
     return refuse(s, err, "m5: state shorter than header or source failed");
   const char *bad = state_head_check(h.magic, M5_STATE_MAGIC, h.version, M5_STATE_VER, h.identity, m5_identity(s->f));
   bad = bad ? bad : state_pos_check(h.pos, s->f->max_ctx);
-  if (!bad && (h.mtp_pos < 0 || h.mtp_pos > h.pos || (!s->f->has_mtp && h.mtp_pos > 0) || h.mtp_pend_pos < -1 ||
+  const int32_t max_mtp = h.pos > 0 ? h.pos - 1 : 0;
+  if (!bad && (h.mtp_pos < 0 || h.mtp_pos > max_mtp || (!s->f->has_mtp && h.mtp_pos > 0) || h.mtp_pend_pos < -1 ||
                h.mtp_pend_pos >= h.pos || (!s->f->has_mtp && h.mtp_pend_pos >= 0)))
     bad = "m5: invalid MTP position in saved state";
   if (bad)
@@ -128,7 +144,7 @@ bool m5_seq_load_from(M5Seq *s, uint64_t bytes, StateSource src, void *ctx, char
   const int n = state_parts_of(s, h.pos, h.mtp_pos, h.mtp_pend_pos, p);
   if (bytes != state_parts_bytes(sizeof h, p, n))
     return refuse(s, err, "m5: state byte size mismatch");
-  if (!gpu_stream_drain(s->f->st))
+  if (!m5_mgpu_drain_all(s->f))
   {
     s->broken = true;
     return osmos_fail(err, "m5: GPU call failed before state load");
@@ -136,13 +152,22 @@ bool m5_seq_load_from(M5Seq *s, uint64_t bytes, StateSource src, void *ctx, char
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
     return (void)m5_seq_reset_to(s, NULL), false;
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d])
+      s->stage_seq[d]->kv_synced = 0;
   /* Recompute paged parts with newly assigned s->kv.h_pages */
   const int n2 = state_parts_of(s, h.pos, h.mtp_pos, h.mtp_pend_pos, p);
-  const char *why = state_parts_load(&h, sizeof h, p, n2, src, ctx, s->f->st);
+  const char *why = state_parts_load(&h, sizeof h, p, n2, src, ctx, s->f->st, s->f->ledger);
   if (why)
     return refuse(s, err, why);
   s->pos = h.pos, s->mtp_pos = h.mtp_pos, s->mtp_pend_pos = h.mtp_pend_pos;
-  s->mtp_ready = (h.mtp_ready != 0u && s->f->has_mtp);
+  for (uint32_t k = 0; k < M5_RING_SLOTS; k++)
+    s->mtp_pend_slot[k] = -1;
+  if (s->f->has_mtp && h.mtp_pend_pos >= 0)
+    s->mtp_pend_slot[(uint32_t)h.mtp_pend_pos % M5_RING_SLOTS] = h.mtp_pend_pos;
+  s->mtp_ready = (h.mtp_ready != 0u && s->f->has_mtp && h.pos > 0 && h.mtp_pos == h.pos - 1 &&
+                  h.mtp_pend_pos == h.pos - 1);
+  s->f->stream_idle = true;
   s->mtp_seed_from = -1, s->mtp_seed_step = 0, s->step_n = 0;
   s->back = 0, s->prompt_end = 0, s->broken = false;
   return true;
@@ -163,6 +188,8 @@ bool m5_seq_mark_save(const M5Seq *s, void *out, uint64_t bytes, char err[OSMOS_
     return osmos_fail(err, "m5: invalid mark arguments or size");
   if (s->broken)
     return osmos_fail(err, "m5: cannot mark broken sequence");
+  if (!m5_mgpu_drain_all(s->f))
+    return osmos_fail(err, "m5: GPU call failed before mark save");
   M5StateHeader h = {M5_MARK_MAGIC, M5_MARK_VER, m5_identity(s->f), s->pos, s->mtp_pos, s->mtp_pend_pos,
                      s->mtp_ready ? 1u : 0u};
   StatePart p[M5_MAX_PARTS];
@@ -178,12 +205,15 @@ bool m5_seq_mark_load(M5Seq *s, const void *in, uint64_t bytes, char err[OSMOS_E
     return osmos_fail(err, "m5: invalid mark buffer");
   if (s->broken)
     return osmos_fail(err, "m5: cannot load mark onto broken sequence");
+  if (!m5_mgpu_drain_all(s->f))
+    return osmos_fail(err, "m5: GPU call failed before mark load");
   M5StateHeader h;
   memcpy(&h, in, sizeof h);
   const char *bad = state_head_check(h.magic, M5_MARK_MAGIC, h.version, M5_MARK_VER, h.identity, m5_identity(s->f));
   bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos);
-  if (!bad && (h.mtp_pos < 0 || h.mtp_pos > h.pos || (!s->f->has_mtp && h.mtp_pos > 0) || h.mtp_pend_pos < -1 ||
-               h.mtp_pend_pos >= h.pos || (!s->f->has_mtp && h.mtp_pend_pos >= 0)))
+  const int32_t max_mtp = h.pos > 0 ? h.pos - 1 : 0;
+  if (!bad && (h.mtp_pos < 0 || h.mtp_pos > max_mtp || h.mtp_pos > s->mtp_pos || (!s->f->has_mtp && h.mtp_pos > 0) ||
+               h.mtp_pend_pos < -1 || h.mtp_pend_pos >= h.pos || (!s->f->has_mtp && h.mtp_pend_pos >= 0)))
     bad = "m5: invalid MTP position in mark";
   if (bad)
     return osmos_fail(err, "%s", bad);
@@ -197,8 +227,17 @@ bool m5_seq_mark_load(M5Seq *s, const void *in, uint64_t bytes, char err[OSMOS_E
     return osmos_fail(err, "%s", why);
   }
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d] && s->stage_seq[d]->kv_synced > s->kv.n_pages)
+      s->stage_seq[d]->kv_synced = s->kv.n_pages;
   s->pos = h.pos, s->mtp_pos = h.mtp_pos, s->mtp_pend_pos = h.mtp_pend_pos;
-  s->mtp_ready = (h.mtp_ready != 0u && s->f->has_mtp);
+  for (uint32_t k = 0; k < M5_RING_SLOTS; k++)
+    s->mtp_pend_slot[k] = -1;
+  if (s->f->has_mtp && h.mtp_pend_pos >= 0)
+    s->mtp_pend_slot[(uint32_t)h.mtp_pend_pos % M5_RING_SLOTS] = h.mtp_pend_pos;
+  s->mtp_ready = (h.mtp_ready != 0u && s->f->has_mtp && h.pos > 0 && h.mtp_pos == h.pos - 1 &&
+                  h.mtp_pend_pos == h.pos - 1);
+  s->f->stream_idle = true;
   s->mtp_seed_from = -1, s->mtp_seed_step = 0, s->step_n = 0;
   s->back = 0, s->prompt_end = 0, s->broken = false;
   return true;

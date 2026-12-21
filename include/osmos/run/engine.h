@@ -11,6 +11,7 @@
 #define OSMOS_MAX_LANES 64 /* a round's most sequences at once (osmos-serve's round.c) */
 #define OSMOS_MAX_RUNS 64  /* a step's most sequences, every family's (osmos_batch refuses more, whole: a step's logits
                               one step's) */
+#define OSMOS_MAX_DEVICES 8 /* maximum GPUs in a multi-GPU pipeline split (--devices) */
 /* a draft kept while each confidence is at least this and their product too (oseq_draft's floors), swept for energy.
    the bits are the model's whatever they are */
 #define OSMOS_DRAFT_CONF_MIN 0.1f
@@ -43,6 +44,10 @@ typedef struct OsmosFacts
   bool keeps;                     /* whether this family implements keep (OSMOS_TAKES_KEEP) */
   bool vision;                    /* whether this model takes image rows (OSMOS_TAKES_VISION, its rotation's axes) */
   uint32_t embd;                  /* an image row's floats: the model's embedding width (0 without vision) */
+  uint64_t model_bytes;           /* total on-disk shard bytes of the model (0 if unknown) */
+  uint64_t int4_bytes;            /* conservative weight byte estimate under --int4 W4H32 repack (0 if unknown) */
+  uint64_t kv_page_bytes;         /* conservative bytes per KV_PAGE_TOKENS shared KV pool page (0 if unknown) */
+  uint64_t kv_q4_page_bytes;      /* bytes per KV_PAGE_TOKENS shared KV pool page under --kv-q4 (0 if unsupported) */
 } OsmosFacts;
 
 typedef struct OsmosOptions
@@ -100,6 +105,10 @@ typedef struct OsmosOptions
                                   (osmos-serve's --drafter-feature, osmos.json's drafter_feature: a pack's setting for
                                   the published Qwen4 Q8_0, llama.cpp's layout); NULL the file's, absent the streams'
                                   mean. a file that states another refused; Qwen's alone, with such a drafter */
+  bool kv_q4;                  /* native Q4_0 KV cache (osmos-serve's --kv-q4; Mistral 5's - others refuse it) */
+  const char *devices;         /* multi-GPU device list ("auto" or "0,1,..."; NULL = single default GPU; Mistral 5's) */
+  uint32_t lanes;              /* planned concurrent sequence lanes for VRAM reserve sizing (0: 1 lane) */
+  int cpu_threads;             /* CPU offload worker threads for RAM-resident experts (0: off, GPU only) */
 } OsmosOptions;
 
 /*
@@ -167,6 +176,7 @@ typedef struct OsmosStats
   uint64_t streamed, guessed, guess_read;
   uint64_t waits[2], wait_ns[2]; /* reads waited for: [not guessed, guessed] */
   uint64_t held;                 /* the bytes the engine's ledger holds (osmos/mem/ledger.h): its tree's memory */
+  uint64_t vram_held, ram_held;  /* discrete-GPU pool breakdown (0 on unified APU) */
   uint64_t draft_passes;         /* the drafter's passes: one an oseq_draft_all, whatever its sequences */
   uint64_t kv_bytes;             /* shared GPU KV cache pool slabs, bytes */
   uint32_t kv_pages;             /* total physical pages in the shared KV pool */
@@ -176,6 +186,7 @@ typedef struct OsmosStats
                                     none are pruned */
   float resident_frac;           /* expert cache pool room / live expert bytes (0..1; 1.0 when whole/non-streaming) */
   char recur[256];               /* the looped adapter as built (recur_line): "" without one, or at T = 1 */
+  char devices_note[128];        /* multi-GPU stage layout summary ("" on single-GPU) */
 } OsmosStats;
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR]);
@@ -213,6 +224,10 @@ typedef struct OsmosSampling
 bool osmos_sampled(const OsmosSampling *s);
 bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
                         char err[OSMOS_ERR]);
+/* sample rows row0 .. row0 + rows - 1 with shared (temperature, top_p, top_k, min_p) and per-row (seeds[i], pos[i])
+   (0-ULP identical to calling osmos_sample_batch per lane) */
+bool osmos_sample_rows(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, const uint64_t *seeds,
+                       const uint64_t *pos, int32_t *ids, char err[OSMOS_ERR]);
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
                          uint32_t n, int32_t *id, char err[OSMOS_ERR]);
 

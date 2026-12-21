@@ -102,6 +102,7 @@ struct Lfm3Forward
   void *st;
   void *wait_ev;
   bool st_busy; /* true after async work on f->st (e.g., lfm3_dflash_seed); drained before seq destroy/reset/rollback/load */
+  bool tok_busy; /* true while an unsynchronized lfm3_step may still be reading coherent mapped f->pin_tok */
   /* persistent step buffers */
   float *h, *xn;
   W4a4Act w4_d, w4_q, w4_ff; /* W4A4 RHT32+i4 activations (w4_d persistent; w4_q/w4_ff phase-aliased in scratch) */

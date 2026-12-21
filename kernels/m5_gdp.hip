@@ -179,34 +179,92 @@ __global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* to
   const float extra_scale = blk < H ? rsqrtf(128.0f) : 1.0f;
 
   // Load 4 channels x 4 taps of conv_w
-  float4 w0 = *(const float4*) (conv_w + (uint64_t) (c0 + 0u) * 4u);
-  float4 w1 = *(const float4*) (conv_w + (uint64_t) (c0 + 1u) * 4u);
-  float4 w2 = *(const float4*) (conv_w + (uint64_t) (c0 + 2u) * 4u);
-  float4 w3 = *(const float4*) (conv_w + (uint64_t) (c0 + 3u) * 4u);
+  const float4 w0 = *(const float4*) (conv_w + (uint64_t) (c0 + 0u) * 4u);
+  const float4 w1 = *(const float4*) (conv_w + (uint64_t) (c0 + 1u) * 4u);
+  const float4 w2 = *(const float4*) (conv_w + (uint64_t) (c0 + 2u) * 4u);
+  const float4 w3 = *(const float4*) (conv_w + (uint64_t) (c0 + 3u) * 4u);
 
-  const float* prev_base =
-      (t0 < 3u && pos0 >= 0) ? st_base + ((uint64_t) ((uint32_t) pos0 % n_slots) * d_conv + c0) * 3u : nullptr;
-  float4 win[3];
-#pragma unroll
-  for (uint32_t j = 0; j < 3u; j++) {
-    const int32_t src_t = (int32_t) t0 - (int32_t) (3u - j);
-    if (src_t >= 0) {
-      win[j] = *(const float4*) (qkv_in + (uint64_t) (off + (uint32_t) src_t) * d_conv + c0);
-    } else if (prev_base) {
-      const uint32_t pi = (uint32_t) (3 + src_t);
-      win[j] = make_float4(prev_base[0u * 3u + pi], prev_base[1u * 3u + pi], prev_base[2u * 3u + pi],
-                           prev_base[3u * 3u + pi]);
-    } else {
-      win[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  // Decode fast path (t0 == 0 && len == 1): zero lambdas, zero stack spills, 3x coalesced float4 ring loads/stores (0-ULP).
+  // (c0 is a multiple of 4 -> c0 * 3 is a multiple of 12 floats = 48 bytes -> always 16-byte aligned!)
+  if (t0 == 0u && len == 1u) {
+    float4 p0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 p1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 p2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (pos0 >= 0) {
+      const float4* pb = (const float4*) (st_base + ((uint64_t) ((uint32_t) pos0 % n_slots) * d_conv + c0) * 3u);
+      p0 = pb[0], p1 = pb[1], p2 = pb[2];
+    }
+    const float4 cur = *(const float4*) (qkv_in + (uint64_t) off * d_conv + c0);
+    const uint32_t pos = (uint32_t) (pos0 + 1);
+    float4* dst4 = (float4*) (st_base + ((uint64_t) (pos % n_slots) * d_conv + c0) * 3u);
+    dst4[0] = make_float4(p0.y, p0.z, cur.x, p1.x);
+    dst4[1] = make_float4(p1.y, cur.y, p1.w, p2.x);
+    dst4[2] = make_float4(cur.z, p2.z, p2.w, cur.w);
+    const float a0 = fmaf(cur.x, w0.w, fmaf(p0.z, w0.z, fmaf(p0.y, w0.y, fmaf(p0.x, w0.x, 0.0f))));
+    const float a1 = fmaf(cur.y, w1.w, fmaf(p1.y, w1.z, fmaf(p1.x, w1.y, fmaf(p0.w, w1.x, 0.0f))));
+    const float a2 = fmaf(cur.z, w2.w, fmaf(p2.x, w2.z, fmaf(p1.w, w2.y, fmaf(p1.z, w2.x, 0.0f))));
+    const float a3 = fmaf(cur.w, w3.w, fmaf(p2.w, w3.z, fmaf(p2.z, w3.y, fmaf(p2.y, w3.x, 0.0f))));
+    float4 cv = make_float4(silu(a0), silu(a1), silu(a2), silu(a3));
+    if (do_norm) {
+      float ss = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, cv.w * cv.w)));
+      ss += osmos_shfl_xor_f(ss, 16);
+      ss += osmos_shfl_xor_f(ss, 8);
+      ss += osmos_shfl_xor_f(ss, 4);
+      ss += osmos_shfl_xor_f(ss, 2);
+      ss += osmos_shfl_xor_f(ss, 1);
+      const float inv = rsqrtf(ss + 1e-6f) * extra_scale;
+      cv = make_float4(cv.x * inv, cv.y * inv, cv.z * inv, cv.w * inv);
+    }
+    *(float4*) (qkv_out + (uint64_t) off * d_conv + c0) = cv;
+    return;
+  }
+
+  float4 win0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 win1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 win2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (t0 >= 3u) {
+    win0 = *(const float4*) (qkv_in + (uint64_t) (off + t0 - 3u) * d_conv + c0);
+    win1 = *(const float4*) (qkv_in + (uint64_t) (off + t0 - 2u) * d_conv + c0);
+    win2 = *(const float4*) (qkv_in + (uint64_t) (off + t0 - 1u) * d_conv + c0);
+  } else {
+    if (pos0 >= 0) {
+      const float4* pb = (const float4*) (st_base + ((uint64_t) ((uint32_t) pos0 % n_slots) * d_conv + c0) * 3u);
+      const float4 p0 = pb[0], p1 = pb[1], p2 = pb[2];
+      win0 = make_float4(p0.x, p0.w, p1.z, p2.y);
+      win1 = make_float4(p0.y, p1.x, p1.w, p2.z);
+      win2 = make_float4(p0.z, p1.y, p2.x, p2.w);
+    }
+    if (t0 == 1u) {
+      win0 = win1, win1 = win2;
+      win2 = *(const float4*) (qkv_in + (uint64_t) off * d_conv + c0);
+    } else if (t0 == 2u) {
+      win0 = win2;
+      win1 = *(const float4*) (qkv_in + (uint64_t) off * d_conv + c0);
+      win2 = *(const float4*) (qkv_in + (uint64_t) (off + 1u) * d_conv + c0);
     }
   }
 
-  auto emit_tok = [&](uint32_t t) {
+  // Ring saves: only the t0 == 0 block writes the ring, after its prologue loaded slot pos0 % n_slots into win*, so
+  // the one save that lands on that slot (t + 1 == 0 mod n_slots) can never race another block's read of it.
+  if (t0 == 0u) {
+    for (uint32_t t = len > n_slots ? len - n_slots : 0u; t < len; t++) {
+      const float4 sw0 = t >= 2u ? *(const float4*) (qkv_in + (uint64_t) (off + t - 2u) * d_conv + c0)
+                                 : (t == 1u ? win2 : win1);
+      const float4 sw1 = t >= 1u ? *(const float4*) (qkv_in + (uint64_t) (off + t - 1u) * d_conv + c0) : win2;
+      const float4 sw2 = *(const float4*) (qkv_in + (uint64_t) (off + t) * d_conv + c0);
+      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
+      float4* dst4 = (float4*) (st_base + ((uint64_t) (pos % n_slots) * d_conv + c0) * 3u);
+      dst4[0] = make_float4(sw0.x, sw1.x, sw2.x, sw0.y);
+      dst4[1] = make_float4(sw1.y, sw2.y, sw0.z, sw1.z);
+      dst4[2] = make_float4(sw2.z, sw0.w, sw1.w, sw2.w);
+    }
+  }
+  for (uint32_t t = t0; t < t1; t++) {
     const float4 cur = *(const float4*) (qkv_in + (uint64_t) (off + t) * d_conv + c0);
-    const float a0 = fmaf(cur.x, w0.w, fmaf(win[2].x, w0.z, fmaf(win[1].x, w0.y, fmaf(win[0].x, w0.x, 0.0f))));
-    const float a1 = fmaf(cur.y, w1.w, fmaf(win[2].y, w1.z, fmaf(win[1].y, w1.y, fmaf(win[0].y, w1.x, 0.0f))));
-    const float a2 = fmaf(cur.z, w2.w, fmaf(win[2].z, w2.z, fmaf(win[1].z, w2.y, fmaf(win[0].z, w2.x, 0.0f))));
-    const float a3 = fmaf(cur.w, w3.w, fmaf(win[2].w, w3.z, fmaf(win[1].w, w3.y, fmaf(win[0].w, w3.x, 0.0f))));
+    const float a0 = fmaf(cur.x, w0.w, fmaf(win2.x, w0.z, fmaf(win1.x, w0.y, fmaf(win0.x, w0.x, 0.0f))));
+    const float a1 = fmaf(cur.y, w1.w, fmaf(win2.y, w1.z, fmaf(win1.y, w1.y, fmaf(win0.y, w1.x, 0.0f))));
+    const float a2 = fmaf(cur.z, w2.w, fmaf(win2.z, w2.z, fmaf(win1.z, w2.y, fmaf(win0.z, w2.x, 0.0f))));
+    const float a3 = fmaf(cur.w, w3.w, fmaf(win2.w, w3.z, fmaf(win1.w, w3.y, fmaf(win0.w, w3.x, 0.0f))));
     float4 cv = make_float4(silu(a0), silu(a1), silu(a2), silu(a3));
     if (do_norm) {
       float ss = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, cv.w * cv.w)));
@@ -219,29 +277,8 @@ __global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* to
       cv = make_float4(cv.x * inv, cv.y * inv, cv.z * inv, cv.w * inv);
     }
     *(float4*) (qkv_out + (uint64_t) (off + t) * d_conv + c0) = cv;
-    win[0] = win[1], win[1] = win[2], win[2] = cur;
-  };
-
-  // Ring saves: only the t0 == 0 block writes the ring, after its prologue loaded slot pos0 % n_slots into win[], so
-  // the one save that lands on that slot (t + 1 == 0 mod n_slots) can never race another block's read of it.
-  if (t0 == 0u) {
-    for (uint32_t t = len > n_slots ? len - n_slots : 0u; t < len; t++) {
-      float4 sw[3];
-#pragma unroll
-      for (uint32_t j = 0; j < 3u; j++) {
-        const int32_t src_t = (int32_t) t - 2 + (int32_t) j;
-        sw[j] = src_t >= 0 ? *(const float4*) (qkv_in + (uint64_t) (off + (uint32_t) src_t) * d_conv + c0)
-                           : (src_t == -1 ? win[2] : (src_t == -2 ? win[1] : win[0]));
-      }
-      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
-      float* dst = st_base + ((uint64_t) (pos % n_slots) * d_conv + c0) * 3u;
-      dst[0] = sw[0].x, dst[1] = sw[1].x, dst[2] = sw[2].x;
-      dst[3] = sw[0].y, dst[4] = sw[1].y, dst[5] = sw[2].y;
-      dst[6] = sw[0].z, dst[7] = sw[1].z, dst[8] = sw[2].z;
-      dst[9] = sw[0].w, dst[10] = sw[1].w, dst[11] = sw[2].w;
-    }
+    win0 = win1, win1 = win2, win2 = cur;
   }
-  for (uint32_t t = t0; t < t1; t++) emit_tok(t);
 }
 
 // Parallel decay & beta gate preparation (from packed [n][H + H*P] or in-place; 0-ULP identical to inline path)
@@ -277,12 +314,12 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
                                                                 const float* decay_in, const float* beta_in,
                                                                 const float* a_log, const float* dt_bias,
                                                                 float decay_min, uint32_t H, float* out) {
-  static_assert(SPLIT == 8u || SPLIT == 16u, "SPLIT=8 or 16");
+  static_assert(SPLIT == 8u || SPLIT == 16u || SPLIT == 32u || SPLIT == 64u, "SPLIT=8, 16, 32, or 64");
   constexpr uint32_t KDIM = 128u, VDIM = 64u, P = 3u;
-  constexpr uint32_t kSub = SPLIT == 16u ? 8u : 4u;
-  constexpr uint32_t kVecs = KDIM / (kSub * 4u);  // 4 or 8 float4s/lane
-  __shared__ float4 sh_q[KDIM / 4u];
-  __shared__ float4 sh_k[P][KDIM / 4u];
+  constexpr uint32_t kSub = SPLIT == 64u ? 32u : (SPLIT == 32u ? 16u : (SPLIT == 16u ? 8u : 4u));
+  constexpr uint32_t kVecs = KDIM / (kSub * 4u);  // 1, 2, 4, or 8 float4s/lane
+  __shared__ float4 sh_q[SPLIT == 64u ? 1u : (KDIM / 4u)];
+  __shared__ float4 sh_k[P][SPLIT == 64u ? 1u : (KDIM / 4u)];
 
   const uint32_t h = blockIdx.x;
   const uint32_t vb = blockIdx.y;
@@ -362,17 +399,29 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     if (t + 1u < len) cur = fetch_raw(tok + 1u);
 
     float dec, b0, b1, b2;
+    float4 q64, k0_64, k1_64, k2_64;
     if constexpr (PRENORM) {
-      sh_q[lane] = r.q;
-      sh_k[0][lane] = r.k0;
-      sh_k[1][lane] = r.k1;
-      sh_k[2][lane] = r.k2;
+      if constexpr (SPLIT == 64u) {
+        q64 = r.q, k0_64 = r.k0, k1_64 = r.k1, k2_64 = r.k2;
+      } else {
+        sh_q[lane] = r.q;
+        sh_k[0][lane] = r.k0;
+        sh_k[1][lane] = r.k1;
+        sh_k[2][lane] = r.k2;
+      }
       dec = r.dec, b0 = r.b0, b1 = r.b1, b2 = r.b2;
     } else {
-      sh_q[lane] = norm4(r.q, q_scale);
-      sh_k[0][lane] = norm4(r.k0, 1.0f);
-      sh_k[1][lane] = norm4(r.k1, 1.0f);
-      sh_k[2][lane] = norm4(r.k2, 1.0f);
+      if constexpr (SPLIT == 64u) {
+        q64 = norm4(r.q, q_scale);
+        k0_64 = norm4(r.k0, 1.0f);
+        k1_64 = norm4(r.k1, 1.0f);
+        k2_64 = norm4(r.k2, 1.0f);
+      } else {
+        sh_q[lane] = norm4(r.q, q_scale);
+        sh_k[0][lane] = norm4(r.k0, 1.0f);
+        sh_k[1][lane] = norm4(r.k1, 1.0f);
+        sh_k[2][lane] = norm4(r.k2, 1.0f);
+      }
       float dec_l0 = 0.0f;
       if (lane == 0u) {
         float g = a_exp * softplus(r.dec + dt_b);
@@ -385,41 +434,53 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
       b1 = osmos_shfl_f(b_my, 1);
       b2 = osmos_shfl_f(b_my, 2);
     }
-    osmos_wave_barrier();
+    if constexpr (SPLIT != 64u) osmos_wave_barrier();
 
-    // Pass 1: Fused decay + p=0 projection (SGPR/VGPR decay pair for VOPD dual-issue)
-    const float dec_s = __builtin_bit_cast(float, osmos_readfirstlane(__builtin_bit_cast(int, dec)));
+    // Pass 1: Fused decay + p=0 projection (SPLIT=64 keeps all q/k0..k2 in registers with zero LDS/barriers!)
+    const float dec_s = osmos_cuda ? dec : __builtin_bit_cast(float, osmos_readfirstlane(__builtin_bit_cast(int, dec)));
     float dec_v = dec;
-    osmos_keep(dec_v);
-    float4 kv[kVecs];
+    if constexpr (!osmos_cuda) osmos_keep(dec_v);
+    float4 k0r[kVecs], k1r[kVecs], k2r[kVecs];
+    if constexpr (SPLIT == 64u) {
+      k0r[0] = k0_64, k1r[0] = k1_64, k2r[0] = k2_64;
+    } else if constexpr (SPLIT == 32u) {
+#pragma unroll
+      for (uint32_t j = 0; j < kVecs; j++) {
+        k0r[j] = sh_k[0][j * kSub + tk];
+        k1r[j] = sh_k[1][j * kSub + tk];
+        k2r[j] = sh_k[2][j * kSub + tk];
+      }
+    }
     float proj0 = 0.0f;
 #pragma unroll
     for (uint32_t j = 0; j < kVecs; j++) {
-      kv[j] = sh_k[0][j * kSub + tk];
+      const float4 k0v = (SPLIT >= 32u) ? k0r[j] : sh_k[0][j * kSub + tk];
       const float sx = Sreg[j].x * dec_s, sy = Sreg[j].y * dec_v;
       const float sz = Sreg[j].z * dec_s, sw = Sreg[j].w * dec_v;
       Sreg[j] = make_float4(sx, sy, sz, sw);
-      proj0 = fmaf(sx, kv[j].x, proj0);
-      proj0 = fmaf(sy, kv[j].y, proj0);
-      proj0 = fmaf(sz, kv[j].z, proj0);
-      proj0 = fmaf(sw, kv[j].w, proj0);
+      proj0 = fmaf(sx, k0v.x, proj0);
+      proj0 = fmaf(sy, k0v.y, proj0);
+      proj0 = fmaf(sz, k0v.z, proj0);
+      proj0 = fmaf(sw, k0v.w, proj0);
     }
     proj0 += osmos_shfl_xor_f(proj0, 1);
     proj0 += osmos_shfl_xor_f(proj0, 2);
     if constexpr (kSub >= 8u) proj0 += osmos_shfl_xor_f(proj0, 4);
+    if constexpr (kSub >= 16u) proj0 += osmos_shfl_xor_f(proj0, 8);
+    if constexpr (kSub >= 32u) proj0 += osmos_shfl_xor_f(proj0, 16);
     const float d0_a = (r.v0 - proj0) * b0;
     float d0_b = d0_a;
-    osmos_keep(d0_b);
+    if constexpr (!osmos_cuda) osmos_keep(d0_b);
 
     // Pass 2: Fused p=0 rank-1 update + p=1 projection
     float proj1 = 0.0f;
 #pragma unroll
     for (uint32_t j = 0; j < kVecs; j++) {
-      const float4 k1v = sh_k[1][j * kSub + tk];
-      const float sx = fmaf(d0_a, kv[j].x, Sreg[j].x), sy = fmaf(d0_b, kv[j].y, Sreg[j].y);
-      const float sz = fmaf(d0_a, kv[j].z, Sreg[j].z), sw = fmaf(d0_b, kv[j].w, Sreg[j].w);
+      const float4 k0v = (SPLIT >= 32u) ? k0r[j] : sh_k[0][j * kSub + tk];
+      const float4 k1v = (SPLIT >= 32u) ? k1r[j] : sh_k[1][j * kSub + tk];
+      const float sx = fmaf(d0_a, k0v.x, Sreg[j].x), sy = fmaf(d0_b, k0v.y, Sreg[j].y);
+      const float sz = fmaf(d0_a, k0v.z, Sreg[j].z), sw = fmaf(d0_b, k0v.w, Sreg[j].w);
       Sreg[j] = make_float4(sx, sy, sz, sw);
-      kv[j] = k1v;
       proj1 = fmaf(sx, k1v.x, proj1);
       proj1 = fmaf(sy, k1v.y, proj1);
       proj1 = fmaf(sz, k1v.z, proj1);
@@ -428,19 +489,21 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     proj1 += osmos_shfl_xor_f(proj1, 1);
     proj1 += osmos_shfl_xor_f(proj1, 2);
     if constexpr (kSub >= 8u) proj1 += osmos_shfl_xor_f(proj1, 4);
+    if constexpr (kSub >= 16u) proj1 += osmos_shfl_xor_f(proj1, 8);
+    if constexpr (kSub >= 32u) proj1 += osmos_shfl_xor_f(proj1, 16);
     const float d1_a = (r.v1 - proj1) * b1;
     float d1_b = d1_a;
-    osmos_keep(d1_b);
+    if constexpr (!osmos_cuda) osmos_keep(d1_b);
 
     // Pass 3: Fused p=1 rank-1 update + p=2 projection
     float proj2 = 0.0f;
 #pragma unroll
     for (uint32_t j = 0; j < kVecs; j++) {
-      const float4 k2v = sh_k[2][j * kSub + tk];
-      const float sx = fmaf(d1_a, kv[j].x, Sreg[j].x), sy = fmaf(d1_b, kv[j].y, Sreg[j].y);
-      const float sz = fmaf(d1_a, kv[j].z, Sreg[j].z), sw = fmaf(d1_b, kv[j].w, Sreg[j].w);
+      const float4 k1v = (SPLIT >= 32u) ? k1r[j] : sh_k[1][j * kSub + tk];
+      const float4 k2v = (SPLIT >= 32u) ? k2r[j] : sh_k[2][j * kSub + tk];
+      const float sx = fmaf(d1_a, k1v.x, Sreg[j].x), sy = fmaf(d1_b, k1v.y, Sreg[j].y);
+      const float sz = fmaf(d1_a, k1v.z, Sreg[j].z), sw = fmaf(d1_b, k1v.w, Sreg[j].w);
       Sreg[j] = make_float4(sx, sy, sz, sw);
-      kv[j] = k2v;
       proj2 = fmaf(sx, k2v.x, proj2);
       proj2 = fmaf(sy, k2v.y, proj2);
       proj2 = fmaf(sz, k2v.z, proj2);
@@ -449,17 +512,20 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     proj2 += osmos_shfl_xor_f(proj2, 1);
     proj2 += osmos_shfl_xor_f(proj2, 2);
     if constexpr (kSub >= 8u) proj2 += osmos_shfl_xor_f(proj2, 4);
+    if constexpr (kSub >= 16u) proj2 += osmos_shfl_xor_f(proj2, 8);
+    if constexpr (kSub >= 32u) proj2 += osmos_shfl_xor_f(proj2, 16);
     const float d2_a = (r.v2 - proj2) * b2;
     float d2_b = d2_a;
-    osmos_keep(d2_b);
+    if constexpr (!osmos_cuda) osmos_keep(d2_b);
 
     // Pass 4: Fused p=2 rank-1 update + readout
     float o = 0.0f;
 #pragma unroll
     for (uint32_t j = 0; j < kVecs; j++) {
-      const float4 qv = sh_q[j * kSub + tk];
-      const float sx = fmaf(d2_a, kv[j].x, Sreg[j].x), sy = fmaf(d2_b, kv[j].y, Sreg[j].y);
-      const float sz = fmaf(d2_a, kv[j].z, Sreg[j].z), sw = fmaf(d2_b, kv[j].w, Sreg[j].w);
+      const float4 k2v = (SPLIT >= 32u) ? k2r[j] : sh_k[2][j * kSub + tk];
+      const float4 qv = (SPLIT == 64u) ? q64 : sh_q[j * kSub + tk];
+      const float sx = fmaf(d2_a, k2v.x, Sreg[j].x), sy = fmaf(d2_b, k2v.y, Sreg[j].y);
+      const float sz = fmaf(d2_a, k2v.z, Sreg[j].z), sw = fmaf(d2_b, k2v.w, Sreg[j].w);
       Sreg[j] = make_float4(sx, sy, sz, sw);
       o = fmaf(sx, qv.x, o);
       o = fmaf(sy, qv.y, o);
@@ -469,8 +535,10 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     o += osmos_shfl_xor_f(o, 1);
     o += osmos_shfl_xor_f(o, 2);
     if constexpr (kSub >= 8u) o += osmos_shfl_xor_f(o, 4);
+    if constexpr (kSub >= 16u) o += osmos_shfl_xor_f(o, 8);
+    if constexpr (kSub >= 32u) o += osmos_shfl_xor_f(o, 16);
     if (tk == 0u) out[(uint64_t) tok * (H * VDIM) + h * VDIM + v_row] = o;
-    osmos_wave_barrier();
+    if constexpr (SPLIT != 64u) osmos_wave_barrier();
 
     if constexpr (decltype(do_store)::value) {
       const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
@@ -486,6 +554,217 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
   for (uint32_t t = 0; t < save_from; t++) step(t, std::false_type{});
   for (uint32_t t = save_from; t < len; t++) step(t, std::true_type{});
 }
+
+#if defined(__CUDACC__)
+// ---- Multi-Warp Ping-Pong Shared-QKV GDP Householder-3 Recurrence (K=128, V=64, P=3) ----
+// NW=4 (128 threads, 1024 CTAs = 6 CTAs/SM) wins prefill (smaller barriers + 2x more independent CTAs across 2048 steps);
+// NW=8 (256 threads, 512 CTAs = 3 CTAs/SM) wins decode/verify (2x less qkv traffic for len <= 16).
+// All NW warps share ONE 4 KB ping-pong LDS for (q, k0, k1, k2); per-warp v0..v2 and dec/beta0..2 stay in registers via __ldg.
+template <bool PRENORM, uint32_t NW>
+__global__ __launch_bounds__(NW * 32) void gdp_recur_p3_mw_kernel(const uint32_t* tok_off, const uint32_t* tok_len,
+                                                                  const int32_t* pos0_arr, uint32_t n_slots,
+                                                                  float* const* ssm_states, const float* qkv,
+                                                                  const float* decay_in, const float* beta_in,
+                                                                  const float* a_log, const float* dt_bias,
+                                                                  float decay_min, uint32_t H, float* out) {
+  static_assert(NW == 4u || NW == 8u, "NW must be 4 or 8");
+  constexpr uint32_t KDIM = 128u, VDIM = 64u, P = 3u;
+  __shared__ float4 sh_q[2][32];
+  __shared__ float4 sh_k[2][P][32];
+  __shared__ float sh_v[2][P][NW];
+  __shared__ float sh_dec[2];
+  __shared__ float sh_beta[2][P];
+
+  const uint32_t h = blockIdx.x, vb = blockIdx.y, s = blockIdx.z;
+  const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+  const uint32_t v_row = vb * NW + warp;
+
+  const uint32_t off = tok_off[s];
+  const uint32_t len = tok_len[s];
+  if (!len) return;
+  const int32_t pos0 = pos0_arr[s];
+
+  const uint32_t q_off = 0u;
+  const uint32_t k_off = H * KDIM;
+  const uint32_t v_off = H * KDIM + H * P * KDIM;
+  const uint32_t d_conv = v_off + H * P * VDIM;
+  const float a_exp = PRENORM ? 0.0f : -expf(a_log[h]);
+  const float dt_b = PRENORM ? 0.0f : dt_bias[h];
+  const float q_scale = rsqrtf((float) KDIM);
+
+  float4 Sreg;
+  float* st_base = ssm_states[s];
+  const uint64_t head_elems = (uint64_t) VDIM * KDIM;
+  const uint64_t slot_elems = (uint64_t) H * head_elems;
+  if (pos0 >= 0) {
+    const uint32_t slot0 = (uint32_t) pos0 % n_slots;
+    const float4* src4 =
+        (const float4*) (st_base + (uint64_t) slot0 * slot_elems + (uint64_t) h * head_elems + (uint64_t) v_row * KDIM);
+    Sreg = src4[lane];
+  } else {
+    Sreg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+
+  auto norm4 = [](float4 v, float extra_scale) {
+    float ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, v.w * v.w)));
+    ss += osmos_shfl_xor_f(ss, 16);
+    ss += osmos_shfl_xor_f(ss, 8);
+    ss += osmos_shfl_xor_f(ss, 4);
+    ss += osmos_shfl_xor_f(ss, 2);
+    ss += osmos_shfl_xor_f(ss, 1);
+    const float inv = rsqrtf(ss + 1e-6f) * extra_scale;
+    return make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+  };
+
+  struct StageLoad {
+    float4 qk;
+    float sv;
+  };
+  auto issue_load = [&](uint32_t tok) {
+    const float* row = qkv + (uint64_t) tok * d_conv;
+    StageLoad st = {make_float4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f};
+    if (warp == 0u) {
+      st.qk = __ldg((const float4*) (row + q_off + h * KDIM + lane * 4u));
+    } else if (warp <= 3u) {
+      const uint32_t p = warp - 1u;
+      st.qk = __ldg((const float4*) (row + k_off + (h * P + p) * KDIM + lane * 4u));
+    }
+    if constexpr (NW == 4u) {
+      if (warp < P) {
+        if (lane < NW) st.sv = __ldg(row + v_off + (h * P + warp) * VDIM + vb * NW + lane);
+      } else {
+        if (lane == 0u) st.sv = __ldg(decay_in + (uint64_t) tok * H + h);
+        else if (lane <= P) st.sv = __ldg(beta_in + (uint64_t) tok * (H * P) + h * P + (lane - 1u));
+      }
+    } else if (warp == 4u) {
+      if (lane < 24u) {
+        const uint32_t p = lane >> 3, vr = lane & 7u;
+        st.sv = __ldg(row + v_off + (h * P + p) * VDIM + vb * 8u + vr);
+      } else if (lane == 24u) {
+        st.sv = __ldg(decay_in + (uint64_t) tok * H + h);
+      } else if (lane < 28u) {
+        st.sv = __ldg(beta_in + (uint64_t) tok * (H * P) + h * P + (lane - 25u));
+      }
+    }
+    return st;
+  };
+  auto commit_load = [&](const StageLoad& st, uint32_t dst_buf) {
+    if (warp == 0u) {
+      sh_q[dst_buf][lane] = PRENORM ? st.qk : norm4(st.qk, q_scale);
+    } else if (warp <= 3u) {
+      const uint32_t p = warp - 1u;
+      sh_k[dst_buf][p][lane] = PRENORM ? st.qk : norm4(st.qk, 1.0f);
+    }
+    if constexpr (NW == 4u) {
+      if (warp < P) {
+        if (lane < NW) sh_v[dst_buf][warp][lane] = st.sv;
+      } else {
+        if (lane == 0u) {
+          float dv = st.sv;
+          if constexpr (!PRENORM) {
+            float g = a_exp * softplus(dv + dt_b);
+            if (g < decay_min) g = decay_min;
+            dv = expf(g);
+          }
+          sh_dec[dst_buf] = dv;
+        } else if (lane <= P) {
+          sh_beta[dst_buf][lane - 1u] = PRENORM ? st.sv : sigmoid(st.sv);
+        }
+      }
+    } else if (warp == 4u) {
+      if (lane < 24u) {
+        sh_v[dst_buf][lane >> 3][lane & 7u] = st.sv;
+      } else if (lane == 24u) {
+        float dv = st.sv;
+        if constexpr (!PRENORM) {
+          float g = a_exp * softplus(dv + dt_b);
+          if (g < decay_min) g = decay_min;
+          dv = expf(g);
+        }
+        sh_dec[dst_buf] = dv;
+      } else if (lane < 28u) {
+        sh_beta[dst_buf][lane - 25u] = PRENORM ? st.sv : sigmoid(st.sv);
+      }
+    }
+  };
+
+  commit_load(issue_load(off), 0u);
+  __syncthreads();
+
+  auto step = [&](uint32_t t, auto do_store) {
+    const uint32_t tok = off + t;
+    const uint32_t buf = t & 1u;
+    const bool has_next = (t + 1u) < len;
+    StageLoad nxt;
+    if (has_next) nxt = issue_load(tok + 1u);
+
+    const float4 qv = sh_q[buf][lane];
+    const float4 k0 = sh_k[buf][0][lane];
+    const float4 k1 = sh_k[buf][1][lane];
+    const float4 k2 = sh_k[buf][2][lane];
+    const float dec = sh_dec[buf];
+    const float b0 = sh_beta[buf][0], b1 = sh_beta[buf][1], b2 = sh_beta[buf][2];
+    const float v0 = sh_v[buf][0][warp], v1 = sh_v[buf][1][warp], v2 = sh_v[buf][2][warp];
+
+    // Pass 1: decay + p=0 projection
+    float sx = Sreg.x * dec, sy = Sreg.y * dec, sz = Sreg.z * dec, sw = Sreg.w * dec;
+    float proj0 = fmaf(sw, k0.w, fmaf(sz, k0.z, fmaf(sy, k0.y, sx * k0.x)));
+    proj0 += osmos_shfl_xor_f(proj0, 1);
+    proj0 += osmos_shfl_xor_f(proj0, 2);
+    proj0 += osmos_shfl_xor_f(proj0, 4);
+    proj0 += osmos_shfl_xor_f(proj0, 8);
+    proj0 += osmos_shfl_xor_f(proj0, 16);
+    const float d0 = (v0 - proj0) * b0;
+
+    // Pass 2: p=0 rank-1 update + p=1 projection
+    sx = fmaf(d0, k0.x, sx), sy = fmaf(d0, k0.y, sy), sz = fmaf(d0, k0.z, sz), sw = fmaf(d0, k0.w, sw);
+    float proj1 = fmaf(sw, k1.w, fmaf(sz, k1.z, fmaf(sy, k1.y, sx * k1.x)));
+    proj1 += osmos_shfl_xor_f(proj1, 1);
+    proj1 += osmos_shfl_xor_f(proj1, 2);
+    proj1 += osmos_shfl_xor_f(proj1, 4);
+    proj1 += osmos_shfl_xor_f(proj1, 8);
+    proj1 += osmos_shfl_xor_f(proj1, 16);
+    const float d1 = (v1 - proj1) * b1;
+
+    // Pass 3: p=1 rank-1 update + p=2 projection
+    sx = fmaf(d1, k1.x, sx), sy = fmaf(d1, k1.y, sy), sz = fmaf(d1, k1.z, sz), sw = fmaf(d1, k1.w, sw);
+    float proj2 = fmaf(sw, k2.w, fmaf(sz, k2.z, fmaf(sy, k2.y, sx * k2.x)));
+    proj2 += osmos_shfl_xor_f(proj2, 1);
+    proj2 += osmos_shfl_xor_f(proj2, 2);
+    proj2 += osmos_shfl_xor_f(proj2, 4);
+    proj2 += osmos_shfl_xor_f(proj2, 8);
+    proj2 += osmos_shfl_xor_f(proj2, 16);
+    const float d2 = (v2 - proj2) * b2;
+
+    // Pass 4: p=2 rank-1 update + readout
+    sx = fmaf(d2, k2.x, sx), sy = fmaf(d2, k2.y, sy), sz = fmaf(d2, k2.z, sz), sw = fmaf(d2, k2.w, sw);
+    Sreg = make_float4(sx, sy, sz, sw);
+    float o = fmaf(sw, qv.w, fmaf(sz, qv.z, fmaf(sy, qv.y, sx * qv.x)));
+    o += osmos_shfl_xor_f(o, 1);
+    o += osmos_shfl_xor_f(o, 2);
+    o += osmos_shfl_xor_f(o, 4);
+    o += osmos_shfl_xor_f(o, 8);
+    o += osmos_shfl_xor_f(o, 16);
+    if (lane == 0u) out[(uint64_t) tok * (H * VDIM) + h * VDIM + v_row] = o;
+
+    if constexpr (decltype(do_store)::value) {
+      const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
+      const uint32_t slot = pos % n_slots;
+      float4* dst4 =
+          (float4*) (st_base + (uint64_t) slot * slot_elems + (uint64_t) h * head_elems + (uint64_t) v_row * KDIM);
+      dst4[lane] = Sreg;
+    }
+    if (has_next) {
+      commit_load(nxt, buf ^ 1u);
+      __syncthreads();
+    }
+  };
+
+  const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
+  for (uint32_t t = 0; t < save_from; t++) step(t, std::false_type{});
+  for (uint32_t t = save_from; t < len; t++) step(t, std::true_type{});
+}
+#endif
 
 // ---- Register-resident GDP Householder-P recurrence ----
 // Specialized for k_dim = 128, v_dim = 64 (Nano & Flash exact geometry):
@@ -684,6 +963,18 @@ __global__ __launch_bounds__(64) void gdp_o_gate_norm_kernel(const float* o, con
   const uint32_t HV = H * V;
   const uint64_t base = (uint64_t) t * HV + (uint64_t) h * V;
 
+  if (V <= 64u) {
+    const float g = tid < V ? o[base + tid] * silu(z[base + tid]) : 0.0f;
+    const float ss = tid < V ? fmaf(g, g, 0.0f) : 0.0f;
+    const float inv = rsqrtf(block_sum<64>(ss, lds) / (float) V + eps);
+    if (tid < V) {
+      const float y = g * inv * w[(uint64_t) h * V + tid];
+      if (out) out[base + tid] = y;
+      x16_side_rc(side, t, h * V + tid, y);
+    }
+    return;
+  }
+
   float ss = 0.0f;
   for (uint32_t d = tid; d < V; d += 64u) {
     const float g = o[base + d] * silu(z[base + d]);
@@ -755,14 +1046,38 @@ extern "C" bool m5_gdp_recur(const M5GdpBatch* b, const float* qkv, const float*
     return false;
   if (k_dim != 128u || v_dim != 64u) return false;
   if (n_hh == 3u) {
+#if defined(__CUDACC__)
+    const bool short_seq = b->max_len > 0u && b->max_len <= 16u;
+    if (short_seq) {
+      if (prenorm)
+        gdp_recur_p3_mw_kernel<true, 8u><<<dim3(n_heads, 8u, b->n_seqs), 256, 0, st(stream)>>>(
+            b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
+            decay_min, n_heads, out);
+      else
+        gdp_recur_p3_mw_kernel<false, 8u><<<dim3(n_heads, 8u, b->n_seqs), 256, 0, st(stream)>>>(
+            b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
+            decay_min, n_heads, out);
+    } else {
+      if (prenorm)
+        gdp_recur_p3_mw_kernel<true, 4u><<<dim3(n_heads, 16u, b->n_seqs), 128, 0, st(stream)>>>(
+            b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
+            decay_min, n_heads, out);
+      else
+        gdp_recur_p3_mw_kernel<false, 4u><<<dim3(n_heads, 16u, b->n_seqs), 128, 0, st(stream)>>>(
+            b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
+            decay_min, n_heads, out);
+    }
+#else
+    constexpr uint32_t kSplit = 8u;
     if (prenorm)
-      gdp_recur_split_p3_kernel<8u, true><<<dim3(n_heads, 8u, b->n_seqs), 32, 0, st(stream)>>>(
+      gdp_recur_split_p3_kernel<kSplit, true><<<dim3(n_heads, kSplit, b->n_seqs), 32, 0, st(stream)>>>(
           b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
           decay_min, n_heads, out);
     else
-      gdp_recur_split_p3_kernel<8u, false><<<dim3(n_heads, 8u, b->n_seqs), 32, 0, st(stream)>>>(
+      gdp_recur_split_p3_kernel<kSplit, false><<<dim3(n_heads, kSplit, b->n_seqs), 32, 0, st(stream)>>>(
           b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
           decay_min, n_heads, out);
+#endif
   } else {
     if (prenorm) return false;
     gdp_recur_reg_kernel<128u, 64u, 0u><<<dim3(n_heads, b->n_seqs), 256, 0, st(stream)>>>(

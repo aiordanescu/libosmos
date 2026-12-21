@@ -23,6 +23,12 @@ class DrafterOverride(unittest.TestCase):
         self.assertIn("--int4-dense", dense)
         self.assertNotIn("--int4", dense)
 
+    def test_kv_q4_devices_cpu_threads_forwarded(self):
+        args = pack_serve_args({"model": "/m.gguf", "kv_q4": True, "devices": "0,1", "cpu_threads": 24})
+        self.assertEqual(args, ["--model", "/m.gguf", "--kv-q4", "--devices", "0,1", "--cpu-threads", "24"])
+        off = pack_serve_args({"model": "/m.gguf", "kv_q4": False, "devices": "", "cpu_threads": 0})
+        self.assertEqual(off, ["--model", "/m.gguf"])
+
     def test_with_drafter_drops_the_feature(self):
         cfg = with_drafter(PACK, "inline")
         self.assertEqual(pack_serve_args(cfg), ["--model", "/m.gguf", "--dspark", "inline"])

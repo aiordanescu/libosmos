@@ -118,12 +118,20 @@ bool http_preflight(const Http *h)
   return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k);
 }
 
-bool http_stream_open_h(const Http *h, const char *head)
+bool http_stream_open_raw_h(const Http *h, const char *head, const char *first, size_t n)
 {
   char t[1536];
   const int k = snprintf(t, sizeof t, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
                                       "Connection: close\r\n%s%s\r\n", h->cors, head ? head : "");
-  return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k);
+  if (k <= 0 || (size_t)k >= sizeof t)
+    return false;
+  struct iovec iov[2] = {{t, (size_t)k}, {(void *)first, n}};
+  return send_iov(h->fd, iov, n ? 2 : 1);
+}
+
+bool http_stream_open_h(const Http *h, const char *head)
+{
+  return http_stream_open_raw_h(h, head, NULL, 0);
 }
 
 bool http_stream_raw(int fd, const char *data, size_t n) { return send_all(fd, data, n); }

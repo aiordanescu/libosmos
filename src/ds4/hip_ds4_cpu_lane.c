@@ -26,7 +26,9 @@ bool fwd_cpu_create(Forward *f, int threads, const int *cores, char *err)
   uint64_t toks = (E > 1 && K) ? ((E - 1) / K < S ? (E - 1) / K : S) : 1;
   if (!toks)
     toks = 1;
-  if (!(f->cpu = cpu_lane_create(threads, cores, (uint32_t)pairs, (uint32_t)D, (uint32_t)g->expert_ff)))
+  int auto_cores[CPU_LANE_THREADS_MAX];
+  const int *pin = cores ? cores : (cpu_lane_pick_cores(threads, auto_cores) ? auto_cores : NULL);
+  if (!(f->cpu = cpu_lane_create(threads, pin, (uint32_t)pairs, (uint32_t)D, (uint32_t)g->expert_ff)))
     return refused(f, err, "the CPU lane's pool (its threads, a core it cannot be pinned to, or a CPU without AVX-512 VNNI)");
   for (int i = 0; i < f->w->n_files; i++)
   {
@@ -37,9 +39,9 @@ bool fwd_cpu_create(Forward *f, int threads, const int *cores, char *err)
       return refused(f, err, "a model file could not be mapped (the CPU lane)");
     f->map[i] = m, f->map_len[i] = (uint64_t)st.st_size;
   }
-  const unsigned mapped = hipHostMallocMapped | hipHostMallocCoherent; /* the GPU reads what the CPU wrote, uncached */
-  if (ledger_host_malloc(f->ledger, (void **)&f->cpu_xf, toks * D * sizeof(float), 0) != hipSuccess ||
-      ledger_host_malloc(f->ledger, (void **)&f->cpu_rw, pairs * sizeof(float), 0) != hipSuccess ||
+  const unsigned mapped = hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable; /* the GPU reads what the CPU wrote, uncached */
+  if (ledger_host_malloc(f->ledger, (void **)&f->cpu_xf, toks * D * sizeof(float), hipHostMallocPortable) != hipSuccess ||
+      ledger_host_malloc(f->ledger, (void **)&f->cpu_rw, pairs * sizeof(float), hipHostMallocPortable) != hipSuccess ||
       !(f->cpu_x = malloc(pairs * D * sizeof(float))) || !(f->cpu_w = malloc(pairs * sizeof(float))) ||
       ledger_host_malloc(f->ledger, (void **)&f->cpu_y, rows * D * sizeof(float), mapped) != hipSuccess ||
       ledger_host_malloc(f->ledger, (void **)&f->cpu_seq, sizeof(uint32_t), mapped) != hipSuccess ||
@@ -69,7 +71,13 @@ void fwd_cpu_destroy(Forward *f)
 
 bool fwd_cpu_takes(const Forward *f, uint32_t unit, uint32_t picks)
 {
-  if (!f->cpu || (f->live && !f->live[unit]) || !fwd_small(f, picks) || membrane_in_memory(f->mem, unit))
+  if (!f->cpu || (f->live && !f->live[unit]) || !fwd_small(f, picks) || fwd_vram_ready(f, unit, NULL))
+    return false;
+  if (!f->mem)
+    return false;
+  /* Discrete GPUs: CPU offloads Tier-1 pinned-RAM experts (fast DDR5 AVX-512, zero mmap faults) while Membrane's
+     O_DIRECT + wave-streaming readers handle Tier-2 cold NVMe misses. APUs: CPU handles cold misses only. */
+  if (ledger_is_discrete(f->ledger) ? !membrane_in_memory(f->mem, unit) : membrane_in_memory(f->mem, unit))
     return false;
   const LayerWeights *L = &f->w->layer[unit / (uint32_t)f->g->n_experts]; /* the contract's types (cpu_lane's) */
   return lane_q8_types(L->exp_gate->type, L->exp_up->type, L->exp_down->type) && L->exp_gate->type == L->exp_up->type;
@@ -115,11 +123,12 @@ bool fwd_cpu_submit(Forward *f, int l, uint32_t picks, uint32_t nc, const int32_
       memcpy(f->cpu_x + (uint64_t)r * D, f->cpu_xf + (uint64_t)tok[r] * D, D * sizeof(float)),
           f->cpu_w[r] = f->cpu_rw[pair[r]];
     }
+  Forward *root = f->root ? f->root : f;
   const CpuLaneJob job = {L->exp_gate->type, L->exp_down->type, D, f->g->expert_ff, f->g->clamp_exp[l], f->cpu_x,
-                          f->cpu_w, picks, f->cpu_e, nc, f->cpu_y, f->cpu_seq, ++f->cpu_value};
+                          f->cpu_w, picks, f->cpu_e, nc, f->cpu_y, f->cpu_seq, ++root->cpu_value};
   if (!cpu_lane_submit(f->cpu, &job))
     return osmos_fail(err, "the CPU lane refused a layer's experts");
   for (uint32_t k = 0; k < nc; k++)
-    f->cpu_picks += f->cpu_e[k].cnt;
+    root->cpu_picks += f->cpu_e[k].cnt;
   return true;
 }

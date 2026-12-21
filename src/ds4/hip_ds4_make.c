@@ -18,6 +18,7 @@
 #include "osmos/gpu/q8.h"
 #include "osmos/model/rope.h"
 #include "osmos/run/fit.h"
+#include "osmos/run/gpu.h"
 
 #define FWD_ROW_THREADS 64 /* Engram's readers: past 64 threads no faster (DESIGN.md) */
 
@@ -47,7 +48,7 @@ static bool subs(Forward *f)
     };
     ok = gpu_bufs_alloc(&f->bufs, f->ledger, want, sizeof want / sizeof *want) &&
          fwd_pinned(&f->bufs, &s->pin, sizeof *s->pin) &&
-         (!f->eg_layers || (s->rows = calloc(row_elems, sizeof *s->rows)) != NULL);
+         (!f->is_primary || !f->eg_layers || (s->rows = calloc(row_elems, sizeof *s->rows)) != NULL);
   }
   return ok;
 }
@@ -96,7 +97,7 @@ static bool scratch(Forward *f, bool has_npu)
       {&b->mid, NS * B * hc * D * F},
       {&b->xf, S * D * F},
       {&b->logits, S * E * F},
-      {&b->vocab, (f->logit_rows && f->logit_rows < B ? f->logit_rows : B) * (uint64_t)g->n_vocab * F},
+      {&b->vocab, f->is_primary ? (f->logit_rows && f->logit_rows < B ? f->logit_rows : B) * (uint64_t)g->n_vocab * F : 0},
       {&b->rw, S * K * F},
       {&b->ga, P * FF * F},
       {&b->upr, P * FF * F},
@@ -186,10 +187,14 @@ static bool scratch(Forward *f, bool has_npu)
   float pre0[FWD_MAX_BATCH * OPS_MAX_HC] = {0};
   for (uint64_t i = 0; i < B; i++)
     pre0[i * hc] = 1.0f;
+  bool need_taps = f->is_primary ? (f->n_tap > 0) : false;
+  for (int l = f->layer_lo; !need_taps && l < f->layer_hi; l++)
+    need_taps |= f->tapped[l];
   f->xf0 = b->xf, f->moe0 = b->moe, f->mid0 = b->mid, f->f_post0 = b->f_post, f->f_comb0 = b->f_comb;
   f->ovf = (OverflowFlag){f->ovf_dev, 8, false, NULL};
-  return fwd_put(b->pre0, pre0, B * hc * F) && fwd_alloc(&f->bufs, &f->argmax_part, ops_argmax_scratch((uint32_t)B)) &&
-         (!f->n_tap || fwd_alloc(&f->bufs, &f->taps, (uint64_t)f->step * f->n_tap * f->g->n_embd * F)) &&
+  return fwd_put(b->pre0, pre0, B * hc * F) &&
+         (!f->is_primary || fwd_alloc(&f->bufs, &f->argmax_part, ops_argmax_scratch((uint32_t)B))) &&
+         (!need_taps || fwd_alloc(&f->bufs, &f->taps, (uint64_t)f->step * f->n_tap * f->g->n_embd * F)) &&
          gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->r_ids, &f->r_ids_dev, P * 4) &&
          gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->r_guess, &f->r_guess_dev, S * FWD_GUESS_K * 4) &&
          fwd_pinned(&f->bufs, &f->r_up, f->up_cap) &&
@@ -197,9 +202,12 @@ static bool scratch(Forward *f, bool has_npu)
          (f->m_slot0 = malloc(P * 4)) &&
          (f->m_gidx = malloc(FWD_MAX_SLOTS(P, E) * 4)) &&
          (f->m_hidx = malloc(FWD_MAX_SLOTS(P, E) * 4)) &&
-         (!f->eg_layers || fwd_pinned(&f->bufs, &f->stage, NS * B * (uint64_t)f->eg_layers * cols * row)) &&
+         (!f->is_primary || !f->eg_layers ||
+          fwd_pinned(&f->bufs, &f->stage, NS * B * (uint64_t)f->eg_layers * cols * row)) &&
          fwd_pinned(&f->bufs, &f->pin, sizeof *f->pin) && subs(f) &&
-         (f->slot = malloc(f->max_tokens * sizeof *f->slot)) && memset(f->slot, 0xff, f->max_tokens * sizeof *f->slot) &&
+         (!f->is_primary ||
+          ((f->slot = malloc(f->max_tokens * sizeof *f->slot)) &&
+           memset(f->slot, 0xff, f->max_tokens * sizeof *f->slot))) &&
          hipEventCreateWithFlags(&f->routed, hipEventDisableTiming) == hipSuccess &&
          hipEventCreateWithFlags(&f->passed, hipEventDisableTiming) == hipSuccess;
 }
@@ -216,6 +224,66 @@ static bool freqs(Forward *f)
          fwd_alloc(&f->bufs, &f->freqs_comp, bytes) && fwd_put(f->freqs_win, a, bytes) && fwd_put(f->freqs_comp, c, bytes);
 }
 
+bool fwd_stage_init_bufs(Forward *f, bool has_npu, uint32_t kv_tokens, char *err)
+{
+  const Geometry *geo = f->g;
+  if (!(freqs(f) && scratch(f, has_npu)))
+    return osmos_fail(err, "a GPU allocation refused");
+  const uint64_t sb = OPS_ATTN_SCRATCH(f->step, geo->n_heads, (uint64_t)geo->window + geo->ix_topk) * sizeof(float);
+  bool want_r[OPS_MAX_RATIO + 1] = {true};
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+    if (geo->compress[l])
+      want_r[geo->compress[l]] = true;
+  bool ok = true;
+  for (uint32_t r = 0; ok && r <= OPS_MAX_RATIO; r++)
+  {
+    if (!want_r[r])
+      continue;
+    const AttnCoreDesc d = {.heads = geo->n_heads,
+                            .kv_heads = 1,
+                            .dk = geo->head_dim,
+                            .dv = geo->head_dim,
+                            .k_rows = ATTN_ROWS_FP8,
+                            .v_rows = ATTN_ROWS_FP8,
+                            .s_rows = ATTN_ROWS_FP4,
+                            .max_sel = (uint32_t)geo->ix_topk,
+                            .window = (uint32_t)geo->window,
+                            .slots = f->slots,
+                            .scaling = (float)pow(geo->head_dim, -0.5),
+                            .term = ATTN_TERM_NONE,
+                            .sink = ATTN_SINK_HEAD,
+                            .gate = ATTN_GATE_NONE,
+                            .block = ATTN_BLOCK_HEADS,
+                            .max_tokens = (uint32_t)f->step,
+                            .max_keys = (uint32_t)geo->window + (uint32_t)geo->ix_topk,
+                            .page_size = r ? KV_PAGE_TOKENS / r : 0u};
+    ok = (f->latent[r] = attn_core_create(&d, f->b.att, sb, err)) != NULL;
+  }
+  if (!ok)
+    return false;
+  const uint32_t kv_toks = kv_tokens ? kv_tokens : f->max_ctx;
+  f->kv_pages = kv_pages_for(kv_toks, KV_PAGE_TOKENS);
+  if (f->is_primary)
+  {
+    f->kv_pool = kv_pool_create(f->kv_pages, KV_PAGE_TOKENS, err);
+    if (!f->kv_pool)
+      return false;
+  }
+  for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
+  {
+    if (!geo->kv_source[l])
+      continue;
+    const uint64_t rows = (uint64_t)f->kv_pages * (KV_PAGE_TOKENS / (uint32_t)geo->compress[l]);
+    const uint64_t ckb = rows * kv_row_bytes(KV_FP4_E4M3, (uint32_t)geo->head_dim);
+    const uint64_t ikb = geo->ix_source[l] ? rows * kv_row_bytes(KV_FP4_POW2, (uint32_t)geo->ix_head_dim) : 0;
+    ok = (fwd_alloc(&f->bufs, &f->ckv_pool[l], ckb) && (!ikb || fwd_alloc(&f->bufs, &f->ik_pool[l], ikb))) ||
+         osmos_fail(err, "GPU memory refused (the shared KV pool)");
+    if (ok)
+      f->kv_bytes += ckb + ikb;
+  }
+  return ok;
+}
+
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR])
 {
   return forward_create_ranked(w, n_layers, max_ctx, budget, NULL, err);
@@ -225,7 +293,8 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
                                const uint64_t *picks, char err[OSMOS_ERR])
 {
   const ForwardOptions o = {n_layers, max_ctx, budget, picks, FORWARD_MAX_TOKENS, false, false, 0, 0, 0, NULL,
-                            false, 0, NULL, NULL, 0, NULL, false, 0, 0, {NULL, 0, 0.0f, false, false}, false, false, false};
+                            false, 0, NULL, NULL, 0, NULL, false, 0, 0, {NULL, 0, 0.0f, false, false}, false, false,
+                            false, {0}, 0};
   return forward_create_with(w, &o, err);
 }
 
@@ -255,6 +324,10 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     return osmos_fail(err, "ds4: --int4 cannot be combined with --no-int8"), NULL;
   if (o->int4 && o->npu)
     return osmos_fail(err, "ds4: --int4 cannot be combined with --npu"), NULL;
+  if (o->n_devices >= 2u && o->npu)
+    return osmos_fail(err, "ds4: --devices cannot be combined with --npu"), NULL;
+  if (o->n_devices >= 2u && o->recur.path)
+    return osmos_fail(err, "ds4: --devices cannot be combined with --recur"), NULL;
   if (!fwd_keep_check(w, o ? o->keep : 0, picks, err))
     return NULL;
   for (int l = 0; l < n_layers; l++)
@@ -263,9 +336,29 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     if (r && (r < 1 || r > OPS_MAX_RATIO || (r & (r - 1)) != 0 || KV_PAGE_TOKENS % r != 0))
       return osmos_fail(err, "ds4: compress ratio must be a power of two dividing KV_PAGE_TOKENS"), NULL;
   }
+  int dev0 = 0;
+  if (o->n_devices >= 1u)
+  {
+    dev0 = o->devices[0];
+    if (hipSetDevice(dev0) != hipSuccess)
+      return osmos_fail(err, "ds4: hipSetDevice(%d) failed", dev0), NULL;
+  }
+  else
+    (void)hipGetDevice(&dev0);
+
+  const uint32_t n_stages = o->n_devices >= 2u ? o->n_devices : 1u;
+  uint32_t layer_lo[OSMOS_MAX_GPUS] = {0}, layer_hi[OSMOS_MAX_GPUS] = {(uint32_t)n_layers};
+  const uint32_t kv_pages_plan = kv_pages_for(o->kv_tokens ? o->kv_tokens : max_ctx, KV_PAGE_TOKENS);
+  if (n_stages > 1u && !ds4_mgpu_plan(w, n_layers, o, kv_pages_plan, layer_lo, layer_hi, err))
+    return NULL;
+
   Forward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
+  f->root = f, f->device_id = dev0;
+  f->layer_lo = (int)layer_lo[0], f->layer_hi = (int)layer_hi[0];
+  f->is_primary = true, f->is_last = (n_stages == 1u);
+  f->n_stages = n_stages, f->stages[0] = f;
   f->ledger = o->ledger, f->bufs.ledger = o->ledger;
   f->w = w, f->g = geo, f->n_layers = n_layers, f->n_visits = f->n_rings = n_layers, f->max_ctx = max_ctx;
   f->no_guess = o->no_guess, f->budget = budget, f->ahead_limit = o->ahead_limit, f->logit_rows = o->logit_rows;
@@ -356,70 +449,30 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
     ok = osmos_fail(err, "Engram's readers could not start");
   const size_t nu = (size_t)n_layers * geo->n_experts;
   ok = ok && fwd_dense(f, err) && fwd_oa_tables(f, err) &&
-       ((f->picks = calloc(nu, sizeof *f->picks)) || osmos_fail(err, "out of memory"));
-  if (ok && !(freqs(f) && scratch(f, o->npu != NULL)))
-    ok = osmos_fail(err, "a GPU allocation refused");
-  if (ok)
-  {
-    const uint64_t sb = OPS_ATTN_SCRATCH(f->step, geo->n_heads, (uint64_t)geo->window + geo->ix_topk) * sizeof(float);
-    bool want_r[OPS_MAX_RATIO + 1] = {true};
-    for (int l = 0; l < n_layers; l++)
-      if (geo->compress[l])
-        want_r[geo->compress[l]] = true;
-    for (uint32_t r = 0; ok && r <= OPS_MAX_RATIO; r++)
-    {
-      if (!want_r[r])
-        continue;
-      const AttnCoreDesc d = {.heads = geo->n_heads,
-                              .kv_heads = 1,
-                              .dk = geo->head_dim,
-                              .dv = geo->head_dim,
-                              .k_rows = ATTN_ROWS_FP8,
-                              .v_rows = ATTN_ROWS_FP8,
-                              .s_rows = ATTN_ROWS_FP4,
-                              .max_sel = (uint32_t)geo->ix_topk,
-                              .window = (uint32_t)geo->window,
-                              .slots = f->slots,
-                              .scaling = (float)pow(geo->head_dim, -0.5),
-                              .term = ATTN_TERM_NONE,
-                              .sink = ATTN_SINK_HEAD,
-                              .gate = ATTN_GATE_NONE,
-                              .block = ATTN_BLOCK_HEADS,
-                              .max_tokens = (uint32_t)f->step,
-                              .max_keys = (uint32_t)geo->window + (uint32_t)geo->ix_topk,
-                              .page_size = r ? KV_PAGE_TOKENS / r : 0u};
-      ok = (f->latent[r] = attn_core_create(&d, f->b.att, sb, err)) != NULL;
-    }
-  }
-  if (ok)
-  {
-    const uint32_t kv_toks = o->kv_tokens ? o->kv_tokens : max_ctx;
-    f->kv_pages = kv_pages_for(kv_toks, KV_PAGE_TOKENS);
-    f->kv_pool = kv_pool_create(f->kv_pages, KV_PAGE_TOKENS, err);
-    ok = f->kv_pool != NULL;
-    for (int l = 0; ok && l < n_layers; l++)
-    {
-      if (!geo->kv_source[l])
-        continue;
-      const uint64_t rows = (uint64_t)f->kv_pages * (KV_PAGE_TOKENS / (uint32_t)geo->compress[l]);
-      const uint64_t ckb = rows * kv_row_bytes(KV_FP4_E4M3, (uint32_t)geo->head_dim);
-      const uint64_t ikb = geo->ix_source[l] ? rows * kv_row_bytes(KV_FP4_POW2, (uint32_t)geo->ix_head_dim) : 0;
-      ok = (fwd_alloc(&f->bufs, &f->ckv_pool[l], ckb) && (!ikb || fwd_alloc(&f->bufs, &f->ik_pool[l], ikb))) ||
-           osmos_fail(err, "GPU memory refused (the shared KV pool)");
-      if (ok)
-        f->kv_bytes += ckb + ikb;
-    }
-  }
-  ok = ok && fwd_lane_make(f, o->cpu_threads, o->cpu_cores, err);
+       ((f->picks = calloc(nu, sizeof *f->picks)) || osmos_fail(err, "out of memory")) &&
+       fwd_stage_init_bufs(f, o->npu != NULL, o->kv_tokens, err) &&
+       fwd_lane_make(f, o->cpu_threads, o->cpu_cores, err);
   if (ok)
     f->lane = o->lane;
   if (ok && dix)
     ok = (f->drafter = fwd_drafter_make(f, dix, err)) != NULL, dix = NULL;
   dspark_index_destroy(dix);
-  ok = ok && fwd_experts(f, budget, picks, o->keep, o->npu != NULL, err) && fwd_keep_routers(f, err) &&
-       (!o->npu || fwd_npu_make(f, o->npu, o->npu_share, err));
-  if (ok)
-    fwd_lookahead_make(f);
+  if (ok && n_stages > 1u)
+    ok = ds4_mgpu_create_stages(f, o, o->kv_tokens, layer_lo, layer_hi, err);
+  ok = ok && fwd_experts(f, budget, picks, o->keep, o->npu != NULL, err);
+  for (uint32_t d = 0; ok && d < n_stages; d++)
+  {
+    Forward *st = f->stages[d];
+    if (n_stages > 1u && hipSetDevice(st->device_id) != hipSuccess)
+      ok = osmos_fail(err, "ds4: hipSetDevice(%d) failed", st->device_id);
+    else
+      ok = fwd_keep_routers(st, err);
+    if (ok)
+      fwd_lookahead_make(st);
+  }
+  if (n_stages > 1u)
+    (void)hipSetDevice(f->device_id);
+  ok = ok && (!o->npu || fwd_npu_make(f, o->npu, o->npu_share, err));
   if (!ok)
   {
     forward_destroy(f);
@@ -427,6 +480,8 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   }
   f->clist_sub = -1;
   f->use_q8 = !f->no_int8 && q8_enabled();
+  for (uint32_t d = 1; d < n_stages; d++)
+    f->stages[d]->use_q8 = f->use_q8;
   f->identity = fwd_compute_identity(f);
   return f;
 }
@@ -442,6 +497,46 @@ bool forward_room(const Forward *f, uint64_t *bytes)
     return false;
   *bytes = fit_room((uint64_t)free_b, fit_ram_available(), f->ram_kept);
   return true;
+}
+
+void fwd_stage_destroy_body(Forward *f)
+{
+  if (!f)
+    return;
+  (void)hipDeviceSynchronize();
+  for (int r = 0; r <= OPS_MAX_RATIO; r++)
+    attn_core_destroy(f->latent[r]), f->latent[r] = NULL;
+  w4a4_experts_destroy(&f->w4_ex);
+  dev_experts_destroy(&f->dev_ex);
+  free((void *)f->vram_tab), f->vram_tab = NULL;
+  resident_destroy(f->res), f->res = NULL;
+  hip_slots_destroy(f->gpu_slots), f->gpu_slots = NULL;
+  free(f->tdev), f->tdev = NULL;
+  free(f->ttype), f->ttype = NULL;
+  if (f->xf0)
+    f->b.xf = f->xf0, f->b.moe = f->moe0, f->b.mid = f->mid0, f->b.f_post = f->f_post0, f->b.f_comb = f->f_comb0;
+  free(f->m_by), free(f->m_row), free(f->m_base), free(f->m_slot0), free(f->m_gidx), free(f->m_hidx);
+  free(f->picks_all), free(f->picks_tmp);
+  if (f->sub[0].h)
+  {
+    const Sub *s = &f->sub[0];
+    f->b.h = s->h, f->b.f_pre = s->f_pre, f->b.pos = s->pos, f->b.sel = s->sel, f->b.n_sel = s->n_sel;
+    f->b.cand = s->cand;
+    f->b.oa_cnt = s->oa_cnt, f->b.keep = s->keep, f->b.back = s->back, f->pin = s->pin, f->rows = s->rows;
+  }
+  gpu_bufs_free(&f->bufs);
+  if (f->routed)
+    hipEventDestroy(f->routed), f->routed = NULL;
+  if (f->passed)
+    hipEventDestroy(f->passed), f->passed = NULL;
+  if (f->look_ev)
+    hipEventDestroy(f->look_ev), f->look_ev = NULL;
+  if (f->e_sh_in)
+    hipEventDestroy(f->e_sh_in), f->e_sh_in = NULL;
+  if (f->e_sh_out)
+    hipEventDestroy(f->e_sh_out), f->e_sh_out = NULL;
+  if (f->s2)
+    hipStreamDestroy(f->s2), f->s2 = NULL;
 }
 
 void forward_destroy(Forward *f)
@@ -460,49 +555,21 @@ void forward_destroy(Forward *f)
     for (int p = 0; p < 8; p++)
       fprintf(stderr, "  %-14s %8.2f ms a step\n", part[p], 1e3 * f->pf.s[k][p] / (double)f->pf.steps[k]);
   }
-  (void)hipDeviceSynchronize();
+  (void)ds4_mgpu_drain_all(f);
   fwd_drafter_destroy(f->drafter);
+  ds4_mgpu_destroy_stages(f);
   fwd_recur_destroy(f);
-  for (int r = 0; r <= OPS_MAX_RATIO; r++)
-    attn_core_destroy(f->latent[r]);
   kv_pool_destroy(f->kv_pool);
-  w4a4_experts_destroy(&f->w4_ex);
   membrane_destroy(f->mem);
   fwd_npu_destroy(f);
   host_slots_destroy(f->hs), host_slots_destroy(f->hs_stream);
-  resident_destroy(f->res);
-  hip_slots_destroy(f->gpu_slots);
   rowread_destroy(f->eg_read);
   free(f->eg_off);
-  free(f->tdev);
-  free(f->ttype);
-  if (f->xf0)
-    f->b.xf = f->xf0, f->b.moe = f->moe0, f->b.mid = f->mid0, f->b.f_post = f->f_post0, f->b.f_comb = f->f_comb0;
-  free(f->m_by), free(f->m_row), free(f->m_base), free(f->m_slot0), free(f->m_gidx), free(f->m_hidx);
-  free(f->picks), free(f->picks_all), free(f->picks_tmp), free(f->units), free(f->live);
+  free(f->picks), free(f->units), free(f->live);
   fwd_cpu_destroy(f);
-  if (f->sub[0].h)
-  {
-    const Sub *s = &f->sub[0];
-    f->b.h = s->h, f->b.f_pre = s->f_pre, f->b.pos = s->pos, f->b.sel = s->sel, f->b.n_sel = s->n_sel;
-    f->b.cand = s->cand;
-    f->b.oa_cnt = s->oa_cnt, f->b.keep = s->keep, f->b.back = s->back, f->pin = s->pin, f->rows = s->rows;
-  }
   for (int k = 1; k < FWD_MAX_SUBS; k++)
     free(f->sub[k].rows);
-  gpu_bufs_free(&f->bufs);
-  if (f->routed)
-    hipEventDestroy(f->routed);
-  if (f->passed)
-    hipEventDestroy(f->passed);
-  if (f->look_ev)
-    hipEventDestroy(f->look_ev);
-  if (f->e_sh_in)
-    hipEventDestroy(f->e_sh_in);
-  if (f->e_sh_out)
-    hipEventDestroy(f->e_sh_out);
-  if (f->s2)
-    hipStreamDestroy(f->s2);
+  fwd_stage_destroy_body(f);
   for (int i = 0; i < FWD_MAX_FILES; i++)
   {
     if (f->fds[i] >= 0)
@@ -527,10 +594,43 @@ void forward_probe(Forward *f, OsmosProbe fn, void *arg)
 }
 
 const float *forward_stream(const Forward *f) { return f ? f->b.h : NULL; }
-bool forward_whole(const Forward *f) { return f && (f->w4a4_experts || (f->mem && membrane_whole(f->mem))); }
+bool forward_whole(const Forward *f) { return f && (f->w4a4_experts || !f->mem || membrane_whole(f->mem)); }
 bool forward_apart(const Forward *f) { return !f || !f->w4a4_experts; }
-float forward_resident_frac(const Forward *f) { return !f ? 0.0f : !f->mem ? 1.0f : membrane_resident_frac(f->mem); }
-uint64_t forward_kv_bytes(const Forward *f) { return f ? f->kv_bytes : 0; }
+float forward_resident_frac(const Forward *f)
+{
+  if (!f)
+    return 0.0f;
+  if (f->w4a4_experts || !f->mem)
+    return 1.0f;
+  const float mf = membrane_resident_frac(f->mem);
+  size_t vram_u = 0;
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; d < ns; d++)
+    if (f->stages[d])
+      vram_u += f->stages[d]->dev_ex.n_units;
+  size_t total_u = (size_t)f->n_layers * (size_t)f->g->n_experts;
+  if (f->live)
+  {
+    size_t nl = 0;
+    for (size_t u = 0; u < total_u; u++)
+      nl += f->live[u] ? 1u : 0u;
+    total_u = nl;
+  }
+  if (!vram_u || !total_u || vram_u >= total_u)
+    return mf;
+  const double vf = (double)vram_u / (double)total_u;
+  return (float)(vf + (1.0 - vf) * (double)mf);
+}
+uint64_t forward_kv_bytes(const Forward *f)
+{
+  if (!f)
+    return 0;
+  uint64_t tot = 0;
+  for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
+    if (f->stages[d])
+      tot += f->stages[d]->kv_bytes;
+  return tot;
+}
 uint32_t forward_kv_pages(const Forward *f) { return f ? f->kv_pages : 0; }
 uint32_t forward_kv_used(const Forward *f) { return f ? kv_pool_used(f->kv_pool) : 0; }
 bool forward_kv_full(const Forward *f) { return f && f->kv_full; }
@@ -543,12 +643,70 @@ const uint64_t *forward_picks(const Forward *f)
 {
   if (!f || !f->whole || !f->picks_d || !f->picks_all || !f->picks_tmp)
     return f ? f->picks : NULL;
-  const size_t n = (size_t)f->n_layers * (size_t)f->g->n_experts;
-  if (hipMemcpy(f->picks_tmp, f->picks_d, n * sizeof *f->picks_tmp, hipMemcpyDeviceToHost) != hipSuccess)
-    return NULL;
-  for (size_t u = 0; u < n; u++)
-    f->picks_all[u] = f->picks[u] + f->picks_tmp[u];
+  const uint32_t E = (uint32_t)f->g->n_experts;
+  const size_t n = (size_t)f->n_layers * E;
+  memcpy(f->picks_all, f->picks, n * sizeof *f->picks_all);
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; d < ns; d++)
+  {
+    const Forward *st = f->stages[d];
+    if (!st || !st->whole || !st->picks_d || !st->picks_tmp)
+      continue;
+    if (ns > 1u && d > 0u)
+      (void)hipSetDevice(st->device_id);
+    if (hipMemcpy(st->picks_tmp, st->picks_d, n * sizeof *st->picks_tmp, hipMemcpyDeviceToHost) != hipSuccess)
+    {
+      if (ns > 1u)
+        (void)hipSetDevice(f->device_id);
+      return NULL;
+    }
+    for (int l = st->layer_lo; l < st->layer_hi; l++)
+      for (uint32_t e = 0; e < E; e++)
+      {
+        const size_t u = (size_t)l * E + e;
+        f->picks_all[u] += st->picks_tmp[u];
+      }
+  }
+  if (ns > 1u)
+    (void)hipSetDevice(f->device_id);
   return f->picks_all;
+}
+void forward_extra_mem(const Forward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note, size_t note_cap)
+{
+  uint64_t ev = 0, er = 0, eh = 0;
+  if (f && f->n_stages > 1u)
+  {
+    for (uint32_t d = 1; d < f->n_stages; d++)
+    {
+      const Forward *st = f->stages[d];
+      if (!st || !st->ledger)
+        continue;
+      eh += ledger_taken(st->ledger);
+      if (ledger_is_discrete(st->ledger))
+        ev += ledger_vram_taken(st->ledger), er += ledger_ram_taken(st->ledger);
+    }
+    if (note && note_cap)
+    {
+      int off = snprintf(note, note_cap, "%u GPUs [", f->n_stages);
+      for (uint32_t d = 0; d < f->n_stages && off > 0 && (size_t)off < note_cap; d++)
+      {
+        const Forward *st = f->stages[d];
+        const double gb = st && st->ledger ? (double)ledger_vram_taken(st->ledger) / (double)(1ull << 30) : 0.0;
+        off += snprintf(note + off, note_cap - (size_t)off, "%s%d:L%d..%d (%.1f GiB)", d ? ", " : "",
+                        st->device_id, st->layer_lo, st->layer_hi - 1, gb);
+      }
+      if (off > 0 && (size_t)off + 1u < note_cap)
+        note[off] = ']', note[off + 1] = '\0';
+    }
+  }
+  else if (note && note_cap)
+    note[0] = '\0';
+  if (vram)
+    *vram = ev;
+  if (ram)
+    *ram = er;
+  if (held)
+    *held = eh;
 }
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read)
 {

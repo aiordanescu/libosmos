@@ -28,7 +28,7 @@
 #define MC5_X16_ROWS_MAX 4096u /* cap x16 row slab to prevent blowup on huge max_tokens */
 /* a decode / verify step's tokens up to which its attention writes the output projection's f16 rows itself (fa_dec16's
    side output) - past it they are rounded from att: 0.25.2's bound, a speed choice (the same f16 either way) */
-#define MC5_ATT_X16_DECODE 32
+#define MC5_ATT_X16_DECODE 64
 #define MC5_W4_SIDE_TOKENS 64u
 
 /* matrices on one input, for a non-WMMA shared expert on decode: each type's members concatenated into one matrix */

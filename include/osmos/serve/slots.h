@@ -7,9 +7,9 @@
 
 #include "osmos/model/state_io.h"
 
-#define SLOTS_META_MAGIC 0x32544f4c53425553ull /* "SUBSLOT2" (little-endian): a .meta's first bytes - raised when a
-                                                   kept state's meaning changes (2, 0.25.0: never a decode's; an
-                                                   earlier one's removed at start) */
+#define SLOTS_META_MAGIC 0x33544f4c53425553ull /* "SUBSLOT3" (little-endian): a .meta's first bytes - raised when a
+                                                   kept state's format or meaning changes (3, 0.34.3: fast 4-way FNV
+                                                   state checksum and full-turn !reads_apart cache; earlier removed) */
 
 typedef struct Slots Slots;
 
@@ -23,6 +23,7 @@ typedef struct SlotsOptions
   uint32_t min_tokens; /* a conversation shorter is not kept */
   double days;         /* a folder's conversation unused longer is removed at start (<= 0: never) */
   uint64_t identity;   /* the model and build a state is for (forward_identity): another's is removed at start */
+  bool async_spill;    /* offload RAM -> folder spills to a background writer thread (RAM stays readable until done) */
 } SlotsOptions;
 
 Slots *slots_create(const SlotsOptions *o, char err[OSMOS_ERR]);
@@ -51,6 +52,9 @@ int64_t slots_pinned(const Slots *s);
 /* conversation id given to load in pieces of at most STATE_CHUNK (the folder's read from its file, RAM's from
    memory), then gone from the store (its files removed) whether or not load took it */
 bool slots_take_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err[OSMOS_ERR]);
+/* non-destructive read of conversation id in pieces of at most STATE_CHUNK (from RAM, in-flight spill buffer, or
+   folder); bumps recency on success and keeps the conversation and its files intact so concurrent streams can reuse */
+bool slots_read_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err[OSMOS_ERR]);
 bool slots_flush(Slots *s, char err[OSMOS_ERR]);
 uint32_t slots_in_ram(const Slots *s);
 uint64_t slots_ram_bytes(const Slots *s);

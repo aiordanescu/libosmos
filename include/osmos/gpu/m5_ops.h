@@ -64,6 +64,15 @@ bool m5_gather_sum_rms(const float *src, const int32_t *sidx, uint32_t K, uint32
 /* copy vision span rows [n_rows][dim] into embedding buffer x starting at row t0 */
 bool m5_embed_overwrite(float *x, uint32_t t0, const float *rows, uint32_t n_rows, uint32_t dim, void *stream);
 
+/* batch copy up to M5_TAIL_BATCH_MAX single rows of `dim` floats in one GPU launch (MTP pend_h ring saves) */
+#define M5_TAIL_BATCH_MAX 64u
+typedef struct M5TailCopy
+{
+  float *dst;
+  const float *src;
+} M5TailCopy;
+bool m5_copy_rows(const M5TailCopy *copies, uint32_t count, uint32_t dim, void *stream);
+
 /* concat [e, h] -> cat [n, 2*dim] for MTP input projection */
 bool m5_concat2(const float *a, const float *b, uint32_t n, uint32_t dim, float *out, const Q4xX16 *side, void *stream);
 
@@ -108,6 +117,18 @@ bool m5_gdp_o_gate_norm(const float *o, const float *z, const float *w, float ep
 
 /* ---- DSA (Sparse MQA Attention + 4-Head FP8 Lightning Indexer) ---- */
 
+typedef enum M5KvFmt
+{
+  M5_KV_FP8 = 0,  /* 528 B/tok: 256 B K_e4m3 + 256 B V_e4m3 + 16 B (4 x F32 UE8M0 scales) */
+  M5_KV_BF16 = 1, /* 1024 B/tok: 256 x BF16 K + 256 x BF16 V */
+  M5_KV_Q4_0 = 2, /* 288 B/tok: planar 8 x 32-val ggml Q4_0 K + V (128 B K_nib + 128 B V_nib + 16 B K_d + 16 B V_d) */
+} M5KvFmt;
+
+static inline uint32_t m5_kv_row_bytes(M5KvFmt fmt, uint32_t head_dim)
+{
+  return fmt == M5_KV_Q4_0 ? 288u : fmt == M5_KV_FP8 ? 528u : head_dim * 4u;
+}
+
 /* per-sequence paged cache descriptor (device arrays of length n_seqs) */
 typedef struct M5DsaBatch
 {
@@ -116,15 +137,23 @@ typedef struct M5DsaBatch
   uint32_t page_shift;       /* log2(KV_PAGE_TOKENS) = 9 */
   uint64_t kv_page_stride;   /* bytes per physical page in kv_base */
   uint64_t ix_page_stride;   /* bytes per physical page in ix_base */
-  uint8_t *kv_base;          /* paged KV cache base (528 B/tok FP8 or 1024 B/tok BF16) */
+  uint8_t *kv_base;          /* paged KV cache base (528 B FP8, 1024 B BF16, or 288 B Q4_0 per token) */
   uint8_t *ix_base;          /* paged indexer K cache base (132 B/tok FP8) */
   const uint32_t *seq_of;    /* [n_tokens] sequence index of token t */
   const uint32_t *pos_of;    /* [n_tokens] absolute position of token t */
   const int32_t *const *pages; /* [n_seqs] device pointer to each seq's page table */
+  /* Optional batch hints (0 / NULL = safe conservative fallback): */
+  uint32_t min_pos;          /* min pos_of[t] in batch (when >= topk, skips dense2 prefill kernel) */
+  uint32_t max_pos;          /* max pos_of[t] in batch (when > 0, sizes split-K chunks to ceil(min(max_pos+1,topk)/128)) */
+  const uint32_t *tok_off;   /* optional [n_seqs] starting token index per seq (for sequence-aligned indexer scoring) */
+  const uint32_t *tok_len;   /* optional [n_seqs] token count per seq */
+  uint32_t max_len;          /* optional upper bound on max_s tok_len[s] (used with tok_off/tok_len) */
+  int32_t *overflow;         /* optional device overflow flag for prefill WMMA FP16 Q*scale conversion */
 } M5DsaBatch;
 
-/* quantize & store K, V into paged KV cache (fp8_kv=true -> 528 B/tok, false -> 1024 B/tok BF16) */
-bool m5_dsa_kv_store(const M5DsaBatch *b, const float *k, const float *v, uint32_t head_dim, bool fp8_kv, void *stream);
+/* quantize & store K, V into paged KV cache (M5_KV_FP8=528 B, M5_KV_BF16=1024 B, M5_KV_Q4_0=288 B per token) */
+bool m5_dsa_kv_store(const M5DsaBatch *b, const float *k, const float *v, uint32_t head_dim, M5KvFmt kv_fmt,
+                     void *stream);
 
 /* indexer K LayerNorm + BF16 round + FP8 UE8M0 quant (amax_floor=1e-10) -> paged ix_base (132 B/tok) */
 bool m5_dsa_ix_k_store(const M5DsaBatch *b, const float *ik_raw, const float *kn_w, const float *kn_b, float ix_eps,
@@ -146,9 +175,9 @@ bool m5_dsa_ix_select(const M5DsaBatch *b, const float *iq_deq, const float *iw_
 /* scratch bytes for split-K sparse MQA attention (max_tokens * max_chunks * n_heads * (head_dim + 2) * 4) */
 uint64_t m5_dsa_attn_scratch(uint32_t max_tokens, uint32_t n_heads, uint32_t head_dim);
 
-/* Sparse MQA attention (HQ=16 or 32, HKV=1, HD=256; fp8_kv or bf16_kv; NoPE; read=true uses tiled WMMA) */
+/* Sparse MQA attention (HQ=16 or 32, HKV=1, HD=256; M5_KV_FP8, M5_KV_BF16, or M5_KV_Q4_0; NoPE; read=true uses tiled WMMA) */
 bool m5_dsa_attn(const M5DsaBatch *b, const float *q, const int32_t *sel, const int32_t *npick, uint32_t n_heads,
-                 uint32_t head_dim, uint32_t topk, bool fp8_kv, bool read, float *out, const Q4xX16 *side,
+                 uint32_t head_dim, uint32_t topk, M5KvFmt kv_fmt, bool read, float *out, const Q4xX16 *side,
                  void *scratch, void *stream);
 
 #endif

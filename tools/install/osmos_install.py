@@ -2,7 +2,7 @@
 """osmos-install: from a stock Strix Halo to a pack one can talk to.
 
     tools/install/osmos_install.py --list
-    tools/install/osmos_install.py ud-iq1_s [ud-iq1_m] [--models DIR] [--have DIR ...] [--trust-size]
+    tools/install/osmos_install.py osmos-evo-1214 [qwen4-35b-a3b-fp8] [--models DIR] [--have DIR ...] [--trust-size]
                                    [--abliterated|--liberated] [--q5k-dense] [--q8-dense] [--int4|--int4-dense] [--vision] [--dflash2]
                                    [--recur [CHECKPOINT] [--recur-passes T] [--recur-cd OMEGA]
                                     [--recur-prompt-split]]
@@ -268,7 +268,7 @@ def recur_ask(m, a):
             raise SystemExit("--recur-passes, --recur-cd and --recur-prompt-split are nothing without --recur")
         return None
     if not a.packs:
-        raise SystemExit("--recur needs a pack name (put the pack before --recur, e.g. osmos_install.py osmos-evo-1017 --recur [CHECKPOINT])")
+        raise SystemExit("--recur needs a pack name (put the pack before --recur, e.g. osmos_install.py qwen4-35b-a3b-fp8 --recur [CHECKPOINT])")
     want = {"checkpoint": a.recur or None, "passes": a.recur_passes, "cd": a.recur_cd,
             "prompt_split": True if a.recur_prompt_split else None}
     for pid in a.packs:
@@ -490,6 +490,8 @@ def run():
                       f"({' | '.join(l['checkpoints'])})")
         return 0
     for pid in a.packs:
+        if pid in m.get("deprecated", {}):
+            raise SystemExit(f"pack {pid!r} is deprecated: {m['deprecated'][pid]}")
         if pid not in m["packs"]:
             raise SystemExit(f"no pack {pid!r}: --list names them")
     if a.int4 and a.int4_dense:

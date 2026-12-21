@@ -10,11 +10,12 @@
    Decode already gets 100%-exact zero-waste prefetch from Shortcut MoE (m5_moe_prefetch) over mixer + shared expert. */
 #define M5_AHEAD_PROMPT_K 6u
 
-static int next_moe_layer(const M5Geometry *g, int l)
+static int next_moe_layer(const M5Forward *f, int l)
 {
+  const M5Geometry *g = &f->w->geo;
   if (l < 0)
     return -1;
-  for (int nl = l + 1; nl < g->n_layers; nl++)
+  for (int nl = l + 1; nl < f->layer_hi; nl++)
     if (g->ffn_kind[nl] == M5_FFN_MOE)
       return nl;
   return -1;
@@ -29,7 +30,7 @@ bool m5_ahead_queue(M5Forward *f, int layer_id, uint32_t n, uint32_t *gk_out)
   const uint32_t E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
   if (n * K < E)
     return true;
-  const int nl = next_moe_layer(g, layer_id);
+  const int nl = next_moe_layer(f, layer_id);
   if (nl < 0)
     return true;
   const uint32_t gk = M5_AHEAD_PROMPT_K < K ? M5_AHEAD_PROMPT_K : K;
@@ -55,11 +56,11 @@ void m5_ahead_issue(M5Forward *f, int layer_id, uint32_t n, uint32_t gk)
   if (f->whole || !gk)
     return;
   const M5Geometry *g = &f->w->geo;
-  const int nl = next_moe_layer(g, layer_id);
+  const int nl = next_moe_layer(f, layer_id);
   if (nl < 0)
     return;
   const uint32_t E = (uint32_t)g->n_experts;
-  const uint32_t next_base = (uint32_t)g->moe_idx[nl] * E;
+  const uint32_t next_base = ((uint32_t)g->moe_idx[nl] - f->moe_slot_base) * E;
   bool seen[OPS_MAX_EXPERTS];
   memset(seen, 0, E * sizeof *seen);
   const uint32_t total = n * gk;

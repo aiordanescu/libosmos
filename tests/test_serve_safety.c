@@ -43,17 +43,29 @@ struct Osmos
   bool fail_batch_dead_gpu;
   bool inject_rejected_draft_nan;
   bool cut_stdout_on_drafted_batch; /* the first drafted batch points stdout at /dev/full: the round's flush fails */
+  uint32_t pass_batch_reads;        /* multi-run reads let through before fail_batch_reads_kv_full starts */
+  uint32_t fail_batch_reads_kv_full; /* then this many multi-run reads refused KV-full (a pool full no plan foresaw) */
   uint32_t read_delay_us;           /* optional mock prefill piece latency so stdin_reader queues sibling GENs */
   int32_t next_tok;
   int32_t draft_toks[2];
   int draft_cnt;
   /* last batch bookkeeping */
   uint32_t last_n;
+  bool last_was_batch;
   int32_t last_row_tok[OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
   uint32_t seed_calls;
+  uint32_t seed_all_calls;
+  uint32_t read_calls;
+  uint32_t max_read_runs;
+  uint32_t max_read_n;
   uint32_t draft_calls;
   uint32_t greedy_calls;
   uint32_t sample_calls;
+  uint32_t sample_rows_calls;
+  bool saw_coalesced_3;
+  uint64_t last_seeds[OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
+  uint64_t last_pos[OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
+  uint32_t last_sample_rows;
 };
 
 static bool g_mock_gpu_alive = true;
@@ -265,16 +277,52 @@ bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t
 {
   (void)tokens;
   e->kv_full = false;
-  if (!mock_reserve(seqs[0], (uint64_t)seqs[0]->pos + n, err))
-    return false;
+  OsmosSeq *rs[OSMOS_MAX_RUNS];
+  uint32_t rl[OSMOS_MAX_RUNS], nr = 0;
+  for (uint32_t i = 0; i < n;)
+  {
+    uint32_t j = i + 1;
+    while (j < n && seqs[j] == seqs[i])
+      j++;
+    assert(nr < OSMOS_MAX_RUNS);
+    rs[nr] = seqs[i], rl[nr] = j - i, nr++;
+    i = j;
+  }
+  if (nr > 1 && e->pass_batch_reads)
+    e->pass_batch_reads--;
+  else if (nr > 1 && e->fail_batch_reads_kv_full)
+  {
+    e->fail_batch_reads_kv_full--;
+    e->kv_full = true;
+    return osmos_fail(err, "KV cache pool full");
+  }
+  uint32_t saved_pages[OSMOS_MAX_RUNS];
+  const uint32_t saved_used = e->kv_used;
+  for (uint32_t r = 0; r < nr; r++)
+    saved_pages[r] = rs[r]->pages;
+  for (uint32_t r = 0; r < nr; r++)
+    if (!mock_reserve(rs[r], (uint64_t)rs[r]->pos + rl[r], err))
+    {
+      for (uint32_t q = 0; q < r; q++)
+        rs[q]->pages = saved_pages[q];
+      e->kv_used = saved_used;
+      return false;
+    }
   if (e->read_delay_us)
   {
     struct timespec ts = {e->read_delay_us / 1000000u, (long)(e->read_delay_us % 1000000u) * 1000L};
     while (nanosleep(&ts, &ts) < 0 && errno == EINTR)
       ;
   }
-  seqs[0]->pos += (int32_t)n;
+  for (uint32_t r = 0; r < nr; r++)
+    rs[r]->pos += (int32_t)rl[r];
   e->last_n = n;
+  e->last_was_batch = false;
+  e->read_calls++;
+  if (nr > e->max_read_runs)
+    e->max_read_runs = nr;
+  if (n > e->max_read_n)
+    e->max_read_n = n;
   return true;
 }
 
@@ -323,6 +371,7 @@ bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_
   for (uint32_t i = 0; i < n; i++)
     seqs[i]->pos++, e->last_row_tok[i] = tokens[i];
   e->last_n = n;
+  e->last_was_batch = true;
   return true;
 }
 
@@ -331,7 +380,7 @@ static bool mock_pick_rows(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids,
   for (uint32_t i = 0; i < rows; i++)
   {
     const uint32_t r = row0 + i;
-    if (e->inject_rejected_draft_nan && r == 1)
+    if (e->inject_rejected_draft_nan && e->last_was_batch && r == 1)
       return osmos_fail(err, "injected NaN on rejected draft row 1");
     ids[i] = e->next_tok;
   }
@@ -349,6 +398,22 @@ bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampl
 {
   (void)s, (void)pos0;
   e->sample_calls++;
+  return mock_pick_rows(e, row0, rows, ids, err);
+}
+
+bool osmos_sample_rows(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, const uint64_t *seeds,
+                       const uint64_t *pos, int32_t *ids, char err[OSMOS_ERR])
+{
+  (void)s;
+  e->sample_rows_calls++;
+  e->last_sample_rows = rows;
+  if (rows <= OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1))
+  {
+    memcpy(e->last_seeds, seeds, rows * sizeof *seeds);
+    memcpy(e->last_pos, pos, rows * sizeof *pos);
+  }
+  if (rows == 3 && seeds[0] == 11 && seeds[1] == 22 && seeds[2] == 33 && pos[0] >= 4 && pos[1] >= 4 && pos[2] >= 4)
+    e->saw_coalesced_3 = true;
   return mock_pick_rows(e, row0, rows, ids, err);
 }
 
@@ -374,7 +439,7 @@ bool oseq_seed_all(OsmosSeq *const *s, const int32_t *from, const int32_t *to, u
 {
   (void)from, (void)to, (void)err;
   if (n && s[0] && s[0]->e)
-    s[0]->e->seed_calls += n;
+    s[0]->e->seed_calls += n, s[0]->e->seed_all_calls += n;
   return true;
 }
 
@@ -900,7 +965,7 @@ static void test_multi_and_round(void)
     assert(strstr(out_s, "DONE 1 3 3 ") != NULL);
     free(out_s);
 
-    /* verify reads_apart finishing lane skips drafter seeding */
+    /* verify reads_apart finishing lane skips decode oseq_seed_all, while !apart skips redundant n-1 prompt split */
     Osmos eng_apart = {.apart = true,
                        .block = 2,
                        .kv_pages = 8,
@@ -910,14 +975,15 @@ static void test_multi_and_round(void)
                        .draft_cnt = 1};
     out_s = run_session(&eng_apart, 1, true, in_s, strlen(in_s), 1, 0, &rc);
     assert(rc == 0 && strstr(out_s, "DONE 1 3 3 ") != NULL && eng_apart.draft_calls == 1);
-    const uint32_t seeds_apart = eng_apart.seed_calls;
+    assert(eng_apart.read_calls == 2 && eng_apart.seed_all_calls == 0);
     free(out_s);
 
     Osmos eng_same = eng_apart;
-    eng_same.apart = false, eng_same.seed_calls = 0, eng_same.draft_calls = 0;
+    eng_same.apart = false, eng_same.seed_calls = 0, eng_same.seed_all_calls = 0, eng_same.read_calls = 0,
+    eng_same.draft_calls = 0;
     out_s = run_session(&eng_same, 1, true, in_s, strlen(in_s), 1, 0, &rc);
     assert(rc == 0 && strstr(out_s, "DONE 1 3 3 ") != NULL && eng_same.draft_calls == 1);
-    assert(seeds_apart + 1 == eng_same.seed_calls); /* ending reads_apart lane skipped 1 GPU drafter seed pass */
+    assert(eng_same.read_calls == 1 && eng_same.seed_all_calls == 1);
     free(out_s);
   }
 
@@ -1065,7 +1131,7 @@ static void test_multi_and_round(void)
     rm_rf(root);
 
     /* F3: mixed greedy + sampled batch coalesces contiguous greedy runs into one osmos_greedy call per run */
-    Osmos eng_mix = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .next_tok = 7};
+    Osmos eng_mix = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .read_delay_us = 5000, .next_tok = 7};
     const char *mix_in =
         "GEN 20 rid=1 5,6,7\nGEN 20 rid=2 8,9,10\nGEN 20 rid=3 11,12,13\nGEN 20 rid=4 temp=0.7 14,15,16\n";
     out_s = run_session(&eng_mix, 4, true, mix_in, strlen(mix_in), 4, 0, &rc);
@@ -1089,6 +1155,121 @@ static void test_multi_and_round(void)
     g_mock_gpu_alive = true;
     assert(rc == 1 && strstr(out_s, "FATAL ") != NULL);
     free(out_s);
+
+    /* F5: multi-lane sampled coalescing: 3 lanes with identical (temp, top_p, top_k, min_p) & distinct seeds coalesce
+       into 1 osmos_sample_rows launch per decode round while a 4th lane with a different temp stays separate */
+    Osmos eng_samp = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .read_delay_us = 5000, .next_tok = 7};
+    const char *samp_in =
+        "GEN 20 rid=1 temp=1.0 min_p=0.005 seed=11 5,6,7\n"
+        "GEN 20 rid=2 temp=1.0 min_p=0.005 seed=22 8,9,10\n"
+        "GEN 20 rid=3 temp=1.0 min_p=0.005 seed=33 11,12,13\n"
+        "GEN 20 rid=4 temp=0.7 min_p=0.005 seed=44 14,15,16\n";
+    out_s = run_session(&eng_samp, 4, true, samp_in, strlen(samp_in), 4, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
+    /* 4 prefill calls + 19 decode rounds for rid=4 = 23 osmos_sample_batch calls (NOT 4 + 4*19 = 80!),
+       and ~19 coalesced osmos_sample_rows calls covering rid=1..3 with exact per-lane seeds & positions */
+    assert(eng_samp.sample_rows_calls >= 15 && eng_samp.sample_rows_calls <= 22);
+    assert(eng_samp.sample_calls <= 30 && eng_samp.saw_coalesced_3);
+    free(out_s);
+
+    /* F6: coalesced osmos_sample_rows hitting NaN on a rejected draft row falls back per-lane/per-row without failing
+       (rid=1 has GEN 6 so it always holds k=2 -> row 1 is strictly rid=1's rejected draft while rid=2 is active) */
+    Osmos eng_nan = {.apart = true,
+                     .block = 2,
+                     .kv_pages = 16,
+                     .kv_page_tokens = 512,
+                     .inject_rejected_draft_nan = true,
+                     .next_tok = 7,
+                     .draft_toks = {99, 98},
+                     .draft_cnt = 2};
+    const char *nan_in =
+        "GEN 6 rid=1 spec=1 temp=1.0 seed=11 5,6,7\n"
+        "GEN 3 rid=2 spec=1 temp=1.0 seed=22 8,9,10\n";
+    out_s = run_session(&eng_nan, 2, true, nan_in, strlen(nan_in), 2, 0, &rc);
+    assert(rc == 0 && strstr(out_s, "ERR ") == NULL && eng_nan.sample_rows_calls >= 1);
+    free(out_s);
+
+    /* G) 0.34.3: multi-lane batched prefill (!apart 1 call, apart 2 calls), wait-queue backfill,
+          draft-page safety (no idle eviction for optional draft pages), and serve_auto_kv_tokens */
+    {
+      /* G1: 4 concurrent 100-token prompts batch into 1 osmos_read on !apart and 2 on apart
+             (rid=10 is shorter and carries mark=1 so it always runs solo first with read_delay_us=25000
+              while stdin_reader parses rid=1..4; 4*100 <= 512 so all 4 fit even alongside n_ans == 1) */
+      char *p100 = malloc(1024), *in4 = malloc(8192);
+      assert(p100 && in4);
+      size_t off = (size_t)snprintf(in4, 8192, "GEN 1 rid=10 mark=1 5,6,7\n");
+      for (int r = 1; r <= 4; r++)
+      {
+        size_t pn = (size_t)snprintf(p100, 1024, "%d", 500 + r);
+        for (int i = 1; i < 100; i++)
+          pn += (size_t)snprintf(p100 + pn, 1024 - pn, ",%d", (i % 9) + 2);
+        off += (size_t)snprintf(in4 + off, 8192 - off, "GEN 2 rid=%d %s\n", r, p100);
+      }
+      Osmos eng_b1 = {.apart = false, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .read_delay_us = 25000, .next_tok = 7};
+      out_s = run_session(&eng_b1, 5, true, in4, off, 5, 0, &rc);
+      assert(rc == 0 && strstr(out_s, "ERR ") == NULL && eng_b1.max_read_runs == 4 && eng_b1.read_calls == 3);
+      free(out_s);
+
+      Osmos eng_b2 = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .read_delay_us = 25000, .next_tok = 7};
+      out_s = run_session(&eng_b2, 5, true, in4, off, 5, 0, &rc);
+      assert(rc == 0 && strstr(out_s, "ERR ") == NULL && eng_b2.max_read_runs == 4 && eng_b2.read_calls == 5);
+      free(out_s);
+
+      /* G1b: a batch read refused KV-full with no lane answering reclaims without preempting its own members (a
+              preempted member's ids are gone - the retry read them from NULL); it drops to one lane, which may */
+      Osmos eng_b3 = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .read_delay_us = 25000,
+                      .next_tok = 7, .pass_batch_reads = 1, .fail_batch_reads_kv_full = 2};
+      out_s = run_session(&eng_b3, 5, true, in4, off, 5, 0, &rc);
+      assert(rc == 0 && strstr(out_s, "ERR ") == NULL && !eng_b3.fail_batch_reads_kv_full);
+      free(out_s);
+      free(p100), free(in4);
+
+      /* G2: adaptive SERVE_INTERLEAVE_CHUNK_PAGES interleaving chunking when n_ans > 0 on resident model
+             (kv_page_tokens=128 -> 4*128 = 512-tok chunks instead of 1024-tok max_tokens) */
+      char *p1500 = malloc(8192), *in_il = malloc(10240);
+      assert(p1500 && in_il);
+      size_t pn = (size_t)snprintf(p1500, 8192, "600");
+      for (int i = 1; i < 1500; i++)
+        pn += (size_t)snprintf(p1500 + pn, 8192 - pn, ",%d", (i % 9) + 2);
+      /* rid=1 finishes 3-token prompt immediately and enters ANSWERING for 10 tokens; rid=2 reads 1500 tokens */
+      const int ilw = snprintf(in_il, 10240, "GEN 10 rid=1 5,6,7\nGEN 1 rid=2 %s\n", p1500);
+      Osmos eng_il = {.apart = false, .block = 0, .kv_pages = 32, .kv_page_tokens = 128, .read_delay_us = 15000, .next_tok = 7};
+      out_s = run_session(&eng_il, 2, true, in_il, (size_t)ilw, 2, 0, &rc);
+      assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
+      /* rid=2 interleaved with ANSWERING rid=1 -> SERVE_INTERLEAVE_CHUNK_PAGES*128 = 512-tok chunks */
+      assert(strstr(out_s, "PP 2 512 1500 ") != NULL);
+      free(out_s), free(p1500), free(in_il);
+
+      /* G3: wait-queue backfill: rid=1 occupies 1 page (ANSWERING), rid=2 needs 3 pages (queued on 3-page pool),
+             rid=3 needs 1 page -> rid=3 backfills ahead of rid=2 and finishes BEFORE rid=2 starts */
+      char *p1200 = malloc(8192), *in_bf = malloc(10240);
+      assert(p1200 && in_bf);
+      pn = (size_t)snprintf(p1200, 8192, "700");
+      for (int i = 1; i < 1200; i++)
+        pn += (size_t)snprintf(p1200 + pn, 8192 - pn, ",%d", (i % 9) + 2);
+      const int bfw = snprintf(in_bf, 10240, "GEN 8 rid=1 5,6,7\nGEN 1 rid=2 %s\nGEN 1 rid=3 8,9,10\n", p1200);
+      Osmos eng_bf2 = {.apart = false, .block = 0, .kv_pages = 3, .kv_page_tokens = 512, .read_delay_us = 15000, .next_tok = 7};
+      out_s = run_session(&eng_bf2, 2, true, in_bf, (size_t)bfw, 3, 0, &rc);
+      assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
+      const char *d3 = strstr(out_s, "DONE 3 1 3 ");
+      const char *p2 = strstr(out_s, "PP 2 ");
+      assert(d3 && p2 && d3 < p2);
+      free(out_s), free(p1200), free(in_bf);
+
+      /* G4: serve_auto_kv_tokens sizing invariants */
+      const uint64_t GiB = 1ull << 30, MiB = 1ull << 20;
+      /* 1 lane stays at 1 * max_ctx */
+      assert(serve_auto_kv_tokens(65536, 1, 100 * GiB, 20 * GiB, 10 * MiB, 0, true) == 65536);
+      /* 4 lanes resident with ample room grows to full 4 * 65536 = 262144 */
+      assert(serve_auto_kv_tokens(65536, 4, 100 * GiB, 20 * GiB, 10 * MiB, 0, true) == 262144);
+      /* 4 lanes streamed (model > room) stays at 1 * max_ctx */
+      assert(serve_auto_kv_tokens(65536, 4, 100 * GiB, 160 * GiB, 10 * MiB, 0, true) == 65536);
+      /* explicit small budget on streaming model stays at 1 * max_ctx */
+      assert(serve_auto_kv_tokens(65536, 4, 100 * GiB, 20 * GiB, 10 * MiB, 10 * GiB, true) == 65536);
+      /* 4 lanes at 1M ctx with large KV page caps at half surplus (never exhausts RAM) */
+      const uint32_t k1m = serve_auto_kv_tokens(1048576, 4, 100 * GiB, 20 * GiB, 10 * MiB, 0, true);
+      assert(k1m > 1048576 && k1m < 4u * 1048576u);
+    }
   }
   printf("  multi/round: S2/S4/S5/S6/S9/S10, 0-ULP draft-cap/seed-skip, greedy coalescing, fatal exit & SRPT ok\n");
 }

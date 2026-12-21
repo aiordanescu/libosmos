@@ -67,6 +67,7 @@ static inline const char *answer_shape_ptr(const Answer *s)
 }
 
 bool answer_take(Answer *s, const Tokenizer *t, int32_t id);
+bool answer_open_stream(Answer *s, const char *head);
 bool answer_chunk(Answer *s, const char *delta_json, const char *finish, const char *extra);
 void answer_advance(Answer *s);
 void answer_flush(Answer *s);

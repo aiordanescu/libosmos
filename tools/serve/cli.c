@@ -169,6 +169,9 @@ void serve_cli_print_help(FILE *out)
         "  --kv-tokens N[k|m]|auto    Shared GPU KV cache pool size in tokens (>= 512)\n"
         "  --kv-gb GiB                Shared GPU KV cache pool cap in GiB\n"
         "  --kv-q8                    Use Q8 KV values (Inkling)\n"
+        "  --kv-q4                    Use planar Q4_0 KV cache (Mistral 5: 288 B/tok, 3.69 GiB @ 1M ctx)\n"
+        "  --devices <auto|0,1,...>   GPU device list for multi-GPU layer split (DeepSeek, Mistral 5 & Qwen4)\n"
+        "  --cpu-threads N            CPU offload threads for RAM-resident routed experts (0..64, 0=off)\n"
         "  --fit-cache <dir>          Override auto-fit hint cache directory\n"
         "  --no-fit-hint              Ignore/skip cached auto-fit hint\n\n"
         "Drafting, decoding & vision:\n"
@@ -213,6 +216,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
   const char *draft_max_s = NULL, *draft_cum_s = NULL, *keep_s = NULL, *vision_tok_s = NULL;
   const char *recur_passes_s = NULL, *recur_cd_s = NULL, *cd_ref = NULL;
   const char *slot_cap_s = NULL, *slot_gb_s = NULL, *slot_ram_s = NULL, *slot_min_s = NULL, *slot_days_s = NULL;
+  const char *cpu_threads_s = NULL;
   bool dummy_serve = false;
 
   const FlagOpt flags[] = {
@@ -222,6 +226,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--no-guess", &a->no_guess},
       {"--stream-ngram", &a->stream_ngram},
       {"--kv-q8", &a->kv_q8},
+      {"--kv-q4", &a->kv_q4},
       {"--no-int8", &a->no_int8},
       {"--int4", &a->int4},
       {"--int4-dense", &a->int4_dense},
@@ -252,7 +257,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--slot-days", &slot_days_s},    {"--keep", &keep_s},
       {"--vision-rows", &a->vision_rows}, {"--vision", &a->mmproj},
       {"--vision-tokens", &vision_tok_s}, {"--fit-cache", &a->fit_cache},
-      {"--drafter-feature", &a->drafter_feature},
+      {"--drafter-feature", &a->drafter_feature}, {"--devices", &a->devices},
+      {"--cpu-threads", &cpu_threads_s},
   };
 
   for (int i = 1; i < argc; i++)
@@ -361,6 +367,10 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--parallel %u exceeds min(--max-tokens, --max-context) (%u)", lanes_u, step_cap);
   a->lanes = (int)lanes_u;
   a->framed = par_s != NULL;
+  uint32_t cpu_u = 0;
+  if (!serve_parse_u32(cpu_threads_s, 0, 0, 64, &cpu_u))
+    return osmos_fail(err, "--cpu-threads '%s': integer in 0..64", cpu_threads_s);
+  a->cpu_threads = (int)cpu_u;
   if (kv_tok_s && !kv_tokens_parse(kv_tok_s, &a->kv_tokens))
     return osmos_fail(err, "--kv-tokens '%s': 'auto' or N/Nk/Nm in %u..4294967295", kv_tok_s, (unsigned)KV_PAGE_TOKENS);
   if (kv_gb_s && !parse_gib_bytes(kv_gb_s, false, &a->kv_bytes))

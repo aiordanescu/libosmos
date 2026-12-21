@@ -7,6 +7,39 @@
 #include "osmos/run/fit.h"
 #include "serve.h"
 
+uint32_t serve_auto_kv_tokens(uint32_t max_ctx, int lanes, uint64_t start_room, uint64_t model_bytes,
+                              uint64_t kv_page_bytes, uint64_t budget_cap, bool streams)
+{
+  const uint64_t min_auto = (uint64_t)(lanes > 0 ? lanes : 1) * KV_PAGE_TOKENS;
+  const uint32_t base = (uint64_t)max_ctx >= min_auto ? max_ctx : (uint32_t)min_auto;
+  if (lanes <= 1 || !start_room || !model_bytes || !kv_page_bytes)
+    return base;
+  if (budget_cap > 0 && streams && budget_cap < model_bytes)
+    return base;
+  const uint64_t base_pages = kv_pages_for(base, KV_PAGE_TOKENS);
+  const uint64_t want_pages = (uint64_t)lanes * kv_pages_for(max_ctx, KV_PAGE_TOKENS);
+  if (want_pages <= base_pages || base_pages > UINT64_MAX / kv_page_bytes)
+    return base;
+  const uint64_t base_kv = base_pages * kv_page_bytes;
+  const double est_d = (double)model_bytes * FIT_FIRST_COST;
+  if (est_d >= (double)UINT64_MAX)
+    return base;
+  const uint64_t est_model = (uint64_t)est_d;
+  if (est_model > UINT64_MAX - base_kv || est_model + base_kv > UINT64_MAX - FIT_HEADROOM)
+    return base;
+  const uint64_t need = est_model + base_kv + FIT_HEADROOM;
+  if (start_room <= need)
+    return base;
+  const uint64_t extra_pages = ((start_room - need) / 2u) / kv_page_bytes;
+  if (!extra_pages)
+    return base;
+  const uint64_t target_pages = base_pages + extra_pages < want_pages ? base_pages + extra_pages : want_pages;
+  const uint64_t max_pages = (uint64_t)UINT32_MAX / KV_PAGE_TOKENS;
+  const uint64_t clamped_pages = target_pages < max_pages ? target_pages : max_pages;
+  const uint32_t out_toks = (uint32_t)(clamped_pages * KV_PAGE_TOKENS);
+  return out_toks > base ? out_toks : base;
+}
+
 void serve_unbuild(Server *sv, Conv *conv, int lanes)
 {
   for (int i = 0; i < lanes; i++)
@@ -27,7 +60,10 @@ static bool is_memory_refusal(const char *err)
 static bool build_once(Server *sv, Conv *conv, int lanes, const OsmosModel *m, const OsmosOptions *o,
                        char err[OSMOS_ERR])
 {
-  if (!(sv->e = osmos_create(m, o, err)))
+  OsmosOptions opt = *o;
+  if (!opt.lanes && lanes > 0)
+    opt.lanes = (uint32_t)lanes;
+  if (!(sv->e = osmos_create(m, &opt, err)))
     return false;
   uint64_t room = 0;
   const bool int4_experts = o->int4 && !o->int4_dense && osmos_facts(m).streams;
@@ -95,7 +131,7 @@ static void sized_unbuild(void *ctx)
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR])
 {
   const bool streams = osmos_facts(m).streams;
-  if (o.budget || !streams || (o.int4 && !o.int4_dense))
+  if (o.budget || !streams || (o.int4 && !o.int4_dense) || (o.devices && o.devices[0]))
   {
     if (!o.budget && streams)
       o.budget = FIT_BUDGET_NOW;

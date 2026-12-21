@@ -4,10 +4,13 @@
 
 #include "engine_impl.h"
 #include "osmos/gpu/kvfmt.h"
+#include "osmos/mem/tier.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/weights.h"
 #include "osmos/ds4/drafter.h"
 #include "osmos/ds4/forward.h"
+#include "osmos/run/fit.h"
+#include "osmos/run/gpu.h"
 
 /* DeepSeek-V4.1-Flash behind the engine: each call the forward's and the drafter's own - its decode in the lane's
    order (ForwardOptions' lane, cpu_threads 0: every expert on the GPU) */
@@ -60,7 +63,16 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"deepseek41", (uint32_t)geo->n_vocab,
                          ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
                          osmos_stream_round_tokens(geo->n_experts, geo->n_used), (uint32_t)geo->window, true,
-                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0};
+                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0, 0, 0, 0, 0};
+  osmos_gguf_bytes(m->g, m->table, &facts->model_bytes, &facts->int4_bytes);
+  for (int l = 0; l < geo->n_layers; l++)
+    if (geo->kv_source[l] && geo->compress[l])
+    {
+      const uint64_t rows = KV_PAGE_TOKENS / (uint32_t)geo->compress[l];
+      facts->kv_page_bytes += rows * kv_row_bytes(KV_FP4_E4M3, (uint32_t)geo->head_dim);
+      if (geo->ix_source[l])
+        facts->kv_page_bytes += rows * kv_row_bytes(KV_FP4_POW2, (uint32_t)geo->ix_head_dim);
+    }
   if (!facts->native_ctx)
     return osmos_fail(err, "deepseek41.context_length: missing"), m_close(m), NULL;
   return m;
@@ -75,6 +87,30 @@ static void e_destroy(void *p)
   free(e->picks);
   free(e->seqs);
   free(e);
+}
+
+static bool resolve_ds4_devices(const Model *m, const OsmosOptions *o, int out_devs[OSMOS_MAX_GPUS], uint32_t *out_n,
+                                char err[OSMOS_ERR])
+{
+  *out_n = 0;
+  if (!o->devices || !o->devices[0])
+    return true;
+  const int ng = gpu_device_count();
+  bool is_auto = false;
+  if (!mem_parse_devices(o->devices, ng, out_devs, out_n, &is_auto, err))
+    return false;
+  if (!is_auto)
+    return true;
+  if (ng <= 0)
+    return osmos_fail(err, "devices: no GPU devices available");
+  uint64_t need = 0;
+  for (size_t i = 0; i < m->g->n_tensors; i++)
+    need += m->g->tensors[i].bytes;
+  if (o->drafter)
+    need += 4600ull << 20;
+  if (!gpu_auto_devices(need, out_devs, OSMOS_MAX_GPUS, out_n))
+    return osmos_fail(err, "devices: could not query GPU device info");
+  return true;
 }
 
 static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger, char err[OSMOS_ERR])
@@ -107,30 +143,34 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
      zero-head-of-line demand misses; automatically lifted to 0 during passing prompt visits (membrane_visit). */
   const uint64_t ahead_bytes = 6ull << 20;
   /* whole: the lane (every engine's, all its experts on the GPU), the NPU, the drafter - the forward's own */
-  const ForwardOptions fo = {m->w->geo.n_layers,
-                             o->max_ctx,
-                             o->budget,
-                             e->picks,
-                             osmos_step_tokens(o, FORWARD_MAX_TOKENS),
-                             o->no_guess,
-                             o->fill_set,
-                             o->fill,
-                             ahead_bytes,
-                             rows,
-                             ledger,
-                             true,
-                             0,
-                             NULL,
-                             o->npu,
-                             o->npu_share == 0.0f ? OSMOS_NPU_SHARE_DS : o->npu_share,
-                             o->drafter,
-                             o->no_int8,
-                             kv_tokens,
-                             o->keep,
-                             {o->recur, o->recur_passes, o->recur_cd, o->recur_cd_first, o->recur_prompt_split},
-                             o->no_draft_depth,
-                             o->int4,
-                             o->int4_dense};
+  ForwardOptions fo = {m->w->geo.n_layers,
+                       o->max_ctx,
+                       o->budget,
+                       e->picks,
+                       osmos_step_tokens(o, FORWARD_MAX_TOKENS),
+                       o->no_guess,
+                       o->fill_set,
+                       o->fill,
+                       ahead_bytes,
+                       rows,
+                       ledger,
+                       true,
+                       o->cpu_threads,
+                       NULL,
+                       o->npu,
+                       o->npu_share == 0.0f ? OSMOS_NPU_SHARE_DS : o->npu_share,
+                       o->drafter,
+                       o->no_int8,
+                       kv_tokens,
+                       o->keep,
+                       {o->recur, o->recur_passes, o->recur_cd, o->recur_cd_first, o->recur_prompt_split},
+                       o->no_draft_depth,
+                       o->int4,
+                       o->int4_dense,
+                       {0},
+                       0};
+  if (!resolve_ds4_devices(m, o, fo.devices, &fo.n_devices, err))
+    return e_destroy(e), NULL;
   e->experts = (uint32_t)m->w->geo.n_experts;
   if (!(e->f = forward_create_with(m->w, &fo, err)))
     return e_destroy(e), NULL;
@@ -152,6 +192,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_used = forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = forward_resident_frac(f);
   snprintf(s->recur, sizeof s->recur, "%s", forward_recur_line(f));
+  forward_extra_mem(f, &s->vram_held, &s->ram_held, &s->held, s->devices_note, sizeof s->devices_note);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -214,7 +255,8 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 const OsmosFamily osmos_ds4 = {
     "deepseek41",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU |
-        OSMOS_TAKES_KEEP | OSMOS_TAKES_RECUR | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_INT4, /* its options (engine_impl.h) */
+        OSMOS_TAKES_KEEP | OSMOS_TAKES_RECUR | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_INT4 | OSMOS_TAKES_DEVICES |
+        OSMOS_TAKES_CPU_THREADS, /* its options (engine_impl.h) */
     OSMOS_FILES_TABLE | OSMOS_FILES_OVERLAY,
     m_open,   m_close,   e_create, e_destroy,  e_identity,    e_stats,
     e_step,       e_kept,  e_block,  s_create,   s_destroy, s_reset,     s_prompt, s_rollback,

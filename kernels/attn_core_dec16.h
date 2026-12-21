@@ -26,11 +26,13 @@ using attn_g16::kKeyLds;
 using attn_g16::kRowLds;
 using attn_g16::kStep;
 using attn_g16::kTile;
-#if !defined(__CUDACC__)
+using attn_g16::Alpha;
+using attn_g16::any_rescale;
 using attn_g16::load_q16;
 using attn_g16::pv_accum16;
+using attn_g16::scale_acc;
+using attn_g16::SoftmaxState;
 using attn_g16::store_partial16;
-#endif
 
 static_assert(kHead == Q4X_QK_HEAD_NARROW && kTile == Q4X_GQA_MAX, "GQA-16 HD=128 geometry");
 constexpr int kLoad = 8;                     // 8 int8s/item for W = 8 loader
@@ -56,10 +58,9 @@ inline uint32_t whole_for_len(uint32_t len) {
   return len <= kSmallEnd ? (len / kSmallChunk) : (kSmallCnt + (len - kSmallEnd) / kBigChunk);
 }
 
-#if !defined(__CUDACC__)
-__device__ inline osmos_fb softmax_pack16(f8 s0, uint32_t rem, uint32_t hf, float scale, float& m, float& l,
-                                          float& alpha) {
-  return attn_g16::softmax_pack16(s0, 0u, rem, hf, scale, m, l, alpha);
+__device__ inline osmos_fb softmax_pack16(f8 s0, uint32_t rem, uint32_t hf, float scale, SoftmaxState& sm,
+                                          Alpha& alpha) {
+  return attn_g16::softmax_pack16(s0, 0u, rem, hf, scale, sm, alpha);
 }
 
 __device__ inline uint64_t phys_row16(uint32_t kb, const int32_t* pages, uint32_t page_shift) {
@@ -107,21 +108,28 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, cons
   scale *= 1.4426950408889634f;  // log2(e)
 
   __shared__ __attribute__((aligned(32))) _Float16 vt[kHead * kKeyLds];
+#if defined(__CUDACC__)
+  __shared__ __attribute__((aligned(32))) _Float16 ks_lds[kTile * kRowLds];
+  __shared__ __attribute__((aligned(32))) uint32_t pb_s[32 * 4];
+#else
   __shared__ __attribute__((aligned(32))) uint32_t pb_s[kTile * 8];
+#endif
   __shared__ float alpha_s[kTile];
   __shared__ uint32_t rescale_s;
 
-  osmos_fa qa[kCols];
+  osmos_fb qa[kCols];
   if (wave == 0) load_q16(it.q, kvh, hrow, qa);
 
   // V loader mapping on wave 1: 32 lanes load 64 Q8_0 blocks (2 blocks/lane: 4 consecutive lanes read 136B of one key)
   const uint32_t vb = lane & 3u, vr0 = lane >> 2, vr1 = vr0 + 8u, vd0 = vb * Q4X_KV_BLOCK;
   const uint32_t voff0 = vr0 * (uint32_t) row + vb * Q4X_KV_BLOCK_BYTES;
   const uint32_t voff1 = vr1 * (uint32_t) row + vb * Q4X_KV_BLOCK_BYTES;
+#if !defined(__CUDACC__)
   const uint32_t kroff = hrow * (uint32_t) row;
   const uint32_t k_qoff = 2u + hf * 16u;
+#endif
 
-  float m = -INFINITY, l = 0.0f;
+  SoftmaxState sm{};
   f8 o[4] = {};
   const bool one_page = !it.pages || (1u << page_shift) >= clen;
   const uint64_t p0_off = one_page ? phys_row16(k0, it.pages, page_shift) * row : 0ull;
@@ -156,12 +164,13 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, cons
   for (uint32_t kb = k0; kb < k1; kb += kStep) {
     const uint32_t rem = k1 - kb;
     osmos_fb pb;
-    float alpha = 1.0f;
+    Alpha alpha{};
     bool rescale = false;
 
     if (wave == 0) {
       const uint8_t* bk = kc_h + off_of(kb);
       f8 s0 = {};
+#if !defined(__CUDACC__)
       const bool k_ok = rem >= kStep || hrow < rem;
       uint16_t ks[4] = {};
       uint32_t kq[4][4] = {};
@@ -193,13 +202,51 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, cons
         s0 = osmos_mma(ka0, qa[2 * blk], s0);
         s0 = osmos_mma(ka1, qa[2 * blk + 1], s0);
       }
-      pb = softmax_pack16(s0, rem, hf, scale, m, l, alpha);
-      rescale = __any(alpha != 1.0f);
+      pb = softmax_pack16(s0, rem, hf, scale, sm, alpha);
+      rescale = any_rescale(alpha);
       if (!hf) {
         *(attn_g16::u32x8*) (pb_s + hrow * 8) = __builtin_bit_cast(attn_g16::u32x8, pb);
-        alpha_s[hrow] = alpha;
+        alpha_s[hrow] = alpha.v;
         if (hrow == 0) rescale_s = rescale ? 1u : 0u;
       }
+#else
+      auto load_k_row = [&](uint32_t kr, uint32_t koff) {
+        uint4* dst = (uint4*) (ks_lds + kr * kRowLds + vd0);
+        if (rem >= kStep || kr < rem) {
+          const uint8_t* p = bk + koff;
+          const uint32_t d2 = osmos_f16_splat(*(const uint16_t*) p);
+          uint32_t kq[8];
+          __builtin_memcpy(kq, p + 2, 32);
+#pragma unroll
+          for (int w = 0; w < 4; w++) {
+            uint32_t a0, a1, a2, a3;
+            osmos_q8_dequant4_u32(kq[2 * w], d2, a0, a1);
+            osmos_q8_dequant4_u32(kq[2 * w + 1], d2, a2, a3);
+            dst[w] = make_uint4(a0, a1, a2, a3);
+          }
+        } else {
+          const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+          for (int w = 0; w < 4; w++) dst[w] = z;
+        }
+      };
+      load_k_row(vr0, voff0);
+      load_k_row(vr1, voff1);
+      osmos_wave_fence();
+#pragma unroll
+      for (int g = 0; g < kCols; g++) s0 = osmos_mma(osmos_load_a_lds(ks_lds + g * kTile, kRowLds), qa[g], s0);
+      pb = softmax_pack16(s0, rem, hf, scale, sm, alpha);
+      rescale = any_rescale(alpha);
+      *(uint4*) (pb_s + lane * 4u) = make_uint4(pb.r[0], pb.r[1], pb.r[2], pb.r[3]);
+      if ((lane >> 2) == 0u) {
+        const uint32_t q = lane & 3u;
+        alpha_s[2u * q] = alpha.v[0];
+        alpha_s[2u * q + 1u] = alpha.v[1];
+        alpha_s[8u + 2u * q] = alpha.v[2];
+        alpha_s[8u + 2u * q + 1u] = alpha.v[3];
+        if (lane == 0u) rescale_s = rescale ? 1u : 0u;
+      }
+#endif
     } else {
       const uint32_t d0 = osmos_f16_splat(pvs0), d1 = osmos_f16_splat(pvs1);
       uint32_t* vtu32 = (uint32_t*) vt;
@@ -244,21 +291,32 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, cons
     }
     __syncthreads();
     if (wave == 1) {
+#if !defined(__CUDACC__)
       pb = __builtin_bit_cast(osmos_fb, *(const attn_g16::u32x8*) (pb_s + hrow * 8));
-      alpha = alpha_s[hrow];
+      alpha.v = alpha_s[hrow];
+#else
+      const uint4 pw = *(const uint4*) (pb_s + lane * 4u);
+      pb = {{pw.x, pw.y, pw.z, pw.w}};
+      const uint32_t q = lane & 3u;
+      alpha.v[0] = alpha_s[2u * q];
+      alpha.v[1] = alpha_s[2u * q + 1u];
+      alpha.v[2] = alpha_s[8u + 2u * q];
+      alpha.v[3] = alpha_s[8u + 2u * q + 1u];
+#endif
       rescale = rescale_s != 0u;
     }
     const uint32_t c0 = wave * 4u;
 #pragma unroll
     for (int c = 0; c < 4; c++) {
       f8 x = o[c];
-      if (rescale) x = x * alpha;
-      o[c] = osmos_mma(osmos_load_a(vt + (c0 + c) * kTile * kKeyLds, kKeyLds), pb, x);
+      if (rescale) x = scale_acc(x, alpha);
+      o[c] = osmos_mma(osmos_load_a_lds(vt + (c0 + c) * kTile * kKeyLds, kKeyLds), pb, x);
     }
     __syncthreads();
   }
   if (it.nc == 1u && it.gate) {
-    if (wave == 0 && !hf) alpha_s[hrow] = l;
+#if !defined(__CUDACC__)
+    if (wave == 0 && !hf) alpha_s[hrow] = sm.l;
     __syncthreads();
     const float lv = alpha_s[hrow];
     const uint32_t oh = kvh * kTile + hrow;
@@ -277,12 +335,43 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, cons
         if (x16) x16_side_rc(side, 0u, hi, out_v);
       }
     }
+#else
+    const uint32_t q = lane & 3u;
+    const uint32_t hs[4] = {2u * q, 2u * q + 1u, 8u + 2u * q, 8u + 2u * q + 1u};
+    if (wave == 0 && (lane >> 2) == 0u) {
+#pragma unroll
+      for (int e = 0; e < 4; e++) alpha_s[hs[e]] = sm.l[e];
+    }
+    __syncthreads();
+    float lv[4], gh[4];
+#pragma unroll
+    for (int e = 0; e < 4; e++) {
+      lv[e] = alpha_s[hs[e]];
+      gh[e] = gate_span != 1u ? sigmoid(it.gate[kvh * kTile + hs[e]]) : 0.0f;
+    }
+    const Q4xX16 side = {x16, overflow, heads * kHead, it.x16_row};
+#pragma unroll
+    for (int c = 0; c < 4; c++) {
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const int e = attn_g16::head_slot(j);
+        const uint32_t oh = kvh * kTile + hs[e];
+        const uint32_t dim = (wave * 4u + (uint32_t) c) * kTile + (uint32_t) osmos_acc_row(j);
+        const uint32_t hi = oh * kHead + dim;
+        const float val = o[c][j] / lv[e];
+        const float out_v = val * (gate_span == 1u ? sigmoid(it.gate[hi]) : gh[e]);
+        if (it.out) it.out[hi] = out_v;
+        if (x16) x16_side_rc(side, 0u, hi, out_v);
+      }
+    }
+#endif
     return;
   }
   const uint32_t cb = (uint32_t) osmos_readfirstlane((int) it.chunk_base);
   const uint32_t nch = (uint32_t) osmos_readfirstlane((int) it.nc);
   const uint64_t cslot = (uint64_t) cb * kv_heads + (uint64_t) kvh * nch + chunk;
-  if (wave == 0 && !hf) ((float2*) ml)[cslot * kTile + hrow] = make_float2(m, l);
+#if !defined(__CUDACC__)
+  if (wave == 0 && !hf) ((float2*) ml)[cslot * kTile + hrow] = make_float2(sm.m, sm.l);
   float* base = po + cslot * (kHead * kTile) + wave * 4u * kTile * kTile;
   const uint32_t voff = hf * kTile + hrow;
 #pragma unroll
@@ -291,6 +380,25 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, cons
 #pragma unroll
     for (int j = 0; j < 8; j++) bc[voff + j * (2 * kTile)] = o[c][j];
   }
+#else
+  const uint32_t g = lane >> 2, q = lane & 3u;
+  const uint32_t hs[4] = {2u * q, 2u * q + 1u, 8u + 2u * q, 8u + 2u * q + 1u};
+  if (wave == 0 && g == 0u) {
+    float2* mlp = (float2*) ml + cslot * kTile;
+#pragma unroll
+    for (int e = 0; e < 4; e++) mlp[hs[e]] = make_float2(sm.m[e], sm.l[e]);
+  }
+  float* base = po + cslot * (kHead * kTile);
+#pragma unroll
+  for (int c = 0; c < 4; c++) {
+    const uint32_t d0 = (wave * 4u + (uint32_t) c) * kTile + g;
+    const uint32_t d1 = d0 + 8u;
+    base[d0 * kTile + hs[0]] = o[c][0], base[d1 * kTile + hs[0]] = o[c][2];
+    base[d0 * kTile + hs[1]] = o[c][1], base[d1 * kTile + hs[1]] = o[c][3];
+    base[d0 * kTile + hs[2]] = o[c][4], base[d1 * kTile + hs[2]] = o[c][6];
+    base[d0 * kTile + hs[3]] = o[c][5], base[d1 * kTile + hs[3]] = o[c][7];
+  }
+#endif
 }
 
 // --- 8-wave multi-token group kernel (whole chunks of drafted verify: 1 KV read shared across nt = 2..8 tokens) ---
@@ -321,7 +429,7 @@ __global__ __launch_bounds__(256) void fa_dec16_grp_kernel(DecGrpBatch<N> b, uin
   scale *= 1.4426950408889634f;  // log2(e)
 
   __shared__ __attribute__((aligned(32))) _Float16 ks[kTile * kRowLds], vt[kHead * kKeyLds];
-  osmos_fa qa[kCols];
+  osmos_fb qa[kCols];
   if (wave < gr.nt) load_q16(gr.q + (uint64_t) wave * heads * kHead, kvh, hrow, qa);
 
   // 256 threads load 16 keys x 128 dims = 1 item (8 values) of K and 1 item of V per thread
@@ -350,7 +458,7 @@ __global__ __launch_bounds__(256) void fa_dec16_grp_kernel(DecGrpBatch<N> b, uin
     r.vq0 = (uint32_t) vq, r.vq1 = (uint32_t) (vq >> 32);
   };
 
-  float m = -INFINITY, l = 0.0f;
+  SoftmaxState sm{};
   f8 o[kCols] = {};
   Raw1 raw;
   fetch(raw, k0);
@@ -392,14 +500,14 @@ __global__ __launch_bounds__(256) void fa_dec16_grp_kernel(DecGrpBatch<N> b, uin
     if (wave < gr.nt) {
       f8 s0 = {};
 #pragma unroll
-      for (int g = 0; g < kCols; g++) s0 = osmos_mma(osmos_load_a(ks + g * kTile, kRowLds), qa[g], s0);
-      float alpha;
-      const osmos_fb pb = softmax_pack16(s0, kStep, hf, scale, m, l, alpha);
+      for (int g = 0; g < kCols; g++) s0 = osmos_mma(osmos_load_a_lds(ks + g * kTile, kRowLds), qa[g], s0);
+      Alpha alpha;
+      const osmos_fb pb = softmax_pack16(s0, kStep, hf, scale, sm, alpha);
       pv_accum16(vt, pb, alpha, o);
     }
   }
   if (wave < gr.nt)
-    store_partial16(ml, po, kv_heads, kvh, hrow, hf, gr.chunk_base[wave], gr.nc[wave], chunk, m, l, o);
+    store_partial16(ml, po, kv_heads, kvh, hrow, hf, gr.chunk_base[wave], gr.nc[wave], chunk, sm, o);
 }
 
 // --- coalesced [tok][kvh][chunk][dim][hrow] merge: 256 threads own 16 dims x 16 heads ---
@@ -630,8 +738,5 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   }
   return flush();
 }
-#else
-inline bool run_many(const AttnCoreDesc&, const AttnStep*, uint32_t, float*, uint64_t, hipStream_t) { return false; }
-#endif  // !defined(__CUDACC__)
 
 }  // namespace attn_dec16

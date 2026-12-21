@@ -59,10 +59,17 @@ static void synthetic(uint32_t type, uint32_t rows, uint32_t cols, const char* n
   std::vector<uint8_t> w((size_t) rows * (cols / qtype_info(type)->values) * bb);
   for (uint8_t& b : w) b = (uint8_t) (uniform() * 128.0f + 128.0f);
   for (size_t at = 0; at < w.size(); at += bb)
-    for (int o : type == QTYPE_Q2_K ? std::vector<int>{80, 82} : std::vector<int>{0}) {
-      const _Float16 h = (_Float16) (std::fabs(uniform()) * 0.01f);
-      std::memcpy(&w[at + o], &h, 2);
-    }
+    if (type == QTYPE_MXFP4) {
+      /* exercise normal & subnormal E8M0 exponents without NaN/Inf overflow */
+      w[at] = (uint8_t) (at == 0 ? 0 : at == bb ? 1 : 112 + (at / bb) % 24);
+    } else if (type == QTYPE_IQ1_M) {
+      /* keep split 16-bit f16 scale across bytes 48..55 strictly finite (exponent in 0..14) */
+      w[at + 55] = (uint8_t) ((w[at + 55] & 0x0Fu) | 0x30u);
+    } else
+      for (int o : type == QTYPE_Q2_K ? std::vector<int>{80, 82} : std::vector<int>{0}) {
+        const _Float16 h = (_Float16) (std::fabs(uniform()) * 0.01f);
+        std::memcpy(&w[at + o], &h, 2);
+      }
   check(type, rows, cols, w, name, 0);
 }
 
@@ -111,6 +118,10 @@ static void check(uint32_t type, uint32_t rows, uint32_t cols, const std::vector
                         &part[(size_t) tk * rows], rows));
     }
   CHECK(std::memcmp(part.data(), cpu.data(), cpu.size() * 4) == 0);
+  /* also verify the m == 2 fast path bit-exact against m == kTok / GPU */
+  std::vector<float> m2((size_t) 2 * rows);
+  CHECK(cpu_q8_rows(type, w.data(), cols, 0, rows, q.data(), qd.data(), 2, m2.data(), rows));
+  CHECK(std::memcmp(m2.data(), cpu.data(), (size_t) 2 * rows * 4) == 0);
   CHECK(hipFree(dw) == hipSuccess && hipFree(dp) == hipSuccess && hipFree(dx) == hipSuccess &&
         hipFree(dq) == hipSuccess && hipFree(dd) == hipSuccess && hipFree(dy) == hipSuccess &&
         hipFree(dcnt) == hipSuccess && hipFree(dxrow) == hipSuccess);
@@ -135,12 +146,25 @@ int main() {
       for (int e : {7, 300}) expert(g, name, e);
     gguf_destroy(g);
   }
+  synthetic(QTYPE_IQ1_M, 512, 4096, "random IQ1_M");
+  synthetic(QTYPE_IQ1_M, 512, 768, "random IQ1_M (M5 lat)");
+  synthetic(QTYPE_IQ1_S, 512, 4096, "random IQ1_S");
+  synthetic(QTYPE_IQ2_XXS, 512, 5120, "random IQ2_XXS (DS4 D)");
+  synthetic(QTYPE_IQ2_XXS, 512, 2304, "random IQ2_XXS (DS4 ff)");
+  synthetic(QTYPE_IQ2_XS, 512, 5120, "random IQ2_XS (DS4 D)");
+  synthetic(QTYPE_IQ2_XS, 512, 2304, "random IQ2_XS (DS4 ff)");
+  synthetic(QTYPE_IQ2_S, 512, 5120, "random IQ2_S (DS4 D)");
+  synthetic(QTYPE_IQ2_S, 512, 2304, "random IQ2_S (DS4 ff)");
   synthetic(QTYPE_IQ3_XXS, 512, 4096, "random IQ3_XXS");
   synthetic(QTYPE_IQ3_XXS, 512, 2048, "random IQ3_XXS");
   synthetic(QTYPE_IQ3_S, 512, 4096, "random IQ3_S");  // GSQ-RCO's experts
   synthetic(QTYPE_IQ3_S, 512, 2048, "random IQ3_S");
   synthetic(QTYPE_Q2_K, 512, 4096, "random Q2_K");
   synthetic(QTYPE_Q2_K, 512, 2048, "random Q2_K");
+  synthetic(QTYPE_MXFP4, 512, 768, "random MXFP4 (M5 lat)");
+  synthetic(QTYPE_MXFP4, 512, 4096, "random MXFP4 (M5 ffe)");
+  synthetic(QTYPE_MXFP4, 512, 2304, "random MXFP4 (DS4 ff)");
+  synthetic(QTYPE_MXFP4, 512, 5120, "random MXFP4 (DS4 D)");
   std::printf("[test_cpu_q8_gpu] ok\n");
   return 0;
 }

@@ -132,7 +132,10 @@ static int parts(const Seq *s, StatePart *p)
   const int32_t rf = ring_from(s);
   for (int l = 0; l < f->n_layers; l++)
   {
-    add_part(p, &n, s->ring[l], kv_row_bytes(KV_FP8, (uint32_t)hd), f->slots, (uint64_t)rf, (uint64_t)(s->pos - rf));
+    uint32_t sd = 0;
+    const Forward *st = ds4_mgpu_stage_for_layer(f, l, &sd);
+    const Seq *ss = s->stage_seq[sd] ? s->stage_seq[sd] : s;
+    add_part(p, &n, ss->ring[l], kv_row_bytes(KV_FP8, (uint32_t)hd), f->slots, (uint64_t)rf, (uint64_t)(s->pos - rf));
     if (!g->kv_source[l])
       continue;
     const int r = g->compress[l];
@@ -141,18 +144,18 @@ static int parts(const Seq *s, StatePart *p)
     if (rows)
     {
       const uint64_t ckb = kv_row_bytes(KV_FP4_E4M3, (uint32_t)hd);
-      p[n++] = state_part_paged(f->ckv_pool[l], rows * ckb, s->kv.h_pages, page_rows * ckb);
+      p[n++] = state_part_paged(st->ckv_pool[l], rows * ckb, s->kv.h_pages, page_rows * ckb);
       if (g->ix_source[l])
       {
         const uint64_t ikb = kv_row_bytes(KV_FP4_POW2, (uint32_t)g->ix_head_dim);
-        p[n++] = state_part_paged(f->ik_pool[l], rows * ikb, s->kv.h_pages, page_rows * ikb);
+        p[n++] = state_part_paged(st->ik_pool[l], rows * ikb, s->kv.h_pages, page_rows * ikb);
       }
     }
     if (r >= 2)
     {
       const uint64_t pend = FWD_PEND_ROWS(f->step, r), pf = (uint64_t)pend_from(s, r);
-      add_part(p, &n, (uint8_t *)s->pend_kvc[l], hd * F, pend, pf, (uint64_t)s->pos - pf);
-      add_part(p, &n, (uint8_t *)s->pend_sc[l], hd * F, pend, pf, (uint64_t)s->pos - pf);
+      add_part(p, &n, (uint8_t *)ss->pend_kvc[l], hd * F, pend, pf, (uint64_t)s->pos - pf);
+      add_part(p, &n, (uint8_t *)ss->pend_sc[l], hd * F, pend, pf, (uint64_t)s->pos - pf);
     }
   }
   for (int r = f->n_layers; r < f->n_rings; r++)
@@ -177,10 +180,12 @@ bool seq_save_to(const Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
     return osmos_fail(err, "no sequence, or no sink");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its history past its position): no save of it");
+  if (!ds4_mgpu_drain_all(s->f))
+    return osmos_fail(err, "a GPU call failed (before the state's save)");
   Header h;
   header_fill(s, STATE_MAGIC, &h);
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, p), sink, ctx, NULL);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, p), sink, ctx, NULL, s->f->ledger);
   return !why || osmos_fail(err, "%s", why);
 }
 
@@ -214,14 +219,18 @@ bool seq_load_from(Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[
   const int n = parts(s, p);
   if (state_parts_bytes(sizeof h, p, n) != bytes)
     return refuse(s, err, "a state whose size does not agree with its position");
-  if (!gpu_stream_drain(NULL))
+  if (!ds4_mgpu_drain_all(f))
     return refuse(s, err, "a GPU call failed (before the state's load)");
   drafter_note_settled(f->drafter);
   fwd_scrub_taps(f, s, -1);
   kv_pool_trim(f->kv_pool, &s->kv, (uint64_t)h.pos);
   if (!kv_pool_reserve_one_gpu(f->kv_pool, &s->kv, (uint64_t)h.pos, NULL, &f->kv_full, err))
     return fwd_seq_reset(s), false;
-  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx, NULL);
+  for (uint32_t d = 1; d < f->n_stages; d++)
+    if (s->stage_seq[d])
+      s->stage_seq[d]->kv_synced = 0;
+  const int n2 = parts(s, p);
+  const char *why = state_parts_load(&h, sizeof h, p, n2, src, ctx, NULL, s->f->ledger);
   if (why)
     return refuse(s, err, why);
   header_restore(s, &h);
@@ -237,12 +246,15 @@ static int mark_parts(const Seq *s, StatePart *p)
   int n = 0;
   for (int l = 0; l < f->n_layers; l++)
   {
-    p[n++] = state_part(s->ring[l], (uint64_t)f->slots * fp8);
+    uint32_t sd = 0;
+    (void)ds4_mgpu_stage_for_layer(f, l, &sd);
+    const Seq *ss = s->stage_seq[sd] ? s->stage_seq[sd] : s;
+    p[n++] = state_part(ss->ring[l], (uint64_t)f->slots * fp8);
     if (g->kv_source[l] && g->compress[l] >= 2)
     {
       const uint64_t pend = FWD_PEND_ROWS(f->step, g->compress[l]);
-      p[n++] = state_part(s->pend_kvc[l], pend * hd * F);
-      p[n++] = state_part(s->pend_sc[l], pend * hd * F);
+      p[n++] = state_part(ss->pend_kvc[l], pend * hd * F);
+      p[n++] = state_part(ss->pend_sc[l], pend * hd * F);
     }
   }
   for (int r = f->n_layers; r < f->n_rings; r++)
@@ -267,6 +279,8 @@ bool seq_mark_save(const Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
     return osmos_fail(err, "no sequence, or a mark's room not its size");
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step (its history past its position): no mark of it");
+  if (!ds4_mgpu_drain_all(s->f))
+    return osmos_fail(err, "a GPU call failed (before the mark's save)");
   Header h;
   header_fill(s, MARK_MAGIC, &h);
   StatePart p[MAX_PARTS];
@@ -288,6 +302,8 @@ bool seq_mark_load(Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
     return osmos_fail(err, "%s", bad);
   if (s->broken)
     return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
+  if (!ds4_mgpu_drain_all(s->f))
+    return osmos_fail(err, "a GPU call failed (before the mark's load)");
   StatePart p[MAX_PARTS];
   const char *why = state_parts_mark_load(&h, sizeof h, p, mark_parts(s, p), in, bytes, NULL);
   if (why)
@@ -299,6 +315,9 @@ bool seq_mark_load(Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
   drafter_note_settled(s->f->drafter);
   fwd_scrub_taps(s->f, s, -1);
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d] && s->stage_seq[d]->kv_synced > s->kv.n_pages)
+      s->stage_seq[d]->kv_synced = s->kv.n_pages;
   header_restore(s, &h);
   return true;
 }

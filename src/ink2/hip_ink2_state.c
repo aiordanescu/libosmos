@@ -94,7 +94,10 @@ bool ink2_seq_save_to(const Ink2Seq *s, StateSink sink, void *ctx, char err[OSMO
     return osmos_fail(err, "no sequence, no sink, or a failed sequence");
   const Head h = {STATE_MAGIC, ink2_identity(s->f), STATE_VERSION, s->pos};
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, false, false, p), sink, ctx, (void *)s->f->st);
+  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, false, false, p), sink, ctx, (void *)s->f->st,
+                                     s->f->ledger);
+  if (!why)
+    ((Ink2Forward *)s->f)->st_busy = false;
   return why ? osmos_fail(err, "%s (the save)", why) : true;
 }
 
@@ -114,15 +117,22 @@ bool ink2_seq_load_from(Ink2Seq *s, uint64_t bytes, StateSource src, void *ctx, 
     return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "%s", bad);
   if (bytes != bytes_at(s, h.pos, false))
     return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "a state not its position's size");
-  if (!gpu_stream_drain((void *)s->f->st))
-    return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "a GPU call failed (the load)");
+  if (s->f->st_busy)
+  {
+    if (!gpu_stream_drain((void *)s->f->st))
+      return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "a GPU call failed (the load)");
+    s->f->st_busy = false;
+  }
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint32_t)h.pos);
   if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
     return (void)ink2_seq_reset(s, NULL), false;
+  s->f->st_busy = true;
   StatePart p[MAX_PARTS];
-  const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, false, true, p), src, ctx, (void *)s->f->st);
+  const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, false, true, p), src, ctx, (void *)s->f->st,
+                                     s->f->ledger);
   if (!why)
   {
+    s->f->st_busy = false;
     ink2_seq_settle(s, h.pos);
     return true;
   }
@@ -139,6 +149,8 @@ bool ink2_seq_mark_save(const Ink2Seq *s, void *out, uint64_t bytes, char err[OS
   StatePart p[MAX_PARTS];
   const char *why =
       state_parts_mark_save(&h, sizeof h, p, parts(s, s->pos, true, false, p), out, bytes, (void *)s->f->st);
+  if (!why)
+    ((Ink2Forward *)s->f)->st_busy = false;
   return why ? osmos_fail(err, "%s (the mark)", why) : true;
 }
 
@@ -163,6 +175,7 @@ bool ink2_seq_mark_load(Ink2Seq *s, const void *in, uint64_t bytes, char err[OSM
       s->failed = true;
     return osmos_fail(err, "%s (the mark's load)", why);
   }
+  s->f->st_busy = false;
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint32_t)h.pos);
   ink2_seq_settle(s, h.pos);
   return true;

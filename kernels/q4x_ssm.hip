@@ -329,6 +329,8 @@ __global__ __launch_bounds__(kHead) void ssm_prep_runs_kernel(SsmPrepBatch<N> b,
   }
 
   const uint32_t n_tok = run.n_tok;
+  float* const qk_base = run.qk + (uint64_t) hh * kHead + j;
+  const uint64_t qk_stride = 2ull * k_heads * kHead;
   float win[kConvRun + H];
 #pragma unroll
   for (uint32_t k = 0; k < H; k++) win[k] = old[k];
@@ -343,7 +345,7 @@ __global__ __launch_bounds__(kHead) void ssm_prep_runs_kernel(SsmPrepBatch<N> b,
     const float cv = silu(sum);
     if (hh < 2u * k_heads) {
       const float r = 1.0f / sqrtf(block_sum<kHead>(cv * cv, lds) / (float) kHead + eps / (float) kHead);
-      run.qk[((uint64_t) t * 2 * k_heads + hh) * kHead + j] = cv * r * (1.0f / sqrtf((float) kHead));
+      qk_base[(uint64_t) t * qk_stride] = cv * r * (1.0f / sqrtf((float) kHead));
     } else {
       run.y[(uint64_t) t * ch + c] = cv;
     }
@@ -623,6 +625,57 @@ __device__ __attribute__((always_inline)) inline void delta_split8_body(
   float nv, ng, nb;
   load(0, &nq, &nk, &nv, &ng, &nb);
   const float *qb = qs + r0, *kb = ks + r0;
+  if constexpr (osmos_cuda) {
+    const uint32_t hot_end = n_tok > keep ? n_tok - keep : 0u;
+    // On CUDA: read ks directly from bank-conflict-free SMEM in pass 2 (saves 64 regs of kv[16]) and use a single
+    // loop so s[64] stays 100% in registers with 0 stack spills (exact same s[0..63] + s[64..127] sums -> 0-ULP).
+    for (uint32_t t = 0; t < n_tok; t++) {
+      *(float4*) (qs + qk_dst) = nq;
+      *(float4*) (ks + qk_dst) = nk;
+      const float v = nv, decay = expf(ng), beta = nb;
+      if (t + 1 < n_tok) load(t + 1, &nq, &nk, &nv, &ng, &nb);
+      osmos_wave_barrier();
+      float part = 0;
+#pragma unroll
+      for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
+        const float4 k0 = *(const float4*) (kb + g8), k1 = *(const float4*) (kb + g8 + 4);
+        s[g8 + 0] *= decay, part += s[g8 + 0] * k0.x;
+        s[g8 + 1] *= decay, part += s[g8 + 1] * k0.y;
+        s[g8 + 2] *= decay, part += s[g8 + 2] * k0.z;
+        s[g8 + 3] *= decay, part += s[g8 + 3] * k0.w;
+        s[g8 + 4] *= decay, part += s[g8 + 4] * k1.x;
+        s[g8 + 5] *= decay, part += s[g8 + 5] * k1.y;
+        s[g8 + 6] *= decay, part += s[g8 + 6] * k1.z;
+        s[g8 + 7] *= decay, part += s[g8 + 7] * k1.w;
+      }
+      const float other = __shfl_xor(part, 1, 32);
+      const float dot = half ? other + part : part + other;
+      const float delta = (v - dot) * beta;
+      float po = 0;
+#pragma unroll
+      for (int g8 = 0; g8 < kHalfRows; g8 += 8) {
+        const float4 k0 = *(const float4*) (kb + g8), k1 = *(const float4*) (kb + g8 + 4);
+        const float4 q0 = *(const float4*) (qb + g8), q1 = *(const float4*) (qb + g8 + 4);
+        s[g8 + 0] += k0.x * delta, po += s[g8 + 0] * q0.x;
+        s[g8 + 1] += k0.y * delta, po += s[g8 + 1] * q0.y;
+        s[g8 + 2] += k0.z * delta, po += s[g8 + 2] * q0.z;
+        s[g8 + 3] += k0.w * delta, po += s[g8 + 3] * q0.w;
+        s[g8 + 4] += k1.x * delta, po += s[g8 + 4] * q1.x;
+        s[g8 + 5] += k1.y * delta, po += s[g8 + 5] * q1.y;
+        s[g8 + 6] += k1.z * delta, po += s[g8 + 6] * q1.z;
+        s[g8 + 7] += k1.w * delta, po += s[g8 + 7] * q1.w;
+      }
+      const float oo = __shfl_xor(po, 1, 32);
+      if (!half) out[((uint64_t) t * v_heads + h) * kHead + j] = (po + oo) * scale;
+      osmos_wave_barrier();
+      if (t >= hot_end) {
+        float* to_wave = ring + (((uint64_t) cur + 1 + t) % slots) * slot + wave_col0;
+        ring_store_32(to_wave, lds_s, lane, 0, s);
+        ring_store_32(to_wave, lds_s, lane, 32, s + 32);
+      }
+    }
+    return;
+  }
   auto step = [&](uint32_t t, auto do_store) {
     *(float4*) (qs + qk_dst) = nq;
     *(float4*) (ks + qk_dst) = nk;
@@ -765,6 +818,29 @@ bool launch_delta_norm_n(const Q4xDeltaNormRun* runs, uint32_t m, uint32_t k_hea
     if (!ok()) return false;
   }
   if (norm_w) {
+    if constexpr (osmos_cuda && N <= 8) {
+      uint32_t max_tok = 0;
+      for (uint32_t i = 0; i < m; i++)
+        if (runs[i].n_tok > max_tok) max_tok = runs[i].n_tok;
+      // On CUDA multi-token verify/prefill with <= 64 total heads, SPLIT=8 (256 CTAs) + gated_norm beats SPLIT=1
+      // fused delta_norm (32 CTAs on 170 SMs) by ~1.5x at strict 0-ULP parity.
+      if (max_tok >= 2u && (uint64_t) m * v_heads <= 64u) {
+        DeltaBatch<N> db{};
+        for (uint32_t i = 0; i < m; i++)
+          db.r[i] = {runs[i].qkv, runs[i].g, runs[i].b, runs[i].qk, runs[i].ring, runs[i].out, runs[i].n_tok, runs[i].cur};
+        delta_runs_kernel<kDeltaSplit, N><<<dim3(v_heads, kDeltaSplit, m), 2 * kHead / kDeltaSplit, 0, s>>>(
+            db, k_heads, v_heads, slots);
+        if (!ok()) return false;
+        for (uint32_t i = 0; i < m; i++) {
+          Q4xX16 rside = side;
+          if (rside.x16) rside.row0 = side.row0 + runs[i].row0;
+          if (!q4x_gated_norm(runs[i].out, norm_w, runs[i].z, runs[i].n_tok, v_heads, kHead, eps, runs[i].out,
+                              rside.x16 ? &rside : nullptr, (void*) s))
+            return false;
+        }
+        return true;
+      }
+    }
     DeltaNormBatch<N> b{};
     for (uint32_t i = 0; i < m; i++) b.r[i] = runs[i];
     delta_norm_runs_kernel<N><<<dim3(v_heads, 1, m), 2 * kHead, 0, s>>>(b, k_heads, v_heads, eps, slots, norm_w, side);

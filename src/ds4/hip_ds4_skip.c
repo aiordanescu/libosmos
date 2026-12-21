@@ -112,7 +112,7 @@ bool fwd_compact(Forward *f, char *err)
 
 /* the head for the wanted tokens - each run of them whose step rows follow one another one product, into their
    rows - then the streams back at their rows (a token not kept: its row unspecified) */
-bool fwd_head(Forward *f, char *err)
+bool fwd_head(Forward *f, bool compact_head, char *err)
 {
   const Geometry *g = f->g;
   Scratch *b = &f->b;
@@ -120,21 +120,22 @@ bool fwd_head(Forward *f, char *err)
   bool ok = true;
   if (!n) /* no token past dec: no head, no stream */
   {
-    f->n = f->n_all, f->vocab_rows = 0;
-    memset(f->slot, 0xff, f->step_n * sizeof *f->slot); /* (none kept: an earlier sub-batch's head's not this step's) */
+    f->n = f->n_all;
     return true;
   }
   if (f->n_layers == g->n_layers)
   {
-    /* the rows kept: the step's last logit_rows (every row without it), row r at slot r - base */
-    const uint32_t base = f->logit_rows && f->n_all > f->logit_rows ? f->n_all - f->logit_rows : 0;
+    /* compact_head: all wanted rows across sub-batches fit in logit_rows (supports multi-run finishing prefill);
+       otherwise keep the last sub-batch's trailing logit_rows window at slot row[r] - base */
+    const uint32_t base = !compact_head && f->logit_rows && f->n_all > f->logit_rows ? f->n_all - f->logit_rows : 0;
     const uint32_t first = f->cur * FWD_MAX_BATCH; /* the sub-batch's first row of the batch */
-    memset(f->slot, 0xff, f->step_n * sizeof *f->slot); /* (the head's rows this sub-batch's alone: b.vocab its) */
+    if (!compact_head)
+      memset(f->slot, 0xff, f->step_n * sizeof *f->slot);
     bool any = false;
     const bool ready = !f->probe && fwd_mm_takes(fwd_type(f, f->w->output), V, D);
     for (uint32_t k = 0; ok && k < n;)
     {
-      if (!f->want[k] || (uint32_t)f->row[k] < base)
+      if (!f->want[k] || (!compact_head && (uint32_t)f->row[k] < base))
       {
         k++;
         continue;
@@ -143,21 +144,27 @@ bool fwd_head(Forward *f, char *err)
       uint32_t e = k + 1;
       while (e < n && f->want[e] && f->row[e] == f->row[e - 1] + 1)
         e++;
+      const uint32_t run_slot = compact_head ? f->vocab_rows : (uint32_t)f->row[k] - base;
       for (uint32_t r = k; r < e; r++) /* the rows computed: kept, at their slots */
-        f->slot[first + (uint32_t)f->row[r]] = (int32_t)((uint32_t)f->row[r] - base);
+        f->slot[first + (uint32_t)f->row[r]] = (int32_t)(run_slot + (r - k));
       const uint32_t m = e - k;
+      if (compact_head)
+        f->vocab_rows += m;
       ok = (ready ? ops_hc_pre_rms_x16(b->h + (uint64_t)k * hc * D, b->f_pre + (uint64_t)k * hc, hc, D,
                                        fwd_f32(f, f->w->output_norm), g->rms_eps, m, b->x, b->x16, f->ovf_dev, NULL)
                   : ops_hc_pre_rms(b->h + (uint64_t)k * hc * D, b->f_pre + (uint64_t)k * hc, hc, D,
                                    fwd_f32(f, f->w->output_norm), g->rms_eps, m, b->x, NULL)) &&
            fwd_mat_ready(f, f->w->output, fwd_dev(f, f->w->output), V, D, b->x, D, m,
-                         b->vocab + (uint64_t)((uint32_t)f->row[k] - base) * V, V, ready);
+                         b->vocab + (uint64_t)run_slot * V, V, ready);
       k = e;
     }
     if (!ok)
       return osmos_fail(err, "a GPU call failed (the head)");
-    fwd_probe(f, "logits", -1, f->pos_h[0], b->vocab, (uint64_t)(f->n_all - base) * V, false);
-    f->vocab_rows = any ? f->n_all - base : 0;
+    if (!compact_head)
+    {
+      fwd_probe(f, "logits", -1, f->pos_h[0], b->vocab, (uint64_t)(f->n_all - base) * V, false);
+      f->vocab_rows = any ? f->n_all - base : 0;
+    }
   }
   if (n == f->n_all)
     return true;

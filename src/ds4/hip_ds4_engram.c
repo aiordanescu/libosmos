@@ -65,7 +65,7 @@ bool fwd_gates(Forward *f, const Weights *w, char *err)
   uint16_t *q = w->geo.engram_own ? NULL : malloc(n * sizeof *q);
   uint16_t *k = w->geo.engram_own ? NULL : malloc(n * sizeof *k);
   bool ok = (g && (w->geo.engram_own || (q && k))) || osmos_fail(err, "out of memory (the Engram's gates)");
-  for (int l = 0; ok && l < f->n_layers; l++)
+  for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
   {
     if (!w->geo.engram[l])
       continue;
@@ -145,6 +145,7 @@ bool fwd_engram_issue(Forward *f, char *err)
 /* the nth Engram layer's rows for each token, decoded (BF16), projected and gated into the streams */
 bool fwd_engram(Forward *f, int l, int nth, char *err)
 {
+  Forward *root = f->root ? f->root : f;
   const Geometry *g = f->g;
   const LayerWeights *L = &f->w->layer[l];
   Scratch *b = &f->b;
@@ -152,26 +153,26 @@ bool fwd_engram(Forward *f, int l, int nth, char *err)
   const uint32_t cols = (uint32_t)g->engram_cols, hd = (uint32_t)g->engram_head_dim, D = g->n_embd, hc = g->hc;
   const uint32_t n = f->n;
   const uint64_t rb = gguf_bytes(t->type, hd);
-  const uint32_t job = (uint32_t)nth * f->n_sub + f->cur;
-  while (f->eg_done <= job)
+  const uint32_t job = (uint32_t)nth * root->n_sub + f->cur;
+  while (root->eg_done <= job)
   {
-    if (f->eg_issued <= f->eg_done)
+    if (root->eg_issued <= root->eg_done)
     {
-      if (!issue_job(f, f->eg_done))
+      if (!issue_job(root, root->eg_done))
         return osmos_fail(err, "Engram's readers refused the step's rows");
-      f->eg_issued = f->eg_done + 1;
+      root->eg_issued = root->eg_done + 1;
     }
-    if (!rowstream_wait(&f->eg_rs))
+    if (!rowstream_wait(&root->eg_rs))
       return osmos_fail(err, "an Engram row could not be read");
-    f->eg_done++;
-    if (f->eg_done < f->eg_n_jobs)
+    root->eg_done++;
+    if (root->eg_done < root->eg_n_jobs)
     {
-      if (!issue_job(f, f->eg_done))
+      if (!issue_job(root, root->eg_done))
         return osmos_fail(err, "Engram's readers refused the step's rows");
-      f->eg_issued = f->eg_done + 1;
+      root->eg_issued = root->eg_done + 1;
     }
   }
-  const uint8_t *stage = f->stage + f->eg_at[f->cur][nth] * rb;
+  const uint8_t *stage = root->stage + root->eg_at[f->cur][nth] * rb;
   const uint64_t vals = (uint64_t)n * cols * hd;
   const bool ok = fwd_put_async(b->erow, stage, (uint64_t)n * cols * rb) &&
                   quant_dequant(t->type, b->erow, vals, b->erow_f, NULL) &&

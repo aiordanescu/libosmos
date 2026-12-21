@@ -53,6 +53,15 @@ bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampl
   return true;
 }
 
+bool osmos_sample_rows(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, const uint64_t *seeds,
+                       const uint64_t *pos, int32_t *ids, char err[OSMOS_ERR])
+{
+  (void)e, (void)row0, (void)s, (void)seeds, (void)pos, (void)err;
+  for (uint32_t i = 0; i < rows; i++)
+    ids[i] = 1;
+  return true;
+}
+
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
                          uint32_t n, int32_t *id, char err[OSMOS_ERR])
 {
@@ -158,11 +167,19 @@ bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, cha
   return true;
 }
 
+static uint32_t g_plain_reads;
+
 bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR])
 {
   (void)tokens, (void)err;
-  assert(!(e->apart && seqs[0]->decoded_math)); /* reading on top of decoded_math when reads_apart is a determinism bug */
-  seqs[0]->pos += (int32_t)n;
+  assert(n > 0 && seqs != NULL);
+  for (uint32_t i = 0; i < n; i++)
+  {
+    assert(seqs[i] != NULL);
+    assert(!(e->apart && seqs[i]->decoded_math)); /* reading on top of decoded_math when reads_apart is a determinism bug */
+    seqs[i]->pos++;
+  }
+  g_plain_reads++;
   return true;
 }
 
@@ -195,6 +212,14 @@ bool oseq_seed(OsmosSeq *s, int32_t from, int32_t to, char err[OSMOS_ERR])
   return true;
 }
 
+bool oseq_seed_all(OsmosSeq *const *s, const int32_t *from, const int32_t *to, uint32_t n, char err[OSMOS_ERR])
+{
+  for (uint32_t i = 0; i < n; i++)
+    if (!oseq_seed(s[i], from[i], to[i], err))
+      return false;
+  return true;
+}
+
 #include "../tools/serve/proto.c"
 #include "../tools/serve/conv.c"
 #include "../tools/serve/conv_read.c"
@@ -213,7 +238,7 @@ int main(void)
   printf("[test_serve_conv] start\n");
   char err[OSMOS_ERR] = "";
   Osmos eng = {.apart = true, .block = 0};
-  SlotsOptions so = {NULL, 4, 1 << 20, 0, 16, 0, 42};
+  SlotsOptions so = {NULL, 4, 1 << 20, 0, 16, 0, 42, false};
   Slots *sl = slots_create(&so, err);
   assert(sl);
   Server sv = {.e = &eng, .slots = sl, .max_tokens = 64, .max_ctx = 4096};
@@ -411,7 +436,7 @@ int main(void)
   char sdir[] = "/tmp/osmos-test-conv-pin-XXXXXX";
   assert(mkdtemp(sdir));
   const uint64_t sb = oseq_state_bytes(c.s);
-  SlotsOptions dso = {sdir, 1, 0, (double)sb / (double)(1ull << 30), 16, 0, 77};
+  SlotsOptions dso = {sdir, 1, 0, (double)sb / (double)(1ull << 30), 16, 0, 77, false};
   Slots *dsl = slots_create(&dso, err);
   assert(dsl);
   Server dsv = {.e = &eng, .slots = dsl, .max_tokens = 64, .max_ctx = 4096};
@@ -503,6 +528,63 @@ int main(void)
     assert(conv_continue(&c, &sv, p13b, 30));
     assert(c.held.n == 25 && !strcmp(c.via, "rollback") && c.s->pos == 25);
     g_reach = 0;
+    eng.apart = true;
+  }
+
+  /* 14) 0.34.3: !osmos_reads_apart skips n-1 prompt split & mark, preserves assistant tokens in Slots,
+         and non-destructive slots_read_stream lets multiple conversations share one cached prefix slot */
+  {
+    eng.apart = false;
+    assert(conv_restart(&c, &sv));
+    int32_t p14[32];
+    for (int i = 0; i < 32; i++)
+      p14[i] = 11000 + i;
+    g_plain_reads = 0, g_marks = 0;
+    assert(conv_continue(&c, &sv, p14, 32));
+    assert(conv_read(&c, &sv, G(p14), 32, 32, 0, false, &row));
+    assert(g_plain_reads == 1 && g_marks == 0 && c.prompt.n == 0 && row == 31);
+    append_decoded(&c, 12000);
+    append_decoded(&c, 12001);
+    assert(c.held.n == 34);
+    conv_set_aside(&c, &sv);
+    /* assistant tokens preserved in Slots (not rolled back to prompt.n) */
+    int32_t p14_next[36];
+    memcpy(p14_next, p14, 32 * sizeof(int32_t));
+    p14_next[32] = 12000, p14_next[33] = 12001, p14_next[34] = 12002, p14_next[35] = 12003;
+    /* TWO independent conversations reuse the SAME slot non-destructively (slots_read_stream) */
+    Conv c2;
+    assert(conv_create(&c2, &sv));
+    assert(conv_restart(&c, &sv));
+    g_marks = 0;
+    assert(conv_continue(&c, &sv, p14_next, 36));
+    assert(c.held.n == 34 && !strcmp(c.via, "slot") && g_marks == 0);
+    assert(conv_continue(&c2, &sv, p14_next, 36));
+    assert(c2.held.n == 34 && !strcmp(c2.via, "slot") && g_marks == 0);
+    /* !apart conv_cancel_read keeps valid prompt prefix instead of restarting */
+    assert(conv_read(&c2, &sv, G(p14_next), 1, 36, 0, false, &row));
+    assert(c2.held.n == 35 && conv_cancel_read(&c2, &sv) && c2.held.n == 35);
+
+    /* 15) 0.34.3: conv_read_batch followed by a larger solo conv_read that reallocates cs[0]->read_seqs
+           must refill 0..ncap-1 (not leave stale NULL / other-lane seq pointers in 0..old_cap-1) */
+    {
+      int32_t ba[40], bb[40], big[400];
+      for (int i = 0; i < 40; i++)
+        ba[i] = 13000 + i, bb[i] = 14000 + i;
+      for (int i = 0; i < 400; i++)
+        big[i] = 15000 + i;
+      assert(conv_restart(&c, &sv) && conv_restart(&c2, &sv));
+      Conv *cs[2] = {&c, &c2};
+      Gen ga = {.ids = ba, .n = 40}, gb = {.ids = bb, .n = 40}, gbig = {.ids = big, .n = 400};
+      const Gen *gs[2] = {&ga, &gb};
+      const uint32_t ks[2] = {40, 40};
+      uint32_t rows[2] = {0, 0};
+      assert(conv_read_batch(cs, gs, ks, 2, &sv, rows, err));
+      assert(rows[0] == 39 && rows[1] == 79 && c.held.n == 40 && c2.held.n == 40);
+      assert(conv_restart(&c, &sv));
+      assert(conv_read(&c, &sv, &gbig, 400, 400, 0, false, &row));
+      assert(c.held.n == 400 && c.s->pos == 400 && row == 399);
+    }
+    conv_destroy(&c2);
     eng.apart = true;
   }
 

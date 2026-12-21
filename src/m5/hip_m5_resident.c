@@ -16,7 +16,7 @@ static bool is_routed_expert(const M5Forward *f, const GgufTensor *t)
 {
   const M5Weights *w = f->w;
   const M5Geometry *g = &w->geo;
-  for (int l = 0; l < g->n_layers; l++)
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
     if (g->ffn_kind[l] == M5_FFN_MOE && (t == w->layer[l].moe.exp_up || t == w->layer[l].moe.exp_down))
       return true;
   if (g->mtp_layers > 0 && (t == w->mtp.moe.exp_up || t == w->mtp.moe.exp_down))
@@ -37,22 +37,73 @@ static bool is_mtp_tensor(const M5Weights *w, const GgufTensor *t)
          t == m->moe.lat_up || t == m->moe.exp_up || t == m->moe.exp_down || t == m->moe.sh_up || t == m->moe.sh_down;
 }
 
+static bool tensor_in_dsa(const M5DsaTensors *d, const GgufTensor *t)
+{
+  return t == d->q || t == d->k || t == d->v || t == d->out || t == d->ix_q_norm_w || t == d->ix_q_norm_b ||
+         t == d->ix_q || t == d->ix_k || t == d->ix_k_norm_w || t == d->ix_k_norm_b || t == d->ix_w;
+}
+
+static bool tensor_in_moe_resident(const M5MoeTensors *m, const GgufTensor *t)
+{
+  return t == m->sc_norm || t == m->router || t == m->router_bias || t == m->lat_down || t == m->lat_norm ||
+         t == m->lat_up || t == m->sh_up || t == m->sh_down;
+}
+
+static bool tensor_in_layer_resident(const M5Weights *w, int l, const GgufTensor *t)
+{
+  const M5Geometry *g = &w->geo;
+  const M5Layer *L = &w->layer[l];
+  if (t == L->attn_norm || t == L->attn_res_read || t == L->attn_res_write || t == L->attn_res_ret)
+    return true;
+  if (g->is_gdp[l])
+  {
+    if (t == L->gdp_qkv || t == L->gdp_qkv_conv || t == L->gdp_o_gate || t == L->gdp_decay || t == L->gdp_beta ||
+        t == L->gdp_a_log || t == L->gdp_dt_bias || t == L->gdp_o_norm || t == L->gdp_out)
+      return true;
+  }
+  else if (tensor_in_dsa(&L->dsa, t))
+    return true;
+  if (g->ffn_kind[l] != M5_FFN_NONE &&
+      (t == L->ffn_norm || t == L->ffn_res_read || t == L->ffn_res_write || t == L->ffn_res_ret))
+    return true;
+  if (g->ffn_kind[l] == M5_FFN_DENSE && (t == L->ffn_up || t == L->ffn_down))
+    return true;
+  if (g->ffn_kind[l] == M5_FFN_MOE && (t == L->sc_res_read || tensor_in_moe_resident(&L->moe, t)))
+    return true;
+  return false;
+}
+
+bool m5_stage_owns_tensor(const M5Forward *f, const GgufTensor *t)
+{
+  const M5Weights *w = f->w;
+  if (is_routed_expert(f, t))
+    return false;
+  if (f->is_primary && f->is_last)
+    return f->has_mtp || !is_mtp_tensor(w, t);
+  if (t == w->embed || t == w->output)
+    return f->is_primary;
+  if (t == w->output_norm || t == w->output_res_read)
+    return f->is_last;
+  if (is_mtp_tensor(w, t))
+    return f->is_primary && f->has_mtp;
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+    if (tensor_in_layer_resident(w, l, t))
+      return true;
+  return false;
+}
+
 static bool not_resident_model(const GgufTensor *t, void *arg)
 {
   const M5Forward *f = (const M5Forward *)arg;
-  if (is_routed_expert(f, t))
-    return true;
   if (f->w->overlay && gguf_tensor(f->w->overlay, t->name))
     return true; /* shadowed by overlay: never waste VRAM uploading replaced base weight */
-  if (!f->has_mtp && is_mtp_tensor(f->w, t))
-    return true;
-  return false;
+  return !m5_stage_owns_tensor(f, t);
 }
 
 static bool not_resident_ov(const GgufTensor *t, void *arg)
 {
   const M5Forward *f = (const M5Forward *)arg;
-  return !f->has_mtp && is_mtp_tensor(f->w, t);
+  return !m5_stage_owns_tensor(f, t);
 }
 
 static bool as_f32(M5Forward *f, const GgufTensor *t, const float **out, bool *needs_sync)
@@ -77,9 +128,10 @@ static bool convert_f32_params(M5Forward *f, char *err)
   const M5Weights *w = f->w;
   const M5Geometry *g = &w->geo;
   bool sync = false;
-  bool ok = as_f32(f, w->output_norm, &f->out_norm_f, &sync) &&
-            as_f32(f, w->output_res_read, &f->out_res_read_f, &sync);
-  for (int l = 0; ok && l < g->n_layers; l++)
+  bool ok = !f->is_last ||
+            (as_f32(f, w->output_norm, &f->out_norm_f, &sync) &&
+             as_f32(f, w->output_res_read, &f->out_res_read_f, &sync));
+  for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
   {
     const M5Layer *L = &w->layer[l];
     M5LayerF32 *F = &f->lf[l];
@@ -154,7 +206,7 @@ static bool build_joints(M5Forward *f, char *err)
       (w->overlay && !(f->in_joint_ov = calloc(w->overlay->n_tensors ? w->overlay->n_tensors : 1, 1))))
     return osmos_fail(err, "out of memory (joint table)");
   bool ok = true;
-  for (int l = 0; ok && l < g->n_layers; l++)
+  for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
   {
     const M5Layer *L = &w->layer[l];
     if (g->is_gdp[l])
@@ -196,7 +248,7 @@ static bool build_joints(M5Forward *f, char *err)
 /* Optional quantized shortlist draft-only lm_head (Q4_0: 113 MiB, 3.5x faster MTP head, 0-ULP lossless trunk verify) */
 static bool build_mtp_head(M5Forward *f, char *err)
 {
-  if (!f->has_mtp)
+  if (!f->is_primary || !f->has_mtp)
     return true;
   const M5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
@@ -284,7 +336,7 @@ static bool repack_w4a4_dense(M5Forward *f, char *err)
   if (!(f->w4_m = calloc(w->model->n_tensors ? w->model->n_tensors : 1, 1)) ||
       (w->overlay && !(f->w4_ov = calloc(w->overlay->n_tensors ? w->overlay->n_tensors : 1, 1))))
     return osmos_fail(err, "out of memory (m5 w4a4 table)");
-  for (int l = 0; l < g->n_layers; l++)
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
   {
     const M5Layer *L = &w->layer[l];
     /* Keep state-boundary projections (KV writers k/v, post-mixer gdp_out/dsa.out, and sparse indexer ix_q/ix_k)

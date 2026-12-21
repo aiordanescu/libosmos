@@ -160,7 +160,8 @@ static ssize_t read_bounded_line(StdinBuf *in, char **buf, size_t *cap, size_t l
   return (ssize_t)len;
 }
 
-static bool post_ev(Multi *m, LineKind kind, bool has_rid, long long rid, char *owned_line, size_t bytes)
+static bool post_ev_gen(Multi *m, LineKind kind, bool has_rid, long long rid, char *owned_line, const Gen *gen,
+                        size_t bytes)
 {
   StdinReader *r = &m->reader;
   if (kind != LINE_QUIT)
@@ -185,6 +186,8 @@ static bool post_ev(Multi *m, LineKind kind, bool has_rid, long long rid, char *
     return free(owned_line), free(ev), false;
   }
   ev->m = m, ev->kind = kind, ev->has_rid = has_rid, ev->rid = rid, ev->line = owned_line, ev->bytes = bytes;
+  if (gen)
+    ev->gen = *gen;
   pthread_mutex_lock(&r->mu);
   ev->next = r->head;
   if (r->head)
@@ -203,6 +206,11 @@ static bool post_ev(Multi *m, LineKind kind, bool has_rid, long long rid, char *
     return false;
   }
   return true;
+}
+
+static bool post_ev(Multi *m, LineKind kind, bool has_rid, long long rid, char *owned_line, size_t bytes)
+{
+  return post_ev_gen(m, kind, has_rid, rid, owned_line, NULL, bytes);
 }
 
 static void *reader_thread(void *arg)
@@ -253,6 +261,37 @@ static void *reader_thread(void *arg)
     {
       quit_sent = post_ev(m, LINE_QUIT, false, 0, NULL, 0);
       break;
+    }
+    if (!strncmp(buf, "GEN ", 4))
+    {
+      Gen g;
+      char why[256] = "";
+      if (!gen_parse(buf, &g, why, sizeof why))
+      {
+        char *msg = strdup(why);
+        if (!msg || !post_ev(m, LINE_ERR, g.has_rid, g.rid, msg, strlen(why) + 1))
+        {
+          if (!msg)
+          {
+            pthread_mutex_lock(&r->mu);
+            r->oom_error = true;
+            pthread_mutex_unlock(&r->mu);
+          }
+          break;
+        }
+      }
+      else
+      {
+        const size_t gbytes = (size_t)g.n * sizeof *g.ids + (size_t)g.n_img * sizeof *g.img + sizeof g;
+        if (!post_ev_gen(m, LINE_GEN, g.has_rid, g.rid, NULL, &g, gbytes))
+        {
+          gen_free(&g);
+          break;
+        }
+      }
+      if (cap > SERVE_OWN_THRESH)
+        free(buf), buf = NULL, cap = 0;
+      continue;
     }
     char *owned;
     if ((size_t)len >= SERVE_OWN_THRESH)
@@ -370,6 +409,8 @@ void stdin_reader_join_and_destroy(StdinReader *r)
   while (ev)
   {
     LineEv *nx = ev->next;
+    if (ev->kind == LINE_GEN)
+      gen_free(&ev->gen);
     free(ev->line), free(ev);
     ev = nx;
   }

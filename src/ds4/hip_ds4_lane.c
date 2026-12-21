@@ -20,15 +20,61 @@
    weights are written after the ready ones are launched, entries those kernels do not read */
 typedef struct LaneTabs
 {
-  const void *w[3][LANE_PAIRS]; /* an entry's gate, up, down */
-  int32_t cnt[LANE_PAIRS], xrow[LANE_PAIRS];
-  const void *gu_w[2][LANE_PAIRS]; /* monotonic sub-expert gate+up table (never overwritten mid-layer) */
-  int32_t gu_cnt[LANE_PAIRS], gu_xrow[LANE_PAIRS];
+  /* fixed once per layer before any kernel launch (contiguous for 1 H2D memcpy on discrete GPUs when nr == ne) */
   int32_t tok[LANE_PAIRS], pair[LANE_PAIRS]; /* a row's token, and its pair (the router's order) */
   int32_t order[LANE_PAIRS];                 /* each token's rows in ascending expert id */
   int32_t look_order[LANE_PAIRS];            /* deterministic pool-resident-only rows (cold -> picks zero row) */
   int32_t cpu_row[LANE_PAIRS];               /* the rows the CPU computes (the lane's CPU half) */
+  /* entries [0..nr) fixed on init; [nr..ne) mutated during cold NVMe waves */
+  const void *w[3][LANE_PAIRS]; /* an entry's gate, up, down */
+  int32_t cnt[LANE_PAIRS], xrow[LANE_PAIRS];
+  /* monotonic sub-expert gate+up table (only used when nr < ne) */
+  const void *gu_w[2][LANE_PAIRS];
+  int32_t gu_cnt[LANE_PAIRS], gu_xrow[LANE_PAIRS];
 } LaneTabs;
+
+static bool lane_h2d(void *dst, const void *src, size_t bytes)
+{
+  return !bytes || hipMemcpyAsync(dst, src, bytes, hipMemcpyHostToDevice, NULL) == hipSuccess;
+}
+
+static bool lane_sync_entries(const Forward *f, uint32_t a, uint32_t z)
+{
+  if (!ledger_is_discrete(f->ledger) || a >= z)
+    return true;
+  const LaneTabs *t = (const LaneTabs *)f->lane_up;
+  LaneTabs *d = (LaneTabs *)f->lane_dev;
+  const size_t n = (size_t)(z - a);
+  return lane_h2d(d->w[0] + a, t->w[0] + a, n * sizeof(void *)) &&
+         lane_h2d(d->w[1] + a, t->w[1] + a, n * sizeof(void *)) &&
+         lane_h2d(d->w[2] + a, t->w[2] + a, n * sizeof(void *)) &&
+         lane_h2d(d->cnt + a, t->cnt + a, n * sizeof(int32_t)) &&
+         lane_h2d(d->xrow + a, t->xrow + a, n * sizeof(int32_t));
+}
+
+static bool lane_sync_gu(const Forward *f, uint32_t a, uint32_t z)
+{
+  if (!ledger_is_discrete(f->ledger) || a >= z)
+    return true;
+  const LaneTabs *t = (const LaneTabs *)f->lane_up;
+  LaneTabs *d = (LaneTabs *)f->lane_dev;
+  const size_t n = (size_t)(z - a);
+  return lane_h2d(d->gu_w[0] + a, t->gu_w[0] + a, n * sizeof(void *)) &&
+         lane_h2d(d->gu_w[1] + a, t->gu_w[1] + a, n * sizeof(void *)) &&
+         lane_h2d(d->gu_cnt + a, t->gu_cnt + a, n * sizeof(int32_t)) &&
+         lane_h2d(d->gu_xrow + a, t->gu_xrow + a, n * sizeof(int32_t));
+}
+
+static bool lane_sync_init(const Forward *f, uint32_t nr, uint32_t ne)
+{
+  if (!ledger_is_discrete(f->ledger))
+    return true;
+  const LaneTabs *t = (const LaneTabs *)f->lane_up;
+  LaneTabs *d = (LaneTabs *)f->lane_dev;
+  if (nr == ne)
+    return lane_h2d(d, t, offsetof(LaneTabs, gu_w));
+  return lane_h2d(d, t, offsetof(LaneTabs, w)) && lane_sync_entries(f, 0, nr);
+}
 
 bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err)
 {
@@ -49,9 +95,13 @@ bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err)
     toks = 1;
   f->lane_pairs = (uint32_t)pairs, f->lane_rows = (uint32_t)rows;
   /* B3: lane_q/lane_qd store FF-wide hidden activations; skip int8 buffers when int8 cannot run */
-  const bool want_q8 = (!f->no_int8 || cpu_threads > 0) && D % LANE_Q8_VALUES == 0 && FF % LANE_Q8_VALUES == 0;
-  if (!fwd_mapped(&f->bufs, &f->lane_up, sizeof(LaneTabs)) ||
-      hipHostGetDevicePointer(&f->lane_dev, f->lane_up, 0) != hipSuccess ||
+  const bool want_q8 = (!f->no_int8 || cpu_threads > 0 || f->lane_threads > 0) && D % LANE_Q8_VALUES == 0 &&
+                       FF % LANE_Q8_VALUES == 0;
+  const bool discrete = ledger_is_discrete(f->ledger);
+  if ((discrete ? (!fwd_pinned(&f->bufs, &f->lane_up, sizeof(LaneTabs)) ||
+                   !fwd_alloc(&f->bufs, &f->lane_dev, sizeof(LaneTabs)))
+                : (!fwd_mapped(&f->bufs, &f->lane_up, sizeof(LaneTabs)) ||
+                   hipHostGetDevicePointer(&f->lane_dev, f->lane_up, 0) != hipSuccess)) ||
       !fwd_alloc(&f->bufs, &f->lane_x, rows * D * sizeof(float)) ||
       !fwd_alloc(&f->bufs, &f->lane_w, rows * sizeof(float)) ||
       (want_q8 && (!fwd_alloc(&f->bufs, &f->lane_q, rows * FF) ||
@@ -62,6 +112,28 @@ bool fwd_lane_make(Forward *f, int cpu_threads, const int *cpu_cores, char *err)
   if (cpu_threads && !fwd_cpu_create(f, cpu_threads, cpu_cores, err))
     return false;
   f->lane_threads = cpu_threads; /* (the order: ForwardOptions' lane, then forward_lane_mode) */
+  return true;
+}
+
+bool fwd_lane_make_stage(Forward *f, char *err)
+{
+  Forward *root = f->root;
+  if (!fwd_lane_make(f, 0, NULL, err))
+    return false;
+  f->lane = root->lane;
+  f->lane_threads = root->lane_threads;
+  if (root->cpu)
+  {
+    f->cpu = root->cpu;
+    memcpy(f->map, root->map, sizeof f->map);
+    memcpy(f->map_len, root->map_len, sizeof f->map_len);
+    f->cpu_xf = root->cpu_xf, f->cpu_rw = root->cpu_rw;
+    f->cpu_x = root->cpu_x, f->cpu_w = root->cpu_w;
+    f->cpu_y = root->cpu_y, f->cpu_seq = root->cpu_seq, f->on_cpu = root->on_cpu;
+    if (hipHostGetDevicePointer((void **)&f->cpu_y_dev, f->cpu_y, 0) != hipSuccess ||
+        hipHostGetDevicePointer((void **)&f->cpu_seq_dev, f->cpu_seq, 0) != hipSuccess)
+      return osmos_fail(err, "ds4: GPU %d failed mapping shared CPU lane buffers", f->device_id);
+  }
   return true;
 }
 
@@ -245,18 +317,18 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
       continue;
     }
     const uint32_t u = (uint32_t)l * E + (uint32_t)rows[r][0];
-    if ((on_cpu = f->cpu && f->on_cpu[u] == membrane_clock(f->mem)))
+    if ((on_cpu = f->cpu && f->mem && f->on_cpu[u] == membrane_clock(f->mem)))
     {
       const void *part[POOL_PARTS];
-      if (!fwd_cpu_parts(f, u, part))
+      if (!membrane_ready(f->mem, u, part) && !fwd_cpu_parts(f, u, part))
         return osmos_fail(err, "an expert's file not one the CPU lane mapped");
       f->cpu_e[nc++] = (CpuLaneExpert){part[0], part[1], part[2], r, 1};
       t->cpu_row[n_cpu++] = (int32_t)r;
       continue;
     }
-    /* in GPU memory now: its pointers; else still reading - waited for after the ready ones are launched */
+    /* in GPU memory now (Tier-0 VRAM or Tier-1 pinned RAM): its pointers; else still reading */
     const void *ex[POOL_PARTS] = {NULL, NULL, NULL};
-    const bool ready = membrane_ready(f->mem, u, ex);
+    const bool ready = fwd_vram_ready(f, u, ex) || (f->mem && membrane_ready(f->mem, u, ex));
     t->w[0][ne] = ex[0], t->w[1][ne] = ex[1], t->w[2][ne] = ex[2];
     unit_of[ne] = ready ? UINT32_MAX : u;
     t->cnt[ne] = 1, t->xrow[ne] = (int32_t)r, ne++;
@@ -296,9 +368,10 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
   /* the experts over int8 inputs (q8.h: the IQ types), else the F32 matvec; either way a token's rows its own. over
      int8, each token's input rounded once and read by token (no copy a pair); the weights gathered for the unfused
      activation alone. the F32 matvec reads its rows gathered */
-  bool ok = (q8 ? f->xf_q8 || q8_round(b->xf, n, D, D, f->lane_xq, f->lane_xqd, NULL)
+  bool ok = lane_sync_init(f, nr, ne) &&
+            (q8 ? f->xf_q8 || q8_round(b->xf, n, D, D, f->lane_xq, f->lane_xqd, NULL)
                 : ops_gather_rows(f->lane_x, b->xf, d->tok, picks, D, NULL)) &&
-       (fused || ops_gather_rows(f->lane_w, b->rw, d->pair, picks, 1, NULL));
+            (fused || ops_gather_rows(f->lane_w, b->rw, d->pair, picks, 1, NULL));
   ok = ok && entries(f, l, picks, 0, nr, q8); /* the ready ones, then the reading ones as their reads end */
   if (wave)
   {
@@ -355,7 +428,7 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
         for (uint32_t a = mid + 1; a < z; a++)
           for (uint32_t c = a; c > mid && t->cnt[c] < t->cnt[c - 1]; c--)
             swap_entry(t, unit_of, c, c - 1);
-        ok = entries_dn(f, l, k, mid) && entries(f, l, picks, mid, z, q8);
+        ok = lane_sync_entries(f, k, z) && entries_dn(f, l, k, mid) && entries(f, l, picks, mid, z, q8);
         k = z;
         continue;
       }
@@ -375,7 +448,7 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
         for (uint32_t a = gu0 + 1; a < gu_pos; a++)
           for (uint32_t c = a; c > gu0 && t->gu_cnt[c] < t->gu_cnt[c - 1]; c--)
             swap_gu(t, c, c - 1);
-        ok = entries_gu(f, l, picks, gu0, gu_pos);
+        ok = lane_sync_gu(f, gu0, gu_pos) && entries_gu(f, l, picks, gu0, gu_pos);
         continue;
       }
       /* a unit neither in memory nor reading (its read failed): refused with the cause before any blocking wait -
@@ -400,10 +473,11 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
         return false;
       t->w[0][k] = ex[0], t->w[1][k] = ex[1], t->w[2][k] = ex[2];
     }
-    ok = ok && entries(f, l, picks, nr, ne, q8);
+    ok = ok && lane_sync_entries(f, nr, ne) && entries(f, l, picks, nr, ne, q8);
   }
   /* the CPU's rows: the stream waits for their post, then takes them into ye beside the GPU's */
-  ok = ok && (!nc || (ops_wait(f->cpu_seq_dev, f->cpu_value, NULL) &&
+  const Forward *root = f->root ? f->root : f;
+  ok = ok && (!nc || (ops_wait(f->cpu_seq_dev, root->cpu_value, NULL) &&
                       ops_copy_rows(b->ye, f->cpu_y_dev, d->cpu_row, n_cpu, D, NULL)));
   ok = ok && ops_gather_sum_add(b->moe, b->ye, d->order, K, n, D, b->sye, NULL);
   return ok || osmos_fail(err, "a GPU call failed (the lane's experts)");
