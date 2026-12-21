@@ -84,21 +84,27 @@ class Source:
         return X.fetch(shard, a, b, self.tok, None)
 
 
-def tensor_bytes(src, k, ty, rows, cols):
+def fp8_values(src, k, rows, cols):
+    """an FP8 original's values, exactly: E4M3 codes times their 32 x 32 block's UE8M0 scale"""
     v = src.meta(k)
     raw = src.read(k)
-    if v["dtype"] == "BF16":
-        assert ty == BF16, k
-        return raw
     assert v["dtype"] == "F8_E4M3", (k, v["dtype"])
     sm = src.meta(k[: -len("weight")] + "scale")
     assert sm["dtype"] == "F8_E8M0" and sm["shape"] == [(rows + 31) // 32, (cols + 31) // 32], (k, sm)
     sc = np.frombuffer(src.read(k[: -len("weight")] + "scale"), np.uint8).reshape(sm["shape"]).astype(np.int32)
     w = E4[np.frombuffer(raw, np.uint8).reshape(rows, cols)] * np.ldexp(
         np.float32(1), np.repeat(np.repeat(sc - 127, 32, 0), 32, 1)[:rows, :cols])
+    return w.astype(np.float32)
+
+
+def tensor_bytes(src, k, ty, rows, cols):
+    if src.meta(k)["dtype"] == "BF16":
+        assert ty == BF16, k
+        return src.read(k)
+    w = fp8_values(src, k, rows, cols)
     if ty == Q8:
-        return quants.quantize(w.astype(np.float32), gguf.GGMLQuantizationType.Q8_0).tobytes()
-    u = w.astype(np.float32).view(np.uint32)
+        return quants.quantize(w, gguf.GGMLQuantizationType.Q8_0).tobytes()
+    u = w.view(np.uint32)
     assert np.all((u & 0xFFFF) == 0), f"{k}: a value BF16 does not hold exactly"
     return (u >> 16).astype(np.uint16).tobytes()
 
