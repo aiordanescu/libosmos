@@ -323,7 +323,7 @@ def parser():
     ap.add_argument("--trust-size", action="store_true",
                     help="take your large files by bytes alone (small ones are hashed still)")
     ap.add_argument("--abliterated", "--liberated", dest="abliterated", action="store_true",
-                    help="the pack's liberation / abliteration overlay (opt-in: DeepSeek & Qwen3.8 huihui-ai, Qwen4 FP8 kl2)")
+                    help="the pack's liberation / abliteration overlay (opt-in: osmos-evo-1214-s, with --q5k-dense's tensors in it; Qwen4 FP8 kl2)")
     ap.add_argument("--q5k-dense", dest="q5k_dense", action="store_true",
                     help="opt-in Q5_K dense overlay (DeepSeek-V4.1-Flash-1214: tiled Q5_KR attention, head, and L27-39 shared experts)")
     ap.add_argument("--q8-dense", dest="q8_dense", action="store_true",

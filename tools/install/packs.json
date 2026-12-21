@@ -115,6 +115,13 @@
       "bytes": 4253301856,
       "sha256": "1b73ab3525bfc3bb37e086de6ae155636bd2b43d5b810e38b9a0092c84bf04cb"
     },
+    "evo-1214-s-liberated": {
+      "repo": "aiordanescu/DeepSeek-V4.1-Flash-1214-osmos-evo-s-liberated-overlay",
+      "revision": "a8bb6d5b1a59ab212c822a4f11889fe5735ddfb2",
+      "path": "DeepSeek-V4.1-Flash-1214-dense-Q5_K-liberated-s2.0.gguf",
+      "bytes": 4849979392,
+      "sha256": "828c522487a0737ec3df44616722e8d579717b4250f7466d156da98f4531d07f"
+    },
     "ud-iq1_m-1214-1": {
       "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
       "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
@@ -928,7 +935,7 @@
         "drafter-1214-bin",
         "drafter-1214-json"
       ],
-      "overlay": null,
+      "overlay": "evo-1214-s-liberated",
       "dense_q5k": "evo-1214-dense-q5k",
       "npu": "npu-ds",
       "rig": {

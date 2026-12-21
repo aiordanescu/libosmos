@@ -9953,7 +9953,8 @@ its 105 s read, every time, for tokens the engine had read before.
 For `osmos-evo-1214-s`: AtomicChat's rank-one refusal-direction adapter for this checkpoint (MIT,
 `AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF` @`e16033bb`, `lora/`, SHA-256 `ad827480...`) as an overlay
 ("an overlay: abliteration without a second copy"): no engine change, the pack's shards untouched. Scale 2.0
-has run on a 128 GB Strix Halo (below); 1.0 is built and has not run on a GPU.
+has run on a 128 GB Strix Halo (below); 1.0 is built and has not run on a GPU. 2.0 is the pack's
+`overlay` (`--liberated`), pinned at `aiordanescu/DeepSeek-V4.1-Flash-1214-osmos-evo-s-liberated-overlay`.
 
 **what the adapter is, measured on deepseek-ai's weights.** 122 pairs; 82 are applied, as AtomicChat's own builds do: 40
 `attn_output_b`, 40 `ffn_down_shexp`, 2 `engram_kv` (the 40 routed-expert pairs are not). B is a unit vector u, the same one
