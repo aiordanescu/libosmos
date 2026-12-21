@@ -37,6 +37,8 @@ jobs:
         run: python3 tools/convert/test_dflash2_gguf.py
       - name: the lossless DeepSeek-1214 GGUF converter
         run: python3 tools/convert/test_ds4_lossless_gguf.py
+      - name: the DeepSeek-1214 liberated overlay's converter
+        run: python3 tools/convert/test_ds4_liberated_overlay.py
 
   sanitizers:
     runs-on: ubuntu-latest
