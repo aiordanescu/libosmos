@@ -9878,3 +9878,48 @@ Multi-pack serving snappiness, memory-management, and cleanup release targeting 
   - `agent_bench` (`4×8`, `ctx=64K`, `slots=off`): `mc5` wall `180.7 → 97.4 s` (`−46.1%`, TTFT p50 `6.02 → 0.70 s`, p95 `27.82 → 6.99 s`), `ink2` `359.9 → 194.0 s` (`−46.1%`, p50 `15.42 → 1.16 s`, p95 `42.44 → 14.53 s`), `mg` `700.2 → 286.1 s` (`−59.1%`, p50 `41.36 → 2.48 s`, p95 `108.45 → 35.95 s`), `m5 --int4` `230.1 → 132.5 s` (`−42.4%`, p50 `6.61 → 0.78 s`, p95 `37.11 → 12.00 s`); all 4 jumped to `28/28` in-place cache hits.
   - `slots` (`6×6`, `2 lanes`, `--slot-ram-gb 0.5`): `mc5` `20.5 → 19.0 s` (`−7.3%`, TTFT p95 `2.98 → 2.72 s`), `mg` `64.7 → 50.5 s` (`−21.9%`, TTFT p95 `11.55 → 10.08 s`, done p95 `14.97 → 13.19 s`).
   - `throughput_bench` (`S=8`, drafted, SSD slots): `mc5` wall `94.7 → 84.1 s` (`−11.2%`), decode alone `181.9 → 207.9 tok/s` (`+14.3%`), prompts `1,669 → 3,139 tok/s` (`+88.1%`), in-place TTFT `7.56 → 0.97 s`; `mg` wall `277.4 → 242.8 s` (`−12.5%`), decode alone `119.2 → 156.2 tok/s` (`+31.1%`), in-place TTFT `20.52 → 6.04 s`, SSD TTFT `45.45 → 27.50 s`.
+
+### DeepSeek-1214 liberated: a published adapter on the original weights, as one overlay (2026-12-21)
+
+For `osmos-evo-1214-s`: AtomicChat's rank-one refusal-direction adapter for this checkpoint (MIT,
+`AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF` @`e16033bb`, `lora/`, SHA-256 `ad827480...`) as an overlay
+("an overlay: abliteration without a second copy"): no engine change, the pack's shards untouched. Built and loaded; **not
+yet run on a GPU**: no KL, refusal, correctness or speed number is here.
+
+**what the adapter is, measured on deepseek-ai's weights.** 122 pairs; 82 are applied, as AtomicChat's own builds do: 40
+`attn_output_b`, 40 `ffn_down_shexp`, 2 `engram_kv` (the 40 routed-expert pairs are not). B is a unit vector u, the same one
+in all 80 attention and shared-expert pairs. A is `-u'W`: cosine 0.999980 to 0.999990, norm ratio 1.0003 to 1.0008 over the
+82. So `W + S * (B outer A)` leaves `1 - S` of the weights' own component along u: gone at 1.0, its sign flipped at 2.0
+(AtomicChat's published strength).
+
+**the decision (`tools/convert/ds4_liberated_overlay.py`).**
+- **from the originals, rounded once.** deepseek-ai's FP8 decoded exactly (`ds4_ref_dense.py`), edited in float32, rounded by
+  ggml's reference quantizer (`ggml_quant.py`, moved out of `m5_gguf.py` and taking any type). AtomicChat edits a Q5_K copy
+  and rounds again; one Q5_K rounding (3.6% of `|W|`) is already larger than the edit (2.4 to 3.7% at 2.0).
+- **every tensor in the type the stock setup runs**: Q5_K for the 53 the `--q5k-dense` overlay has (all `attn_output_b`, blocks
+  27-39's `ffn_down_shexp`), the pack's Q8_0 for the other 27 `ffn_down_shexp` and Q6_K for `engram_kv`. The same bytes to
+  read and the same kernels as stock, so the speed should be stock's (to be measured).
+- **one file.** The engine takes one overlay, so this one carries the stock's other 187 tensors byte for byte: 269 tensors,
+  4,849,979,392 bytes (stock: 240, 4.25 GB).
+- **fails closed.** The cosine above is a check: an adapter made from other weights is refused, as are a missing pair or
+  original and a tensor the pack lacks. Every tensor is read back against its SHA-256; `<out>.json` records them.
+
+**measured on the built files** (re-read, float64 projections):
+
+| what is left of the component (1.0: untouched) | scale 1.0 | scale 2.0 |
+| :--- | :--- | :--- |
+| `attn_output_b`, Q5_K (40) | +0.007 to +0.029 | -0.996 to -0.983 |
+| `ffn_down_shexp`, Q5_K (13) | +0.009 to +0.025 | -0.996 to -0.985 |
+| `ffn_down_shexp`, Q8_0 (27) | -0.001 to +0.000 | -1.002 to -1.000 |
+| `engram_kv`, Q6_K (2) | +0.014 to +0.015 | -0.996 to -0.995 |
+
+**the rounding against the pack's and the stock overlay's** (originals unedited, relative error to them):
+- Q8_0: all 40 `ffn_down_shexp` byte-identical to the pack's. The decode and the recipe are the pack's.
+- Q5_K: not the stock overlay's recipe. None of its 53 tensors is byte-identical; ours are nearer the originals in all 53
+  (mean 3.64% against 3.92%). Nor are they the pack's Q6_K / Q8_0 rounded again (tried, 0 of 53). If the stock's were
+  calibrated on activations, that weighting is lost in the 53 edited tensors; the KL run will show it.
+- Q6_K: neither `engram_kv` is the pack's bytes; ours 1.74% against its 1.70%.
+
+**tried, does not prove what it seems to:** `osmos-api --check` accepts the overlays, and also a truncated one: it does not
+open the overlay. The load was checked with `tools/bench/kld.hip` in a container without a GPU: both files pass
+`weights_create_with` as the stock overlay does and stop at the first GPU allocation; a wrong name and wrong dims are refused.
