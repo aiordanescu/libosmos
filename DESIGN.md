@@ -9952,8 +9952,8 @@ its 105 s read, every time, for tokens the engine had read before.
 
 For `osmos-evo-1214-s`: AtomicChat's rank-one refusal-direction adapter for this checkpoint (MIT,
 `AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF` @`e16033bb`, `lora/`, SHA-256 `ad827480...`) as an overlay
-("an overlay: abliteration without a second copy"): no engine change, the pack's shards untouched. Built and loaded; **not
-yet run on a GPU**: no KL, refusal, correctness or speed number is here.
+("an overlay: abliteration without a second copy"): no engine change, the pack's shards untouched. Scale 2.0
+has run on a 128 GB Strix Halo (below); 1.0 is built and has not run on a GPU.
 
 **what the adapter is, measured on deepseek-ai's weights.** 122 pairs; 82 are applied, as AtomicChat's own builds do: 40
 `attn_output_b`, 40 `ffn_down_shexp`, 2 `engram_kv` (the 40 routed-expert pairs are not). B is a unit vector u, the same one
@@ -9967,7 +9967,7 @@ in all 80 attention and shared-expert pairs. A is `-u'W`: cosine 0.999980 to 0.9
   and rounds again; one Q5_K rounding (3.6% of `|W|`) is already larger than the edit (2.4 to 3.7% at 2.0).
 - **every tensor in the type the stock setup runs**: Q5_K for the 53 the `--q5k-dense` overlay has (all `attn_output_b`, blocks
   27-39's `ffn_down_shexp`), the pack's Q8_0 for the other 27 `ffn_down_shexp` and Q6_K for `engram_kv`. The same bytes to
-  read and the same kernels as stock, so the speed should be stock's (to be measured).
+  read and the same kernels as stock, so the speed should be close to stock's (measured below).
 - **one file.** The engine takes one overlay, so this one carries the stock's other 187 tensors byte for byte: 269 tensors,
   4,849,979,392 bytes (stock: 240, 4.25 GB).
 - **fails closed.** The cosine above is a check: an adapter made from other weights is refused, as are a missing pair or
@@ -9986,8 +9986,18 @@ in all 80 attention and shared-expert pairs. A is `-u'W`: cosine 0.999980 to 0.9
 - Q8_0: all 40 `ffn_down_shexp` byte-identical to the pack's. The decode and the recipe are the pack's.
 - Q5_K: not the stock overlay's recipe. None of its 53 tensors is byte-identical; ours are nearer the originals in all 53
   (mean 3.64% against 3.92%). Nor are they the pack's Q6_K / Q8_0 rounded again (tried, 0 of 53). If the stock's were
-  calibrated on activations, that weighting is lost in the 53 edited tensors; the KL run will show it.
+  calibrated on activations, that weighting is lost in the 53 edited tensors. The KL below holds it together
+  with the edit; the two were not measured apart.
 - Q6_K: neither `engram_kv` is the pack's bytes; ours 1.74% against its 1.70%.
+
+**measured at 2.0** (Strix Halo 128 GB, v0.35.1, budget 90 GiB):
+- `kld.hip` against the pack with its stock `--q5k-dense` overlay, one window of 4,096 WikiText tokens, 512 a step, no INT4 on
+  either side: KL mean 0.0301, median 0.0010, p99 0.407, top-1 95.51%, perplexity 1.8804 -> 1.8867.
+- served with DSpark and `--int4-dense`, greedy: 1 of 10 JailbreakBench prompts refused (the first of each category, judged by the
+  opening words of 64 tokens), five of five short correctness checks, a Russian question answered in Russian, no repetition in
+  a 640-token answer. With thinking on: 0 of 3 refused at low effort, the short checks and the Russian answer right again.
+- decode, medians of three: code 32.53 tok/s, prose 22.12. The stock overlay on v0.34.0 with the same settings: 33.94 and 22.51.
+  The release changed too, so the difference is not the edit's alone.
 
 **tried, does not prove what it seems to:** `osmos-api --check` accepts the overlays, and also a truncated one: it does not
 open the overlay. The load was checked with `tools/bench/kld.hip` in a container without a GPU: both files pass
