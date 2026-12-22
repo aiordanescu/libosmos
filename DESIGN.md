@@ -9890,8 +9890,16 @@ first 40,960 tokens of a compacted chat took 51 s of its 105 s read, every time,
 - **Decision.** When no kept conversation continues into the prompt past what is reused, `conv_continue` finds where the
   prompt leaves the one it shares most with (`slots_shared`, or the conversation the lane held), and the read stops there
   once and sets that state aside as a conversation of its own (`conv_keep_start`). The next prompt that starts this way
-  takes it back like any other. Nothing is configured or guessed: a start is kept only after two prompts were seen to
-  share it, and only when it is at least `--slot-min` tokens past what was reused.
+  takes it back like any other. `admit` asks the other lanes too (`conv_share_with`: what they hold, or the prompt they
+  are reading), so chats that arrive together keep the start they share; the first lane to reach it keeps it, the rest
+  read on. A start is kept only after two prompts were seen to share it, and only when it is at least `--slot-min` tokens
+  past what was reused.
+- **No flag of its own.** `--no-slots` turns it off with the rest, `--slot-min` is the shortest start worth keeping, and
+  the slot caps count a start like any entry. An answer does not depend on it.
+- **Prior art.** Marconi (arXiv 2411.19379) checkpoints a hybrid model's SSM state where a new prompt branches off an
+  earlier one; SGLang publishes a Mamba state at the same branching point (`branching_checkpoint_depth`); vLLM does at
+  "the shared-prefix junction" under `--enable-mamba-shared-prefix-checkpoint`. The families that read apart have the
+  same limit those models do: a state continues only from where it was saved.
 - **Bits.** The stop is one more prompt mark: the pieces up to it are told it is the prompt's end (`oseq_prompt`), as they
   are for the last user turn's mark, so the state kept there is the state of a prompt that ends there, and an answer from
   it is the answer read from token 0. `conv_prompt_end` gives the nearest of the start, the mark and the prompt's end,
@@ -9901,5 +9909,7 @@ first 40,960 tokens of a compacted chat took 51 s of its 105 s read, every time,
 - **Not done.** Saving every N tokens would find the same place without a second prompt, at a state's bytes each time.
   Asking the client to mark its system prompt's end works only for clients that do.
 - **Tests.** `test_serve_conv` 16: the start read whole, kept once, taken back, with the read in one piece and split
-  before it, with the user mark past it and on it, reading apart and not. `slot_test.py` "shared" (GPU): the third
+  before it, with the user mark past it and on it, reading apart and not; a longer start past one taken back; two lanes
+  that share one keep it once and evict nothing for the second. `test_serve_safety`: two lanes admitted together, the
+  second never batched past its stop. `slot_test.py` "shared" (GPU): the third
   prompt's answer has the bits of the same prompt read from token 0, greedy and drafted.
