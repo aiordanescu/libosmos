@@ -945,6 +945,14 @@ int main(void)
     assert(conv_continue(&r, &v19, p, 99) && !strcmp(r.via, "slot") && conv_prompt(&r, &v19, 99, 0) && !r.held.n);
     assert(conv_continue(&r, &v19, p, 100) && !strcmp(r.via, "slot") && conv_prompt(&r, &v19, 100, 0));
     assert(r.held.n == 80 && r.s->prompt_end == 100);
+    /* opportunistic --slot-shared stop within the skip's reach dropped so the kept read point is not thrown away */
+    assert(conv_continue(&r, &v19, p, 120) && r.held.n == 80);
+    r.share = 95;
+    assert(conv_prompt(&r, &v19, 120, 0) && r.held.n == 80 && r.share == 0 && r.s->prompt_end == 120);
+    /* when mark is also within reach, dropping c->share still falls back to a full restart */
+    r.share = 90;
+    assert(conv_prompt(&r, &v19, 120, 95) && r.held.n == 0 && r.share == 0 && r.s->prompt_end == 95 &&
+           !strcmp(r.via, "none"));
 
     /* (e) */
     assert(conv_restart(&r, &v19) && !r.read.n && conv_prompt(&r, &v19, 120, 0));
