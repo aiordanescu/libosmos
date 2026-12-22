@@ -1842,7 +1842,7 @@ class Recur(Served, unittest.TestCase):
 class RecurMaxArgv(Served, unittest.TestCase):
     """every osmos.json flag set at once (keep + recur + slots + npu + toggles) fits within CONFIG_ARGS_MAX"""
     settings = {
-        "parallel": 4, "max_tokens": 2048, "engram": "/e", "picks": "/p", "drafter": "/d", "overlay": "/o", "lsa": "/l",
+        "parallel": 4, "max_tokens": 2048, "engram": "/e", "picks": "/p", "drafter": "/d", "overlay": "/o", "adapter": "/a", "lsa": "/l",
         "no_guess": True, "stream_ngram": True, "kv_q8": True, "int8": False, "keep": 271, "profile": True,
         "stats": True, "rope_stages": "0:1", "npu": "/n", "npu_share": 0.15, "fill_gib": 8, "kv_tokens": 4096,
         "slots": {"keep": False, "shared": True, "dir": "/s", "cap": 4, "gb": 16, "ram_gb": 8, "min": 1024, "days": 7},
@@ -1853,6 +1853,7 @@ class RecurMaxArgv(Served, unittest.TestCase):
         self.ready()
         argv = self.log()[0].split()
         self.assertIn("--keep", argv)
+        self.assertEqual(argv[argv.index("--adapter") + 1], "/a")
         self.assertIn("--recur", argv)
         self.assertIn("--recur-cd-ref", argv)
         self.assertIn("--recur-prompt-split", argv)

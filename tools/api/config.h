@@ -14,6 +14,7 @@ typedef struct Config
   char served_name[128]; /* GET /v1/models' id and the replies' model (served_name): "" osmos-<pack> */
   ApiIgnore ignore;      /* ignore_fields: unknown request fields dropped unread (api.h) */
   char model[PATH_MAX], engram[PATH_MAX], picks[PATH_MAX], drafter[PATH_MAX], overlay[PATH_MAX], lsa[PATH_MAX];
+  char adapter[PATH_MAX];
   double budget_gib, drafted_budget_gib; /* fixed budget, plain and drafting; 0: auto (drafted falls back to budget_gib) */
   bool fill_set;                         /* fill_gib given: osmos-serve's --fill; else 8 GiB */
   double fill_gib;

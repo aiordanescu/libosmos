@@ -9,7 +9,7 @@ Run 1.7B–768B models at 256K–1M context — including multiple concurrent co
 > [aiordanescu/libosmos](https://github.com/aiordanescu/libosmos) branch **`strix`** tracks upstream
 > [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) tag `v0.35.2` (`0268e33d`).
 > Our Strix Halo runs one model at a time on port 8081. Muse-Glimmer-1.5-30B uses W4A8,
-> DFlash-2 and vision. Qwen4-35B-A3B uses stock GSQ-RCO IQ3_XXS, inline MTP and vision.
+> DFlash-2, vision and the `--liberated` adapter. Qwen4-35B-A3B uses stock GSQ-RCO IQ3_XXS, inline MTP and vision.
 > Both use one lane and 1M context. DeepSeek-V4.1-Flash-1214 uses `osmos-evo-1214-s`,
 > DSpark, external MXFP8 Engram, the `--liberated` overlay and `--int4-dense` at 128K.
 > Each feature lands upstream through its own PR; every feature merged into `strix` updates this table in the same push.
@@ -17,6 +17,7 @@ Run 1.7B–768B models at 256K–1M context — including multiple concurrent co
 > | Feature | What it does | Measured (Strix Halo) | Upstream |
 > |---|---|---|---|
 > | `--liberated` for `osmos-evo-1214-s` | Uncensored DeepSeek-V4.1-Flash-1214 as a 4.85 GB overlay on the stock pack, from [AtomicChat's adapter](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF). [The file](https://huggingface.co/aiordanescu/DeepSeek-V4.1-Flash-1214-osmos-evo-s-liberated-overlay), its converter, and `kld` for packs with an external Engram | KL to stock 0.030, top-1 95.5%; 1 of 10 JailbreakBench prompts refused; code 32.5, prose 22.1 tok/s (stock on v0.34.0: 33.9, 22.5) | [#157](https://github.com/mrsirg97-rgb/libosmos/pull/157), open |
+> | `--liberated` for `muse-glimmer-1.5` | Uncensored Muse-Glimmer-1.5-30B from [AtomicChat's LoRA](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF): the installer turns it into a 27 KB adapter and `osmos-serve --adapter` applies it as the model runs, so Meta's INT4 weights stay byte for byte. Off by default | KL to stock 0.016, top-1 94.2%; 2 of 40 JailbreakBench prompts refused at low effort (stock: 18 of 20); decode 13.4 tok/s (stock 13.6) plain; chat with the drafter: code 37.6, prose 29.4 (stock 39.3, 26.8) | [#161](https://github.com/mrsirg97-rgb/libosmos/pull/161), open |
 >
 > Upstream now (were this fork's rows): the start two chats share kept as its own saved conversation (#159, #160;
 > opt-in there, `--slot-shared`, and on for our DeepSeek stack) in v0.35.2; Qwen4's DFlash2 drafter (#123) and a DFlash2 drafter beside a looped core
@@ -126,7 +127,7 @@ Installer flags:
 - `--dflash2`: use Qwen4's DFlash2 parallel block drafter instead of inline MTP (opt-in on all Qwen4 packs; composes with `--recur` and `--vision`).
 - `--vision`: add native GPU image input (`image_url` base64 PNG/JPEG) on Qwen4, Mistral 5 (Pixtral 30L), and Muse-Glimmer-1.5 (ViT-G/14) packs (validates `mmproj` at startup; loads projector weights lazily on the first valid image).
 - `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: wire a recurrent-depth adapter (`titus`, `loop4hc`, `xupremix`, `alesha`; DeepSeek's R5-A checkpoints `r5a-000250`, `r5a-000300`, `v41-000060`).
-- `--liberated` / `--abliterated`: apply a weight overlay without modifying base shards (`qwen4-35b-a3b-fp8`'s `kl2` overlay; `osmos-evo-1214-s`'s 4.85 GB overlay from [AtomicChat's adapter](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF), which already includes `--q5k-dense`).
+- `--liberated` / `--abliterated`: apply a weight overlay without modifying base shards (`qwen4-35b-a3b-fp8`'s `kl2` overlay; `osmos-evo-1214-s`'s 4.85 GB overlay from [AtomicChat's adapter](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF), which already includes `--q5k-dense`). On `muse-glimmer-1.5` it is a 27 KB adapter made from [AtomicChat's LoRA](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF) and applied as the model runs (`osmos-serve --adapter`): Meta's INT4 weights untouched, KL to stock 0.016, ~1.5% slower.
 - `--npu`: enable XDNA 2 NPU prompt assist (`osmos-evo-1214[-s]`, `ud-*-1214`, `osmos1.7b-q8`); needs `amdxdna` + `libxrt-dev`.
 - `--have <dir>`: reuse already-downloaded GGUFs (matched by SHA-256).
 - `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) (`--upgrade`, `--rollback`, `--versions`, `--prune`).

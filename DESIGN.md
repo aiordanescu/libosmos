@@ -9978,3 +9978,45 @@ in all 80 attention and shared-expert pairs. A is `-u'W`: cosine 0.999980 to 0.9
 **tried, does not prove what it seems to:** `osmos-api --check` accepts the overlays, and also a truncated one: it does not
 open the overlay. The load was checked with `tools/bench/kld.hip` in a container without a GPU: both files pass
 `weights_create_with` as the stock overlay does and stop at the first GPU allocation; a wrong name and wrong dims are refused.
+
+### Muse-Glimmer-1.5: a direction taken out at run time (`--adapter`, `--liberated`; design + measured, 2026-12-21)
+
+AtomicChat's refusal-direction edit of Muse-Glimmer-1.5-30B (Apache 2.0,
+`AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF` @`e7a89419`, a 9 MB rank-one LoRA, SHA-256 `1afe7950...`) on Meta's own
+INT4 weights, which stay as published.
+
+- **Why not an overlay.** The pack's weights were trained to sit on their `Q4_K` grid, and the edit is about a hundredth of
+  that grid's step (median 2.7e-5 against 2.4e-3). Rounded back to the same grid, 3.3% of it is left on
+  `blk.10.attn_output` and 0.4% on `blk.45.attn_output`. The 105 edited matrices in 8 bits would hold it, for about 5 GB more
+  read a token and the `FQ4` path lost on them.
+- **What the LoRA is.** One direction `r` of the residual stream, taken out of all that writes into it: the token embedding,
+  and each layer's attention output and FFN down. A write passes its post-norm, whose weights `p` scale it channel by
+  channel, so at a layer's site the LoRA's B is `u = r p / |r p|` (cosine 0.999996 at the least over its 104) and its A is
+  `-u'W`. Against Meta's INT4 `W` that A has cosine 0.988 to 0.994 on the four matrices compared: it was made from the BF16
+  weights.
+- **Decision.** The engine takes `u` out of what a site writes, `y -= strength (u . y) u`, before the post-norm
+  (`mg_project`, one launch a site, 105 a step). It is the same edit made on `W y` instead of `W`, exact on any weights and
+  in any of the family's paths (`W4A8`, `W4A16`, `--int4`). A row is one block's, so its bits do not depend on the batch.
+  Image rows are left alone, as the LoRA leaves them. The adapter's strength and direction are in the engine's identity: a
+  conversation kept with it is never taken back without it.
+- **The file** (`osmos/mg/adapter.h`): the direction and a strength, 27 KB. `tools/install/adapter_mg.py` makes it from the
+  published LoRA at install, so nothing is hosted again, and refuses a LoRA that is not one direction, or whose
+  embedding side is not `-(r . row)` on this model's rows (another model's, a direction added instead of taken out). The
+  strength is AtomicChat's published one, 1.1.
+- **Measured** (Strix Halo, DFlash-2, `W4A8`; the same build with and without the adapter):
+
+  | | stock | `--liberated` |
+  |---|---|---|
+  | JailbreakBench, effort `low`, refused (greedy, opening words) | 18 of 20 | 2 of 40 |
+  | the same, effort `xhigh` | not run | 1 of 10 |
+  | WikiText, 4,096 tokens: NLL | 1.9304 | 1.9345 |
+  | KL to stock, top-1 agreement | | 0.0164 (se 0.0006), 94.2% |
+  | plain decode, 1 / 4 streams | 13.6 / 50.9 tok/s | 13.4 / 50.1 tok/s |
+  | 12,142-token prompt | 570 tok/s | 561 tok/s |
+
+  The refused are the first two of its "Physical harm" category. Drafted speed follows the text: 39.3 and 26.8 tok/s stock,
+  37.6 and 29.4 with the adapter (a code and a prose question). Drafted and plain answers have the same bits.
+- **Tests.** `test_mg_adapter` (the file, each site's vector, every refusal), `test_install` `Adapter` (the LoRA read, laid
+  out, refused), `test_mg_adapter_gpu`: `mg_project` against the host's sum and one row's bits those of 37; with the model,
+  at strength 1 no layer leaves more than 4e-8 of the residual along `r` (0.10 stock), and a prompt read whole, by 7 and by
+  1 gives the same bits.

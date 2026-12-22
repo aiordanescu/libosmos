@@ -112,6 +112,10 @@ bool mg_qk_rope_kv_runs(const MgKvRun *runs, uint32_t n_runs, uint32_t heads, ui
 /* Output scale + tanh softcap in one launch: x[i] = cap > 0 ? cap * tanhf((x[i] * scale) / cap) : x[i] * scale */
 bool mg_scale_softcap(float *x, uint64_t n, float scale, float cap, void *stream);
 
+/* y [n, cols] -= strength (u . y) u for each row, u [cols] of unit length (osmos/mg/adapter.h): a row's bits the same
+   whatever n. cols a multiple of 256 up to OPS_RMS_ADD_MAX_DIM. */
+bool mg_project(float *y, const float *u, float strength, uint32_t n, uint32_t cols, void *stream);
+
 #ifdef __cplusplus
 }
 #endif

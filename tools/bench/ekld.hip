@@ -8,7 +8,8 @@
 //   DUMP=path      a record a row (kld's: kl F32 - 0 without REF, nll F32 the next token's, top I32 the run's argmax,
 //                  ref_top I32 the reference's or -1): tools/bench/kld_compare.py's, a mask applied there
 // prints the mean NLL of each next token (and with REF the KL's mean, its standard error, median and 99th
-// percentile). environment: BUDGET_GIB (a streaming family's expert budget, default 60).
+// percentile). environment: BUDGET_GIB (a streaming family's expert budget, default 60), ADAPTER (osmos-serve's
+// --adapter).
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -40,14 +41,15 @@ int main(int argc, char** argv) {
   const uint32_t S = (uint32_t) std::atoi(argv[3]), N = (uint32_t) std::atoi(argv[4]);
   CHECK(S > 0 && N > 1 && ids.size() >= N);
   char err[OSMOS_ERR] = "";
-  const OsmosFiles files = {argv[1], nullptr, nullptr, nullptr};
+  const OsmosFiles files = {argv[1], nullptr, nullptr, nullptr, std::getenv("ADAPTER")};
   OsmosModel* m = osmos_open(&files, err);
   if (!m) return std::fprintf(stderr, "ekld: %s\n", err), 1;
   const OsmosFacts facts = osmos_facts(m);
   OsmosOptions o = {};
   o.max_ctx = N + 64;
   o.max_tokens = S;
-  o.budget = (uint64_t) (std::getenv("BUDGET_GIB") ? std::atof(std::getenv("BUDGET_GIB")) : 60.0) * (1ull << 30);
+  if (facts.streams)  // (a family resident whole takes no budget)
+    o.budget = (uint64_t) (std::getenv("BUDGET_GIB") ? std::atof(std::getenv("BUDGET_GIB")) : 60.0) * (1ull << 30);
   Osmos* e = osmos_create(m, &o, err);
   if (!e) return std::fprintf(stderr, "ekld: %s\n", err), 1;
   OsmosSeq* s = oseq_create(e, err);
