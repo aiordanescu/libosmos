@@ -82,6 +82,8 @@ Here are the main packs, roughly smallest to largest (all of them support `--ser
 
 Run `python3 tools/install/osmos_install.py --list` for the full catalog (including `nemochonk-flash` 422B, `osmos-evo-inkling` 158 GB, `--dflash2`, `--recur`, and `--npu`). For a 100% lossless 502 GB DeepSeek-V4.1-1214 pack from upstream safetensors, see `tools/convert/ds4_lossless_gguf.py`.
 
+Nemotron-Labs-Cascade-3-30B-A3B (Mamba-2, attention and MoE; 18.9 GB) runs on Strix Halo from its own engine process, experimental and not an installer pack: [tools/cascade3](tools/cascade3/README.md).
+
 ### 3. Connect your client
 
 That's it, you have a local model running. Point any OpenAI-compatible app at it (OpenCode, Cline, Roo Code, Aider, Continue, Open WebUI, [rig](https://github.com/mrsirg97-rgb/rig), or any OpenAI SDK):
