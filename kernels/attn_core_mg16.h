@@ -755,12 +755,16 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
     const uint32_t boff = vb * QTYPE_Q4_1_BYTES;
     const uint8_t* src_h = is_k ? kc_h : vc_h;
     const uint64_t r_row_off = (uint64_t) r_idx * row + boff;
+    auto ring_step = [&](uint32_t r) -> uint32_t {
+      r += kStep;
+      return r >= ring_slots ? (r - ring_slots) : r;
+    };
 
     struct RawQ41 { uint32_t dm, q0, q1; };
-    auto fetch_q41 = [&](uint32_t kb, uint64_t g_off, bool whole) -> RawQ41 {
+    auto fetch_q41 = [&](uint32_t kb, uint64_t g_off, uint32_t r_ring, bool whole) -> RawQ41 {
       const uint32_t pk = kb + r_idx;
       if (whole || (pk >= k_lo_blk && pk < k_hi_blk)) {
-        const uint8_t* ptr = src_h + (SWA ? phys_row(pk, ring_slots, nullptr, 0u) * row + boff : g_off + r_row_off);
+        const uint8_t* ptr = src_h + (SWA ? ((uint64_t) r_ring * row + boff) : (g_off + r_row_off));
         return {*(const uint32_t*) ptr, *(const uint32_t*) (ptr + q_off), *(const uint32_t*) (ptr + q_off + 4u)};
       }
       return {0u, 0u, 0u};
@@ -799,7 +803,8 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
     };
 
     if (all_whole) {
-      RawQ41 raw = fetch_q41(k0, cur_off, true);
+      uint32_t r_ring = SWA ? ((k0 + r_idx) % ring_slots) : 0u;
+      RawQ41 raw = fetch_q41(k0, cur_off, r_ring, true);
       store_q41(raw, 0u);
       __syncthreads();
       uint32_t buf = 0u;
@@ -810,7 +815,10 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
                 : (kb_next < k_end ? ((gr.pages && (kb_next & page_mask) == 0u) ? global_off(kb_next)
                                                                                  : cur_off + step_bytes)
                                    : 0ull);
-        if (kb_next < k_end) raw = fetch_q41(kb_next, next_off, true);
+        if (kb_next < k_end) {
+          if constexpr (SWA) r_ring = ring_step(r_ring);
+          raw = fetch_q41(kb_next, next_off, r_ring, true);
+        }
         if (wave < gr.nt) {
           f8 s0 = {};
 #pragma unroll
@@ -827,7 +835,8 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
         cur_off = next_off;
       }
     } else {
-      RawQ41 raw = fetch_q41(kb_start, cur_off, false);
+      uint32_t r_ring = SWA ? ((kb_start + r_idx) % ring_slots) : 0u;
+      RawQ41 raw = fetch_q41(kb_start, cur_off, r_ring, false);
       store_q41(raw, 0u);
       __syncthreads();
       uint32_t buf = 0u;
@@ -838,7 +847,10 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
                 : (kb_next < k_hi_blk ? ((gr.pages && (kb_next & page_mask) == 0u) ? global_off(kb_next)
                                                                                     : cur_off + step_bytes)
                                       : 0ull);
-        if (kb_next < k_hi_blk) raw = fetch_q41(kb_next, next_off, false);
+        if (kb_next < k_hi_blk) {
+          if constexpr (SWA) r_ring = ring_step(r_ring);
+          raw = fetch_q41(kb_next, next_off, r_ring, false);
+        }
         if (active) {
           const uint32_t lo_m = t_lo > kb ? (t_lo - kb < kStep ? t_lo - kb : kStep) : 0u;
           const uint32_t hi_m = t_hi > kb ? (t_hi - kb < kStep ? t_hi - kb : kStep) : 0u;
@@ -860,36 +872,41 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
       }
     }
   } else {
-    // Fmt::F16 double-buffered loader
+    // Fmt::F16 double-buffered loader with incremental SWA ring wrap (caller ensures !SWA || ring_slots >= kStep)
     const uint32_t kr = tid >> 4, kd = (tid & 15u) * 8u;
     const uint32_t lt = (NW == 16u) ? (tid - 256u) : tid;
     const uint32_t vr = lt & 15u, vd = (lt >> 4) * 8u;
-    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-    const uint64_t k_row_off = (uint64_t) kr * row + kd * 2u;
-    const uint64_t v_row_off = (uint64_t) vr * row + vd * 2u;
+    auto ring_step = [&](uint32_t r) -> uint32_t {
+      r += kStep;
+      return r >= ring_slots ? (r - ring_slots) : r;
+    };
 
     if constexpr (NW == 16u) {
       const bool is_k = (wave < 8u);
-      auto fetch_half = [&](uint32_t kb, uint64_t g_off, bool whole) -> uint4 {
-        if (is_k) {
-          const uint32_t pk = kb + kr;
-          if (whole || (pk >= k_lo_blk && pk < k_hi_blk))
-            return *(const uint4*) (kc_h + (SWA ? phys_row(pk, ring_slots, nullptr, 0u) * row + kd * 2u : g_off + k_row_off));
-        } else {
-          const uint32_t pv = kb + vr;
-          if (whole || (pv >= k_lo_blk && pv < k_hi_blk))
-            return *(const uint4*) (vc_h + (SWA ? phys_row(pv, ring_slots, nullptr, 0u) * row + vd * 2u : g_off + v_row_off));
+      const uint32_t my_r = is_k ? kr : vr;
+      const uint32_t my_d2 = (is_k ? kd : vd) * 2u;
+      const uint8_t* src_h = is_k ? kc_h : vc_h;
+      const uint64_t my_row_off = SWA ? 0ull : ((uint64_t) my_r * row + my_d2);
+      auto fetch_half = [&](uint32_t kb, uint64_t g_off, uint32_t r_ring, bool whole) -> uint4 {
+        const uint32_t pkv = kb + my_r;
+        if (whole || (pkv >= k_lo_blk && pkv < k_hi_blk)) {
+          if constexpr (SWA) {
+            return *(const uint4*) (src_h + (uint64_t) r_ring * row + my_d2);
+          } else {
+            return *(const uint4*) (src_h + g_off + my_row_off);
+          }
         }
-        return zero4;
+        return make_uint4(0u, 0u, 0u, 0u);
       };
       auto store_half = [&](uint4 kv_w, uint32_t buf) {
         if (is_k)
-          *(uint4*) (ks[buf] + kr * kRowLds + kd) = kv_w;
+          *(uint4*) (ks[buf] + (tid >> 4) * kRowLds + (tid & 15u) * 8u) = kv_w;
         else
-          store_vt8_conflict_free((uint32_t*) vt[buf], kv_w, vd, vr, hf);
+          store_vt8_conflict_free((uint32_t*) vt[buf], kv_w, ((tid - 256u) >> 4) * 8u, (tid - 256u) & 15u, hf);
       };
       if (all_whole) {
-        uint4 kv_w = fetch_half(k0, cur_off, true);
+        uint32_t r_ring = SWA ? ((k0 + my_r) % ring_slots) : 0u;
+        uint4 kv_w = fetch_half(k0, cur_off, r_ring, true);
         store_half(kv_w, 0u);
         __syncthreads();
         uint32_t buf = 0u;
@@ -900,7 +917,10 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
                   : (kb_next < k_end ? ((gr.pages && (kb_next & page_mask) == 0u) ? global_off(kb_next)
                                                                                    : cur_off + step_bytes)
                                      : 0ull);
-          if (kb_next < k_end) kv_w = fetch_half(kb_next, next_off, true);
+          if (kb_next < k_end) {
+            if constexpr (SWA) r_ring = ring_step(r_ring);
+            kv_w = fetch_half(kb_next, next_off, r_ring, true);
+          }
           if (wave < gr.nt) {
             f8 s0 = {};
 #pragma unroll
@@ -917,7 +937,8 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
           cur_off = next_off;
         }
       } else {
-        uint4 kv_w = fetch_half(kb_start, cur_off, false);
+        uint32_t r_ring = SWA ? ((kb_start + my_r) % ring_slots) : 0u;
+        uint4 kv_w = fetch_half(kb_start, cur_off, r_ring, false);
         store_half(kv_w, 0u);
         __syncthreads();
         uint32_t buf = 0u;
@@ -928,7 +949,10 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
                   : (kb_next < k_hi_blk ? ((gr.pages && (kb_next & page_mask) == 0u) ? global_off(kb_next)
                                                                                       : cur_off + step_bytes)
                                         : 0ull);
-          if (kb_next < k_hi_blk) kv_w = fetch_half(kb_next, next_off, false);
+          if (kb_next < k_hi_blk) {
+            if constexpr (SWA) r_ring = ring_step(r_ring);
+            kv_w = fetch_half(kb_next, next_off, r_ring, false);
+          }
           if (active) {
             const uint32_t lo_m = t_lo > kb ? (t_lo - kb < kStep ? t_lo - kb : kStep) : 0u;
             const uint32_t hi_m = t_hi > kb ? (t_hi - kb < kStep ? t_hi - kb : kStep) : 0u;
@@ -950,19 +974,23 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
         }
       }
     } else {
-      auto fetch_kv = [&](uint32_t kb, uint64_t g_off, bool whole, uint4& kw, uint4& vw) {
-        kw = zero4;
-        vw = zero4;
+      const uint64_t k_row_off = SWA ? 0ull : ((uint64_t) kr * row + kd * 2u);
+      const uint64_t v_row_off = SWA ? 0ull : ((uint64_t) vr * row + vd * 2u);
+      auto fetch_kv = [&](uint32_t kb, uint64_t g_off, uint32_t rk, uint32_t rv, bool whole, uint4& kw, uint4& vw) {
+        kw = make_uint4(0u, 0u, 0u, 0u);
+        vw = make_uint4(0u, 0u, 0u, 0u);
         const uint32_t pk = kb + kr;
         if (whole || (pk >= k_lo_blk && pk < k_hi_blk))
-          kw = *(const uint4*) (kc_h + (SWA ? phys_row(pk, ring_slots, nullptr, 0u) * row + kd * 2u : g_off + k_row_off));
+          kw = *(const uint4*) (kc_h + (SWA ? ((uint64_t) rk * row + kd * 2u) : (g_off + k_row_off)));
         const uint32_t pv = kb + vr;
         if (whole || (pv >= k_lo_blk && pv < k_hi_blk))
-          vw = *(const uint4*) (vc_h + (SWA ? phys_row(pv, ring_slots, nullptr, 0u) * row + vd * 2u : g_off + v_row_off));
+          vw = *(const uint4*) (vc_h + (SWA ? ((uint64_t) rv * row + vd * 2u) : (g_off + v_row_off)));
       };
       if (all_whole) {
+        uint32_t rk = SWA ? ((k0 + kr) % ring_slots) : 0u;
+        uint32_t rv = SWA ? ((k0 + vr) % ring_slots) : 0u;
         uint4 kw, vw;
-        fetch_kv(k0, cur_off, true, kw, vw);
+        fetch_kv(k0, cur_off, rk, rv, true, kw, vw);
         *(uint4*) (ks[0] + kr * kRowLds + kd) = kw;
         store_vt8_conflict_free((uint32_t*) vt[0], vw, vd, vr, hf);
         __syncthreads();
@@ -974,7 +1002,13 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
                   : (kb_next < k_end ? ((gr.pages && (kb_next & page_mask) == 0u) ? global_off(kb_next)
                                                                                    : cur_off + step_bytes)
                                      : 0ull);
-          if (kb_next < k_end) fetch_kv(kb_next, next_off, true, kw, vw);
+          if (kb_next < k_end) {
+            if constexpr (SWA) {
+              rk = ring_step(rk);
+              rv = ring_step(rv);
+            }
+            fetch_kv(kb_next, next_off, rk, rv, true, kw, vw);
+          }
           if (wave < gr.nt) {
             f8 s0 = {};
 #pragma unroll
@@ -992,8 +1026,10 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
           cur_off = next_off;
         }
       } else {
+        uint32_t rk = SWA ? ((kb_start + kr) % ring_slots) : 0u;
+        uint32_t rv = SWA ? ((kb_start + vr) % ring_slots) : 0u;
         uint4 kw, vw;
-        fetch_kv(kb_start, cur_off, false, kw, vw);
+        fetch_kv(kb_start, cur_off, rk, rv, false, kw, vw);
         *(uint4*) (ks[0] + kr * kRowLds + kd) = kw;
         store_vt8_conflict_free((uint32_t*) vt[0], vw, vd, vr, hf);
         __syncthreads();
@@ -1005,7 +1041,13 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
                   : (kb_next < k_hi_blk ? ((gr.pages && (kb_next & page_mask) == 0u) ? global_off(kb_next)
                                                                                       : cur_off + step_bytes)
                                         : 0ull);
-          if (kb_next < k_hi_blk) fetch_kv(kb_next, next_off, false, kw, vw);
+          if (kb_next < k_hi_blk) {
+            if constexpr (SWA) {
+              rk = ring_step(rk);
+              rv = ring_step(rv);
+            }
+            fetch_kv(kb_next, next_off, rk, rv, false, kw, vw);
+          }
           if (active) {
             const uint32_t lo_m = t_lo > kb ? (t_lo - kb < kStep ? t_lo - kb : kStep) : 0u;
             const uint32_t hi_m = t_hi > kb ? (t_hi - kb < kStep ? t_hi - kb : kStep) : 0u;
@@ -1142,8 +1184,9 @@ struct MgMergeBatch {
 };
 
 // Multi-dim LDS-cached split-K merge (4 CTAs of 128T per (kvh, tok) = 32 dims/CTA, 4 contiguous dims per 16-lane slot):
-// computes exp2f(m_c - mx) ONCE per chunk strip in LDS (32x fewer exp2f & ml reads) and accumulates in exact ascending
-// c = 0..nc-1 order -> 100% 0-ULP bit-exact with merge_wave16 (28 VGPRs, 0 spills, 16 waves/SIMD).
+// computes exp2f(m_c - mx) ONCE per chunk strip in LDS (32x fewer exp2f & ml reads), accumulates in exact ascending
+// c = 0..nc-1 order, and transposes through unioned LDS for coalesced float4 gate loads & out stores (0-ULP exact,
+// 0 spills).
 constexpr uint32_t kMergeSplitD = 4u;
 constexpr uint32_t kMergeThreads = 128u;
 template <uint32_t N>
@@ -1154,9 +1197,14 @@ __global__ __launch_bounds__(kMergeThreads) void fa_mg16_merge_kernel(MgMergeBat
   constexpr uint32_t kDimsCta = kHead / kMergeSplitD;    // 32
   constexpr uint32_t kDps = kDimsCta / kSlots;           // 4
   constexpr uint32_t kStrip = 64u;
-  __shared__ float sh_w[kStrip][16];
-  __shared__ float sh_lw[kStrip][16];
-  __shared__ float sh_mx[kSlots][16];
+  __shared__ alignas(16) union {
+    struct {
+      float w[kStrip][16];
+      float lw[kStrip][16];
+      float mx[kSlots][16];
+    } m;
+    float out[16][kDimsCta + 4u];  // 2304 B <= 8704 B: coalesced float4 gate load & out store transpose
+  } sh;
   __shared__ float sh_sum[16];
 
   const uint32_t kvh = blockIdx.x / kMergeSplitD, d_part = blockIdx.x % kMergeSplitD, ti = blockIdx.y;
@@ -1170,19 +1218,20 @@ __global__ __launch_bounds__(kMergeThreads) void fa_mg16_merge_kernel(MgMergeBat
 
   float mx_loc = -INFINITY;
   for (uint32_t c = slot; c < nc; c += kSlots) mx_loc = fmaxf(mx_loc, ml_g[(uint64_t) c * kTile + hrow].x);
-  sh_mx[slot][hrow] = mx_loc;
+  sh.m.mx[slot][hrow] = mx_loc;
   __syncthreads();
   if (slot == 0u) {
-    float mx = sh_mx[0][hrow];
+    float mx = sh.m.mx[0][hrow];
 #pragma unroll
-    for (uint32_t s = 1u; s < kSlots; s++) mx = fmaxf(mx, sh_mx[s][hrow]);
-    sh_mx[0][hrow] = mx;
+    for (uint32_t s = 1u; s < kSlots; s++) mx = fmaxf(mx, sh.m.mx[s][hrow]);
+    sh.m.mx[0][hrow] = mx;
     sh_sum[hrow] = 0.0f;
   }
   __syncthreads();
-  const float mx = sh_mx[0][hrow];
+  const float mx = sh.m.mx[0][hrow];
 
-  const uint32_t d_base = d_part * kDimsCta + slot * kDps;
+  const uint32_t d_start = d_part * kDimsCta;
+  const uint32_t d_base = d_start + slot * kDps;
   float acc[kDps] = {};
   const float* po_d = po_g + (uint64_t) d_base * kTile + hrow;
 
@@ -1191,17 +1240,17 @@ __global__ __launch_bounds__(kMergeThreads) void fa_mg16_merge_kernel(MgMergeBat
     for (uint32_t ci = slot; ci < cnt; ci += kSlots) {
       const float2 p = ml_g[(uint64_t) (c0 + ci) * kTile + hrow];
       const float w = (mx == -INFINITY || p.x == -INFINITY) ? 0.0f : osmos_exp2f(p.x - mx);
-      sh_w[ci][hrow] = w;
-      sh_lw[ci][hrow] = p.y * w;
+      sh.m.w[ci][hrow] = w;
+      sh.m.lw[ci][hrow] = p.y * w;
     }
     __syncthreads();
     if (slot == 0u) {
       float s = sh_sum[hrow];
-      for (uint32_t ci = 0; ci < cnt; ci++) s += sh_lw[ci][hrow];
+      for (uint32_t ci = 0; ci < cnt; ci++) s += sh.m.lw[ci][hrow];
       sh_sum[hrow] = s;
     }
     for (uint32_t ci = 0; ci < cnt; ci++) {
-      const float w = sh_w[ci][hrow];
+      const float w = sh.m.w[ci][hrow];
       const float* pc = po_d + (uint64_t) (c0 + ci) * po_step;
 #pragma unroll
       for (uint32_t k = 0; k < kDps; k++) acc[k] += pc[(uint64_t) k * kTile] * w;
@@ -1210,17 +1259,31 @@ __global__ __launch_bounds__(kMergeThreads) void fa_mg16_merge_kernel(MgMergeBat
   }
 
   const float sum = sh_sum[hrow];
-  const uint32_t oh = kvh * kTile + hrow;
-  const float g_head = gate_span != 1u ? sigmoid(it.gate[oh]) : 0.0f;
-  const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
+  const bool fast_v4 = (gate_span == 1u) && (it.out != nullptr) && (it.x16 == nullptr) &&
+                       (((uintptr_t) it.gate & 15u) == 0u) && (((uintptr_t) it.out & 15u) == 0u);
+  if (fast_v4) {
 #pragma unroll
-  for (uint32_t k = 0; k < kDps; k++) {
-    const uint32_t dim = d_base + k;
-    const uint32_t hi = oh * kHead + dim;
-    const float val = sum > 0.0f ? acc[k] / sum : 0.0f;
-    const float out_v = val * (gate_span == 1u ? sigmoid(it.gate[hi]) : g_head);
-    if (it.out) it.out[hi] = out_v;
-    if (it.x16) x16_side_rc(side, 0u, hi, out_v);
+    for (uint32_t k = 0; k < kDps; k++) sh.out[hrow][slot * kDps + k] = sum > 0.0f ? acc[k] / sum : 0.0f;
+    __syncthreads();
+    const uint32_t h = tid >> 3, d4 = tid & 7u;
+    const uint64_t base_off = (uint64_t) (kvh * kTile + h) * kHead + d_start + d4 * 4u;
+    const float4 gv = *(const float4*) (it.gate + base_off);
+    const float4 vv = *(const float4*) &sh.out[h][d4 * 4u];
+    *(float4*) (it.out + base_off) =
+        make_float4(vv.x * sigmoid(gv.x), vv.y * sigmoid(gv.y), vv.z * sigmoid(gv.z), vv.w * sigmoid(gv.w));
+  } else {
+    const uint32_t oh = kvh * kTile + hrow;
+    const float g_head = gate_span != 1u ? sigmoid(it.gate[oh]) : 0.0f;
+    const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
+#pragma unroll
+    for (uint32_t k = 0; k < kDps; k++) {
+      const uint32_t dim = d_base + k;
+      const uint32_t hi = oh * kHead + dim;
+      const float val = sum > 0.0f ? acc[k] / sum : 0.0f;
+      const float out_v = val * (gate_span == 1u ? sigmoid(it.gate[hi]) : g_head);
+      if (it.out) it.out[hi] = out_v;
+      if (it.x16) x16_side_rc(side, 0u, hi, out_v);
+    }
   }
 }
 
@@ -1293,7 +1356,7 @@ template <uint32_t NW, uint32_t N, Fmt FMT, bool SWA>
 inline bool launch_tasks_t(const MgTask* items, uint32_t n, uint32_t max_ch, uint32_t heads, uint32_t kv_heads,
                            uint32_t window, uint32_t ring_slots, uint32_t psh, uint32_t gate_span, float scale,
                            float* ml, float* po, hipStream_t stream) {
-  constexpr int kWpe = (NW == 16u && FMT == Fmt::F16) ? 8 : 0;
+  constexpr int kWpe = (NW == 16u) ? 8 : 0;
   MgTaskBatch<N> b{};
   for (uint32_t i = 0; i < n; i++) b.g[i] = items[i];
   fa_mg16_kernel<NW, N, FMT, SWA, kWpe><<<dim3(kv_heads, max_ch, n), NW * 32u, 0, stream>>>(
@@ -1905,8 +1968,9 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   const uint64_t qs = (uint64_t) d.heads * kHead, os = qs, gs = qs / span;
   const uint64_t cap_chunks = (scratch_avail / sizeof(float)) / ((uint64_t) d.heads * (kHead + 2));
 #if !defined(__CUDACC__)
-  // Keep working po partials inside Strix Halo's 32 MB MALL (~25.5 MB at 1536 slots for H=32) between fa and merge
-  constexpr uint64_t kMallFlushChunks = 1536ull;
+  // Keep working po partials inside Strix Halo's 32 MB MALL (~31.9 MB at 1920 slots for H=32): SWA stays at its
+  // 1152-slot (19.1 MB) scratch cap while Global @ 32K flushes 2 groups (240 CTAs = 6 exact waves on 20 WGPs).
+  constexpr uint64_t kMallFlushChunks = 1920ull;
   const uint64_t flush_cap = cap_chunks > kMallFlushChunks ? kMallFlushChunks : cap_chunks;
 #else
   const uint64_t flush_cap = cap_chunks;
@@ -2065,7 +2129,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
         return true;
       };
 
-      if (nt == 1u || need_chunks > cap_chunks) {
+      if (nt == 1u || need_chunks > cap_chunks || (swa && d.slots < kStep)) {
         for (uint32_t j = 0; j < nt; j++)
           if (!emit_one(j)) return false;
         continue;
@@ -2139,7 +2203,8 @@ inline bool run_ctrl(const AttnCoreDesc& d, const AttnMg16Ctrl& ctrl, float* scr
   const Fmt fmt = d.k_rows == ATTN_ROWS_F16 ? Fmt::F16 : Fmt::Q4_1;
   const bool swa = d.window != 0;
   if (swa) {
-    if (!ctrl.swa_k_slab || !ctrl.swa_v_slab || !ctrl.swa_layer_bytes) return false;
+    if (!ctrl.swa_k_slab || !ctrl.swa_v_slab || !ctrl.swa_layer_bytes || (ctrl.max_len > 1u && d.slots < kStep))
+      return false;
   } else if (!ctrl.global_kc || !ctrl.global_vc || (d.page_size && !ctrl.pages)) {
     return false;
   }
