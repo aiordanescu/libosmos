@@ -23,7 +23,57 @@
 #define M5_MTP_STEP 0.032f      /* MTP draft step cost / 1-token step, Q4_0 shortlist head, lossless */
 #define M5_MTP_STEP_Q8 0.045f   /* the same under the Q8_0 dense overlay (a faster 1-token step) */
 #define M5_MTP_STEP_INT4 0.049f /* the same under --int4 */
+/* measured marginal verify row cost / 1-token step on discrete Blackwell sm_120 (1x/2x RTX 5090, pos=2048, read=false):
+   1.8 TB/s GDDR7 makes 1-token steps much faster while multi-lane S>=4 active-expert fanout raises marginal row cost */
+#define M5_MTP_ROW_BF16_DEV {0.14f, 0.22f, 0.40f, 0.51f, 0.60f}
+#define M5_MTP_ROW_Q8_DEV {0.16f, 0.27f, 0.47f, 0.57f, 0.59f}
+#define M5_MTP_ROW_Q8_MGPU {0.15f, 0.23f, 0.44f, 0.44f, 0.58f} /* 2x5090 Q8: 2x GDDR7 cuts S=2,8 verify cost */
+#define M5_MTP_ROW_INT4_DEV {0.14f, 0.25f, 0.31f, 0.48f, 0.48f}
+#define M5_MTP_STEP_DEV 0.040f
+#define M5_MTP_STEP_Q8_DEV 0.048f
+#define M5_MTP_STEP_INT4_DEV 0.058f
+/* measured marginal verify row cost / 1-token step on discrete Blackwell 1x RTX 5090 + 24T CPU offload (pos=2048):
+   active only when >= 15% of routed experts reside in Tier-1 host RAM (avoids tightening near-resident 2x5090 runs);
+   quad-channel DDR5-6400 (~130 GB/s) CPU expert traffic scales sharply with active expert fanout at S>=4 lanes */
+#define M5_CPU_OFFLOAD_MIN_FRAC 0.15f
+#define M5_MTP_ROW_CPU_OFFLOAD {0.14f, 0.24f, 0.46f, 0.86f, 0.95f}
+#define M5_MTP_STEP_CPU_OFFLOAD 0.045f
 #define M5_MTP_GAMMA 1.3f       /* draft confidence calibration exponent */
+
+static inline void m5_mtp_depth_costs(uint32_t n_lanes, bool discrete, uint32_t n_gpus, bool is_int4, bool quant_dense,
+                                      bool cpu_offload, float *row_out, float *step_out)
+{
+  static const uint32_t lanes[] = M5_MTP_LANES;
+  static const float row_bf16[] = M5_MTP_ROW_BF16, row_q8[] = M5_MTP_ROW_Q8, row_int4[] = M5_MTP_ROW_INT4;
+  static const float row_bf16_dev[] = M5_MTP_ROW_BF16_DEV, row_q8_dev[] = M5_MTP_ROW_Q8_DEV,
+                     row_q8_mgpu[] = M5_MTP_ROW_Q8_MGPU, row_int4_dev[] = M5_MTP_ROW_INT4_DEV,
+                     row_cpu_dev[] = M5_MTP_ROW_CPU_OFFLOAD;
+  size_t bucket = 0;
+  while (bucket < sizeof lanes / sizeof *lanes && n_lanes > lanes[bucket])
+    bucket++;
+  if (discrete && cpu_offload)
+  {
+    if (row_out)
+      *row_out = row_cpu_dev[bucket];
+    if (step_out)
+      *step_out = M5_MTP_STEP_CPU_OFFLOAD;
+  }
+  else if (discrete)
+  {
+    const float *rq8 = n_gpus >= 2u ? row_q8_mgpu : row_q8_dev;
+    if (row_out)
+      *row_out = is_int4 ? row_int4_dev[bucket] : (quant_dense ? rq8[bucket] : row_bf16_dev[bucket]);
+    if (step_out)
+      *step_out = is_int4 ? M5_MTP_STEP_INT4_DEV : (quant_dense ? M5_MTP_STEP_Q8_DEV : M5_MTP_STEP_DEV);
+  }
+  else
+  {
+    if (row_out)
+      *row_out = is_int4 ? row_int4[bucket] : (quant_dense ? row_q8[bucket] : row_bf16[bucket]);
+    if (step_out)
+      *step_out = is_int4 ? M5_MTP_STEP_INT4 : (quant_dense ? M5_MTP_STEP_Q8 : M5_MTP_STEP);
+  }
+}
 
 typedef struct M5Forward M5Forward;
 typedef struct M5Seq M5Seq;

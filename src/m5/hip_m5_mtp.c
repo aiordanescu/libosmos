@@ -82,18 +82,13 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   const uint32_t dv = M5_MTP_VOCAB < V ? M5_MTP_VOCAB : V; /* Tekken v15 BPE-frequency shortlist (0-ULP lossless) */
   const uint32_t cap_d = max_depth < f->mtp_depth ? max_depth : f->mtp_depth;
-  /* deterministic lane-scaled verify & draft cost (measured gfx1151 curves: lossless BF16 vs Q8_0 vs --int4) */
+  /* deterministic lane-scaled verify & draft cost (APU gfx1151 vs discrete Blackwell sm_120 curves) */
   const bool quant_dense = f->w->output->type != QTYPE_BF16;
-  static const uint32_t lanes[] = M5_MTP_LANES;
-  static const float row_bf16[] = M5_MTP_ROW_BF16, row_q8[] = M5_MTP_ROW_Q8, row_int4[] = M5_MTP_ROW_INT4;
-  _Static_assert(sizeof row_bf16 / sizeof *row_bf16 == sizeof lanes / sizeof *lanes + 1, "a cost per lane bucket");
-  _Static_assert(sizeof row_q8 / sizeof *row_q8 == sizeof lanes / sizeof *lanes + 1, "a cost per lane bucket");
-  _Static_assert(sizeof row_int4 / sizeof *row_int4 == sizeof lanes / sizeof *lanes + 1, "a cost per lane bucket");
-  size_t bucket = 0;
-  while (bucket < sizeof lanes / sizeof *lanes && n_seqs > lanes[bucket])
-    bucket++;
-  const float row_cost = f->int4 ? row_int4[bucket] : (quant_dense ? row_q8[bucket] : row_bf16[bucket]);
-  const float step_cost = f->int4 ? M5_MTP_STEP_INT4 : (quant_dense ? M5_MTP_STEP_Q8 : M5_MTP_STEP);
+  const bool discrete = f->ledger && ledger_is_discrete(f->ledger);
+  float row_cost = 0.0f, step_cost = 0.0f;
+  const bool heavy_cpu = f->cpu != NULL && f->cpu_frac >= M5_CPU_OFFLOAD_MIN_FRAC;
+  m5_mtp_depth_costs(n_seqs, discrete, f->n_stages ? f->n_stages : 1u, f->int4, quant_dense, heavy_cpu, &row_cost,
+                     &step_cost);
   const DraftDepth depth_cfg = {row_cost, step_cost, M5_MTP_GAMMA};
   for (uint32_t i = 0; i < n_seqs; i++)
   {

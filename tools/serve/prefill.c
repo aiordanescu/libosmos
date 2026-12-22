@@ -187,6 +187,65 @@ void multi_prefill_piece(Multi *m)
       else if (!has_oldest)
         m->short_streak++;
     }
+    /* Phase 2: partial-chunk multi-lane prefill packing — when budget remains after packing all whole-finishing lanes,
+       piggyback partial chunks of queued multi-chunk READING lanes to amortize weight sweeps (always on streamed
+       models where every sweep pays full NVMe/RAM I/O; on resident models only when total_tok is in [64, 256] so tiny
+       turns <64 tok keep instant TTFT and already-saturated >=256 tok tails preserve SRPT sequential completion). */
+    if (total_tok < batch_budget && nb < OSMOS_MAX_RUNS &&
+        (!sv->whole || (total_tok >= 64u && total_tok <= 256u)))
+    {
+      while (total_tok < batch_budget && nb < OSMOS_MAX_RUNS)
+      {
+        const uint32_t rem_budget = batch_budget - total_tok;
+        int best_j = -1;
+        uint32_t best_rem = UINT32_MAX, best_k = 0, best_need = 0;
+        for (int j = 0; j < m->n; j++)
+        {
+          if (in_batch[j] || m->lane[j].st != READING)
+            continue;
+          if (!has_oldest && j != oldest && m->short_streak >= SERVE_SHORT_STREAK_MAX)
+            continue;
+          const Lane *cand = &m->lane[j];
+          const uint32_t held = cand->c->held.n, rem_j = cand->g.n - held;
+          if (!rem_j)
+            continue;
+          uint32_t k_part = multi_piece_len(m, cand, pt, reach, total_need + n_ans, rem_budget);
+          if (!k_part)
+            continue;
+          if (k_part >= rem_j && n_fin >= sv->round_tokens)
+          {
+            if (rem_j <= 1)
+              continue;
+            k_part = rem_j - 1;
+          }
+          const uint32_t stop = conv_prompt_end(cand->c, cand->g.n, cand->g.mark);
+          if (stop < cand->g.n && held + k_part >= stop)
+          {
+            if (stop <= held + 1)
+              continue;
+            k_part = stop - held - 1;
+          }
+          if (!k_part || (cand->g.n_img && conv_piece_has_images(&cand->g, held, k_part)))
+            continue;
+          const uint32_t add_need = m->kv_pages ? multi_piece_need_k(cand, k_part, pt) : 0;
+          if (m->kv_pages && total_need + add_need + n_ans > reach)
+            continue;
+          if (best_j < 0 || rem_j < best_rem || (rem_j == best_rem && cand->used < m->lane[best_j].used))
+            best_j = j, best_rem = rem_j, best_k = k_part, best_need = add_need;
+        }
+        if (best_j < 0)
+          break;
+        in_batch[best_j] = true;
+        bl[nb] = &m->lane[best_j], bk[nb] = best_k, bneed[nb] = best_need;
+        nb++, total_tok += best_k, total_need += best_need;
+        if (m->lane[best_j].c->held.n + best_k == m->lane[best_j].g.n)
+          n_fin++;
+        if (best_j == oldest)
+          has_oldest = true, m->short_streak = 0;
+        else if (!has_oldest)
+          m->short_streak++;
+      }
+    }
   }
 
   if (total_need)

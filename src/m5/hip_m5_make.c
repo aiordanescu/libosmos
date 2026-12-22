@@ -162,9 +162,15 @@ bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks
   {
     const uintptr_t rlo = (uintptr_t)host_slots_base(f->ex.slots);
     const uintptr_t rhi = rlo + (uintptr_t)host_slots_bytes(f->ex.slots);
-    const uint32_t max_r = M5_MV_TOKENS * (uint32_t)g->n_used;
+    uint32_t max_t = g->n_used > 0 ? M5_CPU_MAX_ROWS / (uint32_t)g->n_used : 0u;
+    if (max_t > M5_CPU_MAX_TOKENS)
+      max_t = M5_CPU_MAX_TOKENS;
+    if (max_t > f->max_tokens)
+      max_t = f->max_tokens;
+    const uint32_t max_r = max_t * (uint32_t)g->n_used;
     uint8_t *cslot = (max_r > 0 && max_r <= M5_CPU_MAX_ROWS) ? calloc(ml, 1u) : NULL;
     bool any_cpu = false;
+    uint64_t cpu_ex = 0;
     for (uint32_t s = 0; cslot && s < ml; s++)
     {
       if (!lane_q8_type(t[s].up->type) || !lane_q8_type(t[s].down->type))
@@ -174,10 +180,7 @@ bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks
       {
         const uintptr_t addr = (uintptr_t)stab[e];
         if (addr >= rlo && addr < rhi)
-        {
-          cslot[s] = 1u, any_cpu = true;
-          break;
-        }
+          cslot[s] = 1u, any_cpu = true, cpu_ex++;
       }
     }
     if (!any_cpu)
@@ -192,15 +195,16 @@ bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks
       if (!f->cpu)
         return osmos_fail(err, "m5: CPU offload pool failed (%d threads)", f->cpu_threads);
       f->ram_lo = rlo, f->ram_hi = rhi;
-      f->cpu_max_rows = max_r;
-      const bool cok = m5_alloc(&f->bufs, &f->cpu_logit_r, (uint64_t)M5_MV_TOKENS * E * M5_F) &&
-                       m5_alloc(&f->bufs, &f->cpu_rin_d, (uint64_t)M5_MV_TOKENS * lat * M5_F) &&
-                       m5_alloc(&f->bufs, &f->cpu_xq_d, (uint64_t)M5_MV_TOKENS * lat) &&
-                       m5_alloc(&f->bufs, &f->cpu_xqd_d, (uint64_t)M5_MV_TOKENS * (lat / 32u) * M5_F) &&
+      f->cpu_max_tokens = max_t, f->cpu_max_rows = max_r;
+      f->cpu_frac = (ml && E) ? (float)((double)cpu_ex / (double)((uint64_t)ml * E)) : 0.0f;
+      const bool cok = m5_alloc(&f->bufs, &f->cpu_logit_r, (uint64_t)max_t * E * M5_F) &&
+                       m5_alloc(&f->bufs, &f->cpu_rin_d, (uint64_t)max_t * lat * M5_F) &&
+                       m5_alloc(&f->bufs, &f->cpu_xq_d, (uint64_t)max_t * lat) &&
+                       m5_alloc(&f->bufs, &f->cpu_xqd_d, (uint64_t)max_t * (lat / 32u) * M5_F) &&
                        gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_idx, &f->cpu_idx_d, (uint64_t)max_r * 4u) &&
                        gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_wtok, &f->cpu_wtok_d,
                                            (uint64_t)max_r * M5_F) &&
-                       m5_pinned(&f->bufs, &f->cpu_rin, (uint64_t)M5_MV_TOKENS * lat * M5_F) &&
+                       m5_pinned(&f->bufs, &f->cpu_rin, (uint64_t)max_t * lat * M5_F) &&
                        gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_y, &f->cpu_y_dev,
                                            (uint64_t)max_r * lat * M5_F) &&
                        gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->cpu_seq, &f->cpu_seq_dev, sizeof(uint32_t)) &&
