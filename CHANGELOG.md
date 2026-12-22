@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Nemotron-Labs-Cascade-3-30B-A3B on `gfx1151` (`tools/cascade3`, experimental).** Its own engine process,
+  `osmos-serve-cascade3` (`make cascade3`), which `osmos-api` starts for `nemotron_h_moe`: chats, tools, sampling, two
+  prompts kept in memory, one conversation at a time. `osmos-serve` is unchanged. NVIDIA's chat template byte for byte
+  (`src/text/chat_cascade.c`), and the `tekken` pre-tokenizer's digits one by one.
+
 ## [0.35.3]: NVIDIA Blackwell (`sm_120`) Zero-Spill Kernel, Prefill, Multi-GPU Pipeline & 768B Staging Pass
 
 Major **NVIDIA Blackwell (`sm_120`, CUDA 13.0)** performance pass built on top of `v0.35.2` (zero AMD Strix Halo HIP regressions). Introduces double-buffered VRAM expert staging (`Ds4StageRing`) and Phase-2 partial-chunk multi-lane prefill packing for 768B DeepSeek-V4.1-Flash, full CUDA-graph decode capture across Qwen4 (`Q4X`), Muse-Glimmer-1.5 (`MG`), and Mistral 5 (`M5`), direct peer-to-peer (`P2P`) + dual-micro-batch multi-GPU pipeline overlap (`PipeDriver`), and a deep `sm_120` zero-spill & prefill kernel pass (`LOCAL>0: 0`, `-156` spilled kernels eliminated, **`0`** spills across all `group_gemm_swiglu_kernel`, `gemm_kernel`, `fq4_*`, and `hc_norm_inject2_kernel` instances). Strictly **0-ULP bit-exact** across `S=1..8`, `plain == drafted`, `1×GPU == 2×GPU`, `piped == unpiped`, and SSD slot swaps, with **100% pass** on `make tests`, `make asan`, `make tsan`, `33/33` `cuda-tests`, `test_mgpu_pipe_gpu`, and `256/256` `test_api.py`.

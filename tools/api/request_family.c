@@ -159,6 +159,12 @@ bool request_mc5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_
   return check_binary_effort(request_effort(body), "MiniCPM5", err) && finish_family(body, r, err);
 }
 
+bool request_cascade(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
+{
+  (void)d;
+  return check_binary_effort(request_effort(body), "Cascade 3", err) && finish_family(body, r, err);
+}
+
 bool request_m5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;

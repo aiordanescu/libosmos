@@ -67,3 +67,6 @@ static inline bool qchat_emit_calls(JsonBuf *b, const Json *list, const char *fi
 /* single-pass Qwen/LFM3 completion parser parameterized by dialect refused-token table */
 bool qchat_parse_with_refused(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
                               const char *const *refused, JsonBuf *out, char err[OSMOS_ERR]);
+
+/* the tools' block before its definitions and after them (Qwen's, and Cascade 3's) */
+extern const char qchat_tools_head[], qchat_tools_tail[];

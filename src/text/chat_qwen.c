@@ -16,8 +16,8 @@ static const char kXhigh[] = "Reasoning effort is set to xhigh. Please think car
                              "and clarity in the final answer.";
 static const char kLow[] = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to "
                            "the conclusion without unnecessary elaboration.";
-static const char kToolsHead[] = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
-static const char kToolsTail[] =
+const char qchat_tools_head[] = "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+const char qchat_tools_tail[] =
     "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n"
     "<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
     "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
@@ -136,10 +136,10 @@ static void header(JsonBuf *b, const Json *tools, Span sys, const char *line)
     json_puts(b, IM_START "system\n");
     if (has_line)
       json_puts(b, line), json_puts(b, "\n\n");
-    json_puts(b, kToolsHead);
+    json_puts(b, qchat_tools_head);
     for (size_t i = 0; i < tools->n; i++)
       json_puts(b, "\n"), json_dump(b, tools->item[i]);
-    json_puts(b, kToolsTail);
+    json_puts(b, qchat_tools_tail);
     if (sys.n)
       json_puts(b, "\n\n"), cspan_put(b, sys);
     json_puts(b, QCHAT_EOS "\n");

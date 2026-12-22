@@ -319,7 +319,8 @@ static void test_synthetic_tokenizer(void)
 
 /* synthetic Tekken v15 GGUF: zero merges (direct rank-BPE), right-aligned 3-digit numbers, no English contractions,
    and 1024-byte normal token (2048-byte GPT-2 UTF-8 text) */
-static void test_synthetic_tekken(void)
+/* pre tekken-num3 (Mistral 5) groups digits by three from the right, tekken (Cascade 3) reads each alone */
+static void test_synthetic_tekken(bool single)
 {
   snprintf(dir, sizeof dir, "/tmp/osmos_tk_XXXXXX");
   assert(mkdtemp(dir));
@@ -340,7 +341,7 @@ static void test_synthetic_tekken(void)
 
   Buf kv = {0};
   str(&kv, "tokenizer.ggml.model"), u32(&kv, GGUF_STRING), str(&kv, "gpt2");
-  str(&kv, "tokenizer.ggml.pre"), u32(&kv, GGUF_STRING), str(&kv, "tekken-num3");
+  str(&kv, "tokenizer.ggml.pre"), u32(&kv, GGUF_STRING), str(&kv, single ? "tekken" : "tekken-num3");
   str(&kv, "tokenizer.ggml.tokens"), u32(&kv, GGUF_ARRAY), u32(&kv, GGUF_STRING), u64(&kv, n_tok);
   str(&kv, "<unk>"), str(&kv, "<s>"), str(&kv, "[THINK]");
   for (int b = 0; b < 256; b++)
@@ -371,7 +372,10 @@ static void test_synthetic_tekken(void)
 
   int32_t ids[64];
   /* right-aligned 3-digit grouping: "12345" -> "12" (259) + "345" (260), NOT "123" + "45"! */
-  assert(tokenizer_encode(t, "12345", 5, false, ids, 64) == 2 && ids[0] == 259 && ids[1] == 260);
+  if (single)
+    assert(tokenizer_encode(t, "12345", 5, false, ids, 64) == 5 && ids[0] == 3 + '1' && ids[4] == 3 + '5');
+  else
+    assert(tokenizer_encode(t, "12345", 5, false, ids, 64) == 2 && ids[0] == 259 && ids[1] == 260);
   /* direct rank-BPE: "abc" whole -> 264; "abcc" merges "ab"(263) before "bc"(265) -> "abc"(264) + "c" */
   assert(tokenizer_encode(t, "abc", 3, false, ids, 64) == 1 && ids[0] == 264);
   assert(tokenizer_encode(t, "abcc", 4, false, ids, 64) == 2 && ids[0] == 264 && ids[1] == 3 + 'c');
@@ -395,7 +399,7 @@ static void test_synthetic_tekken(void)
   tokenizer_destroy(t);
   free(w.b), free(kv.b);
   unlink(path), rmdir(dir);
-  printf("  synthetic Tekken v15: rank-BPE, right-aligned digits, 1024-byte token, O(N) digits ok\n");
+  printf("  synthetic Tekken (%s): rank-BPE, its digits, 1024-byte token, O(N) digits ok\n", single ? "tekken" : "tekken-num3");
 }
 
 /* a word 256 KB long - letters, spaces, punctuation: one pre-token each - in a bounded time, its pieces its bytes
@@ -433,7 +437,8 @@ int main(void)
 {
   printf("[test_tokenizer] start\n");
   test_synthetic_tokenizer();
-  test_synthetic_tekken();
+  test_synthetic_tekken(false);
+  test_synthetic_tekken(true);
   char piece[TOKENIZER_PIECE_MAX];
   static const char *const ds_shards[] = {
       "osmos/ud-q2_k_xl-1214/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf",
