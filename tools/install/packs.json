@@ -115,12 +115,22 @@
       "bytes": 4253301856,
       "sha256": "1b73ab3525bfc3bb37e086de6ae155636bd2b43d5b810e38b9a0092c84bf04cb"
     },
-    "evo-1214-s-liberated": {
-      "repo": "aiordanescu/DeepSeek-V4.1-Flash-1214-osmos-evo-s-liberated-overlay",
-      "revision": "a8bb6d5b1a59ab212c822a4f11889fe5735ddfb2",
-      "path": "DeepSeek-V4.1-Flash-1214-dense-Q5_K-liberated-s2.0.gguf",
-      "bytes": 4849979392,
-      "sha256": "828c522487a0737ec3df44616722e8d579717b4250f7466d156da98f4531d07f"
+    "ds1214-lora": {
+      "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF",
+      "revision": "53ad6e0c5b747e9e882e6855289c1d16af5b6812",
+      "path": "lora/DeepSeek-V4.1-Flash-1214-Uncensored-LoRA.gguf",
+      "bytes": 459721984,
+      "sha256": "ad8274808cbe2cc43b0ca07db3c0e88c6a7ea2b7c1c6f731763d22e32ca46269"
+    },
+    "ds1214-liberated": {
+      "derive": {
+        "with": "adapter_lora",
+        "lora": "ds1214-lora",
+        "strength": 1.2
+      },
+      "path": "DeepSeek-V4.1-Flash-1214-liberated-s1.2-adapter.gguf",
+      "bytes": 20832,
+      "sha256": "f28f502d158682ad5c73d1fba892c3fc0aa0b9146209212c40aeee26941ff7bf"
     },
     "ud-iq1_m-1214-1": {
       "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
@@ -908,6 +918,7 @@
         "drafter-1214-json"
       ],
       "overlay": null,
+      "adapter": "ds1214-liberated",
       "dense_q5k": "evo-1214-dense-q5k",
       "npu": "npu-ds",
       "rig": {
@@ -953,7 +964,8 @@
         "drafter-1214-bin",
         "drafter-1214-json"
       ],
-      "overlay": "evo-1214-s-liberated",
+      "overlay": null,
+      "adapter": "ds1214-liberated",
       "dense_q5k": "evo-1214-dense-q5k",
       "npu": "npu-ds",
       "rig": {
@@ -996,6 +1008,7 @@
         "drafter-1214-json"
       ],
       "overlay": null,
+      "adapter": "ds1214-liberated",
       "dense_q5k": "evo-1214-dense-q5k",
       "npu": "npu-ds",
       "rig": {
@@ -1040,6 +1053,7 @@
         "drafter-1214-json"
       ],
       "overlay": null,
+      "adapter": "ds1214-liberated",
       "dense_q5k": "evo-1214-dense-q5k",
       "npu": "npu-ds",
       "rig": {

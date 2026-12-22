@@ -24,7 +24,8 @@ a derived file: made, not downloaded - derive {with: the converter, its inputs (
 path, bytes and sha256 (its result's, pinned as a download's is), no repo nor revision. overlay_q4x's: patch, key
 (huihui-ai's abliteration and its key), model (the shards it stands in for), mode (overlay_q4x.MODES). adapter_mg's: lora
 (a refusal-direction LoRA), model (the one file whose weights it is checked against), strength (above 0, at most
-adapter_mg.STRENGTH_MAX). gguf_assemble's
+adapter_mg.STRENGTH_MAX). adapter_lora's: lora (any family's refusal-direction LoRA), optional model (required for
+post-norm architectures), strength (above 0, at most adapter_lora.STRENGTH_MAX), optional sites and layers. gguf_assemble's
 (tools/convert/gguf_assemble.py): base (a set's shards, in order), delta (gguf_delta.py's file, or a list of its parts), shard (which of the
 base's this file is, from 1) - every file of one base and delta made at once, each checked against its own sha256.
 
@@ -39,6 +40,7 @@ their checkpoints' ids apart), opt-in (the installer's --recur)."""
 import json
 import re
 
+import adapter_lora
 import adapter_mg
 import overlay_q4x
 from host import GPU_GIB_MEASURED
@@ -94,7 +96,7 @@ def _file(fid, f):
         raise ManifestError(f"file {fid}: stamp {f['stamp']!r} is not [no, count]")
 
 
-CONVERTERS = ("overlay_q4x", "gguf_assemble", "adapter_mg")
+CONVERTERS = ("overlay_q4x", "gguf_assemble", "adapter_mg", "adapter_lora")
 
 
 def _acyclic(m, fid, seen=()):
@@ -122,6 +124,25 @@ def _derived(m, fid, f):
         ins, st = [d.get("lora"), d.get("model")], d.get("strength")
         if isinstance(st, bool) or not isinstance(st, (int, float)) or not 0 < st <= adapter_mg.STRENGTH_MAX:
             raise ManifestError(f"file {fid}: strength {st!r} is not above 0 and at most {adapter_mg.STRENGTH_MAX:g}")
+    elif d["with"] == "adapter_lora":
+        ins = [d.get("lora")] + ([d["model"]] if d.get("model") is not None else [])
+        st = d.get("strength")
+        if isinstance(st, bool) or not isinstance(st, (int, float)) or not 0 < st <= adapter_lora.STRENGTH_MAX:
+            raise ManifestError(f"file {fid}: strength {st!r} is not above 0 and at most {adapter_lora.STRENGTH_MAX:g}")
+        if d.get("sites") is not None:
+            if not isinstance(d["sites"], str):
+                raise ManifestError(f"file {fid}: sites {d['sites']!r} is not a string")
+            try:
+                adapter_lora._parse_sites(d["sites"])
+            except adapter_lora.AdapterError as x:
+                raise ManifestError(f"file {fid}: {x}")
+        if d.get("layers") is not None:
+            if not isinstance(d["layers"], str):
+                raise ManifestError(f"file {fid}: layers {d['layers']!r} is not a string")
+            try:
+                adapter_lora._parse_layers(d["layers"], 0)
+            except adapter_lora.AdapterError as x:
+                raise ManifestError(f"file {fid}: {x}")
     else:  # gguf_assemble: base's shards with a delta in, this file the output of base's shard `shard` (from 1)
         base = d.get("base") if isinstance(d.get("base"), list) and d.get("base") else [None]
         ins = deltas(d)   # (the base's shards published, or made by another gguf_assemble set: a patch's)
