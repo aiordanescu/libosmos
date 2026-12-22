@@ -39,6 +39,7 @@
 #include "osmos/model/dspark.h"
 #include "osmos/ds4/recur.h"
 #include "osmos/recur/recur.h"
+#include "osmos/run/adapter_gpu.h"
 
 #define FWD_MAX_FILES WEIGHTS_MAX_FILES
 #define FWD_SCORE_BYTES (512ull << 20) /* the indexer's scores at most: past it a step is scored in chunks of
@@ -414,12 +415,15 @@ struct Forward
   int32_t *slot;
   OsmosProbe probe;
   void *probe_arg;
+  ds4_tap_fn tap;
+  void *tap_arg;
   /* the visits (hip_ds4_recur.c): a layer's once, or with a looped adapter its core's T times (the recur module's
      schedule). next: the layer the next visit runs (n_layers past the last), ring: this visit's window ring (its
      slot), visit: the module's (NULL: the stock layer). recur NULL: none, every visit the stock forward's */
   int n_visits, n_rings, next, ring;
   const RecurVisit *visit;
   Recur *recur;
+  OsmosAdapterGpu ad;
   /* Multi-GPU pipeline layer split (single-GPU: root=self, is_primary=is_last=true, layer_lo=0, layer_hi=n_layers,
      n_stages=1, stages[0]=self) */
   struct Forward *root;

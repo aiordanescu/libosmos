@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "osmos/model/adapter.h"
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
 #include "osmos/gpu/kept.h"
@@ -110,8 +111,10 @@ typedef struct Lfm3Options
   float npu_share;                /* reserved (dense Q8_0 uses the kernel's static column partition) */
   uint32_t kv_tokens;             /* shared full-layer KV+LSA pool capacity in tokens (0: max_ctx) */
   bool int4;                      /* opt-in W4A4 native iu4/RHT32 execution across layer projections */
-  OsmosDenseQuant dense_quant;    /* opt-in dynamic GPU dense quantization (--q8-dense / --q5k-dense) */
-  const OsmosCalib *calib;        /* optional borrowed imatrix calibration weights for Q5_K */
+  OsmosDenseQuant dense_quant;     /* opt-in dynamic GPU dense quantization (--q8-dense / --q5k-dense) */
+  const OsmosCalib *calib;         /* optional borrowed imatrix calibration weights for Q5_K */
+  const OsmosAdapter *adapter;     /* optional runtime residual-direction adapter (borrowed) */
+  OsmosAdapterOverride adapter_ov; /* runtime adapter overrides (0/NULL = file defaults) */
 } Lfm3Options;
 /* under LSA_READ_MAX positions a sparse read is every key: the dense attention's */
 #define LFM3_LSA_SPARSE_FROM LSA_READ_MAX
@@ -176,6 +179,7 @@ bool lfm3_seq_rollback(Lfm3Seq *s, uint32_t n);
 void lfm3_seq_fail(Lfm3Seq *s);
 /* a 64-bit key of what a saved state depends on (its format, the geometry, the ring, the model's file) */
 uint64_t lfm3_identity(const Lfm3Forward *f);
+void lfm3_forward_adapter_note(const Lfm3Forward *f, char *out, size_t cap);
 /* a sequence as one byte string (a header, each convolution's current state, the full layers' rows below the
    position, the sliding layers' rings, then a sum) - load refuses another identity or format, a size not its
    position's, a damaged string: the sequence then empty */

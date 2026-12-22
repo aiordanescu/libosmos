@@ -257,6 +257,7 @@ bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32
   double t0 = f->prof.level >= 2 ? osmos_now_s() * 1e6 : 0.0;
   bool ok = g->kind[l] == LFM3_CONV ? conv(f, run, runs, l, n, read, *xn16)
                                     : attention(f, run, runs, l, n, read, *xn16);
+  ok = ok && osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, f->y, n, D, f->st);
   if (g->kind[l] == LFM3_CONV)
     prof_mark(f, &f->prof.t_conv, &t0);
   else if (f->prof.level >= 2)
@@ -310,6 +311,8 @@ bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32
                : ops_swiglu(ga, up, ff, INFINITY, NULL, n, ga, f->st) && lfm3_mat(f, L->ffn_down, D, ff, ga, n, f->y, read));
   }
   prof_mark(f, &f->prof.t_ffn, &t0);
+  if (ok && (f->ad.sites & OSMOS_ADAPTER_FFN))
+    ok = osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->y, n, D, f->st);
   float *tap_dst = f->df && f->tap_of[l] >= 0 ? f->taps + (uint64_t)f->tap_of[l] * D : NULL;
   const uint32_t tap_stride = tap_dst ? (uint32_t)((uint64_t)f->df->geo.n_taps * D) : 0u;
   ok = ok && (next_any_w4 ? w4a4_post_add_pre(f->h, f->y, lfm3_fv(f, L->post_ffn_norm), g->rms_eps, next, g->rms_eps, n,

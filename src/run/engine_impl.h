@@ -129,6 +129,8 @@ typedef struct OsmosFamily
   uint32_t (*seed_window)(const void *eng);
   /* optional registration of all resident 2-D dense tensors for on-device activation calibration (osmos_calib_begin) */
   bool (*calib_register)(const void *eng, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
+  /* optional per-layer residual tap (NULL disables; zero overhead when unset) */
+  void (*tap)(void *eng, OsmosTapFn fn, void *ctx);
 } OsmosFamily;
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */
@@ -222,6 +224,7 @@ struct OsmosModel
   const OsmosFamily *fam;
   void *impl;
   OsmosFacts facts;
+  bool has_adapter;
 };
 
 struct Osmos

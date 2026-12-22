@@ -26,6 +26,7 @@
 #include "osmos/model/mrope.h"
 #include "osmos/q4x/recur.h"
 #include "osmos/recur/recur.h"
+#include "osmos/run/adapter_gpu.h"
 
 /* a sequence's state slots at most: each layer's own, and a looped core's extra passes' (osmos/recur/schedule.h) */
 #define Q4X_MAX_STATES (Q4X_MAX_LAYERS + (RECUR_PASSES_MAX - 1) * RECUR_CORE_MAX)
@@ -197,6 +198,7 @@ struct Q4xForward
      n_slots of them, slot s < n_layers layer s's own, past it a core layer's on a pass >= 1 (q4x_slot_layer) */
   Recur *recur;
   const RecurVisit *visit; /* the visit a step's layer runs (q4x_lora's), NULL outside a step's layers (the MTP head) */
+  OsmosAdapterGpu ad;
   int n_slots, core_start, core;
   uint8_t *kc_pool[Q4X_MAX_STATES], *vc_pool[Q4X_MAX_STATES]; /* attention slots' paged Q8_0 KV slabs */
   float *ixk_pool[Q4X_MAX_STATES]; /* attention slots' paged QSA pooled indexer keys */
@@ -207,6 +209,8 @@ struct Q4xForward
   Q4xMtpBuf m;
   OsmosProbe probe;
   void *probe_arg;
+  q4x_tap_fn tap;
+  void *tap_arg;
   /* primary stream s0 (flags=0: serializes with Stream 0 hipMemset and supports CUDA Graph capture) and second
      stream s2 (non-blocking: overlaps small inject / gates / QSA / shared expert beside s0); f->st holds the stream
      currently targeted by q4x_mat* / q4x_lora (s0 or s2) */

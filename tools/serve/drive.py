@@ -172,6 +172,12 @@ def pack_serve_args(cfg, include_drafter=True):
         args += ["--overlay", str(cfg["overlay"])]
     if cfg.get("adapter"):
         args += ["--adapter", str(cfg["adapter"])]
+        if cfg.get("adapter_strength"):
+            args += ["--adapter-strength", str(cfg["adapter_strength"])]
+        if cfg.get("adapter_rank"):
+            args += ["--adapter-rank", str(cfg["adapter_rank"])]
+        if cfg.get("adapter_layers"):
+            args += ["--adapter-layers", str(cfg["adapter_layers"])]
     if cfg.get("lsa"):
         args += ["--lsa", str(cfg["lsa"])]
     if cfg.get("no_guess"):

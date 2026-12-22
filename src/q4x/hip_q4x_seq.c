@@ -165,7 +165,10 @@ uint64_t q4x_compute_identity(const Q4xForward *f)
     if (files[k])
       for (int i = 0; i < files[k]->n_files; i++) /* each file: fnv.h's fnv_file */
         h = fnv_file(files[k]->paths[i], h);
-  return recur_identity(f->recur, h); /* a looped forward's: its adapter's files and knobs (nothing without one) */
+  h = recur_identity(f->recur, h); /* a looped forward's: its adapter's files and knobs (nothing without one) */
+  if (f->ad.dev_rows)
+    h = fnv_u64(f->ad.identity, h);
+  return h;
 }
 
 uint64_t q4x_identity(const Q4xForward *f) { return f ? f->identity : 0; }

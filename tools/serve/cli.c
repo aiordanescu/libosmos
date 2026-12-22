@@ -11,6 +11,7 @@
 #include "osmos/cpu/lane.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
+#include "osmos/model/adapter.h"
 #include "osmos/recur/spec.h"
 #include "osmos/run/fit.h"
 
@@ -151,7 +152,10 @@ void serve_cli_print_help(FILE *out)
         "  --picks <file>             Expert pick rankings (osmos-picks.bin)\n"
         "  --dspark, --drafter <path> Drafter path or 'inline' (MTP/DFly2/DFlash2)\n"
         "  --overlay <gguf>           Tensor overlay GGUF (e.g. abliteration patch)\n"
-        "  --adapter <gguf>           Residual-direction adapter, applied as the model runs (Muse)\n"
+        "  --adapter <gguf>           Residual-direction adapter, applied at runtime\n"
+        "  --adapter-strength F       Override adapter projection strength in (0, 2]\n"
+        "  --adapter-rank K           Override adapter rank (1..file_rank, up to 8)\n"
+        "  --adapter-layers lo:hi     Override adapter active layer range [lo, hi)\n"
         "  --lsa <maps>               Latent sparse attention maps (LFM3)\n"
         "  --keep N                   Keep top N experts/layer (requires --picks)\n"
         "  --stream-ngram             Stream Qwen n-gram table from SSD\n"
@@ -222,7 +226,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
   const char *draft_max_s = NULL, *draft_cum_s = NULL, *keep_s = NULL, *vision_tok_s = NULL;
   const char *recur_passes_s = NULL, *recur_cd_s = NULL, *cd_ref = NULL;
   const char *slot_cap_s = NULL, *slot_gb_s = NULL, *slot_ram_s = NULL, *slot_min_s = NULL, *slot_days_s = NULL;
-  const char *cpu_threads_s = NULL;
+  const char *cpu_threads_s = NULL, *ad_str_s = NULL, *ad_rank_s = NULL;
   bool dummy_serve = false;
 
   const FlagOpt flags[] = {
@@ -251,7 +255,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--model", &a->model},           {"--engram", &a->engram},
       {"--picks", &a->picks},           {"--dspark", &a->dspark},
       {"--drafter", &a->dspark},        {"--overlay", &a->overlay},
-      {"--adapter", &a->adapter},
+      {"--adapter", &a->adapter},       {"--adapter-strength", &ad_str_s},
+      {"--adapter-rank", &ad_rank_s},   {"--adapter-layers", &a->adapter_layers},
       {"--lsa", &a->lsa},               {"--max-context", &max_ctx_s},
       {"--max-tokens", &max_tok_s},     {"--budget", &budget_s},
       {"--fill", &fill_s},              {"--parallel", &par_s},
@@ -343,6 +348,21 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--keep '%s': whole count of experts/layer >= 1", keep_s);
   if (a->keep && !a->picks)
     return osmos_fail(err, "--keep requires --picks (expert pick rankings file)");
+  if ((ad_str_s || ad_rank_s || a->adapter_layers) && !a->adapter)
+    return osmos_fail(err, "--adapter-strength, --adapter-rank and --adapter-layers require --adapter");
+  double ad_str = 0.0;
+  if (ad_str_s && (!serve_parse_num(ad_str_s, 0.0, 0.0, OSMOS_ADAPTER_STRENGTH_MAX, &ad_str) || !((float)ad_str > 0.0f)))
+    return osmos_fail(err, "--adapter-strength '%s': number strictly in (0, %g]", ad_str_s,
+                      (double)OSMOS_ADAPTER_STRENGTH_MAX);
+  a->adapter_strength = (float)ad_str;
+  if (ad_rank_s && !serve_parse_u32(ad_rank_s, 0, 1, OSMOS_ADAPTER_MAX_RANK, &a->adapter_rank))
+    return osmos_fail(err, "--adapter-rank '%s': integer in 1..%u", ad_rank_s, (unsigned)OSMOS_ADAPTER_MAX_RANK);
+  if (a->adapter_layers)
+  {
+    int alo = 0, ahi = 0;
+    if (!osmos_adapter_parse_layers(a->adapter_layers, INT_MAX, &alo, &ahi, err))
+      return false;
+  }
   if (!serve_parse_u32(recur_passes_s, 0, 1, RECUR_PASSES_MAX, &a->recur_passes))
     return osmos_fail(err, "--recur-passes '%s': whole integer in 1..%u", recur_passes_s, (unsigned)RECUR_PASSES_MAX);
   double rcd = 0.0;

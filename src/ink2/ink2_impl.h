@@ -23,6 +23,7 @@
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/model/moe_route.h"
+#include "osmos/run/adapter_gpu.h"
 
 /* a conv tail's rows past its 2 keep: a step of at most these appended in place (a decode's, a drafted round's); a
    larger step's inputs read from the step's buffer, the tail keeping their last keep rows (ink2_tail_put) */
@@ -232,6 +233,7 @@ struct Ink2Forward
   void *st;
   void *wait_ev;
   bool st_busy; /* true while async work on f->st (e.g., conv_slab memset or DFlash2 seed) may be in flight */
+  OsmosAdapterGpu ad;
 };
 
 enum

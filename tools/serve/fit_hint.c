@@ -236,6 +236,15 @@ bool serve_fit_hint_path(char *out, size_t cap, const char *cache_dir, const cha
   h = hash_path_depth(h, files->lsa, 0, &ok);
   h = mix_canon_str(h, files->adapter);
   h = hash_path_depth(h, files->adapter, 0, &ok);
+  if (files->adapter)
+  {
+    const float as = o->adapter_strength == 0.0f ? 0.0f : o->adapter_strength;
+    uint32_t as_bits = 0;
+    memcpy(&as_bits, &as, sizeof as_bits);
+    const uint64_t ad_nums[] = {as_bits, o->adapter_rank};
+    h = fnv(ad_nums, sizeof ad_nums, h);
+    h = mix_str(h, o->adapter_layers);
+  }
   h = mix_canon_str(h, o->picks);
   h = hash_path_depth(h, o->picks, 0, &ok);
   if (o->drafter && strcmp(o->drafter, "inline") != 0)

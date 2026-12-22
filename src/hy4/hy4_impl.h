@@ -24,6 +24,7 @@
 #include "osmos/mem/rowstream.h"
 #include "osmos/model/engram.h"
 #include "osmos/model/moe_route.h"
+#include "osmos/run/adapter_gpu.h"
 #include "osmos/run/gpu.h"
 
 #define F sizeof(float)
@@ -166,6 +167,7 @@ struct Hy4Forward
   float *groups_pool[HY4_MAX_LAYERS];
   uint32_t hm_heads, hm_c, hm_stride; /* cached hy4_head_meta params for f->hcnt / f->head_xo */
   GpuBufs bufs;
+  OsmosAdapterGpu ad;
 };
 
 struct Hy4Seq

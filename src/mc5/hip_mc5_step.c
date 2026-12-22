@@ -33,6 +33,7 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
   const bool x16_0 = !f->probe && n <= f->x16_rows && g->n_layers > 0 && mc5_attn_x16(f, 0);
   float *xn0 = (x16_0 && mc5_attn_all_mm(f, 0)) ? NULL : f->xn;
   bool ok = ops_embed(f->w->embed->type, mc5_dev(f, f->w->embed), D, f->tok, n, 1, f->h, f->st) &&
+            osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_EMBED, -1, f->h, n, D, f->st) &&
             (x16_0 ? ops_rms_x16(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, xn0, D, f->x16,
                                  f->overflow, f->st)
                    : ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st)) &&

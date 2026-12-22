@@ -3,6 +3,7 @@
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/mv.h"
+#include "osmos/run/gpu.h"
 
 bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const float *ix_qnb, const float *ix_knw,
                 const float *ix_knb, uint8_t *kv_base, uint8_t *ix_base, uint64_t kv_page_stride, M5KvFmt kv_fmt,
@@ -306,11 +307,12 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
     return false;
 
   /* 1. Run mixer (GDP or DSA) on pre-prepared f->xn */
-  const float *mix_out = is_gdp ? f->gdp_out : f->dsa_out;
+  float *mix_out = is_gdp ? f->gdp_out : f->dsa_out;
   bool ok = is_gdp ? gdp_run(f, l, n_seqs, n, max_len, *on_x, read)
                    : m5_dsa_run(f, &L->dsa, F->ix_q_norm_w, F->ix_q_norm_b, F->ix_k_norm_w, F->ix_k_norm_b,
                                 f->kv_pool_dev[g->dsa_idx[l]], f->ix_pool_dev[g->dsa_idx[l]], f->kv_page_stride,
                                 f->kv_fmt, n_seqs, n, min_pos, max_pos, max_len, f->xn, *on_x, read, f->dsa_out, l);
+  ok = ok && osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, mix_out, n, D, f->st);
   if (!ok)
     return false;
 
@@ -352,7 +354,8 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
                                   dn_side ? &s_act : NULL, f->st) &&
            m5_mat_on(f, L->ffn_down, D, f->ff_o, f->ff_a, FF, n, read, &act_ready);
     }
-    ok = ok && write_next(f, l, n, read, f->ff_o, NULL, F->ffn_res_write, F->ffn_res_ret, on_x);
+    ok = ok && (!(f->ad.sites & OSMOS_ADAPTER_FFN_SHEXP) ? osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->ff_o, n, D, f->st) : true) &&
+         write_next(f, l, n, read, f->ff_o, NULL, F->ffn_res_write, F->ffn_res_ret, on_x);
   }
   else
   {
@@ -364,7 +367,12 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
                                  in_side ? NULL : f->xn, in_side ? &s_in : NULL, NULL, NULL, f->st) &&
          m5_moe_run(f, &L->moe, F->router_bias, F->lat_norm, (uint32_t)g->moe_idx[l] - f->moe_slot_base, n, read,
                     f->xn, in_side, f->x_sc, m5_sc_side_ok(f, l, n, read), f->out_moe, f->sh_o, l, &pf) &&
+         (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
+          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->out_moe, n, D, f->st)) &&
+         osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->sh_o, n, D, f->st) &&
          write_next(f, l, n, read, f->out_moe, f->sh_o, F->ffn_res_write, F->ffn_res_ret, on_x);
   }
+  if (ok && f->tap && (ok = gpu_stream_drain(f->st)))
+    f->tap(f->tap_arg, l, f->R, n, S, D);
   return ok && m5_seen(f, "block_R", l, f->R, (uint64_t)n * S * D, false);
 }

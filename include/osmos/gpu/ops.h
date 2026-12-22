@@ -268,6 +268,12 @@ bool ops_sample_batch(const float *x, uint32_t n, uint32_t rows, uint32_t stride
                       uint32_t top_k, float min_p, const float *u, int32_t *out, void *scratch, void *stream);
 bool ops_wait(const uint32_t *flag, uint32_t value, void *stream);
 bool ops_copy_rows(float *dst, const float *src, const int32_t *idx, uint32_t n, uint32_t len, void *stream);
+/* Project out `rank` (1..8) orthonormal directions u[rank][cols] from n rows of y (row stride >= cols):
+   y[t][c] -= strength * sum_{k=0}^{rank-1} (u[k] . y[t]) * u[k][c].
+   Row-independent 0-ULP bit-exact (n=1 bits == n=N bits), zero stack spills, works for any cols > 0 and stride >= cols. */
+#define OPS_PROJECT_MAX_RANK 8u
+bool ops_project(float *y, const float *u, float strength, uint32_t n, uint32_t cols, uint32_t stride, uint32_t rank,
+                 void *stream);
 
 #endif
 

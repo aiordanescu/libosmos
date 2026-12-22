@@ -107,9 +107,11 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
     return ink2_forward_destroy(f), NULL;
   if (f->df && !ink2_df_make(f, err))
     return ink2_forward_destroy(f), NULL;
+  if (!osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, f->ledger, &f->ad, err))
+    return ink2_forward_destroy(f), NULL;
 
   const uint64_t bufs_pre_exp = f->bufs.bytes;
-  f->fixed_bytes = f->bufs.bytes + f->dense_bytes +
+  f->fixed_bytes = f->bufs.bytes + f->dense_bytes + f->ad.bytes +
                    (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->df_buf.bufs.bytes : 0);
   const uint64_t budget = o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget;
   if (!ink2_experts(f, o->room, budget, o->picks, err) || !ink2_whole_tables(f, err) ||
@@ -177,6 +179,7 @@ void ink2_forward_destroy(Ink2Forward *f)
     gpu_free_table(f->ledger, f->w->model, f->dense_dev, NULL), f->dense_dev = NULL;
   free(f->dq_m);
   free(f->w4_m);
+  osmos_adapter_gpu_free(&f->ad, f->ledger);
   gpu_bufs_free(&f->bufs);
   kv_pool_destroy(f->kv_pool);
   free(f->picks), free(f->picks_all), free(f->slot), free(f->m_at), free(f->m_by);
@@ -198,6 +201,10 @@ void ink2_forward_kv_shuffle(Ink2Forward *f, uint32_t seed)
 }
 
 bool ink2_forward_whole(const Ink2Forward *f) { return f && f->whole; }
+void ink2_forward_adapter_note(const Ink2Forward *f, char *out, size_t cap)
+{
+  osmos_adapter_gpu_note(f ? &f->ad : NULL, out, cap);
+}
 float ink2_forward_resident_frac(const Ink2Forward *f)
 {
   return !f ? 0.0f : (f->whole || !f->mem) ? 1.0f : membrane_resident_frac(f->mem);

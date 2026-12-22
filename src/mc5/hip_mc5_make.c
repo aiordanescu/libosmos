@@ -110,6 +110,8 @@ static uint64_t compute_identity(const Mc5Forward *f)
     if (f->has_calib && f->dq_stats.calib_hits > 0)
       h = fnv_u64(f->calib_id, h);
   }
+  if (f->ad.identity)
+    h = fnv_u64(f->ad.identity, h);
   return h;
 }
 
@@ -216,6 +218,7 @@ void mc5_forward_destroy(Mc5Forward *f)
   free((void *)f->h_tab), free(f->h_ex);
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint); /* (a joint's members its buffer's) */
   kv_pool_destroy(f->kv_pool);
+  osmos_adapter_gpu_free(&f->ad, f->ledger);
   gpu_bufs_free(&f->bufs);
   free(f->joints), free(f->in_joint), free(f->w4_m), free(f->dq_m), free(f->df_type), free(f->df_in_joint),
       free(f->slot);
@@ -275,11 +278,12 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
   ok = ok && mc5_kv_make(f, o->kv_tokens, err);
   ok = ok && mc5_bufs_make(f, o->dspark ? &df_gw : NULL, df_scratch, err);
   ok = ok && mc5_df_make(f, o->dspark, &df_gw, o->dspark_q8, err);
+  ok = ok && osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, f->ledger, &f->ad, err);
   ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "GPU sync failed at create"));
   if (ok)
   {
     const uint64_t raw_fixed = gpu_table_bytes_dq(w->model, f->dev, f->in_joint, f->dq_m) + f->bufs.bytes +
-                               f->d.bufs.bytes + f->df_bytes;
+                               f->d.bufs.bytes + f->df_bytes + f->ad.bytes;
     f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
   }
   ok = ok && mc5_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
@@ -287,7 +291,7 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
   if (ok) /* include exp_tab, W4H32 slabs, and any streamed staging buffers added by mc5_experts / mc5_stream_bufs_make */
   {
     const uint64_t raw_fixed = gpu_table_bytes_dq(w->model, f->dev, f->in_joint, f->dq_m) + f->bufs.bytes +
-                               f->d.bufs.bytes + f->df_bytes + f->ex.w4.bytes;
+                               f->d.bufs.bytes + f->df_bytes + f->ex.w4.bytes + f->ad.bytes;
     f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
     f->identity = compute_identity(f);
   }
@@ -313,7 +317,6 @@ void mc5_forward_kv_shuffle(Mc5Forward *f, uint64_t seed)
 }
 
 uint64_t mc5_identity(const Mc5Forward *f) { return f ? f->identity : 0; }
-
 void mc5_forward_dq_note(const Mc5Forward *f, char *out, size_t cap)
 {
   if (!out || !cap)
@@ -339,4 +342,9 @@ bool mc5_calib_register(const Mc5Forward *f, OsmosCalibTap *tap, char err[OSMOS_
       return false;
   }
   return true;
+}
+
+void mc5_forward_adapter_note(const Mc5Forward *f, char *out, size_t cap)
+{
+  osmos_adapter_gpu_note(f ? &f->ad : NULL, out, cap);
 }

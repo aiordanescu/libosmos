@@ -28,6 +28,7 @@
 #include "bench_common.h"
 
 extern "C" {
+#include "osmos/model/adapter.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/weights.h"
 #include "osmos/ds4/forward.h"
@@ -82,6 +83,11 @@ int main(int argc, char** argv) {
   const WeightsOptions wo = {g, eg, ov};
   Weights* w = weights_create_with(&wo, werr);
   if (!w) std::fprintf(stderr, "weights_create: %s\n", werr), std::_Exit(1);
+  OsmosAdapter* ad = nullptr;
+  if (const char* ap = std::getenv("ADAPTER")) {
+    ad = osmos_adapter_open(ap, "deepseek41", (int) w->geo.n_embd, (int) w->geo.n_layers, nullptr, err);
+    if (!ad) std::fprintf(stderr, "%s: %s\n", ap, err), std::_Exit(1);
+  }
   const uint32_t V = (uint32_t) w->geo.n_vocab;
 
   uint32_t want = 0;  // the rows scored: those whose next token the mask keeps
@@ -110,6 +116,10 @@ int main(int argc, char** argv) {
   /* the forward whole: its lane (as the engine's and ppl.hip's: a step under n_experts / n_used rows the engine's),
      the NPU beside the GPU (NPU=<its kernels' dir>, NPU_SHARE of a layer's pairs) */
   o.lane = true, o.npu = std::getenv("NPU");
+  o.adapter = ad;
+  if (const char* s = std::getenv("ADAPTER_STRENGTH")) o.adapter_ov.strength = std::strtof(s, nullptr);
+  if (const char* s = std::getenv("ADAPTER_RANK")) o.adapter_ov.rank = (uint32_t) std::strtoul(s, nullptr, 10);
+  o.adapter_ov.layers = std::getenv("ADAPTER_LAYERS");
   o.npu_share = std::getenv("NPU_SHARE") ? std::strtof(std::getenv("NPU_SHARE"), nullptr) : OSMOS_NPU_SHARE_DS;
   if (const char* fl = std::getenv("FILL"))  // GiB of RAM a build keeps free (osmos-serve --fill): this tool's own
     o.fill_set = true, o.fill = (uint64_t) (std::atof(fl) * 1073741824.0);  // buffers beside it counted in
@@ -220,7 +230,9 @@ int main(int argc, char** argv) {
   if (dp) std::fclose(dp);
   seq_destroy(s);
   forward_destroy(f);
+  osmos_adapter_destroy(ad);
   weights_destroy(w);
+  gguf_destroy(ov);
   gguf_destroy(g);
   gguf_destroy(eg);
   return 0;

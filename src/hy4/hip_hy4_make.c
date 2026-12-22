@@ -63,6 +63,7 @@ void hy4_forward_destroy(Hy4Forward *f)
   free(f->w4_m), free(f->dq_m);
   rowread_destroy(f->eg_read);
   kv_pool_destroy(f->kv_pool);
+  osmos_adapter_gpu_free(&f->ad, f->ledger);
   gpu_bufs_free(&f->bufs);
   free(f->joints), free(f->in_joint);
   engram_destroy(f->eg);
@@ -104,6 +105,8 @@ static uint64_t compute_identity(const Hy4Forward *f)
   }
   for (int i = 0; i < f->w->model->n_files; i++)
     h = fnv_file(f->w->model->paths[i], h);
+  if (f->ad.identity)
+    h = fnv_u64(f->ad.identity, h);
   return h;
 }
 
@@ -260,10 +263,11 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
               osmos_fail(err, "the ropes' tables not made")) &&
        hy4_engram_reader(f, fds, err) && hy4_bufs_make(f, o->kv_tokens, err);
   ok = ok && (!o->dfly || hy4_dfly_load(f, o->dfly, o->dfly_q8, err));
+  ok = ok && osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, f->ledger, &f->ad, err);
   if (ok)
     f->fixed_bytes = (uint64_t)((int64_t)gpu_table_bytes_dq(w->model, f->dev, f->in_joint, f->dq_m) +
                                 f->w4_dense_delta) +
-                     f->bufs.bytes + hy4_dfly_bytes(f) + rowread_cache_bytes(f->eg_read);
+                     f->bufs.bytes + hy4_dfly_bytes(f) + rowread_cache_bytes(f->eg_read) + f->ad.bytes;
   const uint64_t bufs_before = f->bufs.bytes;
   ok = ok && hy4_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
   ok = ok && hy4_stream_bufs_make(f, err);
@@ -295,7 +299,6 @@ void hy4_forward_kv_shuffle(Hy4Forward *f, uint64_t seed)
     kv_pool_shuffle(f->kv_pool, (uint32_t)seed);
 }
 uint64_t hy4_identity(const Hy4Forward *f) { return f ? f->identity : 0; }
-
 void hy4_forward_dq_note(const Hy4Forward *f, char *out, size_t cap)
 {
   if (!out || !cap)
@@ -324,4 +327,9 @@ bool hy4_calib_register(const Hy4Forward *f, OsmosCalibTap *tap, char err[OSMOS_
       return false;
   }
   return true;
+}
+
+void hy4_forward_adapter_note(const Hy4Forward *f, char *out, size_t cap)
+{
+  osmos_adapter_gpu_note(f ? &f->ad : NULL, out, cap);
 }

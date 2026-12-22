@@ -6,6 +6,7 @@
 #include "osmos/err.h"
 #include "osmos/gpu/ink2_ops.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/run/gpu.h"
 
 typedef struct SwCopyBack
 {
@@ -254,6 +255,7 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
   GPU(attn_core_run_many(f->attn[full], steps, runs, f->st));
   ink2_pf(f, full ? PF_FULL : PF_ATTN);
   GPU(ink2_mat2(f, L->out, d->out, f->o, NULL, NULL, NULL, f->att, n, att16));
+  GPU(osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, f->o, n, C, f->st));
   if (boundary)
   {
     if (*nb >= maxb)
@@ -304,6 +306,7 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
   if (!ink2_moe(f, l, next_l, n, err))
     return false;
   ink2_pf(f, PF_MOE);
+  const bool ad_ffn = (f->ad.sites & OSMOS_ADAPTER_FFN) && osmos_adapter_gpu_active(&f->ad, OSMOS_SITE_FFN, l);
   for (uint32_t r0 = 0; r0 < runs; r0 += INK2_RUNS_MAX)
   {
     const uint32_t nr_b = runs - r0 < INK2_RUNS_MAX ? runs - r0 : INK2_RUNS_MAX;
@@ -315,12 +318,13 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
       Ink2Tail *cf = &seqs[r]->conv[slot][INK2_CONV_FFN];
       const uint32_t nr = lens[r];
       const uint64_t aC = (uint64_t)at[r] * C, aK = (uint64_t)at[r] * K;
-      const float *hist = ink2_tail_last(cf, taps - 1);
-      float *keep = ink2_tail_claim(cf, nr);
+      const float *hist = ad_ffn ? NULL : ink2_tail_last(cf, taps - 1);
+      float *keep = ad_ffn ? NULL : ink2_tail_claim(cf, nr);
       if (keep)
         mruns[nm++] = (Ink2MoeConvRun){f->m_a + aK, f->m_row + aK, hist, f->r + aC, f->h + aC, keep, nr};
       else
         GPU(ink2_moe_sum(f->moe + aC, f->ed, f->m_a + aK, f->m_row + aK, K, nr, C, f->st) &&
+            (!ad_ffn || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->moe + aC, nr, C, f->st)) &&
             ink2_conv_put(cf, f->moe + aC, nr, C, taps, d->ffn_out_conv, conv_res, conv_scale, f->r + aC, f->h + aC,
                           f->st));
     }
@@ -328,7 +332,10 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
       GPU(ink2_moe_conv_runs(f->ed, K, mruns, nm, C, taps, d->ffn_out_conv, conv_res, conv_scale, f->st));
   }
   if (f->tap)
+  {
+    GPU(gpu_stream_drain(f->st));
     f->tap(f->tap_arg, slot, "l_out", f->h, n, C);
+  }
 #undef GPU
   return true;
 }

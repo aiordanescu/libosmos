@@ -2262,6 +2262,57 @@ static void test_0362_openai_compat_and_http(void)
   printf("  0.36.2 OpenAI compat (fields, reasoning, error schema, Bearer SP, X-Request-Id) ok\n");
 }
 
+static void test_0370_adapter_config(void)
+{
+  char dir[] = "/tmp/osmos-api-ad-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char path[PATH_MAX], err[OSMOS_ERR];
+  Config c;
+
+  snprintf(path, sizeof path, "%s/ok.json", dir);
+  FILE *f = fopen(path, "w");
+  CHECK(f != NULL);
+  fputs("{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"adapter\":\"/a.gguf\","
+        "\"adapter_strength\":1.5,\"adapter_rank\":2,\"adapter_layers\":\"4:20\"}",
+        f);
+  fclose(f);
+  CHECK(config_read(path, &c, err));
+  CHECK(c.adapter_strength == 1.5 && c.adapter_rank == 2u && !strcmp(c.adapter_layers, "4:20"));
+  char *argv[CONFIG_ARGS_MAX];
+  CHECK(config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
+  bool saw_s = false, saw_r = false, saw_l = false;
+  for (int i = 0; argv[i]; i++)
+  {
+    if (!strcmp(argv[i], "--adapter-strength") && argv[i + 1] && !strcmp(argv[i + 1], "1.5"))
+      saw_s = true;
+    if (!strcmp(argv[i], "--adapter-rank") && argv[i + 1] && !strcmp(argv[i + 1], "2"))
+      saw_r = true;
+    if (!strcmp(argv[i], "--adapter-layers") && argv[i + 1] && !strcmp(argv[i + 1], "4:20"))
+      saw_l = true;
+  }
+  CHECK(saw_s && saw_r && saw_l);
+  unlink(path);
+
+  const char *bad[] = {
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"adapter_rank\":2}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"adapter\":\"/a\",\"adapter_strength\":2.5}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"adapter\":\"/a\",\"adapter_rank\":9}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"adapter\":\"/a\",\"adapter_layers\":\"8:8\"}",
+  };
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+  {
+    snprintf(path, sizeof path, "%s/bad%zu.json", dir, i);
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    fputs(bad[i], f);
+    fclose(f);
+    CHECK(!config_read(path, &c, err));
+    unlink(path);
+  }
+  rmdir(dir);
+  printf("  0.37.0 adapter config overrides & argv forwarding ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -2284,6 +2335,7 @@ int main(void)
   test_0360_parser_and_api_sweep();
   test_0362_dialect_and_part_contracts();
   test_0362_openai_compat_and_http();
+  test_0370_adapter_config();
   printf("[test_api_safety] ok\n");
   return 0;
 }

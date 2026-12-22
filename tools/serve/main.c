@@ -268,7 +268,10 @@ int main(int argc, char **argv)
                           .recur_cd = a.recur_cd,
                           .recur_cd_first = a.recur_cd_first,
                           .recur_prompt_split = a.recur_prompt_split,
-                          .vision = vision};
+                          .vision = vision,
+                          .adapter_strength = a.adapter_strength,
+                          .adapter_rank = a.adapter_rank,
+                          .adapter_layers = a.adapter_layers};
   if (!a.no_fit_hint && !o.budget && fx.streams && !(o.int4 && !o.int4_dense) && !(o.devices && o.devices[0]))
   {
     char gpu_id[256] = "";
@@ -315,6 +318,8 @@ int main(int argc, char **argv)
       out("NOTE recur: %s\n", kst.recur);
     if (kst.dense_quant[0])
       out("NOTE dense-quant: %s\n", kst.dense_quant);
+    if (kst.adapter[0])
+      out("NOTE adapter: %s\n", kst.adapter);
   }
   if (a.vision_rows)
     out("NOTE vision: image rows %u wide, from %s\n", sv.embd, a.vision_rows);

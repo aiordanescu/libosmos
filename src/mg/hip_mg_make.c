@@ -14,7 +14,7 @@
 #include "osmos/model/fnv.h"
 #include "osmos/run/gpu.h"
 
-static uint64_t compute_identity(const MgForward *f, const MgAdapter *ad)
+static uint64_t compute_identity(const MgForward *f)
 {
   const MgWeights *w = f->w;
   const MgGeometry *g = &w->geo;
@@ -45,11 +45,8 @@ static uint64_t compute_identity(const MgForward *f, const MgAdapter *ad)
   }
   for (int i = 0; i < w->model->n_files; i++)
     h = fnv_file(w->model->paths[i], h);
-  if (ad)
-  {
-    h = fnv(&ad->strength, sizeof ad->strength, h);
-    h = fnv(ad->rows, (uint64_t)ad->n_embd * sizeof *ad->rows, h);
-  }
+  if (f->ad.dev_rows)
+    h = fnv_u64(f->ad.identity, h);
   return h;
 }
 
@@ -223,19 +220,14 @@ static bool repack_weights(MgForward *f, bool want_int4, bool no_w4a8, char *err
   return true;
 }
 
-static bool adapter_make(MgForward *f, const MgAdapter *ad, char *err)
+static bool adapter_make(MgForward *f, const OsmosAdapter *ad, const OsmosAdapterOverride *ov, char *err)
 {
   if (!ad)
     return true;
   const MgGeometry *g = &f->w->geo;
   if (ad->n_embd != g->n_embd || ad->n_layers != g->n_layers)
     return osmos_fail(err, "mg: an adapter made for other weights");
-  const uint64_t bytes = (uint64_t)mg_adapter_rows(g->n_layers) * (uint64_t)g->n_embd * MG_F;
-  if (!mg_alloc(&f->bufs, &f->ad_rows, bytes))
-    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (adapter)");
-  f->ad_strength = ad->strength;
-  return hipMemcpy(f->ad_rows, ad->rows, bytes, hipMemcpyHostToDevice) == hipSuccess ||
-         osmos_fail(err, "mg: adapter upload failed");
+  return osmos_adapter_gpu_upload(ad, ov, f->ledger, &f->ad, err);
 }
 
 static void print_profile(const MgForward *f)
@@ -293,6 +285,7 @@ void mg_forward_destroy(MgForward *f)
     gpu_free_table(f->ledger, f->df->model, f->df_dev, f->df_in_joint);
   if (f->w)
     gpu_free_table(f->ledger, f->w->model, f->dev, f->in_fq4);
+  osmos_adapter_gpu_free(&f->ad, f->ledger);
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
   free(f->dq_m), free(f->fq4), free(f->w4a4), free(f->in_fq4), free(f->df_fq4), free(f->df_in_joint), free(f->slot);
@@ -371,16 +364,16 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
     free(dq_want), free(w4_want);
   }
   ok = ok && repack_weights(f, o->int4, o->no_w4a8, err);
-  ok = ok && adapter_make(f, o->adapter, err);
+  ok = ok && adapter_make(f, o->adapter, &o->adapter_ov, err);
   ok = ok && mg_kv_make(f, o->kv_tokens, o->kv_bytes, err);
   ok = ok && mg_bufs_make(f, o->dflash ? &df_gw : NULL, df_scratch, err);
   ok = ok && mg_df_make(f, o->dflash, &df_gw, !o->no_w4a8, err);
   ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "mg: GPU sync failed at create"));
   if (ok)
   {
-    f->identity = compute_identity(f, o->adapter);
-    f->fixed_bytes =
-        gpu_table_bytes_dq(w->model, f->dev, f->in_fq4, f->dq_m) + f->bufs.bytes + f->d.bufs.bytes + f->df_bytes;
+    f->identity = compute_identity(f);
+    f->fixed_bytes = gpu_table_bytes_dq(w->model, f->dev, f->in_fq4, f->dq_m) + f->bufs.bytes + f->d.bufs.bytes +
+                     f->df_bytes + f->ad.bytes;
   }
   if (!ok)
     return mg_forward_destroy(f), (err && !*err ? osmos_fail(err, "mg: forward not created") : false), NULL;
@@ -395,7 +388,6 @@ bool mg_forward_kv_full(const MgForward *f) { return f && f->kv_full; }
 bool mg_forward_w4a8(const MgForward *f) { return f && f->w4a8; }
 bool mg_forward_int4(const MgForward *f) { return f && f->int4; }
 uint64_t mg_identity(const MgForward *f) { return f ? f->identity : 0; }
-
 void mg_forward_dq_note(const MgForward *f, char *out, size_t cap)
 {
   if (!out || !cap)
@@ -425,4 +417,9 @@ bool mg_calib_register(const MgForward *f, OsmosCalibTap *tap, char err[OSMOS_ER
   if (added == 0 && f->w4a8)
     return osmos_fail(err, "mg: all 2-D matrices are already Q4_K/FQ4 (use --no-int8 to calibrate Q4_K or a BF16/Q8_0 pack)");
   return true;
+}
+
+void mg_forward_adapter_note(const MgForward *f, char *out, size_t cap)
+{
+  osmos_adapter_gpu_note(f ? &f->ad : NULL, out, cap);
 }

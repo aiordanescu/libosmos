@@ -116,6 +116,7 @@ $(BIN_DIR)/gpu/test_engine_ledger_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 $(BIN_DIR)/gpu/test_vision_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 $(BIN_DIR)/gpu/test_dq_all_families_gpu: GPU_TEST_INC := -DOSMOS_ALLOC_COUNT_WRAP
 $(BIN_DIR)/gpu/test_dq_all_families_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
+$(BIN_DIR)/gpu/test_adapter_all_families_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 
 $(BIN_DIR)/gpu/test_ds4_stage_ring_gpu: GPU_TEST_INC := -Isrc/ds4
 

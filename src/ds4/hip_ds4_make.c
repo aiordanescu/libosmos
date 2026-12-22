@@ -294,9 +294,11 @@ Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64
 Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget,
                                const uint64_t *picks, char err[OSMOS_ERR])
 {
-  const ForwardOptions o = {n_layers, max_ctx, budget, picks, FORWARD_MAX_TOKENS, false, false, 0, 0, 0, NULL,
-                            false, 0, NULL, NULL, 0, NULL, false, 0, 0, {NULL, 0, 0.0f, false, false}, false, false,
-                            false, {0}, 0, OSMOS_DQ_NONE, NULL};
+  const ForwardOptions o = {.n_layers = n_layers,
+                            .max_ctx = max_ctx,
+                            .budget = budget,
+                            .picks = picks,
+                            .max_tokens = FORWARD_MAX_TOKENS};
   return forward_create_with(w, &o, err);
 }
 
@@ -466,6 +468,18 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   dspark_index_destroy(dix);
   if (ok && n_stages > 1u)
     ok = ds4_mgpu_create_stages(f, o, o->kv_tokens, layer_lo, layer_hi, err);
+  if (ok && o->adapter && (o->adapter->n_embd != geo->n_embd || o->adapter->n_layers != n_layers))
+    ok = osmos_fail(err, "ds4: an adapter made for other weights");
+  for (uint32_t d = 0; ok && o->adapter && d < n_stages; d++)
+  {
+    Forward *st = f->stages[d];
+    if (n_stages > 1u && hipSetDevice(st->device_id) != hipSuccess)
+      ok = osmos_fail(err, "ds4: hipSetDevice(%d) failed", st->device_id);
+    else
+      ok = osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, st->ledger, &st->ad, err);
+  }
+  if (n_stages > 1u)
+    (void)hipSetDevice(f->device_id);
   ok = ok && fwd_experts(f, budget, picks, o->keep, o->npu != NULL, err);
   for (uint32_t d = 0; ok && d < n_stages; d++)
   {
@@ -503,6 +517,10 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
 struct Drafter *forward_drafter(const Forward *f) { return f ? f->drafter : NULL; }
 
 uint64_t forward_budget(const Forward *f) { return f ? f->budget : 0; }
+void forward_adapter_note(const Forward *f, char *out, size_t cap)
+{
+  osmos_adapter_gpu_note(f ? &f->ad : NULL, out, cap);
+}
 
 bool forward_room(const Forward *f, uint64_t *bytes)
 {
@@ -521,6 +539,7 @@ void fwd_stage_destroy_body(Forward *f)
   for (int r = 0; r <= OPS_MAX_RATIO; r++)
     attn_core_destroy(f->latent[r]), f->latent[r] = NULL;
   w4a4_experts_destroy(&f->w4_ex);
+  osmos_adapter_gpu_free(&f->ad, f->ledger);
   ds4_stage_ring_destroy(&f->stage_ring);
   dev_experts_destroy(&f->dev_ex);
   free((void *)f->vram_tab), f->vram_tab = NULL;
@@ -609,6 +628,16 @@ void forward_probe(Forward *f, OsmosProbe fn, void *arg)
     return;
   f->probe = fn;
   f->probe_arg = arg;
+}
+
+void forward_tap(Forward *f, ds4_tap_fn fn, void *arg)
+{
+  if (!f)
+    return;
+  f->tap = fn, f->tap_arg = arg;
+  for (uint32_t s = 0; s < f->n_stages; s++)
+    if (f->stages[s])
+      f->stages[s]->tap = fn, f->stages[s]->tap_arg = arg;
 }
 
 const float *forward_stream(const Forward *f) { return f ? f->b.h : NULL; }

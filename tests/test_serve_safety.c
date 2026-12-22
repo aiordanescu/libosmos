@@ -1924,6 +1924,25 @@ static void test_cli_dense_quant(void)
   rmdir(dir);
 }
 
+static void test_adapter_cli_overrides(void)
+{
+  ServeArgs a;
+  char err[OSMOS_ERR] = "";
+  char *ok_argv[] = {"osmos-serve",     "--model",  "/m.gguf", "--adapter",        "/a.gguf",
+                     "--adapter-strength", "1.25",  "--adapter-rank", "3",         "--adapter-layers",
+                     "4:28"};
+  assert(serve_cli_parse((int)(sizeof ok_argv / sizeof *ok_argv), ok_argv, &a, err));
+  assert(a.adapter_strength == 1.25f && a.adapter_rank == 3u && !strcmp(a.adapter_layers, "4:28"));
+  char *no_ad[] = {"osmos-serve", "--model", "/m.gguf", "--adapter-rank", "2"};
+  assert(!serve_cli_parse(5, no_ad, &a, err) && strstr(err, "--adapter"));
+  char *bad_str[] = {"osmos-serve", "--model", "/m.gguf", "--adapter", "/a.gguf", "--adapter-strength", "2.5"};
+  assert(!serve_cli_parse(7, bad_str, &a, err));
+  char *bad_rank[] = {"osmos-serve", "--model", "/m.gguf", "--adapter", "/a.gguf", "--adapter-rank", "9"};
+  assert(!serve_cli_parse(7, bad_rank, &a, err));
+  char *bad_lay[] = {"osmos-serve", "--model", "/m.gguf", "--adapter", "/a.gguf", "--adapter-layers", "10:5"};
+  assert(!serve_cli_parse(7, bad_lay, &a, err));
+}
+
 int main(void)
 {
   signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
@@ -1932,6 +1951,7 @@ int main(void)
   test_serve_build_int4();
   test_cli();
   test_cli_dense_quant();
+  test_adapter_cli_overrides();
   test_fit_hint();
   test_images_rows();
   test_multi_and_round();

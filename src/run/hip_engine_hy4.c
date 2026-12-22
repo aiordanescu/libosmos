@@ -6,6 +6,7 @@
 #include "engine_impl.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/hy4/forward.h"
+#include "osmos/model/adapter.h"
 #include "osmos/model/gguf.h"
 
 _Static_assert(HY4_MAX_BACK >= HY4_DFLY_DRAFTS, "a drafted round's tokens within a rollback's reach");
@@ -20,6 +21,7 @@ typedef struct Model
   Hy4Weights *w;
   int *fds;
   int n_fds;
+  OsmosAdapter *ad; /* or NULL */
 } Model;
 
 typedef struct Eng
@@ -39,9 +41,21 @@ static void m_close(void *p)
     if (m->fds[i] >= 0)
       close(m->fds[i]);
   free(m->fds);
+  osmos_adapter_destroy(m->ad);
   hy4_weights_destroy(m->w);
   gguf_destroy(m->g);
   free(m);
+}
+
+static bool adapter_open(Model *m, const char *path, char err[OSMOS_ERR])
+{
+  const Hy4Geometry *geo = &m->w->geo;
+  const GgufTensor *an[HY4_MAX_LAYERS], *fn[HY4_MAX_LAYERS];
+  for (int l = 0; l < geo->n_layers; l++)
+    an[l] = m->w->layer[l].post_attn_norm, fn[l] = m->w->layer[l].post_ffn_norm;
+  const OsmosAdapterPostNorms norms = {m->g, an, fn};
+  m->ad = osmos_adapter_open(path, "hy_v4_flash", geo->n_embd, geo->n_layers, &norms, err);
+  return m->ad != NULL;
 }
 
 static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_ERR])
@@ -61,8 +75,11 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
     if ((m->fds[i] = open(m->g->paths[i], O_RDONLY)) < 0)
       return osmos_fail(err, "a model file not opened (its Engram rows' reads)"), m_close(m), NULL;
   const Hy4Geometry *geo = &m->w->geo;
+  if (files->adapter && !adapter_open(m, files->adapter, err))
+    return m_close(m), NULL;
   *facts = (OsmosFacts){"hy_v4_flash", (uint32_t)geo->n_vocab, geo->native_ctx, HY4_LOGIT_ROWS, 0, true,
-                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0};
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0,
+                        (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = hy4_kv_page_bytes(geo, false);
   return m;
@@ -108,7 +125,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .int4_dense = o->int4_dense,
                          .kv_tokens = kv_tokens,
                          .dense_quant = o->dense_quant,
-                         .calib = calib};
+                         .calib = calib,
+                         .adapter = m->ad,
+                         .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers}};
   e->f = hy4_forward_create(m->w, m->fds, &ho, err);
   osmos_calib_destroy(calib);
   if (!e->f)
@@ -129,6 +148,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_used = hy4_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = hy4_forward_resident_frac(f);
   hy4_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
+  hy4_forward_adapter_note(f, s->adapter, sizeof s->adapter);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -215,10 +235,12 @@ static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[
   return hy4_calib_register(((const Eng *)p)->f, tap, err);
 }
 
+static void e_tap(void *p, OsmosTapFn fn, void *ctx) { hy4_forward_tap(((Eng *)p)->f, fn, ctx); }
+
 const OsmosFamily osmos_hy4 = {
     "hy_v4_flash",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_INT4,
-    0u,
+    OSMOS_FILES_ADAPTER,
     m_open, m_close, e_create, e_destroy, e_identity, e_stats,
     e_step, e_kept, e_block, s_create, s_destroy, s_reset, s_prompt, s_rollback,
     s_reach, s_position, s_state_bytes, s_save_to, s_load_from, s_seed, s_draft_all,
@@ -234,4 +256,5 @@ const OsmosFamily osmos_hy4 = {
     NULL,
     NULL,
     e_calib_register,
+    e_tap,
 };

@@ -5,8 +5,8 @@
 #include "api.h"
 #include "osmos/model/dense_quant.h"
 
-#define CONFIG_ARGS_MAX 96 /* config_argv's every flag and its NULL */
-#define CONFIG_NUMS_MAX 24 /* bump-allocated numeric string slots for config_argv */
+#define CONFIG_ARGS_MAX 112 /* config_argv's every flag and its NULL */
+#define CONFIG_NUMS_MAX 32  /* bump-allocated numeric string slots for config_argv */
 
 /* a pack's osmos.json (the installer's: tools/install/layout.py) - what the engine is started with */
 typedef struct Config
@@ -16,6 +16,9 @@ typedef struct Config
   ApiIgnore ignore;      /* ignore_fields: unknown request fields dropped unread (api.h) */
   char model[PATH_MAX], engram[PATH_MAX], picks[PATH_MAX], drafter[PATH_MAX], overlay[PATH_MAX], lsa[PATH_MAX];
   char adapter[PATH_MAX];
+  double adapter_strength;
+  unsigned adapter_rank;
+  char adapter_layers[32];
   double budget_gib, drafted_budget_gib; /* fixed budget, plain and drafting; 0: auto (drafted falls back to budget_gib) */
   bool fill_set;                         /* fill_gib given: osmos-serve's --fill; else 8 GiB */
   double fill_gib;

@@ -19,6 +19,7 @@ static bool embed(Hy4Forward *f, uint32_t n)
   const GgufTensor *t = f->w->embed;
   const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc;
   return q4x_rows(t->type, hy4_dev(f, t), t->bytes / t->dims[1], D, f->tok, n, f->xn, f->st) &&
+         osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_EMBED, -1, f->xn, n, D, f->st) &&
          q4x_streams(f->xn, n, hc, D, f->h, f->st);
 }
 

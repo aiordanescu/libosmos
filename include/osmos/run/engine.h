@@ -29,7 +29,7 @@ typedef struct OsmosFiles
   const char *table;   /* DeepSeek's Engram table: a file of its own beside the shards */
   const char *overlay; /* a patch's tensors in place of the model's (an abliteration) */
   const char *lsa;     /* latent sparse attention's maps (LFM3's), NULL dense */
-  const char *adapter; /* a residual-direction adapter applied as the model runs (Muse's: osmos/mg/adapter.h) */
+  const char *adapter; /* residual-direction adapter applied at runtime across any family (osmos/model/adapter.h) */
 } OsmosFiles;
 
 /* what the server sizes itself by, before any build */
@@ -52,6 +52,8 @@ typedef struct OsmosFacts
   uint64_t kv_q4_page_bytes;      /* bytes per KV_PAGE_TOKENS shared KV pool page under --kv-q4 (0 if unsupported) */
   uint64_t lane_state_bytes;      /* conservative non-KV per-lane GPU state bytes (recurrent/SSM/scratch; 0 if minor) */
   uint32_t read_batch_cap;        /* max tokens in a multi-lane batched prefill when drafting (0: no extra cap) */
+  uint32_t n_layers;              /* transformer block count (for adapter validation & extraction) */
+  uint32_t d_model;               /* residual stream width n_embd (always populated across every family) */
 } OsmosFacts;
 
 typedef struct OsmosOptions
@@ -115,6 +117,10 @@ typedef struct OsmosOptions
   int cpu_threads;             /* CPU offload worker threads for RAM-resident experts (0: off, GPU only) */
   OsmosDenseQuant dense_quant; /* on-the-fly GPU dense quantization (--q8-dense / --q5k-dense, engine-wide) */
   const char *calib;           /* optional GGUF imatrix path (--calib; requires dense_quant != OSMOS_DQ_NONE) */
+  /* runtime overrides for OsmosFiles.adapter (0 / NULL: keep adapter file defaults; refused without an adapter) */
+  float adapter_strength;     /* (0, OSMOS_ADAPTER_STRENGTH_MAX] (osmos-serve's --adapter-strength) */
+  uint32_t adapter_rank;      /* 1..file_rank (osmos-serve's --adapter-rank) */
+  const char *adapter_layers; /* "lo:hi" half-open layer range (osmos-serve's --adapter-layers) */
 } OsmosOptions;
 
 /*
@@ -192,6 +198,7 @@ typedef struct OsmosStats
                                     none are pruned */
   float resident_frac;           /* expert cache pool room / live expert bytes (0..1; 1.0 when whole/non-streaming) */
   char recur[256];               /* the looped adapter as built (recur_line): "" without one, or at T = 1 */
+  char adapter[128];             /* residual-direction adapter summary ("" when none) */
   char devices_note[128];        /* multi-GPU stage layout summary ("" on single-GPU) */
   char dense_quant[128];         /* dynamic dense quantization summary ("" when off) */
 } OsmosStats;
@@ -206,6 +213,10 @@ uint64_t osmos_identity(const Osmos *e);
 bool osmos_room(const Osmos *e, uint64_t *bytes);
 bool osmos_machine_room(uint64_t ram_kept, uint64_t *bytes);
 void osmos_stats(const Osmos *e, OsmosStats *s);
+/* Optional per-layer residual tap after layer `layer` (0..n_layers-1). `dev_h` is a device buffer on the current GPU
+   holding `[n][n_streams][dim]` F32 (n_streams == 1 for standard residual, hc/W for HC/Wide-Residual). NULL disables. */
+typedef void (*OsmosTapFn)(void *ctx, int layer, const float *dev_h, uint32_t n, uint32_t n_streams, uint32_t dim);
+void osmos_tap(Osmos *e, OsmosTapFn fn, void *ctx);
 
 /* On-device activation calibration: attach a zero-overhead observer to all resident 2-D linear weights, run
    osmos_read() / osmos_batch() on calibration text, then save a llama.cpp-compatible GGUF v3 imatrix file. */

@@ -8,6 +8,7 @@
 #include "engine_impl.h"
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/model/adapter.h"
 #include "osmos/model/gguf.h"
 #include "osmos/text/answer.h"
 #include "osmos/run/fit.h"
@@ -82,6 +83,7 @@ OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR])
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
   m->fam = fam;
+  m->has_adapter = files->adapter != NULL;
   if (!engine_named(fam, err, (m->impl = fam->open(files, &m->facts, err)) != NULL))
     return free(m), NULL;
   m->facts.keeps = (fam->takes & OSMOS_TAKES_KEEP) != 0;
@@ -161,6 +163,15 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
     return osmos_fail(err, "calib requires --q8-dense or --q5k-dense"), NULL;
   if (o->calib && o->calib[0] && !osmos_calib_check_file(o->calib, m->fam->arch, err))
     return NULL;
+  if ((o->adapter_strength != 0.0f || o->adapter_rank != 0u || (o->adapter_layers && o->adapter_layers[0])) &&
+      !m->has_adapter)
+    return osmos_fail(err, "adapter_strength, adapter_rank and adapter_layers require an adapter (--adapter)"), NULL;
+  if (o->adapter_strength != 0.0f &&
+      (!isfinite(o->adapter_strength) || !(o->adapter_strength > 0.0f) || o->adapter_strength > OSMOS_ADAPTER_STRENGTH_MAX))
+    return osmos_fail(err, "adapter_strength: %g outside (0, %g]", (double)o->adapter_strength,
+                      (double)OSMOS_ADAPTER_STRENGTH_MAX), NULL;
+  if (o->adapter_rank > OSMOS_ADAPTER_MAX_RANK)
+    return osmos_fail(err, "adapter_rank: %u exceeds max rank %u", o->adapter_rank, OSMOS_ADAPTER_MAX_RANK), NULL;
   const char *opt = untaken(m->fam, o);
   if (opt) /* (refused before anything is made, the family named) */
     return engine_named(m->fam, err, osmos_fail(err, "an option it does not take: %s", opt)), NULL;
@@ -287,6 +298,12 @@ void osmos_stats(const Osmos *e, OsmosStats *s)
     if (ledger_is_discrete(e->ledger))
       s->vram_held += ledger_vram_taken(e->ledger), s->ram_held += ledger_ram_taken(e->ledger);
   }
+}
+
+void osmos_tap(Osmos *e, OsmosTapFn fn, void *ctx)
+{
+  if (e && e->fam->tap)
+    e->fam->tap(e->impl, fn, ctx);
 }
 
 /* a batch's step, every family's one path: the checks, the runs, the family's step; the rows the kept view reads its

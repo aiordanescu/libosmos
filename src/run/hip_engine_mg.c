@@ -3,9 +3,9 @@
 #include <string.h>
 
 #include "engine_impl.h"
-#include "osmos/mg/adapter.h"
 #include "osmos/mg/forward.h"
 #include "osmos/mg/weights.h"
+#include "osmos/model/adapter.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/q4x/dflash_llama.h"
@@ -21,7 +21,7 @@ typedef struct Model
 {
   Gguf *g;
   MgWeights *w;
-  MgAdapter *ad; /* or NULL */
+  OsmosAdapter *ad; /* or NULL */
 } Model;
 
 typedef struct Eng
@@ -32,6 +32,8 @@ typedef struct Eng
   uint64_t draft_passes;
   uint32_t round_tokens;
   uint32_t seed_window;
+  OsmosTapFn tap;
+  void *tap_ctx;
 } Eng;
 
 static void m_close(void *p)
@@ -39,7 +41,7 @@ static void m_close(void *p)
   Model *m = p;
   if (!m)
     return;
-  mg_adapter_destroy(m->ad);
+  osmos_adapter_destroy(m->ad);
   mg_weights_destroy(m->w);
   gguf_destroy(m->g);
   free(m);
@@ -47,11 +49,12 @@ static void m_close(void *p)
 
 static bool adapter_open(Model *m, const char *path, char err[OSMOS_ERR])
 {
-  Gguf *g = gguf_create(path, err);
-  if (!g)
-    return false;
-  m->ad = mg_adapter_create(g, m->w, err);
-  gguf_destroy(g);
+  const MgGeometry *geo = &m->w->geo;
+  const GgufTensor *an[MG_MAX_LAYERS], *fn[MG_MAX_LAYERS];
+  for (int l = 0; l < geo->n_layers; l++)
+    an[l] = m->w->layer[l].attn_post_norm, fn[l] = m->w->layer[l].ffn_post_norm;
+  const OsmosAdapterPostNorms norms = {m->g, an, fn};
+  m->ad = osmos_adapter_open(path, "muse-glimmer", geo->n_embd, geo->n_layers, &norms, err);
   return m->ad != NULL;
 }
 
@@ -66,7 +69,8 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
     return m_close(m), NULL;
   const MgGeometry *geo = &m->w->geo;
   *facts = (OsmosFacts){"muse-glimmer", (uint32_t)geo->n_vocab, geo->native_ctx, MG_LOGIT_ROWS,
-                        Q4X_DFLASH_WINDOW_MAX, false, 0, 0, false, true, (uint32_t)geo->n_embd, 0, 0, 0, 0, 0, 0};
+                        Q4X_DFLASH_WINDOW_MAX, false, 0, 0, false, true, (uint32_t)geo->n_embd, 0, 0, 0, 0, 0, 0,
+                        (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = mg_kv_page_bytes(geo, MG_KV_Q4_1);
   return m;
@@ -122,6 +126,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .dense_quant = o->dense_quant,
       .calib = calib,
       .adapter = m->ad,
+      .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers},
   };
   e->f = mg_forward_create(m->w, &mo, err);
   osmos_calib_destroy(calib);
@@ -146,6 +151,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = 1.0f;
   mg_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
+  mg_forward_adapter_note(f, s->adapter, sizeof s->adapter);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -221,6 +227,20 @@ static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[
   return mg_calib_register(fwd(p), tap, err);
 }
 
+static void mg_tap_wrap(void *arg, int layer, const float *dev_h, uint32_t n, uint32_t dim)
+{
+  const Eng *e = arg;
+  if (e->tap)
+    e->tap(e->tap_ctx, layer, dev_h, n, 1u, dim);
+}
+
+static void e_tap(void *p, OsmosTapFn fn, void *ctx)
+{
+  Eng *e = p;
+  e->tap = fn, e->tap_ctx = ctx;
+  mg_forward_tap(e->f, fn ? mg_tap_wrap : NULL, fn ? e : NULL);
+}
+
 const OsmosFamily osmos_mg = {
     "muse-glimmer",
     OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_VISION | OSMOS_TAKES_INT4,
@@ -260,4 +280,5 @@ const OsmosFamily osmos_mg = {
     e_step_spans,
     e_seed_window,
     e_calib_register,
+    e_tap,
 };
