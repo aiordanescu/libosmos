@@ -899,8 +899,9 @@ __device__ inline bool dsa_dense2_pair(uint32_t t0, uint32_t n_tokens, const uin
   return t0 + 1u < n_tokens && seq_of[t0] == seq_of[t0 + 1u] && (!npick || (npick[t0] == 0 && npick[t0 + 1u] == 0));
 }
 
-// Register-resident 8-way mux avoiding local-memory stack spills on runtime index jr = (j + d16) & 7u
+// w[idx] at a runtime index: on CUDA an 8-way mux in registers (indexing spills w to the stack); AMD indexes registers
 __device__ inline uint32_t pick_u32_8(const uint32_t (&w)[8], uint32_t idx) {
+  if constexpr (!osmos_cuda) return w[idx];
   const uint32_t a = (idx & 1u) ? w[1] : w[0];
   const uint32_t b = (idx & 1u) ? w[3] : w[2];
   const uint32_t c = (idx & 1u) ? w[5] : w[4];

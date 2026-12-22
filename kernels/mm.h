@@ -355,14 +355,14 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
     if (CT == 1 && wave != 0 && !kSpread) return;
     if (wave == 0 || kSpread) {
       constexpr int kPer = kSpread ? (8 + S::kWaves - 1) / S::kWaves : 8;
-#pragma unroll
+      OSMOS_CUDA_UNROLL
       for (int u = 0; u < kPer; u++) {
         const int j = kSpread ? wave + u * S::kWaves : u;
         if constexpr (kSpread)
           if (j >= 8) break;
         const uint32_t t = c0 + ct * kTile + osmos_acc_col(j);
         float s = part[j * kWave + lane];
-#pragma unroll
+        OSMOS_CUDA_UNROLL
         for (int v = 1; v < S::kWaves; v++) s += part[(v * 8 + j) * kWave + lane];
         if constexpr (E) {
           if (!ep.plain) {

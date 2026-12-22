@@ -62,6 +62,7 @@ __device__ inline osmos_i8 osmos_wmma_i4(osmos_i2 a, osmos_i2 b, osmos_i8 c) {
 // of K each), B's 16 columns in an x16 fragment (column c's 16 of K at frag + 16 c), D an osmos_f8 a lane whose
 // element j is row osmos_acc_row(j), column osmos_acc_col(j). here RDNA's: a lane row / column lane % 16 whole
 constexpr bool osmos_cuda = false;
+#define OSMOS_CUDA_UNROLL  // a loop unrolled on CUDA alone (its indexed arrays spill); AMD's compiler picks
 typedef osmos_h16 osmos_fa;
 typedef osmos_h16 osmos_fb;
 __device__ inline osmos_fa osmos_load_a(const _Float16* rows, int stride) {
@@ -298,6 +299,7 @@ __device__ inline osmos_f8 osmos_wmma_f16(osmos_h16 a, osmos_h16 b, osmos_f8 c) 
 // q = l % 4 - A's pairs (row g | g + 8, K 2q | 2q + 8), B's (K 2q | 2q + 8, column g | 8 + g), D's (row g | g + 8,
 // column 2q, 2q + 1 | 8 + those). every pair two adjacent f16s: one 32-bit load
 constexpr bool osmos_cuda = true;
+#define OSMOS_CUDA_UNROLL _Pragma("unroll")
 struct osmos_fa { uint32_t r[4]; };
 struct osmos_fb { uint32_t r[4]; };  // [n half][K 2q, 2q + 8]
 __device__ inline uint32_t osmos_pair(const _Float16* p) { return *(const uint32_t*) p; }
