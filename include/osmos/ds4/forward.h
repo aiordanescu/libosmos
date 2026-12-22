@@ -184,8 +184,8 @@ seq_prompt
   windows through the layers past the model's last KV source, (those layers) (window - 1) + 1 positions - then skip
   those layers (DeepSeek-V4.1's decoder, whose state of a prompt token is its windows); the last KV source still runs
   for every token. the logits of every token from end - 1 on, and every stream and logit after, are the bits of the
-  whole run. raised as the prompt grows (a later turn's); false for no sequence, an end past max_ctx, or one lower
-  than before.
+  whole run. raised as the prompt grows (a later turn's); false for no sequence, an end past max_ctx, one lower
+  than before, or one whose reach takes in a token that skipped them (a state saved part-way through a longer prompt).
 
 seq_reach
   the most seq_rollback takes now: SEQ_MAX_BACK less what rollbacks since its last step took (back to back, no step

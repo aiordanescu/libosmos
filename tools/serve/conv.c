@@ -9,13 +9,14 @@
 bool conv_create(Conv *c, const Server *sv)
 {
   memset(c, 0, sizeof *c);
+  c->read_every = osmos_reads_apart(sv->e) ? SERVE_READ_POINT : 0;
   return (c->s = oseq_create(sv->e, c->err)) != NULL;
 }
 
 void conv_destroy(Conv *c)
 {
   oseq_destroy(c->s);
-  free(c->held.v), free(c->prompt.buf), free(c->user.buf);
+  free(c->held.v), free(c->prompt.buf), free(c->user.buf), free(c->read.buf);
   free(c->read_seqs), free(c->read_toks), free(c->read_spans);
   memset(c, 0, sizeof *c);
 }
@@ -23,7 +24,7 @@ void conv_destroy(Conv *c)
 bool conv_restart(Conv *c, const Server *sv)
 {
   (void)sv;
-  c->held.n = 0, c->prompt.n = 0, c->user.n = 0, c->prompt_len = 0, c->share = 0;
+  c->held.n = 0, c->prompt.n = 0, c->user.n = 0, c->read.n = 0, c->prompt_len = 0, c->share = 0;
   return oseq_reset(c->s, c->err);
 }
 
@@ -55,6 +56,8 @@ static void drop_past(Conv *c, uint32_t n)
     c->prompt.n = 0;
   if (c->user.n > n)
     c->user.n = 0;
+  if (c->read.n > n)
+    c->read.n = 0;
 }
 
 static bool go_back(Conv *c, const Server *sv, Point *pt, bool *loaded)
@@ -84,8 +87,11 @@ bool conv_cancel_read(Conv *c, const Server *sv)
   }
   const uint32_t a = c->prompt.n && c->prompt.n <= c->held.n ? c->prompt.n : 0;
   const uint32_t b = c->user.n && c->user.n <= c->held.n ? c->user.n : 0;
-  if (!a && !b)
+  const uint32_t r = c->read.n && c->read.n <= c->held.n ? c->read.n : 0;
+  if (!a && !b && !r)
     return conv_restart(c, sv);
+  if (r > a && r > b)
+    return go_back(c, sv, &c->read, NULL); /* the points under it kept: a prompt edited before resending needs them */
   if (a > b)
     return go_back(c, sv, &c->prompt, NULL);
   const bool ok = go_back(c, sv, &c->user, NULL);
@@ -160,7 +166,9 @@ void conv_set_aside(Conv *c, const Server *sv)
 {
   if (!sv->slots || !c->held.n)
     return;
-  if (osmos_reads_apart(sv->e))
+  /* a cancelled read's point is all of prompt math: kept whole, not from an earlier point (conv_prompt has the
+     engine refuse an end too near it) */
+  if (osmos_reads_apart(sv->e) && !(c->read.n && c->read.n == c->held.n))
   {
     if (c->prompt.n && c->held.n > c->prompt.n)
     {

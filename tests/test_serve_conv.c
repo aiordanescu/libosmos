@@ -31,10 +31,13 @@ struct OsmosSeq
   bool decoded_math;
   bool seeded;
   int32_t dlo, dhi; /* the drafter's seeded rows, contiguous (ds4's drafter_seed) */
+  int32_t dec_from; /* the first position not skipped (ds4's decoder skip, g_skip its reach) */
 };
 
 static int32_t g_window = 0;            /* the drafter's window the mock checks a point against (sv.window) */
 static int g_marks = 0, g_marks_full = 0; /* points saved; of them, with the full window seeded */
+
+static int32_t g_skip = 0; /* the decoder skip's reach before a prompt's end (0: none) */
 
 static bool g_fail_mark_save = false;
 static bool g_fail_mark_load = false;
@@ -86,12 +89,13 @@ bool oseq_reset(OsmosSeq *s, char err[OSMOS_ERR])
 {
   (void)err;
   s->pos = 0, s->prompt_end = 0, s->decoded_math = false, s->seeded = false, s->dlo = 0, s->dhi = 0;
+  s->dec_from = 0;
   return true;
 }
 
 bool oseq_prompt(OsmosSeq *s, uint32_t end)
 {
-  if ((int32_t)end <= s->pos)
+  if ((int32_t)end <= s->pos || (s->dec_from && s->dec_from + g_skip > (int32_t)end))
     return false;
   s->prompt_end = (int32_t)end;
   return true;
@@ -114,15 +118,15 @@ uint32_t oseq_reach(const OsmosSeq *s)
 }
 
 int32_t oseq_position(const OsmosSeq *s) { return s ? s->pos : -1; }
-uint64_t oseq_state_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t) * 2; }
-uint64_t oseq_mark_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t) * 2; }
+uint64_t oseq_state_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t) * 3; }
+uint64_t oseq_mark_bytes(const OsmosSeq *s) { return (void)s, sizeof(int32_t) * 3; }
 
 bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
   if (g_fail_mark_save)
     return osmos_fail(err, "injected mark save fail");
-  assert(bytes == sizeof(int32_t) * 2);
-  int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
+  assert(bytes == sizeof(int32_t) * 3);
+  int32_t v[3] = {s->pos, s->decoded_math ? 1 : 0, s->dec_from};
   memcpy(out, v, sizeof v);
   const int32_t need_lo = s->pos > g_window ? s->pos - g_window : 0;
   g_marks++, g_marks_full += s->dlo <= need_lo && s->dhi >= s->pos;
@@ -134,10 +138,10 @@ bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_
   g_mark_load_calls++;
   if (g_fail_mark_load)
     return osmos_fail(err, "injected mark load fail");
-  assert(bytes == sizeof(int32_t) * 2);
-  int32_t v[2];
+  assert(bytes == sizeof(int32_t) * 3);
+  int32_t v[3];
   memcpy(v, in, sizeof v);
-  s->pos = v[0], s->decoded_math = v[1] != 0;
+  s->pos = v[0], s->decoded_math = v[1] != 0, s->dec_from = v[2];
   return true;
 }
 
@@ -151,8 +155,8 @@ bool oseq_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]
   g_save_pos = s->pos, g_save_end = s->prompt_end;
   const int32_t need_lo = s->pos > g_window ? s->pos - g_window : 0;
   g_save_seeded = s->dlo <= need_lo && s->dhi >= s->pos;
-  assert(bytes == sizeof(int32_t) * 2);
-  int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
+  assert(bytes == sizeof(int32_t) * 3);
+  int32_t v[3] = {s->pos, s->decoded_math ? 1 : 0, s->dec_from};
   memcpy(out, v, sizeof v);
   return true;
 }
@@ -161,18 +165,18 @@ bool oseq_save_to(const OsmosSeq *s, StateSink sink, void *ctx, char err[OSMOS_E
 {
   (void)err;
   g_save_calls++;
-  int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
+  int32_t v[3] = {s->pos, s->decoded_math ? 1 : 0, s->dec_from};
   return sink(ctx, v, sizeof v);
 }
 
 bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
 {
   (void)err;
-  assert(bytes == sizeof(int32_t) * 2);
-  int32_t v[2];
+  assert(bytes == sizeof(int32_t) * 3);
+  int32_t v[3];
   if (!src(ctx, v, sizeof v))
     return false;
-  s->pos = v[0], s->decoded_math = v[1] != 0;
+  s->pos = v[0], s->decoded_math = v[1] != 0, s->dec_from = v[2];
   return true;
 }
 
@@ -186,6 +190,8 @@ bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t
   {
     assert(seqs[i] != NULL);
     assert(!(e->apart && seqs[i]->decoded_math)); /* reading on top of decoded_math when reads_apart is a determinism bug */
+    if (g_skip && seqs[i]->pos + g_skip < seqs[i]->prompt_end)
+      seqs[i]->dec_from = seqs[i]->pos + 1;
     seqs[i]->pos++;
   }
   g_plain_reads++;
@@ -877,6 +883,97 @@ int main(void)
     conv_destroy(&c2);
     conv_destroy(&c1);
     slots_destroy(s18);
+  }
+
+  /* 19) a long read cancelled part-way goes on from its last point, not from its start:
+         (a) cancelled again and again, each read goes on from the last's furthest point; no stop of the read's own
+         (b) the last prompt's point is still there under it, for a prompt edited before resending
+         (c) set aside after the cancel, the slot holds all that was kept
+         (d) a prompt that ends within the decoder skip's reach of such a point, held or from a slot: read whole
+         (e) a point that could not be saved: none, so back to the start
+         (f) lanes read together take theirs too
+         (g) a family that does not read apart takes none */
+  {
+    Slots *s19 = slots_create(&so, err);
+    assert(s19);
+    Server v19 = sv;
+    v19.slots = s19, v19.window = 8;
+    g_window = 8, g_skip = 20, eng.apart = true;
+    int32_t p[120], q[120];
+    for (int t = 0; t < 120; t++)
+      p[t] = 50000 + t, q[t] = t < 45 ? p[t] : 51000 + t;
+    Conv r;
+    assert(conv_create(&r, &v19) && r.read_every == SERVE_READ_POINT);
+    r.read_every = 16;
+
+    /* (a) */
+    assert(conv_continue(&r, &v19, p, 100) && conv_prompt(&r, &v19, 100, 0) && r.s->prompt_end == 100);
+    g_marks = 0;
+    const uint32_t reads = g_plain_reads;
+    for (int k = 0; k < 5; k++)
+      assert(conv_read(&r, &v19, G(p), 10, 100, 0, true, &row));
+    assert(g_plain_reads == reads + 5 && g_marks == 2); /* at 20 and 40, the steps as they were */
+    assert(r.held.n == 50 && conv_cancel_read(&r, &v19));
+    assert(r.held.n == 40 && r.s->pos == 40 && r.prompt_len == 40);
+    assert(conv_continue(&r, &v19, p, 110) && r.held.n == 40 && !strcmp(r.via, "held"));
+    assert(conv_prompt(&r, &v19, 110, 0) && r.held.n == 40);
+    for (int k = 0; k < 3; k++)
+      assert(conv_read(&r, &v19, G(p), 10, 110, 0, true, &row));
+    assert(r.held.n == 70 && conv_cancel_read(&r, &v19) && r.held.n == 60);
+    assert(conv_continue(&r, &v19, p, 120) && r.held.n == 60 && conv_prompt(&r, &v19, 120, 0));
+    assert(conv_read(&r, &v19, G(p), 60, 120, 0, true, &row));
+    assert(r.held.n == 120 && r.prompt.n == 119 && r.s->prompt_end == 120);
+
+    /* (b) */
+    assert(conv_restart(&r, &v19));
+    assert(conv_continue(&r, &v19, p, 41) && conv_prompt(&r, &v19, 41, 0));
+    assert(conv_read(&r, &v19, G(p), 41, 41, 0, true, &row) && r.prompt.n == 40);
+    append_decoded(&r, p[41]);
+    assert(conv_continue(&r, &v19, p, 120) && r.held.n == 40 && conv_prompt(&r, &v19, 120, 0));
+    assert(conv_read(&r, &v19, G(p), 40, 120, 0, true, &row) && conv_read(&r, &v19, G(p), 3, 120, 0, true, &row));
+    assert(conv_cancel_read(&r, &v19) && r.held.n == 80 && r.prompt.n == 40);
+    assert(conv_reach(&r, &v19, p, 120) == 80 && conv_reach(&r, &v19, q, 120) == 40);
+
+    /* (c) */
+    conv_set_aside(&r, &v19);
+    uint32_t len = 0;
+    assert(slots_find(s19, p, 119, 0, &len) >= 0 && len == 80);
+
+    /* (d) */
+    assert(conv_continue(&r, &v19, p, 99) && r.held.n == 80 && conv_prompt(&r, &v19, 99, 0));
+    assert(r.held.n == 0 && r.s->pos == 0 && r.s->prompt_end == 99 && !strcmp(r.via, "none"));
+    assert(conv_continue(&r, &v19, p, 99) && !strcmp(r.via, "slot") && conv_prompt(&r, &v19, 99, 0) && !r.held.n);
+    assert(conv_continue(&r, &v19, p, 100) && !strcmp(r.via, "slot") && conv_prompt(&r, &v19, 100, 0));
+    assert(r.held.n == 80 && r.s->prompt_end == 100);
+
+    /* (e) */
+    assert(conv_restart(&r, &v19) && !r.read.n && conv_prompt(&r, &v19, 120, 0));
+    assert(conv_read(&r, &v19, G(q), 20, 120, 0, true, &row) && r.read.n == 20);
+    g_fail_mark_save = true;
+    assert(conv_read(&r, &v19, G(q), 20, 120, 0, true, &row) && r.held.n == 40 && !r.read.n);
+    g_fail_mark_save = false;
+    assert(conv_cancel_read(&r, &v19) && r.held.n == 0);
+
+    /* (f) */
+    Conv r2;
+    assert(conv_create(&r2, &v19));
+    r2.read_every = 16;
+    assert(conv_prompt(&r, &v19, 120, 0) && conv_prompt(&r2, &v19, 120, 0));
+    Conv *two[2] = {&r, &r2};
+    const Gen gp = {.ids = p, .n = 120, .spec = 1}, gq = {.ids = q, .n = 120, .spec = 1};
+    const Gen *const both[2] = {&gp, &gq};
+    const uint32_t ks[2] = {20, 10};
+    uint32_t rows[2];
+    assert(conv_read_batch(two, both, ks, 2, &v19, rows, err) && r.read.n == 20 && !r2.read.n);
+    conv_destroy(&r2);
+
+    /* (g) */
+    conv_destroy(&r);
+    eng.apart = false;
+    assert(conv_create(&r, &v19) && r.read_every == 0);
+    conv_destroy(&r);
+    eng.apart = true, g_window = 0, g_skip = 0;
+    slots_destroy(s19);
   }
 
   conv_destroy(&c);
