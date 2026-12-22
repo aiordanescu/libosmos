@@ -24,6 +24,7 @@ typedef struct MgSeq MgSeq;
 struct Q4xDflash;
 struct OsmosLedger;
 struct OsmosCalibTap;
+struct MgAdapter;
 
 typedef enum MgKvType
 {
@@ -51,6 +52,7 @@ typedef struct MgOptions
   bool vision;                   /* allow MgSpan image embeddings in steps */
   struct OsmosLedger *ledger;    /* borrowed GPU/pinned accounting ledger (NULL: uncounted) */
   const struct Q4xDflash *dflash; /* borrowed DFlash-2 drafter (NULL: disabled) */
+  const struct MgAdapter *adapter; /* a residual-direction adapter (osmos/mg/adapter.h; NULL: none), read at create */
   uint32_t dflash_window;        /* drafter SWA context ring override (0: file's sliding_window) */
   OsmosDenseQuant dense_quant;   /* optional on-the-fly GPU dense quantization (OSMOS_DQ_NONE = source precision) */
   const OsmosCalib *calib;       /* optional borrowed imatrix calibration for dense_quant (NULL = uncalibrated) */

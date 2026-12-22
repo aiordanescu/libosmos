@@ -166,7 +166,7 @@ int main(int argc, char **argv)
   sv.draft_max = a.draft_max, sv.draft_cum = a.draft_cum, sv.ram_kept = a.ram_kept;
   memcpy(sv.eos, a.eos, sizeof sv.eos), sv.n_eos = a.n_eos;
 
-  const OsmosFiles files = {a.model, a.engram, a.overlay, a.lsa};
+  const OsmosFiles files = {a.model, a.engram, a.overlay, a.lsa, a.adapter};
   int rc = 2;
   Conv *conv = NULL;
   OsmosModel *m = osmos_open(&files, err);

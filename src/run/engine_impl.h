@@ -40,6 +40,7 @@ enum
   OSMOS_FILES_TABLE = 1u << 0,
   OSMOS_FILES_OVERLAY = 1u << 1,
   OSMOS_FILES_LSA = 1u << 2,
+  OSMOS_FILES_ADAPTER = 1u << 3,
 };
 
 /* the options a family takes (OsmosFamily's takes): one set past the family's refused by osmos_create, the option

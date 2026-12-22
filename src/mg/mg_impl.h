@@ -23,6 +23,7 @@
 #include "osmos/gpu/w4a4.h"
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
+#include "osmos/mg/adapter.h"
 #include "osmos/mg/forward.h"
 #include "osmos/model/qtype.h"
 #include "osmos/q4x/dflash.h"
@@ -72,6 +73,9 @@ struct MgForward
   bool all_ffn_w4a4; /* true when every layer's ffn_gate/up/down is repacked to W4H32 */
   bool vision;
   uint64_t identity;
+
+  float *ad_rows; /* the adapter's unit vectors on the GPU (mg_adapter_row), NULL without one */
+  float ad_strength;
 
   void **dev;  /* raw GGUF tensors on GPU (index in w->model->tensors); NULL for repacked tensors */
   void **fq4;  /* repacked FQ4 buffers (owned in f->bufs); NULL if tensor stays in dev or w4a4 */
@@ -277,6 +281,9 @@ bool mg_mat_pair_or_fb(MgForward *f, const GgufTensor *t0, uint32_t r0, float *y
                        float *y1, uint32_t cols, const float *x, const Fq4Act *act, const W4a4Act *w4, uint32_t n,
                        bool *x16_ready);
 bool mg_seen(MgForward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
+
+/* hip_mg_mat.c: the adapter's direction taken out of n rows a site wrote (true, nothing queued, without an adapter) */
+bool mg_adapt(MgForward *f, uint32_t row, float *y, uint32_t n);
 
 /* hip_mg_layer.c */
 bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, bool fuse_out, bool head_x16,

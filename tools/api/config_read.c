@@ -130,6 +130,8 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
                : config_fail(err, "mean or hc_mixed", k);
   if (!strcmp(k, "overlay"))
     return config_path_val(v, cfg_dir, c->overlay, sizeof c->overlay, false, k, err);
+  if (!strcmp(k, "adapter"))
+    return config_path_val(v, cfg_dir, c->adapter, sizeof c->adapter, false, k, err);
   if (!strcmp(k, "lsa"))
     return config_path_val(v, cfg_dir, c->lsa, sizeof c->lsa, false, k, err);
   if (!strcmp(k, "npu"))
