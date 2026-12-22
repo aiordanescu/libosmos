@@ -815,6 +815,22 @@ static int count_line_prefix(const char *s, size_t n, const char *pfx)
   return cnt;
 }
 
+/* the whole of s; a server that has already exited reads no more, and that ends it */
+static void pipe_send(int fd, const char *s, size_t n)
+{
+  while (n)
+  {
+    const ssize_t w = write(fd, s, n);
+    if (w > 0)
+      s += w, n -= (size_t)w;
+    else if (w < 0 && errno != EAGAIN && errno != EINTR)
+    {
+      assert(errno == EPIPE);
+      return;
+    }
+  }
+}
+
 static void *pipe_driver_thread(void *arg)
 {
   PipeDriver *d = arg;
@@ -837,28 +853,14 @@ static void *pipe_driver_thread(void *arg)
     }
     else if (!after_sent && d->after_marker && d->after_bytes && strstr(d->out_buf, d->after_marker))
     {
-      const size_t al = strlen(d->after_bytes);
-      size_t ao = 0;
-      while (ao < al)
-      {
-        const ssize_t w = write(d->in_wfd, d->after_bytes + ao, al - ao);
-        if (w > 0)
-          ao += (size_t)w;
-      }
+      pipe_send(d->in_wfd, d->after_bytes, strlen(d->after_bytes));
       after_sent = true;
     }
     else if (!quit_sent && (!d->after_marker || after_sent) &&
              count_line_prefix(d->out_buf, d->out_len, "DONE ") >= d->want_dones &&
              count_line_prefix(d->out_buf, d->out_len, "ERR ") >= d->want_errs)
     {
-      const char q[] = "QUIT\n";
-      size_t qo = 0;
-      while (qo < sizeof q - 1)
-      {
-        const ssize_t w = write(d->in_wfd, q + qo, sizeof q - 1 - qo);
-        if (w > 0)
-          qo += (size_t)w;
-      }
+      pipe_send(d->in_wfd, "QUIT\n", 5);
       quit_sent = true;
       close(d->in_wfd), d->in_wfd = -1;
     }
@@ -1834,6 +1836,7 @@ static void test_serve_build_int4(void)
 
 int main(void)
 {
+  signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
   printf("[test_serve_safety] start\n");
   test_cut_mid_round();
   test_serve_build_int4();
