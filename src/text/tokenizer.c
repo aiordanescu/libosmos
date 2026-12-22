@@ -45,12 +45,13 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
                      (!strcmp(pre->v.s, "inkling") || !strcmp(pre->v.s, "inkling2") || !strcmp(pre->v.s, "llama4"));
   const bool llama3 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "lfm2");
   const bool minicpm5 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "minicpm5");
-  const bool tekken = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "tekken-num3");
+  const bool single = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "tekken");
+  const bool tekken = single || (pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "tekken-num3"));
   if (!pre || pre->type != GGUF_STRING ||
       (strcmp(pre->v.s, "deepseek-v3") && strcmp(pre->v.s, "joyai-llm") && strcmp(pre->v.s, "hy_v4") && !qwen &&
        !qwen4 && !o200k && !llama3 && !minicpm5 && !tekken))
     return fail(err, "a pre-tokenizer this build does not split by (deepseek-v3, joyai-llm, hy_v4, qwen35, qwen4, "
-                     "inkling, inkling2, llama4, lfm2, minicpm5, tekken-num3)"),
+                     "inkling, inkling2, llama4, lfm2, minicpm5, tekken, tekken-num3)"),
            NULL;
   if (!tok || (!mer && !tekken) || !typ || typ->type != GGUF_ARRAY || typ->n != tok->n || tok->n > INT32_MAX ||
       (mer && mer->n > INT32_MAX))
@@ -61,6 +62,7 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
   {
     t->split = (qwen || qwen4) ? pretok_split_qwen35
                : o200k         ? pretok_split_o200k
+               : single        ? pretok_split_tekken_single
                : tekken        ? pretok_split_tekken
                : llama3        ? pretok_split_llama3
                : minicpm5      ? pretok_split_minicpm5

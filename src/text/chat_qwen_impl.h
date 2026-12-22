@@ -69,3 +69,6 @@ bool qchat_parse_with_refused(const char *text, const char *shape, size_t len, C
                               const char *eos2, const char *const *refused, JsonBuf *out, char err[OSMOS_ERR]);
 void qchat_loose_with_refused(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
                               const char *eos2, const char *const *refused, JsonBuf *out);
+
+/* the tools' block before its definitions and after them (Qwen's, and Cascade 3's) */
+extern const char qchat_tools_head[], qchat_tools_tail[];
