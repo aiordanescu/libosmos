@@ -169,6 +169,21 @@ $(API): $(API_OBJS) $(LIB)
 	$(CC) $(API_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
 api: $(API)
 
+# Cascade 3 (tools/cascade3): its own engine process beside osmos-serve, speaking the same protocol to osmos-api
+CASCADE := $(BIN_DIR)/osmos-serve-cascade3
+CASCADE_OBJS := $(OBJ_DIR)/tools/cascade3/main.o $(OBJ_DIR)/tools/cascade3/validate.o $(OBJ_DIR)/kernels/ops_sample.o
+$(OBJ_DIR)/tools/cascade3/main.o: tools/cascade3/main.hip
+	@mkdir -p $(dir $@)
+	$(HIPCC) -O3 -std=c++17 -Wall -Werror $(DEPFLAGS) -Iinclude --offload-arch=$(HIP_ARCH) -c $< -o $@
+$(OBJ_DIR)/tools/cascade3/validate.o: tools/cascade3/validate.cc
+	@mkdir -p $(dir $@)
+	$(CXX) -O2 -std=c++17 -Wall -Werror $(DEPFLAGS) -Iinclude -c $< -o $@
+$(CASCADE): $(CASCADE_OBJS) $(LIB) | $(BIN_DIR)
+	$(HIPCC) $(CASCADE_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) $(HIP_RUNPATH) -o $@
+$(BIN_DIR)/test_cascade3_file: tools/cascade3/file_test.cc $(OBJ_DIR)/tools/cascade3/validate.o $(LIB) | $(BIN_DIR)
+	$(CXX) -O2 -std=c++17 -Wall -Werror -Iinclude $(filter %.cc %.o,$^) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
+cascade3: $(API) $(CASCADE) $(BIN_DIR)/test_cascade3_file
+
 $(BIN_DIR)/test_api_safety: $(TEST_DIR)/test_api_safety.c $(API_LIB_OBJS) $(LIB) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -Itools/api -Isrc/text -MF $(OBJ_DIR)/tests/test_api_safety.d $< $(API_LIB_OBJS) -L$(LIB_DIR) -losmos $(LDLIBS) -o $@
 
@@ -194,7 +209,7 @@ $(REQUANT_INK2_MTP): tools/requant/requant_ink2_mtp.c $(GGML)/build-ggml/ggml/sr
 requant: $(REQUANT) $(REQUANT_INK2) $(REQUANT_INK2_MTP)
 
 # the GPU's tests built, not run (CI: no gfx1151 there)
-gpu-build: $(GPU_TESTS) $(BENCH) $(SERVE) $(VISION)
+gpu-build: $(GPU_TESTS) $(BENCH) $(SERVE) $(VISION) $(CASCADE)
 
 # the GPU's tests (a gfx1151 and the model): exit 77 is a skip
 gpu-tests: $(GPU_TESTS)
