@@ -246,6 +246,14 @@ static uint64_t compute_identity(const M5Forward *f)
     h = fnv_u64((uint64_t)f->w->overlay->n_tensors, h);
     for (int i = 0; i < f->w->overlay->n_files; i++)
       h = fnv_file(f->w->overlay->paths[i], h);
+    for (int l = 0; l < g->n_layers; l++)
+    {
+      const M5Layer *L = &f->w->layer[l];
+      if (g->is_gdp[l])
+        h = fnv_u64(((uint64_t)L->gdp_decay->type << 16) | ((uint64_t)L->gdp_beta->type << 8) | L->gdp_out->type, h);
+      if (g->ffn_kind[l] == M5_FFN_MOE)
+        h = fnv_u64(((uint64_t)L->moe.lat_down->type << 8) | L->moe.lat_up->type, h);
+    }
   }
   if (f->int4)
     h = fnv_u64(0x5734413400000001ull | (f->w4a4_experts ? 2ull : 0ull), h);

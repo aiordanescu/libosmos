@@ -139,6 +139,27 @@ class TestM5Gguf(unittest.TestCase):
         with self.assertRaises(ValueError):
             m5.quantize_mxfp8(w_bf16, bad_scales.tobytes(), rows, cols)
 
+    def test_f32_to_e4m3fn_subnormal_normal_boundary(self) -> None:
+        # Subnormal max is 7*2^-9 (0x07), smallest normal is 8*2^-9 = 2^-6 (0x08).
+        # Midpoint is 7.5*2^-9 (0x3C700000); round-to-nearest-even sends midpoint and above to 0x08!
+        mid = np.float32(7.5 * (2.0 ** -9))
+        below = np.nextafter(mid, np.float32(0.0))
+        above = np.nextafter(mid, np.float32(1.0))
+        qtr = np.float32(7.75 * (2.0 ** -9))
+        norm0 = np.float32(8.0 * (2.0 ** -9))
+        vals = np.array([below, mid, above, qtr, norm0, -below, -mid, -above, -qtr, -norm0], dtype=np.float32)
+        got = m5.f32_to_e4m3fn(vals)
+        want = np.array([0x07, 0x08, 0x08, 0x08, 0x08, 0x87, 0x88, 0x88, 0x88, 0x88], dtype=np.uint8)
+        np.testing.assert_array_equal(got, want)
+        # Exhaustive check over every F32 value in [0, 2^-5] against nearest-even E4M3FN code
+        tbl = m5.e4m3fn_to_f32(np.arange(127, dtype=np.uint8))  # 0x00..0x7E
+        sample = np.linspace(0.0, 2.0 ** -5, 4097, dtype=np.float32)
+        codes = m5.f32_to_e4m3fn(sample)
+        for v, c in zip(sample, codes):
+            dists = np.abs(tbl - v)
+            best = np.min(dists)
+            self.assertAlmostEqual(float(dists[c]), float(best), places=10, msg=f"v={v!r} got={c:#x}")
+
     def test_q8_0_quant_roundtrip_and_zero_block(self) -> None:
         rng = np.random.default_rng(19)
         rows, cols = 6, 96
@@ -356,16 +377,22 @@ class TestM5Gguf(unittest.TestCase):
             self.assertEqual(gts["blk.2.attn_q.weight"][1], m5.BF16)
             self.assertEqual(gts["blk.0.ffn_up.weight"][1], m5.BF16)
             self.assertEqual(gts["mtp.linear.weight"][1], m5.BF16)
-            # And --overlay-q8 quantizes ALL BF16 dense/attn/shared/GDP/latent/lm_head/mtp.linear!
+            # And --overlay-q8 quantizes bulk BF16 dense/attn/shared/gdp_qkv/gdp_o_gate/lm_head/mtp.linear,
+            # while keeping GDP state-boundary (decay/beta/out) and MoE latent (lat_down/lat_up) lossless in BF16!
             _, ogts = _read_gguf_header(ov_path)
             self.assertIn("blk.2.attn_q.weight", ogts)
             self.assertIn("blk.0.ffn_up.weight", ogts)
             self.assertIn("blk.2.ffn_up_shexp.weight", ogts)
             self.assertIn("mtp.linear.weight", ogts)
+            self.assertNotIn("blk.0.gdp_decay.weight", ogts)
+            self.assertNotIn("blk.0.gdp_beta.weight", ogts)
+            self.assertNotIn("blk.0.gdp_out.weight", ogts)
+            self.assertNotIn("blk.2.ffn_lat_down.weight", ogts)
+            self.assertNotIn("blk.2.ffn_lat_up.weight", ogts)
             self.assertNotIn("blk.2.idx_q.weight", ogts)
             self.assertNotIn("token_embd.weight", ogts)
-            # 15 (GDP/lat/output) + 2*4 (DSA attn) + 2 (dense FFN) + 2*2 (shared) + 1 (mtp.linear) = 30 tensors
-            self.assertEqual(len(ogts), 30)
+            # 5 (2*2 GDP qkv/o_gate + output) + 2*4 (DSA attn) + 2 (dense FFN) + 2*2 (shared) + 1 (mtp.linear) = 20
+            self.assertEqual(len(ogts), 20)
 
     def test_synthetic_end_to_end_and_unclaimed_refusal(self) -> None:
         # Tiny 3-block model ("M-M*E") + 1 MTP + 1-layer Pixtral vision
@@ -562,14 +589,19 @@ class TestM5Gguf(unittest.TestCase):
 
             okvs, ogts = _read_gguf_header(ov_src_path)
             self.assertIn("osmos.overlay", okvs)
-            # Tiny model has 2 GDP blocks (2*5=10) + 1 trunk MoE (2) + 1 MTP MoE (2) + output.weight (1) = 15 tensors
-            self.assertEqual(len(ogts), 15)
+            # Tiny model has 2 GDP blocks (2*2=4: qkv + o_gate) + output.weight (1) = 5 tensors
+            # (gdp_decay/gdp_beta/gdp_out and ffn_lat_down/ffn_lat_up stay lossless BF16 in base GGUF)
+            self.assertEqual(len(ogts), 5)
             for name, (_, qt, _) in ogts.items():
                 self.assertEqual(qt, m5.Q8_0, name)
             self.assertIn("output.weight", ogts)
             self.assertIn("blk.0.gdp_qkv.weight", ogts)
-            self.assertIn("blk.2.ffn_lat_down.weight", ogts)
-            self.assertIn("mtp.blk.0.ffn_lat_up.weight", ogts)
+            self.assertIn("blk.0.gdp_o_gate.weight", ogts)
+            self.assertNotIn("blk.0.gdp_decay.weight", ogts)
+            self.assertNotIn("blk.0.gdp_beta.weight", ogts)
+            self.assertNotIn("blk.0.gdp_out.weight", ogts)
+            self.assertNotIn("blk.2.ffn_lat_down.weight", ogts)
+            self.assertNotIn("mtp.blk.0.ffn_lat_up.weight", ogts)
             self.assertNotIn("token_embd.weight", ogts)
             self.assertNotIn("blk.2.ffn_gate_inp.weight", ogts)
             self.assertNotIn("blk.0.gdp_qkv_conv.weight", ogts)
@@ -610,7 +642,9 @@ class TestM5Gguf(unittest.TestCase):
         w_gate = rng.standard_normal((8, 256), dtype=np.float32) * 0.2  # rows%16 != 0 -> Q8_0 fallback
         entries = [
             ("blk.0.gdp_qkv.weight", (256, 32), m5.BF16, lambda: _f32_to_bf16_bytes(w_big)),
-            ("blk.0.gdp_decay.weight", (256, 8), m5.BF16, lambda: _f32_to_bf16_bytes(w_gate)),
+            ("blk.0.gdp_o_gate.weight", (256, 8), m5.BF16, lambda: _f32_to_bf16_bytes(w_gate)),
+            ("blk.0.gdp_decay.weight", (256, 8), m5.BF16, lambda: _f32_to_bf16_bytes(w_gate)),  # excluded (BF16)
+            ("blk.0.gdp_out.weight", (256, 32), m5.BF16, lambda: _f32_to_bf16_bytes(w_big)),  # excluded (BF16)
             ("token_embd.weight", (256, 32), m5.BF16, lambda: _f32_to_bf16_bytes(w_big)),  # excluded
         ]
         with tempfile.TemporaryDirectory() as td:
@@ -618,9 +652,9 @@ class TestM5Gguf(unittest.TestCase):
             m5.export_overlay_entries(entries, out_p, mode="q5k", label="test-q5k")
             okvs, ogts = _read_gguf_header(out_p)
             self.assertEqual(okvs["osmos.overlay"], "test-q5k")
-            self.assertEqual(set(ogts.keys()), {"blk.0.gdp_qkv.weight", "blk.0.gdp_decay.weight"})
+            self.assertEqual(set(ogts.keys()), {"blk.0.gdp_qkv.weight", "blk.0.gdp_o_gate.weight"})
             self.assertEqual(ogts["blk.0.gdp_qkv.weight"][1], m5.Q5_K)
-            self.assertEqual(ogts["blk.0.gdp_decay.weight"][1], m5.Q8_0)
+            self.assertEqual(ogts["blk.0.gdp_o_gate.weight"][1], m5.Q8_0)
 
     def test_pread_all_handles_short_reads(self) -> None:
         # Simulate Linux MAX_RW_COUNT (0x7ffff000) partial pread returns when reading >2 GiB tensors.

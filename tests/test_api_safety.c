@@ -1727,6 +1727,81 @@ static void test_0352_api_hardening(void)
   }
 }
 
+/* 0.35.5: Mistral 5 loose tool-call call_* IDs, leading-whitespace streaming parity, and call_id loop matching */
+static void test_0355_m5_api_hardening(void)
+{
+  char err[OSMOS_ERR] = "";
+  const Dialect *dm5 = dialect_of("mistral5", "tekken-num3", NULL);
+  CHECK(dm5 != NULL);
+
+  /* 1. reply_message assigns call_* IDs to completed tool calls returned from m5chat_loose (truncation path) */
+  {
+    Answer s = {0};
+    s.d = dm5;
+    const char *raw = "\n[THINK]plan[/THINK]ok[TOOL_CALLS] read_file [ARGS]{\"p\":\"a\"}"
+                      "[TOOL_CALLS]edit[ARGS]{\"p\":\"trunc";
+    json_puts(&s.text, raw);
+    Request rq = {.mode = CHAT_THINKING};
+    bool parsed = true;
+    Json *m = reply_message(&s, &rq, "t-", 42, &parsed, err);
+    CHECK(!parsed && m != NULL);
+    CHECK(!strcmp(json_str(m, "reasoning_content"), "plan"));
+    CHECK(!strcmp(json_str(m, "content"), "ok"));
+    const Json *tcs = json_get(m, "tool_calls");
+    CHECK(tcs && tcs->n == 1);
+    CHECK(!strcmp(json_str(tcs->item[0], "id"), "call_t-42_0"));
+    CHECK(!strcmp(json_str(json_get(tcs->item[0], "function"), "name"), "read_file"));
+    json_free(m), answer_free(&s);
+  }
+
+  /* 2. answer_advance / answer_flush parity on leading whitespace before [THINK]/[TOOL_CALLS] vs plain text & cuts */
+  static const struct
+  {
+    const char *text;
+    size_t want_sent;
+  } m5_ws[] = {
+      {" \n[THINK]plan[/THINK]ans</s>", 24},
+      {" \n[TOOL_CALLS]f[ARGS]{}", 0},
+      {"  hello</s>", 7},
+      {" \n[THI", 6},
+      {"  \n", 3},
+  };
+  for (size_t i = 0; i < sizeof m5_ws / sizeof *m5_ws; i++)
+  {
+    Answer s = {.fd = -1, .stream = false, .d = dm5, .phase = PHASE_CONTENT, .boundary = true};
+    json_puts(&s.text, m5_ws[i].text);
+    answer_advance(&s);
+    answer_flush(&s);
+    if (s.sent != m5_ws[i].want_sent)
+      fprintf(stderr, "m5 ws %zu (%s): sent %zu, want %zu\n", i, m5_ws[i].text, s.sent, m5_ws[i].want_sent);
+    CHECK(s.sent == m5_ws[i].want_sent);
+    answer_free(&s);
+  }
+
+  /* 3. loop_read & LoopFillView honor Mistral's "call_id" alias alongside "tool_call_id" (including out-of-order) */
+  {
+    const char *req_s =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"go\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+        "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f1\",\"arguments\":\"{}\"}},"
+        "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"f2\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"tool\",\"call_id\":\"c2\",\"content\":\"r2\"},"
+        "{\"role\":\"tool\",\"call_id\":\"c1\",\"content\":\"r1\"}]}";
+    Json *body = json_parse(req_s, strlen(req_s), err);
+    CHECK(body != NULL);
+    const Json *ms = json_get(body, "messages");
+    Loop l;
+    loop_read(ms, &l);
+    CHECK(l.n_orphan_calls == 0 && l.n_orphan_results == 0);
+    LoopFillView fv;
+    CHECK(loop_fill_view_create(body, API_TREE_MAX, &fv, err));
+    CHECK(json_get(&fv.body, "messages")->n == 4); /* no spurious synthetic orphan inserted */
+    loop_fill_view_destroy(&fv);
+    json_free(body);
+  }
+  printf("  0.35.5 Mistral 5 loose call_* IDs, whitespace header parity & call_id loop matching ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -1744,6 +1819,7 @@ int main(void)
   test_0313_engine_wedged_quit_and_metrics();
   test_0313_server_joinable_shutdown();
   test_0352_api_hardening();
+  test_0355_m5_api_hardening();
   printf("[test_api_safety] ok\n");
   return 0;
 }

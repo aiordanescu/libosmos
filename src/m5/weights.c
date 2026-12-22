@@ -28,8 +28,10 @@ typedef struct Claim
   char *err;
 } Claim;
 
+static bool is_fp_qtype(uint32_t ty) { return ty == QTYPE_F32 || ty == QTYPE_F16 || ty == QTYPE_BF16; }
+
 static const GgufTensor *claim_one(Claim *c, const char *name, const uint64_t *dims, int nd, uint32_t path,
-                                   uint64_t types, bool allow_ov)
+                                   uint64_t types, bool allow_ov, bool keep_fp_base)
 {
   const GgufTensor *mt = gguf_tensor(c->g, name);
   const GgufTensor *ot = c->ov ? gguf_tensor(c->ov, name) : NULL;
@@ -37,8 +39,12 @@ static const GgufTensor *claim_one(Claim *c, const char *name, const uint64_t *d
     return osmos_fail(c->err, "%s: %s", name, ot ? "an overlay tensor the model does not have" : "missing"), NULL;
   if (ot && !allow_ov)
     return osmos_fail(c->err, "%s: routed expert tensors cannot be overlaid", name), NULL;
-  const GgufTensor *t = ot ? ot : mt;
-  if (!gguf_check_tensor(t, name, dims, nd, -1, NULL, path, types, c->err))
+  if (ot && !gguf_check_tensor(ot, name, dims, nd, -1, NULL, path, types, c->err))
+    return NULL;
+  /* Keep GDP state-boundary and MoE latent-bottleneck projections in base floating precision when a quantized dense
+     overlay (Q8_0/Q5_K) is loaded, while still honoring full-precision overlays (e.g. BF16 abliteration patches). */
+  const GgufTensor *t = (ot && !(keep_fp_base && is_fp_qtype(mt->type) && !is_fp_qtype(ot->type))) ? ot : mt;
+  if (t == mt && !gguf_check_tensor(mt, name, dims, nd, -1, NULL, path, types, c->err))
     return NULL;
   c->taken[mt - c->g->tensors] = true;
   if (ot)
@@ -50,7 +56,7 @@ static const GgufTensor *c1(Claim *c, const char *pfx, const char *sfx, uint64_t
 {
   char name[96];
   snprintf(name, sizeof name, "%s%s", pfx, sfx);
-  return claim_one(c, name, (uint64_t[]){n}, 1, 0, types, true);
+  return claim_one(c, name, (uint64_t[]){n}, 1, 0, types, true, false);
 }
 
 static const GgufTensor *c2(Claim *c, const char *pfx, const char *sfx, uint64_t cols, uint64_t rows, uint32_t path,
@@ -58,7 +64,15 @@ static const GgufTensor *c2(Claim *c, const char *pfx, const char *sfx, uint64_t
 {
   char name[96];
   snprintf(name, sizeof name, "%s%s", pfx, sfx);
-  return claim_one(c, name, (uint64_t[]){cols, rows}, 2, path, types, true);
+  return claim_one(c, name, (uint64_t[]){cols, rows}, 2, path, types, true, false);
+}
+
+static const GgufTensor *c2_fp(Claim *c, const char *pfx, const char *sfx, uint64_t cols, uint64_t rows, uint32_t path,
+                               uint64_t types)
+{
+  char name[96];
+  snprintf(name, sizeof name, "%s%s", pfx, sfx);
+  return claim_one(c, name, (uint64_t[]){cols, rows}, 2, path, types, true, true);
 }
 
 static const GgufTensor *c3(Claim *c, const char *pfx, const char *sfx, uint64_t d0, uint64_t d1, uint64_t d2,
@@ -66,7 +80,7 @@ static const GgufTensor *c3(Claim *c, const char *pfx, const char *sfx, uint64_t
 {
   char name[96];
   snprintf(name, sizeof name, "%s%s", pfx, sfx);
-  return claim_one(c, name, (uint64_t[]){d0, d1, d2}, 3, path, 0, false);
+  return claim_one(c, name, (uint64_t[]){d0, d1, d2}, 3, path, 0, false, false);
 }
 
 static bool claim_dsa(Claim *c, const char *pfx, M5DsaTensors *d)
@@ -102,9 +116,9 @@ static bool claim_moe(Claim *c, const char *pfx, M5MoeTensors *m, bool has_short
   return (!has_shortcut || (m->sc_norm = c1(c, pfx, "sc_moe_norm.weight", D, NORM_TY))) &&
          (m->router = c2(c, pfx, "ffn_gate_inp.weight", D, E, MAT_PATH, 0)) &&
          (m->router_bias = c1(c, pfx, "exp_probs_b.bias", E, F32_TY)) &&
-         (m->lat_down = c2(c, pfx, "ffn_lat_down.weight", D, EL, MAT_PATH, 0)) &&
+         (m->lat_down = c2_fp(c, pfx, "ffn_lat_down.weight", D, EL, MAT_PATH, 0)) &&
          (m->lat_norm = c1(c, pfx, "ffn_lat_norm.weight", EL, NORM_TY)) &&
-         (m->lat_up = c2(c, pfx, "ffn_lat_up.weight", EL, D, MAT_PATH, 0)) &&
+         (m->lat_up = c2_fp(c, pfx, "ffn_lat_up.weight", EL, D, MAT_PATH, 0)) &&
          (m->exp_up = c3(c, pfx, "ffn_up_exps.weight", EL, EFF, E, EXP_PATH)) &&
          (m->exp_down = c3(c, pfx, "ffn_down_exps.weight", EFF, EL, E, EXP_PATH)) &&
          (m->sh_up = c2(c, pfx, "ffn_up_shexp.weight", D, SHFF, MAT_PATH, 0)) &&
@@ -136,12 +150,12 @@ static bool claim_layer(Claim *c, int i, M5Layer *L)
     if (!(L->gdp_qkv = c2(c, pfx, "gdp_qkv.weight", D, DCONV, MAT_PATH, 0)) ||
         !(L->gdp_qkv_conv = c2(c, pfx, "gdp_qkv_conv.weight", (uint64_t)g->gdp_conv, DCONV, 0, NORM_TY)) ||
         !(L->gdp_o_gate = c2(c, pfx, "gdp_o_gate.weight", D, GV, MAT_PATH, 0)) ||
-        !(L->gdp_decay = c2(c, pfx, "gdp_decay.weight", D, HV, MAT_PATH, 0)) ||
-        !(L->gdp_beta = c2(c, pfx, "gdp_beta.weight", D, HV * P, MAT_PATH, 0)) ||
+        !(L->gdp_decay = c2_fp(c, pfx, "gdp_decay.weight", D, HV, MAT_PATH, 0)) ||
+        !(L->gdp_beta = c2_fp(c, pfx, "gdp_beta.weight", D, HV * P, MAT_PATH, 0)) ||
         !(L->gdp_a_log = c1(c, pfx, "gdp_a_log", HV, F32_TY)) ||
         !(L->gdp_dt_bias = c1(c, pfx, "gdp_dt_bias", HV, F32_TY)) ||
         !(L->gdp_o_norm = c1(c, pfx, "gdp_o_norm.weight", GV, NORM_TY)) ||
-        !(L->gdp_out = c2(c, pfx, "gdp_out.weight", GV, D, MAT_PATH, 0)))
+        !(L->gdp_out = c2_fp(c, pfx, "gdp_out.weight", GV, D, MAT_PATH, 0)))
       return false;
   }
   else if (!claim_dsa(c, pfx, &L->dsa))

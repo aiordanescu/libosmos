@@ -141,6 +141,22 @@ static Json *parse_or_err(const JsonBuf *b, size_t budget, char err[OSMOS_ERR])
   return m;
 }
 
+static Json *assign_call_ids(Json *m, const char *tag, long long rid, char err[OSMOS_ERR])
+{
+  if (!m)
+    return NULL;
+  const Json *calls = json_get(m, "tool_calls");
+  for (size_t i = 0; calls && i < calls->n; i++)
+  {
+    char cid[48];
+    const int idn = snprintf(cid, sizeof cid, "call_%s%lld_%zu", tag, rid, i);
+    const size_t clen = idn < 0 ? 0 : (size_t)(idn >= (int)sizeof cid ? (int)sizeof cid - 1 : idn);
+    if (!json_obj_append_str(calls->item[i], "id", 2, cid, clen))
+      return json_free(m), osmos_fail(err, "out of memory"), NULL;
+  }
+  return m;
+}
+
 Json *reply_message(const Answer *s, const Request *rq, const char *boot_tag, long long rid, bool *parsed,
                     char err[OSMOS_ERR])
 {
@@ -154,16 +170,7 @@ Json *reply_message(const Answer *s, const Request *rq, const char *boot_tag, lo
   {
     Json *m = parse_or_err(&b, budget, err);
     free(b.p);
-    const Json *calls = json_get(m, "tool_calls");
-    for (size_t i = 0; calls && i < calls->n; i++)
-    {
-      char cid[48];
-      const int idn = snprintf(cid, sizeof cid, "call_%s%lld_%zu", tag, rid, i);
-      const size_t clen = idn < 0 ? 0 : (size_t)(idn >= (int)sizeof cid ? (int)sizeof cid - 1 : idn);
-      if (!json_obj_append_str(calls->item[i], "id", 2, cid, clen))
-        return json_free(m), osmos_fail(err, "out of memory"), NULL;
-    }
-    return m;
+    return assign_call_ids(m, tag, rid, err);
   }
   free(b.p);
   b = (JsonBuf){0};
@@ -173,7 +180,7 @@ Json *reply_message(const Answer *s, const Request *rq, const char *boot_tag, lo
     s->d->loose(tp, sp, s->text.n, &l);
     Json *m = parse_or_err(&l, budget, err);
     free(l.p);
-    return m;
+    return assign_call_ids(m, tag, rid, err);
   }
   size_t n = api_strip_eos(sp, s->text.n, s->d->eos);
   const char *think_end = s->d->think_end;

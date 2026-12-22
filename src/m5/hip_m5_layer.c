@@ -171,7 +171,13 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
   else
   {
     bool ready = on_x;
-    ok = m5_mat_pair(f, L->gdp_qkv, f->d_conv, f->gdp_qkv_in, L->gdp_o_gate, HV, f->gdp_z, f->xn, D, n, read, &ready);
+    if (!read && f->j_gdp_qo[gi])
+    {
+      const MvOut qo_outs[2] = {{f->gdp_qkv_in, f->d_conv, f->d_conv}, {f->gdp_z, HV, HV}};
+      ok = mv_joint(L->gdp_qkv->type, f->j_gdp_qo[gi], D, f->xn, D, n, qo_outs, 2u, f->st);
+    }
+    else
+      ok = m5_mat_pair(f, L->gdp_qkv, f->d_conv, f->gdp_qkv_in, L->gdp_o_gate, HV, f->gdp_z, f->xn, D, n, read, &ready);
     if (ok && db_packed)
       ok = (ready || mm_x16_whole(f->xn, D, n, D, f->x16, f->overflow, f->st)) &&
            mm_tokens_x16(L->gdp_decay->type, f->j_gdp_db[gi], H + H * P, f->gdp_og, H + H * P, NULL, 0, NULL, 0, D,

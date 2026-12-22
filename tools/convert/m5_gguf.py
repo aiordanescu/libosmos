@@ -24,9 +24,10 @@ Conversions (verified against params.json, tekken.json, and MistralLarge5 refere
   - Optional --mmproj-out: standalone Pixtral 30-layer vision GGUF (BF16 matrices, F32 norms/patch_embd, patch_merger
     columns permuted (D,4)->(4,D) for group=4 tiling, attn_q/k permuted to NeoX half-split 2D RoPE, plus
     v.token_embd.img_break / img_end).
-  - Optional --overlay-q8: standalone Q8_0 overlay quantizing the heavy 2D BF16 projections (GDP, MoE latent down/up,
-    output.weight, plus BF16 DSA attn/dense/shared/MTP-linear on BF16-dense checkpoints like Flash; keeps embeddings,
-    routers, DSA indexers, convs, MXFP8 layers, and 1D norms/biases lossless in the base GGUF).
+  - Optional --overlay-q8: standalone Q8_0 overlay quantizing the bulk 2D BF16 projections (gdp_qkv, gdp_o_gate,
+    output.weight, plus BF16 DSA attn/dense/shared/MTP-linear on BF16-dense checkpoints like Flash; keeps GDP
+    state-boundary projections {gdp_decay, gdp_beta, gdp_out}, MoE latent bottleneck {ffn_lat_down, ffn_lat_up},
+    embeddings, routers, DSA indexers, convs, MXFP8 layers, and 1D norms/biases lossless in the base GGUF).
 """
 from __future__ import annotations
 
@@ -54,11 +55,6 @@ ALIGN = 4096
 _Q8_OVERLAY_SUFFIXES = (
     ".gdp_qkv.weight",
     ".gdp_o_gate.weight",
-    ".gdp_decay.weight",
-    ".gdp_beta.weight",
-    ".gdp_out.weight",
-    ".ffn_lat_down.weight",
-    ".ffn_lat_up.weight",
     ".attn_q.weight",
     ".attn_k.weight",
     ".attn_v.weight",
@@ -71,7 +67,12 @@ _Q8_OVERLAY_SUFFIXES = (
 
 
 def is_q8_overlay_tensor(name: str) -> bool:
-    """Heavy 2D BF16 projections quantized in --overlay-q8 (keeps embeddings, routers, indexers, convs, 1D norms lossless)."""
+    """Bulk 2D BF16 projections quantized in --overlay-q8/--overlay-q5k.
+
+    Keeps GDP state-boundary projections (gdp_decay, gdp_beta, gdp_out) and MoE latent bottleneck
+    projections (ffn_lat_down, ffn_lat_up) lossless in BF16 alongside embeddings, routers, indexers,
+    convs, and 1D norms.
+    """
     return name in ("output.weight", "mtp.linear.weight") or name.endswith(_Q8_OVERLAY_SUFFIXES)
 
 
@@ -185,8 +186,7 @@ def f32_to_e4m3fn(x: np.ndarray) -> np.ndarray:
     out = np.zeros(v.shape, dtype=np.uint8)
 
     # Normal E4M3FN range: >= 2^-6 (0x3C800000); biased exp in 1..15 (e_f32 - 120)
-    # Threshold for rounding subnormal 0x07 -> normal 0x08 is 2^-6 - 2^-10 = 0x3C700000
-    norm = abits >= np.uint32(0x3C700000)
+    norm = abits >= np.uint32(0x3C800000)
     if np.any(norm):
         nb = abits[norm]
         # Shift 23-bit mantissa down to 3-bit mantissa (shift 20) with RTNE
@@ -201,10 +201,10 @@ def f32_to_e4m3fn(x: np.ndarray) -> np.ndarray:
 
     sub = (~norm) & (abits > np.uint32(0))
     if np.any(sub):
-        # Subnormal value = m * 2^-9 for m in 0..7; scale by 2^9 and round-to-nearest-even
+        # Subnormal value = m * 2^-9 for m in 0..7; q == 8 is normal code 0x08 (2^-6)
         sv = abits[sub].view(np.float32) * np.float32(512.0)
         q = np.rint(sv).astype(np.uint8)  # NumPy rint uses IEEE round-to-nearest-even
-        out[sub] = np.minimum(q, np.uint8(7))
+        out[sub] = q
 
     return sign | out
 
