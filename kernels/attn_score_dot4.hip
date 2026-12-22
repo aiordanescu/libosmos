@@ -127,14 +127,17 @@ __device__ inline void index_score_dot4_body(
   const uint32_t sr = tid % kDRows, sb = tid / kDRows;
   uint32_t kraw[H][4], kscale[H];
   const auto fetch = [&](uint32_t r0) {
+#pragma unroll
     for (int g = 0; g < H; g++) {
       const uint32_t r = row_of(r0 + g * kDRows + sr);
       if (r != UINT32_MAX) {
         const uint64_t pr = phys_row(r, block_table, page_shift);
         const uint32_t* p = (const uint32_t*) (keys + pr * kRowBytes + sb * 16);
+#pragma unroll
         for (int i = 0; i < 4; i++) kraw[g][i] = p[i];
         kscale[g] = keys[pr * kRowBytes + kDHd / 2 + sb];
       } else {
+#pragma unroll
         for (int i = 0; i < 4; i++) kraw[g][i] = 0;
         kscale[g] = 127;
       }
@@ -150,26 +153,47 @@ __device__ inline void index_score_dot4_body(
     f4 v[8];
     if (t < n_tok && h < heads) {
       const f4* src = (const f4*) (q + ((uint64_t) t * heads + h) * kDHd + b * 32);
+#pragma unroll
       for (int i = 0; i < 8; i++) v[i] = src[i];
     } else {
+#pragma unroll
       for (int i = 0; i < 8; i++) v[i] = f4{};
     }
     float m = 0.0f;
-    for (int i = 0; i < 8; i++)
-      for (int e = 0; e < 4; e++) m = fmaxf(m, fabsf(v[i][e]));  // (a NaN: fmaxf drops it; the check below finds it)
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      m = fmaxf(m, fabsf(v[i][0]));
+      m = fmaxf(m, fabsf(v[i][1]));
+      m = fmaxf(m, fabsf(v[i][2]));
+      m = fmaxf(m, fabsf(v[i][3]));
+    }
     const uint32_t mx = (__float_as_uint(m) >> 23) & 0xFF;
     const int E = (int) mx - 127 - 3;
     bool bad = m != 0.0f && (mx == 0 || mx == 0xFF || E < kDEmin || E > kDEmax);
     const bool coded = m != 0.0f && !bad;
     const float inv = coded ? pow2(-E) : 0.0f, sc = coded ? pow2(E) : 1.0f;
-    int32_t word[8] = {};
-    for (int d = 0; d < 32; d++) {
-      const float x = v[d / 4][d % 4], y = x * inv;
-      const int I = (int) y;
-      bad |= coded && ((float) I * sc != x || I > 12 || I < -12);
-      bad |= !coded && x != x;  // (a NaN past an all-zero m)
-      word[d / 8 * 2 + d % 2] |= (int32_t) ((uint32_t) (I & 0xFF) << (8 * (d % 8 / 2)));
+    // Pack 32 values directly into 8 words without dynamic array indexing (zero local-memory stack spills on CUDA):
+    // pair p in 0..3 covers d = 8p..8p+7; word 2p holds even d (0,2,4,6), word 2p+1 holds odd d (1,3,5,7).
+    int32_t word[8];
+#pragma unroll
+    for (int p2 = 0; p2 < 4; p2++) {
+      const f4 va = v[2 * p2], vb = v[2 * p2 + 1];
+      const float xs[8] = {va[0], va[1], va[2], va[3], vb[0], vb[1], vb[2], vb[3]};
+      int32_t we = 0, wo = 0;
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        const float xe = xs[2 * k], xo = xs[2 * k + 1];
+        const int Ie = (int) (xe * inv), Io = (int) (xo * inv);
+        bad |= coded && ((float) Ie * sc != xe || Ie > 12 || Ie < -12);
+        bad |= coded && ((float) Io * sc != xo || Io > 12 || Io < -12);
+        bad |= !coded && (xe != xe || xo != xo);
+        we |= (int32_t) ((uint32_t) (Ie & 0xFF) << (8 * k));
+        wo |= (int32_t) ((uint32_t) (Io & 0xFF) << (8 * k));
+      }
+      word[2 * p2] = we;
+      word[2 * p2 + 1] = wo;
     }
+#pragma unroll
     for (int i = 0; i < 8; i++) qs[b * 8 + i][at] = bad ? 0 : word[i];
     sq[b][at] = bad ? 1.0f : sc;
     reinterpret_cast<int8_t*>(&gq[at])[b] = coded && !bad ? (int8_t) E : (int8_t) INT8_MIN;
@@ -192,9 +216,11 @@ __device__ inline void index_score_dot4_body(
   // Hoist loop-invariant weights wv and per-token visible bounds out of the NT tile loop
   float wv[2][4];
   uint32_t vis_t[2];
+#pragma unroll
   for (int tt = 0; tt < 2; tt++) {
     const uint32_t t = ONE ? t0 : t0 + 2 * tp + tt;
     vis_t[tt] = t < n_tok ? visible(pos, t, ratio) : 0u;
+#pragma unroll
     for (int a = 0; a < 4; a++) {
       const uint32_t h = j + 8 * a;
       wv[tt][a] = t < n_tok && h < heads ? w[(uint64_t) t * heads + h] : 0.0f;
@@ -204,11 +230,14 @@ __device__ inline void index_score_dot4_body(
     const uint32_t r0 = r00 + n * ROWS;
     if (r0 >= total) break;
     if (n) __syncthreads();        // the last tile's reads done
+#pragma unroll
     for (int g = 0; g < H; g++) {  // the keys' codes and E
       const uint32_t rr = g * kDRows + sr;
       bool any = false;
+#pragma unroll
       for (int i = 0; i < 4; i++) any |= (kraw[g][i] & 0x77777777u) != 0;
       const int E = (int) kscale[g] - 127 - 1;
+#pragma unroll
       for (int i = 0; i < 4; i++) {
         ks[sb * 8 + 2 * i][rr] = (int32_t) e2m1_int4(kraw[g][i] & 0x0F0F0F0Fu);
         ks[sb * 8 + 2 * i + 1][rr] = (int32_t) e2m1_int4((kraw[g][i] >> 4) & 0x0F0F0F0Fu);
@@ -230,29 +259,40 @@ __device__ inline void index_score_dot4_body(
         const int wd = b * 8 + x;
         const i4 a0 = *(const i4*) &qs[wd][qa], a1 = *(const i4*) &qs[wd][qb], kb = *(const i4*) &ks[wd][rg[0]];
         const i4 kb1 = ONE ? *(const i4*) &ks[wd][rg[1]] : kb;
-        for (int a = 0; a < 4; a++)
+#pragma unroll
+        for (int a = 0; a < 4; a++) {
+#pragma unroll
           for (int c = 0; c < 4; c++) {
             ia[0][a][c] = osmos_sudot4(a0[a], kb[c], ia[0][a][c]);
             ia[1][a][c] = osmos_sudot4(a1[a], kb1[c], ia[1][a][c]);
           }
+        }
       }
       const f4 s0 = *(const f4*) &sq[b][qa], s1 = *(const f4*) &sq[b][qb], sc = *(const f4*) &sk[b][rg[0]];
       const f4 sc1 = ONE ? *(const f4*) &sk[b][rg[1]] : sc;
-      for (int a = 0; a < 4; a++)
+#pragma unroll
+      for (int a = 0; a < 4; a++) {
+#pragma unroll
         for (int c = 0; c < 4; c++) {  // an exact product, so the fma the multiply-then-add's bits
           acc[0][a][c] = __fmaf_rn((float) ia[0][a][c], s0[a] * sc[c], acc[0][a][c]);
           acc[1][a][c] = __fmaf_rn((float) ia[1][a][c], s1[a] * sc1[c], acc[1][a][c]);
         }
+      }
     }
     // the guard: the thread's slots' and rows' spreads summed under kDSpread, else each element's own test
     int ksp = 0;
     bool any_bad = q_bad;
+#pragma unroll
     for (int g = 0; g < (ONE ? 2 : 1); g++)
+#pragma unroll
       for (int c = 0; c < 4; c++)
         ksp = max(ksp, dot4_span(*(const uint32_t*) gk[rg[g] + c])), any_bad |= *(const uint32_t*) bk[rg[g] + c] != 0;
-    if (any_bad || qsp + ksp > kDSpread) {
+    if (__builtin_expect(any_bad || qsp + ksp > kDSpread, 0)) {
+#pragma unroll
       for (int tt = 0; tt < 2; tt++)
+#pragma unroll
         for (int a = 0; a < 4; a++)
+#pragma unroll
           for (int c = 0; c < 4; c++) {
             const int at = (tt ? qb : qa) + a, rc = rg[tt] + c;
             const uint32_t t = ONE ? t0 : t0 + 2 * tp + tt, h = j + 8 * a, r = row_of(r0 + rc);
@@ -270,10 +310,13 @@ __device__ inline void index_score_dot4_body(
           }
     }
     // relu x w, then the heads' tree: + 16 and + 8 here (heads j + 8a), + 4, + 2, + 1 across the lanes
+#pragma unroll
     for (int tt = 0; tt < 2; tt++) {
       const uint32_t t = ONE ? t0 : t0 + 2 * tp + tt;
+#pragma unroll
       for (int c = 0; c < 4; c++) {
         float v[4];
+#pragma unroll
         for (int a = 0; a < 4; a++) {
           const uint32_t h = j + 8 * a;
           const float sd = acc[tt][a][c];
@@ -312,10 +355,19 @@ __global__ __launch_bounds__(kDThreads) void index_score_rows_dot4_kernel(
                                     page_shift, list, n_list, list_stride, block);
 }
 
+template <uint32_t N>
+__device__ inline IndexItem pick_index_item(const IndexBatch<N>& b, uint32_t idx) {
+  IndexItem out = b.r[0];
+#pragma unroll
+  for (uint32_t i = 1; i < N; i++)
+    if (idx == i) out = b.r[i];
+  return out;
+}
+
 template <int NT, int TOK, uint32_t N>
 __global__ __launch_bounds__(kDThreads) void index_score_dot4_runs_kernel(
     IndexBatch<N> b, uint32_t ratio, uint32_t heads, uint32_t stride, uint32_t* __restrict__ fallbacks) {
-  const IndexItem& item = b.r[blockIdx.z];
+  const IndexItem item = pick_index_item(b, blockIdx.z);
   const OpsIndexRun& run = item.r;
   if (blockIdx.y * TOK >= run.n_tok) return;
   index_score_dot4_body<NT, TOK>(run.q, (const uint8_t*) run.keys, run.w, run.pos, ratio, heads, run.n_tok, run.score,
@@ -325,7 +377,7 @@ __global__ __launch_bounds__(kDThreads) void index_score_dot4_runs_kernel(
 template <uint32_t N>
 __global__ __launch_bounds__(kDThreads) void index_score_rows_dot4_runs_kernel(
     IndexBatch<N> b, uint32_t ratio, uint32_t list_stride, uint32_t block, uint32_t heads, uint32_t stride) {
-  const IndexItem& item = b.r[blockIdx.z];
+  const IndexItem item = pick_index_item(b, blockIdx.z);
   const OpsIndexRun& run = item.r;
   if (blockIdx.y >= run.n_tok) return;
   index_score_dot4_body<1, 1, true>(run.q, (const uint8_t*) run.keys, run.w, run.pos, ratio, heads, run.n_tok,

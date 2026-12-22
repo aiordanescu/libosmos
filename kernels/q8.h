@@ -48,6 +48,16 @@ __device__ inline void in_rows(const int32_t* xin, uint32_t r0, uint32_t cnt, ui
 
 constexpr int32_t kSelAllHi = 0x7fffffff;
 constexpr int kFusedWaves = 16;
+// On CUDA (sm_120), 512 threads/block (kFusedWaves=16) caps register allocation at 128 regs/thread, causing
+// MAX_NT > 4 fused gate+up kernels to spill 136-384 B/thread to local memory. Running 8 waves/block (256 threads,
+// 4 rows/wave across 2 passes) lifts the per-thread register cap to 255 -> 0 stack spills at exact 0-ULP!
+#if defined(__CUDACC__)
+template <int MAX_NT>
+constexpr int kMultiFusedWaves = MAX_NT > 4 ? 8 : kFusedWaves;
+#else
+template <int MAX_NT>
+constexpr int kMultiFusedWaves = kFusedWaves;
+#endif
 
 template <int NT> constexpr int kGroupWaves = NT <= 4 ? kFullWaves : (NT <= 8 ? 12 : 8);
 template <quant::Type T, int NT>
@@ -100,15 +110,15 @@ __device__ inline __attribute__((always_inline)) void group_tok_body(
 }
 
 // Shared paired gate+up int8 K-loop + lane reduction over L lanes/row (used by gate_up_kernel & gate_up_fused_body_16)
-template <quant::Type T, int NT, int L, int P_OVERRIDE = 0>
+template <quant::Type T, int NT, int L, int P_OVERRIDE = 0, bool USE_SH_XR = false>
 __device__ inline __attribute__((always_inline)) void gate_up_dot(
     const uint8_t* __restrict__ rg, const uint8_t* __restrict__ ru, uint32_t cols, uint32_t nblk, uint32_t r0,
     int32_t cm, const int32_t* __restrict__ xin, const int8_t* __restrict__ q, const float* __restrict__ d,
-    float (&ag)[NT], float (&au)[NT]) {
+    float (&ag)[NT], float (&au)[NT], const uint32_t* sh_xr = nullptr) {
   constexpr int P = P_OVERRIDE ? P_OVERRIDE : (NT < 2 ? NT : 2);
   const int ll = (threadIdx.x & (kWave - 1)) & (L - 1);
-  uint32_t xr[NT];
-  in_rows<NT>(xin, r0, (uint32_t) cm, xr);
+  uint32_t xr[USE_SH_XR ? 1 : NT];
+  if constexpr (!USE_SH_XR) in_rows<NT>(xin, r0, (uint32_t) cm, xr);
 #pragma unroll
   for (int t = 0; t < NT; t++) ag[t] = au[t] = 0.0f;
   for (uint32_t s = ll; s < nblk; s += L) {
@@ -124,9 +134,10 @@ __device__ inline __attribute__((always_inline)) void gate_up_dot(
 #pragma unroll
       for (int i = 0; i < P; i++) {
         if (t0 + i < NT) {
-          const int4* xp = (const int4*) (q + (uint64_t) xr[t0 + i] * cols + (uint64_t) s * LANE_Q8_VALUES);
+          const uint32_t xri = USE_SH_XR ? sh_xr[t0 + i] : xr[t0 + i];
+          const int4* xp = (const int4*) (q + (uint64_t) xri * cols + (uint64_t) s * LANE_Q8_VALUES);
           a[i] = xp[0], b[i] = xp[1];
-          xd[i] = d[(uint64_t) xr[t0 + i] * nblk + s];
+          xd[i] = d[(uint64_t) xri * nblk + s];
         }
       }
 #pragma unroll
@@ -219,27 +230,39 @@ void group_tok_multi_16_kernel(const uint8_t* const* __restrict__ w, const int32
   }
 }
 
-// L=16 fused gate+up+LDS-round body (16 waves/block = 32 contiguous rows/block, skips F32 h DRAM round-trip)
-template <quant::Type T, int NT, int P_OVERRIDE = 0>
+// L=16 fused gate+up+LDS-round body (WAVES waves/block = 32 contiguous rows/block, skips F32 h DRAM round-trip)
+template <quant::Type T, int NT, int P_OVERRIDE = 0, int WAVES = kFusedWaves, bool USE_SH_XR = false>
 __device__ inline __attribute__((always_inline)) void gate_up_fused_body_16(
-    const uint8_t* __restrict__ rg, const uint8_t* __restrict__ ru, uint32_t row, uint32_t rows, uint32_t cols,
+    const uint8_t* __restrict__ wg_m, const uint8_t* __restrict__ wu_m, uint32_t row0, uint32_t rows, uint32_t cols,
     uint32_t nblk, uint32_t r0, int32_t cm, const int32_t* __restrict__ xin, const int8_t* __restrict__ q,
     const float* __restrict__ d, int act_kind, ActArgs act, int8_t* __restrict__ hq, float* __restrict__ hqd,
-    float (*lds_h)[32]) {
+    float (*lds_h)[32], const uint32_t* sh_xr = nullptr) {
+  static_assert(WAVES == 16 || WAVES == 8, "gate_up_fused_body_16: WAVES in {8, 16}");
+  constexpr int kPasses = 16 / WAVES;
   const int lane = threadIdx.x & 31, ll = lane & 15, wave = threadIdx.x >> 5;
-  const int local_row = wave * 2 + (lane >> 4);
-  float ag[NT], au[NT];
-  gate_up_dot<T, NT, 16, P_OVERRIDE>(rg, ru, cols, nblk, r0, cm, xin, q, d, ag, au);
+  const uint64_t rbytes = row_bytes<T>(cols);
+#pragma unroll 1
+  for (int p = 0; p < kPasses; p++) {
+    const uint32_t local_row = (uint32_t) ((p * WAVES + wave) * 2) + (uint32_t) (lane >> 4);
+    const uint32_t row = row0 + local_row;
+    const uint64_t off = (uint64_t) (row < rows ? row : 0u) * rbytes;
+    float ag[NT], au[NT];
+    gate_up_dot<T, NT, 16, P_OVERRIDE, USE_SH_XR>(wg_m + off, wu_m + off, cols, nblk, r0, cm, xin, q, d, ag, au, sh_xr);
 #pragma unroll
-  for (int t = 0; t < NT; t++) {
-    if (ll == 0 && row < rows && t < cm) {
-      lds_h[t][local_row] = activate(act_kind, ag[t], au[t], act, r0 + t);
+    for (int t = 0; t < NT; t++) {
+      if (ll == 0 && row < rows && t < cm) {
+        lds_h[t][local_row] = activate(act_kind, ag[t], au[t], act, r0 + t);
+      }
     }
   }
   __syncthreads();
-  if (wave < cm && wave < NT)
-    round_wave(lds_h[wave][lane], lane, hq + (uint64_t) (r0 + wave) * rows + blockIdx.x * LANE_Q8_VALUES,
-               hqd + (uint64_t) (r0 + wave) * (rows / LANE_Q8_VALUES) + blockIdx.x);
+#pragma unroll
+  for (int p = 0; p < kPasses; p++) {
+    const int tw = p * WAVES + wave;
+    if (tw < cm && tw < NT)
+      round_wave(lds_h[tw][lane], lane, hq + (uint64_t) (r0 + tw) * rows + blockIdx.x * LANE_Q8_VALUES,
+                 hqd + (uint64_t) (r0 + tw) * (rows / LANE_Q8_VALUES) + blockIdx.x);
+  }
 }
 
 template <quant::Type T>
@@ -253,44 +276,53 @@ void gate_up_fused_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_
   const int32_t cm = cnt[m];
   if (cm <= lo || cm > hi) return;
   __shared__ float lds_h[1][32];
-  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-  const uint32_t row = blockIdx.x * 32u + wave * 2u + (lane >> 4);
-  const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
-  const uint64_t off = (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
-  gate_up_fused_body_16<T, 1>(wg[m] + off, wu[m] + off, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
-                              hqd, lds_h);
+  const uint32_t row0 = blockIdx.x * 32u, nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
+  gate_up_fused_body_16<T, 1, 0, kFusedWaves>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act,
+                                              hq, hqd, lds_h);
 }
 
 template <quant::Type T, int MAX_NT, int WAVES_EU>
-__global__ __launch_bounds__(kWave* kFusedWaves) osmos_waves_per_eu(WAVES_EU)
+__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>) osmos_waves_per_eu(WAVES_EU)
 void gate_up_multi_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
                              const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                              const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
                              const int8_t* __restrict__ q, const float* __restrict__ d, int act_kind, ActArgs act,
                              int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
+  constexpr int W = kMultiFusedWaves<MAX_NT>;
+  constexpr bool kShXr = osmos_cuda && MAX_NT > 4;
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
   if (cm <= lo || cm > hi) return;
   __shared__ float lds_h[MAX_NT][32];
-  const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-  const uint32_t row = blockIdx.x * 32u + wave * 2u + (lane >> 4);
-  const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
-  const uint64_t off = (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
-  const uint8_t *rg = wg[m] + off, *ru = wu[m] + off;
+  __shared__ uint32_t sh_xr[MAX_NT];
+  const uint32_t row0 = blockIdx.x * 32u, nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
+  if constexpr (kShXr) {
+    if (threadIdx.x < (uint32_t) MAX_NT) {
+      const uint32_t r = r0 + (threadIdx.x < (uint32_t) cm ? threadIdx.x : (uint32_t) cm - 1u);
+      sh_xr[threadIdx.x] = xin ? (uint32_t) xin[r] : r;
+    }
+    __syncthreads();
+  }
   if (cm == 1) {
-    gate_up_fused_body_16<T, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
+    gate_up_fused_body_16<T, 1, 0, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
+                                             hqd, lds_h, sh_xr);
   } else if (cm == 2) {
-    gate_up_fused_body_16<T, 2>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
+    gate_up_fused_body_16<T, 2, 0, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
+                                             hqd, lds_h, sh_xr);
   } else if (cm <= 4 || MAX_NT <= 4) {
-    gate_up_fused_body_16<T, 4>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
+    gate_up_fused_body_16<T, 4, 0, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
+                                             hqd, lds_h, sh_xr);
   } else if constexpr (MAX_NT > 4) {
     if (cm <= 8 || MAX_NT <= 8) {
-      gate_up_fused_body_16<T, 8, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
+      gate_up_fused_body_16<T, 8, 1, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act,
+                                               hq, hqd, lds_h, sh_xr);
     } else if constexpr (MAX_NT > 8) {
       if (cm <= 12)
-        gate_up_fused_body_16<T, 12, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
+        gate_up_fused_body_16<T, 12, 1, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                  act, hq, hqd, lds_h, sh_xr);
       else
-        gate_up_fused_body_16<T, 16, 1>(rg, ru, row, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
+        gate_up_fused_body_16<T, 16, 1, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                  act, hq, hqd, lds_h, sh_xr);
     }
   }
 }
@@ -402,87 +434,107 @@ void gate_up_multi2_32_kernel(const uint8_t* const* __restrict__ wg, const uint8
     gate_up_fused_body_32<T, 2>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
 }
 
-// L=32 fused gate+up+round body for larger counts (NT <= 16): computes the wave's 2 contiguous rows sequentially via
-// gate_up_dot<T, NT, 32> so VGPRs stay <= ~110 with 0 spills while still reading each weight row once across all NT
+// L=32 fused gate+up+round body for larger counts (NT <= 16): computes the wave's (32/WAVES) contiguous rows
+// sequentially via gate_up_dot<T, NT, 32> so VGPRs stay spill-free while reading each weight row once across all NT
 // tokens and fusing activation + LDS Q8 rounding (eliminating e->h DRAM traffic and separate q8_round launches).
-template <quant::Type T, int NT, int P_OVERRIDE = 0>
+template <quant::Type T, int NT, int P_OVERRIDE = 0, int WAVES = kFusedWaves, bool USE_SH_XR = false>
 __device__ inline __attribute__((always_inline)) void gate_up_fused_body_32_seq(
     const uint8_t* __restrict__ wg_m, const uint8_t* __restrict__ wu_m, uint32_t row0, uint32_t rows, uint32_t cols,
     uint32_t nblk, uint32_t r0, int32_t cm, const int32_t* __restrict__ xin, const int8_t* __restrict__ q,
     const float* __restrict__ d, int act_kind, ActArgs act, int8_t* __restrict__ hq, float* __restrict__ hqd,
-    float (*lds_h)[32]) {
+    float (*lds_h)[32], const uint32_t* sh_xr = nullptr) {
+  static_assert(WAVES == 16 || WAVES == 8, "gate_up_fused_body_32_seq: WAVES in {8, 16}");
+  constexpr int kRowsPerWave = 32 / WAVES;
+  constexpr int kPasses = 16 / WAVES;
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const uint64_t rbytes = row_bytes<T>(cols);
-  const uint32_t lr0 = wave * 2u, lr1 = lr0 + 1u;
-  const uint64_t off0 = (uint64_t) (row0 + lr0) * rbytes, off1 = off0 + rbytes;
-  float ag[NT], au[NT];
-  gate_up_dot<T, NT, 32, P_OVERRIDE>(wg_m + off0, wu_m + off0, cols, nblk, r0, cm, xin, q, d, ag, au);
+#if defined(__CUDACC__)
+#pragma unroll 1
+#else
 #pragma unroll
-  for (int t = 0; t < NT; t++)
-    if (lane == 0 && t < cm) lds_h[t][lr0] = activate(act_kind, ag[t], au[t], act, r0 + t);
-  gate_up_dot<T, NT, 32, P_OVERRIDE>(wg_m + off1, wu_m + off1, cols, nblk, r0, cm, xin, q, d, ag, au);
+#endif
+  for (int rw = 0; rw < kRowsPerWave; rw++) {
+    const uint32_t lr = (uint32_t) (wave * kRowsPerWave + rw);
+    const uint64_t off = (uint64_t) (row0 + lr) * rbytes;
+    float ag[NT], au[NT];
+    gate_up_dot<T, NT, 32, P_OVERRIDE, USE_SH_XR>(wg_m + off, wu_m + off, cols, nblk, r0, cm, xin, q, d, ag, au, sh_xr);
 #pragma unroll
-  for (int t = 0; t < NT; t++)
-    if (lane == 0 && t < cm) lds_h[t][lr1] = activate(act_kind, ag[t], au[t], act, r0 + t);
+    for (int t = 0; t < NT; t++)
+      if (lane == 0 && t < cm) lds_h[t][lr] = activate(act_kind, ag[t], au[t], act, r0 + t);
+  }
   __syncthreads();
-  if (wave < cm && wave < NT)
-    round_wave(lds_h[wave][lane], lane, hq + (uint64_t) (r0 + wave) * rows + blockIdx.x * LANE_Q8_VALUES,
-               hqd + (uint64_t) (r0 + wave) * (rows / LANE_Q8_VALUES) + blockIdx.x);
+#pragma unroll
+  for (int p = 0; p < kPasses; p++) {
+    const int tw = p * WAVES + wave;
+    if (tw < cm && tw < NT)
+      round_wave(lds_h[tw][lane], lane, hq + (uint64_t) (r0 + tw) * rows + blockIdx.x * LANE_Q8_VALUES,
+                 hqd + (uint64_t) (r0 + tw) * (rows / LANE_Q8_VALUES) + blockIdx.x);
+  }
 }
 
 template <quant::Type T, int MAX_NT, int WAVES_EU>
-__global__ __launch_bounds__(kWave* kFusedWaves) osmos_waves_per_eu(WAVES_EU)
+__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>) osmos_waves_per_eu(WAVES_EU)
 void gate_up_multi_32_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
                              const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                              const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
                              const int8_t* __restrict__ q, const float* __restrict__ d, int act_kind, ActArgs act,
                              int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
   static_assert(MAX_NT >= 4, "gate_up_multi_32_kernel: MAX_NT >= 4");
+  constexpr int W = kMultiFusedWaves<MAX_NT>;
+  constexpr bool kShXr = osmos_cuda && MAX_NT > 4;
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
   if (cm <= lo || cm > hi) return;
   __shared__ float lds_h[MAX_NT][32];
+  __shared__ uint32_t sh_xr[MAX_NT];
   const uint32_t row0 = blockIdx.x * 32u, nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
+  if constexpr (kShXr) {
+    if (threadIdx.x < (uint32_t) MAX_NT) {
+      const uint32_t r = r0 + (threadIdx.x < (uint32_t) cm ? threadIdx.x : (uint32_t) cm - 1u);
+      sh_xr[threadIdx.x] = xin ? (uint32_t) xin[r] : r;
+    }
+    __syncthreads();
+  }
   if constexpr (MAX_NT <= 4) {
     if (cm == 1)
       gate_up_fused_body_32<T, 1>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
     else if (cm == 2)
       gate_up_fused_body_32<T, 2>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd, lds_h);
     else
-      gate_up_fused_body_32_seq<T, 4>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd,
-                                      lds_h);
+      gate_up_fused_body_32_seq<T, 4, 0, W, false>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                   act, hq, hqd, lds_h);
   } else if constexpr (MAX_NT <= 8) {
     if (cm == 1)
-      gate_up_fused_body_32_seq<T, 1>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd,
-                                      lds_h);
+      gate_up_fused_body_32_seq<T, 1, 0, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                   act, hq, hqd, lds_h, sh_xr);
     else if (cm == 2)
-      gate_up_fused_body_32_seq<T, 2>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd,
-                                      lds_h);
+      gate_up_fused_body_32_seq<T, 2, 0, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                   act, hq, hqd, lds_h, sh_xr);
     else if (cm <= 4)
-      gate_up_fused_body_32_seq<T, 4>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd,
-                                      lds_h);
+      gate_up_fused_body_32_seq<T, 4, 0, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                   act, hq, hqd, lds_h, sh_xr);
     else
-      gate_up_fused_body_32_seq<T, 8, 1>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
-                                         hqd, lds_h);
+      gate_up_fused_body_32_seq<T, 8, 1, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                   act, hq, hqd, lds_h, sh_xr);
   } else {
     if (cm == 1)
-      gate_up_fused_body_32_seq<T, 1>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd,
-                                      lds_h);
+      gate_up_fused_body_32_seq<T, 1, 0, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                   act, hq, hqd, lds_h, sh_xr);
     else if (cm == 2)
-      gate_up_fused_body_32_seq<T, 2>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd,
-                                      lds_h);
+      gate_up_fused_body_32_seq<T, 2, 0, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                   act, hq, hqd, lds_h, sh_xr);
     else if (cm <= 4)
-      gate_up_fused_body_32_seq<T, 4>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq, hqd,
-                                      lds_h);
+      gate_up_fused_body_32_seq<T, 4, 0, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                   act, hq, hqd, lds_h, sh_xr);
     else if (cm <= 8)
-      gate_up_fused_body_32_seq<T, 8, 1>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
-                                         hqd, lds_h);
+      gate_up_fused_body_32_seq<T, 8, 1, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                   act, hq, hqd, lds_h, sh_xr);
     else if (cm <= 12)
-      gate_up_fused_body_32_seq<T, 12, 1>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
-                                          hqd, lds_h);
+      gate_up_fused_body_32_seq<T, 12, 1, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                    act, hq, hqd, lds_h, sh_xr);
     else
-      gate_up_fused_body_32_seq<T, 16, 1>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
-                                          hqd, lds_h);
+      gate_up_fused_body_32_seq<T, 16, 1, W, kShXr>(wg[m], wu[m], row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
+                                                    act, hq, hqd, lds_h, sh_xr);
   }
 }
 

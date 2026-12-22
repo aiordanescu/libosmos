@@ -137,14 +137,14 @@ __device__ void hc_mix_token(uint32_t t, const float* partial, const float* scal
     if (live) comb[(t * hc + i) * hc + j] = c;
     return;
   }
+  __shared__ float m[hc * hc > kWave ? (2 + hc) * hc : 1];
+  __shared__ float c[hc * hc > kWave ? hc : 1][hc * hc > kWave ? hc : 1];
   if (tid != 0) return;
-  float m[(2 + hc) * hc];
   for (uint32_t i = 0; i < nm; i++) m[i] = whole(i) * r;
   for (uint32_t i = 0; i < hc; i++) {
     pre[t * hc + i] = sigmoid(m[i] * scale[0] + base[i]) + hc_eps;
     post[t * hc + i] = 2.0f * sigmoid(m[hc + i] * scale[1] + base[hc + i]);
   }
-  float c[hc][hc];
   for (uint32_t i = 0; i < hc; i++) {
     float mx = -INFINITY;
     for (uint32_t j = 0; j < hc; j++) {
@@ -192,8 +192,9 @@ __device__ void hc_pre_rms_token(uint32_t t, const float* h, const float* pre, u
   }
   const float* ht = h + (uint64_t) t * hc * dim;
   float* xt = x + (uint64_t) t * dim;
-  float pk[OPS_MAX_HC];
-  for (uint32_t k = 0; k < hc; k++) pk[k] = pre[t * hc + k];
+  __shared__ float pk[OPS_MAX_HC];
+  if (threadIdx.x < hc) pk[threadIdx.x] = pre[t * hc + threadIdx.x];
+  __syncthreads();
   float ss = 0;
   constexpr uint32_t kPreRegs = 8;  // covers dim <= 8192 at kWide == 1024 without DRAM write+reload of xt
   if (dim <= kPreRegs * kWide) {

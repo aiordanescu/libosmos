@@ -76,6 +76,7 @@ __device__ inline int osmos_acc_col(int) { return threadIdx.x % 32 % 16; }
 __device__ inline osmos_fb osmos_load_b_s(const _Float16* frag, int stride) {
   return *(const osmos_h16*) (frag + threadIdx.x % 32 % 16 * stride);
 }
+__device__ inline osmos_fb osmos_load_b_s_lds(const _Float16* frag, int stride) { return osmos_load_b_s(frag, stride); }
 // a lane's rows: its D elements' rows, each a slot (a row's running state a slot's); element j in slot osmos_slot(j),
 // the slot's row osmos_slot_row(s) - here a lane 8 rows, one element each; a row's 16 columns on the 16 lanes of a half
 constexpr int osmos_slots = 8;
@@ -350,6 +351,16 @@ __device__ inline osmos_fb osmos_load_b_s(const _Float16* frag, int stride) {
   const int g = threadIdx.x % 32 / 4, q = threadIdx.x % 4;
   return {{osmos_pair(frag + g * stride + 2 * q), osmos_pair(frag + g * stride + 2 * q + 8),
            osmos_pair(frag + (8 + g) * stride + 2 * q), osmos_pair(frag + (8 + g) * stride + 2 * q + 8)}};
+}
+__device__ inline osmos_fb osmos_load_b_s_lds(const _Float16* frag, int stride) {
+  const int l = threadIdx.x & 31;
+  const uint32_t saddr = (uint32_t) __cvta_generic_to_shared(frag + (l & 15) * stride + ((l >> 4) << 3));
+  osmos_fb b;
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(b.r[0]), "=r"(b.r[2]), "=r"(b.r[1]), "=r"(b.r[3])
+               : "r"(saddr)
+               : "memory");
+  return b;
 }
 // a lane 2 rows (g, g + 8), 4 elements each (elements 0, 1, 4, 5 row g; 2, 3, 6, 7 row g + 8); a row's 16 columns on
 // the 4 lanes of a quad, 4 each

@@ -26,10 +26,18 @@ using launches::ok;
 constexpr int kWave = 32;
 constexpr int kHeads = 64;  // a block's heads (both products)
 constexpr int kStep = 16;   // the sum's values staged at a time (d for scores, keys for values)
-// the register tiles (any of them the same bits): scores a thread 16 heads x 8 keys of a block's 64 x 128; values 8
-// heads x 16 dims of 64 x 256
+// the register tiles (any of them the same bits):
+// - HIP (RDNA3 256 VGPRs): scores 16 heads x 8 keys of 64 x 128 (64T); values 8 heads x 16 dims of 64 x 256 (128T)
+// - CUDA (Blackwell sm_120): scores 4 heads x 8 keys of 64 x 128 (256T); values 4 heads x 8 dims of 64 x 128 (256T)
+//   so every thread keeps 32 F32 accumulators (0 stack spills vs 576-1104 B/thread spilled with 128 accumulators)
+#if defined(__CUDACC__)
+constexpr int kSr = 4, kSc = 8, kSkeys = 128;
+constexpr int kVr = 4, kVc = 8, kVdims = 128;
+#else
 constexpr int kSr = 16, kSc = 8, kSkeys = 128;
 constexpr int kVr = 8, kVc = 16, kVdims = 256;
+#endif
+constexpr int kHeadDimAlign = 256;  // public contract invariant across backends (matches RDNA3 kVdims)
 // a few tokens (a decode's, a verify's: fewer than kSmallTok) take small tiles - all 64 heads x 8 keys, 64 heads x 64
 // dims, 4 x 4 a thread - for blocks enough to fill the GPU (the large ones gave one token ~5 blocks of scores, 2 of
 // values); a tile changes no sum's order: the same bits. all 64 heads: a block decodes its keys once for all heads
@@ -136,11 +144,13 @@ __device__ inline void scores_body(Keys K, uint32_t t, const float* __restrict__
   const uint8_t* kp[KL];
   uint32_t kf[KL];
   int qi[QL], qd[QL], ki[KL], kd[KL];  // a load's row and d in the stage
+#pragma unroll
   for (int j = 0; j < QL; j++) {
     const int i = threadIdx.x + j * kSthreads;
     qi[j] = i / (kStep / 4), qd[j] = i % (kStep / 4) * 4;
     qp[j] = qt + (uint64_t) (h0 + qi[j]) * hd + qd[j];
   }
+#pragma unroll
   for (int j = 0; j < KL; j++) {
     const int i = threadIdx.x + j * kSthreads;
     ki[j] = i / (kStep / 4), kd[j] = i % (kStep / 4) * 4;
@@ -148,20 +158,28 @@ __device__ inline void scores_body(Keys K, uint32_t t, const float* __restrict__
   }
   f4 qn[QL];
   kv::Raw kn[KL];  // the keys' bytes in flight, decoded when staged
+#pragma unroll
   for (int j = 0; j < QL; j++) qn[j] = *(const f4*) qp[j];
+#pragma unroll
   for (int j = 0; j < KL; j++) kn[j] = kp[j] ? K.fetch<F>(kp[j], kf[j], kd[j]) : kv::Raw{};
   f4 acc[SR][G] = {};
   for (uint32_t d0 = 0; d0 < hd; d0 += kStep) {
     __syncthreads();
+#pragma unroll
     for (int j = 0; j < QL; j++)
+#pragma unroll
       for (int e = 0; e < 4; e++) qs[qd[j] + e][qi[j]] = qn[j][e];
+#pragma unroll
     for (int j = 0; j < KL; j++) {
       const f4 kj = kp[j] ? K.decode<F>(kf[j], kn[j]) : f4{};
+#pragma unroll
       for (int e = 0; e < 4; e++) ks[kd[j] + e][ki[j]] = kj[e];
     }
     __syncthreads();
     if (d0 + kStep < hd) {
+#pragma unroll
       for (int j = 0; j < QL; j++) qn[j] = *(const f4*) (qp[j] + d0 + kStep);
+#pragma unroll
       for (int j = 0; j < KL; j++) kn[j] = kp[j] ? K.fetch<F>(kp[j], kf[j], kd[j] + d0 + kStep) : kv::Raw{};
     }
     tile_sums<HT, SR, SC, SK>(qs, ks, ty, tx, acc);
@@ -224,10 +242,12 @@ __device__ inline void values_body(Keys K, uint32_t t, const float* __restrict__
   const uint32_t n = K.count(t, nw);
   const int tx = threadIdx.x % TX, ty = threadIdx.x / TX;
   int ph[PL], pk[PL], vk[VL], vd[VL];  // a load's head and key (p's), key and d (the values')
+#pragma unroll
   for (int j = 0; j < PL; j++) {
     const int i = threadIdx.x + j * kVthreads;
     ph[j] = i / (kStep / 4), pk[j] = i % (kStep / 4) * 4;
   }
+#pragma unroll
   for (int j = 0; j < VL; j++) {
     const int i = threadIdx.x + j * kVthreads;
     vk[j] = i / (VD / 4), vd[j] = i % (VD / 4) * 4;
@@ -237,12 +257,19 @@ __device__ inline void values_body(Keys K, uint32_t t, const float* __restrict__
   kv::Raw vn[VL];  // the values' bytes in flight, decoded when staged
   uint32_t vf[VL];
   const auto load = [&](uint32_t k0) {
+#pragma unroll
     for (int j = 0; j < PL; j++) {
-      f4 x = {};
-      for (int e = 0; e < 4; e++)
-        if (k0 + pk[j] + e < n) x[e] = pr[(uint64_t) ph[j] * K.stride + k0 + pk[j] + e];
-      pn[j] = x;
+      if (k0 + pk[j] + 4u <= n) {
+        pn[j] = *(const f4*) (pr + (uint64_t) ph[j] * K.stride + k0 + pk[j]);
+      } else {
+        f4 x = {};
+#pragma unroll
+        for (int e = 0; e < 4; e++)
+          if (k0 + pk[j] + e < n) x[e] = pr[(uint64_t) ph[j] * K.stride + k0 + pk[j] + e];
+        pn[j] = x;
+      }
     }
+#pragma unroll
     for (int j = 0; j < VL; j++) {
       vf[j] = KV_F32;  // (past n: zeros)
       vn[j] = k0 + vk[j] < n ? K.fetch<F>(K.row<F>(t, k0 + vk[j], nw, vf[j]), vf[j], d0 + vd[j]) : kv::Raw{};
@@ -252,8 +279,11 @@ __device__ inline void values_body(Keys K, uint32_t t, const float* __restrict__
   f4 acc[VR][G] = {};
   for (uint32_t k0 = 0; k0 < n; k0 += kStep) {
     __syncthreads();
+#pragma unroll
     for (int j = 0; j < PL; j++)
+#pragma unroll
       for (int e = 0; e < 4; e++) ps[pk[j] + e][ph[j]] = pn[j][e];
+#pragma unroll
     for (int j = 0; j < VL; j++) *(f4*) &vs[vk[j]][vd[j]] = K.decode<F>(vf[j], vn[j]);
     __syncthreads();
     if (k0 + kStep < n) load(k0 + kStep);
@@ -316,7 +346,7 @@ inline bool run(const float* q, const void* ring, uint32_t ring_fmt, uint32_t sl
                                 uint32_t ckv_page_shift = 0) {
   if (!q || !ring || !pos || !sink || !o || !std::isfinite(scale) || !(scale > 0.0f) || !window ||
       window > OPS_MAX_WINDOW || slots < window || sel_cap > OPS_MAX_SELECT || max_sel > sel_cap || !heads ||
-      heads % kHeads || !head_dim || head_dim % kVdims || head_dim % kStep || !n_tok || !scores ||
+      heads % kHeads || !head_dim || head_dim % kHeadDimAlign || head_dim % kStep || !n_tok || !scores ||
       (ckv && (!sel || !n_sel)) || floor < 0 || ckv_fmt > KV_FP4_POW2 || head_dim % kv_block((KvFmt) ckv_fmt) ||
       (ring_fmt != KV_FP8 && ring_fmt != KV_F32) || head_dim % kv_block((KvFmt) ring_fmt))
     return false;

@@ -231,6 +231,7 @@ __global__ __launch_bounds__(kThreads) void hc_norm_inject2_kernel(
   for (uint32_t s = 0; s < hc; s++) {
     const float* ws = w + (uint64_t) s * dim;
     // Token 0 (and Token 1 if present): sequential per-token pass avoids 32 KB L1 set aliasing between t0 and t1.
+#pragma unroll
     for (uint32_t ti = 0; ti < 2u; ti++) {
       if (ti && !has1) break;
       const uint32_t t = t0 + ti;
