@@ -239,7 +239,7 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_one_body(
     const MgOne& it, uint32_t heads, uint32_t kv_heads, uint32_t window, uint32_t ring_slots, uint32_t page_shift,
     uint32_t gate_span, float scale, float* ml, float* po) {
   if (blockIdx.y >= it.n_ch) return;
-  const uint32_t chunk = it.c_first + blockIdx.y, kvh = blockIdx.x;
+  const uint32_t chunk = it.c_first + (it.n_ch - 1u - blockIdx.y), kvh = blockIdx.x;
   const uint32_t k0 = chunk_start(chunk, SWA), clen = chunk_len(chunk, SWA), k_end = k0 + clen;
   const uint32_t lo = (SWA && it.pos + 1u > window) ? (it.pos + 1u - window) : 0u;
   const uint32_t k_lo = lo > k0 ? lo : k0;
@@ -703,7 +703,8 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
     const MgTask& gr, uint32_t my_chunk_base, uint32_t heads, uint32_t kv_heads, uint32_t window, uint32_t ring_slots,
     uint32_t page_shift, uint32_t gate_span, float scale, float* ml, float* po) {
   if (blockIdx.y >= gr.n_ch) return;
-  const uint32_t chunk = gr.c_first + blockIdx.y, kvh = blockIdx.x;
+  // Longest-chunk-first (LPT) scheduling: large 4K/8K chunks run first and 128-key chunks fill tail waves.
+  const uint32_t chunk = gr.c_first + (gr.n_ch - 1u - blockIdx.y), kvh = blockIdx.x;
   const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
   const uint32_t lane = threadIdx.x & 31u, hf = lane >> 4, hrow = lane & 15u;
   const uint32_t tid = threadIdx.x;
@@ -1080,10 +1081,16 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
   store_partial16(ml, po, kv_heads, kvh, hrow, hf, my_chunk_base, nc, chunk - c0, sm, o);
 }
 
-template <uint32_t NW, uint32_t N, Fmt FMT, bool SWA>
-__global__ __launch_bounds__(NW * 32) void fa_mg16_kernel(MgTaskBatch<N> b, uint32_t heads, uint32_t kv_heads,
-                                                          uint32_t window, uint32_t ring_slots, uint32_t page_shift,
-                                                          uint32_t gate_span, float scale, float* ml, float* po) {
+// On HIP, constraining 16-wave F16 SWA CTAs to 8 waves/SIMD drops VGPRs 216 -> 191 (0 spills, 2 CTAs/WGP = 2x occupancy);
+// Q4_1 stays unconstrained for higher dequant ILP. CUDA ignores amdgpu_waves_per_eu.
+template <uint32_t NW, uint32_t N, Fmt FMT, bool SWA, int WPE = 0>
+__global__ __launch_bounds__(NW * 32)
+#if !defined(__CUDACC__)
+__attribute__((amdgpu_waves_per_eu(WPE, WPE)))
+#endif
+void fa_mg16_kernel(MgTaskBatch<N> b, uint32_t heads, uint32_t kv_heads,
+                    uint32_t window, uint32_t ring_slots, uint32_t page_shift,
+                    uint32_t gate_span, float scale, float* ml, float* po) {
   const MgTask& gr = b.g[blockIdx.z];
   const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
   fa_mg16_grp_body<NW, FMT, SWA>(gr, wave < kGrpMax ? gr.chunk_base[wave] : 0u, heads, kv_heads, window, ring_slots,
@@ -1134,22 +1141,86 @@ struct MgMergeBatch {
   MgMergeItem t[N];
 };
 
+// Multi-dim LDS-cached split-K merge (4 CTAs of 128T per (kvh, tok) = 32 dims/CTA, 4 contiguous dims per 16-lane slot):
+// computes exp2f(m_c - mx) ONCE per chunk strip in LDS (32x fewer exp2f & ml reads) and accumulates in exact ascending
+// c = 0..nc-1 order -> 100% 0-ULP bit-exact with merge_wave16 (28 VGPRs, 0 spills, 16 waves/SIMD).
+constexpr uint32_t kMergeSplitD = 4u;
+constexpr uint32_t kMergeThreads = 128u;
 template <uint32_t N>
-__global__ __launch_bounds__(32) void fa_mg16_merge_kernel(MgMergeBatch<N> b, const float* ml, const float* po,
-                                                           uint32_t heads, uint32_t kv_heads, uint32_t gate_span) {
-  const uint32_t kvh = blockIdx.x >> 7, dim = blockIdx.x & 127u, ti = blockIdx.y;
-  const uint32_t lane = threadIdx.x, hf = lane >> 4, hrow = lane & 15u;
+__global__ __launch_bounds__(kMergeThreads) void fa_mg16_merge_kernel(MgMergeBatch<N> b, const float* __restrict__ ml,
+                                                                      const float* __restrict__ po, uint32_t heads,
+                                                                      uint32_t kv_heads, uint32_t gate_span) {
+  constexpr uint32_t kSlots = kMergeThreads / 16u;       // 8
+  constexpr uint32_t kDimsCta = kHead / kMergeSplitD;    // 32
+  constexpr uint32_t kDps = kDimsCta / kSlots;           // 4
+  constexpr uint32_t kStrip = 64u;
+  __shared__ float sh_w[kStrip][16];
+  __shared__ float sh_lw[kStrip][16];
+  __shared__ float sh_mx[kSlots][16];
+  __shared__ float sh_sum[16];
+
+  const uint32_t kvh = blockIdx.x / kMergeSplitD, d_part = blockIdx.x % kMergeSplitD, ti = blockIdx.y;
+  const uint32_t tid = threadIdx.x, slot = tid >> 4, hrow = tid & 15u;
   const MgMergeItem& it = b.t[ti];
-  const float val = merge_wave16(ml, po, kv_heads, kvh, dim, it.chunk_base, it.nc, hrow, hf);
-  if (!hf) {
-    const uint32_t oh = kvh * kTile + hrow;
-    const uint32_t hi = oh * kHead + dim;
-    const float out_v = val * sigmoid(it.gate[gate_span == 1u ? hi : oh]);
-    if (it.out) it.out[hi] = out_v;
-    if (it.x16) {
-      const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
-      x16_side_rc(side, 0u, hi, out_v);
+  const uint32_t nc = it.nc;
+  const uint64_t cslot0 = (uint64_t) it.chunk_base * kv_heads + (uint64_t) kvh * nc;
+  const uint64_t po_step = (uint64_t) kHead * kTile;
+  const float2* ml_g = (const float2*) ml + cslot0 * kTile;
+  const float* po_g = po + cslot0 * po_step;
+
+  float mx_loc = -INFINITY;
+  for (uint32_t c = slot; c < nc; c += kSlots) mx_loc = fmaxf(mx_loc, ml_g[(uint64_t) c * kTile + hrow].x);
+  sh_mx[slot][hrow] = mx_loc;
+  __syncthreads();
+  if (slot == 0u) {
+    float mx = sh_mx[0][hrow];
+#pragma unroll
+    for (uint32_t s = 1u; s < kSlots; s++) mx = fmaxf(mx, sh_mx[s][hrow]);
+    sh_mx[0][hrow] = mx;
+    sh_sum[hrow] = 0.0f;
+  }
+  __syncthreads();
+  const float mx = sh_mx[0][hrow];
+
+  const uint32_t d_base = d_part * kDimsCta + slot * kDps;
+  float acc[kDps] = {};
+  const float* po_d = po_g + (uint64_t) d_base * kTile + hrow;
+
+  for (uint32_t c0 = 0; c0 < nc; c0 += kStrip) {
+    const uint32_t cnt = (nc - c0) < kStrip ? (nc - c0) : kStrip;
+    for (uint32_t ci = slot; ci < cnt; ci += kSlots) {
+      const float2 p = ml_g[(uint64_t) (c0 + ci) * kTile + hrow];
+      const float w = (mx == -INFINITY || p.x == -INFINITY) ? 0.0f : osmos_exp2f(p.x - mx);
+      sh_w[ci][hrow] = w;
+      sh_lw[ci][hrow] = p.y * w;
     }
+    __syncthreads();
+    if (slot == 0u) {
+      float s = sh_sum[hrow];
+      for (uint32_t ci = 0; ci < cnt; ci++) s += sh_lw[ci][hrow];
+      sh_sum[hrow] = s;
+    }
+    for (uint32_t ci = 0; ci < cnt; ci++) {
+      const float w = sh_w[ci][hrow];
+      const float* pc = po_d + (uint64_t) (c0 + ci) * po_step;
+#pragma unroll
+      for (uint32_t k = 0; k < kDps; k++) acc[k] += pc[(uint64_t) k * kTile] * w;
+    }
+    __syncthreads();
+  }
+
+  const float sum = sh_sum[hrow];
+  const uint32_t oh = kvh * kTile + hrow;
+  const float g_head = gate_span != 1u ? sigmoid(it.gate[oh]) : 0.0f;
+  const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
+#pragma unroll
+  for (uint32_t k = 0; k < kDps; k++) {
+    const uint32_t dim = d_base + k;
+    const uint32_t hi = oh * kHead + dim;
+    const float val = sum > 0.0f ? acc[k] / sum : 0.0f;
+    const float out_v = val * (gate_span == 1u ? sigmoid(it.gate[hi]) : g_head);
+    if (it.out) it.out[hi] = out_v;
+    if (it.x16) x16_side_rc(side, 0u, hi, out_v);
   }
 }
 
@@ -1222,9 +1293,10 @@ template <uint32_t NW, uint32_t N, Fmt FMT, bool SWA>
 inline bool launch_tasks_t(const MgTask* items, uint32_t n, uint32_t max_ch, uint32_t heads, uint32_t kv_heads,
                            uint32_t window, uint32_t ring_slots, uint32_t psh, uint32_t gate_span, float scale,
                            float* ml, float* po, hipStream_t stream) {
+  constexpr int kWpe = (NW == 16u && FMT == Fmt::F16) ? 8 : 0;
   MgTaskBatch<N> b{};
   for (uint32_t i = 0; i < n; i++) b.g[i] = items[i];
-  fa_mg16_kernel<NW, N, FMT, SWA><<<dim3(kv_heads, max_ch, n), NW * 32u, 0, stream>>>(
+  fa_mg16_kernel<NW, N, FMT, SWA, kWpe><<<dim3(kv_heads, max_ch, n), NW * 32u, 0, stream>>>(
       b, heads, kv_heads, window, ring_slots, psh, gate_span, scale, ml, po);
   return ok();
 }
@@ -1271,7 +1343,8 @@ inline bool launch_merges(const MgMergeItem* items, uint32_t n, const float* ml,
                           uint32_t kv_heads, uint32_t gate_span, hipStream_t stream) {
   MgMergeBatch<N> b{};
   for (uint32_t i = 0; i < n; i++) b.t[i] = items[i];
-  fa_mg16_merge_kernel<N><<<dim3(kv_heads * kHead, n), 32, 0, stream>>>(b, ml, po, heads, kv_heads, gate_span);
+  fa_mg16_merge_kernel<N><<<dim3(kv_heads * kMergeSplitD, n), kMergeThreads, 0, stream>>>(
+      b, ml, po, heads, kv_heads, gate_span);
   return ok();
 }
 
@@ -1831,6 +1904,13 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   const uint32_t psh = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
   const uint64_t qs = (uint64_t) d.heads * kHead, os = qs, gs = qs / span;
   const uint64_t cap_chunks = (scratch_avail / sizeof(float)) / ((uint64_t) d.heads * (kHead + 2));
+#if !defined(__CUDACC__)
+  // Keep working po partials inside Strix Halo's 32 MB MALL (~25.5 MB at 1536 slots for H=32) between fa and merge
+  constexpr uint64_t kMallFlushChunks = 1536ull;
+  const uint64_t flush_cap = cap_chunks > kMallFlushChunks ? kMallFlushChunks : cap_chunks;
+#else
+  const uint64_t flush_cap = cap_chunks;
+#endif
 
   MgOne ones[kOneBatch];
   MgTask tasks[kGrpBatch];
@@ -1990,7 +2070,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
           if (!emit_one(j)) return false;
         continue;
       }
-      if ((n_one || n_task || n_mrg) && (used_chunks + need_chunks > cap_chunks || n_mrg + need_mrgs > kMergeBatch)) {
+      if ((n_one || n_task || n_mrg) && (used_chunks + need_chunks > flush_cap || n_mrg + need_mrgs > kMergeBatch)) {
         if (!flush()) return false;
       }
       if (n_task == kGrpBatch && !flush_tasks()) return false;
