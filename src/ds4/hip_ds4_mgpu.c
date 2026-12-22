@@ -385,7 +385,8 @@ static bool bounce_copy_2gpu(Forward *src_st, const void *src, Forward *dst_st, 
           hipMemcpyAsync((uint8_t *)dst + off * row_bytes, bounce, bytes, hipMemcpyHostToDevice, NULL) != hipSuccess ||
           hipEventRecord(dst_st->bounce_ev[0], NULL) != hipSuccess)
         return false;
-      if (off + cnt < total_rows && !gpu_event_wait(dst_st->bounce_ev[0], bytes <= (1u << 20)))
+      /* Wait on the last chunk too: the caller reuses `bounce` for the next sub-batch / buffer */
+      if (!gpu_event_wait(dst_st->bounce_ev[0], bytes <= (1u << 20)))
         return false;
     }
     return true;
