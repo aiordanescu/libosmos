@@ -202,12 +202,15 @@ static bool pick_lane(const Multi *m, const Gen *g, LaneMatch *out)
     return false;
   uint32_t slot_len = 0;
   const int64_t sid = (m->sv->slots && g->n > 1) ? slots_find(m->sv->slots, g->ids, g->n - 1, reach, &slot_len) : -1;
-  if (best >= 0 && sid < 0)
+  /* an empty lane rather than a rollback over a conversation Slots would not keep */
+  const Conv *bc = best >= 0 ? m->lane[best].c : NULL;
+  const bool loses = bc && conv_drops_prompt(bc, reach) && !slots_keeps(m->sv->slots, bc->held.n);
+  if (best >= 0 && sid < 0 && !(loses && empty >= 0))
   {
     *out = (LaneMatch){best, reach, -1, 0};
     return true;
   }
-  /* Slots has a strictly longer prefix than any warm lane (or no warm lane matched): prefer an empty or LRU lane */
+  /* Slots has a strictly longer prefix than any warm lane (or no warm lane to take): prefer an empty or LRU lane */
   const int chosen = empty >= 0 ? empty : lru;
   *out = (LaneMatch){chosen, 0, sid, sid >= 0 ? slot_len : 0};
   return true;
@@ -227,7 +230,6 @@ static void admit(Multi *m, const LaneMatch *lm, Gen *g, double saved_t0)
     lane_fail(m, ln);
     return;
   }
-  ln->reused = ln->c->held.n;
   for (int k = 0; k < m->n; k++)
   {
     const Lane *o = &m->lane[k];
@@ -236,11 +238,12 @@ static void admit(Multi *m, const LaneMatch *lm, Gen *g, double saved_t0)
     else if (k != lm->lane)
       conv_share_with(ln->c, m->sv, o->c->held.v, o->c->held.n, g->ids, g->n);
   }
-  if (!oseq_prompt(ln->c->s, conv_prompt_end(ln->c, g->n, g->mark)))
+  if (!conv_prompt(ln->c, m->sv, g->n, g->mark))
   {
-    osmos_fail(ln->c->err, "the prompt's end not past the conversation's");
     lane_fail(m, ln);
+    return;
   }
+  ln->reused = ln->c->held.n;
 }
 
 /* admit waiting requests into IDLE lanes; pace to at most `max_admit` when actively decoding (0: unlimited) */

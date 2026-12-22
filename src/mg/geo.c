@@ -22,7 +22,9 @@ static bool attention(GgufMeta *m, MgGeometry *g)
        meta_fail(m, ARCH ".attention.head_count_kv", "more query heads a key head than the attention's tile")) &&
       meta_uint_is(m, ARCH ".attention.key_length", Q4X_QK_HEAD_NARROW) && (g->head_dim = Q4X_QK_HEAD_NARROW) &&
       meta_uint_is(m, ARCH ".attention.value_length", (uint64_t)g->head_dim) &&
-      meta_uint_is(m, ARCH ".rope.dimension_count", (uint64_t)g->head_dim) && (g->rope_dim = g->head_dim) &&
+      (!meta_present(m, ARCH ".rope.dimension_count") ||
+       meta_uint_is(m, ARCH ".rope.dimension_count", (uint64_t)g->head_dim)) &&
+      (g->rope_dim = g->head_dim) &&
       meta_rope_base_for(m, rkey, g->rope_dim, &g->rope_base) &&
       meta_uint_in(m, ARCH ".attention.sliding_window", 1, OPS_ATTN_MAX_KEYS, &g->window) &&
       meta_flags(m, ARCH ".attention.sliding_window_pattern", (size_t)g->n_layers, g->is_swa);

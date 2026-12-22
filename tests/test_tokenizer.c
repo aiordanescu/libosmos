@@ -314,6 +314,42 @@ static void test_synthetic_tokenizer(void)
     free(dw.b), free(dkv.b);
     unlink(dpath), rmdir(dir);
   }
+  /* llama4 pre-tokenizer (o200k / GPT-4o split, e.g. llama.cpp Muse-Glimmer-1.5 GGUFs): 1-3 digit runs */
+  {
+    snprintf(dir, sizeof dir, "/tmp/osmos_l4_XXXXXX");
+    assert(mkdtemp(dir));
+    Buf lkv = {0};
+    str(&lkv, "tokenizer.ggml.model"), u32(&lkv, GGUF_STRING), str(&lkv, "gpt2");
+    str(&lkv, "tokenizer.ggml.pre"), u32(&lkv, GGUF_STRING), str(&lkv, "llama4");
+    str(&lkv, "tokenizer.ggml.tokens"), u32(&lkv, GGUF_ARRAY), u32(&lkv, GGUF_STRING), u64(&lkv, 258);
+    for (int b = 0; b < 256; b++)
+    {
+      char s[4] = {0};
+      if (bcp[b] < 0x80)
+        s[0] = (char)bcp[b];
+      else
+        s[0] = (char)(0xC0 | (bcp[b] >> 6)), s[1] = (char)(0x80 | (bcp[b] & 0x3F));
+      str(&lkv, s);
+    }
+    str(&lkv, "12"), str(&lkv, "123");
+    str(&lkv, "tokenizer.ggml.token_type"), u32(&lkv, GGUF_ARRAY), u32(&lkv, GGUF_INT32), u64(&lkv, 258);
+    for (int b = 0; b < 258; b++)
+      u32(&lkv, 1);
+    str(&lkv, "tokenizer.ggml.merges"), u32(&lkv, GGUF_ARRAY), u32(&lkv, GGUF_STRING), u64(&lkv, 2);
+    str(&lkv, "1 2"), str(&lkv, "12 3");
+    Buf lw = model(NULL, 0, 32, 0, 0, &lkv, 5);
+    const char *lpath = write_file("syn_l4.gguf", &lw);
+    Gguf *lg = gguf_header(lpath, err);
+    assert(lg);
+    Tokenizer *lt = tokenizer_create(lg, err);
+    assert(lt);
+    gguf_destroy(lg);
+    /* o200k splits "1234" as "123" (257) + "4" ('4' = 52) */
+    assert(tokenizer_encode(lt, "1234", 4, false, ids, 64) == 2 && ids[0] == 257 && ids[1] == '4');
+    tokenizer_destroy(lt);
+    free(lw.b), free(lkv.b);
+    unlink(lpath), rmdir(dir);
+  }
   printf("  synthetic GGUF: normal-only BPE/whole isolation, surrogate/>10FFFF their bytes, NULL guards ok\n");
 }
 

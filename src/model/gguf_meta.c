@@ -237,8 +237,11 @@ bool meta_flags(GgufMeta *m, const char *key, size_t n, bool *out)
 bool gguf_check_tensor(const GgufTensor *t, const char *name, const uint64_t *want_dims, int n_dims, int min_dim_idx,
                        const char *min_dim_err, uint32_t path, uint64_t types_mask, char *err)
 {
-  if (t->n_dims != (uint32_t)n_dims)
+  if (t->n_dims < (uint32_t)n_dims)
     return osmos_fail(err, "%s: %s", name, "of another number of dims");
+  for (uint32_t i = (uint32_t)n_dims; i < t->n_dims; i++)
+    if (t->dims[i] != 1u)
+      return osmos_fail(err, "%s: %s", name, "of another number of dims");
   uint64_t values = 1;
   for (int i = 0; i < n_dims; i++)
   {

@@ -94,7 +94,7 @@ struct Silu {
 #endif
 template <quant::Type T>
 constexpr bool kRuns = T == quant::kQ4_K || T == quant::kQ5_K || T == quant::kQ5_KR || T == quant::kQ6_K || T == quant::kQ2_K ||
-                       (osmos_cuda && T == quant::kQ3_K) || T == quant::kIQ3_XXS || T == quant::kIQ3_S ||
+                       T == quant::kQ3_K || T == quant::kIQ3_XXS || T == quant::kIQ3_S ||
                        T == quant::kIQ2_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M ||
                        T == quant::kIQ1_S || T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kMXFP4 ||
                        T == quant::kMXFP8 || T == quant::kFP8_128 || T == quant::kQ8_0 || T == quant::kQ4_0 ||

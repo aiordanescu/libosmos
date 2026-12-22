@@ -47,7 +47,8 @@ static bool shape(GgufMeta *m, MmprojShape *s)
     return osmos_fail(m->err, "%s: \"%s\", not \"%s\", \"%s\", or \"%s\"", pt_key, pt->v.s, MMPROJ_QWEN3VL,
                       MMPROJ_PIXTRAL, MMPROJ_MUSE);
 
-  if (!meta_flag_set(m, "clip.use_gelu") || !meta_uint_in(m, "clip.vision.embedding_length", 16, 8192, &e) ||
+  if (((s->kind != MMPROJ_KIND_MUSE || meta_present(m, "clip.use_gelu")) && !meta_flag_set(m, "clip.use_gelu")) ||
+      !meta_uint_in(m, "clip.vision.embedding_length", 16, 8192, &e) ||
       !meta_uint_in(m, "clip.vision.feed_forward_length", 16, 65536, &ff) ||
       !meta_uint_in(m, "clip.vision.block_count", 1, MMPROJ_MAX_LAYERS, &l) ||
       !meta_uint_in(m, "clip.vision.attention.head_count", 1, 256, &h) ||

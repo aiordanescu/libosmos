@@ -41,7 +41,8 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
     return fail(err, "not a byte-level BPE (tokenizer.ggml.model gpt2)"), NULL;
   const bool qwen = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "qwen35");
   const bool qwen4 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "qwen4");
-  const bool o200k = pre && pre->type == GGUF_STRING && (!strcmp(pre->v.s, "inkling") || !strcmp(pre->v.s, "inkling2"));
+  const bool o200k = pre && pre->type == GGUF_STRING &&
+                     (!strcmp(pre->v.s, "inkling") || !strcmp(pre->v.s, "inkling2") || !strcmp(pre->v.s, "llama4"));
   const bool llama3 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "lfm2");
   const bool minicpm5 = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "minicpm5");
   const bool tekken = pre && pre->type == GGUF_STRING && !strcmp(pre->v.s, "tekken-num3");
@@ -49,7 +50,7 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
       (strcmp(pre->v.s, "deepseek-v3") && strcmp(pre->v.s, "joyai-llm") && strcmp(pre->v.s, "hy_v4") && !qwen &&
        !qwen4 && !o200k && !llama3 && !minicpm5 && !tekken))
     return fail(err, "a pre-tokenizer this build does not split by (deepseek-v3, joyai-llm, hy_v4, qwen35, qwen4, "
-                     "inkling, inkling2, lfm2, minicpm5, tekken-num3)"),
+                     "inkling, inkling2, llama4, lfm2, minicpm5, tekken-num3)"),
            NULL;
   if (!tok || (!mer && !tekken) || !typ || typ->type != GGUF_ARRAY || typ->n != tok->n || tok->n > INT32_MAX ||
       (mer && mer->n > INT32_MAX))
