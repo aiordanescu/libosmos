@@ -186,8 +186,9 @@ def main():
             with engine(True, f"{tmp}/shared{m}") as e:
                 e.gen(A, 8)
                 rd = e.gen(D, 8, spec=m)
+                chk.check(f"shared{', drafted' if m else ''}: D reads the start whole ({rd.get('reused')} reused)",
+                          "err" not in rd and rd.get("reused") == 0)
                 shared.append(e.gen(E, 32, spec=m))
-        chk.check(f"shared: D reads the start whole ({rd.get('reused')} reused)", "err" not in rd and rd.get("reused") == 0)
         for m, r, w in zip(modes, shared, whole):
             how = ", drafted" if m else ""
             chk.check(f"shared{how}: E reuses it ({r.get('reused')} of {n_sh}), in {r['s']:.1f} s against {w['s']:.1f}",
