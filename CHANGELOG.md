@@ -12,7 +12,7 @@ Major **NVIDIA Blackwell (`sm_120`, CUDA 13.0)** performance pass built on top o
 - **Multi-GPU micro-batch pipelining (`src/m5/hip_m5_mgpu.c`, `src/q4x/hip_q4x_mgpu.c`, `tests/gpu/test_mgpu_pipe_gpu.hip`):**
   - Implemented dual-micro-batch pipeline overlap across 2×5090 stages (`M5` and `Q4X`) using dedicated stage events and double-buffered handoff buffers so GPU 0 and GPU 1 overlap adjacent prefill/decode chunks (`PipeDriver`, verified bit-exact vs unpiped in `test_mgpu_pipe_gpu` and `test_serve_safety.c`).
 - **Phase-2 partial-chunk multi-lane prefill packing (`tools/serve/prefill.c`, `tests/test_serve_safety.c`):**
-  - Extended `multi_prefill_piece()` so leftover batch budget after whole-finishing lanes piggybacks partial chunks of queued multi-chunk `READING` lanes (always on streamed models to amortize weight sweeps; bounded `[64, 256]` on resident models to preserve tiny-turn TTFT and SRPT completion).
+  - Extended `multi_prefill_piece()` so leftover batch budget after whole-finishing lanes piggybacks partial chunks of queued multi-chunk `READING` lanes (always on streamed models to amortize weight sweeps; bounded `[64, 256]` on resident models to preserve tiny-turn TTFT and SRPT completion). Discrete GPUs only (`osmos_discrete`): on Strix Halo it held a queued short turn's first token back 5-7x (150 tokens on Qwen4-35B: `0.20 s → 0.95 s`) for at most 3% on the long prompt, so a unified APU keeps `v0.35.2`'s packing.
 
 ### Track 2: CUDA-Graph Decode Capture & Zero-Host-Sync Control Paths (`src/q4x/`, `src/mg/`, `src/m5/`, `kernels/{q4x_*,attn_core*,m5_ops,ops*}.hip`)
 

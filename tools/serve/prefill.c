@@ -190,8 +190,10 @@ void multi_prefill_piece(Multi *m)
     /* Phase 2: partial-chunk multi-lane prefill packing — when budget remains after packing all whole-finishing lanes,
        piggyback partial chunks of queued multi-chunk READING lanes to amortize weight sweeps (always on streamed
        models where every sweep pays full NVMe/RAM I/O; on resident models only when total_tok is in [64, 256] so tiny
-       turns <64 tok keep instant TTFT and already-saturated >=256 tok tails preserve SRPT sequential completion). */
-    if (total_tok < batch_budget && nb < OSMOS_MAX_RUNS &&
+       turns <64 tok keep instant TTFT and already-saturated >=256 tok tails preserve SRPT sequential completion).
+       discrete GPUs only: on Strix Halo a queued short turn waited 5-7x longer for its first token behind the piece
+       (150 tok on Qwen4-35B: 0.20 s -> 0.95 s), the long prompt done at most 3% sooner. */
+    if (sv->discrete && total_tok < batch_budget && nb < OSMOS_MAX_RUNS &&
         (!sv->whole || (total_tok >= 64u && total_tok <= 256u)))
     {
       while (total_tok < batch_budget && nb < OSMOS_MAX_RUNS)

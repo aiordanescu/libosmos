@@ -89,6 +89,7 @@ typedef struct Server
   uint32_t round_tokens;   /* a decode step's most tokens: osmos_round_tokens after build */
   uint32_t read_batch_cap; /* max tokens in a multi-lane batched prefill when drafting (0: none) */
   bool whole;              /* every routed expert resident in GPU memory (osmos_whole) */
+  bool discrete;           /* the GPU has its own VRAM (osmos_discrete); false: a unified APU */
   float resident_frac;   /* expert cache pool room / live expert bytes (0..1; 1.0 when whole) */
   uint32_t window;       /* a drafter seed's window: the positions it reads back from a prompt's end */
   uint32_t draft_max;    /* a lane's most drafts a round (--draft-max; 0: its drafter's block) */
