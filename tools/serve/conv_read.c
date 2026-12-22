@@ -108,8 +108,15 @@ uint32_t conv_prompt_end(const Conv *c, uint32_t n, uint32_t mark)
 
 bool conv_prompt(Conv *c, const Server *sv, uint32_t n, uint32_t mark)
 {
-  if (oseq_prompt(c->s, conv_prompt_end(c, n, mark)))
+  const uint32_t end = conv_prompt_end(c, n, mark);
+  if (oseq_prompt(c->s, end))
     return true;
+  if (c->share && end == c->share)
+  {
+    c->share = 0; /* opportunistic shared-start stop inside a skipped reach: drop it before restarting */
+    if (oseq_prompt(c->s, conv_prompt_end(c, n, mark)))
+      return true;
+  }
   c->via = "none"; /* too near a point taken part-way through a longer read (conv_read_point): read whole */
   if (!conv_restart(c, sv))
     return false;

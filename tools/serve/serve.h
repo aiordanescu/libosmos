@@ -158,6 +158,9 @@ void conv_keep_start(Conv *c, const Server *sv);
 void conv_share_with(Conv *c, const Server *sv, const int32_t *q, uint32_t m, const int32_t *p, uint32_t n);
 void conv_take_point(Conv *c, Point *pt, const char *what);
 uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t n);
+/* whether a rollback to its first k tokens takes prompt tokens with it, more than a drafted round's: another
+   conversation's or an edit's, not its last prompt again */
+bool conv_drops_prompt(const Conv *c, uint32_t k);
 bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n);
 bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n, bool have_slot, int64_t slot_id,
                          uint32_t slot_len);

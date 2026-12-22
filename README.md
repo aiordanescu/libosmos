@@ -7,7 +7,7 @@ Run 1.7B–768B models at 256K–1M context — including multiple concurrent co
 > ### This fork: what it adds to upstream libosmos
 >
 > [aiordanescu/libosmos](https://github.com/aiordanescu/libosmos) branch **`strix`** tracks upstream
-> [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) tag `v0.35.3` (`87818bee`).
+> [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) tag `v0.35.4` (`44461010`).
 > Our Strix Halo runs one model at a time on port 8081. Muse-Glimmer-1.5-30B uses W4A8,
 > DFlash-2, vision and the `--liberated` adapter. Qwen4-35B-A3B uses stock GSQ-RCO IQ3_XXS, inline MTP and vision.
 > Both use one lane and 1M context. DeepSeek-V4.1-Flash-1214 uses `osmos-evo-1214-s`,
@@ -18,10 +18,9 @@ Run 1.7B–768B models at 256K–1M context — including multiple concurrent co
 > |---|---|---|---|
 > | `--liberated` for `osmos-evo-1214-s` | Uncensored DeepSeek-V4.1-Flash-1214 as a 4.85 GB overlay on the stock pack, from [AtomicChat's adapter](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF). [The file](https://huggingface.co/aiordanescu/DeepSeek-V4.1-Flash-1214-osmos-evo-s-liberated-overlay), its converter, and `kld` for packs with an external Engram | KL to stock 0.030, top-1 95.5%; 1 of 10 JailbreakBench prompts refused; code 32.5, prose 22.1 tok/s (stock on v0.34.0: 33.9, 22.5) | [#157](https://github.com/mrsirg97-rgb/libosmos/pull/157), open |
 > | `--liberated` for `muse-glimmer-1.5` | Uncensored Muse-Glimmer-1.5-30B from [AtomicChat's LoRA](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF): the installer turns it into a 27 KB adapter and `osmos-serve --adapter` applies it as the model runs, so Meta's INT4 weights stay byte for byte. Off by default | KL to stock 0.016, top-1 94.2%; 2 of 40 JailbreakBench prompts refused at low effort (stock: 18 of 20); decode 13.4 tok/s (stock 13.6) plain; chat with the drafter: code 37.6, prose 29.4 (stock 39.3, 26.8) | [#161](https://github.com/mrsirg97-rgb/libosmos/pull/161), open |
-> | A cancelled long read goes on | A DeepSeek prompt cancelled part-way is read again from its last kept state (every 16,384 tokens), not from token 0, also after another chat | 52,000 tokens sent again after two cancels: 29.0 s against 69.0 s; an uncancelled read unchanged (36,000 tokens, 47.8 s) | [#163](https://github.com/mrsirg97-rgb/libosmos/pull/163), open |
 > | Nemotron-Labs-Cascade-3-30B-A3B (experimental) | NVIDIA's Mamba-2, attention and MoE model (18.9 GB) in [its own engine process](tools/cascade3/README.md), started by `osmos-api`: chats, tools, sampling, one conversation at a time. Not one of our stacks | 279-token prompt: first token 0.55 s, then 53 tok/s; 131,084 tokens read in 423 s | [#155](https://github.com/mrsirg97-rgb/libosmos/pull/155), in review |
 >
-> Upstream now (were this fork's rows): the start two chats share kept as its own saved conversation (#159, #160;
+> Upstream now (were this fork's rows): a cancelled long read that goes on from its last kept state (#163) in v0.35.4; the start two chats share kept as its own saved conversation (#159, #160;
 > opt-in there, `--slot-shared`, and on for our DeepSeek stack) in v0.35.2; Qwen4's DFlash2 drafter (#123) and a DFlash2 drafter beside a looped core
 > (#124) in v0.29.1; IQ3_S and the `qwen4-35b-a3b-gsq-iq3xxs` pack (#119) in v0.28.1; Qwen's 2026-12-07 MTP head
 > (#116) and osmos-api `served_name` / `ignore_fields` (#117) in v0.27.1; image input, the contract (#115) and the

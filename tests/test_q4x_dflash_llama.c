@@ -21,6 +21,7 @@
 #include "osmos/err.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q4x/dflash.h"
+#include "osmos/model/qtype.h"
 #include "osmos/q4x/dflash_llama.h"
 
 #define DRAFT "%s/Models/qwen4-35b-a3b/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"
@@ -132,7 +133,7 @@ static void target_shape(void)
   gguf_destroy(t);
 }
 
-/* a Q4_K_M file: its geometry read, its codebooks Q4_K refused by name (the selector reads Q8_0 rows) */
+/* a Q4_K_M file: its geometry and matching Q4_K codebooks (rank % 256 == 0) accepted */
 static void q4km(Gguf *g, const char *what)
 {
   char err[OSMOS_ERR] = "";
@@ -140,10 +141,12 @@ static void q4km(Gguf *g, const char *what)
     return;
   assert(q4x_dflash_llama_is(g));
   osmos_clear(err);
-  assert(!q4x_dflash_llama_create_for(g, &qwen4, Q4X_DF_FEATURE_FILE, err));
-  if (!strstr(err, "selector_predecessor.weight") || !strstr(err, "Q8_0"))
-    printf("  %s: wrong reason (%s)\n", what, err), exit(1);
-  printf("  %s: %s\n", what, err);
+  Q4xDflash *d = q4x_dflash_llama_create_for(g, &qwen4, Q4X_DF_FEATURE_FILE, err);
+  if (!d)
+    printf("  %s: refused (%s)\n", what, err), exit(1);
+  assert(d->sel_pred->type == QTYPE_Q4_K && d->sel_succ->type == QTYPE_Q4_K);
+  q4x_dflash_destroy(d);
+  printf("  %s: accepted (Q4_K selector codebooks)\n", what);
   gguf_destroy(g);
 }
 
@@ -271,23 +274,35 @@ static void refusals(void)
   GgufTensor *on = tensor("enc.output_norm.weight");
   on->type = T_Q8_0, refused("a norm not F32", "type"), on->type = T_F32;
   const char *books[2] = {"selector_predecessor.weight", "selector_successor.weight"};
-  for (int i = 0; i < 2; i++) /* (unsloth's Q4_K_M: its codebooks Q4_K) */
+  for (int i = 0; i < 2; i++) /* unsupported codebook type (Q6_K) refused by name */
   {
     GgufTensor *cb = tensor(books[i]);
     const uint64_t cbytes = cb->bytes;
     char want[96];
-    snprintf(want, sizeof want, "%s: not matching Q8_0 or BF16", books[i]);
-    cb->type = T_Q4_K, cb->bytes = gguf_bytes(T_Q4_K, cb->dims[0] * cb->dims[1]);
+    snprintf(want, sizeof want, "%s: not matching Q8_0, BF16, or Q4_K", books[i]);
+    cb->type = QTYPE_Q6_K, cb->bytes = gguf_bytes(QTYPE_Q6_K, cb->dims[0] * cb->dims[1]);
     refused(books[i], want), cb->type = T_Q8_0, cb->bytes = cbytes;
   }
-  { /* matching BF16 codebooks accepted (Muse DFlash-2); mismatched BF16 + Q8_0 refused */
+  { /* matching BF16 and Q4_K codebooks accepted; mismatched types refused */
     GgufTensor *cp = tensor(books[0]), *cs = tensor(books[1]);
     const uint64_t pb = cp->bytes, sb = cs->bytes;
     cp->type = T_BF16, cp->bytes = gguf_bytes(T_BF16, cp->dims[0] * cp->dims[1]);
-    refused("mismatched selector codebooks", "not matching Q8_0 or BF16");
+    refused("mismatched BF16+Q8_0 selector codebooks", "not matching Q8_0, BF16, or Q4_K");
     cs->type = T_BF16, cs->bytes = gguf_bytes(T_BF16, cs->dims[0] * cs->dims[1]);
     q4x_dflash_destroy(accepted());
+    cp->type = T_Q4_K, cp->bytes = gguf_bytes(T_Q4_K, cp->dims[0] * cp->dims[1]);
+    refused("mismatched Q4_K+BF16 selector codebooks", "not matching Q8_0, BF16, or Q4_K");
+    cs->type = T_Q4_K, cs->bytes = gguf_bytes(T_Q4_K, cs->dims[0] * cs->dims[1]);
+    q4x_dflash_destroy(accepted());
     cp->type = T_Q8_0, cp->bytes = pb, cs->type = T_Q8_0, cs->bytes = sb;
+  }
+  { /* trailing unit dims (llama-quantize 4D padding) accepted; trailing non-1 refused */
+    const uint32_t old_nd = q->n_dims;
+    q->n_dims = 4, q->dims[2] = 1, q->dims[3] = 1;
+    q4x_dflash_destroy(accepted());
+    q->dims[2] = 2;
+    refused("trailing non-1 dim", "another number of dims");
+    q->n_dims = old_nd, q->dims[2] = 1, q->dims[3] = 0;
   }
   q4x_dflash_destroy(accepted());
   printf("  each refused, its cause named; the file as it was accepted again\n");

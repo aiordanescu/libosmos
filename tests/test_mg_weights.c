@@ -195,6 +195,18 @@ static void test_synthetic(void)
   edit_u(g, ARCH "attention.key_length", 64, "key_length != 128");
   edit_u(g, ARCH "attention.value_length", 64, "value_length != 128");
   edit_u(g, ARCH "rope.dimension_count", 64, "partial rope != head_dim");
+  {
+    GgufKv *rd = find_kv(g, ARCH "rope.dimension_count");
+    char *was_k = rd->key;
+    rd->key = "muse-glimmer.ignored_key";
+    char rerr[OSMOS_ERR] = "";
+    MgWeights *w0 = mg_weights_create(g, rerr);
+    if (!w0)
+      fprintf(stderr, "  absent rope.dimension_count unexpectedly refused: %s\n", rerr);
+    assert(w0 != NULL && w0->geo.rope_dim == (int)HD);
+    mg_weights_destroy(w0);
+    rd->key = was_k;
+  }
   edit_u(g, ARCH "attention.sliding_window", 0, "zero sliding_window");
   edit_f(g, ARCH "rope.freq_base_swa", 0.5f, "rope_base <= 1");
   edit_f(g, ARCH "logit_scale", 0.0f, "zero logit_scale");

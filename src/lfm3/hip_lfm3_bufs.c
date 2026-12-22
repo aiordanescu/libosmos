@@ -151,18 +151,22 @@ bool lfm3_bufs_make(Lfm3Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_
   const GpuWant persist[] = {
       {&f->h, n * D * F},
       {&f->xn, n * D * F},
-      {&f->w4_d.q, f->int4 ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)D) : 0},
-      {&f->w4_d.sx, f->int4 ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)D) : 0},
       {&f->x16, x16_rows * wide * 2},
       {&f->logits, lr * V * F},
       {&f->ids, lr * 4},
       {&f->argmax, ops_argmax_scratch((uint32_t)lr)},
   };
+  const GpuWant w4_d[] = {
+      {&f->w4_d.q, w4a4_act_q_bytes((uint32_t)n, (uint32_t)D)},
+      {&f->w4_d.sx, w4a4_act_sx_bytes((uint32_t)n, (uint32_t)D)},
+  };
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
+      (f->int4 && !gpu_bufs_alloc(&f->bufs, f->ledger, w4_d, sizeof w4_d / sizeof *w4_d)) ||
       (has_npu && (!lfm3_alloc(&f->bufs, &f->ga, n_ga * ff * F) || !lfm3_alloc(&f->bufs, &f->up, n_ga * ff * F))) ||
       !lfm3_pinned(&f->bufs, &f->pin_ids, lr * 4))
     return gpu_fail_alloc(f->ledger, err, "GPU memory refused (a step's persistent buffers)");
-  f->w4_d.cols = (uint32_t)D, f->w4_d.cap_rows = (uint32_t)n;
+  if (f->int4)
+    f->w4_d.cols = (uint32_t)D, f->w4_d.cap_rows = (uint32_t)n;
 
   /* 2. Coherent mapped controls: tok & overflow (zero H2D/D2H SDMA copies per step) */
   if (!lfm3_mapped(&f->bufs, &f->pin_tok, &f->tok, n * 4) ||

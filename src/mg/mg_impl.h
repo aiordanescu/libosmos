@@ -256,6 +256,9 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
 bool mg_mm_takes(const GgufTensor *t, uint32_t rows, uint32_t cols);
 bool mg_mat_fq4_or_fb(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x,
                       const Fq4Act *act, const W4a4Act *w4, uint32_t n, float *y, bool *x16_ready);
+bool mg_mat_pair_or_fb(MgForward *f, const GgufTensor *t0, uint32_t r0, float *y0, const GgufTensor *t1, uint32_t r1,
+                       float *y1, uint32_t cols, const float *x, const Fq4Act *act, const W4a4Act *w4, uint32_t n,
+                       bool *x16_ready);
 bool mg_seen(MgForward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 
 /* hip_mg_mat.c: the adapter's direction taken out of n rows a site wrote (true, nothing queued, without an adapter) */

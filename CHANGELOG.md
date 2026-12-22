@@ -1,11 +1,47 @@
 # Changelog
 
-## Unreleased
+## [0.35.4]: Muse-Glimmer-1.5 W4A8 Verify & Long-Context Prefill Optimization, Cancelled-Read Checkpoints, SWA Rollback Reach & Engine/Quant Fixes
 
-- **Nemotron-Labs-Cascade-3-30B-A3B on `gfx1151` (`tools/cascade3`, experimental).** Its own engine process,
-  `osmos-serve-cascade3` (`make cascade3`), which `osmos-api` starts for `nemotron_h_moe`: chats, tools, sampling, two
-  prompts kept in memory, one conversation at a time. `osmos-serve` is unchanged. NVIDIA's chat template byte for byte
-  (`src/text/chat_cascade.c`), and the `tekken` pre-tokenizer's digits one by one.
+Focused AMD Strix Halo (`gfx1151`) optimization pass for Muse-Glimmer-1.5 `W4A8` (`FQ4`) verification, plain decode, and long-context prefill (`4K → 128K`), alongside read checkpoints for cancelled long reads on `reads_apart` families (#163 by `@aiordanescu`), fixing the `v0.34.3` Muse-Glimmer rollback-reach cap, and shipping general engine, loader, and quant-kernel fixes. Strictly **0-ULP bit-exact** against `v0.34.1` across `plain == drafted`, `S=1..8`, `4K / 32K / 128K` context depth, and greedy/sampled multi-turn agent sessions (`0` hash diffs, `0` SGPR/VGPR spills across the Muse-Glimmer kernels, `0` leaked GPU bytes).
+
+### Muse-Glimmer-1.5 W4A8 Verify & Prefill Kernels (`kernels/fq4.hip`, `kernels/attn_core_mg16.h`)
+
+- **`FQ4` `W4A8` GEMV/WMMA & norm fusion (`kernels/fq4.hip`, net `-36` LOC, `0` spills):**
+  - Unified 1024-thread parallel-load `rms_quant_kernel` and `post_add_pre_kernel` across HIP and CUDA (`post_add_pre` at `D=6656`, `104×/step`: `19.5 → 7.0 us` at `M=1`, `19.8 → 7.3 us` at `M=16`, `998 → 871 us` at `M=2048`).
+  - Added 8-subblock weight burst prefetch in `fq4_sudot4_kernel<1>` (`M=1` `down +11.6%`, `out +14.7%`; plain decode hits **`14.7 tok/s` / `68.0 ms/tok`**, ~98.7% of Strix Halo's 222 GB/s DRAM read floor).
+  - Replaced `fq4_wmma_kernel<1, 1>` with new LDS-buffered `fq4_wmma_blds_m16_kernel<4, 4>` for `2 <= n <= 16` on HIP (`5.0 KB` LDS, `12` waves/SIMD, `0` spills; `M=16` `down +32.4%` to `222 GB/s`, `out +31.6%`, `qkvg +13.7%`; also accelerates DFlash-2 `FQ4` mats; `M=16` verify step drops to `71.1 ms` vs `67.1 ms` weight-read floor).
+  - Recomputed `find_slice` in the `fq4_wmma_blds_kernel<4, 4, 8>` epilogue (`193 → 192` VGPRs, `7 → 8` waves/SIMD) and dispatched `RN=4` for `32 < n <= 64`.
+- **Hybrid SWA/Global GQA-16 flash attention (`kernels/attn_core_mg16.h`, `0` spills across all 41 instantiations):**
+  - Added longest-chunk-first (LPT) reverse chunk scheduling in `fa_mg16_one_kernel` and `fa_mg16_kernel`.
+  - Replaced per-step `pk % ring_slots` modulo in `fa_mg16_grp_body` with incremental SWA ring wrap (`r_ring += kStep; if (r_ring >= ring_slots) r_ring -= ring_slots;`, guarded by `d.slots < kStep` fallback/refusal; `SWA F16 4K@4K -11.0%`).
+  - Applied `amdgpu_waves_per_eu(8, 8)` on HIP `fa_mg16_kernel` for all `NW == 16` instantiations (`F16` and `Q4_1`: drops Global `Q4_1` from `215 → 183` VGPRs, `7 → 8` waves/SIMD = `2` CTAs/WGP, `0` spills).
+  - Replaced `fa_mg16_merge_kernel` with a multi-dim LDS-cached merge (`32×` fewer `osmos_exp2f` & `ml` reads) and unioned `alignas(16)` LDS transpose for coalesced `float4` gate loads & output stores (`0` extra LDS, `0` spills).
+  - Tuned HIP `run_many` flush batches to `kMallFlushChunks = 1920` (~31.9 MB partials inside Strix Halo's 32 MB MALL; SWA stays at its `1152`-slot / `19.1 MB` scratch cap while Global 32K flushes 2 groups = 240 CTAs = 6 exact waves on 20 WGPs; `Glob Q4_1 4K@32K -10.5%`, `4K@128K -5.3%` in microbench).
+
+### Cancelled Long-Read Checkpoints, Rollback Reach & General Engine / Loader / Quant Fixes
+
+- **Cancelled long-read checkpoints (#163 by `@aiordanescu`, `tools/serve/{conv.c,conv_read.c,multi.c,serve.h}`, `src/ds4/hip_ds4_seq.c`, `include/osmos/{ds4/forward.h,run/engine.h}`, `DESIGN.md`, `tests/test_serve_conv.c`):**
+  - `reads_apart` families (`ds4`, `hy4`, `m5`, `lfm3`, `ink2`, `q4x`) now keep a read checkpoint every 16,384 tokens during a long prompt read without pausing, so a cancelled read resumes from its last checkpoint rather than losing the whole prefill.
+  - `oseq_prompt` refuses a target stop inside the decoder-skip reach left by a checkpoint (`dec_from + reach > end` on `ds4`), and `conv_prompt` drops an opportunistic `--slot-shared` stop inside skipped reach before falling back to a full restart (`conv_restart`).
+- **Muse-Glimmer rollback reach (`src/mg/hip_mg_step.c`, `tests/gpu/test_mg_safety_gpu.hip`):** Capped `s->back` at the already-allocated SWA ring slack `f->swa_ring - g->window` (2048–4096 tokens) instead of `MG_MAX_BACK` (16), restoring instant 0-cost rollback for retries, edits, and multi-turn session replays past 16 generated tokens with **0 extra VRAM** and **0 mark saves** while retaining all `v0.34.3` linear-chat gains (`test_mg_safety_gpu` 256-token wrap-around rollback 0-ULP exact).
+- **A deep rollback keeps the conversation it cuts into (`tools/serve/{conv.c,multi.c,serve.h}`, `tests/test_serve_conv.c` 20, `tests/test_serve_safety.c`):** with a reach of thousands, a second agent with the same system prompt was given the first one's lane and rolled its history away, the two then taking it from each other every turn. A rollback that drops prompt tokens, past a drafted round's, now sets the conversation aside in Slots first (`conv_drops_prompt`); one Slots would not keep (`--no-slots`, under `--slot-min`) is left where it is while a lane is empty. A retry (its reply alone dropped) saves nothing.
+- **Non-uniform trunk + `FQ4` drafter fix (`src/mg/hip_mg_bufs.c`, `src/lfm3/hip_lfm3_bufs.c`):** Moved conditional `act_d`/`w4_d` out of `persist[]` to prevent memory faults when non-uniform trunks pair with an `FQ4` drafter; added `mg_mat_pair_or_fb` and skipped dead `f->xn` writes in `src/mg/{mg_impl.h,hip_mg_mat.c,hip_mg_layer.c,hip_mg_step.c}`.
+- **GGUF loader, tokenizer, vision & DFlash-2 selector (`src/mg/geo.c`, `src/text/tokenizer.c`, `src/vision/mmproj.c`, `src/model/gguf_meta.c`, `src/q4x/dflash_impl.h`, `kernels/q4x_dflash.hip`):** Allowed omitted `muse-glimmer.rope.dimension_count` (defaults to `head_dim`), mapped `tokenizer.ggml.pre = "llama4"` to `pretok_split_o200k`, allowed omitted `clip.use_gelu` for `MMPROJ_KIND_MUSE`, accepted trailing unit dims in `gguf_check_tensor`, and added 0-ULP `Q4_K` selector codebook support (`kCbQ4K` on HIP & CUDA for `rank % 256 == 0`).
+- **HIP quant & GEMM coverage (`kernels/quant_f16.h`, `kernels/mm.h`, `kernels/mm.hip`):** Added HIP `Q3_K` and `IQ3_S`/`IQ3_XXS` LUTs, `kRuns<kQ3_K>`, `kGemm` support for IQ/Q2/Q3/MXFP4, `64 < n <= 128` `tile CT=4`, and wide `IQ4_XS`.
+
+### Benchmarks & Verification (AMD Strix Halo `gfx1151`, 128 GB, ROCm, vs `v0.34.1`)
+
+- **Multi-stream decode (`decode_bench.py`, `2048/128`, 0 diffs):**
+  - Plain `S=1/2/4/8`: `13.7 / 26.3 / 51.6 / 99.4` → **`14.5 (+5.8%) / 29.1 (+10.6%) / 57.9 (+12.2%) / 111.1 (+11.8%) tok/s`** (`14.7 tok/s` single-stream peak in `test_mg_parity_gpu`).
+  - Drafted `S=1/2/4/8`: `52.2 / 80.0 / 122.8 / 167.1` → **`57.8 (+10.7%) / 86.8 (+8.5%) / 132.4 (+7.8%) / 174.4 (+4.4%) tok/s`**.
+- **Context-depth sweep (`4K / 32K / 128K`, 0-ULP exact hashes vs `v0.34.1`, peak `23,616 MiB`):**
+  - `4K`: prefill `612.8 → 661.9 tok/s (+8.0%)`, plain `13.71 → 14.61 tok/s (+6.6%, reused=4095, TTFT 0.069s)`, drafted `30.02 → 33.41 tok/s (+11.3%)`.
+  - `32K`: prefill `542.6 → 598.8 tok/s (+10.4%, −5.7s)`, plain `13.52 → 14.39 tok/s (+6.4%, reused=32767, TTFT 0.072s)`, drafted `25.77 → 28.68 tok/s (+11.3%)`.
+  - `128K`: prefill `412.5 → 479.8 tok/s (+16.3%, −44.6s)`, plain `12.97 → 13.64 tok/s (+5.2%, reused=131071, TTFT 0.084s)`, drafted `25.91 → 29.80 tok/s (+15.0%)`.
+- **Multi-turn agent session (`session_bench.py --fast`, 8 steps, 8/8 exact vs `v0.34.1`):**
+  - Greedy (`--plain`): wall `36.4 → 31.5 s (1.16×)`, drafted decode `106.0 → 114.1 tok/s (+7.6%)`, `64,878` cached tokens reused (8/8 in place).
+  - Sampled: wall `36.3 → 31.6 s (1.15×)`, decode `90.4 → 95.3 tok/s (+5.4%)`, `64,859` cached tokens reused (8/8 in place).
+- **Tests & Audit:** `make tests` (0 warnings), `make asan` (0 leaks, 0 UB), `make api-test` (`256/256`), `test_fq4_gpu`, `test_mg_attn_gpu`, `test_mg_parity_gpu`, `test_mg_dflash_gpu`, `test_mg_safety_gpu`, `test_q4x_dflash_ops_gpu`, `test_decode_run_gpu`, `test_mm_gpu`, `test_engine_ledger_gpu mg-30b` (`0` leaked GPU bytes), and `-Rpass-analysis=kernel-resource-usage` (`0` SGPR/VGPR spills across the Muse-Glimmer kernels; of `mm.hip`'s new instantiations, one spills 1 VGPR: the small-grid dense `Q3_K` `gemm_kernel`).
 
 ## [0.35.3]: NVIDIA Blackwell (`sm_120`) Zero-Spill Kernel, Prefill, Multi-GPU Pipeline & 768B Staging Pass
 

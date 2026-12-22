@@ -48,6 +48,7 @@ typedef struct MuseVariant
 {
   const char *projector, *drop, *extra, *bad_type;
   uint32_t pos_rows, mm1_rows;
+  int gelu_mode; /* 0 = true, 1 = omitted (llama.cpp Q8_0 mmproj), -1 = false (refused) */
 } MuseVariant;
 
 static const char *write_muse_mmproj(const MuseVariant *v)
@@ -57,7 +58,8 @@ static const char *write_muse_mmproj(const MuseVariant *v)
   kv_str(&kv, "general.architecture", "clip");
   kv_bool(&kv, "clip.has_vision_encoder", 1);
   kv_str(&kv, "clip.vision.projector_type", v->projector);
-  kv_bool(&kv, "clip.use_gelu", 1);
+  if (v->gelu_mode != 1)
+    kv_bool(&kv, "clip.use_gelu", v->gelu_mode == 0 ? 1 : 0);
   kv_u32(&kv, "clip.vision.embedding_length", E);
   kv_u32(&kv, "clip.vision.feed_forward_length", FF);
   kv_u32(&kv, "clip.vision.block_count", LAYERS);
@@ -108,7 +110,7 @@ static const char *write_muse_mmproj(const MuseVariant *v)
     else
       free((char *)t[i].name);
 
-  Buf file = model(t, m, 32, 0, 0, &kv, 15);
+  Buf file = model(t, m, 32, 0, 0, &kv, v->gelu_mode == 1 ? 14 : 15);
   const char *path = write_file("muse_mmproj.gguf", &file);
   for (int i = 0; i < m; i++)
     free((char *)t[i].name);
@@ -205,7 +207,7 @@ int main(void)
 {
   printf("[test_mmproj_muse] start\n");
   assert(mkdtemp(dir));
-  const MuseVariant good = {MMPROJ_MUSE, NULL, NULL, NULL, SIDE * SIDE, MM_MID};
+  const MuseVariant good = {MMPROJ_MUSE, NULL, NULL, NULL, SIDE * SIDE, MM_MID, 0};
   char err[OSMOS_ERR] = "";
   Mmproj *m = mmproj_create(write_muse_mmproj(&good), err);
   if (!m)
@@ -221,7 +223,13 @@ int main(void)
   printf("  synthetic muse-glimmer-1.5 mmproj: ok\n");
 
   MuseVariant v = good;
-  v.drop = "v.pre_ln.bias", refused(v, "v.pre_ln.bias: missing", "missing pre_ln.bias");
+  v.gelu_mode = 1;
+  m = mmproj_create(write_muse_mmproj(&v), err);
+  if (!m)
+    printf("  omitted clip.use_gelu failed: %s\n", err), assert(0);
+  mmproj_destroy(m);
+  v = good, v.gelu_mode = -1, refused(v, "clip.use_gelu", "explicit false clip.use_gelu");
+  v = good, v.drop = "v.pre_ln.bias", refused(v, "v.pre_ln.bias: missing", "missing pre_ln.bias");
   v = good, v.drop = "mm.1.weight", refused(v, "mm.1.weight: missing", "missing mm.1.weight");
   v = good, v.extra = "v.extra.weight", refused(v, "a tensor this projector does not have", "extra tensor");
   v = good, v.bad_type = "v.blk.0.attn_q.weight", refused(v, "a type its reader does not take", "F16 attn_q");

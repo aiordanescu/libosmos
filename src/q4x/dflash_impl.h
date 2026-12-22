@@ -154,12 +154,18 @@ static inline bool df_claim_all(const Gguf *g, Q4xDflash *d, const DfRole *top, 
                 df_claim_one(g, taken, &d->geo, &lay[i], name, err)) != NULL;
     }
   const bool sp = d->geo.confidence;
-  if (ok && !sp &&
-      !((d->sel_pred->type == QTYPE_Q8_0 && d->sel_succ->type == QTYPE_Q8_0) ||
-        (d->sel_pred->type == QTYPE_BF16 && d->sel_succ->type == QTYPE_BF16)))
-    ok = osmos_fail(err, "%s: not matching Q8_0 or BF16 (DFlash2 selector codebooks require matching Q8_0 or BF16)",
-                    (d->sel_pred->type != QTYPE_Q8_0 && d->sel_pred->type != QTYPE_BF16) ? d->sel_pred->name
-                                                                                         : d->sel_succ->name);
+  if (ok && !sp)
+  {
+    const uint32_t pt = d->sel_pred->type, st = d->sel_succ->type;
+    const bool q4k_ok = (d->geo.sel_rank % QTYPE_Q4_K_VALUES) == 0;
+    const bool pt_ok = pt == QTYPE_Q8_0 || pt == QTYPE_BF16 || (pt == QTYPE_Q4_K && q4k_ok);
+    const bool cb_ok = pt == st && pt_ok;
+    if (!cb_ok)
+      ok = osmos_fail(err,
+                      "%s: not matching Q8_0, BF16, or Q4_K (DFlash2 selector codebooks require matching Q8_0, BF16, "
+                      "or Q4_K with rank %% 256 == 0)",
+                      !pt_ok ? d->sel_pred->name : d->sel_succ->name);
+  }
   if (ok && sp && d->conf_proj->type != QTYPE_BF16 && d->conf_proj->type != QTYPE_F32)
     ok = osmos_fail(err, "conf_proj.weight: not BF16 or F32 (the confidence head's dots read it by value)");
   if (ok && !d->geo.conv_group && d->geo.n_embd > OPS_RMS_ADD_MAX_DIM)

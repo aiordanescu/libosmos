@@ -208,6 +208,12 @@ static Point *furthest_point(Conv *c, uint32_t k)
   return a >= b ? &c->prompt : &c->user;
 }
 
+bool conv_drops_prompt(const Conv *c, uint32_t k)
+{
+  const uint32_t cut = c->held.n > k ? c->held.n - k : 0;
+  return cut > OSMOS_MAX_BLOCK && cut <= oseq_reach(c->s) && k + 1 < c->prompt_len;
+}
+
 uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t n)
 {
   uint32_t held_n = c->held.n;
@@ -302,6 +308,8 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   {
     if (loc == LOC_HELD)
       return share_from(c, sv, p, n, k_share), c->via = "held", true;
+    if (loc == LOC_ROLL && conv_drops_prompt(c, k))
+      conv_set_aside(c, sv);
     if (loc == LOC_ROLL && oseq_rollback(c->s, c->held.n - k))
     {
       c->via = "rollback";
