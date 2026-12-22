@@ -144,9 +144,9 @@ int q4x_npu_take(Q4xForward *f, const Q4xLayer *L, uint32_t n, const Q4xExpertBo
   Q4xBuf *b = &f->b;
   if (!npu_select_q4x_static(et->cnt, bd->entries, et->off, (uint32_t)g->n_experts, k, est, NPU_SELECT_MAX,
                              (const void *const *)et->ptr[0], et->xg, et->yg, et->xd, et->yd, et->gidx, D, ff,
-                             f->npu_sel, f->npu_nsel, f->npu_tok, f->npu_slot, NULL) ||
-      !npu_pack_a(b->mixed, D, f->npu_tok, est, npu_a(f->npu), NULL) ||
-      hipEventRecord(f->npu_packed, NULL) != hipSuccess)
+                             f->npu_sel, f->npu_nsel, f->npu_tok, f->npu_slot, f->s0) ||
+      !npu_pack_a(b->mixed, D, f->npu_tok, est, npu_a(f->npu), f->s0) ||
+      hipEventRecord(f->npu_packed, f->s0) != hipSuccess)
     return -1;
   f->npu_pack0 = est, f->npu_wanted += est;
   return (int)est;
@@ -210,7 +210,7 @@ static bool run(Q4xForward *f, const Q4xLayer *L, NpuKind kind, uint32_t D, uint
     }
     const bool sync_s2 = multi && off + chunk < parts;
     if (!npu_moe_run_staged(f->npu, &f->npu_tail, kind, t->type, chunk, cols, w_bytes, f->npu_w0, f->npu_w1, n_tails,
-                            sync_s2 ? f->s2 : NULL, f->npu_packed, sync_s2, err))
+                            sync_s2 ? f->s2 : f->s0, f->npu_packed, sync_s2, err))
       return false;
     off += chunk;
   }
@@ -230,8 +230,8 @@ bool q4x_npu_pack_down(Q4xForward *f, uint32_t ff)
     return true;
   const uint32_t pack0 = nsel < f->npu_batch ? nsel : f->npu_batch;
   f->npu_pack0 = pack0;
-  return npu_pack_a_x16(f->b.xe16, ff, f->npu_slot, pack0, true, npu_a(f->npu), NULL) &&
-         hipEventRecord(f->npu_packed, NULL) == hipSuccess;
+  return npu_pack_a_x16(f->b.xe16, ff, f->npu_slot, pack0, true, npu_a(f->npu), f->s0) &&
+         hipEventRecord(f->npu_packed, f->s0) == hipSuccess;
 }
 
 bool q4x_npu_down(Q4xForward *f, const Q4xLayer *L, uint32_t D, uint32_t ff, char err[OSMOS_ERR])

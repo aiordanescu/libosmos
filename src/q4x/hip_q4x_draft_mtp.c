@@ -13,9 +13,9 @@
 
 #define F sizeof(float)
 
-static bool copy(void *to, const void *from, uint64_t bytes)
+static bool copy(const Q4xForward *f, void *to, const void *from, uint64_t bytes)
 {
-  return hipMemcpyAsync(to, from, bytes, hipMemcpyDeviceToDevice, NULL) == hipSuccess;
+  return hipMemcpyAsync(to, from, bytes, hipMemcpyDeviceToDevice, f->s0) == hipSuccess;
 }
 
 /* the head's tokens' embeddings into m.emb: tokens on the device in b.tok, n of them */
@@ -34,7 +34,7 @@ static bool head_in(Q4xForward *f, uint32_t n, const float *hin, const int32_t *
   Q4xX16 sd;
   const Q4xX16 *side = use_side ? q4x_side(f, (uint32_t)rows, 2 * D, &sd) : NULL;
   return q4x_mtp_head_in(m->emb, (const float *)q4x_dev(f, mtp->enorm), hin, (const float *)q4x_dev(f, mtp->hnorm),
-                         h_idx, n, hc, D, g->rms_eps, side ? NULL : m->join, side, NULL) &&
+                         h_idx, n, hc, D, g->rms_eps, side ? NULL : m->join, side, f->s0) &&
          q4x_mat(f, mtp->eh_proj, D, 2 * D, m->join, 2 * D, (uint32_t)rows, b->h, D, side != NULL);
 }
 
@@ -43,13 +43,13 @@ static bool head_in(Q4xForward *f, uint32_t n, const float *hin, const int32_t *
 static bool first_h(Q4xForward *f, Q4xSeq *s, int32_t p, float *to)
 {
   const uint64_t hd = (uint64_t)f->w->geo.hc * f->w->geo.n_embd * F;
-  return s->pend_pos >= 0 && s->pend_pos == p - 1 ? copy(to, s->pend, hd)
-                                                   : hipMemsetAsync(to, 0, hd, NULL) == hipSuccess;
+  return s->pend_pos >= 0 && s->pend_pos == p - 1 ? copy(f, to, s->pend, hd)
+                                                   : hipMemsetAsync(to, 0, hd, f->s0) == hipSuccess;
 }
 
-/* rows [a, b) of a paged slab of rows_per_page rows a page zeroed, on the NULL stream */
-static bool zero_rows(void *slab, const int32_t *pages, uint64_t row_bytes, uint64_t rows_per_page, uint64_t a,
-                      uint64_t b)
+/* rows [a, b) of a paged slab of rows_per_page rows a page zeroed, on stream s0 */
+static bool zero_rows(const Q4xForward *f, void *slab, const int32_t *pages, uint64_t row_bytes, uint64_t rows_per_page,
+                      uint64_t a, uint64_t b)
 {
   while (a < b)
   {
@@ -58,22 +58,22 @@ static bool zero_rows(void *slab, const int32_t *pages, uint64_t row_bytes, uint
     if (pages[pg] < 0)
       return false;
     uint8_t *at = (uint8_t *)slab + ((uint64_t)pages[pg] * rows_per_page + off) * row_bytes;
-    if (hipMemsetAsync(at, 0, n * row_bytes, NULL) != hipSuccess)
+    if (hipMemsetAsync(at, 0, n * row_bytes, f->s0) != hipSuccess)
       return false;
     a += n;
   }
   return true;
 }
 
-/* rows [z0, b) of the circular raw-key ring (ring_rows rows of Q4X_IX_DIM floats) zeroed, on the NULL stream */
-static bool zero_ring(float *ring, uint64_t ring_rows, uint64_t z0, uint64_t b)
+/* rows [z0, b) of the circular raw-key ring (ring_rows rows of Q4X_IX_DIM floats) zeroed, on stream s0 */
+static bool zero_ring(const Q4xForward *f, float *ring, uint64_t ring_rows, uint64_t z0, uint64_t b)
 {
   const uint64_t row_b = (uint64_t)Q4X_IX_DIM * F;
   while (z0 < b)
   {
     const uint64_t off = z0 % ring_rows;
     const uint64_t n = b - z0 < ring_rows - off ? b - z0 : ring_rows - off;
-    if (hipMemsetAsync(ring + off * Q4X_IX_DIM, 0, n * row_b, NULL) != hipSuccess)
+    if (hipMemsetAsync(ring + off * Q4X_IX_DIM, 0, n * row_b, f->s0) != hipSuccess)
       return false;
     z0 += n;
   }
@@ -90,10 +90,10 @@ bool q4x_mtp_own_rows(Q4xForward *f, Q4xSeq *s, int32_t from)
   const Q4xSeqBytes sb = q4x_seq_bytes(&f->w->geo);
   const uint64_t r = (uint64_t)f->w->geo.ix_ratio, a = (uint64_t)s->mtp_own, b = (uint64_t)from;
   const uint64_t z0 = a > (b / r) * r ? a : (b / r) * r;
-  return zero_rows(f->mkc_pool, s->kv.h_pages, sb.kv_row, KV_PAGE_TOKENS, a, b) &&
-         zero_rows(f->mvc_pool, s->kv.h_pages, sb.kv_row, KV_PAGE_TOKENS, a, b) &&
-         zero_rows(f->mixk_pool, s->kv.h_pages, sb.ix_block, KV_PAGE_TOKENS / r, a / r, b / r) &&
-         zero_ring(s->mixr, Q4X_IX_RING(r), z0, b);
+  return zero_rows(f, f->mkc_pool, s->kv.h_pages, sb.kv_row, KV_PAGE_TOKENS, a, b) &&
+         zero_rows(f, f->mvc_pool, s->kv.h_pages, sb.kv_row, KV_PAGE_TOKENS, a, b) &&
+         zero_rows(f, f->mixk_pool, s->kv.h_pages, sb.ix_block, KV_PAGE_TOKENS / r, a / r, b / r) &&
+         zero_ring(f, s->mixr, Q4X_IX_RING(r), z0, b);
 }
 
 /* a seed's image rows (its step's, b.vrow) over their tokens' embeddings in m.emb: the head reads an image's position as
@@ -112,7 +112,7 @@ static bool seed_rows(Q4xForward *f, Q4xSeq *const *s, const int32_t *from, cons
       const int64_t p0 = s[i]->step_pos0 + (int64_t)(v->t - s[i]->step_t0), p1 = p0 + v->n;
       const int64_t a = p0 > from[i] ? p0 : from[i], b = p1 < to[i] ? p1 : to[i];
       if (a < b && hipMemcpyAsync(f->m.emb + (off + (uint64_t)(a - from[i])) * D, f->b.vrow + (v->row + (a - p0)) * D,
-                                  (uint64_t)(b - a) * D * sizeof(float), hipMemcpyDeviceToDevice, NULL) != hipSuccess)
+                                  (uint64_t)(b - a) * D * sizeof(float), hipMemcpyDeviceToDevice, f->s0) != hipSuccess)
         return false;
     }
   return true;
@@ -155,15 +155,15 @@ static bool seed_chunk(Q4xForward *f, Q4xSeq *const *todo_s, const int32_t *todo
     memcpy(f->b.pin_tok + off, todo_s[i]->step_tok + at, n * sizeof *f->b.pin_tok);
     ok = q4x_mtp_own_rows(f, todo_s[i], todo_from[i]);
     if (ok && at > 0)
-      ok = copy(hin, rows + (uint64_t)(at - 1) * hd, n * hd * F);
+      ok = copy(f, hin, rows + (uint64_t)(at - 1) * hd, n * hd * F);
     else if (ok)
-      ok = first_h(f, todo_s[i], todo_from[i], hin) && (n == 1 || copy(hin + hd, rows, (n - 1) * hd * F));
+      ok = first_h(f, todo_s[i], todo_from[i], hin) && (n == 1 || copy(f, hin + hd, rows, (n - 1) * hd * F));
     const int32_t *mp = todo_s[i]->step_mpos; /* its step's table (the step's cells' rows from step_pos0) */
     c[i] = (Q4xCache){f->mkc_pool, f->mvc_pool, f->mixk_pool, todo_s[i]->mixr, todo_s[i]->kv.d_pages, todo_from[i], off,
                       n, mp ? mp + (uint64_t)at * MROPE_AXES : NULL};
     off += n;
   }
-  ok = ok && hipMemcpyAsync(f->b.tok, f->b.pin_tok, total * 4, hipMemcpyHostToDevice, NULL) == hipSuccess &&
+  ok = ok && hipMemcpyAsync(f->b.tok, f->b.pin_tok, total * 4, hipMemcpyHostToDevice, f->s0) == hipSuccess &&
        q4x_pin_sent(f) && head_emb(f, (uint32_t)total) && seed_rows(f, todo_s, todo_from, todo_to, ntodo) &&
        head_in(f, (uint32_t)total, m->hin, NULL) &&
        q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, NULL, (uint32_t)total, false) &&
@@ -171,7 +171,7 @@ static bool seed_chunk(Q4xForward *f, Q4xSeq *const *todo_s, const int32_t *todo
   for (uint32_t i = 0; ok && i < ntodo; i++)
   {
     const float *rows = m->hid + (uint64_t)todo_s[i]->step_row0 * hd;
-    ok = copy(todo_s[i]->pend, rows + (uint64_t)(todo_to[i] - 1 - todo_s[i]->step_pos0) * hd, hd * F);
+    ok = copy(f, todo_s[i]->pend, rows + (uint64_t)(todo_to[i] - 1 - todo_s[i]->step_pos0) * hd, hd * F);
   }
   f->b.overflow = saved_ovf;
   if (ok)
@@ -179,7 +179,7 @@ static bool seed_chunk(Q4xForward *f, Q4xSeq *const *todo_s, const int32_t *todo
   if (!ok) /* fail closed: drain async work, reset drafter overflow, and clear pend_pos / mtp_seed_from */
   {
     (void)q4x_drain_streams(f);
-    f->inj_side = false, f->moe_side = false, f->st = NULL;
+    f->inj_side = false, f->moe_side = false, f->st = f->s0;
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&f->df_ovf, rerr);
     for (uint32_t i = 0; i < ntodo; i++)
@@ -343,8 +343,8 @@ static bool step(Q4xForward *f, Q4xSeq *const *s, const int32_t *tok, const int3
       q4x_moe_shared(f, L, n) && q4x_moe(f, L, n, NULL) &&
       q4x_mix(f, mtp->head_norm, mtp->head_down, mtp->head_up, NULL, n, true) &&
       q4x_mat(f, f->w->output, dv, D, b->mixed, D, n, m->logits, dv, n <= MM_MAX_TOKENS) && /* the head mixer's x16 */
-      q4x_top_fast(m->logits, dv, n, dv, m->id_dev, m->p_dev, m->top_part, NULL) &&
-      gpu_stream_wait(f->wait_ev, NULL, true);
+      q4x_top_fast(m->logits, dv, n, dv, m->id_dev, m->p_dev, m->top_part, f->s0) &&
+      gpu_stream_wait(f->wait_ev, f->s0, true);
   if (!ok)
     return false;
   f->st_busy = false;
@@ -408,9 +408,9 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
     if (want > (uint64_t)s[i]->kv.n_pages * KV_PAGE_TOKENS)
       need_kv[n_need] = &s[i]->kv, need_tok[n_need] = want, n_need++;
   }
-  if (n_need && !kv_pool_reserve_gpu(f->kv_pool, need_kv, need_tok, n_need, NULL, NULL, NULL))
+  if (n_need && !kv_pool_reserve_gpu(f->kv_pool, need_kv, need_tok, n_need, f->s0, NULL, NULL))
     for (uint32_t i = 0; i < n_need; i++)
-      (void)kv_pool_reserve_one_gpu(f->kv_pool, need_kv[i], need_tok[i], NULL, NULL, NULL);
+      (void)kv_pool_reserve_one_gpu(f->kv_pool, need_kv[i], need_tok[i], f->s0, NULL, NULL);
   for (uint32_t i = 0; i < n; i++)
   {
     counts[i] = 0, limit[i] = 0;
@@ -519,7 +519,7 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
   const bool drained = (ok && !ovf_hit) || q4x_drain_streams(f);
   if (!ok)
   {
-    f->inj_side = false, f->moe_side = false, f->st = NULL;
+    f->inj_side = false, f->moe_side = false, f->st = f->s0;
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&f->df_ovf, rerr);
   }

@@ -650,3 +650,15 @@ extern "C" bool attn_core_run_many(const AttnCore* c, const AttnStep* steps, uin
     if (!attn_core_run(c, &steps[i], stream)) return false;
   return true;
 }
+
+extern "C" bool attn_core_run_mg16_ctrl(const AttnCore* c, const AttnMg16Ctrl* ctrl, void* stream) {
+  if (!c || !ctrl || !is_mg16(c->d)) return false;
+  return attn_mg16::run_ctrl(c->d, *ctrl, c->part, c->scratch_bytes, (hipStream_t) stream);
+}
+
+extern "C" bool attn_core_run_q4x_ctrl(const AttnCore* c, const AttnQ4xCtrl* ctrl, void* stream) {
+  if (!c || !ctrl || c->d.block != ATTN_BLOCK_HEADS || is_mla(c->d) || is_latent(c->d) || is_mg16(c->d) ||
+      c->d.apart || c->d.dk != Q4X_HEAD_DIM)
+    return false;
+  return attn_q4x::run_ctrl(c->d, *ctrl, c->part, c->scratch_bytes, (hipStream_t) stream);
+}

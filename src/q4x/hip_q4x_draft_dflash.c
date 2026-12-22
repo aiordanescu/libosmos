@@ -72,7 +72,7 @@ static bool q4x_make_host(void *host_ctx, bool use_mm, DfHost *out)
   (void)use_mm;
   ctx->ovf_hit = false;
   *out = (DfHost){ctx,
-                  NULL,
+                  f->s0,
                   h_dev,
                   h_mat,
                   h_mat2,
@@ -134,7 +134,7 @@ static DfBatchCtx make_batch(Q4xForward *f, Q4xDfCtx *ctx)
                       .taps_base = f->b.taps,
                       .stage_buf = f->b.ga,
                       .stage_floats = ga_floats,
-                      .stream = NULL,
+                      .stream = f->s0,
                       .st_busy = &f->st_busy,
                       .df_pin_overflow = f->df_pin_overflow,
                       .ovf = &f->df_ovf_tr,

@@ -24,11 +24,11 @@ void mg_forward_probe(MgForward *f, OsmosProbe fn, void *arg)
     f->probe = fn, f->probe_arg = arg;
 }
 
-static bool embed_and_norm0(MgForward *f, uint32_t n, const MgSpan *spans, uint32_t n_spans)
+static bool embed_and_norm0(MgForward *f, uint32_t n, const int32_t *tok_dev, const MgSpan *spans, uint32_t n_spans)
 {
   const MgGeometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd;
-  if (!ops_embed(f->w->embed->type, mg_dev(f, f->w->embed), D, f->tok, n, 1u, f->xn, f->st))
+  if (!ops_embed(f->w->embed->type, mg_dev(f, f->w->embed), D, tok_dev, n, 1u, f->xn, f->st))
     return false;
   for (uint32_t i = 0; i < n_spans; i++)
   {
@@ -74,12 +74,12 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const MgSpan *spans, uint3
 }
 
 static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, uint32_t kept, const MgSpan *spans,
-                     uint32_t n_spans)
+                     uint32_t n_spans, const MgGraphShape *gs)
 {
   const MgGeometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   double t = f->pf.on > 1 ? osmos_now_s() : 0.0;
-  bool ok = embed_and_norm0(f, n, spans, n_spans) && mg_part(f, 0, &t);
+  bool ok = embed_and_norm0(f, n, gs ? f->dev_ctrl->tok : f->tok, spans, n_spans) && mg_part(f, 0, &t);
 
   const GgufTensor *ot = f->w->output;
   const void *out_fq = mg_fq4(f, ot);
@@ -92,7 +92,7 @@ static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, 
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     bool tap_done = false;
-    ok = mg_layer(f, run, runs, n, l, fuse_out && l + 1 == g->n_layers, head_x16, &tap_done);
+    ok = mg_layer(f, run, runs, n, l, fuse_out && l + 1 == g->n_layers, head_x16, gs, &tap_done);
     if (ok && f->df && f->tap_of[l] >= 0 && !tap_done)
       ok = hipMemcpy2DAsync(f->taps + (uint64_t)f->tap_of[l] * D, T * MG_F, f->h, (uint64_t)D * MG_F,
                             (uint64_t)D * MG_F, n, hipMemcpyDeviceToDevice, (hipStream_t)f->st) == hipSuccess;
@@ -161,6 +161,26 @@ static bool mg_step_extra(void *ctx, uint32_t n, uint32_t kept, char err[OSMOS_E
   return true;
 }
 
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+static inline uint32_t mg_glob_chunk(uint32_t pos)
+{
+  if (pos < 4096u)
+    return pos / 128u;
+  if (pos < 32768u)
+    return 32u + (pos - 4096u) / 1024u;
+  if (pos < 131072u)
+    return 60u + (pos - 32768u) / 4096u;
+  return 84u + (pos - 131072u) / 8192u;
+}
+
+static bool mg_ctrl_sync(const MgForward *f)
+{
+  if (f->dev_ctrl == f->pin_ctrl)
+    return true;
+  return hipMemcpyAsync(f->dev_ctrl, f->pin_ctrl, sizeof(MgStepCtrl), hipMemcpyHostToDevice, (hipStream_t)f->st) ==
+         hipSuccess;
+}
+#endif
 static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                       const MgSpan *spans, uint32_t n_spans, uint32_t keep_from, char *err)
 {
@@ -193,9 +213,116 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
     run[r] = (MgRun){seqs[r], plan.off[r], lens[r]};
   memcpy(f->pin_tok, tokens, (size_t)n * 4u);
 
-  const double t0 = f->pf.on > 0 ? osmos_now_s() : 0.0;
-  bool ok = launches(f, run, runs, n, kept, spans, n_spans);
   enum { MG_SPIN_WAIT_TOKENS = 96u, MG_PROF_READ_TOKENS = 32u };
+  const double t0 = f->pf.on > 0 ? osmos_now_s() : 0.0;
+  bool ok = true;
+  bool graphed = false;
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+  const MgGeometry *g = &f->w->geo;
+  uint32_t max_len = 0, swa_need = 0, glob_need = 0;
+  for (uint32_t r = 0; r < runs; r++)
+  {
+    if (run[r].len > max_len)
+      max_len = run[r].len;
+    const uint32_t p0 = (uint32_t)run[r].s->pos, p1 = p0 + run[r].len - 1u;
+    if (g->n_swa)
+    {
+      const uint32_t lo0 = p0 + 1u > (uint32_t)g->window ? (p0 + 1u - (uint32_t)g->window) : 0u;
+      const uint32_t sp = (p1 / 128u) - (lo0 / 128u) + 1u;
+      if (sp > swa_need)
+        swa_need = sp;
+    }
+    if (g->n_global)
+    {
+      const uint32_t sp = mg_glob_chunk(p1) + 1u;
+      if (sp > glob_need)
+        glob_need = sp;
+    }
+  }
+  const uint32_t swa_ch = !g->n_swa ? 0u : (swa_need <= 8u ? 8u : (swa_need <= 18u ? 18u : ((swa_need + 3u) & ~3u)));
+  const uint32_t glob_ch = !g->n_global ? 0u : ((glob_need + 7u) & ~7u);
+  const uint64_t cap_ch = (f->attn_scratch_bytes / sizeof(float)) / ((uint64_t)g->n_heads * 130ull);
+  const bool use_graph = !f->graphs_off && !n_spans && !f->probe && !f->tap && f->pf.on < 2 &&
+                         n <= MG_GRAPH_MAX_TOK && max_len >= 1u && max_len <= 16u && kept == n &&
+                         (!g->n_global || f->kv_type != MG_KV_Q8_0) &&
+                         (!g->n_swa || (uint64_t)n * swa_ch <= cap_ch) &&
+                         (!g->n_global || (uint64_t)n * glob_ch <= cap_ch);
+  if (use_graph)
+  {
+    MgStepCtrl *pc = f->pin_ctrl;
+    memcpy(pc->tok, tokens, (size_t)n * 4u);
+    for (uint32_t r = 0; r < runs; r++)
+    {
+      MgSeq *s = run[r].s;
+      pc->pos0[r] = s->pos;
+      pc->off[r] = run[r].off;
+      pc->len[r] = run[r].len;
+      pc->pages[r] = s->kv.d_pages;
+      pc->swa_k_slab[r] = s->swa_k_slab;
+      pc->swa_v_slab[r] = s->swa_v_slab;
+      pc->swa_layer_bytes[r] = s->swa_layer_bytes;
+      for (uint32_t t = 0; t < run[r].len; t++)
+        pc->run_of[run[r].off + t] = r;
+    }
+    const uint32_t len_bucket = max_len == 1u ? 1u : (max_len <= 8u ? 8u : 16u);
+    const MgGraphShape gs = {runs, n, len_bucket, swa_ch, glob_ch};
+    ok = mg_ctrl_sync(f);
+    if (ok)
+    {
+      void *exec = NULL;
+      for (uint32_t i = 0; i < f->n_graphs; i++)
+        if (f->graphs[i].runs == gs.runs && f->graphs[i].n == gs.n && f->graphs[i].len_bucket == gs.len_bucket &&
+            f->graphs[i].swa_ch == gs.swa_ch && f->graphs[i].glob_ch == gs.glob_ch)
+        {
+          exec = f->graphs[i].exec;
+          if (i + 1u < f->n_graphs)
+          {
+            MgGraphEntry hit = f->graphs[i];
+            memmove(&f->graphs[i], &f->graphs[i + 1u], (f->n_graphs - 1u - i) * sizeof hit);
+            f->graphs[f->n_graphs - 1u] = hit;
+          }
+          break;
+        }
+      if (exec)
+      {
+        graphed = true;
+        ok = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)f->st) == hipSuccess;
+      }
+      else
+      {
+        if (hipStreamBeginCapture((hipStream_t)f->st, hipStreamCaptureModeThreadLocal) == hipSuccess)
+        {
+          ok = launches(f, run, runs, n, kept, NULL, 0, &gs);
+          hipGraph_t gr = NULL;
+          const hipError_t eend = hipStreamEndCapture((hipStream_t)f->st, &gr);
+          hipGraphExec_t ge = NULL;
+          if (ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
+          {
+            if (f->n_graphs == MG_GRAPH_CAP)
+            {
+              (void)hipGraphExecDestroy((hipGraphExec_t)f->graphs[0].exec);
+              memmove(&f->graphs[0], &f->graphs[1], (MG_GRAPH_CAP - 1u) * sizeof f->graphs[0]);
+              f->n_graphs--;
+            }
+            f->graphs[f->n_graphs++] = (MgGraphEntry){gs.runs, gs.n, gs.len_bucket, gs.swa_ch, gs.glob_ch, (void *)ge};
+            graphed = true;
+            ok = hipGraphLaunch(ge, (hipStream_t)f->st) == hipSuccess;
+          }
+          if (gr)
+            (void)hipGraphDestroy(gr);
+        }
+        if (!graphed)
+        {
+          f->graphs_off = true;
+          (void)hipGetLastError();
+          ok = true;
+        }
+      }
+    }
+  }
+#endif
+  if (!graphed)
+    ok = ok && launches(f, run, runs, n, kept, spans, n_spans, NULL);
   const bool drained = gpu_stream_wait(f->wait_ev, f->st, n <= MG_SPIN_WAIT_TOKENS);
   if (drained)
     f->st_busy = false;

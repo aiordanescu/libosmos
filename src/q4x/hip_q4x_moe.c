@@ -21,10 +21,10 @@
 /* an expert tensor over the tables' runs, a launch each (mm_group: a part's slab decoded once for its 16 << r tokens) */
 static bool experts(const GgufTensor *t, const void **ptr, const int32_t *cnt, const Q4xBuf *b,
                     const Q4xExpertBounds *bd, uint32_t n, uint32_t rows, uint32_t cols, const uint32_t *xo, float *y,
-                    const uint32_t *yo)
+                    const uint32_t *yo, void *stream)
 {
   return mm_group_tile_runs(TY(t), ptr, cnt, bd->first, bd->count, Q4X_TILE_RUNS, n, rows, cols, b->xe16, xo, y, yo,
-                            NULL);
+                            stream);
 }
 
 /* a streamed layer's tables on the host, q4x_expert_tiles' layout (its bounds' runs: an entry a part of at most 128
@@ -40,8 +40,8 @@ static bool host_route(Q4xForward *f, int l, uint32_t e, MoeRoute *rt)
 {
   Q4xBuf *b = &f->b;
   const uint32_t E = (uint32_t)f->w->geo.n_experts, k = (uint32_t)f->w->geo.n_used;
-  if (hipMemcpyAsync(f->h_pin_ids, b->ids, (size_t)e * 4, hipMemcpyDeviceToHost, NULL) != hipSuccess ||
-      !gpu_stream_wait(f->wait_ev, NULL, e < E))
+  if (hipMemcpyAsync(f->h_pin_ids, b->ids, (size_t)e * 4, hipMemcpyDeviceToHost, f->s0) != hipSuccess ||
+      !gpu_stream_wait(f->wait_ev, f->s0, e < E))
     return false;
   *rt = (MoeRoute){f->h_by, f->h_row, f->h_run, f->h_run + E, f->h_run + 2 * E, f->h_run + 3 * E, f->h_gidx, f->h_hidx,
                    f->h_est, 0, 0};
@@ -97,7 +97,7 @@ static bool host_tiles(Q4xForward *f, int l, uint32_t e, Q4xExpertBounds *bd, Q4
   memcpy(hidx, f->h_hidx, (size_t)rt.slots * 4);
   memcpy(where, f->h_row, (size_t)e * 4);
   memcpy(f->moe_pin, f->moe_build, st.used);
-  return hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, NULL) == hipSuccess;
+  return hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, f->s0) == hipSuccess;
 }
 
 /* a streamed layer's int8 tables on the host (a decode's: an expert's picks in parts of `chunk` rows - Q8_MAX_TOKENS
@@ -130,7 +130,7 @@ static bool host_q8(Q4xForward *f, int l, uint32_t chunk, uint32_t e, Q8Experts 
   for (uint32_t q = 0; q < e; q++)
     tok[q] = (int32_t)(rt.by[q] / k), sidx[q] = (int32_t)rt.row[q];
   memcpy(f->moe_pin, f->moe_build, st.used);
-  if (hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, NULL) != hipSuccess)
+  if (hipMemcpyAsync(f->moe_dev, f->moe_pin, st.used, hipMemcpyHostToDevice, f->s0) != hipSuccess)
     return false;
   q8n->wg = dwg, q8n->wu = dwu, q8n->wd = dwd, q8n->cnt = dcnt, q8n->xrow = dxrow, q8n->xin = dgidx;
   q8n->n = R, q8n->h_cnt = f->h_cnt, q8n->by_count = true;
@@ -187,16 +187,16 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
   if (sh_w4_ready && q4x_is_w4a4(f, L->router))
   {
     const W4a4Act r_act = {b->w4_q, b->w4_sx, D, n};
-    if (!w4a4_mat(q4x_dev(f, L->router), E, D, &r_act, n, b->rl, E, NULL) ||
+    if (!w4a4_mat(q4x_dev(f, L->router), E, D, &r_act, n, b->rl, E, f->s0) ||
         !q4x_lora(f, Q4X_SITE_ROUTER, b->mixed, D, n, b->rl, E))
       return false;
     router_w4_ready = !f->recur || !f->visit;
   }
   else if (n > MM_MAX_TOKENS && x16_fits && q4x_mm_takes(f, L->router, E, D, D, E))
   {
-    if (!mm_x16_whole(b->mixed, D, n, D, b->x16, b->overflow, NULL) ||
+    if (!mm_x16_whole(b->mixed, D, n, D, b->x16, b->overflow, f->s0) ||
         !mm_tokens_x16(q4x_type(f, L->router), q4x_dev(f, L->router), E, b->rl, E, NULL, 0, NULL, 0, D, b->x16, n,
-                       NULL) ||
+                       f->s0) ||
         !q4x_lora(f, Q4X_SITE_ROUTER, b->mixed, D, n, b->rl, E))
       return false;
     router_x16 = true;
@@ -222,18 +222,18 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
         fused_rt
             ? w4a4_route_softmax_quant(b->rl, n, k, E, chunk, et.tab[0], e > W4A4_ROUTE_MAX_EXPERTS ? b->ids : NULL,
                                        b->w, b->w4_gidx, b->w4_sidx, b->w4_cnt, b->w4_xrow, b->w4_wptr, b->overflow,
-                                       need_q ? b->mixed : NULL, need_q ? D : 0u, need_q ? &x_act : NULL, NULL)
-            : (q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL) &&
+                                       need_q ? b->mixed : NULL, need_q ? D : 0u, need_q ? &x_act : NULL, f->s0)
+            : (q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, f->s0) &&
                w4a4_route(b->ids, b->w, n, k, E, chunk, et.tab[0], NULL, b->w4_gidx, b->w4_sidx, NULL, NULL, NULL,
-                          b->w4_cnt, b->w4_xrow, b->w4_wptr, b->overflow, NULL, NULL) &&
-               (!need_q || w4a4_quant_x(b->mixed, D, n, D, &x_act, NULL)));
+                          b->w4_cnt, b->w4_xrow, b->w4_wptr, b->overflow, NULL, f->s0) &&
+               (!need_q || w4a4_quant_x(b->mixed, D, n, D, &x_act, f->s0)));
     return routed &&
            w4a4_group_gate_up_swiglu(b->w4_wptr, b->w4_wptr + max_ent, b->w4_cnt, b->w4_xrow, b->w4_gidx, max_ent,
-                                     chunk, ff, D, &x_act, INFINITY, NULL, &h_act, NULL) &&
+                                     chunk, ff, D, &x_act, INFINITY, NULL, &h_act, f->s0) &&
            w4a4_group(b->w4_wptr + 2 * (uint64_t)max_ent, b->w4_cnt, b->w4_xrow, NULL, max_ent, chunk, D, ff, &h_act,
-                      b->y, D, NULL) &&
-           (!wait_sh || hipStreamWaitEvent(NULL, f->e_out, 0) == hipSuccess) &&
-           q4x_moe_sum(b->y, b->w4_sidx, b->w, n, k, D, b->sh, b->sl, b->out, NULL);
+                      b->y, D, f->s0) &&
+           (!wait_sh || hipStreamWaitEvent(f->s0, f->e_out, 0) == hipSuccess) &&
+           q4x_moe_sum(b->y, b->w4_sidx, b->w, n, k, D, b->sh, b->sl, b->out, f->s0);
   }
   /* a decode's or a verify's experts on int8 (q8_experts): every expert in memory route_tok's tables (each expert's
      picks one entry; its fault - a pick out of range or twice, q4x_route's never - b.overflow's: the step refused),
@@ -257,22 +257,22 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
     const bool tables =
         fused_rt ? q4x_route_tok(b->rl, n, E, k, chunk, et.tab[0], b->ids, b->w, b->rows, b->q_gidx, b->q_sidx,
                                  b->q_wsel, b->q_cnt, b->q_xrow, b->q_wptr, b->overflow, b->mixed, D, b->q_x, b->q_xd,
-                                 NULL)
-                 : (q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL) &&
+                                 f->s0)
+                 : (q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, f->s0) &&
                     (tab ? route_tok(b->ids, b->w, n, k, E, chunk, et.tab[0], b->q_gidx, b->q_sidx, b->q_wsel,
-                                     b->q_cnt, b->q_xrow, b->q_wptr, b->overflow, NULL)
+                                     b->q_cnt, b->q_xrow, b->q_wptr, b->overflow, f->s0)
                          : host_q8(f, (int)(L - f->w->layer) - f->layer_lo, chunk, e, &q8n, &sidx)));
     const bool wait_sh = f->moe_side;
     f->moe_side = false;
-    return tables && q8_experts(&q8n, NULL) &&
-           (!wait_sh || hipStreamWaitEvent(NULL, f->e_out, 0) == hipSuccess) && /* the shared expert's done */
-           q4x_moe_sum(b->y, sidx, b->w, n, k, D, b->sh, b->sl, b->out, NULL);
+    return tables && q8_experts(&q8n, f->s0) &&
+           (!wait_sh || hipStreamWaitEvent(f->s0, f->e_out, 0) == hipSuccess) && /* the shared expert's done */
+           q4x_moe_sum(b->y, sidx, b->w, n, k, D, b->sh, b->sl, b->out, f->s0);
   }
-  if (!q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, NULL))
+  if (!q4x_route(b->rl, n, E, k, b->ids, b->w, b->rows, f->s0))
     return false;
   /* each expert read once for up to 128 of the step's tokens that picked it (q4x_expert_tiles, mm_group) */
   if ((streamed ? !host_tiles(f, (int)(L - f->w->layer) - f->layer_lo, e, &bd, &et, D, ff)
-                : !q4x_expert_tiles(b->ids, e, k, E, D, ff, &et, NULL)))
+                : !q4x_expert_tiles(b->ids, e, k, E, D, ff, &et, f->s0)))
     return false;
   /* the NPU's share of a prompt step's whole entries, taken from the step's tables (et: b's, or a streamed layer's
      compact ones - hip_q4x_npu.c): each kind's packed
@@ -287,13 +287,13 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
   if (fused_gu)
   {
     const bool x16_ready = router_x16 || (n <= MM_MAX_TOKENS && (wait_sh || sh_x16_ready || q4x_mm_takes(f, L->router, E, D, D, E)));
-    return (x16_ready || (n <= MM_MAX_TOKENS ? mm_x16(b->mixed, D, n, D, b->x16, b->overflow, NULL)
-                                             : mm_x16_whole(b->mixed, D, n, D, b->x16, b->overflow, NULL))) &&
+    return (x16_ready || (n <= MM_MAX_TOKENS ? mm_x16(b->mixed, D, n, D, b->x16, b->overflow, f->s0)
+                                             : mm_x16_whole(b->mixed, D, n, D, b->x16, b->overflow, f->s0))) &&
            mm_group_tile_runs_swiglu(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, ff,
-                                     D, b->x16, et.xg, et.gidx, NULL, et.yg, INFINITY, b->xe16, b->overflow, NULL) &&
-           experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd) &&
-           (!wait_sh || hipStreamWaitEvent(NULL, f->e_out, 0) == hipSuccess) &&
-           q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, NULL);
+                                     D, b->x16, et.xg, et.gidx, NULL, et.yg, INFINITY, b->xe16, b->overflow, f->s0) &&
+           experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd, f->s0) &&
+           (!wait_sh || hipStreamWaitEvent(f->s0, f->e_out, 0) == hipSuccess) &&
+           q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, f->s0);
   }
   /* At n == 1 with moe_side active, b->x16 already holds b->mixed's exact f16 bits (written by q4x_mix and read-only
      on s2), so all k experts read b->x16 at offset 0 directly without running mm_x16_rows */
@@ -301,20 +301,20 @@ bool q4x_moe(Q4xForward *f, const Q4xLayer *L, uint32_t n, char err[OSMOS_ERR])
   const void *gx16 = reuse_x16 ? b->x16 : b->xe16;
   const uint32_t *gxo = reuse_x16 ? NULL : et.xg;
   const bool pair_gu = !npu && TY(t[0]) == TY(t[1]);
-  return (reuse_x16 || mm_x16_rows(b->mixed, D, et.gidx, bd.slots, D, b->xe16, b->overflow, NULL)) &&
+  return (reuse_x16 || mm_x16_rows(b->mixed, D, et.gidx, bd.slots, D, b->xe16, b->overflow, f->s0)) &&
          (pair_gu ? mm_group_tile_runs_pair(TY(t[0]), et.ptr[0], et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS,
-                                            n, ff, D, gx16, gxo, b->ga, b->up, et.yg, NULL)
+                                            n, ff, D, gx16, gxo, b->ga, b->up, et.yg, f->s0)
                   : (mm_group_tile_runs(TY(t[0]), et.ptr[0], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, ff, D, gx16,
-                                        gxo, b->ga, et.yg, NULL) &&
+                                        gxo, b->ga, et.yg, f->s0) &&
                      mm_group_tile_runs(TY(t[1]), et.ptr[1], et.cnt, bd.first, bd.count, Q4X_TILE_RUNS, n, ff, D, gx16,
-                                        gxo, b->up, et.yg, NULL))) &&
+                                        gxo, b->up, et.yg, f->s0))) &&
          (!npu || q4x_npu_gate_up(f, L, D, ff, err)) &&
-         q4x_swiglu_rows(b->ga, b->up, ff, et.hidx, bd.slots, b->xe16, b->overflow, NULL) &&
+         q4x_swiglu_rows(b->ga, b->up, ff, et.hidx, bd.slots, b->xe16, b->overflow, f->s0) &&
          (!npu || q4x_npu_pack_down(f, ff)) &&
-         experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd) &&
+         experts(t[2], et.ptr[2], et.cnt, b, &bd, n, D, ff, et.xd, b->y, et.yd, f->s0) &&
          (!npu || q4x_npu_down(f, L, D, ff, err)) &&
-         (!wait_sh || hipStreamWaitEvent(NULL, f->e_out, 0) == hipSuccess) && /* the shared expert's done */
-         q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, NULL);
+         (!wait_sh || hipStreamWaitEvent(f->s0, f->e_out, 0) == hipSuccess) && /* the shared expert's done */
+         q4x_moe_sum(b->y, et.where, b->w, n, k, D, b->sh, b->sl, b->out, f->s0);
 }
 
 /* the shared expert and its gate's logit (b.sh, b.sl) - after the FFN's mixer, b.x16 its mixed (q4x_mix): a token's
@@ -343,20 +343,20 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
       n16 * sff * 2 <= b->xe16_bytes)
   {
     const bool ok = mm_tokens_swiglu_x16(shg_ty, q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, b->x16, n,
-                                         INFINITY, b->xe16, b->overflow, NULL) &&
-                    mm_run(shd_ty, q4x_dev(f, L->sh_down), D, sff, b->xe16, n, b->sh, D, NULL) &&
+                                         INFINITY, b->xe16, b->overflow, f->s0) &&
+                    mm_run(shd_ty, q4x_dev(f, L->sh_down), D, sff, b->xe16, n, b->sh, D, f->s0) &&
                     q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
     if (ok && !f->sub_step)
       f->sh_x16_ready = true;
     return ok;
   }
-  if (side_stream && (hipEventRecord(f->e_in, NULL) != hipSuccess || hipStreamWaitEvent(f->s2, f->e_in, 0) != hipSuccess))
+  if (side_stream && (hipEventRecord(f->e_in, f->s0) != hipSuccess || hipStreamWaitEvent(f->s2, f->e_in, 0) != hipSuccess))
     return false;
   if (side_stream)
     f->st = f->s2;
   if (side_stream && f->side_spin && !q4x_spin(f->side_spin, f->s2)) /* side_spin: the shared expert last */
   {
-    f->st = NULL;
+    f->st = f->s0;
     return false;
   }
   if (f->int4 && (!f->recur || !f->visit) && q4x_is_w4a4(f, L->sh_gate) && q4x_is_w4a4(f, L->sh_up) &&
@@ -370,7 +370,7 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
                                         f->st) &&
                     w4a4_mat(q4x_dev(f, L->sh_down), D, sff, &mid_act, n, b->sh, D, f->st) &&
                     q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
-    f->st = NULL;
+    f->st = f->s0;
     if (ok && side_stream)
     {
       if (hipEventRecord(f->e_out, f->s2) != hipSuccess)
@@ -395,7 +395,7 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
                        : q4x_mat(f, L->sh_down, D, sff, b->shg, sff, n, b->sh, D, n <= MM_MAX_TOKENS)) &&
                   q4x_lora(f, Q4X_SITE_SH_DOWN, b->shg, sff, n, b->sh, D) &&
                   q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
-  f->st = NULL;
+  f->st = f->s0;
   if (ok && side_stream)
   {
     if (hipEventRecord(f->e_out, f->s2) != hipSuccess)
@@ -433,15 +433,15 @@ static bool ple_table_rows(Q4xForward *f, uint32_t n)
   const uint64_t rb = tab->bytes / tab->dims[1];
   const uint32_t heads = (uint32_t)f->w->geo.ple_heads;
   if (!f->stream_ngram)
-    return q4x_rows(TY(tab), q4x_dev(f, tab), rb, (uint32_t)tab->dims[0], b->ple_rows, n * heads, b->emb, NULL);
+    return q4x_rows(TY(tab), q4x_dev(f, tab), rb, (uint32_t)tab->dims[0], b->ple_rows, n * heads, b->emb, f->s0);
   if (f->ple_rs.pending) /* (the step's first part: its rows waited for and copied in whole) */
   {
     if (!rowstream_wait(&f->ple_rs) ||
-        hipMemcpyAsync(b->ple_sbuf, f->ple_stage, (uint64_t)f->ple_n * rb, hipMemcpyHostToDevice, NULL) != hipSuccess ||
-        hipEventRecord(f->ple_copied, NULL) != hipSuccess)
+        hipMemcpyAsync(b->ple_sbuf, f->ple_stage, (uint64_t)f->ple_n * rb, hipMemcpyHostToDevice, f->s0) != hipSuccess ||
+        hipEventRecord(f->ple_copied, f->s0) != hipSuccess)
       return false;
   }
-  return q4x_rows(TY(tab), b->ple_sbuf, rb, (uint32_t)tab->dims[0], b->ple_iota, n * heads, b->emb, NULL);
+  return q4x_rows(TY(tab), b->ple_sbuf, rb, (uint32_t)tab->dims[0], b->ple_iota, n * heads, b->emb, f->s0);
 }
 
 bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
@@ -453,7 +453,7 @@ bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
   bool ok = ple_table_rows(f, n) &&
          q4x_mat2(f, L->ple_key, hd, b->key, hd, L->ple_value, D, b->val, D, D, b->emb, D, n, false) &&
          q4x_ple_gate_norm(b->key, b->h, b->val, q4x_fv(f, L->ple_norm_key), q4x_fv(f, L->ple_norm_query),
-                           q4x_fv(f, L->ple_norm_conv), n, hc, D, g->rms_eps, NULL, b->gated, b->nrm, NULL);
+                           q4x_fv(f, L->ple_norm_conv), n, hc, D, g->rms_eps, NULL, b->gated, b->nrm, f->s0);
   Q4xConvRun cr[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++) /* a sequence's conv history over its own tokens */
   {
@@ -462,6 +462,6 @@ bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
   }
   return ok &&
          q4x_conv_runs(cr, runs, hd, (uint32_t)g->ple_conv, (uint32_t)g->ple_ngram,
-                       f->ple_conv_f32 ? f->ple_conv_f32 : q4x_fv(f, L->ple_conv), Q4X_SLOTS, NULL) &&
-         q4x_add2(b->h, b->gated, b->conv, (uint64_t)n * hd, NULL);
+                       f->ple_conv_f32 ? f->ple_conv_f32 : q4x_fv(f, L->ple_conv), Q4X_SLOTS, f->s0) &&
+         q4x_add2(b->h, b->gated, b->conv, (uint64_t)n * hd, f->s0);
 }

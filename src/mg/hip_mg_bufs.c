@@ -172,10 +172,18 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
   f->act_d.cols = (uint32_t)D, f->act_d.cap_rows = (uint32_t)n;
   f->w4_d.cols = (uint32_t)D, f->w4_d.cap_rows = (uint32_t)n;
 
-  /* 2. Coherent mapped controls: tok, overflow+reserved */
+  /* 2. Coherent mapped controls: tok, overflow+reserved; graph step control block */
   if (!mg_mapped(&f->bufs, &f->pin_tok, &f->tok, n * 4u) ||
       !mg_mapped(&f->bufs, &f->pin_flags, &f->overflow, 8u))
     return gpu_fail_alloc(f->ledger, err, "mapped host memory refused (step controls)");
+  if (f->ledger && ledger_is_discrete(f->ledger))
+  {
+    if (!mg_pinned(&f->bufs, &f->pin_ctrl, sizeof(MgStepCtrl)) ||
+        !mg_alloc(&f->bufs, &f->dev_ctrl, sizeof(MgStepCtrl)))
+      return gpu_fail_alloc(f->ledger, err, "memory refused (graph step control block)");
+  }
+  else if (!mg_mapped(&f->bufs, &f->pin_ctrl, &f->dev_ctrl, sizeof(MgStepCtrl)))
+    return gpu_fail_alloc(f->ledger, err, "mapped host memory refused (graph step control block)");
   f->pin_flags[0] = 0, f->pin_flags[1] = 0;
   f->ovf = (OverflowFlag){f->overflow, 8u, false, NULL};
   if (!overflow_reset(&f->ovf, err))

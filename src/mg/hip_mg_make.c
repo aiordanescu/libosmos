@@ -216,7 +216,15 @@ void mg_forward_destroy(MgForward *f)
   if (!f)
     return;
   if (f->st)
-    (void)gpu_stream_drain(f->st), hipStreamDestroy((hipStream_t)f->st);
+    (void)gpu_stream_drain(f->st);
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+  for (uint32_t i = 0; i < f->n_graphs; i++)
+    if (f->graphs[i].exec)
+      (void)hipGraphExecDestroy((hipGraphExec_t)f->graphs[i].exec);
+  f->n_graphs = 0;
+#endif
+  if (f->st)
+    hipStreamDestroy((hipStream_t)f->st);
   print_profile(f);
   gpu_event_destroy(f->wait_ev);
   attn_core_destroy(f->attn_swa);

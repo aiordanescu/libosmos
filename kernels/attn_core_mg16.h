@@ -224,11 +224,10 @@ struct MgOneBatch {
   MgOne t[N];
 };
 
-template <uint32_t N, Fmt FMT, bool SWA>
-__global__ __launch_bounds__(64) void fa_mg16_one_kernel(MgOneBatch<N> b, uint32_t heads, uint32_t kv_heads,
-                                                         uint32_t window, uint32_t ring_slots, uint32_t page_shift,
-                                                         uint32_t gate_span, float scale, float* ml, float* po) {
-  const MgOne& it = b.t[blockIdx.z];
+template <Fmt FMT, bool SWA>
+__device__ __attribute__((always_inline)) inline void fa_mg16_one_body(
+    const MgOne& it, uint32_t heads, uint32_t kv_heads, uint32_t window, uint32_t ring_slots, uint32_t page_shift,
+    uint32_t gate_span, float scale, float* ml, float* po) {
   if (blockIdx.y >= it.n_ch) return;
   const uint32_t chunk = it.c_first + blockIdx.y, kvh = blockIdx.x;
   const uint32_t k0 = chunk_start(chunk, SWA), clen = chunk_len(chunk, SWA), k_end = k0 + clen;
@@ -637,6 +636,38 @@ __global__ __launch_bounds__(64) void fa_mg16_one_kernel(MgOneBatch<N> b, uint32
 #endif
 }
 
+template <uint32_t N, Fmt FMT, bool SWA>
+__global__ __launch_bounds__(64) void fa_mg16_one_kernel(MgOneBatch<N> b, uint32_t heads, uint32_t kv_heads,
+                                                         uint32_t window, uint32_t ring_slots, uint32_t page_shift,
+                                                         uint32_t gate_span, float scale, float* ml, float* po) {
+  fa_mg16_one_body<FMT, SWA>(b.t[blockIdx.z], heads, kv_heads, window, ring_slots, page_shift, gate_span, scale, ml,
+                             po);
+}
+
+template <Fmt FMT, bool SWA>
+__global__ __launch_bounds__(64) void fa_mg16_one_ctrl_kernel(AttnMg16Ctrl ctrl, uint32_t heads, uint32_t kv_heads,
+                                                              uint32_t window, uint32_t ring_slots, uint32_t page_shift,
+                                                              uint32_t gate_span, float scale, float* ml, float* po) {
+  const uint32_t r = blockIdx.z;
+  const uint32_t off = ctrl.off[r];
+  const uint32_t pos = (uint32_t) ctrl.pos0[r];
+  const uint32_t lo = (SWA && pos + 1u > window) ? (pos + 1u - window) : 0u;
+  const uint32_t c0 = chunk_of_pos(lo, SWA), c1 = chunk_of_pos(pos, SWA), nc = c1 - c0 + 1u;
+  const uint64_t qs = (uint64_t) heads * kHead;
+  MgOne it{};
+  it.q = ctrl.q + (uint64_t) off * qs;
+  it.kc = SWA ? (ctrl.swa_k_slab[r] + (uint64_t) ctrl.layer_idx * ctrl.swa_layer_bytes[r])
+              : (const uint8_t*) ctrl.global_kc;
+  it.vc = SWA ? (ctrl.swa_v_slab[r] + (uint64_t) ctrl.layer_idx * ctrl.swa_layer_bytes[r])
+              : (const uint8_t*) ctrl.global_vc;
+  it.pages = SWA ? nullptr : ctrl.pages[r];
+  it.gate = ctrl.gate + (uint64_t) off * (qs / gate_span);
+  it.out = ctrl.out ? ctrl.out + (uint64_t) off * qs : nullptr;
+  it.x16 = ctrl.x16, it.overflow = ctrl.overflow;
+  it.pos = pos, it.c_first = c0, it.n_ch = nc, it.chunk_base = off * ctrl.max_ch, it.nc = nc, it.x16_row = off;
+  fa_mg16_one_body<FMT, SWA>(it, heads, kv_heads, window, ring_slots, page_shift, gate_span, scale, ml, po);
+}
+
 // Unified double-buffered NW-wave (NW = 8 for nt <= 8, NW = 16 for nt = 9..16) workgroup kernel:
 // 1 __syncthreads() per 16 keys (ks[2], vt[2] double-buffered: 20.5 KB LDS), DRAM prefetch overlapped with WMMA compute,
 // coalesced 4-lanes/key Q4_1 K/V loader, page-hoisted global offsets, and separate unmasked all-whole fast loop.
@@ -657,11 +688,10 @@ struct MgTaskBatch {
   MgTask g[N];
 };
 
-template <uint32_t NW, uint32_t N, Fmt FMT, bool SWA>
-__global__ __launch_bounds__(NW * 32) void fa_mg16_kernel(MgTaskBatch<N> b, uint32_t heads, uint32_t kv_heads,
-                                                          uint32_t window, uint32_t ring_slots, uint32_t page_shift,
-                                                          uint32_t gate_span, float scale, float* ml, float* po) {
-  const MgTask& gr = b.g[blockIdx.z];
+template <uint32_t NW, Fmt FMT, bool SWA>
+__device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
+    const MgTask& gr, uint32_t my_chunk_base, uint32_t heads, uint32_t kv_heads, uint32_t window, uint32_t ring_slots,
+    uint32_t page_shift, uint32_t gate_span, float scale, float* ml, float* po) {
   if (blockIdx.y >= gr.n_ch) return;
   const uint32_t chunk = gr.c_first + blockIdx.y, kvh = blockIdx.x;
   const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
@@ -1037,7 +1067,49 @@ __global__ __launch_bounds__(NW * 32) void fa_mg16_kernel(MgTaskBatch<N> b, uint
 #endif
     return;
   }
-  store_partial16(ml, po, kv_heads, kvh, hrow, hf, gr.chunk_base[wave], nc, chunk - c0, sm, o);
+  store_partial16(ml, po, kv_heads, kvh, hrow, hf, my_chunk_base, nc, chunk - c0, sm, o);
+}
+
+template <uint32_t NW, uint32_t N, Fmt FMT, bool SWA>
+__global__ __launch_bounds__(NW * 32) void fa_mg16_kernel(MgTaskBatch<N> b, uint32_t heads, uint32_t kv_heads,
+                                                          uint32_t window, uint32_t ring_slots, uint32_t page_shift,
+                                                          uint32_t gate_span, float scale, float* ml, float* po) {
+  const MgTask& gr = b.g[blockIdx.z];
+  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
+  fa_mg16_grp_body<NW, FMT, SWA>(gr, wave < kGrpMax ? gr.chunk_base[wave] : 0u, heads, kv_heads, window, ring_slots,
+                                 page_shift, gate_span, scale, ml, po);
+}
+
+template <uint32_t NW, Fmt FMT, bool SWA, bool SPLIT2 = false>
+__global__ __launch_bounds__(NW * 32) void fa_mg16_grp_ctrl_kernel(AttnMg16Ctrl ctrl, uint32_t heads, uint32_t kv_heads,
+                                                                   uint32_t window, uint32_t ring_slots,
+                                                                   uint32_t page_shift, uint32_t gate_span, float scale,
+                                                                   float* ml, float* po) {
+  const uint32_t r = SPLIT2 ? (blockIdx.z >> 1) : blockIdx.z;
+  const uint32_t t_sub = SPLIT2 ? ((blockIdx.z & 1u) * NW) : 0u;
+  const uint32_t len_r = ctrl.len[r];
+  const uint32_t nt = SPLIT2 ? (len_r > t_sub ? (len_r - t_sub < NW ? (len_r - t_sub) : NW) : 0u) : len_r;
+  const uint32_t off = ctrl.off[r] + t_sub;
+  const uint32_t pos0 = (uint32_t) ctrl.pos0[r] + t_sub;
+  const uint32_t lo0 = (SWA && pos0 + 1u > window) ? (pos0 + 1u - window) : 0u;
+  const uint32_t grp_c0 = chunk_of_pos(lo0, SWA);
+  const uint32_t span_ch = nt ? (chunk_of_pos(pos0 + nt - 1u, SWA) - grp_c0 + 1u) : 0u;
+  if (blockIdx.y >= span_ch) return;
+  const uint64_t qs = (uint64_t) heads * kHead;
+  MgTask gr{};
+  gr.q = ctrl.q + (uint64_t) off * qs;
+  gr.kc = SWA ? (ctrl.swa_k_slab[r] + (uint64_t) ctrl.layer_idx * ctrl.swa_layer_bytes[r])
+              : (const uint8_t*) ctrl.global_kc;
+  gr.vc = SWA ? (ctrl.swa_v_slab[r] + (uint64_t) ctrl.layer_idx * ctrl.swa_layer_bytes[r])
+              : (const uint8_t*) ctrl.global_vc;
+  gr.pages = SWA ? nullptr : ctrl.pages[r];
+  gr.gate = ctrl.gate + (uint64_t) off * (qs / gate_span);
+  gr.out = ctrl.out ? ctrl.out + (uint64_t) off * qs : nullptr;
+  gr.x16 = ctrl.x16, gr.overflow = ctrl.overflow;
+  gr.nt = nt, gr.pos0 = pos0, gr.c_first = grp_c0, gr.n_ch = span_ch, gr.x16_row = off;
+  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
+  fa_mg16_grp_body<NW, FMT, SWA>(gr, (off + wave) * ctrl.max_ch, heads, kv_heads, window, ring_slots, page_shift,
+                                 gate_span, scale, ml, po);
 }
 
 struct MgMergeItem {
@@ -1066,6 +1138,33 @@ __global__ __launch_bounds__(32) void fa_mg16_merge_kernel(MgMergeBatch<N> b, co
     if (it.out) it.out[hi] = out_v;
     if (it.x16) {
       const Q4xX16 side = {it.x16, it.overflow, heads * kHead, it.x16_row};
+      x16_side_rc(side, 0u, hi, out_v);
+    }
+  }
+}
+
+template <bool SWA>
+__global__ __launch_bounds__(32) void fa_mg16_merge_ctrl_kernel(AttnMg16Ctrl ctrl, const float* ml, const float* po,
+                                                                uint32_t heads, uint32_t kv_heads, uint32_t window,
+                                                                uint32_t gate_span) {
+  const uint32_t kvh = blockIdx.x >> 7, dim = blockIdx.x & 127u, ti = blockIdx.y;
+  const uint32_t r = ctrl.run_of[ti];
+  const uint32_t pos = (uint32_t) ctrl.pos0[r] + (ti - ctrl.off[r]);
+  const uint32_t lo = (SWA && pos + 1u > window) ? (pos + 1u - window) : 0u;
+  const uint32_t nc = chunk_of_pos(pos, SWA) - chunk_of_pos(lo, SWA) + 1u;
+  if (nc <= 1u) return;
+  const uint32_t lane = threadIdx.x, hf = lane >> 4, hrow = lane & 15u;
+  const float val = merge_wave16(ml, po, kv_heads, kvh, dim, ti * ctrl.max_ch, nc, hrow, hf);
+  if (!hf) {
+    const uint64_t qs = (uint64_t) heads * kHead;
+    const float* gate = ctrl.gate + (uint64_t) ti * (qs / gate_span);
+    float* out = ctrl.out ? ctrl.out + (uint64_t) ti * qs : nullptr;
+    const uint32_t oh = kvh * kTile + hrow;
+    const uint32_t hi = oh * kHead + dim;
+    const float out_v = val * sigmoid(gate[gate_span == 1u ? hi : oh]);
+    if (out) out[hi] = out_v;
+    if (ctrl.x16) {
+      const Q4xX16 side = {ctrl.x16, ctrl.overflow, heads * kHead, ti};
       x16_side_rc(side, 0u, hi, out_v);
     }
   }
@@ -1124,12 +1223,16 @@ template <Fmt FMT, bool SWA>
 inline bool launch_tasks_fmt(const MgTask* items, uint32_t n, uint32_t max_ch, uint32_t max_nt, uint32_t heads,
                              uint32_t kv_heads, uint32_t window, uint32_t ring_slots, uint32_t psh, uint32_t gate_span,
                              float scale, float* ml, float* po, hipStream_t stream) {
+#if !defined(__CUDACC__)
   if (max_nt > 8u) {
     return n <= 8 ? launch_tasks_t<16u, 8, FMT, SWA>(items, n, max_ch, heads, kv_heads, window, ring_slots, psh,
                                                      gate_span, scale, ml, po, stream)
                   : launch_tasks_t<16u, kGrpBatch, FMT, SWA>(items, n, max_ch, heads, kv_heads, window, ring_slots, psh,
                                                              gate_span, scale, ml, po, stream);
   }
+#else
+  (void) max_nt;
+#endif
   return n <= 8 ? launch_tasks_t<8u, 8, FMT, SWA>(items, n, max_ch, heads, kv_heads, window, ring_slots, psh, gate_span,
                                                   scale, ml, po, stream)
                 : launch_tasks_t<8u, kGrpBatch, FMT, SWA>(items, n, max_ch, heads, kv_heads, window, ring_slots, psh,
@@ -1213,11 +1316,18 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     return true;
   };
 
+  // On CUDA (sm_120), 16 warps/CTA (512 threads) caps registers at 128/thread and spills 128-152 B/thread inside
+  // the inner KV loop; 8 warps/CTA (256 threads) runs spill-free with 2x CTA parallelism across 170 SMs (0-ULP exact).
+#if defined(__CUDACC__)
+  constexpr uint32_t kGrpStep = 8u;
+#else
+  constexpr uint32_t kGrpStep = kGrpMax;
+#endif
   for (uint32_t s = 0; s < n_steps; s++) {
     const AttnStep& stp = steps[s];
     const AttnKeys& k = stp.keys;
-    for (uint32_t t0 = 0; t0 < stp.n_tok; t0 += kGrpMax) {
-      const uint32_t nt = stp.n_tok - t0 < kGrpMax ? stp.n_tok - t0 : kGrpMax;
+    for (uint32_t t0 = 0; t0 < stp.n_tok; t0 += kGrpStep) {
+      const uint32_t nt = stp.n_tok - t0 < kGrpStep ? stp.n_tok - t0 : kGrpStep;
       uint32_t c0_arr[kGrpMax], nc_arr[kGrpMax];
       uint32_t grp_c0 = UINT32_MAX, grp_c1 = 0;
       uint64_t need_chunks = 0;
@@ -1293,6 +1403,70 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     }
   }
   return flush();
+}
+
+template <Fmt FMT, bool SWA>
+inline bool launch_ctrl_t(const AttnMg16Ctrl& ctrl, uint32_t heads, uint32_t kv_heads, uint32_t window,
+                          uint32_t ring_slots, uint32_t psh, uint32_t gate_span, float scale, float* ml, float* po,
+                          hipStream_t stream) {
+  if (ctrl.max_len == 1u) {
+    fa_mg16_one_ctrl_kernel<FMT, SWA><<<dim3(kv_heads, ctrl.max_ch, ctrl.n_runs), 64u, 0, stream>>>(
+        ctrl, heads, kv_heads, window, ring_slots, psh, gate_span, scale, ml, po);
+  } else if (ctrl.max_len <= 8u) {
+    fa_mg16_grp_ctrl_kernel<8u, FMT, SWA, false><<<dim3(kv_heads, ctrl.max_ch, ctrl.n_runs), 8u * 32u, 0, stream>>>(
+        ctrl, heads, kv_heads, window, ring_slots, psh, gate_span, scale, ml, po);
+  } else {
+#if defined(__CUDACC__)
+    fa_mg16_grp_ctrl_kernel<8u, FMT, SWA, true><<<dim3(kv_heads, ctrl.max_ch, ctrl.n_runs * 2u), 8u * 32u, 0, stream>>>(
+        ctrl, heads, kv_heads, window, ring_slots, psh, gate_span, scale, ml, po);
+#else
+    fa_mg16_grp_ctrl_kernel<16u, FMT, SWA, false><<<dim3(kv_heads, ctrl.max_ch, ctrl.n_runs), 16u * 32u, 0, stream>>>(
+        ctrl, heads, kv_heads, window, ring_slots, psh, gate_span, scale, ml, po);
+#endif
+  }
+  if (!ok()) return false;
+  if (ctrl.max_ch > 1u) {
+    fa_mg16_merge_ctrl_kernel<SWA><<<dim3(kv_heads * kHead, ctrl.n_tok), 32, 0, stream>>>(
+        ctrl, ml, po, heads, kv_heads, window, gate_span);
+    if (!ok()) return false;
+  }
+  return true;
+}
+
+inline bool run_ctrl(const AttnCoreDesc& d, const AttnMg16Ctrl& ctrl, float* scratch, uint64_t scratch_avail,
+                     hipStream_t stream) {
+  if (!scratch || d.dk != kHead || d.dv != kHead || !d.kv_heads || d.heads % d.kv_heads ||
+      d.heads / d.kv_heads != kTile || d.gate == ATTN_GATE_NONE ||
+      (d.k_rows != ATTN_ROWS_F16 && d.k_rows != ATTN_ROWS_Q4_1))
+    return false;
+  if (!ctrl.q || !ctrl.gate || (!ctrl.out && !ctrl.x16) || (ctrl.x16 && !ctrl.overflow) || !ctrl.pos0 || !ctrl.off ||
+      !ctrl.len || !ctrl.run_of || !ctrl.n_runs || !ctrl.n_tok || !ctrl.max_len || ctrl.max_len > kGrpMax ||
+      !ctrl.max_ch || ctrl.max_ch > launches::kMaxGridY)
+    return false;
+  const Fmt fmt = d.k_rows == ATTN_ROWS_F16 ? Fmt::F16 : Fmt::Q4_1;
+  const bool swa = d.window != 0;
+  if (swa) {
+    if (!ctrl.swa_k_slab || !ctrl.swa_v_slab || !ctrl.swa_layer_bytes) return false;
+  } else if (!ctrl.global_kc || !ctrl.global_vc || (d.page_size && !ctrl.pages)) {
+    return false;
+  }
+  const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1u;
+  const uint32_t psh = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
+  const uint64_t cap_chunks = (scratch_avail / sizeof(float)) / ((uint64_t) d.heads * (kHead + 2));
+  if ((uint64_t) ctrl.n_tok * (uint64_t) ctrl.max_ch > cap_chunks) return false;
+  float* ml = scratch;
+  float* po = scratch + cap_chunks * d.heads * 2;
+  if (swa)
+    return fmt == Fmt::F16
+               ? launch_ctrl_t<Fmt::F16, true>(ctrl, d.heads, d.kv_heads, d.window, d.slots, psh, span, d.scaling, ml,
+                                               po, stream)
+               : launch_ctrl_t<Fmt::Q4_1, true>(ctrl, d.heads, d.kv_heads, d.window, d.slots, psh, span, d.scaling, ml,
+                                                po, stream);
+  return fmt == Fmt::F16
+             ? launch_ctrl_t<Fmt::F16, false>(ctrl, d.heads, d.kv_heads, d.window, d.slots, psh, span, d.scaling, ml,
+                                              po, stream)
+             : launch_ctrl_t<Fmt::Q4_1, false>(ctrl, d.heads, d.kv_heads, d.window, d.slots, psh, span, d.scaling, ml,
+                                               po, stream);
 }
 
 }  // namespace attn_mg16

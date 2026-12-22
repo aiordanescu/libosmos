@@ -6,6 +6,7 @@
 
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/mm.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/mem/membrane.h"
@@ -203,6 +204,10 @@ bool q4x_mgpu_create_stages(Q4xForward *f, const Q4xOptions *o, uint32_t kv_toke
     return gpu_fail_alloc(f->ledger, err, "q4x: pinned host memory refused (multi-GPU residual bounce)");
   if (f->n_taps > 0 && !gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_taps, (uint64_t)f->n_taps * n * D * F))
     return gpu_fail_alloc(f->ledger, err, "q4x: pinned host memory refused (multi-GPU tap bounce)");
+  if (f->n_stages == 2u)
+    for (uint32_t i = 0; i < Q4X_PIPE_MAX_CHUNKS; i++)
+      if (hipEventCreateWithFlags(&f->pipe_ev[i], hipEventDisableTiming) != hipSuccess)
+        return osmos_fail(err, "q4x: GPU %d pipeline event refused", f->device_id);
 
   f->stage_moe_bytes = stage_moe_est(f, f->layer_lo, f->layer_hi);
   f->stages[0] = f;
@@ -243,7 +248,8 @@ bool q4x_mgpu_create_stages(Q4xForward *f, const Q4xOptions *o, uint32_t kv_toke
     s->n_stages = 1u;
     s->stages[0] = s;
     s->stage_moe_bytes = stage_moe_est(s, s->layer_lo, s->layer_hi);
-    if (hipStreamCreateWithFlags(&s->s2, hipStreamNonBlocking) != hipSuccess ||
+    if (hipStreamCreateWithFlags(&s->s0, 0) != hipSuccess ||
+        hipStreamCreateWithFlags(&s->s2, hipStreamNonBlocking) != hipSuccess ||
         hipEventCreateWithFlags(&s->e_in, hipEventDisableTiming) != hipSuccess ||
         hipEventCreateWithFlags(&s->e_out, hipEventDisableTiming) != hipSuccess ||
         hipEventCreateWithFlags(&s->pin_free, hipEventDisableTiming) != hipSuccess ||
@@ -253,6 +259,11 @@ bool q4x_mgpu_create_stages(Q4xForward *f, const Q4xOptions *o, uint32_t kv_toke
         hipEventCreateWithFlags(&s->e_ix, hipEventDisableTiming) != hipSuccess ||
         !(s->wait_ev = gpu_event_create()) || !(s->sub_seq = calloc(Q4X_MAX_RUNS, sizeof *s->sub_seq)))
       return (void)hipSetDevice(f->device_id), osmos_fail(err, "q4x: GPU %d streams/events refused", s->device_id);
+    if (f->n_stages == 2u)
+      for (uint32_t i = 0; i < Q4X_PIPE_MAX_CHUNKS; i++)
+        if (hipEventCreateWithFlags(&s->pipe_ev[i], hipEventDisableTiming) != hipSuccess)
+          return (void)hipSetDevice(f->device_id), osmos_fail(err, "q4x: GPU %d pipeline event refused", s->device_id);
+    s->st = s->s0;
     const bool ok = q4x_upload(s->ledger, s, w->model, w->overlay, NULL, &s->dev, err) &&
                     (!w->overlay || q4x_upload_overlay(s->ledger, s, w->overlay, NULL, &s->ov_dev, err)) &&
                     q4x_buffers(s, err) && q4x_kv_pool_make(s, kv_tokens, err) &&
@@ -349,7 +360,7 @@ void q4x_mgpu_seq_destroy(Q4xSeq *s)
     if (!ss)
       continue;
     (void)hipSetDevice(ss->f->device_id);
-    (void)gpu_stream_drain(NULL);
+    (void)gpu_stream_drain(ss->f->s0);
     if (ss->f->s2)
       (void)gpu_stream_drain(ss->f->s2);
     gpu_bufs_free(&ss->bufs);
@@ -359,7 +370,7 @@ void q4x_mgpu_seq_destroy(Q4xSeq *s)
   (void)hipSetDevice(s->f->device_id);
 }
 
-static bool bounce_stage_taps_d2h(const Q4xForward *root, const Q4xForward *st, uint32_t n)
+static bool bounce_stage_taps_d2h_at(const Q4xForward *root, const Q4xForward *st, uint32_t off_tok, uint32_t n)
 {
   if (!root->n_taps || !st->b.taps)
     return true;
@@ -370,12 +381,17 @@ static bool bounce_stage_taps_d2h(const Q4xForward *root, const Q4xForward *st, 
     const int l = root->tap_layer[k] + off;
     if (l >= st->layer_lo && l < st->layer_hi)
     {
-      if (hipMemcpy2DAsync(root->h_bounce_taps + (uint64_t)k * root->max_tokens * D, D * F,
-                           st->b.taps + (uint64_t)k * D, T * F, D * F, n, hipMemcpyDeviceToHost, NULL) != hipSuccess)
+      if (hipMemcpy2DAsync(root->h_bounce_taps + ((uint64_t)k * root->max_tokens + off_tok) * D, D * F,
+                           st->b.taps + (uint64_t)k * D, T * F, D * F, n, hipMemcpyDeviceToHost, st->s0) != hipSuccess)
         return false;
     }
   }
   return true;
+}
+
+static bool bounce_stage_taps_d2h(const Q4xForward *root, const Q4xForward *st, uint32_t n)
+{
+  return bounce_stage_taps_d2h_at(root, st, 0u, n);
 }
 
 bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, char err[OSMOS_ERR])
@@ -390,9 +406,9 @@ bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, ui
   {
     Q4xForward *prev = f->stages[d - 1u];
     Q4xForward *cur = f->stages[d];
-    ok = hipMemcpyAsync(f->h_bounce_h, prev->b.h, h_bytes, hipMemcpyDeviceToHost, NULL) == hipSuccess &&
+    ok = hipMemcpyAsync(f->h_bounce_h, prev->b.h, h_bytes, hipMemcpyDeviceToHost, prev->s0) == hipSuccess &&
          (d == 1u || bounce_stage_taps_d2h(f, prev, n)) &&
-         gpu_stream_wait(prev->wait_ev, NULL, n <= Q4X_SIDE_STEP);
+         gpu_stream_wait(prev->wait_ev, prev->s0, n <= Q4X_SIDE_STEP);
     if (prev->ex.mem && ok)
       membrane_end(prev->ex.mem);
     if (!ok)
@@ -403,7 +419,7 @@ bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, ui
       break;
     }
     if (pos_rows > 0 &&
-        hipMemcpyAsync(cur->b.mpos, f->b.pin_mpos, pos_rows * MROPE_AXES * 4, hipMemcpyHostToDevice, NULL) !=
+        hipMemcpyAsync(cur->b.mpos, f->b.pin_mpos, pos_rows * MROPE_AXES * 4, hipMemcpyHostToDevice, cur->s0) !=
             hipSuccess)
     {
       ok = false;
@@ -422,7 +438,7 @@ bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, ui
         const uint32_t from = sd->kv_synced;
         const uint32_t cnt = s0->kv.n_pages - from;
         if (hipMemcpyAsync(sd->kv.d_pages + from, s0->kv.h_pages + from, (size_t)cnt * sizeof(int32_t),
-                           hipMemcpyHostToDevice, NULL) != hipSuccess)
+                           hipMemcpyHostToDevice, cur->s0) != hipSuccess)
         {
           ok = false;
           break;
@@ -432,31 +448,49 @@ bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, ui
       const int32_t *mpos = (pos_rows > 0 && r[i].mpos) ? cur->b.mpos + (r[i].mpos - f->b.mpos) : NULL;
       sr[i] = (Q4xRun){sd, r[i].t0, r[i].n, mpos};
     }
-    ok = ok && hipMemcpyAsync(cur->b.h, f->h_bounce_h, h_bytes, hipMemcpyHostToDevice, NULL) == hipSuccess;
+    ok = ok && hipMemcpyAsync(cur->b.h, f->h_bounce_h, h_bytes, hipMemcpyHostToDevice, cur->s0) == hipSuccess;
     cur->step_q8 = f->step_q8;
     cur->reading = f->reading;
     cur->probe = f->probe;
     cur->probe_arg = f->probe_arg;
-    bool pending = false;
-    for (int l = cur->layer_lo; ok && l < cur->layer_hi; l++)
+    bool graphed = false;
+    if (ok)
+      ok = q4x_graph_stage(cur, sr, runs, n, cur->layer_lo, cur->layer_hi, false, false, &graphed, err);
+    if (ok && !graphed)
     {
-      const RecurVisit stock = {.layer = (int16_t)l, .slot = (int16_t)l, .core_step = -1};
-      ok = q4x_layer_run(cur, sr, runs, &stock, n, &pending, err);
-      if (ok)
-        q4x_seen(cur, "l_last", l, cur->b.h, (uint64_t)n * hc * D);
+      bool pending = false;
+      for (int l = cur->layer_lo; ok && l < cur->layer_hi; l++)
+      {
+        const RecurVisit stock = {.layer = (int16_t)l, .slot = (int16_t)l, .core_step = -1};
+        ok = q4x_layer_run(cur, sr, runs, &stock, n, &pending, err);
+        if (ok)
+          q4x_seen(cur, "l_last", l, cur->b.h, (uint64_t)n * hc * D);
+      }
+      if (ok && pending)
+        ok = q4x_inj_wait(cur) && q4x_hc_combine(cur->b.h, cur->b.out, cur->b.inj, n, hc, D, inv, cur->s0);
     }
-    if (ok && pending)
-      ok = q4x_inj_wait(cur) && q4x_hc_combine(cur->b.h, cur->b.out, cur->b.inj, n, hc, D, inv, NULL);
   }
 
   if (ok)
   {
     Q4xForward *last = f->stages[f->n_stages - 1u];
-    ok = hipMemcpyAsync(f->h_bounce_h, last->b.h, h_bytes, hipMemcpyDeviceToHost, NULL) == hipSuccess &&
+    ok = hipMemcpyAsync(f->h_bounce_h, last->b.h, h_bytes, hipMemcpyDeviceToHost, last->s0) == hipSuccess &&
          bounce_stage_taps_d2h(f, last, n) &&
-         gpu_stream_wait(last->wait_ev, NULL, n <= Q4X_SIDE_STEP);
+         gpu_stream_wait(last->wait_ev, last->s0, n <= Q4X_SIDE_STEP);
     if (last->ex.mem && ok)
       membrane_end(last->ex.mem);
+    if (ok)
+      for (uint32_t d = 1; d < f->n_stages; d++)
+      {
+        Q4xForward *st = f->stages[d];
+        if (st && st->b.pin_overflow && *st->b.pin_overflow)
+        {
+          *f->b.pin_overflow |= *st->b.pin_overflow;
+          (void)hipSetDevice(st->device_id);
+          char rerr[OSMOS_ERR] = "";
+          overflow_reset(&st->ovf, rerr);
+        }
+      }
   }
   if (!ok)
   {
@@ -469,7 +503,7 @@ bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, ui
       (void)hipDeviceSynchronize();
       st->inj_side = false;
       st->moe_side = false;
-      st->st = NULL;
+      st->st = st->s0;
       if (st->ex.mem)
         membrane_end(st->ex.mem);
     }
@@ -477,7 +511,7 @@ bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, ui
   (void)hipSetDevice(f->device_id);
   if (ok)
   {
-    ok = hipMemcpyAsync(f->b.h, f->h_bounce_h, h_bytes, hipMemcpyHostToDevice, NULL) == hipSuccess;
+    ok = hipMemcpyAsync(f->b.h, f->h_bounce_h, h_bytes, hipMemcpyHostToDevice, f->s0) == hipSuccess;
     if (ok && f->n_taps > 0 && f->b.taps)
     {
       const uint64_t T = (uint64_t)f->n_taps * D;
@@ -488,7 +522,193 @@ bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, ui
         if (l >= f->layer_hi)
           ok = hipMemcpy2DAsync(f->b.taps + (uint64_t)k * D, T * F,
                                 f->h_bounce_taps + (uint64_t)k * f->max_tokens * D, D * F, D * F, n,
-                                hipMemcpyHostToDevice, NULL) == hipSuccess;
+                                hipMemcpyHostToDevice, f->s0) == hipSuccess;
+      }
+    }
+  }
+  return ok;
+}
+
+static uint32_t slice_chunk_runs(const Q4xRun *r, uint32_t runs, uint32_t k0, uint32_t m, uint32_t stage_d,
+                                 const int32_t *base_mpos, const int32_t *dst_mpos, Q4xSeq *seq_buf, Q4xRun *sr)
+{
+  uint32_t sn = 0;
+  for (uint32_t i = 0; i < runs; i++)
+  {
+    const uint32_t a = r[i].t0 > k0 ? r[i].t0 : k0;
+    const uint32_t e = r[i].t0 + r[i].n < k0 + m ? r[i].t0 + r[i].n : k0 + m;
+    if (a >= e)
+      continue;
+    const uint32_t o = a - r[i].t0;
+    const Q4xSeq *src = stage_d ? r[i].s->stage_seq[stage_d] : r[i].s;
+    seq_buf[sn] = *src;
+    seq_buf[sn].pos = r[i].s->pos + (int32_t)o;
+    seq_buf[sn].cur = (r[i].s->cur + o) % Q4X_SLOTS;
+    seq_buf[sn].back = r[i].s->back;
+    const int32_t *mp =
+        (r[i].mpos && dst_mpos) ? dst_mpos + (r[i].mpos - base_mpos) + (uint64_t)o * MROPE_AXES : NULL;
+    sr[sn] = (Q4xRun){&seq_buf[sn], a - k0, e - a, mp};
+    sn++;
+  }
+  return sn;
+}
+
+static bool pipe_stage0_chunk(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t off_c, uint32_t len_c,
+                              hipEvent_t ev, char err[OSMOS_ERR])
+{
+  const Q4xGeometry *g = &f->w->geo;
+  const uint32_t hc = (uint32_t)g->hc, D = (uint32_t)g->n_embd;
+  const uint64_t hd = (uint64_t)hc * D;
+  const float inv = 1.0f / (float)hc;
+  Q4xSeq sb[Q4X_MAX_RUNS];
+  Q4xRun sr[Q4X_MAX_RUNS];
+  Q4xBuf saved;
+  const uint32_t sn = slice_chunk_runs(r, runs, off_c, len_c, 0u, f->b.mpos, f->b.mpos, sb, sr);
+  q4x_sub_rows_begin(f, off_c, &saved);
+  if (f->b.taps)
+    f->b.taps += (uint64_t)off_c * (uint64_t)f->n_taps * D;
+  bool pending = false;
+  bool ok = true;
+  for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
+  {
+    const RecurVisit stock = {.layer = (int16_t)l, .slot = (int16_t)l, .core_step = -1};
+    ok = q4x_layer_run(f, sr, sn, &stock, len_c, &pending, err);
+  }
+  if (ok && pending)
+    ok = q4x_inj_wait(f) && q4x_hc_combine(f->b.h, f->b.out, f->b.inj, len_c, hc, D, inv, f->s0);
+  if (ok)
+    ok = hipMemcpyAsync(f->h_bounce_h + (uint64_t)off_c * hd, f->b.h, (size_t)len_c * hd * F,
+                        hipMemcpyDeviceToHost, f->s0) == hipSuccess &&
+         hipEventRecord(ev, f->s0) == hipSuccess;
+  q4x_sub_end(f, &saved);
+  return ok;
+}
+
+static bool pipe_stage1_chunk(Q4xForward *f, Q4xForward *st1, const Q4xRun *r, uint32_t runs, uint32_t off_c,
+                              uint32_t len_c, hipEvent_t ev, char err[OSMOS_ERR])
+{
+  const Q4xGeometry *g = &f->w->geo;
+  const uint32_t hc = (uint32_t)g->hc, D = (uint32_t)g->n_embd;
+  const uint64_t hd = (uint64_t)hc * D;
+  const float inv = 1.0f / (float)hc;
+  Q4xSeq sb[Q4X_MAX_RUNS];
+  Q4xRun sr[Q4X_MAX_RUNS];
+  const uint32_t sn = slice_chunk_runs(r, runs, off_c, len_c, 1u, f->b.mpos, st1->b.mpos, sb, sr);
+  bool ok = hipMemcpyAsync(st1->b.h, f->h_bounce_h + (uint64_t)off_c * hd, (size_t)len_c * hd * F,
+                           hipMemcpyHostToDevice, st1->s0) == hipSuccess;
+  bool pending = false;
+  for (int l = st1->layer_lo; ok && l < st1->layer_hi; l++)
+  {
+    const RecurVisit stock = {.layer = (int16_t)l, .slot = (int16_t)l, .core_step = -1};
+    ok = q4x_layer_run(st1, sr, sn, &stock, len_c, &pending, err);
+  }
+  if (ok && pending)
+    ok = q4x_inj_wait(st1) && q4x_hc_combine(st1->b.h, st1->b.out, st1->b.inj, len_c, hc, D, inv, st1->s0);
+  if (ok)
+    ok = hipMemcpyAsync(f->h_bounce_h + (uint64_t)off_c * hd, st1->b.h, (size_t)len_c * hd * F,
+                        hipMemcpyDeviceToHost, st1->s0) == hipSuccess &&
+         bounce_stage_taps_d2h_at(f, st1, off_c, len_c) && hipEventRecord(ev, st1->s0) == hipSuccess;
+  return ok;
+}
+
+/* 2-GPU causal micro-batch pipelined prefill: splits n >= Q4X_PIPE_MIN_TOK into K=2..4 causal chunks so GPU 0 executes
+   chunk c+1 while GPU 1 executes chunk c concurrently. Each chunk owns its disjoint slice [off_c, off_c+len_c) of
+   h_bounce_h (and h_bounce_taps), requiring zero extra pinned RAM and preserving strict 0-ULP split invariance. */
+bool q4x_mgpu_step_piped(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows,
+                         char err[OSMOS_ERR])
+{
+  const Q4xGeometry *g = &f->w->geo;
+  const uint32_t hc = (uint32_t)g->hc, D = (uint32_t)g->n_embd;
+  const uint64_t hd = (uint64_t)hc * D;
+  Q4xForward *st1 = f->stages[1];
+
+  const uint32_t want_k = n >= 1536u ? Q4X_PIPE_MAX_CHUNKS : 2u;
+  uint32_t off[Q4X_PIPE_MAX_CHUNKS], len[Q4X_PIPE_MAX_CHUNKS];
+  uint32_t n_chunks = 0, cur = 0;
+  const uint32_t base = ((n / want_k + MM_TILE - 1u) / MM_TILE) * MM_TILE;
+  const uint32_t step = base ? base : n;
+  while (cur < n && n_chunks < Q4X_PIPE_MAX_CHUNKS)
+  {
+    const uint32_t rem = n - cur;
+    const uint32_t m = (n_chunks + 1u == Q4X_PIPE_MAX_CHUNKS || rem <= step) ? rem : step;
+    off[n_chunks] = cur, len[n_chunks] = m;
+    cur += m, n_chunks++;
+  }
+
+  /* Sync stage 1 KV page tables & vision rotary tables once before pipelined chunks begin */
+  bool ok = hipSetDevice(st1->device_id) == hipSuccess;
+  if (!ok)
+    return (void)hipSetDevice(f->device_id), osmos_fail(err, "q4x: hipSetDevice(%d) failed", st1->device_id);
+  if (pos_rows > 0 &&
+      hipMemcpyAsync(st1->b.mpos, f->b.pin_mpos, pos_rows * MROPE_AXES * 4, hipMemcpyHostToDevice, st1->s0) !=
+          hipSuccess)
+    ok = false;
+  for (uint32_t i = 0; ok && i < runs; i++)
+  {
+    const Q4xSeq *s0 = r[i].s;
+    Q4xSeq *sd = s0->stage_seq[1];
+    sd->pos = s0->pos, sd->cur = s0->cur, sd->back = s0->back;
+    if (s0->kv.n_pages < sd->kv_synced)
+      sd->kv_synced = 0;
+    if (s0->kv.n_pages > 0 && s0->kv.n_pages != sd->kv_synced)
+    {
+      const uint32_t from = sd->kv_synced, cnt = s0->kv.n_pages - from;
+      if (hipMemcpyAsync(sd->kv.d_pages + from, s0->kv.h_pages + from, (size_t)cnt * sizeof(int32_t),
+                         hipMemcpyHostToDevice, st1->s0) != hipSuccess)
+        ok = false;
+      else
+        sd->kv_synced = s0->kv.n_pages;
+    }
+  }
+  st1->step_q8 = f->step_q8, st1->reading = f->reading, st1->probe = f->probe, st1->probe_arg = f->probe_arg;
+
+  /* Prime GPU 0 with chunks 0 and 1 back-to-back so GPU 0 transitions to chunk 1 with zero bubble as GPU 1 starts 0 */
+  if (ok)
+    ok = hipSetDevice(f->device_id) == hipSuccess &&
+         pipe_stage0_chunk(f, r, runs, off[0], len[0], f->pipe_ev[0], err);
+  if (ok && n_chunks > 1u)
+    ok = pipe_stage0_chunk(f, r, runs, off[1], len[1], f->pipe_ev[1], err);
+
+  for (uint32_t c = 0; ok && c < n_chunks; c++)
+  {
+    ok = hipSetDevice(f->device_id) == hipSuccess && gpu_event_wait(f->pipe_ev[c], false) &&
+         hipSetDevice(st1->device_id) == hipSuccess &&
+         pipe_stage1_chunk(f, st1, r, runs, off[c], len[c], st1->pipe_ev[c], err);
+    if (ok && c + 2u < n_chunks)
+      ok = hipSetDevice(f->device_id) == hipSuccess &&
+           pipe_stage0_chunk(f, r, runs, off[c + 2u], len[c + 2u], f->pipe_ev[c + 2u], err);
+  }
+  if (ok)
+    ok = hipSetDevice(st1->device_id) == hipSuccess && gpu_event_wait(st1->pipe_ev[n_chunks - 1u], false);
+  if (ok && st1->b.pin_overflow && *st1->b.pin_overflow)
+  {
+    *f->b.pin_overflow |= *st1->b.pin_overflow;
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(&st1->ovf, rerr);
+  }
+  if (!ok)
+  {
+    (void)hipSetDevice(st1->device_id);
+    (void)hipDeviceSynchronize();
+    st1->inj_side = false, st1->moe_side = false, st1->st = st1->s0;
+    if (st1->ex.mem)
+      membrane_end(st1->ex.mem);
+  }
+  (void)hipSetDevice(f->device_id);
+  if (ok)
+  {
+    ok = hipMemcpyAsync(f->b.h, f->h_bounce_h, (size_t)n * hd * F, hipMemcpyHostToDevice, f->s0) == hipSuccess;
+    if (ok && f->n_taps > 0 && f->b.taps)
+    {
+      const uint64_t T = (uint64_t)f->n_taps * D;
+      const int toff = f->tap_feature == Q4X_DF_FEATURE_HC_MIXED ? 1 : 0;
+      for (uint32_t k = 0; ok && k < f->n_taps; k++)
+      {
+        const int l = f->tap_layer[k] + toff;
+        if (l >= f->layer_hi)
+          ok = hipMemcpy2DAsync(f->b.taps + (uint64_t)k * D, T * F,
+                                f->h_bounce_taps + (uint64_t)k * f->max_tokens * D, D * F, D * F, n,
+                                hipMemcpyHostToDevice, f->s0) == hipSuccess;
       }
     }
   }

@@ -1580,13 +1580,10 @@ __device__ inline void store_kv_head(const float* src128, void* cache, uint64_t 
   store_kv_head_impl<true>(src128, cache, dst_row, kv_heads, kvh, kv_fmt, d);
 }
 
-__global__ __launch_bounds__(kHalf) void mg_qk_rope_kv_kernel(MgKvRunBatch batch, uint32_t heads, uint32_t kv_heads,
-                                                              const float* __restrict__ wq,
-                                                              const float* __restrict__ wk, float eps, bool is_swa,
-                                                              MgInvFreq freq, uint32_t kv_fmt, uint32_t ring_slots,
-                                                              uint32_t page_shift) {
+__device__ __attribute__((always_inline)) inline void mg_qk_rope_kv_body(
+    const MgKvRun& rn, uint32_t heads, uint32_t kv_heads, const float* __restrict__ wq, const float* __restrict__ wk,
+    float eps, bool is_swa, const MgInvFreq& freq, uint32_t kv_fmt, uint32_t ring_slots, uint32_t page_shift) {
   __shared__ float lds[32], buf[kHead];
-  const MgKvRun& rn = batch.r[blockIdx.z];
   const uint32_t t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
   if (t >= rn.n_tok) return;
   const int32_t pos = rn.pos0 + (int32_t) t;
@@ -1628,6 +1625,35 @@ __global__ __launch_bounds__(kHalf) void mg_qk_rope_kv_kernel(MgKvRunBatch batch
   }
 }
 
+__global__ __launch_bounds__(kHalf) void mg_qk_rope_kv_kernel(MgKvRunBatch batch, uint32_t heads, uint32_t kv_heads,
+                                                              const float* __restrict__ wq,
+                                                              const float* __restrict__ wk, float eps, bool is_swa,
+                                                              MgInvFreq freq, uint32_t kv_fmt, uint32_t ring_slots,
+                                                              uint32_t page_shift) {
+  mg_qk_rope_kv_body(batch.r[blockIdx.z], heads, kv_heads, wq, wk, eps, is_swa, freq, kv_fmt, ring_slots, page_shift);
+}
+
+__global__ __launch_bounds__(kHalf) void mg_qk_rope_kv_ctrl_kernel(MgKvCtrl ctrl, uint32_t heads, uint32_t kv_heads,
+                                                                   const float* __restrict__ wq,
+                                                                   const float* __restrict__ wk, float eps, bool is_swa,
+                                                                   MgInvFreq freq, uint32_t kv_fmt, uint32_t ring_slots,
+                                                                   uint32_t page_shift) {
+  const uint32_t r = blockIdx.z;
+  const uint32_t off = ctrl.off[r];
+  MgKvRun rn;
+  rn.q = ctrl.q + (uint64_t) off * heads * kHead;
+  rn.k = ctrl.k + (uint64_t) off * kv_heads * kHead;
+  rn.v = ctrl.v + (uint64_t) off * kv_heads * kHead;
+  rn.k_cache = is_swa ? (void*) (ctrl.swa_k_slab[r] + (uint64_t) ctrl.layer_idx * ctrl.swa_layer_bytes[r])
+                      : ctrl.global_kc;
+  rn.v_cache = is_swa ? (void*) (ctrl.swa_v_slab[r] + (uint64_t) ctrl.layer_idx * ctrl.swa_layer_bytes[r])
+                      : ctrl.global_vc;
+  rn.pages = is_swa ? nullptr : ctrl.pages[r];
+  rn.n_tok = ctrl.len[r];
+  rn.pos0 = ctrl.pos0[r];
+  mg_qk_rope_kv_body(rn, heads, kv_heads, wq, wk, eps, is_swa, freq, kv_fmt, ring_slots, page_shift);
+}
+
 // Single-wave (32-lane, zero-barrier) KV store helper, 0-ULP identical to store_kv_head.
 __device__ inline void store_kv_head_wave(const float* src128, void* cache, uint64_t dst_row, uint32_t kv_heads,
                                           uint32_t kvh, uint32_t kv_fmt, uint32_t lane) {
@@ -1636,13 +1662,10 @@ __device__ inline void store_kv_head_wave(const float* src128, void* cache, uint
 
 // Token-centric QK-RMSNorm + RoPE + KV store (1 CTA of 256 threads / 8 waves per token): computes cosf/sinf ONCE
 // per token in LDS instead of (heads + kv_heads)x, uses 0-barrier wave RMS (0-ULP identical to head_rms_inv64).
-__global__ __launch_bounds__(256) void mg_qk_rope_kv_fast_kernel(MgKvRunBatch batch, uint32_t heads, uint32_t kv_heads,
-                                                                 const float* __restrict__ wq,
-                                                                 const float* __restrict__ wk, float eps, bool is_swa,
-                                                                 MgInvFreq freq, uint32_t kv_fmt, uint32_t ring_slots,
-                                                                 uint32_t page_shift) {
+__device__ __attribute__((always_inline)) inline void mg_qk_rope_kv_fast_body(
+    const MgKvRun& rn, uint32_t heads, uint32_t kv_heads, const float* __restrict__ wq, const float* __restrict__ wk,
+    float eps, bool is_swa, const MgInvFreq& freq, uint32_t kv_fmt, uint32_t ring_slots, uint32_t page_shift) {
   __shared__ float scs[kHalf], ssn[kHalf], swq[kHead], swk[kHead], kbuf[8][kHead];
-  const MgKvRun& rn = batch.r[blockIdx.y];
   const uint32_t t = blockIdx.x, tid = threadIdx.x, wave = tid >> 5, lane = tid & 31u;
   if (t >= rn.n_tok) return;
   const int32_t pos = rn.pos0 + (int32_t) t;
@@ -1717,6 +1740,36 @@ __global__ __launch_bounds__(256) void mg_qk_rope_kv_fast_kernel(MgKvRunBatch ba
   }
 }
 
+__global__ __launch_bounds__(256) void mg_qk_rope_kv_fast_kernel(MgKvRunBatch batch, uint32_t heads, uint32_t kv_heads,
+                                                                 const float* __restrict__ wq,
+                                                                 const float* __restrict__ wk, float eps, bool is_swa,
+                                                                 MgInvFreq freq, uint32_t kv_fmt, uint32_t ring_slots,
+                                                                 uint32_t page_shift) {
+  mg_qk_rope_kv_fast_body(batch.r[blockIdx.y], heads, kv_heads, wq, wk, eps, is_swa, freq, kv_fmt, ring_slots,
+                          page_shift);
+}
+
+__global__ __launch_bounds__(256) void mg_qk_rope_kv_fast_ctrl_kernel(MgKvCtrl ctrl, uint32_t heads, uint32_t kv_heads,
+                                                                      const float* __restrict__ wq,
+                                                                      const float* __restrict__ wk, float eps,
+                                                                      bool is_swa, MgInvFreq freq, uint32_t kv_fmt,
+                                                                      uint32_t ring_slots, uint32_t page_shift) {
+  const uint32_t r = blockIdx.y;
+  const uint32_t off = ctrl.off[r];
+  MgKvRun rn;
+  rn.q = ctrl.q + (uint64_t) off * heads * kHead;
+  rn.k = ctrl.k + (uint64_t) off * kv_heads * kHead;
+  rn.v = ctrl.v + (uint64_t) off * kv_heads * kHead;
+  rn.k_cache = is_swa ? (void*) (ctrl.swa_k_slab[r] + (uint64_t) ctrl.layer_idx * ctrl.swa_layer_bytes[r])
+                      : ctrl.global_kc;
+  rn.v_cache = is_swa ? (void*) (ctrl.swa_v_slab[r] + (uint64_t) ctrl.layer_idx * ctrl.swa_layer_bytes[r])
+                      : ctrl.global_vc;
+  rn.pages = is_swa ? nullptr : ctrl.pages[r];
+  rn.n_tok = ctrl.len[r];
+  rn.pos0 = ctrl.pos0[r];
+  mg_qk_rope_kv_fast_body(rn, heads, kv_heads, wq, wk, eps, is_swa, freq, kv_fmt, ring_slots, page_shift);
+}
+
 __global__ __launch_bounds__(kThreads) void scale_softcap_kernel(float* __restrict__ x, uint64_t n, float scale,
                                                                  float cap) {
   const uint64_t i = (uint64_t) blockIdx.x * kThreads + threadIdx.x;
@@ -1750,14 +1803,16 @@ __device__ inline Fq4A32 fq4_load_a32(const uint8_t* wbase_g, uint32_t g_row, ui
 }
 
 // Two m16n8k32 instructions (n = 0..7 and n = 8..15): exact int32 dot product over 32 elements (0-ULP bit-exact).
+// Uses RZ zero C-operand ("r"(0)) so ptxas emits zero CS2R setup instructions before IMMA.
 __device__ inline osmos_i8 fq4_mma_u8s8_k32(Fq4A32 a, Fq4B32 b) {
-  int d[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[0]), "r"(b.r[1]));
-  asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+r"(d[4]), "+r"(d[5]), "+r"(d[6]), "+r"(d[7])
-      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[2]), "r"(b.r[3]));
+  int d[8];
+  const int z = 0;
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[0]), "r"(b.r[1]), "r"(z));
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+      : "=r"(d[4]), "=r"(d[5]), "=r"(d[6]), "=r"(d[7])
+      : "r"(a.r[0]), "r"(a.r[1]), "r"(a.r[2]), "r"(a.r[3]), "r"(b.r[2]), "r"(b.r[3]), "r"(z));
   return osmos_i8{d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]};
 }
 
@@ -2216,7 +2271,19 @@ __global__ __launch_bounds__(128) void fq4_wmma_cuda_m16(MultiSpec ms, uint32_t 
   if (ok3) y[(uint64_t) dt3 * ys + r0 + g_row] = acc[5], y[(uint64_t) dt3 * ys + r0 + g_row + 8u] = acc[7];
 }
 
-// Double-buffered B-in-LDS native m16n8k32 Tensor Core prefill kernel (0-ULP bit-exact).
+// Load 16 tokens x 32 int8s from sB[cur][gi*2 .. gi*2+1][tb0 .. tb0+15] into m16n8k32 B-fragment via 1 ldmatrix.x4.
+__device__ inline Fq4B32 fq4_load_b32_lds(const int4* sB_lo, const int4* sB_hi, uint32_t lane) {
+  const int4* ptr = ((lane >> 3) & 1u) ? sB_hi : sB_lo;
+  const uint32_t saddr = (uint32_t) __cvta_generic_to_shared(ptr + ((lane >> 4) << 3) + (lane & 7u));
+  Fq4B32 b;
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(b.r[0]), "=r"(b.r[1]), "=r"(b.r[2]), "=r"(b.r[3])
+               : "r"(saddr)
+               : "memory");
+  return b;
+}
+
+// Double-buffered B-in-LDS native m16n8k32 Tensor Core prefill kernel (0-spill, 0-ULP bit-exact).
 template <int RN, int GSTEP, int SWIZ>
 __global__ __launch_bounds__(256) void fq4_wmma_blds_cuda(MultiSpec ms, uint32_t nb, uint32_t n_tok,
                                                           const int8_t* __restrict__ aq, const float* __restrict__ asx,
@@ -2335,12 +2402,7 @@ __global__ __launch_bounds__(256) void fq4_wmma_blds_cuda(MultiSpec ms, uint32_t
 #pragma unroll
         for (int rn = 0; rn < RN; rn++) {
           const uint32_t tb0 = (uint32_t) rn * kTile;
-          const uint32_t tc_lo = tb0 + g_row, tc_hi = tb0 + 8u + g_row;
-          Fq4B32 bf;
-          bf.r[0] = ((const int32_t*) &sh.k.sB[cur][gi * 2u][tc_lo])[q_col];
-          bf.r[1] = ((const int32_t*) &sh.k.sB[cur][gi * 2u + 1u][tc_lo])[q_col];
-          bf.r[2] = ((const int32_t*) &sh.k.sB[cur][gi * 2u][tc_hi])[q_col];
-          bf.r[3] = ((const int32_t*) &sh.k.sB[cur][gi * 2u + 1u][tc_hi])[q_col];
+          const Fq4B32 bf = fq4_load_b32_lds(&sh.k.sB[cur][gi * 2u][tb0], &sh.k.sB[cur][gi * 2u + 1u][tb0], lane);
           const osmos_i8 id = fq4_mma_u8s8_k32(af, bf);
           const float2 sx01 = *(const float2*) &sh.k.sSx[cur][gi][tb0 + 2u * q_col];
           const float2 sx23 = *(const float2*) &sh.k.sSx[cur][gi][tb0 + 8u + 2u * q_col];
@@ -2448,7 +2510,7 @@ __global__ __launch_bounds__(256) void fq4_wmma_blds_cuda(MultiSpec ms, uint32_t
   }
 }
 
-// 1-pass Split-Wave Gate+Up+SwiGLU with native m16n8k32 Tensor Cores (supports RN=1 for M=2..16 verify, RN=2/4 prefill).
+// 1-pass Split-Wave Gate+Up+SwiGLU with native m16n8k32 Tensor Cores (0-spill, RN=1 verify, RN=2/4 prefill).
 template <int RN, int GSTEP, int SWIZ>
 __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split_cuda(
     const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, uint32_t in_nb, uint32_t out_nb, uint32_t n_tok,
@@ -2566,12 +2628,7 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split_cuda(
 #pragma unroll
       for (int rn = 0; rn < RN; rn++) {
         const uint32_t tb0 = (uint32_t) rn * kTile;
-        const uint32_t tc_lo = tb0 + g_row, tc_hi = tb0 + 8u + g_row;
-        Fq4B32 bf;
-        bf.r[0] = ((const int32_t*) &sh.k.sB[cur][gi * 2u][tc_lo])[q_col];
-        bf.r[1] = ((const int32_t*) &sh.k.sB[cur][gi * 2u + 1u][tc_lo])[q_col];
-        bf.r[2] = ((const int32_t*) &sh.k.sB[cur][gi * 2u][tc_hi])[q_col];
-        bf.r[3] = ((const int32_t*) &sh.k.sB[cur][gi * 2u + 1u][tc_hi])[q_col];
+        const Fq4B32 bf = fq4_load_b32_lds(&sh.k.sB[cur][gi * 2u][tb0], &sh.k.sB[cur][gi * 2u + 1u][tb0], lane);
         const osmos_i8 id = fq4_mma_u8s8_k32(af, bf);
         const float2 sx01 = *(const float2*) &sh.k.sSx[cur][gi][tb0 + 2u * q_col];
         const float2 sx23 = *(const float2*) &sh.k.sSx[cur][gi][tb0 + 8u + 2u * q_col];
@@ -2731,6 +2788,12 @@ static bool dispatch_fq4(const MultiSpec& ms, uint32_t total_tiles, uint32_t nb,
     if (nt_blks > launches::kMaxGridY) return false;
     const dim3 g(gx8, nt_blks);
     fq4_wmma_blds_cuda<2, 4, 8><<<g, 256, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
+    return ok();
+  }
+  const uint32_t nt128 = (n + 127u) / 128u;
+  if (n > 256u && gx8 * nt128 >= fq4_sm_count() * 2u) {
+    if (nt128 > launches::kMaxGridY) return false;
+    fq4_wmma_blds_cuda<8, 2, 16><<<dim3(gx8, nt128), 256, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
     return ok();
   }
   if (nt64 > launches::kMaxGridY) return false;
@@ -2902,7 +2965,7 @@ extern "C" bool fq4_gate_up_swiglu(const void* wg, const void* wu, uint32_t rows
     } else if (n <= 32u) {
       const uint32_t nt_blks = (n + 31u) / 32u;
       if (nt_blks > launches::kMaxGridY) return false;
-      fq4_gate_up_swiglu_split_cuda<2, 2, 16><<<dim3(ob * 4u, nt_blks), 256, 0, st(stream)>>>(
+      fq4_gate_up_swiglu_split_cuda<2, 4, 16><<<dim3(ob * 4u, nt_blks), 256, 0, st(stream)>>>(
           (const uint8_t*) wg, (const uint8_t*) wu, cols / kGroup, ob, n, in_act->q, in_act->sx, in_act->xsum,
           out_act->q, out_act->sx, out_act->part);
     } else {
@@ -3004,6 +3067,36 @@ extern "C" bool mg_qk_rope_kv_runs(const MgKvRun* runs, uint32_t n_runs, uint32_
     if (!ok()) return false;
   }
   return true;
+}
+
+extern "C" bool mg_qk_rope_kv_ctrl(const MgKvCtrl* ctrl, uint32_t heads, uint32_t kv_heads, uint32_t head_dim,
+                                   const float* wq, const float* wk, float eps, bool is_swa, float rope_base,
+                                   uint32_t kv_fmt, uint32_t ring_slots, uint32_t page_size, void* stream) {
+  if (!ctrl || !ctrl->n_runs || !ctrl->max_tok || !ctrl->q || !ctrl->k || !ctrl->v || !ctrl->pos0 || !ctrl->off ||
+      !ctrl->len || !heads || !kv_heads || head_dim != kHead || !wq || !wk || !std::isfinite(eps) || eps < 0.0f)
+    return false;
+  if (kv_fmt != ATTN_ROWS_F16 && kv_fmt != ATTN_ROWS_Q8_0 && kv_fmt != ATTN_ROWS_Q4_1) return false;
+  if (is_swa) {
+    if (!ring_slots || !std::isfinite(rope_base) || !(rope_base > 1.0f) || !ctrl->swa_k_slab || !ctrl->swa_v_slab ||
+        !ctrl->swa_layer_bytes)
+      return false;
+  } else if (!ctrl->global_kc || !ctrl->global_vc || (page_size && !ctrl->pages)) {
+    return false;
+  }
+  uint32_t page_shift = 0;
+  if (!is_swa && page_size) {
+    if ((page_size & (page_size - 1u)) != 0u) return false;
+    while ((1u << page_shift) < page_size) page_shift++;
+  }
+  const MgInvFreq freq = is_swa ? mg_inv_freq(rope_base) : MgInvFreq{};
+  if (ctrl->max_tok >= 8u) {
+    mg_qk_rope_kv_fast_ctrl_kernel<<<dim3(ctrl->max_tok, ctrl->n_runs), 256, 0, st(stream)>>>(
+        *ctrl, heads, kv_heads, wq, wk, eps, is_swa, freq, kv_fmt, ring_slots, page_shift);
+  } else {
+    mg_qk_rope_kv_ctrl_kernel<<<dim3(ctrl->max_tok, heads + kv_heads, ctrl->n_runs), kHalf, 0, st(stream)>>>(
+        *ctrl, heads, kv_heads, wq, wk, eps, is_swa, freq, kv_fmt, ring_slots, page_shift);
+  }
+  return ok();
 }
 
 extern "C" bool mg_scale_softcap(float* x, uint64_t n, float scale, float cap, void* stream) {
