@@ -202,9 +202,17 @@ __device__ inline void fa_body(const float* q_tok, const uint8_t* kc, const uint
     for (int it = 0; it < kItems<HD>; it++) {
       uint32_t r, d;
       item_k<HD>(it, &r, &d);
-      const float sk = (float) ksc[it];
+      if constexpr (osmos_cuda) {
+        const uint32_t dk = osmos_f16_splat(__builtin_bit_cast(uint16_t, ksc[it]));
+        uint32_t w0, w1, w2, w3;
+        osmos_q8_dequant4_u32((uint32_t) kq[it], dk, w0, w1);
+        osmos_q8_dequant4_u32((uint32_t) (kq[it] >> 32), dk, w2, w3);
+        *(uint4*) (kv.ks + r * kRowLds + d) = make_uint4(w0, w1, w2, w3);
+      } else {
+        const float sk = (float) ksc[it];
 #pragma unroll
-      for (int j = 0; j < kLoad; j++) kv.ks[r * kRowLds + d + j] = (_Float16) (sk * (float) (int8_t) (kq[it] >> (8 * j)));
+        for (int j = 0; j < kLoad; j++) kv.ks[r * kRowLds + d + j] = (_Float16) (sk * (float) (int8_t) (kq[it] >> (8 * j)));
+      }
     }
     if (kb + kTile < k1) fill_rows(cur ^ 1, kb + kTile);
     __syncthreads();  // kv.ks and next row_s ready
@@ -212,7 +220,7 @@ __device__ inline void fa_body(const float* q_tok, const uint8_t* kc, const uint
     if (wave == 0) {
       f8 sacc = {};
       for (int g = 0; g < kHead / kTile; g++)
-        sacc = osmos_mma(osmos_load_a(qs + g * kTile, kRowLds), osmos_load_b_s(kv.ks + g * kTile, kRowLds), sacc);
+        sacc = osmos_mma(osmos_load_a_lds(qs + g * kTile, kRowLds), osmos_load_b_s_lds(kv.ks + g * kTile, kRowLds), sacc);
       float sv[8];
 #pragma unroll
       for (int j = 0; j < 8; j++) {
@@ -244,13 +252,26 @@ __device__ inline void fa_body(const float* q_tok, const uint8_t* kc, const uint
     for (int it = 0; it < kItems<HD>; it++) {
       uint32_t r, d;
       item_v(it, &r, &d);
-      const float sv = (float) vsc[it];
+      if constexpr (osmos_cuda) {
+        const uint32_t dv = osmos_f16_splat(__builtin_bit_cast(uint16_t, vsc[it]));
+        uint32_t w0, w1, w2, w3;
+        osmos_q8_dequant4_u32((uint32_t) vq[it], dv, w0, w1);
+        osmos_q8_dequant4_u32((uint32_t) (vq[it] >> 32), dv, w2, w3);
+        const uint32_t ws[4] = {w0, w1, w2, w3};
 #pragma unroll
-      for (int j = 0; j < kLoad; j++) kv.vt[(d + j) * kKeyLds + r] = (_Float16) (sv * (float) (int8_t) (vq[it] >> (8 * j)));
+        for (int p = 0; p < 4; p++) {
+          kv.vt[(d + 2 * p) * kKeyLds + r] = __builtin_bit_cast(_Float16, (uint16_t) ws[p]);
+          kv.vt[(d + 2 * p + 1) * kKeyLds + r] = __builtin_bit_cast(_Float16, (uint16_t) (ws[p] >> 16));
+        }
+      } else {
+        const float sv = (float) vsc[it];
+#pragma unroll
+        for (int j = 0; j < kLoad; j++) kv.vt[(d + j) * kKeyLds + r] = (_Float16) (sv * (float) (int8_t) (vq[it] >> (8 * j)));
+      }
     }
     __syncthreads();  // kv.vt ready
     if (kb + kTile < k1) fetch_k(cur ^ 1);
-    const osmos_fa pa = osmos_load_a(ps, kKeyLds);
+    const osmos_fa pa = osmos_load_a_lds(ps, kKeyLds);
     float al[osmos_slots];
 #pragma unroll
     for (int r = 0; r < osmos_slots; r++) al[r] = alpha_s[osmos_slot_row(r)];
@@ -259,7 +280,7 @@ __device__ inline void fa_body(const float* q_tok, const uint8_t* kc, const uint
 #pragma unroll
       for (int j = 0; j < 8; j++) o[nt][j] *= al[osmos_slot(j)];
       const uint32_t col0 = (wave * (kHead / kTile / kWaves) + nt) * kTile;
-      o[nt] = osmos_mma(pa, osmos_load_b_s(kv.vt + col0 * kKeyLds, kKeyLds), o[nt]);
+      o[nt] = osmos_mma(pa, osmos_load_b_s_lds(kv.vt + col0 * kKeyLds, kKeyLds), o[nt]);
     }
     cur ^= 1;
   }
@@ -291,33 +312,36 @@ __global__ __launch_bounds__(kWaves * 32) void fa_kernel(const float* q, const u
 }
 
 // a chunk whole for every token of a group (dense keys: no picks) - tt consecutive tokens' rows (t G + r: up to
-// kWholeRows), the chunk's K and V read once by all 8 waves (2 items/thread at HD=256, zero register spills); only
-// half 0 of each tile computes Q K^T + softmax into shared ps & alpha_s, both halves accumulate P V. 0-ULP identical
-// to fa_kernel.
-constexpr int kWholeTiles = 4, kWholeWaves = 2 * kWholeTiles, kWholeRows = kWholeTiles * kTile;
+// kWholeRows), the chunk's K and V read once by all 4 waves (128 threads/CTA -> 2 CTAs/SM within 48 KB static SMEM &
+// 256 regs/thread budget; every wave owns 1 independent 16-row tile so 100% of warps run QK^T, softmax, and PV with
+// ldmatrix.x4 + packed osmos_q8_dequant4_u32; 0-ULP identical to fa_kernel).
+constexpr int kWholeTiles = 4, kWholeWaves = kWholeTiles, kWholeRows = kWholeTiles * kTile;
+constexpr int kWholePLds = kTile;  // 16 halfs = 32B aligned for ldmatrix; keeps HD=256 static SMEM <= 48 KB (2 CTAs/SM)
 template <int HD> constexpr int kWholeItems = kTile * HD / kLoad / (kWholeWaves * 32);
 static_assert(kWholeItems<Q4X_HEAD_DIM> * kWholeWaves * 32 * kLoad == kTile * Q4X_HEAD_DIM &&
                   kWholeItems<Q4X_QK_HEAD_NARROW> * kWholeWaves * 32 * kLoad == kTile * Q4X_QK_HEAD_NARROW,
-              "whole block's values the 8 waves' whole items");
+              "whole block's values the 4 waves' whole items");
 #ifndef WHOLE_CHUNKS
 #define WHOLE_CHUNKS 4
 #endif
 constexpr uint32_t kWholeChunks = WHOLE_CHUNKS;
 #if defined(__CUDACC__)
 template <int HD>
-__global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float* q, const uint8_t* kc,
-                                                                    const uint8_t* vc, uint32_t n_tok, uint32_t heads,
-                                                                    uint32_t kv_heads, uint32_t pos0, uint32_t tt,
-                                                                    const int32_t* pages, uint32_t page_shift,
-                                                                    float scale, float* ml, float* po) {
-  constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kHalfCols = HD / kTile / 2;  // a wave's O tiles
-  extern __shared__ _Float16 qs[];
-  __shared__ __attribute__((aligned(32))) _Float16 ks[kTile * kRowLds], vt[kHead * kKeyLds];
-  __shared__ __attribute__((aligned(32))) _Float16 ps[kWholeTiles][kTile * kKeyLds];
-  __shared__ float alpha_s[kWholeTiles][kTile];
+__global__ __launch_bounds__(kWholeWaves * 32, 2) void fa_whole_kernel(const float* q, const uint8_t* kc,
+                                                                       const uint8_t* vc, uint32_t n_tok,
+                                                                       uint32_t heads, uint32_t kv_heads,
+                                                                       uint32_t pos0, uint32_t tt,
+                                                                       const int32_t* pages, uint32_t page_shift,
+                                                                       float scale, float* ml, float* po) {
+  constexpr int kRowLds = attn_q4x::kRowLds<HD>, kHead = HD, kCols = HD / kTile;
+  __shared__ __attribute__((aligned(32))) _Float16 qs[kWholeRows * kRowLds];
+  __shared__ __attribute__((aligned(32))) union {
+    _Float16 ks[kTile * kRowLds];
+    _Float16 vt[kHead * kKeyLds];
+  } kv;
+  __shared__ __attribute__((aligned(32))) _Float16 ps[kWholeTiles][kTile * kWholePLds];
   const uint32_t G = heads / kv_heads, t0 = blockIdx.x * tt, kvh = blockIdx.y, c0 = blockIdx.z * kWholeChunks;
-  const uint32_t wave = (uint32_t) osmos_readfirstlane((int) (threadIdx.x >> 5));
-  const uint32_t rt = wave >> 1, half = wave & 1u;
+  const uint32_t rt = threadIdx.x >> 5;
   const uint32_t nt = n_tok - t0 < tt ? n_tok - t0 : tt, whole = whole_chunks(pos0, t0, tt);
   if (c0 >= whole) return;  // not whole for the group: its tokens' own (fa_kernel)
   const uint32_t c1 = c0 + kWholeChunks < whole ? c0 + kWholeChunks : whole;
@@ -329,92 +353,109 @@ __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float*
     qs[r * kRowLds + d] = (_Float16) (tl < nt ? q[((uint64_t) (t0 + tl) * heads + kvh * G + r % G) * kHead + d] : 0.0f);
   }
   const _Float16* qw = qs + rt * kTile * kRowLds;
-  uint64_t kq[kWholeItems<HD>], vq[kWholeItems<HD>];
-  _Float16 ksc[kWholeItems<HD>], vsc[kWholeItems<HD>];
-  auto fetch_kv = [&](uint32_t kb) {
-    const bool one_page = !pages || page_shift >= 4;
-    uint64_t base = 0;
-    if (one_page) {
-      uint64_t phys = kb;
-      if (pages) {
-        const uint32_t pg = (uint32_t) osmos_readfirstlane((int) (kb >> page_shift));
-        const uint32_t pp = (uint32_t) osmos_readfirstlane(pages[pg]);
-        phys = ((uint64_t) pp << page_shift) + (kb & ((1u << page_shift) - 1u));
-      }
-      base = phys * row + kvh_off;
+  uint64_t raw_q[kWholeItems<HD>];
+  _Float16 raw_sc[kWholeItems<HD>];
+  const bool one_page = !pages || page_shift >= 4;
+  auto page_base = [&](uint32_t kb) -> uint64_t {
+    if (!one_page) return 0ull;
+    uint64_t phys = kb;
+    if (pages) {
+      const uint32_t pp = (uint32_t) pages[kb >> page_shift];
+      phys = ((uint64_t) pp << page_shift) + (kb & ((1u << page_shift) - 1u));
     }
+    return phys * row + kvh_off;
+  };
+  auto fetch_k = [&](uint32_t kb) {
+    const uint64_t base = page_base(kb);
 #pragma unroll
     for (int it = 0; it < kWholeItems<HD>; it++) {
       uint32_t r, d;
       item_k<HD, kWholeWaves>(it, &r, &d);
       const uint64_t kro = one_page ? base + (uint64_t) r * row : keys.row_of(kb + r) * row + kvh_off;
-      raw_at(kc, kro, d, &kq[it], &ksc[it]);
-      item_v<kWholeWaves>(it, &r, &d);
-      const uint64_t vro = one_page ? base + (uint64_t) r * row : keys.row_of(kb + r) * row + kvh_off;
-      raw_at(vc, vro, d, &vq[it], &vsc[it]);
+      raw_at(kc, kro, d, &raw_q[it], &raw_sc[it]);
     }
   };
-  fetch_kv(c0 * kChunk);
+  auto fetch_v = [&](uint32_t kb) {
+    const uint64_t base = page_base(kb);
+#pragma unroll
+    for (int it = 0; it < kWholeItems<HD>; it++) {
+      uint32_t r, d;
+      item_v<kWholeWaves>(it, &r, &d);
+      const uint64_t vro = one_page ? base + (uint64_t) r * row : keys.row_of(kb + r) * row + kvh_off;
+      raw_at(vc, vro, d, &raw_q[it], &raw_sc[it]);
+    }
+  };
+  fetch_k(c0 * kChunk);
   for (uint32_t chunk = c0; chunk < c1; chunk++) {
     const uint32_t k0 = chunk * kChunk, k1 = k0 + kChunk;
     float m[osmos_slots], l[osmos_slots];
-    if (half == 0)
-      for (int r = 0; r < osmos_slots; r++) m[r] = -INFINITY, l[r] = 0.0f;
-    f8 o[kHalfCols] = {};
+#pragma unroll
+    for (int r = 0; r < osmos_slots; r++) m[r] = -INFINITY, l[r] = 0.0f;
+    f8 o[kCols] = {};
     for (uint32_t kb = k0; kb < k1; kb += kTile) {
-      __syncthreads();
+      __syncthreads();  // previous P V done reading kv.vt (and qs ready on first iter)
 #pragma unroll
       for (int it = 0; it < kWholeItems<HD>; it++) {
         uint32_t r, d;
         item_k<HD, kWholeWaves>(it, &r, &d);
-        const float sk = (float) ksc[it];
-#pragma unroll
-        for (int j = 0; j < kLoad; j++) ks[r * kRowLds + d + j] = (_Float16) (sk * (float) (int8_t) (kq[it] >> (8 * j)));
-        item_v<kWholeWaves>(it, &r, &d);
-        const float sv = (float) vsc[it];
-#pragma unroll
-        for (int j = 0; j < kLoad; j++) vt[(d + j) * kKeyLds + r] = (_Float16) (sv * (float) (int8_t) (vq[it] >> (8 * j)));
+        const uint32_t dk = osmos_f16_splat(__builtin_bit_cast(uint16_t, raw_sc[it]));
+        uint32_t w0, w1, w2, w3;
+        osmos_q8_dequant4_u32((uint32_t) raw_q[it], dk, w0, w1);
+        osmos_q8_dequant4_u32((uint32_t) (raw_q[it] >> 32), dk, w2, w3);
+        *(uint4*) (kv.ks + r * kRowLds + d) = make_uint4(w0, w1, w2, w3);
       }
-      __syncthreads();
-      if (kb + kTile < k1) fetch_kv(kb + kTile);
-      else if (chunk + 1 < c1) fetch_kv(k1);
-      if (half == 0) {
-        f8 sacc = {};
-        for (int g = 0; g < kHead / kTile; g++)
-          sacc = osmos_mma(osmos_load_a(qw + g * kTile, kRowLds), osmos_load_b_s(ks + g * kTile, kRowLds), sacc);
-        float sv[8];
+      __syncthreads();  // kv.ks ready
+      fetch_v(kb);      // overlap V global fetch with QK^T WMMAs
+      f8 sacc = {};
 #pragma unroll
-        for (int j = 0; j < 8; j++) sv[j] = sacc[j] * scale;  // every key the rows' (fa_kernel's mask all true)
+      for (int g = 0; g < kCols; g++)
+        sacc = osmos_mma(osmos_load_a_lds(qw + g * kTile, kRowLds), osmos_load_b_s_lds(kv.ks + g * kTile, kRowLds), sacc);
+      float sv[8], al[osmos_slots];
 #pragma unroll
-        for (int r = 0; r < osmos_slots; r++) {
-          float mx = -INFINITY;
+      for (int j = 0; j < 8; j++) sv[j] = sacc[j] * scale;  // every key the rows' (fa_kernel's mask all true)
 #pragma unroll
-          for (int j = 0; j < 8; j++)
-            if (osmos_slot(j) == r) mx = fmaxf(mx, sv[j]);
-          const float mn = fmaxf(m[r], osmos_row_max(mx));
-          float sum = 0.0f;
+      for (int r = 0; r < osmos_slots; r++) {
+        float mx = -INFINITY;
 #pragma unroll
-          for (int j = 0; j < 8; j++)
-            if (osmos_slot(j) == r) {
-              const float pv = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
-              sum += pv;
-              ps[rt][osmos_acc_row(j) * kKeyLds + osmos_acc_col(j)] = (_Float16) pv;
-            }
-          const float al = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
-          if (osmos_acc_col(0) == 0) alpha_s[rt][osmos_slot_row(r)] = al;
-          l[r] = l[r] * al + osmos_row_sum(sum), m[r] = mn;
+        for (int j = 0; j < 8; j++)
+          if (osmos_slot(j) == r) mx = fmaxf(mx, sv[j]);
+        const float mn = fmaxf(m[r], osmos_row_max(mx));
+        float sum = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; j++)
+          if (osmos_slot(j) == r) {
+            const float pv = mn == -INFINITY ? 0.0f : expf(sv[j] - mn);
+            sum += pv;
+            ps[rt][osmos_acc_row(j) * kWholePLds + osmos_acc_col(j)] = (_Float16) pv;
+          }
+        al[r] = mn == -INFINITY ? 1.0f : expf(m[r] - mn);
+        l[r] = l[r] * al[r] + osmos_row_sum(sum), m[r] = mn;
+      }
+      __syncthreads();  // all warps done reading kv.ks; ps[rt] ready
+#pragma unroll
+      for (int it = 0; it < kWholeItems<HD>; it++) {
+        uint32_t r, d;
+        item_v<kWholeWaves>(it, &r, &d);
+        const uint32_t dv = osmos_f16_splat(__builtin_bit_cast(uint16_t, raw_sc[it]));
+        uint32_t w0, w1, w2, w3;
+        osmos_q8_dequant4_u32((uint32_t) raw_q[it], dv, w0, w1);
+        osmos_q8_dequant4_u32((uint32_t) (raw_q[it] >> 32), dv, w2, w3);
+        const uint32_t ws[4] = {w0, w1, w2, w3};
+#pragma unroll
+        for (int p = 0; p < 4; p++) {
+          kv.vt[(d + 2 * p) * kKeyLds + r] = __builtin_bit_cast(_Float16, (uint16_t) ws[p]);
+          kv.vt[(d + 2 * p + 1) * kKeyLds + r] = __builtin_bit_cast(_Float16, (uint16_t) (ws[p] >> 16));
         }
       }
-      __syncthreads();
-      const osmos_fa pa = osmos_load_a(ps[rt], kKeyLds);
-      float al[osmos_slots];
+      __syncthreads();  // kv.vt ready
+      if (kb + kTile < k1) fetch_k(kb + kTile);
+      else if (chunk + 1 < c1) fetch_k(k1);
+      const osmos_fa pa = osmos_load_a_lds(ps[rt], kWholePLds);
 #pragma unroll
-      for (int r = 0; r < osmos_slots; r++) al[r] = alpha_s[rt][osmos_slot_row(r)];
-#pragma unroll
-      for (int c = 0; c < kHalfCols; c++) {
+      for (int c = 0; c < kCols; c++) {
 #pragma unroll
         for (int j = 0; j < 8; j++) o[c][j] *= al[osmos_slot(j)];
-        o[c] = osmos_mma(pa, osmos_load_b_s(vt + (half * kHalfCols + c) * kTile * kKeyLds, kKeyLds), o[c]);
+        o[c] = osmos_mma(pa, osmos_load_b_s_lds(kv.vt + c * kTile * kKeyLds, kKeyLds), o[c]);
       }
     }
     const uint64_t base = ((uint64_t) chunk * kv_heads + kvh) * n_tok * G;
@@ -422,11 +463,11 @@ __global__ __launch_bounds__(kWholeWaves * 32) void fa_whole_kernel(const float*
     for (int j = 0; j < 8; j++) {
       const uint32_t r = rt * kTile + osmos_acc_row(j), R = t0 * G + r;
       if (r >= nt * G) continue;
-      if (half == 0 && osmos_acc_col(j) == 0)
+      if (osmos_acc_col(j) == 0)
         ml[(base + R) * 2] = m[osmos_slot(j)], ml[(base + R) * 2 + 1] = l[osmos_slot(j)];
 #pragma unroll
-      for (int c = 0; c < kHalfCols; c++)
-        po[(base + R) * kHead + (half * kHalfCols + c) * kTile + osmos_acc_col(j)] = o[c][j];
+      for (int c = 0; c < kCols; c++)
+        po[(base + R) * kHead + c * kTile + osmos_acc_col(j)] = o[c][j];
     }
   }
 }
@@ -2529,7 +2570,8 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
   const uint64_t picked = (uint64_t) pk.ratio * pk.blocks + pk.ratio - 1;
   const uint64_t longest = pick && picked < dense ? picked : dense;
   const uint32_t most = (uint32_t) ((longest - 1) / kChunk + 1), fit = kPieceChunks / most;
-  const uint32_t piece = fit < 1 ? 1 : fit < (uint32_t) kStepTokens ? fit : (uint32_t) kStepTokens;
+  constexpr uint32_t kMaxPiece = osmos_cuda ? 512u : (uint32_t) kStepTokens;
+  const uint32_t piece = fit < 1 ? 1 : fit < kMaxPiece ? fit : kMaxPiece;
   for (uint32_t t0 = 0; t0 < n_tok; t0 += piece) {  // a piece of the step at a time: the scratch's tokens
     const uint32_t n = n_tok - t0 < piece ? n_tok - t0 : piece;
     const uint32_t rows = n * (heads / kv_heads), p0 = pos0 + t0;
@@ -2547,14 +2589,10 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
 #if defined(__CUDACC__)
     const uint32_t tt = pick || sh.window ? 0 : kWholeRows / (heads / kv_heads);
     if (tt && (p0 + n) / kChunk) {  // some group's first token past a whole chunk (fa_kernel skips them all the same)
-      constexpr size_t qs_bytes = (size_t) kWholeRows * attn_q4x::kRowLds<HD> * sizeof(_Float16);
-      if (qs_bytes + (size_t) (kTile * attn_q4x::kRowLds<HD> + HD * kKeyLds + kWholeTiles * kTile * kKeyLds) * 2u >
-          48u * 1024u)
-        cudaFuncSetAttribute(fa_whole_kernel<HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) qs_bytes);
       fa_whole_kernel<HD><<<dim3((n + tt - 1) / tt, kv_heads, ((p0 + n) / kChunk + kWholeChunks - 1) / kWholeChunks),
-                            kWholeWaves * 32, qs_bytes, st(stream)>>>(q + at, (const uint8_t*) kc, (const uint8_t*) vc,
-                                                                      n, heads, kv_heads, p0, tt, pages, page_shift,
-                                                                      scale, ml, po);
+                            kWholeWaves * 32, 0, st(stream)>>>(q + at, (const uint8_t*) kc, (const uint8_t*) vc, n,
+                                                               heads, kv_heads, p0, tt, pages, page_shift, scale, ml,
+                                                               po);
       if (!ok()) return false;
     }
 #else
@@ -2765,6 +2803,125 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
     }
   }
   return flush();
+}
+
+// Device-control-table dispatch for CUDA Graph capture/replay (HD == Q4X_HEAD_DIM, 0-ULP identical to run_many).
+template <int HD>
+__global__ __launch_bounds__(kWaves * 32) void fa_q4x_ctrl_kernel(AttnQ4xCtrl ctrl, uint32_t heads, uint32_t kv_heads,
+                                                                  uint32_t ratio, uint32_t window, uint32_t slots,
+                                                                  uint32_t page_shift, float scale, float* ml,
+                                                                  float* po) {
+  const uint32_t t = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z;
+  const uint32_t r = ctrl.run_of[t];
+  const uint32_t pos = (uint32_t) ctrl.pos0[r] + ctrl.tok_in[t];
+  const Q4xPick pk = {ctrl.sel ? ctrl.sel + (uint64_t) t * ctrl.blocks : nullptr,
+                      ctrl.npick ? ctrl.npick + t : nullptr, ratio, ctrl.blocks};
+  const Keys keys = keys_of(pk, 0, pos, window, slots, ctrl.pages[r], page_shift);
+  if (chunk * kChunk >= keys.len) return;
+  fa_body<HD>(ctrl.q + (uint64_t) t * heads * HD, (const uint8_t*) ctrl.kc, (const uint8_t*) ctrl.vc, ctrl.n_tok,
+              heads, kv_heads, keys, t, kvh, chunk, scale, ml, po);
+}
+
+template <int HD>
+__global__ __launch_bounds__(HD) void fa_merge_q4x_ctrl_kernel(AttnQ4xCtrl ctrl, const float* ml, const float* po,
+                                                               uint32_t heads, uint32_t kv_heads, uint32_t ratio,
+                                                               uint32_t window, uint32_t gate_span) {
+  constexpr int kHead = HD;
+  const uint32_t t = blockIdx.x / heads, h = blockIdx.x % heads, d = threadIdx.x, G = heads / kv_heads;
+  const uint32_t rows = ctrl.n_tok * G, R = t * G + h % G, kvh = h / G;
+  const uint32_t r = ctrl.run_of[t];
+  const uint32_t pos = (uint32_t) ctrl.pos0[r] + ctrl.tok_in[t];
+  const Q4xPick pk = {ctrl.sel ? ctrl.sel + (uint64_t) t * ctrl.blocks : nullptr,
+                      ctrl.npick ? ctrl.npick + t : nullptr, ratio, ctrl.blocks};
+  const uint32_t klen = keys_of(pk, 0, pos, window).len;
+  const uint64_t gs = (uint64_t) heads * kHead / gate_span;
+  const uint64_t hi = (uint64_t) h * kHead + d;
+  const float val = klen ? fa_merge_val<HD>(ml, po, ctrl.gate + (uint64_t) t * gs, rows, kv_heads, kvh, R,
+                                            (klen - 1) / kChunk, hi, gate_span, d)
+                         : 0.0f;
+  if (ctrl.out) ctrl.out[(uint64_t) t * heads * kHead + hi] = val;
+  if (ctrl.x16) {
+    const Q4xX16 side = {ctrl.x16, ctrl.overflow, heads * kHead, t};
+    x16_side(side, hi, val);
+  }
+}
+
+#if !defined(__CUDACC__)
+template <int G_MAX>
+__global__ __launch_bounds__(kD4Waves * 32) void fa256_d4_ctrl_kernel(AttnQ4xCtrl ctrl, uint32_t heads,
+                                                                      uint32_t kv_heads, uint32_t ratio,
+                                                                      uint32_t window, uint32_t slots,
+                                                                      uint32_t page_shift, float scale, float* ml,
+                                                                      float* po) {
+  const uint32_t t = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z;
+  const uint32_t r = ctrl.run_of[t];
+  const uint32_t pos = (uint32_t) ctrl.pos0[r] + ctrl.tok_in[t];
+  const Q4xPick pk = {ctrl.sel ? ctrl.sel + (uint64_t) t * ctrl.blocks : nullptr,
+                      ctrl.npick ? ctrl.npick + t : nullptr, ratio, ctrl.blocks};
+  const Keys keys = keys_of(pk, 0, pos, window, slots, ctrl.pages[r], page_shift);
+  if (chunk * kChunk >= keys.len) return;
+  fa256_d4_body<G_MAX, false>(ctrl.q + (uint64_t) t * heads * Q4X_HEAD_DIM, (const uint8_t*) ctrl.kc,
+                              (const uint8_t*) ctrl.vc, ctrl.n_tok, heads, kv_heads, keys, t, kvh, chunk, scale, ml, po,
+                              nullptr, 1u, nullptr, Q4xX16{nullptr, nullptr, 1, 0}, 0u);
+}
+
+__global__ __launch_bounds__(Q4X_HEAD_DIM) void fa256_merge_ctrl_kernel(AttnQ4xCtrl ctrl, const float* ml,
+                                                                        const float* po, uint32_t heads,
+                                                                        uint32_t kv_heads, uint32_t ratio,
+                                                                        uint32_t window, uint32_t gate_span) {
+  constexpr int HD = Q4X_HEAD_DIM;
+  const uint32_t t = blockIdx.x / heads, h = blockIdx.x % heads, d = threadIdx.x, G = heads / kv_heads;
+  const uint32_t rows = ctrl.n_tok * G, R = t * G + h % G, kvh = h / G;
+  const uint32_t r = ctrl.run_of[t];
+  const uint32_t pos = (uint32_t) ctrl.pos0[r] + ctrl.tok_in[t];
+  const Q4xPick pk = {ctrl.sel ? ctrl.sel + (uint64_t) t * ctrl.blocks : nullptr,
+                      ctrl.npick ? ctrl.npick + t : nullptr, ratio, ctrl.blocks};
+  const uint32_t klen = keys_of(pk, 0, pos, window).len;
+  const uint64_t gs = (uint64_t) heads * HD / gate_span;
+  const uint64_t hi = (uint64_t) h * HD + d;
+  const float val = klen ? fa256_merge_val(ml, po, ctrl.gate + (uint64_t) t * gs, rows, kv_heads, kvh, R,
+                                           (klen - 1) / kChunk, hi, gate_span, d)
+                         : 0.0f;
+  if (ctrl.out) ctrl.out[(uint64_t) t * heads * HD + hi] = val;
+  if (ctrl.x16) {
+    const Q4xX16 side = {ctrl.x16, ctrl.overflow, heads * HD, t};
+    x16_side(side, hi, val);
+  }
+}
+#endif
+
+inline bool run_ctrl(const AttnCoreDesc& d, const AttnQ4xCtrl& ctrl, float* scratch, uint64_t scratch_bytes,
+                     hipStream_t stream) {
+  if (d.dk != Q4X_HEAD_DIM || d.dv != Q4X_HEAD_DIM || !ctrl.n_tok || ctrl.n_tok > d.max_tokens || !ctrl.max_chunks ||
+      !ctrl.q || !ctrl.gate || (!ctrl.out && !ctrl.x16) || (ctrl.x16 && !ctrl.overflow) || !ctrl.kc || !ctrl.vc ||
+      !ctrl.pos0 || !ctrl.run_of || !ctrl.tok_in || !ctrl.pages || (ctrl.sel != nullptr) != (ctrl.npick != nullptr) ||
+      (ctrl.sel && (!d.ratio || !ctrl.blocks)) || !d.page_size)
+    return false;
+  const uint32_t G = d.heads / d.kv_heads, rows = ctrl.n_tok * G;
+  const uint64_t need_floats = (uint64_t) ctrl.max_chunks * ctrl.n_tok * d.heads * (Q4X_HEAD_DIM + 2);
+  if (need_floats > scratch_bytes / sizeof(float)) return false;
+  const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1;
+  const uint32_t page_shift = (uint32_t) __builtin_ctz(d.page_size);
+  float *ml = scratch, *po = scratch + (uint64_t) 2 * ctrl.max_chunks * d.kv_heads * rows;
+#if !defined(__CUDACC__)
+  if (G <= 8u)
+    fa256_d4_ctrl_kernel<8><<<dim3(ctrl.n_tok, d.kv_heads, ctrl.max_chunks), kD4Waves * 32, 0, stream>>>(
+        ctrl, d.heads, d.kv_heads, d.ratio, d.window, d.slots, page_shift, d.scaling, ml, po);
+  else
+    fa256_d4_ctrl_kernel<16><<<dim3(ctrl.n_tok, d.kv_heads, ctrl.max_chunks), kD4Waves * 32, 0, stream>>>(
+        ctrl, d.heads, d.kv_heads, d.ratio, d.window, d.slots, page_shift, d.scaling, ml, po);
+  if (!ok()) return false;
+  fa256_merge_ctrl_kernel<<<ctrl.n_tok * d.heads, Q4X_HEAD_DIM, 0, stream>>>(ctrl, ml, po, d.heads, d.kv_heads, d.ratio,
+                                                                             d.window, span);
+  return ok();
+#else
+  fa_q4x_ctrl_kernel<Q4X_HEAD_DIM><<<dim3(ctrl.n_tok, d.kv_heads, ctrl.max_chunks), kWaves * 32, 0, stream>>>(
+      ctrl, d.heads, d.kv_heads, d.ratio, d.window, d.slots, page_shift, d.scaling, ml, po);
+  if (!ok()) return false;
+  fa_merge_q4x_ctrl_kernel<Q4X_HEAD_DIM><<<ctrl.n_tok * d.heads, Q4X_HEAD_DIM, 0, stream>>>(
+      ctrl, ml, po, d.heads, d.kv_heads, d.ratio, d.window, span);
+  return ok();
+#endif
 }
 
 }  // namespace attn_q4x

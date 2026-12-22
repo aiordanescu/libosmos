@@ -55,9 +55,11 @@ constexpr uint32_t kRmsRun = 8;  // a 6144-wide row's 24 values a thread in 3 ru
 // row `row` of a norm (rms_kernel's block, rms_many_kernel's): its sums and each value's ops in one order
 // ctl (when not NULL, x its out, xs n): row's values first the loop control's (ops_rms_x16_ctrl), each written to out
 // by the thread that sums it and reads it back - the norm's sums and ops on the values unchanged
-__device__ inline void rms_row(const float* x, uint32_t n, uint32_t xs, const float* w, float eps, float* y, uint32_t ys,
-                               uint32_t rows, _Float16* x16, int32_t* overflow, uint32_t xts, uint32_t c0,
-                               uint32_t row, float* lds, const OpsCtrl* ctl = nullptr) {
+__device__ __attribute__((always_inline)) inline void rms_row(const float* x, uint32_t n, uint32_t xs, const float* w,
+                                                              float eps, float* y, uint32_t ys, uint32_t rows,
+                                                              _Float16* x16, int32_t* overflow, uint32_t xts,
+                                                              uint32_t c0, uint32_t row, float* lds,
+                                                              const OpsCtrl* ctl = nullptr) {
   if (row >= rows) {  // a pad row of x16's last tile
     for (uint32_t i = threadIdx.x; i < n; i += kThreads) mm::x16_put(x16, row, c0 + i, xts, 0.0f, overflow);
     return;
@@ -160,8 +162,12 @@ struct RmsCtrlParts {
 __global__ void rms_ctrl_many_kernel(RmsCtrlParts p, uint32_t n, float eps, uint32_t rows, int32_t* overflow) {
   __shared__ float lds[kThreads];
   const uint32_t b = blockIdx.y;
-  rms_row(p.c[b].out, n, n, p.w[b], eps, p.y[b], p.ys[b], rows, p.x16[b], overflow, p.xts[b], p.c0[b], blockIdx.x, lds,
-          &p.c[b]);
+  OpsCtrl cb = p.c[0];
+#pragma unroll
+  for (uint32_t i = 1; i < OPS_RMS_MANY; i++)
+    if (i == b) cb = p.c[i];
+  rms_row(cb.out, n, n, p.w[b], eps, p.y[b], p.ys[b], rows, p.x16[b], overflow, p.xts[b], p.c0[b], blockIdx.x, lds,
+          &cb);
 }
 
 struct RmsPtrs {

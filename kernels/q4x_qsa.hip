@@ -29,7 +29,8 @@ constexpr uint32_t kBlockedFrom = 9;
 
 // a block of kDim threads, x its value d: x normed (its L2 over the block) times w, then its first rope.dim rotated in
 // pairs (i, i + dim / 2) at position pos - q4x_qk's rotation (rope_cs: the running product, YaRN's where it has it)
-__device__ float norm_rope(float x, const float* w, float eps, float pos, const int32_t* mpos, const Q4xRope& rope) {
+__device__ __attribute__((always_inline)) inline float norm_rope(float x, const float* w, float eps, float pos,
+                                                                 const int32_t* mpos, const Q4xRope& rope) {
   __shared__ float lds[kDim], y[kDim];
   const uint32_t d = threadIdx.x;
   const float r = 1.0f / sqrtf(block_sum<kDim>(x * x, lds) / (float) kDim + eps);
@@ -53,9 +54,11 @@ __device__ float norm_rope(float x, const float* w, float eps, float pos, const 
 }
 
 // a block a pooled block j: its members summed in order, times 1 / ratio, normed and rotated at its first
-__device__ inline void ix_pool_body(uint32_t j, const float* raw, int32_t pos0, const int32_t* mpos, uint32_t ratio,
-                                    const float* ring, uint32_t ring_rows, const Q4xRope& rope, const float* w,
-                                    float eps, float* pooled, const int32_t* bt, uint32_t bpp) {
+__device__ __attribute__((always_inline)) inline void ix_pool_body(uint32_t j, const float* raw, int32_t pos0,
+                                                                   const int32_t* mpos, uint32_t ratio,
+                                                                   const float* ring, uint32_t ring_rows,
+                                                                   const Q4xRope& rope, const float* w, float eps,
+                                                                   float* pooled, const int32_t* bt, uint32_t bpp) {
   const uint32_t d = threadIdx.x;
   float sum = 0.0f;
   for (uint32_t m = 0; m < ratio; m++) {
@@ -657,6 +660,114 @@ __global__ __launch_bounds__(sel::kSelectThreads) void ix_pick_runs_kernel(IxPic
                item.r.npick);
 }
 
+__global__ __launch_bounds__(kDim) void ix_q_ctrl_kernel(Q4xIxQCtrl ctrl, uint32_t heads, Q4xRope rope, const float* w,
+                                                         float eps) {
+  const uint32_t r = blockIdx.z;
+  const uint64_t t0 = ctrl.off[r];
+  const uint32_t n_tok = ctrl.len[r];
+  const int32_t pos0 = ctrl.pos0[r];
+  const uint32_t h = blockIdx.x;
+  const float* x = ctrl.x + t0 * heads * kDim;
+  float* q = ctrl.q + t0 * heads * kDim;
+  for (uint32_t t = blockIdx.y; t < n_tok; t += gridDim.y) {
+    const uint64_t i = ((uint64_t) t * heads + h) * kDim + threadIdx.x;
+    q[i] = norm_rope(x[i], w, eps, (float) (pos0 + (int32_t) t), nullptr, rope);
+  }
+}
+
+__global__ __launch_bounds__(kDim) void ix_pool_ring1_ctrl_kernel(Q4xIxPoolCtrl ctrl, uint32_t ratio,
+                                                                  uint32_t ring_rows, Q4xRope rope, const float* w,
+                                                                  float eps) {
+  const uint32_t r = blockIdx.x;
+  const uint64_t t0 = ctrl.off[r];
+  const int32_t pos0 = ctrl.pos0[r];
+  const uint32_t p = (uint32_t) pos0;
+  const float* raw = ctrl.raw + t0 * kDim;
+  float* ring = ctrl.rings[r];
+  if ((p + 1u) % ratio == 0u) {
+    const uint32_t j = p / ratio;
+    const uint32_t bpp = ctrl.page_size / ratio;
+    ix_pool_body(j, raw, pos0, nullptr, ratio, ring, ring_rows, rope, w, eps, ctrl.pooled, ctrl.pages[r], bpp);
+  }
+  ring[(uint64_t) (p % ring_rows) * kDim + threadIdx.x] = raw[threadIdx.x];
+}
+
+__global__ __launch_bounds__(kDim) void ix_pool_ctrl_kernel(Q4xIxPoolCtrl ctrl, uint32_t ratio, uint32_t ring_rows,
+                                                            Q4xRope rope, const float* w, float eps) {
+  const uint32_t r = blockIdx.y;
+  const int32_t pos0 = ctrl.pos0[r];
+  const uint32_t n_tok = ctrl.len[r];
+  const uint32_t j0 = (uint32_t) pos0 / ratio, j1 = ((uint32_t) pos0 + n_tok) / ratio;
+  const uint32_t j = j0 + blockIdx.x;
+  if (j >= j1) return;
+  const uint32_t bpp = ctrl.page_size / ratio;
+  ix_pool_body(j, ctrl.raw + (uint64_t) ctrl.off[r] * kDim, pos0, nullptr, ratio, ctrl.rings[r], ring_rows, rope, w,
+               eps, ctrl.pooled, ctrl.pages[r], bpp);
+}
+
+__global__ __launch_bounds__(kDim) void ix_ring_ctrl_kernel(Q4xIxPoolCtrl ctrl, uint32_t ring_rows) {
+  const uint32_t r = blockIdx.y;
+  const uint32_t n_tok = ctrl.len[r];
+  const uint32_t t0 = n_tok > ring_rows ? n_tok - ring_rows : 0u;
+  const uint32_t t = t0 + blockIdx.x;
+  if (t >= n_tok) return;
+  const int32_t pos0 = ctrl.pos0[r];
+  const float* raw = ctrl.raw + (uint64_t) ctrl.off[r] * kDim;
+  ctrl.rings[r][(uint64_t) ((uint32_t) (pos0 + (int32_t) t) % ring_rows) * kDim + threadIdx.x] =
+      raw[(uint64_t) t * kDim + threadIdx.x];
+}
+
+__global__ __launch_bounds__(256) void ix_score_small_ctrl_kernel(Q4xIxPickCtrl ctrl, uint32_t heads, uint32_t ratio,
+                                                                  uint32_t blocks, float* scratch) {
+  const uint32_t r = blockIdx.y;
+  const uint32_t nv_last = ctrl.nv_last[r];
+  if (nv_last <= blocks) return;
+  const uint64_t t0 = ctrl.off[r];
+  const uint32_t bpp = ctrl.page_size / ratio;
+  ix_score_small_body(ctrl.q + t0 * heads * kDim, ctrl.pooled, ctrl.len[r], heads, ctrl.pos0[r], ratio, nv_last,
+                      nv_last, scratch + ctrl.score_off[r], ctrl.pages[r], bpp);
+}
+
+template <uint32_t M>
+__global__ __launch_bounds__(256) void ix_pick_reg_ctrl_kernel(Q4xIxPickCtrl ctrl, uint32_t ratio, uint32_t blocks,
+                                                               const float* __restrict__ scratch) {
+  const uint32_t r = blockIdx.y;
+  if (blockIdx.x >= ctrl.len[r]) return;
+  const uint64_t t0 = ctrl.off[r];
+  ix_pick_reg_body<M>(scratch + ctrl.score_off[r], ctrl.pos0[r], ratio, blocks, ctrl.nv_last[r], blockIdx.x,
+                      ctrl.sel + t0 * blocks, ctrl.npick + t0);
+}
+
+__global__ __launch_bounds__(sel::kSelectThreads) void ix_pick_ctrl_kernel(Q4xIxPickCtrl ctrl, uint32_t ratio,
+                                                                           uint32_t blocks, const float* scratch) {
+  const uint32_t r = blockIdx.y;
+  if (blockIdx.x >= ctrl.len[r]) return;
+  const uint64_t t0 = ctrl.off[r];
+  ix_pick_body(scratch + ctrl.score_off[r], ctrl.pos0[r], ratio, blocks, ctrl.nv_last[r], blockIdx.x,
+               ctrl.sel + t0 * blocks, ctrl.npick + t0);
+}
+
+__global__ __launch_bounds__(sel::kSelectThreads) void ix_chunk_ctrl_kernel(Q4xIxPickCtrl ctrl, uint32_t ratio,
+                                                                            uint32_t blocks, const float* scratch,
+                                                                            uint32_t* ckey, uint32_t* citem,
+                                                                            uint32_t* ccount) {
+  const uint32_t r = blockIdx.z;
+  if (blockIdx.y >= ctrl.len[r] || ctrl.nv_last[r] <= blocks) return;
+  ix_chunk_body(scratch + ctrl.score_off[r], ctrl.pos0[r], ratio, blocks, ctrl.nv_last[r], blockIdx.x, blockIdx.y,
+                ctrl.off[r] + blockIdx.y, ckey, citem, ccount);
+}
+
+__global__ __launch_bounds__(sel::kSelectThreads) void ix_merge_ctrl_kernel(Q4xIxPickCtrl ctrl, uint32_t ratio,
+                                                                            uint32_t blocks, const uint32_t* ckey,
+                                                                            const uint32_t* citem,
+                                                                            const uint32_t* ccount) {
+  const uint32_t r = blockIdx.y;
+  if (blockIdx.x >= ctrl.len[r]) return;
+  const uint64_t t0 = ctrl.off[r];
+  ix_merge_body(ctrl.pos0[r], ratio, blocks, blockIdx.x, (uint32_t) t0 + blockIdx.x, ctrl.sel + t0 * blocks,
+                ctrl.npick + t0, ckey, citem, ccount);
+}
+
 template <uint32_t N>
 bool launch_ix_q_n(const Q4xIxQRun* runs, uint32_t m, uint32_t heads, const Q4xRope& rope, const float* norm, float eps,
                    hipStream_t s) {
@@ -942,4 +1053,67 @@ extern "C" bool q4x_ix_pick_runs(const Q4xIxPickRun* runs, uint32_t n_runs, uint
     if (!ok_l) return false;
   }
   return true;
+}
+
+extern "C" bool q4x_ix_q_ctrl(const Q4xIxQCtrl* ctrl, uint32_t heads, const Q4xRope* rope, const float* norm,
+                              float eps, void* stream) {
+  if (!ctrl || !ctrl->n_runs || !ctrl->max_len || !ctrl->x || !ctrl->q || !ctrl->pos0 || !ctrl->off || !ctrl->len ||
+      !heads || !norm || !rope_ok(rope, false))
+    return false;
+  ix_q_ctrl_kernel<<<dim3(heads, launches::grid_y(ctrl->max_len), ctrl->n_runs), kDim, 0, st(stream)>>>(
+      *ctrl, heads, *rope, norm, eps);
+  return ok();
+}
+
+extern "C" bool q4x_ix_pool_ctrl(const Q4xIxPoolCtrl* ctrl, uint32_t ratio, uint32_t ring_rows, const Q4xRope* rope,
+                                 const float* norm, float eps, void* stream) {
+  if (!ctrl || !ctrl->n_runs || !ctrl->max_len || !ctrl->raw || !ctrl->pooled || !ctrl->rings || !ctrl->pos0 ||
+      !ctrl->off || !ctrl->len || !ctrl->pages || ratio < 2 || ring_rows < ratio - 1 || !norm ||
+      !page_ok(reinterpret_cast<const int32_t*>(1), ctrl->page_size, ratio) || !rope_ok(rope, false))
+    return false;
+  const hipStream_t s = st(stream);
+  if (ctrl->max_len == 1u) {
+    ix_pool_ring1_ctrl_kernel<<<ctrl->n_runs, kDim, 0, s>>>(*ctrl, ratio, ring_rows, *rope, norm, eps);
+    return ok();
+  }
+  const uint32_t max_j = (ctrl->max_len + ratio - 1u) / ratio;
+  const uint32_t max_ring = ctrl->max_len < ring_rows ? ctrl->max_len : ring_rows;
+  ix_pool_ctrl_kernel<<<dim3(max_j, ctrl->n_runs), kDim, 0, s>>>(*ctrl, ratio, ring_rows, *rope, norm, eps);
+  if (!ok()) return false;
+  ix_ring_ctrl_kernel<<<dim3(max_ring, ctrl->n_runs), kDim, 0, s>>>(*ctrl, ring_rows);
+  return ok();
+}
+
+extern "C" bool q4x_ix_pick_ctrl(const Q4xIxPickCtrl* ctrl, uint32_t heads, uint32_t ratio, uint32_t blocks,
+                                 float* scratch, uint64_t scratch_floats, void* stream) {
+  if (!ctrl || !ctrl->n_runs || !ctrl->n_tok || !ctrl->max_len || ctrl->max_len > kOneTok || !ctrl->nv_cap ||
+      !ctrl->q || !ctrl->pooled || !ctrl->sel || !ctrl->npick || !ctrl->pos0 || !ctrl->off || !ctrl->len ||
+      !ctrl->nv_last || !ctrl->score_off || !ctrl->pages || !scratch || !heads || heads > kMaxHeads || ratio < 2 ||
+      !blocks || !page_ok(reinterpret_cast<const int32_t*>(1), ctrl->page_size, ratio))
+    return false;
+  const hipStream_t s = st(stream);
+  ix_score_small_ctrl_kernel<<<dim3((ctrl->nv_cap + kOB - 1u) / kOB, ctrl->n_runs), 256, 0, s>>>(
+      *ctrl, heads, ratio, blocks, scratch);
+  if (!ok()) return false;
+  const uint64_t cw = sel::chunk_words(ctrl->n_tok, blocks);
+  if (ctrl->chunked && scratch_floats >= cw) {
+    uint32_t* ck = (uint32_t*) (scratch + (scratch_floats - cw));
+    uint32_t* ci = ck + (uint64_t) ctrl->n_tok * sel::kChunks * blocks;
+    uint32_t* cc = ci + (uint64_t) ctrl->n_tok * sel::kChunks * blocks;
+    ix_chunk_ctrl_kernel<<<dim3(sel::kChunks, ctrl->max_len, ctrl->n_runs), sel::kSelectThreads, 0, s>>>(
+        *ctrl, ratio, blocks, scratch, ck, ci, cc);
+    if (!ok()) return false;
+    ix_merge_ctrl_kernel<<<dim3(ctrl->max_len, ctrl->n_runs), sel::kSelectThreads, 0, s>>>(*ctrl, ratio, blocks, ck,
+                                                                                            ci, cc);
+    return ok();
+  }
+  if (ctrl->nv_cap <= 1024u)
+    ix_pick_reg_ctrl_kernel<4><<<dim3(ctrl->max_len, ctrl->n_runs), 256, 0, s>>>(*ctrl, ratio, blocks, scratch);
+  else if (ctrl->nv_cap <= 2048u)
+    ix_pick_reg_ctrl_kernel<8><<<dim3(ctrl->max_len, ctrl->n_runs), 256, 0, s>>>(*ctrl, ratio, blocks, scratch);
+  else if (ctrl->nv_cap <= 4096u)
+    ix_pick_reg_ctrl_kernel<16><<<dim3(ctrl->max_len, ctrl->n_runs), 256, 0, s>>>(*ctrl, ratio, blocks, scratch);
+  else
+    ix_pick_ctrl_kernel<<<dim3(ctrl->max_len, ctrl->n_runs), sel::kSelectThreads, 0, s>>>(*ctrl, ratio, blocks, scratch);
+  return ok();
 }

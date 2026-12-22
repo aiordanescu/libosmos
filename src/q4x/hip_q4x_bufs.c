@@ -8,6 +8,7 @@
 #include "osmos/err.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/q8.h"
+#include "osmos/mem/ledger_hip.h"
 #include "osmos/model/qtype.h"
 #include "q4x_impl.h"
 
@@ -285,6 +286,15 @@ bool q4x_buffers(Q4xForward *f, char *err)
   f->ovf = (OverflowFlag){f->main_overflow, 4, false, NULL};
   if (!overflow_reset(&f->ovf, err))
     return false;
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+  if (f->ledger && ledger_is_discrete(f->ledger))
+  {
+    if (!q4x_pinned(f, &f->pin_ctrl, sizeof(Q4xStepCtrl)) || !q4x_alloc(f, &f->dev_ctrl, sizeof(Q4xStepCtrl)))
+      return osmos_fail(err, "memory refused (graph step control block)");
+  }
+  else if (!q4x_mapped(f, &f->pin_ctrl, &f->dev_ctrl, sizeof(Q4xStepCtrl)))
+    return osmos_fail(err, "mapped memory refused (graph step control block)");
+#endif
   if (prim && (f->mtp || f->df))
   {
     if (!q4x_mapped(f, &f->df_pin_overflow, &f->df_overflow, 4))

@@ -30,6 +30,33 @@
 #define MG_F sizeof(float)
 #define MG_X16_ROWS_MAX 4096u
 #define MG_PARTS 8
+#define MG_GRAPH_MAX_TOK 256u
+#define MG_GRAPH_CAP 16u
+
+/* Compact per-step control block synced once before CUDA Graph replay (~4.8 KB H2D). */
+typedef struct MgStepCtrl
+{
+  int32_t tok[MG_GRAPH_MAX_TOK];
+  int32_t pos0[MG_MAX_RUNS];
+  uint32_t off[MG_MAX_RUNS];
+  uint32_t len[MG_MAX_RUNS];
+  uint32_t run_of[MG_GRAPH_MAX_TOK];
+  const int32_t *pages[MG_MAX_RUNS];
+  uint8_t *swa_k_slab[MG_MAX_RUNS];
+  uint8_t *swa_v_slab[MG_MAX_RUNS];
+  uint64_t swa_layer_bytes[MG_MAX_RUNS];
+} MgStepCtrl;
+
+typedef struct MgGraphShape
+{
+  uint32_t runs, n, len_bucket, swa_ch, glob_ch;
+} MgGraphShape;
+
+typedef struct MgGraphEntry
+{
+  uint32_t runs, n, len_bucket, swa_ch, glob_ch;
+  void *exec; /* hipGraphExec_t */
+} MgGraphEntry;
 
 struct MgForward
 {
@@ -84,6 +111,10 @@ struct MgForward
   int32_t *overflow, *pin_flags; /* coherent mapped [2] */
   OverflowFlag ovf;
   int32_t *tok, *pin_tok; /* coherent mapped [max_tokens] */
+  MgStepCtrl *pin_ctrl, *dev_ctrl; /* CUDA Graph per-step control table (VRAM mirror on discrete GPU) */
+  MgGraphEntry graphs[MG_GRAPH_CAP];
+  uint32_t n_graphs;
+  bool graphs_off;
   float *logits, *pin_logits;
   int32_t *slot, *ids, *pin_ids;
   void *argmax;
@@ -232,7 +263,7 @@ bool mg_adapt(MgForward *f, uint32_t row, float *y, uint32_t n);
 
 /* hip_mg_layer.c */
 bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, bool fuse_out, bool head_x16,
-              bool *tap_done);
+              const MgGraphShape *gs, bool *tap_done);
 
 /* hip_mg_seq.c */
 bool mg_drain_if_busy(MgForward *f);

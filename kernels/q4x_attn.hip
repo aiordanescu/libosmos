@@ -37,10 +37,10 @@ struct QkKvBatch {
 };
 
 template <int H>
-__device__ inline float qk_norm_rope_cs(bool is_q, uint32_t h, uint32_t g, uint32_t t, uint32_t heads,
-                                        uint32_t kv_heads, const float* qfull, float* gate, const float* k,
-                                        const Q4xRope& rope, float c, float s, const float* q_norm, const float* k_norm,
-                                        float eps, float* lds, float* y) {
+__device__ __attribute__((always_inline)) inline float qk_norm_rope_cs(
+    bool is_q, uint32_t h, uint32_t g, uint32_t t, uint32_t heads, uint32_t kv_heads, const float* qfull, float* gate,
+    const float* k, const Q4xRope& rope, float c, float s, const float* q_norm, const float* k_norm, float eps,
+    float* lds, float* y) {
   const uint32_t d = threadIdx.x;
   float x;
   if (is_q && gate) {
@@ -75,8 +75,8 @@ __device__ inline float qk_norm_rope_cs(bool is_q, uint32_t h, uint32_t g, uint3
   return v;
 }
 
-__device__ inline void qk_load_cs(const Q4xRope& rope, const int32_t* mpos, int32_t pos0, uint32_t t, uint32_t d,
-                                  float& c, float& s) {
+__device__ __attribute__((always_inline)) inline void qk_load_cs(const Q4xRope& rope, const int32_t* mpos, int32_t pos0,
+                                                                 uint32_t t, uint32_t d, float& c, float& s) {
   const uint32_t half = rope.dim / 2;
   if (d < rope.dim) {
     const uint32_t i = d < half ? d : d - half;
@@ -87,10 +87,10 @@ __device__ inline void qk_load_cs(const Q4xRope& rope, const int32_t* mpos, int3
 }
 
 template <int H>
-__device__ inline float qk_norm_rope_val(bool is_q, uint32_t h, uint32_t g, uint32_t t, uint32_t heads,
-                                         uint32_t kv_heads, const float* qfull, float* gate, const float* k,
-                                         const int32_t* mpos, int32_t pos0, const Q4xRope& rope, const float* q_norm,
-                                         const float* k_norm, float eps, float* lds, float* y) {
+__device__ __attribute__((always_inline)) inline float qk_norm_rope_val(
+    bool is_q, uint32_t h, uint32_t g, uint32_t t, uint32_t heads, uint32_t kv_heads, const float* qfull, float* gate,
+    const float* k, const int32_t* mpos, int32_t pos0, const Q4xRope& rope, const float* q_norm, const float* k_norm,
+    float eps, float* lds, float* y) {
   float c = 1.0f, s = 0.0f;
   qk_load_cs(rope, mpos, pos0, t, threadIdx.x, c, s);
   return qk_norm_rope_cs<H>(is_q, h, g, t, heads, kv_heads, qfull, gate, k, rope, c, s, q_norm, k_norm, eps, lds, y);
@@ -158,12 +158,12 @@ bool launch_qk_n(const Q4xQkRun* runs, uint32_t m, uint32_t heads, uint32_t kv_h
 
 // Prefill variant (max_tok >= 8): groups G_Q=4 query heads per block and all kv_heads (up to 4) per K block,
 // computing RoPE (c, s) once per token t instead of redundantly across every head (0-ULP identical)
-template <int H, uint32_t N, uint32_t GQ>
-__global__ __launch_bounds__(H) void qk_kv_put_runs_kernel(QkKvBatch<N> b, uint32_t heads, uint32_t kv_heads,
-                                                           Q4xRope rope, const float* q_norm, const float* k_norm,
-                                                           float eps) {
+template <int H, uint32_t GQ>
+__device__ __attribute__((always_inline)) inline void qk_kv_put_body(const Q4xQkKvRun& run, uint32_t heads,
+                                                                     uint32_t kv_heads, const Q4xRope& rope,
+                                                                     const float* q_norm, const float* k_norm,
+                                                                     float eps) {
   __shared__ float lds[H], y[H];
-  const Q4xQkKvRun& run = b.r[blockIdx.z];
   const uint32_t blk = blockIdx.x, d = threadIdx.x;
   const uint32_t q_blks = (heads + GQ - 1u) / GQ;
   const uint32_t k_blks = (kv_heads + GQ - 1u) / GQ;
@@ -208,6 +208,36 @@ __global__ __launch_bounds__(H) void qk_kv_put_runs_kernel(QkKvBatch<N> b, uint3
       }
     }
   }
+}
+
+template <int H, uint32_t N, uint32_t GQ>
+__global__ __launch_bounds__(H) void qk_kv_put_runs_kernel(QkKvBatch<N> b, uint32_t heads, uint32_t kv_heads,
+                                                           Q4xRope rope, const float* q_norm, const float* k_norm,
+                                                           float eps) {
+  qk_kv_put_body<H, GQ>(b.r[blockIdx.z], heads, kv_heads, rope, q_norm, k_norm, eps);
+}
+
+template <int H, uint32_t GQ>
+__global__ __launch_bounds__(H) void qk_kv_put_ctrl_kernel(Q4xQkKvCtrl ctrl, uint32_t heads, uint32_t kv_heads,
+                                                           Q4xRope rope, const float* q_norm, const float* k_norm,
+                                                           float eps) {
+  const uint32_t r = blockIdx.z;
+  const uint64_t t0 = ctrl.off[r];
+  const uint64_t qdim = (uint64_t) heads * H, kvdim = (uint64_t) kv_heads * H;
+  const Q4xQkKvRun run = {ctrl.qfull ? ctrl.qfull + t0 * 2 * qdim : nullptr,
+                          ctrl.k + t0 * kvdim,
+                          ctrl.v ? ctrl.v + t0 * kvdim : nullptr,
+                          ctrl.q ? ctrl.q + t0 * qdim : nullptr,
+                          ctrl.gate ? ctrl.gate + t0 * qdim : nullptr,
+                          nullptr,
+                          ctrl.kc,
+                          ctrl.vc,
+                          ctrl.len[r],
+                          ctrl.pos0[r],
+                          ctrl.pages[r],
+                          ctrl.page_size,
+                          nullptr};
+  qk_kv_put_body<H, GQ>(run, heads, kv_heads, rope, q_norm, k_norm, eps);
 }
 
 // 64-thread zero-LDS, zero-barrier specialization for HD=128 without QK-norm or interleaved gate (MiniCPM5):
@@ -592,5 +622,29 @@ extern "C" bool q4x_kv_put(const float* k, const float* v, uint32_t n_tok, uint3
                            void* stream) {
   const Q4xKvPutRun run = {k, v, kc, vc, n_tok, 0, nullptr, 0};
   return q4x_kv_put_runs(&run, 1, values, stream);
+}
+
+extern "C" bool q4x_qk_kv_put_ctrl(const Q4xQkKvCtrl* ctrl, uint32_t heads, uint32_t kv_heads, uint32_t dim,
+                                   const Q4xRope* rope, const float* q_norm, const float* k_norm, float eps,
+                                   void* stream) {
+  if (!ctrl || !ctrl->n_runs || !ctrl->max_len || (heads && (!ctrl->qfull || !ctrl->q)) || !ctrl->k || !ctrl->kc ||
+      (ctrl->v != nullptr) != (ctrl->vc != nullptr) || !ctrl->pos0 || !ctrl->off || !ctrl->len || !ctrl->pages ||
+      !paged::is_pow2(ctrl->page_size) || (heads && (q_norm == nullptr) != (k_norm == nullptr)) || !kv_heads ||
+      (uint64_t) heads + 2ull * kv_heads > 0xffffffffull || !std::isfinite(eps) || eps < 0.0f || dim != kHead ||
+      !rope_valid(rope, dim, false))
+    return false;
+  const hipStream_t s = st(stream);
+  const bool has_v = ctrl->v != nullptr;
+  const uint32_t gy = launches::grid_y(ctrl->max_len);
+  const bool group4 = ctrl->max_len >= 8u && (heads >= 4u || kv_heads >= 4u);
+  if (group4) {
+    const uint32_t qb = (heads + 3u) / 4u, kb = (kv_heads + 3u) / 4u;
+    qk_kv_put_ctrl_kernel<kHead, 4><<<dim3(qb + (has_v ? 2u * kb : kb), gy, ctrl->n_runs), kHead, 0, s>>>(
+        *ctrl, heads, kv_heads, *rope, q_norm, k_norm, eps);
+  } else {
+    qk_kv_put_ctrl_kernel<kHead, 1><<<dim3(heads + (has_v ? 2u * kv_heads : kv_heads), gy, ctrl->n_runs), kHead, 0, s>>>(
+        *ctrl, heads, kv_heads, *rope, q_norm, k_norm, eps);
+  }
+  return ok();
 }
 

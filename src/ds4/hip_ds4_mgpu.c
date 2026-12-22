@@ -171,6 +171,9 @@ bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tok
        !gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_taps,
                                (uint64_t)f->bounce_rows * (uint64_t)f->n_tap * D * F)))
     return gpu_fail_alloc(f->ledger, err, "ds4: pinned host memory refused (multi-GPU bounce buffers)");
+  for (int i = 0; i < 2; i++)
+    if (hipEventCreateWithFlags(&f->bounce_ev[i], hipEventDisableTiming) != hipSuccess)
+      return osmos_fail(err, "ds4: GPU %d bounce event creation failed", f->device_id);
 
   f->stages[0] = f;
   for (uint32_t d = 1; d < f->n_stages; d++)
@@ -224,7 +227,11 @@ bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tok
     s->clist_sub = -1;
 
     const bool ok = fwd_gates(s, f->w, err) && fwd_dense(s, err) && fwd_oa_tables(s, err) &&
-                    fwd_stage_init_bufs(s, false, kv_tokens, err) && fwd_lane_make_stage(s, err);
+                    fwd_stage_init_bufs(s, false, kv_tokens, err) && fwd_lane_make_stage(s, err) &&
+                    (hipEventCreateWithFlags(&s->bounce_ev[0], hipEventDisableTiming) == hipSuccess &&
+                     hipEventCreateWithFlags(&s->bounce_ev[1], hipEventDisableTiming) == hipSuccess
+                         ? true
+                         : osmos_fail(err, "ds4: GPU %d bounce event creation failed", s->device_id));
     if (!ok)
       return (void)hipSetDevice(f->device_id), false;
   }
@@ -263,7 +270,18 @@ bool ds4_mgpu_drain_all(const Forward *f)
     if (s)
       st[n++] = (MgpuStageStream){s->device_id, NULL, s->s2};
   }
-  return mgpu_drain_all(st, n);
+  bool ok = mgpu_drain_all(st, n);
+  for (uint32_t d = 0; d < ns && d < OSMOS_MAX_GPUS; d++)
+  {
+    const Forward *s = f->stages[d] ? f->stages[d] : (d == 0u ? f : NULL);
+    if (!s || !s->stage_ring.copy_st)
+      continue;
+    if ((ns > 1u && hipSetDevice(s->device_id) != hipSuccess) || !gpu_stream_drain(s->stage_ring.copy_st))
+      ok = false;
+  }
+  if (ns > 1u)
+    (void)hipSetDevice(f->device_id);
+  return ok;
 }
 
 const Forward *ds4_mgpu_stage_for_layer(const Forward *f, int l, uint32_t *idx_out)
@@ -345,19 +363,62 @@ void ds4_mgpu_seq_destroy(Seq *s)
   (void)hipSetDevice(s->f->device_id);
 }
 
-static bool bounce_copy_2gpu(int src_dev, const void *src, int dst_dev, void *dst, void *bounce, uint64_t total_rows,
-                             uint64_t row_bytes, uint32_t chunk_rows)
+/* Double-buffered async cross-GPU copy through pinned host bounce: splits `chunk_rows` in half when multi-chunk
+   so src_dev D2H of chunk c+1 overlaps dst_dev H2D of chunk c with zero extra pinned host RAM. */
+static bool bounce_copy_2gpu(Forward *src_st, const void *src, Forward *dst_st, void *dst, void *bounce,
+                             uint64_t total_rows, uint64_t row_bytes, uint32_t chunk_rows)
 {
-  for (uint64_t off = 0; off < total_rows; off += chunk_rows)
+  if (!total_rows)
+    return true;
+  if (total_rows <= chunk_rows || chunk_rows < 2u || !src_st->bounce_ev[0] || !dst_st->bounce_ev[0])
   {
-    const uint64_t cnt = total_rows - off < chunk_rows ? total_rows - off : chunk_rows;
-    const size_t bytes = (size_t)(cnt * row_bytes);
-    if (hipSetDevice(src_dev) != hipSuccess ||
-        hipMemcpy(bounce, (const uint8_t *)src + off * row_bytes, bytes, hipMemcpyDeviceToHost) != hipSuccess ||
-        hipSetDevice(dst_dev) != hipSuccess ||
-        hipMemcpy((uint8_t *)dst + off * row_bytes, bounce, bytes, hipMemcpyHostToDevice) != hipSuccess)
-      return false;
+    for (uint64_t off = 0; off < total_rows; off += chunk_rows)
+    {
+      const uint64_t cnt = total_rows - off < chunk_rows ? total_rows - off : chunk_rows;
+      const size_t bytes = (size_t)(cnt * row_bytes);
+      if (hipSetDevice(src_st->device_id) != hipSuccess ||
+          hipMemcpyAsync(bounce, (const uint8_t *)src + off * row_bytes, bytes, hipMemcpyDeviceToHost, NULL) !=
+              hipSuccess ||
+          hipEventRecord(src_st->bounce_ev[0], NULL) != hipSuccess ||
+          !gpu_event_wait(src_st->bounce_ev[0], bytes <= (1u << 20)) ||
+          hipSetDevice(dst_st->device_id) != hipSuccess ||
+          hipMemcpyAsync((uint8_t *)dst + off * row_bytes, bounce, bytes, hipMemcpyHostToDevice, NULL) != hipSuccess ||
+          hipEventRecord(dst_st->bounce_ev[0], NULL) != hipSuccess)
+        return false;
+      /* Wait on the last chunk too: the caller reuses `bounce` for the next sub-batch / buffer */
+      if (!gpu_event_wait(dst_st->bounce_ev[0], bytes <= (1u << 20)))
+        return false;
+    }
+    return true;
   }
+  const uint32_t half = chunk_rows / 2u;
+  uint8_t *slot_buf[2] = {(uint8_t *)bounce, (uint8_t *)bounce + (uint64_t)half * row_bytes};
+  bool h2d_armed[2] = {false, false};
+  uint64_t off = 0;
+  uint32_t s = 0;
+  while (off < total_rows)
+  {
+    const uint64_t cnt = total_rows - off < half ? total_rows - off : half;
+    const size_t bytes = (size_t)(cnt * row_bytes);
+    if (h2d_armed[s] && (hipSetDevice(dst_st->device_id) != hipSuccess || !gpu_event_wait(dst_st->bounce_ev[s], false)))
+      return false;
+    if (hipSetDevice(src_st->device_id) != hipSuccess ||
+        hipMemcpyAsync(slot_buf[s], (const uint8_t *)src + off * row_bytes, bytes, hipMemcpyDeviceToHost, NULL) !=
+            hipSuccess ||
+        hipEventRecord(src_st->bounce_ev[s], NULL) != hipSuccess || !gpu_event_wait(src_st->bounce_ev[s], false) ||
+        hipSetDevice(dst_st->device_id) != hipSuccess ||
+        hipMemcpyAsync((uint8_t *)dst + off * row_bytes, slot_buf[s], bytes, hipMemcpyHostToDevice, NULL) !=
+            hipSuccess ||
+        hipEventRecord(dst_st->bounce_ev[s], NULL) != hipSuccess)
+      return false;
+    h2d_armed[s] = true;
+    off += cnt;
+    s ^= 1u;
+  }
+  /* Wait for the last H2D(s) before caller reuses `bounce` for the next sub-batch / buffer */
+  for (uint32_t i = 0; i < 2; i++)
+    if (h2d_armed[i] && (hipSetDevice(dst_st->device_id) != hipSuccess || !gpu_event_wait(dst_st->bounce_ev[i], false)))
+      return false;
   return true;
 }
 
@@ -468,10 +529,9 @@ bool ds4_mgpu_handoff_to(Forward *root, uint32_t prev_d, uint32_t cur_d, char er
       Sub *cs = &cur->sub[k];
       if (!ps->n)
         continue;
-      if (!bounce_copy_2gpu(prev->device_id, ps->h, cur->device_id, cs->h, root->h_bounce_h, ps->n, h_row_b,
-                            root->bounce_rows) ||
-          !bounce_copy_2gpu(prev->device_id, ps->f_pre, cur->device_id, cs->f_pre, root->h_bounce_fpre, ps->n,
-                            fpre_row_b, root->bounce_rows))
+      if (!bounce_copy_2gpu(prev, ps->h, cur, cs->h, root->h_bounce_h, ps->n, h_row_b, root->bounce_rows) ||
+          !bounce_copy_2gpu(prev, ps->f_pre, cur, cs->f_pre, root->h_bounce_fpre, ps->n, fpre_row_b,
+                            root->bounce_rows))
         return osmos_fail(err, "ds4: cross-GPU transfer %d -> %d failed", prev->device_id, cur->device_id);
     }
     if (hipSetDevice(cur->device_id) != hipSuccess)
@@ -512,8 +572,7 @@ static bool copy_stage_taps_back(Forward *root, Forward *st, char err[OSMOS_ERR]
   const uint64_t row_b = (uint64_t)root->n_tap * D * F;
   if (st_nt == (uint32_t)root->n_tap)
   {
-    if (!bounce_copy_2gpu(st->device_id, st->taps, root->device_id, root->taps, root->h_bounce_taps, st->tap_n, row_b,
-                          root->bounce_rows))
+    if (!bounce_copy_2gpu(st, st->taps, root, root->taps, root->h_bounce_taps, st->tap_n, row_b, root->bounce_rows))
       return osmos_fail(err, "ds4: GPU %d drafter taps copy failed", st->device_id);
   }
   else
@@ -642,10 +701,9 @@ bool ds4_mgpu_handoff_back(Forward *root, uint32_t last_d, char err[OSMOS_ERR])
     Sub *rs = &root->sub[k];
     if (!ls->n)
       continue;
-    if (!bounce_copy_2gpu(last->device_id, ls->h, root->device_id, rs->h, root->h_bounce_h, ls->n, h_row_b,
-                          root->bounce_rows) ||
-        !bounce_copy_2gpu(last->device_id, ls->f_pre, root->device_id, rs->f_pre, root->h_bounce_fpre, ls->n,
-                          fpre_row_b, root->bounce_rows))
+    if (!bounce_copy_2gpu(last, ls->h, root, rs->h, root->h_bounce_h, ls->n, h_row_b, root->bounce_rows) ||
+        !bounce_copy_2gpu(last, ls->f_pre, root, rs->f_pre, root->h_bounce_fpre, ls->n, fpre_row_b,
+                          root->bounce_rows))
       return (void)hipSetDevice(root->device_id),
              osmos_fail(err, "ds4: return transfer %d -> %d failed", last->device_id, root->device_id);
   }

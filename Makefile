@@ -115,10 +115,12 @@ ALLOC_COUNT_WRAP := -Wl,--wrap=hipMalloc,--wrap=hipFree,--wrap=hipHostMalloc,--w
 $(BIN_DIR)/gpu/test_engine_ledger_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 $(BIN_DIR)/gpu/test_vision_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 
+$(BIN_DIR)/gpu/test_ds4_stage_ring_gpu: GPU_TEST_INC := -Isrc/ds4
+
 $(BIN_DIR)/gpu/%: $(TEST_DIR)/gpu/%.hip $(LIB) $(HIP_LIB)
 	@mkdir -p $(dir $@)
 	@mkdir -p $(OBJ_DIR)/tests/gpu
-	$(HIPCC) -O2 $(DEPFLAGS) -MF $(OBJ_DIR)/tests/gpu/$*.d -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) $< -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) $(HIP_RUNPATH) $(GPU_TEST_LINK) -o $@
+	$(HIPCC) -O2 $(DEPFLAGS) -MF $(OBJ_DIR)/tests/gpu/$*.d -Iinclude -I$(KERNEL_DIR) $(GPU_TEST_INC) --offload-arch=$(HIP_ARCH) $< -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) $(HIP_RUNPATH) $(GPU_TEST_LINK) -o $@
 
 # the bench tools (tools/bench/*.hip): built with the GPU's tests, so a change to what they call fails the build, not a
 # bench run weeks later (0.7.1: nothing built them)

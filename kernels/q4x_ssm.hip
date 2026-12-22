@@ -281,17 +281,15 @@ struct DeltaNormBatch {
 // fused 4-tap dilation-1 conv + ring update + Q/K L2 norm (+ optional gates) for small runs (1..kConvRun tokens):
 // blockIdx.x = head (0 .. 2*k_heads - 1: Q/K straight to qk; 2*k_heads .. : V written to y), blockIdx.y = run;
 // block 0 also computes g/b when dt != nullptr. Same sums and tree as conv + qk_norm + gates -> bit-exact
-template <bool ONE, uint32_t N>
-__global__ __launch_bounds__(kHead) void ssm_prep_runs_kernel(SsmPrepBatch<N> b, uint32_t k_heads, uint32_t v_heads,
-                                                              const float* __restrict__ conv_w,
-                                                              const float* __restrict__ dt,
-                                                              const float* __restrict__ a, float eps, uint32_t slots) {
+template <bool ONE>
+__device__ __attribute__((always_inline)) inline void ssm_prep_body(
+    const Q4xSsmPrepRun& run, uint32_t k_heads, uint32_t v_heads, const float* __restrict__ conv_w,
+    const float* __restrict__ dt, const float* __restrict__ a, float eps, uint32_t slots) {
   __shared__ float lds[kHead];
   constexpr uint32_t TAPS = 4, H = TAPS - 1;
   const uint32_t hh = blockIdx.x, j = threadIdx.x;
   const uint64_t c = (uint64_t) hh * kHead + j;
   const uint64_t ch = (2ull * k_heads + v_heads) * kHead;
-  const Q4xSsmPrepRun& run = b.r[blockIdx.y];
   const uint64_t slot = (uint64_t) H * ch;
   const float* old_slot = run.ring + (uint64_t) run.cur * slot;
   float wk[TAPS], old[H];
@@ -377,6 +375,36 @@ __global__ __launch_bounds__(kHead) void ssm_prep_runs_kernel(SsmPrepBatch<N> b,
       run.b[i] = sigmoid(run.beta[i]);
     }
   }
+}
+
+template <bool ONE, uint32_t N>
+__global__ __launch_bounds__(kHead) void ssm_prep_runs_kernel(SsmPrepBatch<N> b, uint32_t k_heads, uint32_t v_heads,
+                                                              const float* __restrict__ conv_w,
+                                                              const float* __restrict__ dt,
+                                                              const float* __restrict__ a, float eps, uint32_t slots) {
+  ssm_prep_body<ONE>(b.r[blockIdx.y], k_heads, v_heads, conv_w, dt, a, eps, slots);
+}
+
+template <bool ONE>
+__global__ __launch_bounds__(kHead) void ssm_prep_ctrl_kernel(Q4xSsmPrepCtrl ctrl, uint32_t k_heads, uint32_t v_heads,
+                                                              const float* __restrict__ conv_w,
+                                                              const float* __restrict__ dt,
+                                                              const float* __restrict__ a, float eps, uint32_t slots) {
+  const uint32_t r = blockIdx.y;
+  const uint64_t t0 = ctrl.off[r];
+  const uint64_t ch = (2ull * k_heads + v_heads) * kHead;
+  const uint64_t qkr = 2ull * k_heads * kHead;
+  const Q4xSsmPrepRun run = {ctrl.x + t0 * ch,
+                             ctrl.alpha ? ctrl.alpha + t0 * v_heads : nullptr,
+                             ctrl.beta ? ctrl.beta + t0 * v_heads : nullptr,
+                             ctrl.rings[r],
+                             ctrl.y + t0 * ch,
+                             ctrl.qk + t0 * qkr,
+                             ctrl.g ? ctrl.g + t0 * v_heads : nullptr,
+                             ctrl.b ? ctrl.b + t0 * v_heads : nullptr,
+                             ONE ? 1u : ctrl.len[r],
+                             ctrl.cur[r]};
+  ssm_prep_body<ONE>(run, k_heads, v_heads, conv_w, dt, a, eps, slots);
 }
 
 // Fused 4-tap dilation-1 conv + Q/K L2 norm for arbitrary n_tok (prefill: Q/K written directly to qk, never round-
@@ -768,6 +796,33 @@ __global__ __launch_bounds__(2 * kHead) void delta_norm_runs_kernel(DeltaNormBat
                       run.out, run.z, eps, norm_w, side, run.row0);
 }
 
+__global__ __launch_bounds__(2 * kHead) void delta_norm_ctrl_kernel(Q4xDeltaFusedCtrl ctrl, uint32_t k_heads,
+                                                                    uint32_t v_heads, float eps, uint32_t slots,
+                                                                    const float* __restrict__ norm_w, Q4xX16 side) {
+  const uint32_t r = blockIdx.z;
+  const uint64_t t0 = ctrl.off[r];
+  const uint32_t n_tok = ctrl.len[r], cur = ctrl.cur[r];
+  const uint32_t keep = n_tok < slots ? n_tok : slots;
+  const uint64_t ch = (2ull * k_heads + v_heads) * kHead, qkr = 2ull * k_heads * kHead, in = (uint64_t) v_heads * kHead;
+  delta_body<1, true>(ctrl.qkv + t0 * ch, ctrl.qk + t0 * qkr, ctrl.g + t0 * v_heads, ctrl.b + t0 * v_heads, n_tok,
+                      k_heads, v_heads, ctrl.rings[r], slots, cur, keep, ctrl.out + t0 * in, ctrl.z + t0 * in, eps,
+                      norm_w, side, (uint32_t) t0);
+}
+
+#if defined(__CUDACC__)
+__global__ __launch_bounds__(2 * kHead / kDeltaSplit) void delta_split8_ctrl_kernel(Q4xDeltaFusedCtrl ctrl,
+                                                                                    uint32_t k_heads, uint32_t v_heads,
+                                                                                    uint32_t slots) {
+  const uint32_t r = blockIdx.z;
+  const uint64_t t0 = ctrl.off[r];
+  const uint32_t n_tok = ctrl.len[r], cur = ctrl.cur[r];
+  const uint32_t keep = n_tok < slots ? n_tok : slots;
+  const uint64_t ch = (2ull * k_heads + v_heads) * kHead, qkr = 2ull * k_heads * kHead, in = (uint64_t) v_heads * kHead;
+  delta_split8_body(ctrl.qkv + t0 * ch, ctrl.qk + t0 * qkr, ctrl.g + t0 * v_heads, ctrl.b + t0 * v_heads, n_tok,
+                    k_heads, v_heads, ctrl.rings[r], slots, cur, keep, ctrl.out + t0 * in);
+}
+#endif
+
 template <uint32_t N>
 bool launch_ssm_prep_n(const Q4xSsmPrepRun* runs, uint32_t m, uint32_t k_heads, uint32_t v_heads, const float* conv_w,
                        const float* dt, const float* a, float eps, uint32_t slots, hipStream_t s) {
@@ -1125,5 +1180,43 @@ extern "C" bool q4x_gated_norm(const float* x, const float* w, const float* z, u
   }
   gated_norm_kernel<<<dim3(heads, launches::grid_y(n_tok)), kHead, 0, st(stream)>>>(x, w, z, n_tok, eps, y,
                                                                                     side_of(side));
+  return ok();
+}
+
+extern "C" bool q4x_ssm_prep_ctrl(const Q4xSsmPrepCtrl* ctrl, uint32_t k_heads, uint32_t v_heads, uint32_t dim,
+                                  uint32_t taps, const float* conv_w, const float* dt, const float* a, float eps,
+                                  uint32_t slots, void* stream) {
+  if (!ctrl || !ctrl->n_runs || !ctrl->x || !ctrl->y || !ctrl->qk || !ctrl->rings || !ctrl->off || !ctrl->len ||
+      !ctrl->cur || !k_heads || !v_heads || v_heads % k_heads || dim != kHead || taps != 4 || !conv_w || !slots ||
+      ((dt != nullptr) != (a != nullptr)) || 2ull * k_heads + v_heads > UINT32_MAX / kHead)
+    return false;
+  if (dt && (!ctrl->alpha || !ctrl->beta || !ctrl->g || !ctrl->b)) return false;
+  const hipStream_t s = st(stream);
+  const dim3 g(2u * k_heads + v_heads, ctrl->n_runs);
+  if (ctrl->all_one)
+    ssm_prep_ctrl_kernel<true><<<g, kHead, 0, s>>>(*ctrl, k_heads, v_heads, conv_w, dt, a, eps, slots);
+  else
+    ssm_prep_ctrl_kernel<false><<<g, kHead, 0, s>>>(*ctrl, k_heads, v_heads, conv_w, dt, a, eps, slots);
+  return ok();
+}
+
+extern "C" bool q4x_delta_fused_ctrl(const Q4xDeltaFusedCtrl* ctrl, uint32_t k_heads, uint32_t v_heads, uint32_t dim,
+                                     float eps, uint32_t slots, const float* norm_w, const Q4xX16* side, void* stream) {
+  if (!ctrl || !ctrl->n_runs || !ctrl->n_tok || !ctrl->max_len || !ctrl->qkv || !ctrl->g || !ctrl->b || !ctrl->z ||
+      !ctrl->qk || !ctrl->out || !ctrl->rings || !ctrl->off || !ctrl->len || !ctrl->cur || !k_heads || !v_heads ||
+      v_heads % k_heads || dim != kHead || !slots || !norm_w || !side_ok(side))
+    return false;
+  if (side && side->x16 && side->cols != (uint64_t) v_heads * kHead) return false;
+  const hipStream_t s = st(stream);
+#if defined(__CUDACC__)
+  if (ctrl->max_len >= 2u && ctrl->n_runs <= 8u && (uint64_t) ctrl->n_runs * v_heads <= 64u) {
+    delta_split8_ctrl_kernel<<<dim3(v_heads, kDeltaSplit, ctrl->n_runs), 2 * kHead / kDeltaSplit, 0, s>>>(
+        *ctrl, k_heads, v_heads, slots);
+    if (!ok()) return false;
+    return q4x_gated_norm(ctrl->out, norm_w, ctrl->z, ctrl->n_tok, v_heads, kHead, eps, ctrl->out, side, stream);
+  }
+#endif
+  delta_norm_ctrl_kernel<<<dim3(v_heads, 1, ctrl->n_runs), 2 * kHead, 0, s>>>(*ctrl, k_heads, v_heads, eps, slots,
+                                                                              norm_w, side_of(side));
   return ok();
 }

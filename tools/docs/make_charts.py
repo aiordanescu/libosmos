@@ -54,6 +54,7 @@ THEMES = {
             "Qwen4-FP8":  "#0D9488",  # Deep Teal (lossless FP8)
             "Qwen4-FP8-int4": "#14B8A6", # Vivid Turquoise (Qwen4-FP8 --int4 W4A4)
             "NemoChonk-int4": "#2563EB", # Electric Royal Blue (NemoChonk-Nano 95B --int4 W4A4)
+            "NemoChonk-Q1": "#0EA5E9", # Bright Cerulean (NemoChonk-Nano 95B IQ1_M single-5090)
             "NemoChonk-Q5": "#0284C7", # Vivid Sky-Blue (NemoChonk-Nano 95B + Q5_K/Q5_KR overlay)
             "NemoChonk-Q8": "#0369A1", # Deep Cerulean (NemoChonk-Nano 95B + Q8_0 overlay)
             "NemoChonk":    "#4338CA", # Deep Royal Indigo (NemoChonk-Nano 95B lossless)
@@ -98,6 +99,7 @@ THEMES = {
             "Qwen4-FP8":  "#2DD4BF",  # Bright Teal (lossless FP8)
             "Qwen4-FP8-int4": "#5EEAD4", # Luminous Aqua (Qwen4-FP8 --int4 W4A4)
             "NemoChonk-int4": "#60A5FA", # Luminous Blue (NemoChonk-Nano 95B --int4 W4A4)
+            "NemoChonk-Q1": "#38BDF8", # Electric Sky-Blue (NemoChonk-Nano 95B IQ1_M single-5090)
             "NemoChonk-Q5": "#7DD3FC", # Bright Ice-Sky (NemoChonk-Nano 95B + Q5_K/Q5_KR overlay)
             "NemoChonk-Q8": "#38BDF8", # Vivid Cerulean (NemoChonk-Nano 95B + Q8_0 overlay)
             "NemoChonk":    "#818CF8", # Vivid Indigo (NemoChonk-Nano 95B lossless)
@@ -889,6 +891,201 @@ def make_dflash2_scaling(mode):
     plt.close(fig)
 
 
+# ---------------------------------------------------------------------------
+# Chart 6: NVIDIA Blackwell (1x & 2x RTX 5090) Multi-Stream Decode & v0.35.3 DS4 Speedup
+# ---------------------------------------------------------------------------
+def make_blackwell_scaling(mode):
+    t = THEMES[mode]
+    setup_rc(t)
+
+    fig = plt.figure(figsize=(20.8, 5.85), dpi=200)
+    gs = gridspec.GridSpec(1, 2, width_ratios=[1.85, 1.0], wspace=0.17)
+    ax1 = fig.add_subplot(gs[0])
+    ax2 = fig.add_subplot(gs[1])
+
+    # Left panel: Best-of-mode aggregate decode scaling (1 vs 4 vs 8 streams, 0-ULP bit-exact)
+    # Packs ordered by peak throughput; 1x5090 / 2x5090 CPU-offload configs highlighted with *
+    labels = [
+        "Qwen4-FP8\n--int4\n1×5090",
+        "osmos35b\n35B QAT\n1×5090",
+        "Qwen4-FP8\nLossless\n2×5090",
+        "Muse-Glimmer\n30B Dense\n1×5090",
+        "NemoChonk Q8\n95B MXFP4\n2×5090",
+        "NemoChonk Q1\n95B IQ1_M\n1×5090",
+        "NemoChonk BF16\n95B Lossless\n2×5090",
+        "NemoChonk BF16\n95B Offload*\n1×5090+CPU",
+        "DS-1214-s Q5\n768B Stream*\n2×5090+CPU",
+        "DS-1214-s Q5\n768B Stream*\n1×5090+CPU",
+        "DS-1214 Q2XL\n768B Stream*\n2×5090+CPU",
+    ]
+    is_int4 = ["--int4" in lb for lb in labels]
+    # S=1 (drafted), S=4 (best of drafted/plain), S=8 (best of drafted/plain; 0 for S=4-only DS4)
+    s1 = [262.8,  225.9, 238.9, 192.4, 211.3, 221.2, 175.5, 114.0, 42.2, 28.7, 26.3]
+    s4 = [767.2,  764.3, 599.1, 519.7, 456.6, 454.3, 411.2, 172.0, 73.8, 48.7, 44.2]
+    s8 = [1103.0, 1058.2, 855.4, 699.8, 599.7, 572.2, 534.8, 188.7,  0.0,  0.0,  0.0]
+
+    x = np.arange(len(labels))
+    w = 0.265
+    b1 = ax1.bar(x - w, s1, width=w, color=t["s1"], label="1 stream", zorder=3)
+    b4 = ax1.bar(x,     s4, width=w, color=t["s4"], label="4 streams", zorder=3)
+    b8 = ax1.bar(x + w, s8, width=w, color=t["s8"], label="8 streams", zorder=3)
+    for bars in (b1, b4, b8):
+        for bar, flag in zip(bars, is_int4):
+            if flag and bar.get_height() > 0:
+                bar.set_hatch("///")
+                bar.set_edgecolor(t["bg"])
+                bar.set_linewidth(0.5)
+
+    style_ax(ax1, t, "y")
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(labels, fontsize=7.5, fontweight="medium")
+    ax1.set_ylabel("Aggregate Decode Throughput (tok/s)", fontsize=9.8, fontweight="semibold", labelpad=7)
+    ax1.set_ylim(0, 1255)
+    ax1.set_title("Multi-Stream Decode Scaling on 1× & 2× RTX 5090 (0-ULP Bit-Exact)", fontsize=10.5, fontweight="semibold", pad=10)
+
+    for bars in (b1, b4, b8):
+        for bar in bars:
+            h = bar.get_height()
+            if h <= 0:
+                continue
+            ax1.text(
+                bar.get_x() + bar.get_width() / 2, h + 12.0,
+                f"{h:.0f}" if h >= 100 else f"{h:.1f}",
+                ha="center", va="bottom", fontsize=6.6, fontweight="semibold", color=t["fg"],
+            )
+
+    # Right panel: v0.35.0 -> v0.35.3 DeepSeek-V4.1-Flash (768B) speedup (latency reduction, lower is better)
+    metrics = [
+        "4×8 Agent Wall\n(128K · 2×5090)",
+        "Agent TTFT p95\n(128K · 2×5090)",
+        "4×2K Prefill\n(Plain · 2×5090)",
+        "Agent TTFT p50\n(128K · 2×5090)",
+        "2K Prompt Step\n(DS4_PROFILE)",
+    ]
+    v350 = [1009.2, 109.14, 83.63, 26.86, 18.18]
+    v353 = [ 504.8,  50.52, 26.07,  7.99,  7.29]
+    speedups = [a / b for a, b in zip(v350, v353)]
+    y2 = np.arange(len(metrics))[::-1]
+    h2 = 0.34
+
+    style_ax(ax2, t, "x")
+    ax2.set_xscale("log")
+    ax2.barh(y2 + h2 / 2, v350, height=h2, color=t["muted"], alpha=0.58, label="v0.35.0 (Q2_K_XL before)", zorder=3)
+    ax2.barh(y2 - h2 / 2, v353, height=h2, color=t["models"]["DS-1214-s"], label="v0.35.3 (0-spill + Ds4StageRing)", zorder=3)
+
+    ax2.set_yticks(y2)
+    ax2.set_yticklabels(metrics, fontsize=8.3, fontweight="semibold")
+    ax2.set_xlim(3.5, 4800)
+    ax2.set_xlabel("Latency / Wall Time (seconds, log scale — lower is better)", fontsize=9.3, fontweight="semibold", labelpad=6)
+    ax2.set_title("768B DeepSeek-V4.1-Flash (Q2_K_XL): v0.35.0 → v0.35.3 Speedup", fontsize=10.3, fontweight="semibold", pad=10)
+    ax2.legend(loc="lower right", frameon=True, facecolor=t["bg"], edgecolor=t["spine"], fontsize=7.6)
+
+    for yi, a, b, sp in zip(y2, v350, v353, speedups):
+        ax2.text(a * 1.12, yi + h2 / 2, f"{a:.1f}s", va="center", ha="left", fontsize=7.4, color=t["muted"], fontweight="medium")
+        ax2.text(b * 1.12, yi - h2 / 2, f"{b:.1f}s  ({sp:.2f}×)", va="center", ha="left", fontsize=7.8, color=t["models"]["DS-1214-s"], fontweight="bold")
+
+    ax1.legend(
+        handles=[
+            Patch(facecolor=t["s1"], edgecolor="none", label="1 stream"),
+            Patch(facecolor=t["s4"], edgecolor="none", label="4 streams"),
+            Patch(facecolor=t["s8"], edgecolor="none", label="8 streams"),
+            Patch(facecolor=t["muted"], edgecolor=t["bg"], hatch="///", label="Opt-in --int4 W4A4"),
+        ],
+        loc="upper right", frameon=True, facecolor=t["bg"], edgecolor=t["spine"], fontsize=8.4,
+    )
+    fig.suptitle(
+        "NVIDIA Blackwell (1× & 2× RTX 5090): Multi-Stream Scaling & v0.35.3 768B Acceleration",
+        fontsize=13.2, fontweight="bold", y=0.968, color=t["fg"],
+    )
+    fig.text(
+        0.5, 0.014,
+        "2× RTX 5090 (sm_120, 32 GB each) · Threadripper 7960X · 96 GB DDR5-6400 · Samsung 990 PRO · osmos v0.35.3 · 0-ULP bit-exact (drafted == plain == 1×GPU == 2×GPU)  ·  "
+        "*osmos-evo-1214-s (768B official, 2×5090+CPU): 276.4 s 4×8 agent wall (3.3 s TTFT p50) · 19.0 s 4×2K prefill · 73.8 tok/s S=4",
+        ha="center", va="bottom", fontsize=7.4, color=t["muted"],
+    )
+
+    fig.subplots_adjust(left=0.045, right=0.985, top=0.865, bottom=0.175)
+    fig.savefig(OUT_DIR / f"blackwell_scaling-{mode}.png", dpi=200, facecolor=t["bg"])
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# Chart 7: NVIDIA Blackwell Single-Stream Coding Session Replay Speed (osmos-api)
+# ---------------------------------------------------------------------------
+def make_blackwell_session(mode):
+    t = THEMES[mode]
+    setup_rc(t)
+
+    # (label, color_key, drafted_tps, plain_tps_or_None, is_int4, note)
+    rows = [
+        ("NemoChonk Q1 (95B · 1×5090)",     "NemoChonk-Q1",   284.5, 219.6, False, "284.5 tok/s  ·  4.9 s wall · 0.16 s TTFT p50 · 8/8 in-place · plain 219.6 (8/8 exact)"),
+        ("NemoChonk Q8 (95B · 2×5090)",     "NemoChonk-Q8",   276.0, None,  False, "276.0 tok/s  ·  5.8 s wall · 0.14 s TTFT p50 · 8/8 in-place · inline MTP"),
+        ("osmos35b (35B · 1×5090)",         "osmos35b",       251.3, 155.7, False, "251.3 tok/s  ·  5.5 s wall · 0.13 s TTFT p50 · 8/8 in-place · plain 155.7 (8/8 exact)"),
+        ("Qwen4-FP8 --int4 (35B · 1×5090)", "Qwen4-FP8-int4", 247.2, 158.8, True,  "247.2 tok/s  ·  7.5 s wall · 0.25 s TTFT p50 · W4A4 + MTP · plain 158.8 (8/8 exact)"),
+        ("Qwen4-FP8 (35B · 2×5090)",        "Qwen4-FP8",      219.4, None,  False, "219.4 tok/s  ·  8.5 s wall · 0.26 s TTFT p50 · lossless FP8 · inline MTP"),
+        ("Muse-Glimmer (30B · 1×5090)",     "Muse-Glimmer",   213.6, 89.6,  False, "213.6 tok/s  · 11.8 s wall · 30B dense DFlash2 · plain 89.6 (2.38×, 8/8 exact)"),
+        ("NemoChonk BF16 (95B · 2×5090*)",  "NemoChonk",      210.1, None,  False, "210.1 tok/s  ·  7.2 s wall · 0.16 s TTFT p50 · lossless BF16 + 24T CPU · 8/8 in-place"),
+        ("NemoChonk BF16 (95B · 1×5090*)",  "NemoChonk-Q5",   118.5, None,  False, "118.5 tok/s  · 17.8 s wall · 0.76 s TTFT p50 · 29+29 GiB offload · 8/8 == 2×5090"),
+        ("DS-1214-s Q5 (768B · 2×5090*)",   "DS-1214-s",       51.8, None,  False, "51.8 tok/s   · 51.8 s wall · 1.75 s TTFT p50 · 58.5+37.9 GiB + NVMe · 8/8 in-place"),
+        ("DS-1214-s Q5 (768B · 1×5090*)",   "DS-1214-UD",      33.4, None,  False, "33.4 tok/s   · 66.8 s wall · 1.94 s TTFT p50 · single 5090 + 24T CPU · 8/8 == 2×5090"),
+        ("DS-1214 Q2XL (768B · 2×5090*)",   "DS-1214",         30.4, None,  False, "30.4 tok/s   · 94.6 s wall · 3.51 s TTFT p50 · 58.5+79.3 GiB + NVMe · 8/8 in-place"),
+        ("DS-1214 Q2XL (768B · 1×5090*)",   "DS-1214-Q2XL",    22.6, None,  False, "22.6 tok/s   · 125.4 s wall · 5.56 s TTFT p50 · single 5090 + 24T CPU · 8/8 == 2×5090"),
+    ]
+
+    fig, ax = plt.subplots(figsize=(15.8, 7.0), dpi=200)
+    style_ax(ax, t, "x")
+    y = np.arange(len(rows))[::-1]
+    bars = ax.barh(
+        y, [r[2] for r in rows], height=0.64,
+        color=[t["models"][r[1]] for r in rows], zorder=3, edgecolor="none",
+    )
+    for bar, r in zip(bars, rows):
+        if r[4]:
+            bar.set_hatch("///")
+            bar.set_edgecolor(t["bg"])
+            bar.set_linewidth(0.6)
+
+    py = [yi for yi, r in zip(y, rows) if r[3] is not None]
+    px = [r[3] for r in rows if r[3] is not None]
+    ax.scatter(
+        px, py, marker="D", s=46,
+        facecolor=t["bg"], edgecolor=t["fg"], linewidth=1.6, zorder=5,
+        label="Plain decode (drafter off, 8/8 bit-exact vs drafted)",
+    )
+    int4_patch = Patch(facecolor=t["models"]["Qwen4-FP8-int4"], edgecolor=t["bg"], hatch="///",
+                       label="Opt-in --int4 W4A4 (0-ULP bit-exact)")
+    h_leg, l_leg = ax.get_legend_handles_labels()
+    h_leg.append(int4_patch)
+    l_leg.append(int4_patch.get_label())
+
+    ax.set_yticks(y)
+    ax.set_yticklabels([r[0] for r in rows], fontsize=8.8, fontweight="semibold")
+    ax.set_xlim(0, 645)
+    ax.set_xlabel("Median Coding-Session Decode Speed (tok/s)", fontsize=9.6, fontweight="semibold", labelpad=6)
+    ax.legend(handles=h_leg, labels=l_leg, loc="lower right", frameon=True,
+              facecolor=t["bg"], edgecolor=t["spine"], fontsize=8.0)
+
+    for bar, r in zip(bars, rows):
+        ax.text(
+            bar.get_width() + 6.5, bar.get_y() + bar.get_height() / 2,
+            r[5], va="center", ha="left", fontsize=7.8, fontweight="medium", color=t["fg"],
+        )
+
+    fig.suptitle(
+        "NVIDIA Blackwell (1× & 2× RTX 5090): Coding Session Replay Speed (osmos-api)",
+        fontsize=13.0, fontweight="bold", y=0.968, color=t["fg"],
+    )
+    fig.text(
+        0.5, 0.014,
+        "osmos v0.35.3 · tools/serve/session_bench.py --fast (8-step real multi-turn rig coding session, greedy, 0 loops, 8/8 parsed) · *with 24T CPU offload · 100% 0-ULP (drafted == plain == 1×GPU == 2×GPU)",
+        ha="center", va="bottom", fontsize=7.5, color=t["muted"],
+    )
+
+    fig.subplots_adjust(left=0.21, right=0.985, top=0.905, bottom=0.105)
+    fig.savefig(OUT_DIR / f"blackwell_session-{mode}.png", dpi=200, facecolor=t["bg"])
+    plt.close(fig)
+
+
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     for mode in ("light", "dark"):
@@ -897,7 +1094,9 @@ def main():
         make_session_speed(mode)
         make_quality_eval(mode)
         make_dflash2_scaling(mode)
-    print(f"Generated 10 charts in {OUT_DIR}")
+        make_blackwell_scaling(mode)
+        make_blackwell_session(mode)
+    print(f"Generated 14 charts in {OUT_DIR}")
 
 
 if __name__ == "__main__":

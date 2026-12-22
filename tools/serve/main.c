@@ -284,7 +284,7 @@ int main(int argc, char **argv)
     rc = die(err);
     goto cleanup;
   }
-  sv.whole = osmos_whole(sv.e);
+  sv.whole = osmos_whole(sv.e), sv.discrete = osmos_discrete(sv.e);
   sv.round_tokens = osmos_round_tokens(sv.e);
   sv.window = osmos_seed_window(sv.e);
   if ((uint32_t)a.lanes > sv.round_tokens)

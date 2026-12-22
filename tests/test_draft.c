@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "osmos/m5/forward.h"
 #include "osmos/run/draft.h"
 
 static void check(bool ok, const char *what)
@@ -223,6 +224,46 @@ int main(void)
     check(fabsf(d_lo.row - 0.55f) < 1e-6f && fabsf(bc_lo - 1.06f) < 1e-6f, "heavy streaming <=0.35 clamps");
     check(fabsf(d_mid.row - 0.40f) < 1e-5f && fabsf(bc_mid - 1.09f) < 1e-5f, "0.50 interpolates midpoint");
     check(d_mid.gamma == 1.0f && d_lo.gamma == 1.0f && d_lo.step == 0.0f, "DS4 depth step=0 gamma=1");
+  }
+
+  /* m5_mtp_depth_costs: APU (gfx1151) vs discrete GPU (Blackwell sm_120 1-GPU, multi-GPU, and CPU-offload) curves */
+  {
+    float row = 0.0f, step = 0.0f;
+    /* APU paths stay exact gfx1151 values (even if cpu_offload is set, only discrete GPUs take offload curve) */
+    m5_mtp_depth_costs(1u, false, 1u, false, false, false, &row, &step);
+    check(fabsf(row - 0.09f) < 1e-6f && fabsf(step - 0.032f) < 1e-6f, "M5 APU BF16 S=1");
+    m5_mtp_depth_costs(8u, false, 1u, false, true, true, &row, &step);
+    check(fabsf(row - 0.44f) < 1e-6f && fabsf(step - 0.045f) < 1e-6f, "M5 APU Q8 S=8");
+    m5_mtp_depth_costs(4u, false, 1u, true, true, false, &row, &step);
+    check(fabsf(row - 0.29f) < 1e-6f && fabsf(step - 0.049f) < 1e-6f, "M5 APU INT4 S=4");
+    /* Discrete 1-GPU paths reflect higher Blackwell marginal verify row cost at S=4,8 */
+    float r1 = 0.0f, r2 = 0.0f, r4 = 0.0f, r8 = 0.0f, r12 = 0.0f, s_q8 = 0.0f;
+    m5_mtp_depth_costs(1u, true, 1u, false, true, false, &r1, &s_q8);
+    m5_mtp_depth_costs(2u, true, 1u, false, true, false, &r2, &s_q8);
+    m5_mtp_depth_costs(4u, true, 1u, false, true, false, &r4, &s_q8);
+    m5_mtp_depth_costs(8u, true, 1u, false, true, false, &r8, &s_q8);
+    m5_mtp_depth_costs(12u, true, 1u, false, true, false, &r12, &s_q8);
+    check(r1 > 0.0f && r1 < r2 && r2 < r4 && r4 < r8 && r8 <= r12, "M5 discrete 1-GPU Q8 monotonic in lanes");
+    check(r4 > 0.40f && r8 > 0.52f && s_q8 > 0.0f, "M5 discrete 1-GPU Q8 S=4,8 higher than gfx1151");
+    /* Discrete multi-GPU Q8 lowers S=2,8 marginal verify cost for 2x aggregate GDDR7 bandwidth */
+    float m2 = 0.0f, m8 = 0.0f;
+    m5_mtp_depth_costs(2u, true, 2u, false, true, false, &m2, NULL);
+    m5_mtp_depth_costs(8u, true, 2u, false, true, false, &m8, NULL);
+    check(m2 < r2 && m8 < r8 && m2 > 0.0f, "M5 discrete multi-GPU Q8 lowers S=2,8 verify cost");
+    float rb8 = 0.0f, sb = 0.0f, ri8 = 0.0f, si = 0.0f;
+    m5_mtp_depth_costs(8u, true, 2u, false, false, false, &rb8, &sb);
+    m5_mtp_depth_costs(8u, true, 2u, true, true, false, &ri8, &si);
+    check(rb8 >= 0.50f && sb > 0.032f, "M5 discrete BF16 S=8 and step");
+    check(ri8 > 0.40f && si > 0.049f, "M5 discrete INT4 S=8 and step");
+    /* Discrete CPU-offload curve reflects DDR5 CPU expert fanout cost (tighter than all-VRAM at S=1..8) */
+    float c1 = 0.0f, c2 = 0.0f, c4 = 0.0f, c8 = 0.0f, c12 = 0.0f, cs = 0.0f;
+    m5_mtp_depth_costs(1u, true, 1u, false, false, true, &c1, &cs);
+    m5_mtp_depth_costs(2u, true, 1u, false, false, true, &c2, NULL);
+    m5_mtp_depth_costs(4u, true, 1u, false, false, true, &c4, NULL);
+    m5_mtp_depth_costs(8u, true, 1u, false, false, true, &c8, NULL);
+    m5_mtp_depth_costs(12u, true, 1u, false, false, true, &c12, NULL);
+    check(c1 > 0.10f && c1 < c2 && c2 < c4 && c4 < c8 && c8 < c12 && c12 < 1.0f, "M5 CPU-offload monotonic in lanes");
+    check(c8 > rb8 && cs > sb, "M5 CPU-offload S=8 row and step cost higher than all-VRAM");
   }
 
   printf("[test_draft] ok\n");

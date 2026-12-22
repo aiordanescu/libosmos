@@ -30,7 +30,7 @@ static void attn_needs(const MgForward *f, int l, uint32_t n, bool *all_w4, bool
   *need_xn = !(p_q && p_k && p_v && p_g) || (*need_w4 && *need_act) || f->probe != NULL;
 }
 
-static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l)
+static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, const MgGraphShape *gs)
 {
   const MgGeometry *g = &f->w->geo;
   const MgLayer *L = &f->w->layer[l];
@@ -93,43 +93,89 @@ static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n,
   const AttnRows kv_fmt = is_swa ? ATTN_ROWS_F16 : mg_attn_rows(f->kv_type);
   AttnCore *core = is_swa ? f->attn_swa : f->attn_glob;
 
-  MgKvRun qkr[MG_MAX_RUNS];
-  AttnStep ast[MG_MAX_RUNS];
-  for (uint32_t r = 0; r < runs; r++)
+  if (ok && gs)
   {
-    const uint64_t o = run[r].off;
-    MgSeq *s = run[r].s;
-    void *kc = is_swa ? s->skc[f->swa_of[l]] : f->gkc[f->glob_of[l]];
-    void *vc = is_swa ? s->svc[f->swa_of[l]] : f->gvc[f->glob_of[l]];
-    const int32_t *pages = is_swa ? NULL : s->kv.d_pages;
-    qkr[r] = (MgKvRun){.q = f->q + o * qdim,
-                       .k = f->k + o * kvdim,
-                       .v = f->v + o * kvdim,
-                       .k_cache = kc,
-                       .v_cache = vc,
-                       .pages = pages,
-                       .n_tok = run[r].len,
-                       .pos0 = s->pos};
-    ast[r] = (AttnStep){.q = f->q + o * qdim,
-                        .n_tok = run[r].len,
-                        .pos0 = (uint32_t)s->pos,
-                        .keys = {.k = kc,
-                                 .v = vc,
-                                 .n_keys = is_swa ? (uint32_t)(s->pos + (int32_t)run[r].len) : f->max_ctx,
-                                 .block_table = pages},
-                        .gate = f->gate + o * qdim,
-                        .out = att_x16 ? NULL : f->att + o * qdim,
-                        .read = false,
-                        .x16 = att_x16 ? f->x16 : NULL,
-                        .overflow = att_x16 ? f->overflow : NULL,
-                        .x16_row0 = att_x16 ? (uint32_t)o : 0u};
+    const MgStepCtrl *dc = f->dev_ctrl;
+    const uint32_t layer_idx = is_swa ? (uint32_t)f->swa_of[l] : (uint32_t)f->glob_of[l];
+    const MgKvCtrl kvc = {.q = f->q,
+                          .k = f->k,
+                          .v = f->v,
+                          .global_kc = is_swa ? NULL : f->gkc[layer_idx],
+                          .global_vc = is_swa ? NULL : f->gvc[layer_idx],
+                          .pos0 = dc->pos0,
+                          .off = dc->off,
+                          .len = dc->len,
+                          .pages = is_swa ? NULL : dc->pages,
+                          .swa_k_slab = is_swa ? dc->swa_k_slab : NULL,
+                          .swa_v_slab = is_swa ? dc->swa_v_slab : NULL,
+                          .swa_layer_bytes = is_swa ? dc->swa_layer_bytes : NULL,
+                          .layer_idx = layer_idx,
+                          .n_runs = gs->runs,
+                          .max_tok = gs->len_bucket};
+    const AttnMg16Ctrl actrl = {.q = f->q,
+                                .gate = f->gate,
+                                .out = att_x16 ? NULL : f->att,
+                                .x16 = att_x16 ? f->x16 : NULL,
+                                .overflow = att_x16 ? f->overflow : NULL,
+                                .global_kc = is_swa ? NULL : f->gkc[layer_idx],
+                                .global_vc = is_swa ? NULL : f->gvc[layer_idx],
+                                .pos0 = dc->pos0,
+                                .off = dc->off,
+                                .len = dc->len,
+                                .run_of = dc->run_of,
+                                .pages = is_swa ? NULL : dc->pages,
+                                .swa_k_slab = is_swa ? dc->swa_k_slab : NULL,
+                                .swa_v_slab = is_swa ? dc->swa_v_slab : NULL,
+                                .swa_layer_bytes = is_swa ? dc->swa_layer_bytes : NULL,
+                                .layer_idx = layer_idx,
+                                .n_runs = gs->runs,
+                                .n_tok = gs->n,
+                                .max_len = gs->len_bucket,
+                                .max_ch = is_swa ? gs->swa_ch : gs->glob_ch};
+    ok = mg_qk_rope_kv_ctrl(&kvc, H, KV, hd, mg_fv(f, L->q_norm), mg_fv(f, L->k_norm), g->rms_eps, is_swa,
+                            g->rope_base, (uint32_t)kv_fmt, is_swa ? f->swa_ring : 0u, is_swa ? 0u : KV_PAGE_TOKENS,
+                            f->st) &&
+         attn_core_run_mg16_ctrl(core, &actrl, f->st);
   }
-  ok = ok &&
-       mg_qk_rope_kv_runs(qkr, runs, H, KV, hd, mg_fv(f, L->q_norm), mg_fv(f, L->k_norm), g->rms_eps, is_swa,
-                          g->rope_base, (uint32_t)kv_fmt, is_swa ? f->swa_ring : 0u, is_swa ? 0u : KV_PAGE_TOKENS,
-                          f->st) &&
-       mg_part(f, 2, &t) && attn_core_run_many(core, ast, runs, f->st) && mg_part(f, 3, &t) &&
-       mg_seen(f, "attn_out_x", l, f->att, (uint64_t)n * qdim, false);
+  else if (ok)
+  {
+    MgKvRun qkr[MG_MAX_RUNS];
+    AttnStep ast[MG_MAX_RUNS];
+    for (uint32_t r = 0; r < runs; r++)
+    {
+      const uint64_t o = run[r].off;
+      MgSeq *s = run[r].s;
+      void *kc = is_swa ? s->skc[f->swa_of[l]] : f->gkc[f->glob_of[l]];
+      void *vc = is_swa ? s->svc[f->swa_of[l]] : f->gvc[f->glob_of[l]];
+      const int32_t *pages = is_swa ? NULL : s->kv.d_pages;
+      qkr[r] = (MgKvRun){.q = f->q + o * qdim,
+                         .k = f->k + o * kvdim,
+                         .v = f->v + o * kvdim,
+                         .k_cache = kc,
+                         .v_cache = vc,
+                         .pages = pages,
+                         .n_tok = run[r].len,
+                         .pos0 = s->pos};
+      ast[r] = (AttnStep){.q = f->q + o * qdim,
+                          .n_tok = run[r].len,
+                          .pos0 = (uint32_t)s->pos,
+                          .keys = {.k = kc,
+                                   .v = vc,
+                                   .n_keys = is_swa ? (uint32_t)(s->pos + (int32_t)run[r].len) : f->max_ctx,
+                                   .block_table = pages},
+                          .gate = f->gate + o * qdim,
+                          .out = att_x16 ? NULL : f->att + o * qdim,
+                          .read = false,
+                          .x16 = att_x16 ? f->x16 : NULL,
+                          .overflow = att_x16 ? f->overflow : NULL,
+                          .x16_row0 = att_x16 ? (uint32_t)o : 0u};
+    }
+    ok = mg_qk_rope_kv_runs(qkr, runs, H, KV, hd, mg_fv(f, L->q_norm), mg_fv(f, L->k_norm), g->rms_eps, is_swa,
+                            g->rope_base, (uint32_t)kv_fmt, is_swa ? f->swa_ring : 0u, is_swa ? 0u : KV_PAGE_TOKENS,
+                            f->st) &&
+         mg_part(f, 2, &t) && attn_core_run_many(core, ast, runs, f->st) && mg_part(f, 3, &t) &&
+         mg_seen(f, "attn_out_x", l, f->att, (uint64_t)n * qdim, false);
+  }
   if (ok && out_w4)
     ok = w4a4_quant_x(f->att, qdim, n, qdim, &f->w4_q, f->st) &&
          w4a4_mat(mg_w4a4(f, L->out), D, qdim, &f->w4_q, n, f->y, D, f->st);
@@ -187,14 +233,14 @@ static bool ffn(MgForward *f, uint32_t n, int l)
 }
 
 bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, bool fuse_out, bool head_x16,
-              bool *tap_done)
+              const MgGraphShape *gs, bool *tap_done)
 {
   const MgGeometry *g = &f->w->geo;
   const MgLayer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
   if (tap_done)
     *tap_done = false;
-  if (!attention(f, run, runs, n, l) || !mg_adapt(f, mg_adapter_row(l, MG_SITE_ATTN), f->y, n))
+  if (!attention(f, run, runs, n, l, gs) || !mg_adapt(f, mg_adapter_row(l, MG_SITE_ATTN), f->y, n))
     return false;
 
   /* Post-attention norm (1e-8) + residual add + Pre-FFN norm (1e-5) */

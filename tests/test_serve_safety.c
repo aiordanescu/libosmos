@@ -30,6 +30,7 @@
 struct Osmos
 {
   bool apart;
+  bool discrete; /* its own VRAM (osmos_discrete); false: a unified APU */
   uint32_t block;
   uint32_t kv_pages;
   uint32_t kv_page_tokens;
@@ -93,6 +94,7 @@ bool gpu_sleep_on_waits(void) { return true; }
 bool gpu_identity(char *out, size_t cap) { return snprintf(out, cap, "mock-gpu|gfx1151|107374182400") > 0; }
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
 bool osmos_whole(const Osmos *e) { return (void)e, true; }
+bool osmos_discrete(const Osmos *e) { return e && e->discrete; }
 uint32_t osmos_block(const Osmos *e) { return e ? e->block : 0; }
 uint32_t osmos_round_tokens(const Osmos *e) { return (void)e, 64; }
 uint32_t osmos_seed_window(const Osmos *e) { return (void)e, 0; }
@@ -889,7 +891,7 @@ static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *r
 {
   Server sv = {0};
   sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64;
-  sv.whole = true, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
+  sv.whole = true, sv.discrete = eng->discrete, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
   sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots, sv.slot_shared = g_session_slot_shared;
   if (rows_dir)
   {
@@ -1396,6 +1398,96 @@ static void test_multi_and_round(void)
       /* 4 lanes at 1M ctx with large KV page caps at half surplus (never exhausts RAM) */
       const uint32_t k1m = serve_auto_kv_tokens(1048576, 4, 100 * GiB, 20 * GiB, 10 * MiB, 0, true);
       assert(k1m > 1048576 && k1m < 4u * 1048576u);
+
+      /* G5: Phase-2 partial-chunk multi-lane prefill batching (discrete GPUs; a unified APU never packs one):
+         - resident (whole=true): primary >= 64 tok (200 tok) piggybacks 824 tok of a 1500-tok sibling into one
+           1024-tok batch (max_read_runs == 2, max_read_n == 1024), saving a full weight sweep on both !apart & apart
+         - streamed (whole=false): even a tiny 16-tok primary piggybacks 1008 tok of a 1500-tok sibling (streamed
+           sweeps pay full weight I/O regardless of token count)
+         - mark safety: a sibling with mark=500 is never packed past its mark boundary */
+      {
+        char *p200 = malloc(1024), *p1500b = malloc(8192), *in_pc = malloc(12288);
+        assert(p200 && p1500b && in_pc);
+        size_t n200 = (size_t)snprintf(p200, 1024, "800");
+        for (int i = 1; i < 200; i++)
+          n200 += (size_t)snprintf(p200 + n200, 1024 - n200, ",%d", (i % 9) + 2);
+        size_t n1500 = (size_t)snprintf(p1500b, 8192, "900");
+        for (int i = 1; i < 1500; i++)
+          n1500 += (size_t)snprintf(p1500b + n1500, 8192 - n1500, ",%d", (i % 9) + 2);
+        /* rid=10 (mark=1, 3 tok) runs solo first while stdin_reader parses rid=1 (200 tok) & rid=2 (1500 tok) */
+        const int w1 = snprintf(in_pc, 12288, "GEN 1 rid=10 mark=1 5,6,7\nGEN 2 rid=1 %s\nGEN 2 rid=2 %s\n", p200,
+                                p1500b);
+        Osmos eng_pc1 = {.apart = false, .discrete = true, .kv_pages = 32, .kv_page_tokens = 512, .read_delay_us = 25000, .next_tok = 7};
+        out_s = run_session(&eng_pc1, 3, true, in_pc, (size_t)w1, 3, 0, &rc);
+        assert(rc == 0 && strstr(out_s, "ERR ") == NULL && eng_pc1.max_read_runs == 2 && eng_pc1.max_read_n == 1024);
+        assert(strstr(out_s, "DONE 1 2 200 ") != NULL && strstr(out_s, "DONE 2 2 1500 ") != NULL);
+        free(out_s);
+
+        Osmos eng_pc2 = {.apart = true, .discrete = true, .kv_pages = 32, .kv_page_tokens = 512, .read_delay_us = 25000, .next_tok = 7};
+        out_s = run_session(&eng_pc2, 3, true, in_pc, (size_t)w1, 3, 0, &rc);
+        assert(rc == 0 && strstr(out_s, "ERR ") == NULL && eng_pc2.max_read_runs == 2 && eng_pc2.max_read_n == 1023);
+        assert(strstr(out_s, "DONE 1 2 200 ") != NULL && strstr(out_s, "DONE 2 2 1500 ") != NULL);
+        free(out_s);
+
+        /* unified APU: the 200-tok turn is read alone, never behind a piece of the 1500-tok prompt */
+        Osmos eng_apu = {.kv_pages = 32, .kv_page_tokens = 512, .read_delay_us = 25000, .next_tok = 7};
+        out_s = run_session(&eng_apu, 3, true, in_pc, (size_t)w1, 3, 0, &rc);
+        assert(rc == 0 && strstr(out_s, "ERR ") == NULL && eng_apu.max_read_runs == 1);
+        assert(strstr(out_s, "DONE 1 2 200 ") != NULL && strstr(out_s, "DONE 2 2 1500 ") != NULL);
+        free(out_s);
+
+        /* streamed (!whole): even 16-tok rid=1 piggybacks 1008 tok of rid=2 (1500 tok) */
+        const int w2 = snprintf(in_pc, 12288,
+                                "GEN 1 rid=10 mark=1 5,6,7\nGEN 2 rid=1 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16\nGEN 2 rid=2 %s\n",
+                                p1500b);
+        for (int disc = 0; disc < 2; disc++) /* unified APU, then discrete */
+        {
+          Osmos eng_pc3 = {.discrete = disc != 0, .kv_pages = 32, .kv_page_tokens = 512, .read_delay_us = 25000, .next_tok = 7};
+          Server sv3 = {0};
+          sv3.e = &eng_pc3, sv3.max_ctx = 4096, sv3.max_tokens = 1024, sv3.round_tokens = 64;
+          sv3.whole = false, sv3.discrete = eng_pc3.discrete, sv3.kv_pages = eng_pc3.kv_pages, sv3.kv_page_tokens = eng_pc3.kv_page_tokens;
+          sv3.eos[0] = 1, sv3.n_eos = 1, sv3.embd = 4;
+          Conv c3[3] = {{0}};
+          for (int i = 0; i < 3; i++)
+            assert(conv_create(&c3[i], &sv3));
+          int inp3[2], outp3[2];
+          assert(pipe(inp3) == 0 && pipe(outp3) == 0);
+          fflush(stdout);
+          const int saved3 = dup(STDOUT_FILENO);
+          assert(saved3 >= 0 && dup2(outp3[1], STDOUT_FILENO) >= 0);
+          close(outp3[1]);
+          PipeDriver drv3 = {.in_wfd = inp3[1],
+                             .out_rfd = outp3[0],
+                             .in_bytes = in_pc,
+                             .in_len = (size_t)w2,
+                             .want_dones = 3};
+          pthread_t th3;
+          assert(pthread_create(&th3, NULL, pipe_driver_thread, &drv3) == 0);
+          const int rc3 = serve_multi_fd(&sv3, c3, 3, true, inp3[0], false);
+          fflush(stdout);
+          assert(dup2(saved3, STDOUT_FILENO) >= 0);
+          close(saved3), close(inp3[0]);
+          pthread_join(th3, NULL);
+          assert(rc3 == 0 && strstr(drv3.out_buf, "ERR ") == NULL && eng_pc3.max_read_n == 1024 &&
+                 eng_pc3.max_read_runs == (disc ? 2u : 1u));
+          assert(strstr(drv3.out_buf, "DONE 1 2 16 ") != NULL && strstr(drv3.out_buf, "DONE 2 2 1500 ") != NULL);
+          free(drv3.out_buf);
+          for (int i = 0; i < 3; i++)
+            conv_destroy(&c3[i]);
+          images_destroy(&sv3.img);
+        }
+
+        /* mark safety: sibling rid=2 has mark=500 -> partial chunk must not cross mark=500 */
+        const int w3 = snprintf(in_pc, 12288, "GEN 1 rid=10 mark=1 5,6,7\nGEN 2 rid=1 %s\nGEN 2 rid=2 mark=500 %s\n",
+                                p200, p1500b);
+        Osmos eng_pc4 = {.apart = false, .discrete = true, .kv_pages = 32, .kv_page_tokens = 512, .read_delay_us = 25000, .next_tok = 7};
+        out_s = run_session(&eng_pc4, 3, true, in_pc, (size_t)w3, 3, 0, &rc);
+        assert(rc == 0 && strstr(out_s, "ERR ") == NULL && eng_pc4.max_read_runs == 2 &&
+               strstr(out_s, "PP 2 499 1500 ") != NULL);
+        assert(strstr(out_s, "DONE 1 2 200 ") != NULL && strstr(out_s, "DONE 2 2 1500 ") != NULL);
+        free(out_s);
+        free(p200), free(p1500b), free(in_pc);
+      }
     }
 
     /* H) 0.35.2 hardening: FATAL-is-terminal (stop_lanes & round_plan_lanes), alternating greedy/sampled coalescing,

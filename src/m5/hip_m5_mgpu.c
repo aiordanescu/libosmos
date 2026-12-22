@@ -1,5 +1,6 @@
 /* Mistral 5 multi-GPU bandwidth-weighted pipeline layer split (m5_impl.h) */
 #include <hip/hip_runtime_api.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,187 @@
 #include "osmos/gpu/w4a4.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
+
+typedef struct M5PipeChunk
+{
+  uint32_t off, len, n_seqs;
+  uint32_t min_pos, max_pos, max_len;
+  uint32_t seq_idx[M5_MAX_RUNS];
+  uint32_t tok_off[M5_MAX_RUNS];
+  uint32_t tok_len[M5_MAX_RUNS];
+  int32_t pos0[M5_MAX_RUNS];
+} M5PipeChunk;
+
+struct M5PipeWorker
+{
+  pthread_t thr;
+  pthread_mutex_t mu;
+  pthread_cond_t cv;
+  bool started, stop, active, done, abort, ok;
+  M5Forward *root;
+  const M5Run *run;
+  uint32_t n_seqs, n_chunks, produced;
+  M5PipeChunk ch[M5_PIPE_MAX_CHUNKS];
+  char err[OSMOS_ERR];
+};
+
+static void m5_pipe_fill_ctrl(M5Forward *st, uint32_t stage_d, const M5Run *run, const M5PipeChunk *c,
+                              const int32_t *tokens)
+{
+  const M5Geometry *g = &st->w->geo;
+  if (stage_d == 0u && tokens)
+    memcpy(st->pin_tok, tokens + c->off, (size_t)c->len * 4);
+  for (uint32_t sr = 0; sr < c->n_seqs; sr++)
+  {
+    const M5Seq *s0 = run[c->seq_idx[sr]].s;
+    M5Seq *sd = stage_d ? s0->stage_seq[stage_d] : (M5Seq *)s0;
+    st->pin_tok_off[sr] = c->tok_off[sr];
+    st->pin_tok_len[sr] = c->tok_len[sr];
+    st->pin_pos0[sr] = c->pos0[sr];
+    st->pin_pages[sr] = sd->kv.d_pages;
+    for (uint32_t t = 0; t < c->tok_len[sr]; t++)
+    {
+      st->pin_seq_of[c->tok_off[sr] + t] = sr;
+      st->pin_pos_of[c->tok_off[sr] + t] = (uint32_t)(c->pos0[sr] + 1 + (int32_t)t);
+    }
+    for (int l = st->layer_lo; l < st->layer_hi; l++)
+      if (g->is_gdp[l])
+      {
+        const int gi = g->gdp_idx[l];
+        st->pin_conv_ptrs[(size_t)gi * M5_MAX_RUNS + sr] = sd->conv_st[gi];
+        st->pin_ssm_ptrs[(size_t)gi * M5_MAX_RUNS + sr] = sd->ssm_st[gi];
+      }
+  }
+}
+
+static void *m5_pipe_worker_main(void *arg)
+{
+  struct M5PipeWorker *w = (struct M5PipeWorker *)arg;
+  M5Forward *root = w->root;
+  M5Forward *st1 = root->stages[1];
+  const M5Geometry *g = &root->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, S = (uint32_t)g->n_streams;
+
+  for (;;)
+  {
+    pthread_mutex_lock(&w->mu);
+    while (!w->active && !w->stop)
+      pthread_cond_wait(&w->cv, &w->mu);
+    if (w->stop)
+    {
+      pthread_mutex_unlock(&w->mu);
+      return NULL;
+    }
+    const M5Run *run = w->run;
+    const uint32_t n_seqs = w->n_seqs;
+    const uint32_t n_chunks = w->n_chunks;
+    pthread_mutex_unlock(&w->mu);
+
+    osmos_clear(w->err);
+    bool ok = hipSetDevice(st1->device_id) == hipSuccess;
+    if (!ok)
+      osmos_fail(w->err, "m5: hipSetDevice(%d) failed", st1->device_id);
+    if (ok && !overflow_settle(&st1->ovf, w->err))
+      ok = false;
+    for (uint32_t r = 0; ok && r < n_seqs; r++)
+    {
+      const M5Seq *s0 = run[r].s;
+      M5Seq *sd = s0->stage_seq[1];
+      if (s0->kv.n_pages > 0 && s0->kv.n_pages != sd->kv_synced)
+      {
+        const uint32_t from = s0->kv.n_pages > sd->kv_synced ? sd->kv_synced : 0u;
+        const uint32_t cnt = s0->kv.n_pages - from;
+        if (hipMemcpyAsync(sd->kv.d_pages + from, s0->kv.h_pages + from, (size_t)cnt * sizeof(int32_t),
+                           hipMemcpyHostToDevice, (hipStream_t)st1->st) != hipSuccess)
+          ok = false;
+        else
+          sd->kv_synced = s0->kv.n_pages;
+      }
+    }
+    if (!ok)
+    {
+      pthread_mutex_lock(&w->mu);
+      w->abort = true;
+      pthread_mutex_unlock(&w->mu);
+    }
+
+    for (uint32_t c = 0; ok && c < n_chunks; c++)
+    {
+      pthread_mutex_lock(&w->mu);
+      while (w->produced <= c && !w->abort)
+        pthread_cond_wait(&w->cv, &w->mu);
+      const bool aborted = w->abort;
+      pthread_mutex_unlock(&w->mu);
+      if (aborted)
+        break;
+
+      const M5PipeChunk *ch = &w->ch[c];
+      const size_t r_bytes = (size_t)ch->len * S * D * M5_F;
+      const size_t h_bytes = (size_t)ch->len * D * M5_F;
+      m5_pipe_fill_ctrl(st1, 1u, run, ch, NULL);
+      bool on_x1 = false;
+      ok = m5_ctrl_sync(st1) &&
+           hipMemcpyAsync(st1->R, root->h_bounce_R + (uint64_t)ch->off * S * D, r_bytes, hipMemcpyHostToDevice,
+                          (hipStream_t)st1->st) == hipSuccess &&
+           m5_layer_prep_at(st1, st1->layer_lo, ch->len, true, &on_x1);
+      for (int l = st1->layer_lo; ok && l < st1->layer_hi; l++)
+        ok = m5_layer(st1, ch->n_seqs, ch->len, ch->min_pos, ch->max_pos, ch->max_len, l, true, &on_x1);
+      ok = ok &&
+           hipMemcpyAsync(root->h_bounce_h + (uint64_t)ch->off * D, st1->h_out, h_bytes, hipMemcpyDeviceToHost,
+                          (hipStream_t)st1->st) == hipSuccess &&
+           gpu_stream_wait(st1->wait_ev, st1->st, false);
+      if (!ok || st1->pin_flags[0] || st1->pin_flags[1])
+      {
+        pthread_mutex_lock(&w->mu);
+        w->abort = true;
+        pthread_mutex_unlock(&w->mu);
+        break;
+      }
+    }
+
+    pthread_mutex_lock(&w->mu);
+    w->ok = ok;
+    w->active = false;
+    w->done = true;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+  }
+}
+
+static struct M5PipeWorker *m5_pipe_worker_create(M5Forward *root, char err[OSMOS_ERR])
+{
+  struct M5PipeWorker *w = calloc(1, sizeof *w);
+  if (!w)
+    return osmos_fail(err, "out of memory (m5 pipeline worker)"), NULL;
+  w->root = root;
+  if (pthread_mutex_init(&w->mu, NULL) != 0)
+    return free(w), osmos_fail(err, "m5: pipeline mutex init failed"), NULL;
+  if (pthread_cond_init(&w->cv, NULL) != 0)
+    return pthread_mutex_destroy(&w->mu), free(w), osmos_fail(err, "m5: pipeline cond init failed"), NULL;
+  if (pthread_create(&w->thr, NULL, m5_pipe_worker_main, w) != 0)
+    return pthread_cond_destroy(&w->cv), pthread_mutex_destroy(&w->mu), free(w),
+           osmos_fail(err, "m5: pipeline worker thread creation failed"), NULL;
+  w->started = true;
+  return w;
+}
+
+static void m5_pipe_worker_destroy(struct M5PipeWorker *w)
+{
+  if (!w)
+    return;
+  if (w->started)
+  {
+    pthread_mutex_lock(&w->mu);
+    w->stop = true;
+    w->abort = true;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->mu);
+    (void)pthread_join(w->thr, NULL);
+  }
+  pthread_cond_destroy(&w->cv);
+  pthread_mutex_destroy(&w->mu);
+  free(w);
+}
 
 static uint64_t t_bytes(const GgufTensor *t) { return t ? t->bytes : 0; }
 static uint64_t t_bytes_w4(const M5Forward *f, const GgufTensor *t, bool eligible)
@@ -184,6 +366,12 @@ bool m5_mgpu_create_stages(M5Forward *f, const M5Options *o, uint32_t kvt, const
     s->fixed_bytes = (uint64_t)((int64_t)raw_fixed + s->w4_dense_delta);
   }
   (void)hipSetDevice(f->device_id);
+  if (f->n_stages == 2u)
+  {
+    f->pipe = m5_pipe_worker_create(f, err);
+    if (!f->pipe)
+      return false;
+  }
   return true;
 }
 
@@ -191,6 +379,8 @@ void m5_mgpu_destroy_stages(M5Forward *f)
 {
   if (!f || f->n_stages <= 1u)
     return;
+  m5_pipe_worker_destroy(f->pipe);
+  f->pipe = NULL;
   for (uint32_t d = 1; d < f->n_stages; d++)
   {
     M5Forward *s = f->stages[d];
@@ -449,5 +639,125 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
   (void)hipSetDevice(f->device_id);
   if (ok && !f->pin_flags[0] && !f->pin_flags[1])
     ok = hipMemcpyAsync(f->h_out, f->h_bounce_h, h_bytes, hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess;
+  return ok;
+}
+
+/* 2-GPU causal micro-batch pipelined prefill: splits n >= M5_PIPE_MIN_TOK into K=2..4 causal chunks while a persistent
+   stage-1 host worker thread drives GPU 1 concurrently with GPU 0 (m5_moe_run waits on run_live_h per layer, so two
+   threads are required to overlap GPU 0 chunk c+1 with GPU 1 chunk c). Zero extra pinned RAM, 0-ULP split-invariant. */
+bool m5_mgpu_step_piped(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, const int32_t *tokens,
+                        char err[OSMOS_ERR])
+{
+  const M5Geometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, S = (uint32_t)g->n_streams;
+  struct M5PipeWorker *w = f->pipe;
+  M5Forward *st1 = f->stages[1];
+
+  const uint32_t want_k = M5_PIPE_MAX_CHUNKS;
+  const uint32_t base = ((n / want_k + MM_TILE - 1u) / MM_TILE) * MM_TILE;
+  const uint32_t step = base ? base : n;
+  uint32_t n_chunks = 0, cur = 0;
+  M5PipeChunk ch[M5_PIPE_MAX_CHUNKS];
+  while (cur < n && n_chunks < M5_PIPE_MAX_CHUNKS)
+  {
+    const uint32_t rem = n - cur;
+    const uint32_t m = (n_chunks + 1u == M5_PIPE_MAX_CHUNKS || rem <= step) ? rem : step;
+    M5PipeChunk *c = &ch[n_chunks];
+    memset(c, 0, sizeof *c);
+    c->off = cur, c->len = m, c->min_pos = UINT32_MAX;
+    for (uint32_t r = 0; r < n_seqs; r++)
+    {
+      const uint32_t a = run[r].off > cur ? run[r].off : cur;
+      const uint32_t e = run[r].off + run[r].len < cur + m ? run[r].off + run[r].len : cur + m;
+      if (a >= e)
+        continue;
+      const uint32_t consumed = a - run[r].off;
+      const uint32_t sr = c->n_seqs++;
+      const uint32_t slen = e - a;
+      const uint32_t spos = (uint32_t)(run[r].s->pos + (int32_t)consumed);
+      const uint32_t epos = spos + slen - 1u;
+      c->seq_idx[sr] = r;
+      c->tok_off[sr] = a - cur;
+      c->tok_len[sr] = slen;
+      c->pos0[sr] = (int32_t)spos - 1;
+      if (spos < c->min_pos)
+        c->min_pos = spos;
+      if (epos > c->max_pos)
+        c->max_pos = epos;
+      if (slen > c->max_len)
+        c->max_len = slen;
+    }
+    cur += m, n_chunks++;
+  }
+
+  /* Dispatch step metadata to stage-1 worker before launching chunk 0 on GPU 0 */
+  pthread_mutex_lock(&w->mu);
+  w->run = run;
+  w->n_seqs = n_seqs;
+  w->n_chunks = n_chunks;
+  memcpy(w->ch, ch, n_chunks * sizeof ch[0]);
+  w->produced = 0u;
+  w->abort = false;
+  w->done = false;
+  w->ok = true;
+  w->active = true;
+  pthread_cond_signal(&w->cv);
+  pthread_mutex_unlock(&w->mu);
+
+  bool ok = true;
+  for (uint32_t c = 0; ok && c < n_chunks; c++)
+  {
+    const M5PipeChunk *cc = &ch[c];
+    const size_t r_bytes = (size_t)cc->len * S * D * M5_F;
+    m5_pipe_fill_ctrl(f, 0u, run, cc, tokens);
+    bool on_x = false;
+    ok = m5_ctrl_sync(f) && m5_embed_plain(f, cc->len, err) && m5_layer_prep0(f, cc->len, true, &on_x);
+    for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
+      ok = m5_layer(f, cc->n_seqs, cc->len, cc->min_pos, cc->max_pos, cc->max_len, l, true, &on_x);
+    ok = ok &&
+         hipMemcpyAsync(f->h_bounce_R + (uint64_t)cc->off * S * D, f->R, r_bytes, hipMemcpyDeviceToHost,
+                        (hipStream_t)f->st) == hipSuccess &&
+         gpu_stream_wait(f->wait_ev, f->st, false);
+    if (!ok || f->pin_flags[0] || f->pin_flags[1])
+    {
+      pthread_mutex_lock(&w->mu);
+      w->abort = true;
+      pthread_cond_signal(&w->cv);
+      pthread_mutex_unlock(&w->mu);
+      break;
+    }
+    pthread_mutex_lock(&w->mu);
+    const bool aborted = w->abort;
+    if (!aborted)
+    {
+      w->produced = c + 1u;
+      pthread_cond_signal(&w->cv);
+    }
+    pthread_mutex_unlock(&w->mu);
+    if (aborted)
+      break;
+  }
+
+  /* Wait for stage-1 worker to finish (or unwind on abort) before reading stage-1 flags or bounce output */
+  pthread_mutex_lock(&w->mu);
+  while (!w->done)
+    pthread_cond_wait(&w->cv, &w->mu);
+  const bool w_ok = w->ok;
+  pthread_mutex_unlock(&w->mu);
+
+  if (st1->pin_flags[0])
+    f->pin_flags[0] = st1->pin_flags[0];
+  if (st1->pin_flags[1])
+    f->pin_flags[1] = st1->pin_flags[1];
+  if (!w_ok && ok)
+  {
+    if (err && !*err && w->err[0])
+      osmos_fail(err, "%s", w->err);
+    ok = false;
+  }
+  (void)hipSetDevice(f->device_id);
+  if (ok && !f->pin_flags[0] && !f->pin_flags[1])
+    ok = hipMemcpyAsync(f->h_out, f->h_bounce_h, (size_t)n * D * M5_F, hipMemcpyHostToDevice, (hipStream_t)f->st) ==
+         hipSuccess;
   return ok;
 }

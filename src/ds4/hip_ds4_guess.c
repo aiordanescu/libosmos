@@ -14,7 +14,7 @@ static bool small(const Forward *f, int l)
   const uint32_t E = (uint32_t)f->g->n_experts;
   /* (so n < E: within r_guess's rows) */
   (void)l; /* the next visit's layer: f->next (the loop's core revisited, or l + 1) */
-  return !f->no_guess && !f->reading && f->next < f->layer_hi && f->n * (uint32_t)f->g->n_used < E;
+  return !f->no_guess && !f->reading && f->next < f->n_layers && f->n * (uint32_t)f->g->n_used < E;
 }
 
 /* a prompt's step (its picks a layer's experts at least) with a layer after it: its read ahead the union of the next
@@ -23,7 +23,7 @@ static bool small(const Forward *f, int l)
 bool fwd_prompt_ahead(const Forward *f, int l)
 {
   (void)l;
-  return f->next < f->layer_hi && f->n * (uint32_t)f->g->n_used >= (uint32_t)f->g->n_experts;
+  return f->next < f->n_layers && f->n * (uint32_t)f->g->n_used >= (uint32_t)f->g->n_experts;
 }
 
 #define FWD_PROMPT_GUESS_K 6u
@@ -95,10 +95,10 @@ void fwd_guess_want_from(Forward *f, int l, const int32_t *r_guess, uint32_t k_m
 void fwd_guess_want(Forward *f, int l) { fwd_guess_want_from(f, l, f->r_guess, FWD_GUESS_DECODE_K); }
 
 /* deterministic stall-time GPU lookahead: allocates ~1.6 MiB of scratch ONLY on streamed models (<100% resident). */
-void fwd_lookahead_make(Forward *f)
+void fwd_lookahead_make(Forward *f, bool streamed)
 {
   f->look_on = false;
-  if (!f || f->no_guess || !f->mem || membrane_resident_frac(f->mem) >= 1.0f)
+  if (!f || f->no_guess || !streamed)
     return;
   const Geometry *g = f->g;
   const uint64_t M = FWD_LOOK_MAX_TOK, D = (uint64_t)g->n_embd, hc = (uint64_t)g->hc, F = sizeof(float);
@@ -129,7 +129,11 @@ bool fwd_lookahead_ready(const Forward *f, int l, uint32_t picks, uint64_t cold_
   const LayerWeights *L = &f->w->layer[l];
   if (!f->look_on || !f->mem || membrane_whole(f->mem) || !small(f, l))
     return false;
-  if (cold_bytes < FWD_LOOK_MIN_BYTES || f->probe || f->cpu || f->recur || f->n_sub != 1)
+  /* On APUs f->cpu executes cold NVMe misses (waiting on it would stall behind SSD); on discrete GPUs f->cpu executes
+     fast Tier-1 pinned-RAM experts (~0.4 ms DDR5) while Membrane reads Tier-2 cold NVMe misses (~5-15 ms), so waiting
+     for Tier-1 RAM rows before lookahead stays 100% deterministic with ~65% expert completeness! */
+  if (cold_bytes < FWD_LOOK_MIN_BYTES || f->probe || (f->cpu && !ledger_is_discrete(f->ledger)) || f->recur ||
+      f->n_sub != 1)
     return false;
   if (!f->n || f->n > FWD_LOOK_MAX_TOK || f->next != l + 1 || f->next >= f->layer_hi)
     return false;

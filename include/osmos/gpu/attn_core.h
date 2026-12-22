@@ -180,6 +180,46 @@ bool attn_core_run(const AttnCore *c, const AttnStep *s, void *stream);
 /* n_steps independent sequences' steps on the same core, bit-for-bit the same outputs as attn_core_run on each */
 bool attn_core_run_many(const AttnCore *c, const AttnStep *steps, uint32_t n_steps, void *stream);
 
+/* Device-control-table Muse-Glimmer GQA-16 dispatch for CUDA Graph capture/replay (0-ULP identical to run_many). */
+typedef struct AttnMg16Ctrl
+{
+  const float *q, *gate;
+  float *out;
+  void *x16;
+  int32_t *overflow;
+  const void *global_kc, *global_vc;
+  const int32_t *pos0;
+  const uint32_t *off, *len, *run_of;
+  const int32_t *const *pages;
+  uint8_t *const *swa_k_slab;
+  uint8_t *const *swa_v_slab;
+  const uint64_t *swa_layer_bytes;
+  uint32_t layer_idx;
+  uint32_t n_runs, n_tok, max_len, max_ch;
+} AttnMg16Ctrl;
+
+bool attn_core_run_mg16_ctrl(const AttnCore *c, const AttnMg16Ctrl *ctrl, void *stream);
+
+/* Device-control-table Qwen4 ATTN_BLOCK_HEADS (HD=256) dispatch for CUDA Graph capture/replay (0-ULP identical). */
+typedef struct AttnQ4xCtrl
+{
+  const float *q, *gate;
+  float *out;
+  void *x16;
+  int32_t *overflow;
+  const void *kc, *vc;
+  const int32_t *sel, *npick;  /* NULL when dense */
+  const int32_t *pos0;         /* device [n_runs] */
+  const uint32_t *run_of;      /* device [n_tok] */
+  const uint32_t *tok_in;      /* device [n_tok] */
+  const int32_t *const *pages; /* device [n_runs] */
+  uint32_t blocks;             /* sel stride when sparse, else 0 */
+  uint32_t n_tok;              /* total flat tokens */
+  uint32_t max_chunks;         /* chunk count for grid.z */
+} AttnQ4xCtrl;
+
+bool attn_core_run_q4x_ctrl(const AttnCore *c, const AttnQ4xCtrl *ctrl, void *stream);
+
 #ifdef __cplusplus
 }
 #endif

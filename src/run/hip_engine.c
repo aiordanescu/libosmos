@@ -368,6 +368,8 @@ bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
 
 bool osmos_whole(const Osmos *e) { return e && (e->fam->whole ? e->fam->whole(e->impl) : !e->streams); }
 
+bool osmos_discrete(const Osmos *e) { return e && ledger_is_discrete(e->ledger); }
+
 uint32_t osmos_round_tokens(const Osmos *e)
 {
   if (!e)

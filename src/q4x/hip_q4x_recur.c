@@ -63,7 +63,7 @@ static bool flush(void *p, char *err)
   if (!*x->pending)
     return true;
   *x->pending = false;
-  return (q4x_inj_wait(f) && q4x_hc_combine(f->b.h, f->b.out, f->b.inj, x->n, hc, D, 1.0f / (float)hc, NULL)) ||
+  return (q4x_inj_wait(f) && q4x_hc_combine(f->b.h, f->b.out, f->b.inj, x->n, hc, D, 1.0f / (float)hc, f->s0)) ||
          osmos_fail(err, "a GPU call failed (the residual made whole for the recur module)");
 }
 

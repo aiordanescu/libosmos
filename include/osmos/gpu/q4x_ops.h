@@ -92,6 +92,32 @@ bool q4x_delta_runs(const Q4xDeltaRun *runs, uint32_t n_runs, uint32_t k_heads, 
 bool q4x_delta_fused_runs(const Q4xDeltaNormRun *runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads,
                           uint32_t dim, float eps, uint32_t slots, bool skip_qk, const float *norm_w,
                           const Q4xX16 *side, void *stream);
+
+/* Device-control-table Qwen4 DeltaNet dispatches for CUDA Graph capture/replay (0-ULP identical to *_runs). */
+typedef struct Q4xSsmPrepCtrl
+{
+  const float *x, *alpha, *beta;   /* alpha/beta NULL when dt/a NULL */
+  float *y, *qk, *g, *b;
+  float *const *rings;             /* device [n_runs]: per-run conv ring pointers */
+  const uint32_t *off, *len, *cur; /* device [n_runs] */
+  uint32_t n_runs;
+  bool all_one;
+} Q4xSsmPrepCtrl;
+
+bool q4x_ssm_prep_ctrl(const Q4xSsmPrepCtrl *ctrl, uint32_t k_heads, uint32_t v_heads, uint32_t dim, uint32_t taps,
+                       const float *conv_w, const float *dt, const float *a, float eps, uint32_t slots, void *stream);
+
+typedef struct Q4xDeltaFusedCtrl
+{
+  const float *qkv, *g, *b, *z;
+  float *qk, *out;
+  float *const *rings;             /* device [n_runs]: per-run ssm ring pointers */
+  const uint32_t *off, *len, *cur; /* device [n_runs] */
+  uint32_t n_runs, n_tok, max_len;
+} Q4xDeltaFusedCtrl;
+
+bool q4x_delta_fused_ctrl(const Q4xDeltaFusedCtrl *ctrl, uint32_t k_heads, uint32_t v_heads, uint32_t dim, float eps,
+                          uint32_t slots, const float *norm_w, const Q4xX16 *side, void *stream);
 bool q4x_gated_norm(const float *x, const float *w, const float *z, uint32_t n_tok, uint32_t heads, uint32_t dim,
                     float eps, float *y, const Q4xX16 *side, void *stream);
 
@@ -185,6 +211,21 @@ typedef struct Q4xQkKvRun
 bool q4x_qk_kv_put_runs(const Q4xQkKvRun *runs, uint32_t n_runs, uint32_t heads, uint32_t kv_heads, uint32_t dim,
                         const Q4xRope *rope, const float *q_norm, const float *k_norm, float eps, void *stream);
 
+/* Device-control-table QK norm+rope+Q8_0 KV put for CUDA Graph capture/replay (0-ULP identical to *_runs). */
+typedef struct Q4xQkKvCtrl
+{
+  const float *qfull, *k, *v;
+  float *q, *gate;
+  void *kc, *vc;
+  const int32_t *pos0;         /* device [n_runs] */
+  const uint32_t *off, *len;   /* device [n_runs] */
+  const int32_t *const *pages; /* device [n_runs] */
+  uint32_t page_size, n_runs, max_len;
+} Q4xQkKvCtrl;
+
+bool q4x_qk_kv_put_ctrl(const Q4xQkKvCtrl *ctrl, uint32_t heads, uint32_t kv_heads, uint32_t dim, const Q4xRope *rope,
+                        const float *q_norm, const float *k_norm, float eps, void *stream);
+
 bool q4x_kv_put(const float *k, const float *v, uint32_t n_tok, uint32_t values, void *kc, void *vc, void *stream);
 bool q4x_kv_put_runs(const Q4xKvPutRun *runs, uint32_t n_runs, uint32_t values, void *stream);
 /* QSA's picks (q4x_ix_pick): a token's blocks of `ratio` keys, `blocks` at most - sel[t][i] ascending, npick[t] of
@@ -258,6 +299,49 @@ bool q4x_ix_pick(const float *q, const float *pooled, uint32_t n_tok, uint32_t h
                  uint32_t blocks, float *scratch, uint64_t scratch_floats, int32_t *sel, int32_t *npick, void *stream);
 bool q4x_ix_pick_runs(const Q4xIxPickRun *runs, uint32_t n_runs, uint32_t heads, uint32_t ratio, uint32_t blocks,
                       float *scratch, uint64_t scratch_floats, void *stream);
+
+/* Device-control-table QSA indexer dispatches for CUDA Graph capture/replay (0-ULP identical to *_runs). */
+typedef struct Q4xIxPoolCtrl
+{
+  const float *raw;
+  float *pooled;
+  float *const *rings;         /* device [n_runs]: per-run ixr ring pointers */
+  const int32_t *pos0;         /* device [n_runs] */
+  const uint32_t *off, *len;   /* device [n_runs] */
+  const int32_t *const *pages; /* device [n_runs] */
+  uint32_t page_size, n_runs, max_len;
+} Q4xIxPoolCtrl;
+
+bool q4x_ix_pool_ctrl(const Q4xIxPoolCtrl *ctrl, uint32_t ratio, uint32_t ring_rows, const Q4xRope *rope,
+                      const float *norm, float eps, void *stream);
+
+typedef struct Q4xIxQCtrl
+{
+  const float *x;
+  float *q;
+  const int32_t *pos0;       /* device [n_runs] */
+  const uint32_t *off, *len; /* device [n_runs] */
+  uint32_t n_runs, max_len;
+} Q4xIxQCtrl;
+
+bool q4x_ix_q_ctrl(const Q4xIxQCtrl *ctrl, uint32_t heads, const Q4xRope *rope, const float *norm, float eps,
+                   void *stream);
+
+typedef struct Q4xIxPickCtrl
+{
+  const float *q, *pooled;
+  int32_t *sel, *npick;
+  const int32_t *pos0;         /* device [n_runs] */
+  const uint32_t *off, *len;   /* device [n_runs] */
+  const uint32_t *nv_last;     /* device [n_runs] */
+  const uint64_t *score_off;   /* device [n_runs] */
+  const int32_t *const *pages; /* device [n_runs] */
+  uint32_t page_size, n_runs, n_tok, max_len, nv_cap;
+  bool chunked;
+} Q4xIxPickCtrl;
+
+bool q4x_ix_pick_ctrl(const Q4xIxPickCtrl *ctrl, uint32_t heads, uint32_t ratio, uint32_t blocks, float *scratch,
+                      uint64_t scratch_floats, void *stream);
 
 bool q4x_route(const float *logits, uint32_t n_tok, uint32_t n_exp, uint32_t k, int32_t *ids, float *w,
                int32_t *rows, void *stream);

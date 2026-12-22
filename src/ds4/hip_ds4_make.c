@@ -469,8 +469,15 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
       ok = osmos_fail(err, "ds4: hipSetDevice(%d) failed", st->device_id);
     else
       ok = fwd_keep_routers(st, err);
-    if (ok)
-      fwd_lookahead_make(st);
+    if (ok && !st->look_on && !ledger_is_discrete(st->ledger))
+      fwd_lookahead_make(st, st->mem && membrane_resident_frac(st->mem) < 1.0f);
+    if (ok && f->pf.on)
+      fprintf(stderr,
+              "ds4 profile stage %u (dev %d L%d..%d): look_on=%d stage_ring=%.1f MiB vram_left=%.1f MiB ram_left=%.1f MiB\n",
+              d, st->device_id, st->layer_lo, st->layer_hi - 1, (int)st->look_on,
+              (double)st->stage_ring.slab_bytes / (1ull << 20),
+              (double)ledger_vram_left(st->ledger) / (1ull << 20),
+              (double)ledger_ram_left(st->ledger) / (1ull << 20));
   }
   if (n_stages > 1u)
     (void)hipSetDevice(f->device_id);
@@ -509,6 +516,7 @@ void fwd_stage_destroy_body(Forward *f)
   for (int r = 0; r <= OPS_MAX_RATIO; r++)
     attn_core_destroy(f->latent[r]), f->latent[r] = NULL;
   w4a4_experts_destroy(&f->w4_ex);
+  ds4_stage_ring_destroy(&f->stage_ring);
   dev_experts_destroy(&f->dev_ex);
   free((void *)f->vram_tab), f->vram_tab = NULL;
   resident_destroy(f->res), f->res = NULL;
@@ -537,6 +545,9 @@ void fwd_stage_destroy_body(Forward *f)
     hipEventDestroy(f->e_sh_in), f->e_sh_in = NULL;
   if (f->e_sh_out)
     hipEventDestroy(f->e_sh_out), f->e_sh_out = NULL;
+  for (int i = 0; i < 2; i++)
+    if (f->bounce_ev[i])
+      hipEventDestroy(f->bounce_ev[i]), f->bounce_ev[i] = NULL;
   if (f->s2)
     hipStreamDestroy(f->s2), f->s2 = NULL;
 }

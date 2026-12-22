@@ -5,6 +5,7 @@
 
 #include "m5_impl.h"
 #include "osmos/err.h"
+#include "osmos/mem/host_slots.h"
 #include "osmos/gpu/kept.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mm.h"
@@ -58,6 +59,8 @@ static bool embed_with_spans(M5Forward *f, uint32_t n, const M5Span *spans, uint
   }
   return m5_wide_init(f->xn, f->R, n, S, D, f->st) || osmos_fail(err, "m5: wide residual init failed");
 }
+
+bool m5_embed_plain(M5Forward *f, uint32_t n, char *err) { return embed_with_spans(f, n, NULL, 0, err); }
 
 #ifdef OSMOS_HAS_CUDA_GRAPHS
 typedef struct M5StepCapCtx
@@ -165,42 +168,61 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   }
 
   /* Populate coherent mapped batch metadata & save host tokens for MTP seeding */
-  memcpy(f->pin_tok, tokens, (size_t)n * 4);
-  memcpy(f->last_tok, tokens, (size_t)n * 4);
-  for (uint32_t r = 0; r < n_seqs; r++)
-  {
-    M5Seq *s = run[r].s;
-    f->pin_tok_off[r] = run[r].off;
-    f->pin_tok_len[r] = run[r].len;
-    f->pin_pos0[r] = s->pos - 1;
-    f->pin_pages[r] = s->kv.d_pages;
-    for (uint32_t t = 0; t < run[r].len; t++)
-    {
-      f->pin_seq_of[run[r].off + t] = r;
-      f->pin_pos_of[run[r].off + t] = (uint32_t)(s->pos + (int32_t)t);
-    }
-    for (int l = f->layer_lo; l < f->layer_hi; l++)
-      if (g->is_gdp[l])
-      {
-        const int gi = g->gdp_idx[l];
-        f->pin_conv_ptrs[(size_t)gi * M5_MAX_RUNS + r] = s->conv_st[gi];
-        f->pin_ssm_ptrs[(size_t)gi * M5_MAX_RUNS + r] = s->ssm_st[gi];
-      }
-  }
-
-  /* 1. Sync step controls (VRAM mirror on discrete GPU) + Embed + Wide Residual init + block 0 pre-read */
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   const bool dense_kept = (kept == n);
+  const bool pipe_vram = host_slots_bytes(f->ex.slots) * 20u <= f->stage_moe_bytes &&
+                         f->stages[1] && host_slots_bytes(f->stages[1]->ex.slots) * 20u <= f->stages[1]->stage_moe_bytes;
+  const bool use_pipe = read && f->n_stages == 2u && f->pipe && f->whole && f->stages[1] && f->stages[1]->whole &&
+                        pipe_vram && !n_spans && !f->probe && n >= M5_PIPE_MIN_TOK;
+  memcpy(f->last_tok, tokens, (size_t)n * 4);
   bool on_x = false;
-  bool ok = m5_ctrl_sync(f);
+  bool ok = true;
   bool graphed = false;
+  if (use_pipe)
+  {
+    ok = m5_mgpu_step_piped(f, run, n_seqs, n, tokens, err);
+    if (ok && kept)
+    {
+      f->x16 = f->x16_head;
+      const float *h_src = dense_kept ? f->h_out : kept_gather_device(f->h_out, D, f->slot, n, kept, f->hx, f->st);
+      ok = h_src != NULL && m5_mat(f, f->w->output, V, D, h_src, kept, f->logits, true);
+    }
+    graphed = true;
+  }
+  else
+  {
+    memcpy(f->pin_tok, tokens, (size_t)n * 4);
+    for (uint32_t r = 0; r < n_seqs; r++)
+    {
+      M5Seq *s = run[r].s;
+      f->pin_tok_off[r] = run[r].off;
+      f->pin_tok_len[r] = run[r].len;
+      f->pin_pos0[r] = s->pos - 1;
+      f->pin_pages[r] = s->kv.d_pages;
+      for (uint32_t t = 0; t < run[r].len; t++)
+      {
+        f->pin_seq_of[run[r].off + t] = r;
+        f->pin_pos_of[run[r].off + t] = (uint32_t)(s->pos + (int32_t)t);
+      }
+      for (int l = f->layer_lo; l < f->layer_hi; l++)
+        if (g->is_gdp[l])
+        {
+          const int gi = g->gdp_idx[l];
+          f->pin_conv_ptrs[(size_t)gi * M5_MAX_RUNS + r] = s->conv_st[gi];
+          f->pin_ssm_ptrs[(size_t)gi * M5_MAX_RUNS + r] = s->ssm_st[gi];
+        }
+    }
+
+    /* 1. Sync step controls (VRAM mirror on discrete GPU) + Embed + Wide Residual init + block 0 pre-read */
+    ok = m5_ctrl_sync(f);
+  }
 
 #ifdef OSMOS_HAS_CUDA_GRAPHS
   const uint32_t ix_bucket = m5_ix_bucket(f, max_pos);
   const uint32_t graph_pos =
       ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
   const uint32_t graph_max_len = n - n_seqs + 1u;
-  const bool use_graph = ok && !f->graphs_off && f->whole && !read && !n_spans && !f->probe && !f->cpu && dense_kept;
+  const bool use_graph = ok && !graphed && !f->graphs_off && f->whole && !read && !n_spans && !f->probe && !f->cpu && dense_kept;
   const bool graph_head = use_graph && f->n_stages == 1u;
   if (use_graph)
   {

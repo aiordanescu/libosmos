@@ -40,31 +40,50 @@ __device__ __attribute__((always_inline)) inline void tile_rm(const uint8_t* __r
       for (int u = 0; u < RN_; u++) *(h8*) (lds + r * S::kRowLds + (c + u) * quant::kChunk) = hv[u];
     }
     osmos_wave_barrier();
-    osmos_fa a[RM][G];
-    for (int rm = 0; rm < RM; rm++)
-      for (int g = 0; g < G; g++) a[rm][g] = osmos_load_a_lds(lds + rm * kTile * S::kRowLds + g * kTile, S::kRowLds);
-    osmos_wave_barrier();
-    if (PIPE && kPipe<G, CT> && tiles == CT) {  // every tile real: the next tile's x loaded under this one's WMMAs
-      osmos_fb bc[G], bn[G];
-      for (int g = 0; g < G; g++) bc[g] = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
+    if constexpr (osmos_cuda) {
+      // Stream g = 0..G-1 directly from LDS on CUDA: eliminates 336 B a[RM][G]+bx[G] local-stack spills (0-ULP).
 #pragma unroll
-      for (int ct = 0; ct < CT; ct++) {
-        if (ct + 1 < CT)
-          for (int g = 0; g < G; g++) bn[g] = osmos_load_b(xb[ct + 1] + (uint64_t) (k0 / kTile + g) * kFrag);
-        for (int rm = 0; rm < RM; rm++)
-          for (int g = 0; g < G; g++) acc[rm][ct] = osmos_mma(a[rm][g], bc[g], acc[rm][ct]);
-        if (ct + 1 < CT)
-          for (int g = 0; g < G; g++) bc[g] = bn[g];
+      for (int g = 0; g < G; g++) {
+        osmos_fa a[RM];
+#pragma unroll
+        for (int rm = 0; rm < RM; rm++) a[rm] = osmos_load_a_lds(lds + rm * kTile * S::kRowLds + g * kTile, S::kRowLds);
+        const uint64_t goff = (uint64_t) (k0 / kTile + g) * kFrag;
+#pragma unroll
+        for (int ct = 0; ct < CT; ct++)
+          if (ct < tiles) {
+            const osmos_fb bg = osmos_load_b(xb[ct] + goff);
+#pragma unroll
+            for (int rm = 0; rm < RM; rm++) acc[rm][ct] = osmos_mma(a[rm], bg, acc[rm][ct]);
+          }
       }
-    } else
+      osmos_wave_barrier();
+    } else {
+      osmos_fa a[RM][G];
+      for (int rm = 0; rm < RM; rm++)
+        for (int g = 0; g < G; g++) a[rm][g] = osmos_load_a_lds(lds + rm * kTile * S::kRowLds + g * kTile, S::kRowLds);
+      osmos_wave_barrier();
+      if (PIPE && kPipe<G, CT> && tiles == CT) {  // every tile real: the next tile's x loaded under this one's WMMAs
+        osmos_fb bc[G], bn[G];
+        for (int g = 0; g < G; g++) bc[g] = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
 #pragma unroll
-      for (int ct = 0; ct < CT; ct++)
-        if (ct < tiles) {
-          osmos_fb bx[G];
-          for (int g = 0; g < G; g++) bx[g] = osmos_load_b(xb[ct] + (uint64_t) (k0 / kTile + g) * kFrag);
+        for (int ct = 0; ct < CT; ct++) {
+          if (ct + 1 < CT)
+            for (int g = 0; g < G; g++) bn[g] = osmos_load_b(xb[ct + 1] + (uint64_t) (k0 / kTile + g) * kFrag);
           for (int rm = 0; rm < RM; rm++)
-            for (int g = 0; g < G; g++) acc[rm][ct] = osmos_mma(a[rm][g], bx[g], acc[rm][ct]);
+            for (int g = 0; g < G; g++) acc[rm][ct] = osmos_mma(a[rm][g], bc[g], acc[rm][ct]);
+          if (ct + 1 < CT)
+            for (int g = 0; g < G; g++) bc[g] = bn[g];
         }
+      } else
+#pragma unroll
+        for (int ct = 0; ct < CT; ct++)
+          if (ct < tiles) {
+            osmos_fb bx[G];
+            for (int g = 0; g < G; g++) bx[g] = osmos_load_b(xb[ct] + (uint64_t) (k0 / kTile + g) * kFrag);
+            for (int rm = 0; rm < RM; rm++)
+              for (int g = 0; g < G; g++) acc[rm][ct] = osmos_mma(a[rm][g], bx[g], acc[rm][ct]);
+          }
+    }
   }
   float* part = (float*) lds_all;
 #pragma unroll
@@ -706,11 +725,20 @@ __global__ __launch_bounds__(256) void group_gemm_swiglu_kernel(
   uint32_t sl = 0;
   for (;;) {
     const uint32_t k0 = sl * SL;
-    h8 vg[RUNS][NR], vu[RUNS][NR];
-    decode_w(wg, k0, vg);
-    decode_w(wu, k0, vu);
-    put_w(lds2[0], vg);
-    put_w(lds2[1], vu);
+    if constexpr (osmos_cuda) {
+      // Decode gate then up sequentially into a single v[RUNS][NR] buffer so <2,2,2,4> hits STACK:0 on sm_120.
+      h8 v[RUNS][NR];
+      decode_w(wg, k0, v);
+      put_w(lds2[0], v);
+      decode_w(wu, k0, v);
+      put_w(lds2[1], v);
+    } else {
+      h8 vg[RUNS][NR], vu[RUNS][NR];
+      decode_w(wg, k0, vg);
+      decode_w(wu, k0, vu);
+      put_w(lds2[0], vg);
+      put_w(lds2[1], vu);
+    }
     __syncthreads();
     const uint64_t g_base = (uint64_t) (k0 / kTile) * kFrag;
     osmos_fb bc[RN];

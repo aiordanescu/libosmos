@@ -800,6 +800,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
   const int lane = threadIdx.x % kWave;
   const uint8_t* base[R];  // a row past the end reads row 0 and stores nothing (the wave still joins the barriers)
   uint32_t rid[R];
+#pragma unroll
   for (int q = 0; q < R; q++) rid[q] = row0 + q < rows ? row0 + q : 0, base[q] = quant::row_base<T>(w, rid[q], cols);
   const uint32_t chunks = cols / quant::kChunk;
   float acc[R][NW];
@@ -899,6 +900,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           v[q][7] = __uint_as_float(bf[q].w & 0xFFFF0000u);
         }
       } else {
+#pragma unroll
         for (int q = 0; q < R; q++) {
           int k;
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
@@ -984,12 +986,16 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void narrow_kernel(const uin
   if (t0 >= n_tok) return;  // the whole wave
   const uint8_t* base[R];  // a row past the end reads row 0 and stores nothing
   uint32_t rid[R];
+#pragma unroll
   for (int q = 0; q < R; q++) rid[q] = (uint32_t) q < rows ? (uint32_t) q : 0, base[q] = quant::row_base<T>(w, rid[q], cols);
   const float* xt[NW];  // a tile past n_tok computes its last token again and stores none of it
+#pragma unroll
   for (int t = 0; t < NW; t++) xt[t] = x + (uint64_t) (t0 + t < n_tok ? t0 + t : n_tok - 1) * xs;
   const uint32_t chunks = cols / quant::kChunk;
   float acc[R][NW];
+#pragma unroll
   for (int q = 0; q < R; q++)
+#pragma unroll
     for (int t = 0; t < NW; t++) acc[q][t] = 0.0f;
   uint32_t c = lane;
   if constexpr (NW == 1 && U > 1) {
@@ -1019,14 +1025,17 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void narrow_kernel(const uin
   }
   for (; c < chunks; c += kWave) {
     float v[R][quant::kChunk];
+#pragma unroll
     for (int q = 0; q < R; q++) {
       int k;
       const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
       quant::decode<T>(b, k, v[q]);
     }
+#pragma unroll
     for (int t = 0; t < NW; t++) {
       const float4 a = ((const float4*) (xt[t] + (uint64_t) c * quant::kChunk))[0];
       const float4 b = ((const float4*) (xt[t] + (uint64_t) c * quant::kChunk))[1];
+#pragma unroll
       for (int q = 0; q < R; q++) {
         const float* vv = v[q];
         float m = acc[q][t];
@@ -1036,7 +1045,9 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void narrow_kernel(const uin
       }
     }
   }
+#pragma unroll
   for (int q = 0; q < R; q++)
+#pragma unroll
     for (int t = 0; t < NW; t++) {
       float m = acc[q][t];
       for (int o = kWave / 2; o > 0; o >>= 1) m += __shfl_xor(m, o, kWave);

@@ -61,10 +61,54 @@ __global__ __launch_bounds__(kThreads) void wide_norm_kernel(
 
   float* Rt = R + (uint64_t) t * S * D;
   const uint64_t ubase = (uint64_t) t * D;
-  float reg1[RegCols], reg2[RegCols];
   const bool cached = D <= RegCols * kThreads;
   float ss1 = 0.0f, ss2 = 0.0f;
-  for (uint32_t j = 0, d = tid; d < D; j++, d += kThreads) {
+  if (cached) {
+    float reg1[RegCols], reg2[RegCols];
+#pragma unroll
+    for (uint32_t j = 0; j < RegCols; j++) {
+      const uint32_t d = tid + j * kThreads;
+      if (d < D) {
+        float upd = 0.0f;
+        if constexpr (DoWrite) upd = extra_u ? (u[ubase + d] + extra_u[ubase + d]) : u[ubase + d];
+        float m1 = 0.0f, m2 = 0.0f;
+        for (uint32_t s = 0; s < S; s++) {
+          const uint64_t off = (uint64_t) s * D + d;
+          float v = Rt[off];
+          if constexpr (DoWrite) {
+            v = fmaf(upd, ws[s], v * rhos[s]);
+            Rt[off] = v;
+          }
+          m1 = fmaf(a1[s], v, m1);
+          if (r2) m2 = fmaf(a2[s], v, m2);
+        }
+        reg1[j] = m1;
+        ss1 = fmaf(m1, m1, ss1);
+        if (r2) {
+          reg2[j] = m2;
+          ss2 = fmaf(m2, m2, ss2);
+        }
+      }
+    }
+    const float inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
+    const float inv2 = r2 ? rsqrtf(block_sum<kThreads>(ss2, lds) / (float) D + eps) : 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < RegCols; j++) {
+      const uint32_t d = tid + j * kThreads;
+      if (d < D) {
+        const float y1 = reg1[j] * inv1 * g1[d];
+        if (out1) out1[ubase + d] = y1;
+        x16_side_rc(side1, t, d, y1);
+        if (r2) {
+          const float y2 = reg2[j] * inv2 * g2[d];
+          if (out2) out2[ubase + d] = y2;
+          x16_side_rc(side2, t, d, y2);
+        }
+      }
+    }
+    return;
+  }
+  for (uint32_t d = tid; d < D; d += kThreads) {
     float upd = 0.0f;
     if constexpr (DoWrite) upd = extra_u ? (u[ubase + d] + extra_u[ubase + d]) : u[ubase + d];
     float m1 = 0.0f, m2 = 0.0f;
@@ -78,26 +122,17 @@ __global__ __launch_bounds__(kThreads) void wide_norm_kernel(
       m1 = fmaf(a1[s], v, m1);
       if (r2) m2 = fmaf(a2[s], v, m2);
     }
-    if (cached) {
-      reg1[j] = m1;
-      if (r2) reg2[j] = m2;
-    }
     ss1 = fmaf(m1, m1, ss1);
     if (r2) ss2 = fmaf(m2, m2, ss2);
   }
   const float inv1 = rsqrtf(block_sum<kThreads>(ss1, lds) / (float) D + eps);
   const float inv2 = r2 ? rsqrtf(block_sum<kThreads>(ss2, lds) / (float) D + eps) : 0.0f;
-  for (uint32_t j = 0, d = tid; d < D; j++, d += kThreads) {
+  for (uint32_t d = tid; d < D; d += kThreads) {
     float m1 = 0.0f, m2 = 0.0f;
-    if (cached) {
-      m1 = reg1[j];
-      if (r2) m2 = reg2[j];
-    } else {
-      for (uint32_t s = 0; s < S; s++) {
-        const float v = Rt[(uint64_t) s * D + d];
-        m1 = fmaf(a1[s], v, m1);
-        if (r2) m2 = fmaf(a2[s], v, m2);
-      }
+    for (uint32_t s = 0; s < S; s++) {
+      const float v = Rt[(uint64_t) s * D + d];
+      m1 = fmaf(a1[s], v, m1);
+      if (r2) m2 = fmaf(a2[s], v, m2);
     }
     const float y1 = m1 * inv1 * g1[d];
     if (out1) out1[ubase + d] = y1;

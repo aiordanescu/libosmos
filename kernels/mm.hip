@@ -421,7 +421,13 @@ constexpr bool kGemm =
     (osmos_cuda && (T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS ||
                     T == quant::kIQ2_S || T == quant::kQ2_0 || T == quant::kQ2_K || T == quant::kIQ3_XXS ||
                     T == quant::kIQ3_S || T == quant::kQ3_K || T == quant::kIQ4_NL || T == quant::kMXFP4));
+#if defined(__CUDACC__)
+// On sm_120 (170 SMs, 65536 regs/SM): RM=2, RN=2 (BM=64, BN=128) halves acc+run regs (128->64), fits 2 CTAs/SM with
+// 0 stack spills, and doubles grid.z blocks to saturate all 170 SMs on 512..2048-token prefills (0-ULP identical).
+constexpr int kGemmRm = 2, kGemmRn = 2, kGemmWr = 2, kGemmWc = 4;
+#else
 constexpr int kGemmRm = 2, kGemmRn = 4, kGemmWr = 2, kGemmWc = 4;
+#endif
 // a type's gemm blocks (kGemm*'s but where measured): its rows and tokens a wave in tiles, its waves' grid
 template <quant::Type T> struct GemmPlan { static constexpr int Rm = kGemmRm, Rn = kGemmRn, Wr = kGemmWr, Wc = kGemmWc; };
 #ifdef GEMM_NVFP4
@@ -469,11 +475,13 @@ struct SplitRing {
 };
 static SplitRing g_split_ring[kSplitMaxDevs];
 
-static bool split_slot_get(float** part_out, uint32_t** done_out) {
+static bool split_slot_get(hipStream_t s, float** part_out, uint32_t** done_out) {
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kSplitMaxDevs) return false;
   SplitRing& r = g_split_ring[dev];
   if (!r.part) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
     std::lock_guard<std::mutex> lk(r.mu);
     if (!r.part && !r.failed) {
       float* p = nullptr;
@@ -511,7 +519,7 @@ bool launch_shape(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hip
     if (z == 1u && n <= 8u && rt <= 32u && rt * nm <= kSplitMaxTiles && cols >= (uint32_t) S::kSlab * (uint32_t) S::kWaves) {
       float* part = nullptr;
       uint32_t* done = nullptr;
-      if (split_slot_get(&part, &done)) {
+      if (split_slot_get(s, &part, &done)) {
         mm::kernel_split<T, S><<<dim3(rt, (uint32_t) S::kWaves, nm), mm::kWave, 0, s>>>(
             (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
             m.y[0], m.y[1], m.ys[0], m.ys[1], part, done);
@@ -543,17 +551,19 @@ bool launch_gemm(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipS
   const uint32_t gx = (rows + BM - 1) / BM, gy = m.w[1] ? 2u : 1u, gz = (n + BN - 1) / BN;
   // a grid of at most kLowGridBlocks (e.g. hc_down 256x8192) leaves CUs idle whatever its registers: its x16 loads
   // double-buffered (PipeB) to hide their latency; wider grids keep the single-buffered loop and its occupancy
-  if (!osmos_cuda && gx * gy * gz <= kLowGridBlocks) {
-    mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, true>
-        <<<dim3(gx, gy, gz), 256, 0, s>>>(
-            (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
-            m.y[0], m.y[1], m.ys[0], m.ys[1]);
-  } else {
-    mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, false>
-        <<<dim3(gx, gy, gz), 256, 0, s>>>(
-            (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
-            m.y[0], m.y[1], m.ys[0], m.ys[1]);
+  if constexpr (!osmos_cuda) {
+    if (gx * gy * gz <= kLowGridBlocks) {
+      mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, true>
+          <<<dim3(gx, gy, gz), 256, 0, s>>>(
+              (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
+              m.y[0], m.y[1], m.ys[0], m.ys[1]);
+      return hipGetLastError() == hipSuccess;
+    }
   }
+  mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, false>
+      <<<dim3(gx, gy, gz), 256, 0, s>>>(
+          (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16, n,
+          m.y[0], m.y[1], m.ys[0], m.ys[1]);
   return hipGetLastError() == hipSuccess;
 }
 
@@ -597,7 +607,7 @@ bool silu_shape(const void* w, uint32_t rows, uint32_t cols, const void* x16, ui
     if (z == 1u && n <= 8u && rt <= kSplitMaxTiles && cols >= (uint32_t) S::kSlab * (uint32_t) S::kWaves) {
       float* part = nullptr;
       uint32_t* done = nullptr;
-      if (split_slot_get(&part, &done)) {
+      if (split_slot_get(s, &part, &done)) {
         mm::kernel_silu_split<T, S><<<dim3(rt, (uint32_t) S::kWaves, 1u), mm::kWave, 0, s>>>(
             (const uint8_t*) w, rows, cols, (const _Float16*) x16, n, y, ys, ep, part, done);
         return hipGetLastError() == hipSuccess;
@@ -822,7 +832,11 @@ extern "C" bool mm_run_silu(uint32_t type, const void* w, uint32_t rows, uint32_
 
 // mm_run_gated_mean's launch: the shape with_shape takes for the up's rows (the same sums), using gemm_gated_mean_kernel
 // past kGemmMinTokens so up's F32 output is never written or read back
+#if defined(__CUDACC__)
+constexpr int kGmGemmRm = 1, kGmGemmRn = 2, kGmGemmWr = 4, kGmGemmWc = 2;
+#else
 constexpr int kGmGemmRm = 2, kGmGemmRn = 2, kGmGemmWr = 2, kGmGemmWc = 4;
+#endif
 
 template <quant::Type T, typename S>
 bool gm_gemm(const void* w, uint32_t cols, const void* x16, uint32_t n, const mm::GatedMean& gm, hipStream_t s) {
@@ -1103,6 +1117,8 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
                                uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff,
                                const int32_t* gidx, const float* scale, const float* su_scale, const uint32_t* yoff,
                                float lim, float ucap, void* xe16, int32_t* overflow, hipStream_t s) {
+#if !defined(__CUDACC__)
+  // On CUDA, <2,2,2,4> holds 128 acc+run regs and spills 8-16 B across 22 types; <2,1,2,4> is STACK:0 across all types.
   if (max_cnt > 4 * mm::kTile) {
     constexpr uint32_t BM = mm::kTile * kGroupGemmRm * kGroupGemmWr, BN = mm::kTile * kGroupGemmRn * kGroupGemmWc;
     mm::group_gemm_swiglu_kernel<T, S, kGroupGemmRm, kGroupGemmRn, kGroupGemmWr, kGroupGemmWc, INK2>
@@ -1111,6 +1127,7 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
             scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
     return hipGetLastError() == hipSuccess;
   }
+#endif
   if (max_cnt > 2 * mm::kTile) {
     constexpr uint32_t BM = mm::kTile * 2 * 2, BN = mm::kTile * 1 * 4;
     mm::group_gemm_swiglu_kernel<T, S, 2, 1, 2, 4, INK2>
@@ -1119,6 +1136,16 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
             gidx, scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
     return hipGetLastError() == hipSuccess;
   }
+#if defined(__CUDACC__)
+  if (max_cnt > mm::kTile || n_mat >= 16u) {
+    constexpr uint32_t BM = mm::kTile * 1 * 4, BN = mm::kTile * 1 * 2;
+    mm::group_gemm_swiglu_kernel<T, S, 1, 1, 4, 2, INK2>
+        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+            (const uint8_t* const*) wg, (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff,
+            gidx, scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  }
+#endif
   const uint32_t ct = col_tiles<T>(max_cnt);
   const uint32_t z = (max_cnt + mm::kTile * ct - 1) / (mm::kTile * ct);
   switch (ct) {

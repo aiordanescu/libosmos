@@ -13,6 +13,7 @@ typedef cudaEvent_t hipEvent_t;
 #define hipErrorNotReady cudaErrorNotReady
 #define hipErrorOutOfMemory cudaErrorMemoryAllocation
 #define hipErrorInvalidValue cudaErrorInvalidValue
+#define hipErrorUnknown cudaErrorUnknown
 #define hipGetErrorString cudaGetErrorString
 #define hipGetLastError cudaGetLastError
 

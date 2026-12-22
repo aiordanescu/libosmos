@@ -32,7 +32,10 @@ static inline bool m5_mm_known(uint32_t type) { return type == QTYPE_BF16 || mm_
 #define M5_F sizeof(float)
 #define M5_RING_SLOTS (M5_MAX_BACK + 1u) /* 9 ring slots for GDP rollback */
 #define M5_MV_TOKENS 8u /* <= 8 tokens uses decode path; > 8 uses WMMA prefill */
-#define M5_CPU_MAX_ROWS 256u /* max decode (token * topk) rows for CPU-offload lane */
+#define M5_CPU_MAX_TOKENS 64u /* max decode/verify tokens for CPU-offload lane (covers S=8 drafted verify) */
+#define M5_CPU_MAX_ROWS 512u  /* max decode/verify (token * topk) rows for CPU-offload lane */
+#define M5_PIPE_MIN_TOK 1920u /* min tokens for 2-GPU causal micro-batch pipelined prefill (full 2K steps) */
+#define M5_PIPE_MAX_CHUNKS 2u /* 2 causal micro-batches (1024+ tok/chunk) minimize MXFP4 weight re-reads */
 
 typedef struct M5CpuGpuTab
 {
@@ -223,6 +226,7 @@ struct M5Forward
   uint32_t n_stages;
   struct M5Forward *stages[OSMOS_MAX_GPUS];
   float *h_bounce_R, *h_bounce_h;
+  struct M5PipeWorker *pipe; /* persistent stage-1 worker thread for 2-GPU pipelined prefill (NULL unless n_stages==2) */
   OsmosLedger *stage_ledger;
   uint64_t stage_moe_bytes;
 
@@ -230,7 +234,8 @@ struct M5Forward
   int cpu_threads;
   CpuLane *cpu;
   uintptr_t ram_lo, ram_hi;
-  uint32_t cpu_max_rows, cpu_value;
+  uint32_t cpu_max_tokens, cpu_max_rows, cpu_value;
+  float cpu_frac; /* fraction of routed experts in Tier-1 host RAM [0..1] */
   int32_t *cpu_idx, *cpu_idx_d;
   float *cpu_wtok, *cpu_wtok_d, *cpu_rin, *cpu_rin_d, *cpu_logit_r;
   int8_t *cpu_xq_d;
@@ -495,6 +500,9 @@ bool m5_mgpu_create_stages(M5Forward *f, const M5Options *o, uint32_t kvt, const
 void m5_mgpu_destroy_stages(M5Forward *f);
 bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint32_t max_pos,
                   uint32_t max_len, bool read, bool *on_x, char err[OSMOS_ERR]);
+bool m5_embed_plain(M5Forward *f, uint32_t n, char *err);
+bool m5_mgpu_step_piped(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, const int32_t *tokens,
+                        char err[OSMOS_ERR]);
 bool m5_mgpu_seq_create(M5Forward *f, M5Seq *s, char err[OSMOS_ERR]);
 void m5_mgpu_seq_destroy(M5Seq *s);
 bool m5_mgpu_drain_all(const M5Forward *f);
