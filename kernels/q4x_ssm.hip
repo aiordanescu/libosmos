@@ -809,6 +809,7 @@ __global__ __launch_bounds__(2 * kHead) void delta_norm_ctrl_kernel(Q4xDeltaFuse
                       norm_w, side, (uint32_t) t0);
 }
 
+#if defined(__CUDACC__)
 __global__ __launch_bounds__(2 * kHead / kDeltaSplit) void delta_split8_ctrl_kernel(Q4xDeltaFusedCtrl ctrl,
                                                                                     uint32_t k_heads, uint32_t v_heads,
                                                                                     uint32_t slots) {
@@ -820,6 +821,7 @@ __global__ __launch_bounds__(2 * kHead / kDeltaSplit) void delta_split8_ctrl_ker
   delta_split8_body(ctrl.qkv + t0 * ch, ctrl.qk + t0 * qkr, ctrl.g + t0 * v_heads, ctrl.b + t0 * v_heads, n_tok,
                     k_heads, v_heads, ctrl.rings[r], slots, cur, keep, ctrl.out + t0 * in);
 }
+#endif
 
 template <uint32_t N>
 bool launch_ssm_prep_n(const Q4xSsmPrepRun* runs, uint32_t m, uint32_t k_heads, uint32_t v_heads, const float* conv_w,
@@ -1206,14 +1208,14 @@ extern "C" bool q4x_delta_fused_ctrl(const Q4xDeltaFusedCtrl* ctrl, uint32_t k_h
     return false;
   if (side && side->x16 && side->cols != (uint64_t) v_heads * kHead) return false;
   const hipStream_t s = st(stream);
-  if constexpr (osmos_cuda) {
-    if (ctrl->max_len >= 2u && ctrl->n_runs <= 8u && (uint64_t) ctrl->n_runs * v_heads <= 64u) {
-      delta_split8_ctrl_kernel<<<dim3(v_heads, kDeltaSplit, ctrl->n_runs), 2 * kHead / kDeltaSplit, 0, s>>>(
-          *ctrl, k_heads, v_heads, slots);
-      if (!ok()) return false;
-      return q4x_gated_norm(ctrl->out, norm_w, ctrl->z, ctrl->n_tok, v_heads, kHead, eps, ctrl->out, side, stream);
-    }
+#if defined(__CUDACC__)
+  if (ctrl->max_len >= 2u && ctrl->n_runs <= 8u && (uint64_t) ctrl->n_runs * v_heads <= 64u) {
+    delta_split8_ctrl_kernel<<<dim3(v_heads, kDeltaSplit, ctrl->n_runs), 2 * kHead / kDeltaSplit, 0, s>>>(
+        *ctrl, k_heads, v_heads, slots);
+    if (!ok()) return false;
+    return q4x_gated_norm(ctrl->out, norm_w, ctrl->z, ctrl->n_tok, v_heads, kHead, eps, ctrl->out, side, stream);
   }
+#endif
   delta_norm_ctrl_kernel<<<dim3(v_heads, 1, ctrl->n_runs), 2 * kHead, 0, s>>>(*ctrl, k_heads, v_heads, eps, slots,
                                                                               norm_w, side_of(side));
   return ok();
