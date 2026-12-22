@@ -9934,3 +9934,28 @@ in all 80 attention and shared-expert pairs. A is `-u'W`: cosine 0.999980 to 0.9
 **tried, does not prove what it seems to:** `osmos-api --check` accepts the overlays, and also a truncated one: it does not
 open the overlay. The load was checked with `tools/bench/kld.hip` in a container without a GPU: both files pass
 `weights_create_with` as the stock overlay does and stop at the first GPU allocation; a wrong name and wrong dims are refused.
+
+### The start two conversations share, kept as one of its own (design + measured, 2026-12-21)
+
+A coding client sends the same system prompt and tools at the start of every chat, and again after it compacts one. A
+kept conversation comes back only when all of its tokens are a prefix of the new prompt (`slots_find`), and a compacted
+chat or the client's next one leaves it right after the tools. On a family that reads apart there is no rolling back to
+that place either, so the whole start was read again: on DeepSeek-V4.1-Flash-1214 (Strix Halo, `--int4-dense`, 128k), the
+first 40,960 tokens of a compacted chat took 51 s of its 105 s read, every time, for tokens the engine had read before.
+
+- **Decision.** When no kept conversation continues into the prompt past what is reused, `conv_continue` finds where the
+  prompt leaves the one it shares most with (`slots_shared`, or the conversation the lane held), and the read stops there
+  once and sets that state aside as a conversation of its own (`conv_keep_start`). The next prompt that starts this way
+  takes it back like any other. Nothing is configured or guessed: a start is kept only after two prompts were seen to
+  share it, and only when it is at least `--slot-min` tokens past what was reused.
+- **Bits.** The stop is one more prompt mark: the pieces up to it are told it is the prompt's end (`oseq_prompt`), as they
+  are for the last user turn's mark, so the state kept there is the state of a prompt that ends there, and an answer from
+  it is the answer read from token 0. `conv_prompt_end` gives the nearest of the start, the mark and the prompt's end,
+  and `lane_has_pending_mark` asks it too, so a lane with a start to keep reads alone up to it, as one with a mark does.
+- **Cost.** The prompt that keeps a start pays one state copy. The start is one entry under the same RAM and folder caps
+  and goes by least recent use like the rest.
+- **Not done.** Saving every N tokens would find the same place without a second prompt, at a state's bytes each time.
+  Asking the client to mark its system prompt's end works only for clients that do.
+- **Tests.** `test_serve_conv` 16: the start read whole, kept once, taken back, with the read in one piece and split
+  before it, with the user mark past it and on it, reading apart and not. `slot_test.py` "shared" (GPU): the third
+  prompt's answer has the bits of the same prompt read from token 0, greedy and drafted.

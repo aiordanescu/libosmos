@@ -45,6 +45,7 @@ typedef bool (*SlotsLoad)(void *ctx, uint64_t bytes, StateSource src, void *src_
 bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t bytes, SlotsSave save, void *ctx,
                       bool *kept, char err[OSMOS_ERR]);
 int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t *len);
+uint32_t slots_shared(const Slots *s, const int32_t *prompt, uint32_t n);
 /* protect entry id from LRU eviction (and bump its recency) during a swap; id < 0 clears the pin */
 void slots_pin(Slots *s, int64_t id);
 /* current index of the pinned entry (tracks relocations across swaps/evictions), or -1 if none */
@@ -91,6 +92,10 @@ slots_put
 slots_find
   the kept conversation (RAM or folder) whose tokens are a prefix of prompt[0 .. n) and longer than `beyond` (what
   the caller holds already), the longest; its id and its length in *len. -1 when none.
+
+slots_shared
+  how many of prompt[0 .. n)'s first tokens some kept conversation (RAM or folder) starts with too, the most over all
+  of them: where the prompt leaves the one nearest to it. nothing is read back or marked used. 0 when none.
 
 slots_flush
   every conversation in RAM to the folder (the end of a run), then the folder under gb. false without a folder or for
