@@ -12,6 +12,7 @@ Run 1.7B–768B models at 256K–1M context — including multiple concurrent co
 > DFlash-2, vision and the `--liberated` adapter. Qwen4-35B-A3B uses stock GSQ-RCO IQ3_XXS, inline MTP and vision.
 > Both use one lane and 1M context. DeepSeek-V4.1-Flash-1214 uses `osmos-evo-1214-s`,
 > DSpark, external MXFP8 Engram, the `--liberated` overlay and `--int4-dense` at 128K.
+> NemoChonk-Nano-95B uses upstream's `nemochonk-nano-liberated` pack with `--q8-dense`, inline MTP and vision, one lane and 1M context.
 > Each feature lands upstream through its own PR; every feature merged into `strix` updates this table in the same push.
 >
 > | Feature | What it does | Measured (Strix Halo) | Upstream |
