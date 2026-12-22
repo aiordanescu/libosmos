@@ -152,6 +152,7 @@ void serve_cli_print_help(FILE *out)
         "  --picks <file>             Expert pick rankings (osmos-picks.bin)\n"
         "  --dspark, --drafter <path> Drafter path or 'inline' (MTP/DFly2/DFlash2)\n"
         "  --overlay <gguf>           Tensor overlay GGUF (e.g. abliteration patch)\n"
+        "  --adapter <gguf>           Residual-direction adapter, applied as the model runs (Muse)\n"
         "  --lsa <maps>               Latent sparse attention maps (LFM3)\n"
         "  --keep N                   Keep top N experts/layer (requires --picks)\n"
         "  --stream-ngram             Stream Qwen n-gram table from SSD\n"
@@ -245,6 +246,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--model", &a->model},           {"--engram", &a->engram},
       {"--picks", &a->picks},           {"--dspark", &a->dspark},
       {"--drafter", &a->dspark},        {"--overlay", &a->overlay},
+      {"--adapter", &a->adapter},
       {"--lsa", &a->lsa},               {"--max-context", &max_ctx_s},
       {"--max-tokens", &max_tok_s},     {"--budget", &budget_s},
       {"--fill", &fill_s},              {"--parallel", &par_s},

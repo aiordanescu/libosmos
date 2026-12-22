@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "engine_impl.h"
+#include "osmos/mg/adapter.h"
 #include "osmos/mg/forward.h"
 #include "osmos/mg/weights.h"
 #include "osmos/model/gguf.h"
@@ -20,6 +21,7 @@ typedef struct Model
 {
   Gguf *g;
   MgWeights *w;
+  MgAdapter *ad; /* or NULL */
 } Model;
 
 typedef struct Eng
@@ -37,9 +39,20 @@ static void m_close(void *p)
   Model *m = p;
   if (!m)
     return;
+  mg_adapter_destroy(m->ad);
   mg_weights_destroy(m->w);
   gguf_destroy(m->g);
   free(m);
+}
+
+static bool adapter_open(Model *m, const char *path, char err[OSMOS_ERR])
+{
+  Gguf *g = gguf_create(path, err);
+  if (!g)
+    return false;
+  m->ad = mg_adapter_create(g, m->w, err);
+  gguf_destroy(g);
+  return m->ad != NULL;
 }
 
 static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_ERR])
@@ -48,6 +61,8 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;
   if (!(m->g = gguf_create(files->model, err)) || !(m->w = mg_weights_create(m->g, err)))
+    return m_close(m), NULL;
+  if (files->adapter && !adapter_open(m, files->adapter, err))
     return m_close(m), NULL;
   const MgGeometry *geo = &m->w->geo;
   *facts = (OsmosFacts){"muse-glimmer", (uint32_t)geo->n_vocab, geo->native_ctx, MG_LOGIT_ROWS,
@@ -101,6 +116,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .vision = o->vision,
       .ledger = ledger,
       .dflash = e->df,
+      .adapter = m->ad,
   };
   if (!(e->f = mg_forward_create(m->w, &mo, err)))
     return e_destroy(e), NULL;
@@ -195,7 +211,7 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 const OsmosFamily osmos_mg = {
     "muse-glimmer",
     OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_VISION | OSMOS_TAKES_INT4,
-    0u,
+    OSMOS_FILES_ADAPTER,
     m_open,
     m_close,
     e_create,

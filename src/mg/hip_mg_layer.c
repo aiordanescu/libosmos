@@ -241,7 +241,7 @@ bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, 
   const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
   if (tap_done)
     *tap_done = false;
-  if (!attention(f, run, runs, n, l, gs))
+  if (!attention(f, run, runs, n, l, gs) || !mg_adapt(f, mg_adapter_row(l, MG_SITE_ATTN), f->y, n))
     return false;
 
   /* Post-attention norm (1e-8) + residual add + Pre-FFN norm (1e-5) */
@@ -265,7 +265,7 @@ bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, 
   if (!pre_ok || !mg_part(f, 5, &t))
     return false;
 
-  if (!ffn(f, n, l))
+  if (!ffn(f, n, l) || !mg_adapt(f, mg_adapter_row(l, MG_SITE_FFN), f->y, n))
     return false;
 
   /* Post-FFN norm (1e-8) + residual add + optional DFlash-2 tap + optional next pre-norm (1e-5) */

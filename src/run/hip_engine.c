@@ -75,6 +75,8 @@ OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR])
     return engine_named(fam, err, osmos_fail(err, "this family reads no external table file (--engram)")), NULL;
   if (files->overlay && !(fam->files & OSMOS_FILES_OVERLAY))
     return engine_named(fam, err, osmos_fail(err, "this family reads no overlay file (--overlay)")), NULL;
+  if (files->adapter && !(fam->files & OSMOS_FILES_ADAPTER))
+    return engine_named(fam, err, osmos_fail(err, "this family reads no adapter file (--adapter)")), NULL;
   OsmosModel *m = calloc(1, sizeof *m);
   if (!m)
     return osmos_fail(err, "out of memory"), NULL;

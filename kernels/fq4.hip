@@ -1746,6 +1746,24 @@ __global__ __launch_bounds__(kThreads) void scale_softcap_kernel(float* __restri
   x[i] = cap > 0.0f ? cap * tanhf(v / cap) : v;
 }
 
+// y -= s (u . y) u, a row a block: the sum's order is the row's own, so a row's bits are the same in any batch
+__global__ __launch_bounds__(256) void project_kernel(float* __restrict__ y, const float* __restrict__ u, float s,
+                                                      uint32_t nb) {
+  __shared__ float lds[256];
+  float yv[kMaxRegs], uv[kMaxRegs];
+  const uint32_t tid = threadIdx.x;
+  float* yr = y + (uint64_t) blockIdx.x * nb * kGroup;
+  float dot = 0.0f;
+  for (uint32_t b = 0; b < nb; b++) {
+    const uint32_t c = b * kGroup + tid;
+    yv[b] = yr[c];
+    uv[b] = u[c];
+    dot += yv[b] * uv[b];
+  }
+  const float a = s * block_sum<256>(dot, lds);
+  for (uint32_t b = 0; b < nb; b++) yr[b * kGroup + tid] = yv[b] - a * uv[b];
+}
+
 #if defined(__CUDACC__)
 // --- Native Blackwell/Ampere Tensor Core W4A8 primitives (mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32) ---
 
@@ -3741,5 +3759,13 @@ extern "C" bool mg_scale_softcap(float* x, uint64_t n, float scale, float cap, v
   if (!n) return true;
   if (!launches::grid_ok(n)) return false;
   scale_softcap_kernel<<<grid(n), kThreads, 0, st(stream)>>>(x, n, scale, cap);
+  return ok();
+}
+
+extern "C" bool mg_project(float* y, const float* u, float strength, uint32_t n, uint32_t cols, void* stream) {
+  if (!y || !u || !std::isfinite(strength) || !cols || cols % kGroup || cols > OPS_RMS_ADD_MAX_DIM) return false;
+  if (!n) return true;
+  if (!launches::grid_ok(n)) return false;
+  project_kernel<<<n, 256, 0, st(stream)>>>(y, u, strength, cols / kGroup);
   return ok();
 }

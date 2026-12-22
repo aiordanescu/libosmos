@@ -54,3 +54,9 @@ bool mg_seen(MgForward *f, const char *step, int layer, void *dev, uint64_t n, b
   f->probe(step, layer, -1, dev, n, ints, f->probe_arg);
   return true;
 }
+
+bool mg_adapt(MgForward *f, uint32_t row, float *y, uint32_t n)
+{
+  const uint32_t D = (uint32_t)f->w->geo.n_embd;
+  return !f->ad_rows || mg_project(y, f->ad_rows + (uint64_t)row * D, f->ad_strength, n, D, f->st);
+}

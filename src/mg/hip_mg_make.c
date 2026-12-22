@@ -14,7 +14,7 @@
 #include "osmos/model/fnv.h"
 #include "osmos/run/gpu.h"
 
-static uint64_t compute_identity(const MgForward *f)
+static uint64_t compute_identity(const MgForward *f, const MgAdapter *ad)
 {
   const MgWeights *w = f->w;
   const MgGeometry *g = &w->geo;
@@ -35,6 +35,11 @@ static uint64_t compute_identity(const MgForward *f)
   h = fnv(g->is_swa, (size_t)g->n_layers * sizeof g->is_swa[0], h);
   for (int i = 0; i < w->model->n_files; i++)
     h = fnv_file(w->model->paths[i], h);
+  if (ad)
+  {
+    h = fnv(&ad->strength, sizeof ad->strength, h);
+    h = fnv(ad->rows, (uint64_t)ad->n_embd * sizeof *ad->rows, h);
+  }
   return h;
 }
 
@@ -179,6 +184,21 @@ static bool repack_weights(MgForward *f, bool want_int4, bool no_w4a8, char *err
   return true;
 }
 
+static bool adapter_make(MgForward *f, const MgAdapter *ad, char *err)
+{
+  if (!ad)
+    return true;
+  const MgGeometry *g = &f->w->geo;
+  if (ad->n_embd != g->n_embd || ad->n_layers != g->n_layers)
+    return osmos_fail(err, "mg: an adapter made for other weights");
+  const uint64_t bytes = (uint64_t)mg_adapter_rows(g->n_layers) * (uint64_t)g->n_embd * MG_F;
+  if (!mg_alloc(&f->bufs, &f->ad_rows, bytes))
+    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (adapter)");
+  f->ad_strength = ad->strength;
+  return hipMemcpy(f->ad_rows, ad->rows, bytes, hipMemcpyHostToDevice) == hipSuccess ||
+         osmos_fail(err, "mg: adapter upload failed");
+}
+
 static void print_profile(const MgForward *f)
 {
   if (f->pf.on <= 0 || (!f->pf.dec_steps && !f->pf.read_steps))
@@ -281,13 +301,14 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "mg: wait event not created"));
   ok = ok && gpu_upload_table(f->ledger, w->model, GPU_READ_PIECE, NULL, NULL, &f->dev, err);
   ok = ok && repack_weights(f, o->int4, o->no_w4a8, err);
+  ok = ok && adapter_make(f, o->adapter, err);
   ok = ok && mg_kv_make(f, o->kv_tokens, o->kv_bytes, err);
   ok = ok && mg_bufs_make(f, o->dflash ? &df_gw : NULL, df_scratch, err);
   ok = ok && mg_df_make(f, o->dflash, &df_gw, !o->no_w4a8, err);
   ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "mg: GPU sync failed at create"));
   if (ok)
   {
-    f->identity = compute_identity(f);
+    f->identity = compute_identity(f, o->adapter);
     f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_fq4) + f->bufs.bytes + f->d.bufs.bytes + f->df_bytes;
   }
   if (!ok)

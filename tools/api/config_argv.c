@@ -53,6 +53,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push2(argv, &n, "--dspark", c->drafter);
   if (ok && c->overlay[0])
     ok = push2(argv, &n, "--overlay", c->overlay);
+  if (ok && c->adapter[0])
+    ok = push2(argv, &n, "--adapter", c->adapter);
   if (ok && c->lsa[0])
     ok = push2(argv, &n, "--lsa", c->lsa);
   ok = ok && push_fmt(c, argv, &n, "--max-context", "%u", c->max_context);
