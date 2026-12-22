@@ -9922,3 +9922,65 @@ its 105 s read, every time, for tokens the engine had read before.
   that share one keep it once and evict nothing for the second. `test_serve_safety`: two lanes admitted together, the
   second never batched past its stop. `slot_test.py` "shared" (GPU): the third
   prompt's answer has the bits of the same prompt read from token 0, greedy and drafted.
+
+## Nemotron-Labs-Cascade-3-30B-A3B on gfx1151 (`tools/cascade3`, experimental)
+
+NVIDIA's [configuration](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/69f8b672dd1512d2c3025183798d2276ef400c52/config.json):
+2,688 channels, a vocabulary of 131,072, 52 blocks, each a residual of its own, in this order:
+
+    MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME
+
+- `M` (23), Mamba-2: 64 heads of 64 channels, 8 B/C groups, 128 states a channel, a 4-tap causal convolution, the gate
+  before the grouped RMS norm. It carries 23 x 4,096 x 128 states and three convolution inputs a channel.
+- `E` (23): 6 of 128 experts by sigmoid score plus a correction; the scores themselves, normalized and scaled by 2.5,
+  weigh them. A shared expert is added. Both use squared ReLU, 1,856 and 3,712 wide.
+- `*` (6): 32 query heads over 2 key/value heads of 128, no rotary embedding (`rope_theta` in the file is not used).
+
+**Decision: its own process.** Every family in `src/` runs mixer and feed-forward in one layer, over the lane's shared
+matrices (int8 inputs, their own packs). This model has neither the layer nor the pack, and its published file is Q4_0
+experts with Q8_0 for the rest. `osmos-serve-cascade3` holds the forward and speaks `osmos-serve`'s protocol, so
+`osmos-api`, the templates, the tokenizer, `gen_parse` and the sampler are the ones every family uses. `osmos-serve`
+does not change. The cost: one conversation, no drafter, no kept state on disk. Should it earn a place in `src/`, the
+kernels and tests move with it.
+
+**Arithmetic.** FP32 inputs and state, the file's weights as they are. A lane sums the same elements in the same order
+however many rows are read together, and attention's spans start at the same positions, so a prompt's logits have the
+same bits read 1, 7 or 512 tokens at a time, and decode's are a prompt's.
+
+**Where a prompt's time went.** The first version read 73 tok/s. Timed kernel by kernel on three real blocks (`M`, `E`,
+`*`), scaled to the model, ms a token:
+
+| | first version, 128-token chunks | now, 512-token chunks |
+|---|---:|---:|
+| experts | 6.68 | 0.81 |
+| Mamba in and out | 3.96 | 0.51 |
+| shared expert | 2.09 | 0.27 |
+| attention's matrices | 0.65 | 0.08 |
+| attention, 32,768 tokens before | 3.41 | 0.63 |
+
+- *Matrices.* A wave summed one output row for eight prompt rows, so each input was loaded again for every output row.
+  Now a wave holds 4 output rows by 8 prompt rows: an input's load serves four. The bits do not change. 16 prompt rows
+  read the wide matrices 13 % faster and the experts no faster; 2 output rows by 16 were slower on the experts and the wide matrices.
+- *Chunks.* At 128 tokens an expert has 6 rows on average and its weights are still read whole. At 512 it has 24. 1,024
+  gained nothing more.
+- *Attention* went one position at a time, a lane a dimension, with a reduction across the wave for every score. Keys
+  are now stored by dimension, 32 positions together, so a lane scores a position and needs no reduction. A span of 128
+  positions is scored, weighed and summed, and the spans are joined in order. Four prompt rows a wave; eight spill
+  registers and take 2.5 times as long.
+- *Decode's attention* was one wave a head walking the whole conversation, waiting on each load: 94 ms a token at 32,768
+  tokens. Its spans now run side by side and are joined after: 2.8 ms, the same bits as a prompt's.
+
+This changed the logits' last bits (attention's order of sums). The reference below holds both.
+
+**What is kept.** The prompt's state (Mamba's, the convolution's, keys and values, the last row) is copied apart after
+the read; the reply never touches it. Two such copies are kept. A read a client cancels keeps what it had read, and the
+same prompt goes on from there. Mamba's state cannot be rolled back, so a prompt that leaves a kept one is read from the
+start. Memory is checked before the weights are loaded: 12 KiB a token for each copy, the working one included.
+
+**Template.** NVIDIA's `chat_template.jinja`, byte for byte (`cchat_render`), against its own rendering of 32 chats. It
+writes a scalar as Python's `str` (`True`, `None`) and a schema's extra keys one by one, unlike Qwen's; completions are
+Qwen's format. Digits are split one by one (pre `tekken`).
+
+**Checked** by `tools/cascade3/engine_test.py`: the logits of a 28-token prompt against a NumPy forward written from
+NVIDIA's `modeling_nemotron_h.py`; chunk sizes; kept prompts extended, replayed, evicted and left; a cancelled read;
+sampling; refusals. No other engine's logits were compared, and no quality evaluation was run.
