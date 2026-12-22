@@ -92,6 +92,8 @@ def inputs(m, fid, made=lambda fid: False):
         return []
     if d["with"] == "gguf_assemble":
         return [i for b in d["base"] for i in inputs(m, b, made)] + manifest.deltas(d)
+    if d["with"] == "adapter_mg":
+        return [d["lora"], d["model"]]
     return [d["patch"], d["key"]] + d["model"]
 
 
@@ -112,6 +114,8 @@ def needed(m, pids, abliterated, made=lambda fid: False, recur=None, vision=Fals
         ids += [p["lsa"]] if p.get("lsa") else []
         if abliterated and p.get("overlay"):
             ids += inputs(m, p["overlay"])
+        if abliterated and p.get("adapter"):
+            ids += inputs(m, p["adapter"], made)
         if q5k_dense and p.get("dense_q5k") and not abliterated and not calib:
             ids += inputs(m, p["dense_q5k"], made)
         if q8_dense and p.get("dense_q8") and not abliterated and not calib:
@@ -327,7 +331,7 @@ def parser():
     ap.add_argument("--trust-size", action="store_true",
                     help="take your large files by bytes alone (small ones are hashed still)")
     ap.add_argument("--abliterated", "--liberated", dest="abliterated", action="store_true",
-                    help="the pack's liberation / abliteration overlay (opt-in: osmos-evo-1214-s, with --q5k-dense's tensors in it; Qwen4 FP8 kl2)")
+                    help="the pack's liberation / abliteration overlay or adapter (opt-in: osmos-evo-1214-s with --q5k-dense's tensors in it, Qwen4 FP8 kl2; Muse-Glimmer AtomicChat, an adapter)")
     ap.add_argument("--q5k-dense", dest="q5k_dense", action="store_true",
                     help="quantize eligible dense projections to tiled Q5_KR (engine-wide on-the-fly GPU quantization on all packs, or static dense_q5k overlay when available without --abliterated/--calib)")
     ap.add_argument("--q8-dense", dest="q8_dense", action="store_true",

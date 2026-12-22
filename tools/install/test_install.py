@@ -6,7 +6,9 @@ published, the user's files found (by bytes, then SHA-256 - their names free), a
 import argparse
 import hashlib
 import json
+import math
 import os
+import random
 import shutil
 import struct
 import subprocess
@@ -20,6 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import doctor  # noqa: E402
 import fetch  # noqa: E402
 import layout  # noqa: E402
+import adapter_mg  # noqa: E402
 import overlay_q4x  # noqa: E402
 import osmos_install  # noqa: E402
 import manifest  # noqa: E402
@@ -276,6 +279,13 @@ class Manifest(unittest.TestCase):
                           mg["overlay"], mg["mmproj"], mg.get("vision_tokens")),
                          (["muse-glimmer-1.5-q4k"], 25, None, None, ["muse-glimmer-1.5-dflash2"], "dflash2", None,
                           "muse-glimmer-1.5-mmproj", 4096))
+        lib = m["files"][mg["adapter"]]  # --liberated: AtomicChat's direction, an adapter made here of its LoRA
+        self.assertEqual(lib["derive"], {"with": "adapter_mg", "lora": "muse-glimmer-1.5-lora",
+                                         "model": "muse-glimmer-1.5-q4k", "strength": 1.1})
+        self.assertEqual(m["files"]["muse-glimmer-1.5-lora"]["repo"], "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF")
+        self.assertEqual(osmos_install.needed(m, ["muse-glimmer-1.5"], True),
+                         ["muse-glimmer-1.5-q4k", "muse-glimmer-1.5-dflash2", "muse-glimmer-1.5-lora"])
+        self.assertNotIn("muse-glimmer-1.5-lora", osmos_install.needed(m, ["muse-glimmer-1.5"], False))
         self.assertEqual(mg["settings"], {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0,
                                           "top_p": 0.95, "top_k": 64, "reasoning_effort": "high"})
         self.assertEqual((mg["rig"]["efforts"], mg["rig"]["effort"], mg["rig"]["aliases"]),
@@ -362,7 +372,7 @@ class Manifest(unittest.TestCase):
                 _mark(fid)
             if p.get("table"):
                 _mark(p["table"]["file"])
-            for k in ("picks", "overlay", "dense_q5k", "dense_q8", "lsa", "engram", "mmproj", "dflash2", "npu"):
+            for k in ("picks", "overlay", "adapter", "dense_q5k", "dense_q8", "lsa", "engram", "mmproj", "dflash2", "npu"):
                 _mark(p.get(k))
         for lid in used_recur:
             for ck in m["recur"][lid]["checkpoints"].values():
@@ -1302,6 +1312,8 @@ def read_tensors(path):
         elif ty == 4:
             v = take("<I")
             align = v if k == "general.alignment" else align
+        elif ty == 6:
+            take("<f")
         else:
             raise AssertionError(f"a value type the test does not read: {ty}")
     infos = []
@@ -1594,6 +1606,93 @@ class RecurLoop4HC(unittest.TestCase):
             ok = json.loads(json.dumps(m))
             ok["recur"]["h"]["checkpoints"]["fp32"]["prompt_split"] = True  # (the format's: taken)
             manifest.check(ok)
+
+
+class Adapter(unittest.TestCase):
+    """adapter_mg: a refusal-direction LoRA read as its one direction, laid out as osmos.json's adapter; a LoRA that is
+    anything else refused, nothing left"""
+    WIDTH, VOCAB, LAYERS = 256, 80, 2
+
+    def files(self, d, scale=1.0, bent=None, drop=None):
+        """a model (its embedding Q4_K, its post-norms) and the LoRA that takes a direction out of it - scale: its A's;
+        bent: a B not the direction's; drop: a pair left out"""
+        rnd, f32 = random.Random(7), lambda v: struct.pack(f"<{len(v)}f", *v)
+        unit = lambda v: [x / math.sqrt(sum(y * y for y in v)) for x in v]
+        self.r = unit([rnd.gauss(0, 1) for _ in range(self.WIDTH)])
+        blocks = [struct.pack("<2e", 0.01, 0.02) + bytes(rnd.randrange(256) for _ in range(140)) for _ in range(self.VOCAB)]
+        rows = [adapter_mg._q4k(b) for b in blocks]
+        tensors = [("token_embd.weight", [self.WIDTH, self.VOCAB], 12, b"".join(blocks))]
+        a = [-scale * sum(x * y for x, y in zip(self.r, row)) for row in rows]
+        lora = [("token_embd.weight.lora_a", [self.VOCAB, 1], 0, f32(a)), ("token_embd.weight.lora_b", [1, self.WIDTH], 0, f32(self.r))]
+        for l in range(self.LAYERS):
+            for w, p in adapter_mg.SITES:
+                norm = [rnd.uniform(0.1, 3) for _ in range(self.WIDTH)]
+                tensors.append((f"blk.{l}.{p}.weight", [self.WIDTH], 0, f32(norm)))
+                n = f"blk.{l}.{w}.weight"
+                u = self.r if n == bent else unit([x * y for x, y in zip(self.r, norm)])
+                if n != drop:
+                    lora += [(n + ".lora_a", [32, 1], 0, f32([0.5] * 32)), (n + ".lora_b", [1, self.WIDTH], 0, f32(u))]
+        model, path = os.path.join(d, "mg.gguf"), os.path.join(d, "lora.gguf")
+        gguf_tensors(model, adapter_mg.ARCH, tensors)
+        gguf_tensors(path, {"general.architecture": adapter_mg.ARCH, "general.type": "adapter", "adapter.type": "lora",
+                            "general.name": "Someone's LoRA"}, lora)
+        return model, path
+
+    def test_made(self):
+        with tempfile.TemporaryDirectory() as d:
+            model, lora = self.files(d)
+            out = os.path.join(d, "a.gguf")
+            adapter_mg.convert(lora, model, 1.1, out)
+            got = read_tensors(out)
+            self.assertEqual((set(got), got["direction"][:2]), ({"direction"}, ([self.WIDTH], 0)))
+            for x, y in zip(struct.unpack(f"<{self.WIDTH}f", got["direction"][2][:4 * self.WIDTH]), self.r):
+                self.assertAlmostEqual(x, y, 6)
+            texts = adapter_mg._File(out).texts
+            self.assertEqual((texts["general.type"], texts["adapter.type"], texts["general.name"]),
+                             ("adapter", "residual-direction", "Someone's LoRA"))
+
+    def test_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "a.gguf")
+            for why, kw in (("not the embedding's direction", {"bent": "blk.1.ffn_down.weight"}),
+                            ("not a pair for each", {"drop": "blk.0.attn_output.weight"}),
+                            ("not this model's rows", {"scale": -1.0}),    # a direction added, not taken out
+                            ("not this model's rows", {"scale": 2.0})):
+                model, lora = self.files(d, **kw)
+                with self.assertRaisesRegex(adapter_mg.AdapterError, why):
+                    adapter_mg.convert(lora, model, 1.1, out)
+            model, lora = self.files(d)
+            for strength in (0, -1, 2.1, True, "1", float("nan")):
+                with self.assertRaisesRegex(adapter_mg.AdapterError, "strength"):
+                    adapter_mg.convert(lora, model, strength, out)
+            with self.assertRaisesRegex(adapter_mg.AdapterError, "not a muse-glimmer LoRA"):
+                adapter_mg.convert(model, model, 1.1, out)
+            self.assertEqual(sorted(os.listdir(d)), ["lora.gguf", "mg.gguf"])
+
+    def test_laid_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            have, models, made = os.path.join(d, "have"), os.path.join(d, "models"), os.path.join(d, "made.gguf")
+            os.makedirs(have)
+            model, lora = self.files(have)
+            adapter_mg.convert(lora, model, 1.1, made)
+            ad = {"derive": {"with": "adapter_mg", "lora": "l", "model": "s", "strength": 1.1}, "path": "a-adapter.gguf",
+                  "bytes": os.path.getsize(made), "sha256": sha(made)}
+            m = {"version": 1, "rig": RIG_PIN, "files": {"s": entry(model), "l": entry(lora), "a": ad},
+                 "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [], "overlay": None,
+                                 "adapter": "a", "rig": ROW, "settings": {}}}}
+            manifest.check(m)
+            cfg = layout.read_config(layout.lay(m, "p", models, [have], False, True, None))
+            self.assertEqual(sha(cfg["adapter"]), sha(made))
+            self.assertNotIn("overlay", cfg)
+            self.assertNotIn("adapter", layout.read_config(layout.lay(m, "p", models, [have], False, False, None)))
+            for bad in (0, 2.5, True, "1.1", None):
+                ad["derive"]["strength"] = bad
+                with self.assertRaisesRegex(manifest.ManifestError, "strength"):
+                    manifest.check(m)
+            ad["derive"]["strength"] = 1.0  # another result than pinned: refused, nothing left of it
+            with self.assertRaisesRegex(layout.LayoutError, "pinned"):
+                layout.lay(m, "p", os.path.join(d, "again"), [have], False, True, None)
+            self.assertFalse(os.path.exists(os.path.join(d, "again", "derived", "a-adapter.gguf")))
 
 
 class Overlay(unittest.TestCase):

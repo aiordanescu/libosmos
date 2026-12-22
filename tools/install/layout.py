@@ -19,6 +19,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "convert"))
 import gguf_assemble  # noqa: E402  (tools/convert: a delta's set, made where it is installed)
 import overlay_q4x  # noqa: E402
+import adapter_mg  # noqa: E402
 import manifest  # noqa: E402  (a derived file's delta parts: manifest.deltas)
 import stamp  # noqa: E402
 import userfiles  # noqa: E402
@@ -112,6 +113,13 @@ def _derive(m, fid, models, have, trust_size, fetch, found):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     if d["with"] == "gguf_assemble":
         return _assemble(m, fid, models, have, trust_size, fetch, found)
+    if d["with"] == "adapter_mg":
+        lora, model = (_resolve(m, d[k], have, trust_size, fetch, found)[0] for k in ("lora", "model"))
+        try:
+            adapter_mg.convert(lora, model, d["strength"], out)
+        except adapter_mg.AdapterError as x:
+            raise LayoutError(f"{fid}: {x}")
+        return _made(e, fid, out)
     patch, _ = _resolve(m, d["patch"], have, trust_size, fetch, found)
     key, _ = _resolve(m, d["key"], have, trust_size, fetch, found)
     shards = [_resolve(m, s, have, trust_size, fetch, found)[0] for s in d["model"]]
@@ -119,6 +127,11 @@ def _derive(m, fid, models, have, trust_size, fetch, found):
         overlay_q4x.convert(shards, patch, key, d["mode"], out)
     except overlay_q4x.OverlayError as x:
         raise LayoutError(f"{fid}: {x}")
+    return _made(e, fid, out)
+
+
+def _made(e, fid, out):
+    """a file just made: the pinned bytes and SHA-256, stamped, or refused with nothing of it left"""
     if not userfiles.matches(out, e):
         os.remove(out)
         raise LayoutError(f"{fid} ({e['path']}): made, but not the pinned bytes and SHA-256 - refused")
@@ -325,13 +338,14 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         if not os.path.isfile(calib):
             raise LayoutError(f"pack {pid}: --calib file not found: {calib}")
     if abliterated:
-        if not pack.get("overlay"):
-            raise LayoutError(f"pack {pid} has no abliteration overlay")
-        oid = pack["overlay"]
+        kind = "overlay" if pack.get("overlay") else "adapter"  # (tensors in the model's place, or a direction out)
+        if not pack.get(kind):
+            raise LayoutError(f"pack {pid} has no abliteration overlay or adapter")
+        oid = pack[kind]
         src = (_derive(m, oid, models, have, trust_size, fetch, found) if "derive" in m["files"][oid]
                else _resolve(m, oid, have, trust_size, fetch, found)[0])
-        cfg["overlay"] = os.path.join(out, os.path.basename(m["files"][oid]["path"]))
-        _link(src, cfg["overlay"])
+        cfg[kind] = os.path.join(out, os.path.basename(m["files"][oid]["path"]))
+        _link(src, cfg[kind])
     if q5k_dense:
         if pack.get("dense_q5k") and not abliterated and not calib:
             oid = pack["dense_q5k"]
