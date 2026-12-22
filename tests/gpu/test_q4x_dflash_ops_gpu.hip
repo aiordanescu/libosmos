@@ -5,6 +5,7 @@
 #include <hip/hip_runtime.h>
 #pragma clang fp contract(off) /* the references' sums as written: their bits the kernels' */
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

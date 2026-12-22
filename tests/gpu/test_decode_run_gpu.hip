@@ -62,7 +62,7 @@ __global__ void check_kernel(const uint8_t* blocks, unsigned long long* bad) {
     quant::decode<T>(b, k, v);
     const quant::h8 h = quant::decode_h<T>(b, k);
     for (int j = 0; j < quant::kChunk; j++) {
-      asm("" : "+v"(v[j]));
+      osmos_keep(v[j]);
       const _Float16 ref = (_Float16) v[j];
       n += bits(ref) != bits(h[j]);
     }

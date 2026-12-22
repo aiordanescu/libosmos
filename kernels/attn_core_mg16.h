@@ -974,25 +974,25 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
         }
       }
     } else {
+      struct KvPair { uint4 kw, vw; };
       const uint64_t k_row_off = SWA ? 0ull : ((uint64_t) kr * row + kd * 2u);
       const uint64_t v_row_off = SWA ? 0ull : ((uint64_t) vr * row + vd * 2u);
-      auto fetch_kv = [&](uint32_t kb, uint64_t g_off, uint32_t rk, uint32_t rv, bool whole, uint4& kw, uint4& vw) {
-        kw = make_uint4(0u, 0u, 0u, 0u);
-        vw = make_uint4(0u, 0u, 0u, 0u);
+      auto fetch_kv = [&](uint32_t kb, uint64_t g_off, uint32_t rk, uint32_t rv, bool whole) -> KvPair {
+        uint4 kw = make_uint4(0u, 0u, 0u, 0u), vw = make_uint4(0u, 0u, 0u, 0u);
         const uint32_t pk = kb + kr;
         if (whole || (pk >= k_lo_blk && pk < k_hi_blk))
           kw = *(const uint4*) (kc_h + (SWA ? ((uint64_t) rk * row + kd * 2u) : (g_off + k_row_off)));
         const uint32_t pv = kb + vr;
         if (whole || (pv >= k_lo_blk && pv < k_hi_blk))
           vw = *(const uint4*) (vc_h + (SWA ? ((uint64_t) rv * row + vd * 2u) : (g_off + v_row_off)));
+        return {kw, vw};
       };
       if (all_whole) {
         uint32_t rk = SWA ? ((k0 + kr) % ring_slots) : 0u;
         uint32_t rv = SWA ? ((k0 + vr) % ring_slots) : 0u;
-        uint4 kw, vw;
-        fetch_kv(k0, cur_off, rk, rv, true, kw, vw);
-        *(uint4*) (ks[0] + kr * kRowLds + kd) = kw;
-        store_vt8_conflict_free((uint32_t*) vt[0], vw, vd, vr, hf);
+        KvPair kv = fetch_kv(k0, cur_off, rk, rv, true);
+        *(uint4*) (ks[0] + kr * kRowLds + kd) = kv.kw;
+        store_vt8_conflict_free((uint32_t*) vt[0], kv.vw, vd, vr, hf);
         __syncthreads();
         uint32_t buf = 0u;
         for (uint32_t kb = k0; kb < k_end; kb += kStep) {
@@ -1007,7 +1007,7 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
               rk = ring_step(rk);
               rv = ring_step(rv);
             }
-            fetch_kv(kb_next, next_off, rk, rv, true, kw, vw);
+            kv = fetch_kv(kb_next, next_off, rk, rv, true);
           }
           if (wave < gr.nt) {
             f8 s0 = {};
@@ -1018,8 +1018,8 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
             pv_accum16(vt[buf], pb, alpha, o);
           }
           if (kb_next < k_end) {
-            *(uint4*) (ks[buf ^ 1u] + kr * kRowLds + kd) = kw;
-            store_vt8_conflict_free((uint32_t*) vt[buf ^ 1u], vw, vd, vr, hf);
+            *(uint4*) (ks[buf ^ 1u] + kr * kRowLds + kd) = kv.kw;
+            store_vt8_conflict_free((uint32_t*) vt[buf ^ 1u], kv.vw, vd, vr, hf);
             __syncthreads();
           }
           buf ^= 1u;
@@ -1028,10 +1028,9 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
       } else {
         uint32_t rk = SWA ? ((kb_start + kr) % ring_slots) : 0u;
         uint32_t rv = SWA ? ((kb_start + vr) % ring_slots) : 0u;
-        uint4 kw, vw;
-        fetch_kv(kb_start, cur_off, rk, rv, false, kw, vw);
-        *(uint4*) (ks[0] + kr * kRowLds + kd) = kw;
-        store_vt8_conflict_free((uint32_t*) vt[0], vw, vd, vr, hf);
+        KvPair kv = fetch_kv(kb_start, cur_off, rk, rv, false);
+        *(uint4*) (ks[0] + kr * kRowLds + kd) = kv.kw;
+        store_vt8_conflict_free((uint32_t*) vt[0], kv.vw, vd, vr, hf);
         __syncthreads();
         uint32_t buf = 0u;
         for (uint32_t kb = kb_start; kb < k_hi_blk; kb += kStep) {
@@ -1046,7 +1045,7 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
               rk = ring_step(rk);
               rv = ring_step(rv);
             }
-            fetch_kv(kb_next, next_off, rk, rv, false, kw, vw);
+            kv = fetch_kv(kb_next, next_off, rk, rv, false);
           }
           if (active) {
             const uint32_t lo_m = t_lo > kb ? (t_lo - kb < kStep ? t_lo - kb : kStep) : 0u;
@@ -1061,8 +1060,8 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
             }
           }
           if (kb_next < k_hi_blk) {
-            *(uint4*) (ks[buf ^ 1u] + kr * kRowLds + kd) = kw;
-            store_vt8_conflict_free((uint32_t*) vt[buf ^ 1u], vw, vd, vr, hf);
+            *(uint4*) (ks[buf ^ 1u] + kr * kRowLds + kd) = kv.kw;
+            store_vt8_conflict_free((uint32_t*) vt[buf ^ 1u], kv.vw, vd, vr, hf);
             __syncthreads();
           }
           buf ^= 1u;
@@ -1197,7 +1196,7 @@ __global__ __launch_bounds__(kMergeThreads) void fa_mg16_merge_kernel(MgMergeBat
   constexpr uint32_t kDimsCta = kHead / kMergeSplitD;    // 32
   constexpr uint32_t kDps = kDimsCta / kSlots;           // 4
   constexpr uint32_t kStrip = 64u;
-  __shared__ alignas(16) union {
+  __shared__ __attribute__((aligned(16))) union {
     struct {
       float w[kStrip][16];
       float lw[kStrip][16];

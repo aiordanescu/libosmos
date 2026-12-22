@@ -6,6 +6,8 @@
 //    - mark save/load across wrap-around (2224 -> decode 16 -> mark_load -> decode 16): 0-ULP EXACT!
 //    - full state save/load across wrap-around (2224 -> load into fresh seq -> decode 16): 0-ULP EXACT!
 // 3. KV pool exhaustion (kv_tokens=256): osmos_kv_full() reports cleanly without crashing, sequence survives
+#include <hip/hip_runtime_api.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +29,15 @@ extern "C" {
     }                                                                                       \
   } while (0)
 
+static bool copy_logits(const float* dev_p, std::vector<float>& dst) {
+  return dev_p && hipMemcpy(dst.data(), dev_p, dst.size() * 4, hipMemcpyDeviceToHost) == hipSuccess;
+}
+
+static bool eq_logits(const float* dev_p, const std::vector<float>& ref) {
+  std::vector<float> tmp(ref.size());
+  return copy_logits(dev_p, tmp) && std::memcmp(tmp.data(), ref.data(), ref.size() * 4) == 0;
+}
+
 static std::vector<int32_t> make_tokens(uint32_t n, uint32_t vocab) {
   std::vector<int32_t> ids(n);
   uint64_t s = 0x9e3779b97f4a7c15ull;
@@ -47,7 +58,9 @@ static bool read_chunked(Osmos* e, OsmosSeq* s, const int32_t* ids, uint32_t n, 
 }
 
 int main() {
-  const char* model = "/home/sirg/Models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
+  const char* env_model = std::getenv("OSMOS_MG_MODEL");
+  const char* model = (env_model && env_model[0]) ? env_model
+                      : "/home/sirg/Models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf";
   if (access(model, R_OK) != 0) {
     std::printf("[test_mg_safety_gpu] model not present, skipping (rc=77)\n");
     return 77;
@@ -100,7 +113,7 @@ int main() {
     CHECK(read_chunked(e, sa, ids.data(), 1000, 1000, err));
     CHECK(read_chunked(e, sa, ids.data() + 1000, N - 1000, 1240, err));
     std::vector<float> logits_a(facts.vocab);
-    std::memcpy(logits_a.data(), osmos_logits(e, N - 1000 - 1), facts.vocab * 4);
+    CHECK(copy_logits(osmos_logits(e, N - 1000 - 1), logits_a));
     int32_t top_a = -1;
     CHECK(osmos_greedy(e, N - 1000 - 1, 1, &top_a, err));
 
@@ -108,7 +121,7 @@ int main() {
     CHECK(oseq_rollback(sa, TAIL));
     CHECK(oseq_position(sa) == (int32_t) CUT);
     for (uint32_t i = 0; i < TAIL; i++) CHECK(osmos_batch(e, &sa, &ids[CUT + i], 1, err));
-    CHECK(std::memcmp(osmos_logits(e, 0), logits_a.data(), facts.vocab * 4) == 0);
+    CHECK(eq_logits(osmos_logits(e, 0), logits_a));
     std::printf("  chunked prefill (2240) == rollback + 16x M=1 decode across SWA-2048 wrap: 0-ULP EXACT! (top=%d)\n",
                 top_a);
 
@@ -122,7 +135,7 @@ int main() {
     CHECK(oseq_prompt(sa, N));
     for (uint32_t i = 0; i < TAIL; i++) CHECK(osmos_batch(e, &sa, &ids[CUT + i], 1, err));
     CHECK(osmos_logits(e, 0) != nullptr);
-    CHECK(std::memcmp(osmos_logits(e, 0), logits_a.data(), facts.vocab * 4) == 0);
+    CHECK(eq_logits(osmos_logits(e, 0), logits_a));
     std::printf("  deep rollback (2480 -> 2224, -%u tok across SWA-2048 wrap) + 16x M=1 decode: 0-ULP EXACT!\n",
                 TAIL + EXTRA);
     oseq_destroy(sa);
@@ -138,13 +151,13 @@ int main() {
     std::printf("  wrap-around mark=%.2f MiB, full state=%.2f MiB\n",
                 (double) mark.size() / (1 << 20), (double) state.size() / (1 << 20));
     for (uint32_t i = 0; i < TAIL; i++) CHECK(osmos_batch(e, &sb, &ids[CUT + i], 1, err));
-    CHECK(std::memcmp(osmos_logits(e, 0), logits_a.data(), facts.vocab * 4) == 0);
+    CHECK(eq_logits(osmos_logits(e, 0), logits_a));
 
     // Rewind via mark_load across SWA wrap-around!
     CHECK(oseq_mark_load(sb, mark.data(), mark.size(), err));
     CHECK(oseq_position(sb) == (int32_t) CUT);
     for (uint32_t i = 0; i < TAIL; i++) CHECK(osmos_batch(e, &sb, &ids[CUT + i], 1, err));
-    CHECK(std::memcmp(osmos_logits(e, 0), logits_a.data(), facts.vocab * 4) == 0);
+    CHECK(eq_logits(osmos_logits(e, 0), logits_a));
     oseq_destroy(sb);
     std::printf("  mark save/load across SWA-2048 wrap (2224 -> 2240 -> 2224 -> 2240): 0-ULP EXACT!\n");
 
@@ -153,7 +166,7 @@ int main() {
     CHECK(sc && oseq_load(sc, state.data(), state.size(), err));
     CHECK(oseq_position(sc) == (int32_t) CUT);
     for (uint32_t i = 0; i < TAIL; i++) CHECK(osmos_batch(e, &sc, &ids[CUT + i], 1, err));
-    CHECK(std::memcmp(osmos_logits(e, 0), logits_a.data(), facts.vocab * 4) == 0);
+    CHECK(eq_logits(osmos_logits(e, 0), logits_a));
     oseq_destroy(sc);
     std::printf("  full state save/load across SWA-2048 wrap: 0-ULP EXACT!\n");
 
