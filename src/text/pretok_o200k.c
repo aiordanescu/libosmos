@@ -130,3 +130,13 @@ int64_t pretok_split_tekken(const uint32_t *cp, size_t n, size_t *cuts)
   }
   return (int64_t)k;
 }
+
+static size_t match_tekken_single(PretokText t, size_t i)
+{
+  return pt_number(t, i) ? i + 1 : match_non_num(t, i, false);
+}
+
+int64_t pretok_split_tekken_single(const uint32_t *cp, size_t n, size_t *cuts)
+{
+  return pt_split(cp, n, cuts, match_tekken_single);
+}
