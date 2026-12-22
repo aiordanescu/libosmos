@@ -98,7 +98,10 @@ static bool read_piece(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint
 
 uint32_t conv_prompt_end(const Conv *c, uint32_t n, uint32_t mark)
 {
-  return mark > c->held.n && mark < n - 1 ? mark : n;
+  uint32_t end = mark > c->held.n && mark < n - 1 ? mark : n;
+  if (c->share > c->held.n && c->share < n - 1 && c->share < end)
+    end = c->share;
+  return end;
 }
 
 bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, uint32_t mark, bool seed,
@@ -114,19 +117,29 @@ bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, 
   }
   if (apart && n > 1 && c->held.n == n - 1 && c->prompt.n != n - 1)
     conv_take_point(c, &c->prompt, "prompt's");
-  const uint32_t end = c->held.n + k, stops[2] = {mark < n - 1 ? mark : 0, apart ? n - 1 : 0};
-  uint32_t len = 0, at_end = conv_prompt_end(c, n, mark);
-  for (int i = 0; i < 2; i++)
-    if (stops[i] > c->held.n && stops[i] <= end)
-    {
-      len = stops[i] - c->held.n;
-      if (!read_piece(c, sv, g, len, at_end, seed))
-        return false;
-      conv_take_point(c, i ? &c->prompt : &c->user, i ? "prompt's" : "last user turn's");
-      if (!i && !oseq_prompt(c->s, n))
-        return osmos_fail(c->err, "the prompt's end not past its mark"), false;
-      at_end = n;
-    }
+  const uint32_t end = c->held.n + k;
+  uint32_t len = 0, at_end;
+  /* the stops on the way, nearest first: the start shared with a kept conversation, the mark (either may be the other),
+     then the token before the prompt's last */
+  while ((at_end = conv_prompt_end(c, n, mark)) < n && at_end <= end)
+  {
+    len = at_end - c->held.n;
+    if (!read_piece(c, sv, g, len, at_end, seed))
+      return false;
+    if (at_end == mark)
+      conv_take_point(c, &c->user, "last user turn's");
+    if (at_end == c->share)
+      conv_keep_start(c, sv);
+    if (!oseq_prompt(c->s, conv_prompt_end(c, n, mark)))
+      return osmos_fail(c->err, "the prompt's end not past its mark"), false;
+  }
+  if (apart && n - 1 > c->held.n && n - 1 <= end)
+  {
+    len = n - 1 - c->held.n;
+    if (!read_piece(c, sv, g, len, at_end, seed))
+      return false;
+    conv_take_point(c, &c->prompt, "prompt's");
+  }
   if (c->held.n < end)
   {
     len = end - c->held.n;

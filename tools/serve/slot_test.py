@@ -18,6 +18,10 @@ then go through a prompt step's experts (WMMA), not the decode's (the lane) - th
                                                         with --dspark/--drafter, drafted)
   evict    A, B, C into a folder capped at A+B's bytes   the least recently used (A) gone, B and C kept
 
+  shared   A, then two others that start as A does       the first reads its start whole and keeps it, the second
+                                                        reuses it: its answer the bits of one read from token 0
+                                                        (greedy and, with --dspark/--drafter, drafted)
+
 the prompts are real text (the bench's token files: ~/bench/osmos-prompts), A and B different texts from their
 second token. exit 0: every check passed; 1: a check failed; 2: the engine did not start or bad arguments.
 """
@@ -170,6 +174,26 @@ def main():
         if "err" not in ra2 and "err" not in rb2:
             chk.check(f"evict: A gone (its turn reused {ra2.get('reused')}), B kept (its turn reused {rb2.get('reused')})",
                       ra2.get("reused") == 0 and rb2.get("reused") == len(B) - 1)
+
+        print("shared: A, then D and E that start as A does", flush=True)
+        n_sh = 6000
+        D, E = A[:n_sh] + B[:3000], A[:n_sh] + C[:3000]
+        modes = [0, 1] if has_drafter else [0]
+        with engine(False, f"{tmp}/none2") as e:
+            whole = [e.gen(E, 32, spec=m) for m in modes if m == 0 or not e.gen(B, 8).get("err")]
+        shared = []
+        for m in modes:
+            with engine(True, f"{tmp}/shared{m}") as e:
+                e.gen(A, 8)
+                rd = e.gen(D, 8, spec=m)
+                shared.append(e.gen(E, 32, spec=m))
+        chk.check(f"shared: D reads the start whole ({rd.get('reused')} reused)", "err" not in rd and rd.get("reused") == 0)
+        for m, r, w in zip(modes, shared, whole):
+            how = ", drafted" if m else ""
+            chk.check(f"shared{how}: E reuses it ({r.get('reused')} of {n_sh}), in {r['s']:.1f} s against {w['s']:.1f}",
+                      "err" not in r and r.get("reused") == n_sh)
+            chk.check(f"shared{how}: E's answer the bits of E read from token 0",
+                      "err" not in r and "err" not in w and hash_tokens(r["tokens"]) == hash_tokens(w["tokens"]))
 
     return chk.exit_code()
 
