@@ -106,6 +106,25 @@ uint32_t conv_prompt_end(const Conv *c, uint32_t n, uint32_t mark)
   return end;
 }
 
+bool conv_prompt(Conv *c, const Server *sv, uint32_t n, uint32_t mark)
+{
+  if (oseq_prompt(c->s, conv_prompt_end(c, n, mark)))
+    return true;
+  c->via = "none"; /* too near a point taken part-way through a longer read (conv_read_point): read whole */
+  if (!conv_restart(c, sv))
+    return false;
+  return oseq_prompt(c->s, conv_prompt_end(c, n, mark)) ||
+         osmos_fail(c->err, "the prompt's end not past the conversation's");
+}
+
+/* a long read's progress, for a cancel to go back to: the state as the read left it, no stop made for it */
+static void conv_read_point(Conv *c, uint32_t n)
+{
+  const uint32_t a = c->prompt.n > c->user.n ? c->prompt.n : c->user.n, last = c->read.n > a ? c->read.n : a;
+  if (c->read_every && c->held.n < n - 1 && c->held.n >= last + c->read_every)
+    conv_take_point(c, &c->read, "read's");
+}
+
 bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, uint32_t mark, bool seed,
                uint32_t *row)
 {
@@ -149,6 +168,7 @@ bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, 
       return false;
   }
   *row = len - 1;
+  conv_read_point(c, n);
   return true;
 }
 
@@ -247,5 +267,7 @@ bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32
   for (uint32_t i = 0; i < nb; i++)
     if (k2[i] && gs[i]->n > 1 && cs[i]->held.n == gs[i]->n - 1 && cs[i]->prompt.n != gs[i]->n - 1)
       conv_take_point(cs[i], &cs[i]->prompt, "prompt's");
+  for (uint32_t i = 0; i < nb; i++)
+    conv_read_point(cs[i], gs[i]->n);
   return batch_phase(cs, gs, k2, nb, sv, true, row_out, err);
 }
