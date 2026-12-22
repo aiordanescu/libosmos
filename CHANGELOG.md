@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.35.5]: Mistral 5 / NemoChonk `--q8-dense` Precision Upgrade & Tool-Call API Hardening
+
+Focused quality and tool-calling reliability release for **Mistral 5 / NemoChonk** (`nemochonk-nano`, `nemochonk-nano-liberated`, `nemochonk-flash`). Enforces the state-boundary + MoE-latent-bottleneck precision invariant across `--q8-dense` and `--q5k-dense` overlays automatically at load time (zero re-download needed for existing overlays on disk), fixes a 1-ULP FP8 E4M3FN subnormal-to-normal rounding bug in `tools/convert/m5_gguf.py`, and hardens Mistral 5 completion parsing and tool-call loop handling in `osmos-api` while maintaining strict **0-ULP determinism** (`plain == drafted`, `S=1..8`, `stream == whole`, `0` leaked GPU bytes).
+
+### Mistral 5 Overlay Precision & Decode Joins (`src/m5/`, `tools/convert/m5_gguf.py`)
+
+- **State-boundary & MoE-latent BF16 preservation (`src/m5/weights.c`, `src/m5/hip_m5_resident.c`, `src/m5/hip_m5_make.c`, `tests/test_m5_weights.c`):**
+  - Quantized dense overlays (`--q8-dense` / `--q5k-dense`) previously replaced the GDP recurrence state-boundary projections (`gdp_decay`, `gdp_beta`, `gdp_out`) and MoE latent bottleneck (`ffn_lat_down`, `ffn_lat_up`) with `Q8_0` / `Q5_K`.
+  - `m5_weights_create_with()` now retains those 5 projection types in base floating precision (`BF16`) whenever a quantized overlay is loaded (while continuing to validate overlay dimensions and honor full-precision `BF16`/`F32` patches such as abliteration overlays), and `osmos-serve` logs a one-line notice when any quantized overlay tensors are kept in base precision.
+  - Made `m5_stage_owns_tensor()` pointer-exact across single-GPU and multi-GPU stages so unused quantized overlay tensors are never uploaded (zero wasted VRAM: `+0.26 GiB` on `nemochonk-nano --q8-dense`, still `2.3 GiB` smaller than lossless; `+0.36 GiB` on Nano `--q5k-dense`, e.g. `nemochonk-nano-liberated-q1` on 32 GB GPUs), updated `m5_total_need_est()` with the exact retained delta, and mixed effective sensitive-tensor types into `compute_identity()` so pre-`0.35.5` cached states never silently alias upgraded weights.
+  - Added 2-way `j_gdp_qo` (`gdp_qkv` + `gdp_o_gate`) join in `src/m5/{m5_impl.h,hip_m5_resident.c,hip_m5_layer.c}` alongside `j_gdp_db` (`gdp_decay` + `gdp_beta`) and restored `j_moe` (`router` + `lat_down` in BF16), eliminating extra decode launches and improving batched throughput (`S=4/8`).
+- **Converter updates (`tools/convert/m5_gguf.py`, `tools/convert/test_m5_gguf.py`):**
+  - Removed `.gdp_decay.weight`, `.gdp_beta.weight`, `.gdp_out.weight`, `.ffn_lat_down.weight`, and `.ffn_lat_up.weight` from `_Q8_OVERLAY_SUFFIXES` so newly generated `--overlay-q8` / `--overlay-q5k` files omit them on disk (~310 MB smaller on Nano, ~1.1 GB smaller on Flash).
+  - Fixed `f32_to_e4m3fn()` subnormal-to-normal rounding boundary (`0x3C700000 → 0x3C800000`, removing the `np.minimum(q, 7)` clamp so `[7.5*2^-9, 8.0*2^-9)` rounds to `0x08` under RTNE); added exhaustive boundary unit tests.
+
+### Mistral 5 Completion Parser & Tool-Call API Hardening (`src/text/chat_m5_parse.c`, `tools/api/`)
+
+- **Leading-whitespace block headers (`src/text/chat_m5_parse.c`):** `m5chat_header()`, `m5chat_parse_shaped()`, and `m5chat_loose()` now skip leading ASCII whitespace before `[THINK]` and `[TOOL_CALLS]` while preserving leading whitespace on plain text replies and maintaining exact streaming == non-streaming parity.
+- **Space-trimmed function names (`src/text/chat_m5_parse.c`):** Trims leading/trailing ASCII `' '` on parsed `[TOOL_CALLS]` function names while preserving all control-character, `'['`, `'<'`, empty-name, and refused-token rejections.
+- **Truncated parallel tool-call preservation (`m5chat_loose`, `tools/api/reply.c`):** `m5chat_loose()` now extracts any complete, validated `[TOOL_CALLS]name[ARGS]{...}` calls before `max_tokens` truncation instead of dropping all calls, `reply_message()` assigns `call_*` IDs on both strict and loose parse paths, and `finish_of()` keeps `finish_reason: "length"` whenever `max_tokens` cuts a reply so clients can see a trailing call was truncated.
+- **Mistral `"call_id"` alias in loop/orphan matching (`tools/api/{loop_impl.h,loop_match.c,loop.c}`):** Added `loop_tool_id()` fallback (`"tool_call_id"` → `"call_id"`, matching `src/text/chat_m5_read.c`), preventing false orphan detection and spurious synthetic tool-result insertion under `fill_orphans`.
+- **Test coverage (`tests/test_chat_m5.c`, `tests/test_api_safety.c`, `tests/api/{synth_gguf.py,test_api.py}`):** Added unit and end-to-end `Mistral5Api` integration tests (both real NemoChonk and hermetic synthetic Tekken-v15 GGUF) covering stream == whole parity, whitespace headers, space-trimmed tool names, truncated tool-call preservation with `call_*` IDs, `call_id` + `fill_orphans` round-trip, and special-token defusal.
+
+### Benchmarks & Verification (AMD Strix Halo `gfx1151`, 128 GB, ROCm, existing `m5-nano-dense-q8.gguf`)
+
+- **Precision vs FP32 PyTorch oracle (`test_m5_parity_gpu` / 4K `[INST]` chat+tools 64-step KLD vs lossless `--no-int8`):**
+  - `Decode 0` vs FP32 oracle: `h_cos` `0.996422 → 0.999776` (**16×** smaller cosine error, matching lossless `0.999769`), `l_cos` `0.998969 → 0.999843` (**6.6×** smaller).
+  - 4K chat+tools 64-step KLD: `mean_KL` `0.000632 → 0.000442` (**−30%**), `max_KL` `0.011834 → 0.004050` (**−66% / 2.9×** lower), `min_cos` `0.983146 → 0.991387`, **`64/64`** top-1.
+- **Multi-stream decode (`decode_bench.py`, `2048/128`, `ctx=32768`, 0 hash diffs, plain == drafted):**
+  - Plain `S=1/2/4/8`: `32.4 / 56.2 / 94.3 (+4.0%) / 133.3 (+10.0%) tok/s`.
+  - Drafted `S=1/2/4/8`: `46.0 / 80.2 / 117.2 (+9.6%) / 151.1 (+7.9%) tok/s` (`141.5` clean, `84.7–96.0%` accept).
+- **Multi-turn agent session (`session_bench.py --fast`, 8 steps, 8/8 in-place, `60,600` cached tokens reused):**
+  - Greedy (`--plain`): **`20.6 s`** wall, **`59.6 tok/s`** drafted / `33.6 tok/s` plain, **`8/8` drafted == plain bit-exact**, `8/8` parsed.
+  - Sampled (`T=1.0, top_p=1.0, min_p=0.005`): **`19.9 s`** wall (`22.5 s` in `v0.34.0`), **`59.1 tok/s`** median decode, `8/8` parsed (`6` tool calls, `2` text).
+- **Quality evals (`nemochonk-nano --q8-dense`, `P=8`, `0` errors):** HumanEval-164 **`156/164 (95.1%)`** vs `160/164` in the README's earlier sampled run (`156/158 = 98.7%` of finished, `6` cut at `max_tokens=4096` — matching `--int4`'s `156/164` / `6` cut), GSM8K-100 **`98/100 (98.0%)`** (`98/99 = 99.0%` of finished, up from `97/100`).
+- **Tests:** `test_m5_gguf.py` (`9/9`), `make tests` (0 warnings), isolated ASan/LSan/UBSan (0 leaks/UB), `test_install.py` (`113/113`), `test_api.py` (`260/260`), `test_m5_ops_gpu`, `test_m5_dsa_gpu`, `test_m5_parity_gpu` (lossless + auto-upgraded Q8 overlay, 0-ULP exact), `test_engine_ledger_gpu nemochonk-nano-int4` (`0` leaked GPU bytes).
+
 ## [0.35.4]: Muse-Glimmer-1.5 W4A8 Verify & Long-Context Prefill Optimization, Cancelled-Read Checkpoints, SWA Rollback Reach & Engine/Quant Fixes
 
 Focused AMD Strix Halo (`gfx1151`) optimization pass for Muse-Glimmer-1.5 `W4A8` (`FQ4`) verification, plain decode, and long-context prefill (`4K → 128K`), alongside read checkpoints for cancelled long reads on `reads_apart` families (#163 by `@aiordanescu`), fixing the `v0.34.3` Muse-Glimmer rollback-reach cap, and shipping general engine, loader, and quant-kernel fixes. Strictly **0-ULP bit-exact** against `v0.34.1` across `plain == drafted`, `S=1..8`, `4K / 32K / 128K` context depth, and greedy/sampled multi-turn agent sessions (`0` hash diffs, `0` SGPR/VGPR spills across the Muse-Glimmer kernels, `0` leaked GPU bytes).

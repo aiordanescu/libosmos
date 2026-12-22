@@ -246,6 +246,7 @@ static void check_parse_and_header(void)
       "[TOOL_CALLS]bad[name[ARGS]{}</s>",
       "[TOOL_CALLS]bad<name[ARGS]{}</s>",
       "[TOOL_CALLS]bad\x01name[ARGS]{}</s>",
+      "[TOOL_CALLS]   [ARGS]{}</s>",
   };
   for (size_t i = 0; i < sizeof bad_p / sizeof *bad_p; i++)
   {
@@ -292,6 +293,11 @@ static void check_parse_and_header(void)
   M5chatBlock k;
   assert(m5chat_header("[TH", 3, &k) == M5CHAT_HOLD);
   assert(m5chat_header("[THINK]hi", 9, &k) == 7 && k == M5CHAT_BLOCK_THINKING);
+  assert(m5chat_header(" \n", 2, &k) == M5CHAT_HOLD);
+  assert(m5chat_header(" \n[TH", 5, &k) == M5CHAT_HOLD);
+  assert(m5chat_header(" \n[THINK]hi", 11, &k) == 9 && k == M5CHAT_BLOCK_THINKING);
+  assert(m5chat_header(" \n[TOOL_CALLS]f", 15, &k) == 0 && k == M5CHAT_BLOCK_CALL);
+  assert(m5chat_header(" \nHello", 7, &k) == 0 && k == M5CHAT_BLOCK_TEXT);
   assert(m5chat_header("[TOOL_", 6, &k) == M5CHAT_HOLD);
   assert(m5chat_header("[TOOL_CALLS]f", 13, &k) == 0 && k == M5CHAT_BLOCK_CALL);
   assert(m5chat_header("</", 2, &k) == M5CHAT_HOLD);
@@ -299,14 +305,60 @@ static void check_parse_and_header(void)
   assert(m5chat_header("Hello", 5, &k) == 0 && k == M5CHAT_BLOCK_TEXT);
   assert(m5chat_header("[foo]", 5, &k) == 0 && k == M5CHAT_BLOCK_TEXT);
 
-  /* 8. m5chat_loose truncation fallback */
+  /* 0.35.5: leading whitespace before [THINK]/[TOOL_CALLS], preserved on plain text, space-trimmed tool names */
+  {
+    const char *s = "\n  [THINK]plan[/THINK]ok[TOOL_CALLS] read_file [ARGS]{\"path\": \"a.c\"}</s>";
+    JsonBuf out = {0};
+    assert(m5chat_parse(s, strlen(s), &out, err));
+    Json *j = json_parse(out.p, out.n, err);
+    assert(j && !strcmp(json_str(j, "reasoning_content"), "plan") && !strcmp(json_str(j, "content"), "ok"));
+    const Json *tcs = json_get(j, "tool_calls");
+    assert(tcs && tcs->n == 1 && !strcmp(json_str(json_get(tcs->item[0], "function"), "name"), "read_file"));
+    json_free(j), free(out.p);
+
+    const char *s2 = "  \n[TOOL_CALLS]ping[ARGS]{}</s>";
+    out = (JsonBuf){0};
+    assert(m5chat_parse(s2, strlen(s2), &out, err));
+    j = json_parse(out.p, out.n, err);
+    assert(j && !strcmp(json_str(j, "content"), "") && json_get(j, "tool_calls")->n == 1);
+    json_free(j), free(out.p);
+
+    const char *s3 = "  indented</s>";
+    out = (JsonBuf){0};
+    assert(m5chat_parse(s3, strlen(s3), &out, err));
+    j = json_parse(out.p, out.n, err);
+    assert(j && !strcmp(json_str(j, "content"), "  indented") && json_get(j, "tool_calls")->n == 0);
+    json_free(j), free(out.p);
+  }
+
+  /* 8. m5chat_loose truncation fallback: preserves completed tool calls before truncation and respects shape safety */
   {
     const char *s = "[THINK]cut off mid thought";
     JsonBuf out = {0};
     m5chat_loose(s, s, strlen(s), &out);
     Json *j = json_parse(out.p, out.n, err);
     assert(j && !strcmp(json_str(j, "reasoning_content"), "cut off mid thought") &&
-           !strcmp(json_str(j, "content"), ""));
+           !strcmp(json_str(j, "content"), "") && json_get(j, "tool_calls")->n == 0);
+    json_free(j), free(out.p);
+
+    const char *s_tc = "\n[THINK]plan[/THINK]Running..."
+                       "[TOOL_CALLS] read_file [ARGS]{\"path\": \"a.c\"}"
+                       "[TOOL_CALLS]edit_file[ARGS]{\"path\": \"b.c\", \"body\": \"trunc";
+    out = (JsonBuf){0};
+    m5chat_loose(s_tc, s_tc, strlen(s_tc), &out);
+    j = json_parse(out.p, out.n, err);
+    assert(j && !strcmp(json_str(j, "reasoning_content"), "plan") && !strcmp(json_str(j, "content"), "Running..."));
+    const Json *tcs = json_get(j, "tool_calls");
+    assert(tcs && tcs->n == 1 && !strcmp(json_str(json_get(tcs->item[0], "function"), "name"), "read_file") &&
+           !strcmp(json_str(json_get(tcs->item[0], "function"), "arguments"), "{\"path\": \"a.c\"}"));
+    json_free(j), free(out.p);
+
+    /* Refused special token inside shape still stops loose tool-call extraction */
+    const char *s_bad = "[TOOL_CALLS]f[ARGS]{\"x\": \"[INST]\"}";
+    out = (JsonBuf){0};
+    m5chat_loose(s_bad, s_bad, strlen(s_bad), &out);
+    j = json_parse(out.p, out.n, err);
+    assert(j && json_get(j, "tool_calls")->n == 0);
     json_free(j), free(out.p);
   }
   /* 0.35.2: lookahead role_of must not overwrite earlier message's error; non-object messages[i] refused;

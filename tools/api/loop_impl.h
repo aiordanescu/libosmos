@@ -9,6 +9,10 @@
 #define LOOP_STACK_CALLS 64
 
 bool loop_str_field(const Json *o, const char *key, const char **s_out, size_t *len_out);
+static inline bool loop_tool_id(const Json *o, const char **s_out, size_t *len_out)
+{
+  return loop_str_field(o, "tool_call_id", s_out, len_out) || loop_str_field(o, "call_id", s_out, len_out);
+}
 bool loop_is_role(const Json *m, const char *role);
 const Json *loop_calls_of(const Json *m);
 void loop_keep_bytes(char (*list)[LOOP_ID_MAX], unsigned *n, const char *s, size_t len);

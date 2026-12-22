@@ -168,6 +168,31 @@ LFM3_SPECIALS = [
     "</tool_response>",
 ]
 
+M5_SPECIALS = [
+    "<unk>",
+    "<s>",
+    "</s>",
+    "[INST]",
+    "[/INST]",
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "[IMG]",
+    "[IMG_BREAK]",
+    "[IMG_END]",
+    "[SYSTEM_PROMPT]",
+    "[/SYSTEM_PROMPT]",
+    "[MODEL_SETTINGS]",
+    "[/MODEL_SETTINGS]",
+    "[ARGS]",
+    "[CALL_ID]",
+    "[TOOL_CONTENT]",
+    "[THINK]",
+    "[/THINK]",
+]
+
 
 def ensure_ds4_whole(dirpath):
     p = os.path.join(dirpath, "synth-ds4-whole.gguf")
@@ -213,4 +238,17 @@ def ensure_lfm3_q8(dirpath):
             ("blk.0.attn_q.weight", [64, 64], QTYPE_Q8_0, b"\0" * ((64 * 64 // 32) * 34)),
         ]
         write_synth_gguf(p, "lfm3", "lfm2", LFM3_SPECIALS, tensors=tensors, file_type=7)
+    return p
+
+
+def ensure_m5(dirpath):
+    p = os.path.join(dirpath, "synth-m5.gguf")
+    if not os.path.exists(p):
+        write_synth_gguf(
+            p, "mistral5", "tekken-num3", M5_SPECIALS,
+            extra_kvs=[
+                ("tokenizer.ggml.bos_token_id", GGUF_UINT32, 258),
+                ("tokenizer.ggml.eos_token_id", GGUF_UINT32, 259),
+            ],
+        )
     return p
