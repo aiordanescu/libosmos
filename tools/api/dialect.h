@@ -71,4 +71,5 @@ bool request_lfm3(const Dialect *d, const Json *body, Request *r, char err[OSMOS
 bool request_hy4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
 bool request_mc5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
 bool request_m5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
+bool request_cascade(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);
 bool request_muse(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);

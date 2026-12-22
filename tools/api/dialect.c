@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "chat_impl.h"
+#include "osmos/text/chat_cascade.h"
 #include "dialect.h"
 #include "osmos/text/chat_hy4.h"
 #include "osmos/text/chat_ink2.h"
@@ -297,11 +298,20 @@ static const Dialect *hy4_of(const char *tmpl, DialectStore *store)
   return refused_within_cap(&store->custom) ? &store->custom : NULL;
 }
 
+static bool cascade_render(const Dialect *d, const Request *r, JsonBuf *out, char err[OSMOS_ERR])
+{
+  (void)d;
+  return cchat_render_with(r->messages, r->branch ? r->branch : r->messages, r->tools, r->mode, out, err);
+}
+
 static const Dialect kDialects[] = {
     {"deepseek41", CHAT_EOS, NULL, CHAT_THINK_END, CHAT_CALLS_START, false, chat_refused, request_ds, ds_render,
      ds_parse, ds_drops, CHAT_THINK_END, NULL, NULL, ds_loose, NULL, false, false, true, NULL, NULL, NULL},
     {"qwen4exp", QCHAT_EOS, NULL, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused, request_qwen, qwen_render,
      qwen_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL, qwen_loose, NULL, true, true, false, QCHAT_IMAGE_PAD, NULL,
+     NULL},
+    {"nemotron_h_moe", QCHAT_EOS, NULL, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, qchat_refused, request_cascade,
+     cascade_render, qwen_parse, NULL, QCHAT_THINK_END, NULL, NULL, qwen_loose, NULL, false, false, false, NULL, NULL,
      NULL},
     {"lfm3", LCHAT_EOS, NULL, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, lchat_refused, request_lfm3, lfm3_render,
      lfm3_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL, lfm3_loose, NULL, false, true, false, NULL, NULL, NULL},

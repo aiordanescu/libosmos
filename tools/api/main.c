@@ -20,6 +20,7 @@
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
 #include "osmos/version.h"
+#include "osmos/text/cascade_limits.h"
 #include "reply.h"
 #include "server.h"
 
@@ -282,13 +283,23 @@ int main(int argc, char **argv)
   api.d = arch ? dialect_resolve(arch, pre && pre->type == GGUF_STRING ? pre->v.s : NULL,
                                  tmpl && tmpl->type == GGUF_STRING ? tmpl->v.s : NULL, &api.dialect_store)
                : NULL;
+  if (api.d && !strcmp(api.d->arch, "nemotron_h_moe") && !cli.engine_arg)
+  {
+    snprintf(engine, sizeof engine, "%.*s/osmos-serve-cascade3", slash ? (int)(slash - self) : 1, slash ? self : ".");
+    if (c.parallel != 1 || c.max_context > CASCADE_MAX_CONTEXT || c.drafter[0])
+    {
+      gguf_destroy(g);
+      rc = cli_die("Cascade 3 needs parallel=1, max_context<=1048576 and no drafter");
+      goto cleanup;
+    }
+  }
   api.tok = g && api.d ? tokenizer_create(g, err) : NULL;
   api.preserve_set = c.preserve_set;
   api.preserve_thinking = c.preserve_set ? c.preserve_thinking : (api.d && api.d->preserves);
   if (g && !api.d)
     snprintf(err, sizeof err,
              "the model: no chat dialect for its architecture %.64s "
-             "(deepseek41, qwen4exp, lfm3, minicpm5_moe, inkling2, inkling2_loop, hy_v4_flash, mistral5, muse-glimmer)",
+             "(deepseek41, qwen4exp, lfm3, minicpm5_moe, inkling2, inkling2_loop, hy_v4_flash, mistral5, muse-glimmer, nemotron_h_moe)",
              arch ? arch : "(none)");
   gguf_destroy(g);
   if (!api.tok)
