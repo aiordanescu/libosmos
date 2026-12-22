@@ -115,6 +115,8 @@ typedef struct Conv
 {
   OsmosSeq *s;
   Ids held;            /* the tokens the sequence holds: oseq_position(s) of them */
+  uint32_t share;      /* where this prompt leaves the kept conversation it shares most with: the read stops there
+                          and the start is kept as one more (0: nowhere) */
   uint32_t prompt_len; /* held tokens computed with prompt math (held.n > prompt_len means decoded tokens appended) */
   const char *via;     /* held, rollback, prompt-point, user-point, slot, none */
   Point prompt;        /* last prompt's point, one token short of its end */
@@ -147,6 +149,7 @@ bool conv_restart(Conv *c, const Server *sv);
 bool conv_cancel_read(Conv *c, const Server *sv);
 bool conv_failed(Conv *c, const Server *sv, char fatal_why[OSMOS_ERR]);
 void conv_set_aside(Conv *c, const Server *sv);
+void conv_keep_start(Conv *c, const Server *sv);
 void conv_take_point(Conv *c, Point *pt, const char *what);
 uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t n);
 bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n);

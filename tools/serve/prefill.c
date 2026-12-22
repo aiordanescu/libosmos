@@ -47,7 +47,8 @@ static int pick_reading_lane(Multi *m, uint32_t pt, uint32_t reach, uint32_t n_a
 
 static bool lane_has_pending_mark(const Lane *ln, uint32_t k)
 {
-  return ln->g.mark > ln->c->held.n && ln->g.mark < ln->g.n - 1 && ln->g.mark <= ln->c->held.n + k;
+  const uint32_t stop = conv_prompt_end(ln->c, ln->g.n, ln->g.mark);
+  return stop < ln->g.n && stop <= ln->c->held.n + k;
 }
 
 static void finish_prefill_one(Multi *m, Lane *ln, uint32_t row, bool pre_picked, int32_t picked_tok, double t1)

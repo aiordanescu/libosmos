@@ -49,6 +49,7 @@ int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t b
 bool slots_touch(Slots *s, const int32_t *tokens, uint32_t n);
 /* reap any completed background spills so finished spill buffers are freed promptly during read/idle periods */
 void slots_poll(Slots *s);
+uint32_t slots_shared(const Slots *s, const int32_t *prompt, uint32_t n);
 /* protect entry id from LRU eviction (and bump its recency) during a swap; id < 0 clears the pin */
 void slots_pin(Slots *s, int64_t id);
 /* current index of the pinned entry (tracks relocations across swaps/evictions), or -1 if none */
@@ -96,6 +97,10 @@ slots_put
 slots_find
   the kept conversation (RAM or folder) whose tokens are a prefix of prompt[0 .. n) and longer than `beyond` (what
   the caller holds already), the longest; its id and its length in *len. -1 when none.
+
+slots_shared
+  how many of prompt[0 .. n)'s first tokens some kept conversation (RAM or folder) starts with too, the most over all
+  of them: where the prompt leaves the one nearest to it. nothing is read back or marked used. 0 when none.
 
 slots_flush
   every conversation in RAM to the folder (the end of a run), then the folder under gb. false without a folder or for

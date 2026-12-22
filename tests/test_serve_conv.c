@@ -141,10 +141,13 @@ bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_
   return true;
 }
 
+static int32_t g_save_pos, g_save_end; /* the last whole state saved in RAM: where, and its prompt's end then */
+
 bool oseq_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
   (void)err;
   g_save_calls++;
+  g_save_pos = s->pos, g_save_end = s->prompt_end;
   assert(bytes == sizeof(int32_t) * 2);
   int32_t v[2] = {s->pos, s->decoded_math ? 1 : 0};
   memcpy(out, v, sizeof v);
@@ -649,6 +652,52 @@ int main(void)
     assert(conv_continue(&c, &sv_ns, pa_branch, 20));
     assert(g_mark_load_calls == 1 && c.held.n == 12 && !strcmp(c.via, "user-point"));
   }
+
+  /* 17) a start two conversations share (a client's system prompt and tools): the second reads it whole, stops where
+         they part - its prompt's end told there, in whatever pieces it is read, beside its mark - and keeps it; the
+         third takes it back. a start under slot-min past what is reused is not kept */
+  for (int apart = 0; apart < 2; apart++)
+    for (int split = 0; split < 3; split++)
+    {
+      eng.apart = apart;
+      Slots *s16 = slots_create(&so, err);
+      assert(s16);
+      Server v16 = sv;
+      v16.slots = s16;
+      Conv k16;
+      assert(conv_create(&k16, &v16));
+      int32_t q[4][80];
+      for (int i = 0; i < 4; i++)
+        for (int t = 0; t < 80; t++)
+          q[i][t] = t < 40 ? 20000 + t : 21000 + 100 * i + t;
+      for (int t = 40; t < 50; t++)
+        q[3][t] = q[2][t]; /* the fourth leaves the third 10 tokens past the start: under slot-min */
+      for (int i = 0; i < 4; i++)
+      {
+        /* the mark past the start, or (the last split, from the second on) on it: that point then serves in place */
+        const uint32_t mark = split == 2 && i ? 40 : 60;
+        const char *via = i < 2 ? "none" : split == 2 ? "user-point" : "slot";
+        assert(conv_continue(&k16, &v16, q[i], 80));
+        assert(k16.held.n == (i < 2 ? 0u : 40u) && !strcmp(k16.via, via));
+        assert(k16.share == (i == 1 ? 40u : 0u));
+        assert(oseq_prompt(k16.s, conv_prompt_end(&k16, 80, mark)));
+        const uint32_t kept = slots_in_ram(s16);
+        g_save_pos = g_save_end = -1;
+        while (k16.held.n < 80)
+        {
+          const uint32_t left = 80 - k16.held.n, k = split && left > 30 ? 30 : left;
+          assert(conv_read(&k16, &v16, G(q[i]), k, 80, mark, true, &row));
+        }
+        assert(k16.share == 0 && k16.s->pos == 80 && k16.s->prompt_end == 80);
+        assert(slots_in_ram(s16) == kept + (i == 1));
+        assert(i != 1 || (g_save_pos == 40 && g_save_end == 40));
+        assert(k16.user.n == mark && k16.prompt.n == (apart ? 79u : 0u));
+      }
+      assert(slots_shared(s16, q[1], 80) >= 40 && slots_shared(s16, q[1] + 1, 79) == 0);
+      conv_destroy(&k16);
+      slots_destroy(s16);
+    }
+  eng.apart = true;
 
   conv_destroy(&c);
   slots_destroy(sl);

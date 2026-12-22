@@ -23,7 +23,7 @@ void conv_destroy(Conv *c)
 bool conv_restart(Conv *c, const Server *sv)
 {
   (void)sv;
-  c->held.n = 0, c->prompt.n = 0, c->user.n = 0, c->prompt_len = 0;
+  c->held.n = 0, c->prompt.n = 0, c->user.n = 0, c->prompt_len = 0, c->share = 0;
   return oseq_reset(c->s, c->err);
 }
 
@@ -116,34 +116,12 @@ static bool conv_load(void *ctx, uint64_t bytes, StateSource src, void *src_ctx)
   return oseq_load_from(c->s, bytes, src, src_ctx, c->err);
 }
 
-void conv_set_aside(Conv *c, const Server *sv)
+/* the sequence as it stands, its held tokens all of prompt math, to the store */
+static void put_aside(Conv *c, const Server *sv)
 {
-  if (!sv->slots || !c->held.n)
-    return;
-  const uint64_t ev0 = slots_evictions(sv->slots);
-  if (osmos_reads_apart(sv->e))
-  {
-    if (c->prompt.n && c->held.n > c->prompt.n)
-    {
-      if (!slots_keeps(sv->slots, c->prompt.n) || slots_touch(sv->slots, c->held.v, c->prompt.n))
-        return;
-      bool loaded = false;
-      if (!go_back(c, sv, &c->prompt, &loaded) || !loaded)
-        return;
-    }
-    else if (c->held.n > c->prompt_len)
-    {
-      if (!c->user.n || c->user.n > c->prompt_len || !slots_keeps(sv->slots, c->user.n) ||
-          slots_touch(sv->slots, c->held.v, c->user.n))
-        return;
-      bool loaded = false;
-      if (!go_back(c, sv, &c->user, &loaded) || !loaded)
-        return;
-    }
-  }
   if (!c->held.n || !slots_keeps(sv->slots, c->held.n) || slots_touch(sv->slots, c->held.v, c->held.n))
     return;
-  const uint64_t bytes = oseq_state_bytes(c->s);
+  const uint64_t ev0 = slots_evictions(sv->slots), bytes = oseq_state_bytes(c->s);
   char serr[OSMOS_ERR] = "";
   bool kept = false, ok;
   void *st = slots_room(sv->slots, bytes, serr) ? malloc(bytes) : NULL;
@@ -165,6 +143,41 @@ void conv_set_aside(Conv *c, const Server *sv)
   else if (slots_evictions(sv->slots) > ev0)
     out("NOTE slots: evicted %llu conversation(s) to make room (ram=%u dir=%u)\n",
         (unsigned long long)(slots_evictions(sv->slots) - ev0), slots_in_ram(sv->slots), slots_in_dir(sv->slots));
+}
+
+/* the read at c->share: the start kept (or not: noted, the prompt reads on either way) */
+void conv_keep_start(Conv *c, const Server *sv)
+{
+  out("NOTE conv: %u tokens shared with a kept conversation, kept as a start\n", c->held.n);
+  put_aside(c, sv);
+  c->share = 0, c->err[0] = '\0';
+}
+
+void conv_set_aside(Conv *c, const Server *sv)
+{
+  if (!sv->slots || !c->held.n)
+    return;
+  if (osmos_reads_apart(sv->e))
+  {
+    if (c->prompt.n && c->held.n > c->prompt.n)
+    {
+      if (!slots_keeps(sv->slots, c->prompt.n) || slots_touch(sv->slots, c->held.v, c->prompt.n))
+        return;
+      bool loaded = false;
+      if (!go_back(c, sv, &c->prompt, &loaded) || !loaded)
+        return;
+    }
+    else if (c->held.n > c->prompt_len)
+    {
+      if (!c->user.n || c->user.n > c->prompt_len || !slots_keeps(sv->slots, c->user.n) ||
+          slots_touch(sv->slots, c->held.v, c->user.n))
+        return;
+      bool loaded = false;
+      if (!go_back(c, sv, &c->user, &loaded) || !loaded)
+        return;
+    }
+  }
+  put_aside(c, sv);
 }
 
 static uint32_t common(const Ids *a, const int32_t *p, uint32_t n)
@@ -198,9 +211,22 @@ uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t 
   return a >= b ? a : b;
 }
 
+/* no conversation continues here past held.n: where this prompt leaves one that starts as it does (a client's system
+   prompt and tools, again after its history is compacted or in its next chat), when that start is worth its own slot */
+static void share_from(Conv *c, const Server *sv, const int32_t *p, uint32_t n, uint32_t with_held)
+{
+  c->share = 0;
+  if (!sv->slots)
+    return;
+  const uint32_t kept = slots_shared(sv->slots, p, n - 1), k = kept > with_held ? kept : with_held;
+  if (k > c->held.n && k < n - 1 && slots_keeps(sv->slots, k - c->held.n))
+    c->share = k;
+}
+
 bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n, bool have_slot, int64_t slot_id,
                          uint32_t slot_len)
 {
+  c->share = 0;
   /* Resolve effective local prefix without mutating GPU state (avoids wasted oseq_mark_load on --no-slots switches
      and double oseq_mark_load when branching to c->user) */
   const bool apart = osmos_reads_apart(sv->e);
@@ -288,6 +314,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
       out("NOTE conv: full prefill (%u tokens, prev_held=%u common=%u prompt_pt=%u user_pt=%u slots=%u/%u)\n", n,
           prev_held, k, prev_prompt, prev_user, sv->slots ? slots_in_ram(sv->slots) : 0u,
           sv->slots ? slots_in_dir(sv->slots) : 0u);
+    share_from(c, sv, p, n, k);
     return true;
   }
   c->via = "slot";
@@ -296,13 +323,16 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   if (!slots_read_stream(sv->slots, id, conv_load, c, serr))
   {
     out("NOTE slots: a kept conversation of %u tokens not taken back (%s%s)\n", len, serr, c->err);
-    return c->via = "none", conv_restart(c, sv);
+    if (!conv_restart(c, sv))
+      return false;
+    return c->via = "none", share_from(c, sv, p, n, k), true;
   }
   if (!ids_push_n(&c->held, p, len))
     return osmos_fail(c->err, "out of memory (a kept conversation's tokens)"), false;
   c->prompt_len = len;
   if (apart)
     conv_take_point(c, &c->prompt, "prompt's");
+  share_from(c, sv, p, n, k);
   return true;
 }
 

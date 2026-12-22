@@ -172,6 +172,21 @@ void slots_poll(Slots *s)
     slots_async_reap(s);
 }
 
+uint32_t slots_shared(const Slots *s, const int32_t *prompt, uint32_t n)
+{
+  uint32_t best = 0;
+  for (uint32_t i = 0; s && prompt && i < s->n; i++)
+  {
+    const Entry *e = &s->e[i];
+    const uint32_t m = e->n < n ? e->n : n;
+    uint32_t k = 0;
+    while (k < m && e->tokens[k] == prompt[k])
+      k++;
+    best = k > best ? k : best;
+  }
+  return best;
+}
+
 typedef struct FilePieces
 {
   FILE *f;

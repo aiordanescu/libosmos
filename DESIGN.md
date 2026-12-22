@@ -9878,3 +9878,28 @@ Multi-pack serving snappiness, memory-management, and cleanup release targeting 
   - `agent_bench` (`4×8`, `ctx=64K`, `slots=off`): `mc5` wall `180.7 → 97.4 s` (`−46.1%`, TTFT p50 `6.02 → 0.70 s`, p95 `27.82 → 6.99 s`), `ink2` `359.9 → 194.0 s` (`−46.1%`, p50 `15.42 → 1.16 s`, p95 `42.44 → 14.53 s`), `mg` `700.2 → 286.1 s` (`−59.1%`, p50 `41.36 → 2.48 s`, p95 `108.45 → 35.95 s`), `m5 --int4` `230.1 → 132.5 s` (`−42.4%`, p50 `6.61 → 0.78 s`, p95 `37.11 → 12.00 s`); all 4 jumped to `28/28` in-place cache hits.
   - `slots` (`6×6`, `2 lanes`, `--slot-ram-gb 0.5`): `mc5` `20.5 → 19.0 s` (`−7.3%`, TTFT p95 `2.98 → 2.72 s`), `mg` `64.7 → 50.5 s` (`−21.9%`, TTFT p95 `11.55 → 10.08 s`, done p95 `14.97 → 13.19 s`).
   - `throughput_bench` (`S=8`, drafted, SSD slots): `mc5` wall `94.7 → 84.1 s` (`−11.2%`), decode alone `181.9 → 207.9 tok/s` (`+14.3%`), prompts `1,669 → 3,139 tok/s` (`+88.1%`), in-place TTFT `7.56 → 0.97 s`; `mg` wall `277.4 → 242.8 s` (`−12.5%`), decode alone `119.2 → 156.2 tok/s` (`+31.1%`), in-place TTFT `20.52 → 6.04 s`, SSD TTFT `45.45 → 27.50 s`.
+
+### The start two conversations share, kept as one of its own (design + measured, 2026-12-21)
+
+A coding client sends the same system prompt and tools at the start of every chat, and again after it compacts one. A
+kept conversation comes back only when all of its tokens are a prefix of the new prompt (`slots_find`), and a compacted
+chat or the client's next one leaves it right after the tools. On a family that reads apart there is no rolling back to
+that place either, so the whole start was read again: on DeepSeek-V4.1-Flash-1214 (Strix Halo, `--int4-dense`, 128k), the
+first 40,960 tokens of a compacted chat took 51 s of its 105 s read, every time, for tokens the engine had read before.
+
+- **Decision.** When no kept conversation continues into the prompt past what is reused, `conv_continue` finds where the
+  prompt leaves the one it shares most with (`slots_shared`, or the conversation the lane held), and the read stops there
+  once and sets that state aside as a conversation of its own (`conv_keep_start`). The next prompt that starts this way
+  takes it back like any other. Nothing is configured or guessed: a start is kept only after two prompts were seen to
+  share it, and only when it is at least `--slot-min` tokens past what was reused.
+- **Bits.** The stop is one more prompt mark: the pieces up to it are told it is the prompt's end (`oseq_prompt`), as they
+  are for the last user turn's mark, so the state kept there is the state of a prompt that ends there, and an answer from
+  it is the answer read from token 0. `conv_prompt_end` gives the nearest of the start, the mark and the prompt's end,
+  and `lane_has_pending_mark` asks it too, so a lane with a start to keep reads alone up to it, as one with a mark does.
+- **Cost.** The prompt that keeps a start pays one state copy. The start is one entry under the same RAM and folder caps
+  and goes by least recent use like the rest.
+- **Not done.** Saving every N tokens would find the same place without a second prompt, at a state's bytes each time.
+  Asking the client to mark its system prompt's end works only for clients that do.
+- **Tests.** `test_serve_conv` 16: the start read whole, kept once, taken back, with the read in one piece and split
+  before it, with the user mark past it and on it, reading apart and not. `slot_test.py` "shared" (GPU): the third
+  prompt's answer has the bits of the same prompt read from token 0, greedy and drafted.
