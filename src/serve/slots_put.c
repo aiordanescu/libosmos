@@ -179,6 +179,8 @@ uint32_t slots_shared(const Slots *s, const int32_t *prompt, uint32_t n)
   {
     const Entry *e = &s->e[i];
     const uint32_t m = e->n < n ? e->n : n;
+    if (m <= best || e->tokens[best] != prompt[best])
+      continue;
     uint32_t k = 0;
     while (k < m && e->tokens[k] == prompt[k])
       k++;

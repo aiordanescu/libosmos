@@ -9883,9 +9883,10 @@ Multi-pack serving snappiness, memory-management, and cleanup release targeting 
 
 A coding client sends the same system prompt and tools at the start of every chat, and again after it compacts one. A
 kept conversation comes back only when all of its tokens are a prefix of the new prompt (`slots_find`), and a compacted
-chat or the client's next one leaves it right after the tools. On a family that reads apart there is no rolling back to
-that place either, so the whole start was read again: on DeepSeek-V4.1-Flash-1214 (Strix Halo, `--int4-dense`, 128k), the
-first 40,960 tokens of a compacted chat took 51 s of its 105 s read, every time, for tokens the engine had read before.
+chat or the client's next one leaves it right after the tools. Rollback is bounded to 8–16 tokens across every family
+(and a family that reads apart never rolls back past its prompt), so the whole start was read again: on
+DeepSeek-V4.1-Flash-1214 (Strix Halo, `--int4-dense`, 128k), the first 40,960 tokens of a compacted chat took 51 s of
+its 105 s read, every time, for tokens the engine had read before.
 
 - **Decision.** When no kept conversation continues into the prompt past what is reused, `conv_continue` finds where the
   prompt leaves the one it shares most with (`slots_shared`, or the conversation the lane held), and the read stops there
@@ -9894,16 +9895,23 @@ first 40,960 tokens of a compacted chat took 51 s of its 105 s read, every time,
   are reading), so chats that arrive together keep the start they share; the first lane to reach it keeps it, the rest
   read on. A start is kept only after two prompts were seen to share it, and only when it is at least `--slot-min` tokens
   past what was reused.
-- **No flag of its own.** `--no-slots` turns it off with the rest, `--slot-min` is the shortest start worth keeping, and
-  the slot caps count a start like any entry. An answer does not depend on it.
+- **Opt-in switch (`--slot-shared` / `osmos.json` `slots.shared`).** Off by default in `v0.35.2` (matching vLLM's
+  `--enable-mamba-shared-prefix-checkpoint`). Checkpointing a branching prefix pays a mid-prefill GPU→host state copy
+  (or synchronous SSD stream under tight RAM), uses a slot entry that can displace active full conversations under small
+  `--slot-cap`, and disables DS4 decoder-skip for the `reach` tokens leading up to the branch point even if a third
+  prompt never reuses it. Keeping it opt-in first gives zero regression risk on mixed workloads (zero scan overhead when
+  off) while letting coding-agent users enable it immediately and prove it out before considering a default flip.
+  `--no-slots` overrides it cleanly, `--slot-min` sets the shortest start worth keeping, and the slot caps count a start
+  like any entry. An answer does not depend on it.
 - **Prior art.** Marconi (arXiv 2411.19379) checkpoints a hybrid model's SSM state where a new prompt branches off an
   earlier one; SGLang publishes a Mamba state at the same branching point (`branching_checkpoint_depth`); vLLM does at
   "the shared-prefix junction" under `--enable-mamba-shared-prefix-checkpoint`. The families that read apart have the
   same limit those models do: a state continues only from where it was saved.
 - **Bits.** The stop is one more prompt mark: the pieces up to it are told it is the prompt's end (`oseq_prompt`), as they
   are for the last user turn's mark, so the state kept there is the state of a prompt that ends there, and an answer from
-  it is the answer read from token 0. `conv_prompt_end` gives the nearest of the start, the mark and the prompt's end,
-  and `lane_has_pending_mark` asks it too, so a lane with a start to keep reads alone up to it, as one with a mark does.
+  it is the answer read from token 0. `conv_prompt_end` gives the nearest of the start, the mark and the prompt's end;
+  `lane_has_pending_mark` isolates any piece that reaches the stop, and `batch_phase` seeds drafters against
+  `conv_prompt_end` on earlier batched chunks so a kept start carries its full drafter window.
 - **Cost.** The prompt that keeps a start pays one state copy. The start is one entry under the same RAM and folder caps
   and goes by least recent use like the rest.
 - **Not done.** Saving every N tokens would find the same place without a second prompt, at a state's bytes each time.

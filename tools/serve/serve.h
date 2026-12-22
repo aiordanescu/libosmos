@@ -84,6 +84,7 @@ typedef struct Server
 {
   Osmos *e;        /* the model's engine: its drafter when osmos_block is not 0 */
   Slots *slots;    /* or NULL (--no-slots) */
+  bool slot_shared; /* opt-in (--slot-shared): checkpoint prefixes shared across conversations */
   uint32_t max_tokens, max_ctx;
   uint32_t round_tokens;   /* a decode step's most tokens: osmos_round_tokens after build */
   uint32_t read_batch_cap; /* max tokens in a multi-lane batched prefill when drafting (0: none) */

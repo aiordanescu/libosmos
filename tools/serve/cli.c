@@ -196,6 +196,7 @@ void serve_cli_print_help(FILE *out)
         "  --npu-share F              NPU share of layer pairs in (0, 1)\n\n"
         "Conversation slots & diagnostics:\n"
         "  --no-slots                 Disable RAM/disk conversation prefix cache\n"
+        "  --slot-shared              Checkpoint shared prefixes across chats/compactions (opt-in)\n"
         "  --slot-dir <dir>           Slot directory (default <model dir>/slots)\n"
         "  --slot-cap N               Max conversations in RAM (default 4)\n"
         "  --slot-gb GB               Max folder size in GiB (default 16)\n"
@@ -235,6 +236,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--profile", &a->profile},
       {"--stats", &a->stats},
       {"--no-slots", &a->no_slots},
+      {"--slot-shared", &a->sf.shared},
       {"--no-fit-hint", &a->no_fit_hint},
       {"--recur-prompt-split", &a->recur_prompt_split},
       {"--serve", &dummy_serve},

@@ -1719,8 +1719,8 @@ class Profile(Served, unittest.TestCase):
 class SlotsAndStats(Served, unittest.TestCase):
     """osmos.json's slots and stats: osmos-serve's --no-slots / --slot-* and --stats (0.16.0: the env knobs
     OSMOS_SLOT_KEEP, _DIR, _CAP, _GB, _RAM_GB, _MIN, _DAYS and OSMOS_STATS, options now); each its type and range"""
-    settings = {"slots": {"keep": True, "dir": "/tmp/osmos-slots-test", "cap": 6, "gb": 12.5, "ram_gb": 4,
-                          "min": 2048, "days": 3}, "stats": True}
+    settings = {"slots": {"keep": True, "shared": True, "dir": "/tmp/osmos-slots-test", "cap": 6, "gb": 12.5,
+                          "ram_gb": 4, "min": 2048, "days": 3}, "stats": True}
 
     @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
@@ -1729,14 +1729,15 @@ class SlotsAndStats(Served, unittest.TestCase):
         for flag, value in (("--slot-dir", "/tmp/osmos-slots-test"), ("--slot-cap", "6"), ("--slot-gb", "12.5"),
                             ("--slot-ram-gb", "4"), ("--slot-min", "2048"), ("--slot-days", "3")):
             self.assertEqual(args[args.index(flag) + 1], value, flag)
+        self.assertIn("--slot-shared", args)
         self.assertIn("--stats", args)
         self.assertNotIn("--no-slots", args)
 
     def test_1_refused(self):
         with tempfile.TemporaryDirectory(prefix="osmos_slots_") as d:
             cfg = os.path.join(d, "osmos.json")
-            for bad in ({"slots": {"keep": 1}}, {"slots": {"cap": -1}}, {"slots": {"gb": "x"}}, {"slots": {"what": 1}},
-                        {"slots": []}, {"stats": 1}):
+            for bad in ({"slots": {"keep": 1}}, {"slots": {"shared": 1}}, {"slots": {"cap": -1}}, {"slots": {"gb": "x"}},
+                        {"slots": {"what": 1}}, {"slots": []}, {"stats": 1}):
                 with open(cfg, "w") as f:
                     json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **bad}, f)
                 r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
@@ -1844,7 +1845,7 @@ class RecurMaxArgv(Served, unittest.TestCase):
         "parallel": 4, "max_tokens": 2048, "engram": "/e", "picks": "/p", "drafter": "/d", "overlay": "/o", "lsa": "/l",
         "no_guess": True, "stream_ngram": True, "kv_q8": True, "int8": False, "keep": 271, "profile": True,
         "stats": True, "rope_stages": "0:1", "npu": "/n", "npu_share": 0.15, "fill_gib": 8, "kv_tokens": 4096,
-        "slots": {"keep": False, "dir": "/s", "cap": 4, "gb": 16, "ram_gb": 8, "min": 1024, "days": 7},
+        "slots": {"keep": False, "shared": True, "dir": "/s", "cap": 4, "gb": 16, "ram_gb": 8, "min": 1024, "days": 7},
         "recur": {"path": "/r", "passes": 2, "cd": 0.3, "cd_ref": "first", "prompt_split": True},
     }
 

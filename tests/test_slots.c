@@ -948,7 +948,28 @@ int main(void)
     assert(s->inflight_n == 0 && s->inflight_bytes == 0);
     assert(slots_flush(s, err));
     slots_destroy(s);
-    printf("  0.35.2 hardening: ghost cancel, unified RAM+inflight, prompt reap, touch/poll, broken-.bin drop, LRU tie-break ok\n");
+
+    /* slots_shared: NULL/0, RAM + dir entries, fast-reject at best and earlier-mismatch fallback */
+    clear();
+    SlotsOptions sh_o = opts(dir, 2, 0, 0, 7);
+    sh_o.min_tokens = 4;
+    assert((s = slots_create(&sh_o, err)));
+    int32_t a[16], b[16], c[16], q[16];
+    for (int i = 0; i < 16; i++)
+      a[i] = 100 + i, b[i] = i < 10 ? 100 + i : 200 + i, c[i] = i == 5 ? 999 : (i < 12 ? 100 + i : 300 + i),
+      q[i] = i < 10 ? 100 + i : 400 + i;
+    bool kept_sh = false;
+    assert(slots_put(s, a, 16, state(1, STATE), STATE, &kept_sh, err) && kept_sh);
+    assert(slots_put(s, b, 16, state(2, STATE), STATE, &kept_sh, err) && kept_sh);
+    assert(slots_put(s, c, 16, state(3, STATE), STATE, &kept_sh, err) && kept_sh); /* spills a to dir */
+    assert(slots_shared(NULL, q, 16) == 0 && slots_shared(s, NULL, 16) == 0 && slots_shared(s, q, 0) == 0);
+    assert(slots_shared(s, q, 16) == 10); /* b & dir-entry a match 10; c matches index 10 but differs at index 5 */
+    q[10] = a[10], q[11] = a[11];
+    assert(slots_shared(s, q, 16) == 12); /* dir-entry a beats RAM-entry b (10) and c (differs at 5) */
+    q[0] = 777;
+    assert(slots_shared(s, q, 16) == 0);
+    slots_destroy(s);
+    printf("  0.35.2 hardening: ghost cancel, unified RAM+inflight, prompt reap, touch/poll, broken-.bin drop, LRU tie-break, slots_shared ok\n");
   }
 
   printf("[test_slots] ok\n");

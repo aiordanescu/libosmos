@@ -17,7 +17,7 @@
 bool config_slots(Config *c, const char *cfg_dir, const Json *v, char *err)
 {
   if (v->type != JSON_OBJECT)
-    return config_fail(err, "an object (keep, dir, cap, gb, ram_gb, min, days)", "slots");
+    return config_fail(err, "an object (keep, shared, dir, cap, gb, ram_gb, min, days)", "slots");
   for (size_t i = 0; i < v->n; i++)
   {
     if (config_key_has_nul(v, i, err))
@@ -30,6 +30,13 @@ bool config_slots(Config *c, const char *cfg_dir, const Json *v, char *err)
       if (x->type != JSON_TRUE && x->type != JSON_FALSE)
         return config_fail(err, "true or false", "slots.keep");
       c->slots_off = x->type == JSON_FALSE;
+      continue;
+    }
+    if (!strcmp(k, "shared"))
+    {
+      if (x->type != JSON_TRUE && x->type != JSON_FALSE)
+        return config_fail(err, "true or false", "slots.shared");
+      c->slot_shared = x->type == JSON_TRUE;
       continue;
     }
     if (!strcmp(k, "dir"))
@@ -47,7 +54,7 @@ bool config_slots(Config *c, const char *cfg_dir, const Json *v, char *err)
     char name[48];
     snprintf(name, sizeof name, "slots.%.32s", k);
     if (!at)
-      return config_fail(err, "a key slots does not take (keep, dir, cap, gb, ram_gb, min, days)", name);
+      return config_fail(err, "a key slots does not take (keep, shared, dir, cap, gb, ram_gb, min, days)", name);
     const bool count = !strcmp(k, "cap") || !strcmp(k, "min");
     const bool zero_ok = !strcmp(k, "ram_gb") || !strcmp(k, "days");
     const double lo = !strcmp(k, "gb") ? SLOT_GB_MIN : zero_ok ? 0.0 : 1.0;

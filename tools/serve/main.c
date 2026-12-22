@@ -162,7 +162,7 @@ int main(int argc, char **argv)
     return printf("osmos %s\n", OSMOS_VERSION), out_flush(), 0;
 
   Server sv = {0};
-  sv.max_ctx = a.max_ctx, sv.max_tokens = a.max_tokens;
+  sv.max_ctx = a.max_ctx, sv.max_tokens = a.max_tokens, sv.slot_shared = a.sf.shared;
   sv.draft_max = a.draft_max, sv.draft_cum = a.draft_cum, sv.ram_kept = a.ram_kept;
   memcpy(sv.eos, a.eos, sizeof sv.eos), sv.n_eos = a.n_eos;
 

@@ -98,6 +98,8 @@ static bool read_piece(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint
 
 uint32_t conv_prompt_end(const Conv *c, uint32_t n, uint32_t mark)
 {
+  if (n <= 1)
+    return n;
   uint32_t end = mark > c->held.n && mark < n - 1 ? mark : n;
   if (c->share > c->held.n && c->share < n - 1 && c->share < end)
     end = c->share;
@@ -204,11 +206,11 @@ static bool batch_phase(Conv **cs, const Gen *const *gs, const uint32_t *lens, u
     const uint32_t k = lens[i];
     if (!k)
       continue;
+    const uint32_t stop = conv_prompt_end(cs[i], gs[i]->n, gs[i]->mark);
     if (!ids_push_n(&cs[i]->held, gs[i]->ids + at0[i], k))
       return osmos_fail(err, "out of memory"), false;
     cs[i]->prompt_len = cs[i]->held.n;
-    const uint32_t n = gs[i]->n;
-    const uint32_t lo = n > back && n - back > at0[i] ? n - back : at0[i];
+    const uint32_t lo = stop > back && stop - back > at0[i] ? stop - back : at0[i];
     if (gs[i]->spec && lo < at0[i] + k)
       seed_s[ns] = cs[i]->s, seed_lo[ns] = (int32_t)lo, seed_hi[ns] = (int32_t)(at0[i] + k), ns++;
   }

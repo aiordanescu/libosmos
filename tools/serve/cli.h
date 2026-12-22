@@ -13,6 +13,7 @@ typedef struct SlotFlags
   uint32_t cap;
   double gb, ram_gb, days;
   uint32_t min;
+  bool shared; /* opt-in (--slot-shared): keep prefixes shared by two conversations */
 } SlotFlags;
 
 typedef struct ServeArgs

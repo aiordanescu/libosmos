@@ -75,6 +75,7 @@ static bool go_back(Conv *c, const Server *sv, Point *pt, bool *loaded)
 
 bool conv_cancel_read(Conv *c, const Server *sv)
 {
+  c->share = 0;
   if (!osmos_reads_apart(sv->e))
   {
     if ((uint32_t)oseq_position(c->s) == c->held.n)
@@ -146,12 +147,11 @@ static bool put_aside(Conv *c, const Server *sv)
   return ok && kept;
 }
 
-/* the read at c->share: the start kept, unless another lane kept it first. one not kept is noted and the prompt reads
-   on either way */
+/* the read at c->share: the start kept, unless another lane kept it first (put_aside touches recency if present).
+   one not kept is noted and the prompt reads on either way */
 void conv_keep_start(Conv *c, const Server *sv)
 {
-  uint32_t len = 0;
-  if (slots_find(sv->slots, c->held.v, c->held.n, c->held.n - 1, &len) < 0 && put_aside(c, sv))
+  if (sv->slots && put_aside(c, sv))
     out("NOTE conv: %u tokens shared with another conversation, kept as a start\n", c->held.n);
   c->share = 0, c->err[0] = '\0';
 }
@@ -218,13 +218,16 @@ uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t 
    prompt and tools, again after its history is compacted or in its next chat), when that start is worth its own slot */
 static void share_at(Conv *c, const Server *sv, uint32_t k, uint32_t n)
 {
-  if (sv->slots && k > c->held.n && k > c->share && k < n - 1 && slots_keeps(sv->slots, k - c->held.n))
+  if (sv->slots && sv->slot_shared && n > 1 && k > c->held.n && k > c->share && k < n - 1 &&
+      slots_keeps(sv->slots, k - c->held.n))
     c->share = k;
 }
 
 static void share_from(Conv *c, const Server *sv, const int32_t *p, uint32_t n, uint32_t with_held)
 {
   c->share = 0;
+  if (!sv->slots || !sv->slot_shared || n <= 1)
+    return;
   share_at(c, sv, with_held, n);
   share_at(c, sv, slots_shared(sv->slots, p, n - 1), n);
 }
@@ -232,6 +235,8 @@ static void share_from(Conv *c, const Server *sv, const int32_t *p, uint32_t n, 
 /* the same against a conversation another lane holds or reads (its m tokens q), which the store has not seen */
 void conv_share_with(Conv *c, const Server *sv, const int32_t *q, uint32_t m, const int32_t *p, uint32_t n)
 {
+  if (!sv->slots || !sv->slot_shared || n <= 1)
+    return;
   const Ids other = {.v = (int32_t *)q, .n = m};
   share_at(c, sv, common(&other, p, n - 1), n);
 }
@@ -243,6 +248,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   /* Resolve effective local prefix without mutating GPU state (avoids wasted oseq_mark_load on --no-slots switches
      and double oseq_mark_load when branching to c->user) */
   const bool apart = osmos_reads_apart(sv->e);
+  const uint32_t k_share = n > 1 ? common(&c->held, p, n - 1) : 0;
   const bool need_back = apart && c->held.n > c->prompt_len;
   uint32_t held_n = c->held.n;
   Point *back_pt = NULL;
@@ -284,7 +290,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   if (better_id < 0 && loc != LOC_NONE)
   {
     if (loc == LOC_HELD)
-      return c->via = "held", true;
+      return share_from(c, sv, p, n, k_share), c->via = "held", true;
     if (loc == LOC_ROLL && oseq_rollback(c->s, c->held.n - k))
     {
       c->via = "rollback";
@@ -292,6 +298,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
       if (c->prompt_len > k)
         c->prompt_len = k;
       drop_past(c, k);
+      share_from(c, sv, p, n, k_share);
       return true;
     }
     if (loc == LOC_POINT)
@@ -301,7 +308,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
       if (!go_back(c, sv, pt, &loaded))
         return false;
       if (loaded)
-        return c->via = via, true;
+        return share_from(c, sv, p, n, k_share), c->via = via, true;
     }
   }
   const uint32_t prev_held = c->held.n, prev_prompt = c->prompt.n, prev_user = c->user.n;
@@ -327,7 +334,7 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
       out("NOTE conv: full prefill (%u tokens, prev_held=%u common=%u prompt_pt=%u user_pt=%u slots=%u/%u)\n", n,
           prev_held, k, prev_prompt, prev_user, sv->slots ? slots_in_ram(sv->slots) : 0u,
           sv->slots ? slots_in_dir(sv->slots) : 0u);
-    share_from(c, sv, p, n, k);
+    share_from(c, sv, p, n, k_share);
     return true;
   }
   c->via = "slot";
@@ -338,14 +345,14 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
     out("NOTE slots: a kept conversation of %u tokens not taken back (%s%s)\n", len, serr, c->err);
     if (!conv_restart(c, sv))
       return false;
-    return c->via = "none", share_from(c, sv, p, n, k), true;
+    return c->via = "none", share_from(c, sv, p, n, k_share), true;
   }
   if (!ids_push_n(&c->held, p, len))
     return osmos_fail(c->err, "out of memory (a kept conversation's tokens)"), false;
   c->prompt_len = len;
   if (apart)
     conv_take_point(c, &c->prompt, "prompt's");
-  share_from(c, sv, p, n, k);
+  share_from(c, sv, p, n, k_share);
   return true;
 }
 
