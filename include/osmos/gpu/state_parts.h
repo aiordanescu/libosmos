@@ -113,16 +113,25 @@ typedef struct StatePart
      bytes are streamed sequentially across logical pages 0 .. ceil(bytes / page_bytes) - 1 via pages[pg] */
   const int32_t *pages;
   uint64_t page_bytes;
+  int device_id; /* GPU owning dev (-1: caller's active device) */
 } StatePart;
 
-static inline StatePart state_part(void *dev, uint64_t bytes)
+static inline StatePart state_part_dev(void *dev, uint64_t bytes, int device_id)
 {
-  return (StatePart){.dev = dev, .bytes = bytes, .pages = NULL, .page_bytes = 0};
+  return (StatePart){.dev = dev, .bytes = bytes, .pages = NULL, .page_bytes = 0, .device_id = device_id};
+}
+
+static inline StatePart state_part(void *dev, uint64_t bytes) { return state_part_dev(dev, bytes, -1); }
+
+static inline StatePart state_part_paged_dev(void *dev, uint64_t bytes, const int32_t *pages, uint64_t page_bytes,
+                                             int device_id)
+{
+  return (StatePart){.dev = dev, .bytes = bytes, .pages = pages, .page_bytes = page_bytes, .device_id = device_id};
 }
 
 static inline StatePart state_part_paged(void *dev, uint64_t bytes, const int32_t *pages, uint64_t page_bytes)
 {
-  return (StatePart){.dev = dev, .bytes = bytes, .pages = pages, .page_bytes = page_bytes};
+  return state_part_paged_dev(dev, bytes, pages, page_bytes, -1);
 }
 
 /* the string's bytes: the header, the parts, the sum */
@@ -149,6 +158,9 @@ const char *state_parts_mark_save(const void *head, uint64_t head_bytes, const S
                                   uint64_t bytes, void *stream);
 const char *state_parts_mark_load(const void *head, uint64_t head_bytes, const StatePart *p, int n, const void *in,
                                   uint64_t bytes, void *stream);
+/* like state_parts_mark_load, reporting via *wrote_device whether any GPU memory write began before a failure */
+const char *state_parts_mark_load_ex(const void *head, uint64_t head_bytes, const StatePart *p, int n, const void *in,
+                                     uint64_t bytes, void *stream, bool *wrote_device);
 
 /* a loaded header's checks, every family's - each a rule and its words one place. each NULL, or why: the format and
    model (magic, version, identity); a position within the context; a history's tokens within the vocabulary (the first

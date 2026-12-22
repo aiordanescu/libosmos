@@ -341,6 +341,7 @@ bool index_score_rows_dot4_paged(const float* q, const void* keys, const float* 
                                  const uint32_t* list, const uint32_t* n_list, uint32_t list_stride, uint32_t block,
                                  uint32_t heads, uint32_t n_tok, float* score, uint32_t stride,
                                  const int32_t* block_table, uint32_t page_rows, void* stream) {
+  if (!n_tok || n_tok > launches::kMaxGridY) return false;
   const uint32_t shift = block_table ? ctz_u32(page_rows) : 0u;
   constexpr uint32_t span = 4 * kDRows;
   const uint32_t tiles = (uint32_t) (((uint64_t) list_stride * block + span - 1) / span);
@@ -360,6 +361,7 @@ bool index_score_rows_dot4_runs(const OpsIndexRun* runs, uint32_t n_runs, uint32
     uint32_t max_tok = 0;
     for (uint32_t i = 0; i < c; i++)
       if (runs[a + i].n_tok > max_tok) max_tok = runs[a + i].n_tok;
+    if (!max_tok || max_tok > launches::kMaxGridY) return false;
     const bool r = dispatch_run_batch(c, [&](auto NTag) {
       constexpr uint32_t N = decltype(NTag)::value;
       IndexBatch<N> b{};

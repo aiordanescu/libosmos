@@ -226,7 +226,7 @@ bool ink2_seq_rollback(Ink2Seq *s, uint32_t n)
   if (s->f->st_busy)
   {
     if (!gpu_stream_drain((void *)s->f->st))
-      return false;
+      return s->failed = true, false;
     s->f->st_busy = false;
   }
   const Ink2Geometry *g = &s->f->w->geo;

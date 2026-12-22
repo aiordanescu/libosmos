@@ -11,6 +11,10 @@
 #include "api.h"
 #include "dialect.h"
 #include "osmos/err.h"
+#include "osmos/text/chat_qwen.h"
+
+#define REQ_TEMP_MAX 100.0
+#define REQ_MAX_TOKENS_CAP 999999999u
 
 const Json *request_effort(const Json *body)
 {
@@ -114,18 +118,16 @@ static bool sampled(const Json *v, double greedy)
 {
   if (!v || v->type == JSON_NULL)
     return false;
-  const double x = v->type == JSON_INT ? strtod(v->s, NULL) : v->type == JSON_FLOAT ? v->f : -1;
-  return x != greedy;
+  double x = 0;
+  return !json_num_f64(v, &x) || x != greedy;
 }
 
 static bool number(const Json *v, double lo, bool lo_open, double hi, double *x)
 {
   if (!v || v->type == JSON_NULL)
     return true;
-  if (v->type != JSON_INT && v->type != JSON_FLOAT)
-    return false;
-  const double y = v->type == JSON_INT ? strtod(v->s, NULL) : v->f;
-  if (!isfinite(y) || !(lo_open ? y > lo : y >= lo) || !(y <= hi))
+  double y = 0;
+  if (!json_num_f64(v, &y) || !(lo_open ? y > lo : y >= lo) || !(y <= hi))
     return false;
   return *x = y, true;
 }
@@ -230,11 +232,37 @@ static bool parse_max_tokens(const Json *v, const char *name, unsigned *out, boo
 {
   if (!v || v->type == JSON_NULL)
     return true;
-  if (v->type == JSON_INT && v->s[0] != '-' && v->len > 9)
-    return *out = 999999999u, *has_val = true, true;
-  if (v->type == JSON_INT && v->s[0] != '-' && v->len <= 9 && atol(v->s) > 0)
-    return *out = (unsigned)atol(v->s), *has_val = true, true;
+  if (v->type == JSON_INT && v->s[0] != '-')
+  {
+    long long x = 0;
+    if (json_num_i64(v, 1, REQ_MAX_TOKENS_CAP, &x))
+      return *out = (unsigned)x, *has_val = true, true;
+    /* positive integer above REQ_MAX_TOKENS_CAP (e.g. INT_MAX) saturates to REQ_MAX_TOKENS_CAP */
+    if (v->len > 9 || (json_num_i64(v, (long long)REQ_MAX_TOKENS_CAP + 1, INT64_MAX, &x)))
+      return *out = REQ_MAX_TOKENS_CAP, *has_val = true, true;
+  }
   return osmos_fail(err, "%s: a positive integer", name);
+}
+
+static bool effort_is_off(const Dialect *d, const Json *eff)
+{
+  if (!eff || eff->type == JSON_NULL)
+    return false;
+  const bool ink = !strcmp(d->arch, "inkling2") || !strcmp(d->arch, "inkling2_loop");
+  if (eff->type == JSON_STRING)
+  {
+    const char *p = eff->s;
+    size_t len = eff->len;
+    if (ink)
+    {
+      const size_t lead = qchat_space_lead(p, len);
+      p += lead, len -= lead;
+      len -= qchat_space_trail(p, len);
+    }
+    return json_eq(p, len, "none") || (d->off_effort && json_eq(p, len, d->off_effort));
+  }
+  double v = 0;
+  return ink && json_num_f64(eff, &v) && v == 0.0;
 }
 
 /* centralized thinking / preserve_thinking validation across all dialects (fail closed) */
@@ -284,9 +312,29 @@ static bool validate_thinking(const Json *body, const Dialect *d, Request *r, ch
                       d->arch);
   r->preserve_given = ha || hb;
   r->preserve = r->preserve_given ? (ha ? pa->type == JSON_TRUE : pb->type == JSON_TRUE) : r->preserve_default;
-  r->mode = CHAT_THINKING;
-  if ((et && et->type == JSON_FALSE) || (eff && eff->type == JSON_STRING && json_eq(eff->s, eff->len, "none")) || tt_dis)
-    r->mode = CHAT_PLAIN;
+  const bool forced_on = tt_en || (et && et->type == JSON_TRUE);
+  const bool forced_off = tt_dis || (et && et->type == JSON_FALSE);
+  if (eff && eff->type != JSON_NULL)
+  {
+    if (effort_is_off(d, eff))
+    {
+      if (forced_on)
+        return osmos_fail(err, "conflict thinking settings: thinking enabled with reasoning_effort=%.*s",
+                          eff->type == JSON_STRING ? (int)(eff->len < 32 ? eff->len : 32) : 1,
+                          eff->type == JSON_STRING ? eff->s : "0");
+      r->mode = CHAT_PLAIN;
+    }
+    else
+    {
+      if (forced_off)
+        return osmos_fail(err, "conflict thinking settings: thinking disabled with reasoning_effort=%.*s",
+                          eff->type == JSON_STRING ? (int)(eff->len < 32 ? eff->len : 32) : 5,
+                          eff->type == JSON_STRING ? eff->s : "(set)");
+      r->mode = CHAT_THINKING;
+    }
+  }
+  else
+    r->mode = forced_off ? CHAT_PLAIN : CHAT_THINKING;
   return true;
 }
 
@@ -316,7 +364,7 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
       return osmos_fail(err, "messages: a role holds a NUL byte");
   }
   r->temperature = temperature, r->top_p = top_p;
-  if (!number(json_get(body, "temperature"), 0, false, 100, &r->temperature) ||
+  if (!number(json_get(body, "temperature"), 0, false, REQ_TEMP_MAX, &r->temperature) ||
       (r->temperature > 0 && r->temperature < (double)FLT_MIN))
     return osmos_fail(err, "temperature: 0 (greedy) or a positive float (at least 1.2e-38, 100 at most)");
   if (!number(json_get(body, "top_p"), (double)FLT_MIN, false, 1, &r->top_p))
@@ -325,17 +373,19 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
   const Json *tk = json_get(body, "top_k");
   if (tk && tk->type != JSON_NULL)
   {
-    if (tk->type != JSON_INT || tk->len > 9 || atol(tk->s) < -1)
+    long long tkv = 0;
+    if (!json_num_i64(tk, -1, REQ_MAX_TOKENS_CAP, &tkv))
       return osmos_fail(err, "top_k: an integer, 0 or -1 (every token) or more");
-    r->top_k = atol(tk->s) > 0 ? (unsigned)atol(tk->s) : 0;
+    r->top_k = tkv > 0 ? (unsigned)tkv : 0;
   }
   r->min_p = min_p;
   if (!number(json_get(body, "min_p"), 0, false, 1, &r->min_p))
     return osmos_fail(err, "min_p: a float in [0, 1] (0 off)");
   const Json *seed = json_get(body, "seed");
-  if (seed && seed->type != JSON_NULL && (seed->type != JSON_INT || seed->s[0] == '-' || seed->len > 19))
+  long long seed_v = 0;
+  if (seed && seed->type != JSON_NULL && !json_num_i64(seed, 0, INT64_MAX, &seed_v))
     return osmos_fail(err, "seed: an integer, 0 or more");
-  r->seed = seed && seed->type == JSON_INT ? strtoull(seed->s, NULL, 10) : drawn_seed();
+  r->seed = seed && seed->type == JSON_INT ? (unsigned long long)seed_v : drawn_seed();
   r->sampled = r->temperature > 0;
   const Json *stop = json_get(body, "stop"), *n = json_get(body, "n"), *choice = json_get(body, "tool_choice");
   if (stop && stop->type != JSON_NULL && !(stop->type == JSON_ARRAY && !stop->n))
@@ -371,7 +421,7 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
     if (formatted)
       return osmos_fail(err, "response_format: %s's template has no response format (text only)", d->arch);
   }
-  loop_read_for(msgs, !no_tools, &r->loop);
+  loop_read_with(msgs, !no_tools, r->tree_budget, &r->loop);
   const Json *os = json_get(body, "osmos"), *fo = json_get(os, "fill_orphans");
   if (os && os->type != JSON_OBJECT && os->type != JSON_NULL)
     return osmos_fail(err, "osmos: an object (its fill_orphans)");

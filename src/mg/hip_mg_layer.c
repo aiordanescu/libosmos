@@ -37,7 +37,7 @@ static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n,
   const uint32_t D = (uint32_t)g->n_embd, H = (uint32_t)g->n_heads, KV = (uint32_t)g->n_kv_heads;
   const uint32_t hd = (uint32_t)g->head_dim, qdim = H * hd, kvdim = KV * hd;
   const bool is_swa = g->is_swa[l];
-  double t = f->pf.on > 1 ? mg_now() : 0.0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0.0;
 
   bool all_w4 = false, all_fq = false, need_xn = false, need_act = false, need_w4 = false, x16_ready = false;
   attn_needs(f, l, n, &all_w4, &all_fq, &need_xn, &need_act, &need_w4, &x16_ready);
@@ -149,7 +149,7 @@ static bool ffn(MgForward *f, uint32_t n, int l)
   const MgGeometry *g = &f->w->geo;
   const MgLayer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
-  double t = f->pf.on > 1 ? mg_now() : 0.0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0.0;
 
   const void *wg = mg_w4a4(f, L->ffn_gate), *wu = mg_w4a4(f, L->ffn_up), *wd = mg_w4a4(f, L->ffn_down);
   if ((!f->probe || !f->ga) && wg && wu && wd && f->w4_ff.q)
@@ -198,7 +198,7 @@ bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, 
     return false;
 
   /* Post-attention norm (1e-8) + residual add + Pre-FFN norm (1e-5) */
-  double t = f->pf.on > 1 ? mg_now() : 0.0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0.0;
   const bool wg = mg_w4a4(f, L->ffn_gate) != NULL, wu = mg_w4a4(f, L->ffn_up) != NULL;
   const bool fg = mg_fq4(f, L->ffn_gate) != NULL, fu = mg_fq4(f, L->ffn_up) != NULL;
   const bool ffn_w4 = wg || wu;
@@ -221,7 +221,7 @@ bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, 
     return false;
 
   /* Post-FFN norm (1e-8) + residual add + optional DFlash-2 tap + optional next pre-norm (1e-5) */
-  t = f->pf.on > 1 ? mg_now() : 0.0;
+  t = f->pf.on > 1 ? osmos_now_s() : 0.0;
   const bool last = l + 1 == g->n_layers;
   const GgufTensor *next_w = !last ? f->w->layer[l + 1].attn_norm : (fuse_out ? f->w->output_norm : NULL);
   bool next_xn = false, next_act = false, next_w4 = false, next_x16 = false, dummy_w4 = false, dummy_fq = false;

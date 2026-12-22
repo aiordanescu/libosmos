@@ -182,6 +182,10 @@ static bool one(const SmallPack& p) {
     both.kv_tokens = 1024, both.kv_bytes = 64ull << 20;
     err[0] = 0;
     CHECK(!osmos_create(m, &both, err) && std::strstr(err, "kv_tokens"));
+    OsmosOptions neg_cpu = small_pack_options(m, 1024);
+    neg_cpu.cpu_threads = -1;
+    err[0] = 0;
+    CHECK(!osmos_create(m, &neg_cpu, err) && std::strstr(err, "cpu_threads") && !std::strstr(err, arch));
     OsmosOptions tiny = small_pack_options(m, 1024);
     tiny.kv_bytes = 1;
     err[0] = 0;

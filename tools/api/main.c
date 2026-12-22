@@ -68,9 +68,12 @@ static bool vision_of(Api *a, const Config *c, bool create_dir, char err[OSMOS_E
     return osmos_fail(err, "osmos.json: vision: this model's chat takes no images (no image placeholder)");
   v->on = true;
   snprintf(v->rows, sizeof v->rows, "%s", c->vision_mmproj[0] ? c->vision_mmproj : c->vision_rows);
-  v->tokens = c->vision_mmproj[0] ? (c->vision_tokens ? c->vision_tokens : 1024) : 0;
+  v->tokens = c->vision_mmproj[0] ? (c->vision_tokens ? c->vision_tokens : API_VISION_TOKENS_DEFAULT) : 0;
   v->max_images = c->vision_max_images > 0 && c->vision_max_images < GEN_IMAGES_MAX ? (unsigned)c->vision_max_images
                                                                                     : GEN_IMAGES_MAX;
+  if (c->vision_max_bytes > (double)a->body_max)
+    fprintf(stderr, "osmos-api: vision.max_bytes (%.0f) exceeds body_max (%zu); clamping to %zu\n", c->vision_max_bytes,
+            a->body_max, a->body_max);
   v->max_bytes = c->vision_max_bytes > 0 && c->vision_max_bytes < (double)a->body_max ? (size_t)c->vision_max_bytes
                                                                                       : a->body_max;
   v->max_pixels = c->vision_max_pixels > 0 && c->vision_max_pixels < (double)API_IMAGE_PIXELS
@@ -138,7 +141,7 @@ static bool apply_cli_overrides(const ApiCli *cli, Config *c, Api *api)
     char *e = NULL;
     errno = 0;
     const long v = strtol(cli->ka_arg, &e, 10);
-    if (errno || e == cli->ka_arg || *e || v < 100 || v > 600000)
+    if (errno || e == cli->ka_arg || *e || v < API_KEEPALIVE_MIN_MS || v > API_KEEPALIVE_MAX_MS)
       return cli_die("--keepalive-ms: a whole number of milliseconds, 100 to 600000"), false;
     api->keepalive_ms = (uint32_t)v;
   }
@@ -185,7 +188,7 @@ int main(int argc, char **argv)
     api.allow[api.n_allow++] = cli.allow[i];
   if (cli.has_api_key)
     memcpy(api.api_key, cli.api_key, sizeof api.api_key);
-  memset(cli.api_key, 0, sizeof cli.api_key);
+  api_scrub(cli.api_key, sizeof cli.api_key);
   if (cli.want_help)
   {
     fputs(kApiUsage, stdout), rc = 0;
@@ -275,6 +278,11 @@ int main(int argc, char **argv)
     rc = cli_die(err);
     goto cleanup;
   }
+  if (!server_valid_host(cli.host, err))
+  {
+    rc = cli_die(err);
+    goto cleanup;
+  }
   if (cli.want_check)
   {
     printf("ok: model=%s pack=%s dialect=%s ctx=%u parallel=%u max_body_mb=%zu vision=%s recur=%s engine=%s\n",
@@ -292,7 +300,7 @@ int main(int argc, char **argv)
     goto cleanup;
   }
   api.wake_rfd = wp[0], api.wake_wfd = wp[1];
-  api.max_conns = c.parallel > 1 ? (int)c.parallel + 16 : API_CONNS;
+  api.max_conns = c.parallel > 1 ? (int)c.parallel + API_CONNS : API_CONNS;
   if (api.max_conns > API_CONNS_MAX)
     api.max_conns = API_CONNS_MAX;
   osmos_clear(err);
@@ -340,7 +348,7 @@ cleanup:
     close(api.wake_rfd);
   if (api.wake_wfd >= 0)
     close(api.wake_wfd);
-  memset(api.api_key, 0, sizeof api.api_key);
+  api_scrub(api.api_key, sizeof api.api_key);
   pthread_mutex_destroy(&api.seen_mu);
   pthread_mutex_destroy(&api.ignore_log.mu);
   pthread_mutex_destroy(&api.conn_mu);

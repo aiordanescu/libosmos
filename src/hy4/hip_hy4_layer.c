@@ -98,7 +98,7 @@ static bool dfly_snap_all(Hy4Forward *f, const Hy4Run *run, uint32_t runs, int l
 
 static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int l, bool read, bool on_xn)
 {
-  double t = f->pf.on > 1 ? hy4_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   const Hy4Geometry *g = &f->w->geo;
   const Hy4Layer *L = &f->w->layer[l];
   const bool sw = g->sliding[l];
@@ -120,7 +120,7 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
   f->x16 = sw ? f->x16_sw1 : f->x16_sp1;
 
   const bool joint1 = n == 1 && !read, joint_n = n > 1 && !read;
-  const Hy4Joint *J = &f->j_attn[l];
+  const GpuJoint *J = &f->j_attn[l];
   float *qr = joint1 ? jo_attn + J->off[0] : qr_buf, *kva = joint1 ? jo_attn + J->off[1] : kva_buf;
   float *gt = joint1 ? jo_attn + J->off[2] : gt_buf, *ixk = joint1 ? jo_attn + J->off[3] : f->ixk;
   float *ixw = joint1 ? jo_attn + J->off[4] : f->ixw;
@@ -135,11 +135,8 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
                              (sw || hy4_mat_on(f, L->ix_proj, IH, ixw, f->xn, D, n, read, &on_xn)));
   ok = ok && hy4_part_done(f, 8, &t);
   float *qb_dsts[2] = {q_buf, f->ixq};
-  const uint32_t qb_ty = hy4_mat_type(f, L->q_b);
-  const uint32_t ixq_ty = sw ? 0 : hy4_mat_type(f, L->ix_q_b);
-  const bool qb_mm = read && n <= f->x16_tokens && !(ql % MM_TILE) && mm_known(qb_ty) &&
-                     mm_fits(qb_ty, H * qk, ql) &&
-                     (sw || (mm_known(ixq_ty) && mm_fits(ixq_ty, IH * ID, ql)));
+  const bool qb_mm = read && n <= f->x16_tokens && !(ql % MM_TILE) && hy4_mm_ok(f, L->q_b, H * qk, ql) &&
+                     (sw || hy4_mm_ok(f, L->ix_q_b, IH * ID, ql));
   if (qb_mm)
   {
     ok = ok && ops_rms_x16(qr, ql, ql, hy4_fv(f, L->q_a_norm), g->rms_eps, n, f->probe ? qres_buf : NULL, ql, f->x16,
@@ -191,9 +188,7 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
   ok = ok && dfly_snap_all(f, run, runs, l);
   ok = ok && attn_core_run_many(f->mla[l], asteps, runs, f->st) && hy4_part_done(f, 12, &t);
   f->x16 = sw ? f->x16_sw3 : f->x16_sp3;
-  const uint32_t out_ty = hy4_mat_type(f, L->out);
-  const bool out_mm = read && n <= f->x16_tokens && !((H * vd) % MM_TILE) && mm_known(out_ty) &&
-                      mm_fits(out_ty, D, H * vd);
+  const bool out_mm = read && n <= f->x16_tokens && !((H * vd) % MM_TILE) && hy4_mm_ok(f, L->out, D, H * vd);
   ok = ok && (read ? hy4_heads_mm(f, f->vb_tab + (uint64_t)l * HY4_MAX_HEADS, H, vd, lat, olat_buf, H * lat, lat, n,
                                   ao_buf, H * vd, f->vb_yo) &&
                          (out_mm ? hy4_gate_mul_x16(ao_buf, gt, H * vd, n, f->probe ? ao_buf : NULL, f->x16,
@@ -220,9 +215,7 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const
   float *ga = joint1 ? f->jo_dense + f->j_ffn[l].off[0] : f->dense_ga;
   float *up = joint1 ? f->jo_dense + f->j_ffn[l].off[1] : f->dense_up;
   float *dsts[2] = {ga, up};
-  const uint32_t dn_ty = hy4_mat_type(f, L->ffn_down);
-  const bool dn_mm = read && n <= f->x16_tokens && !(ff % MM_TILE) && mm_known(dn_ty) &&
-                     mm_fits(dn_ty, D, ff);
+  const bool dn_mm = read && n <= f->x16_tokens && !(ff % MM_TILE) && hy4_mm_ok(f, L->ffn_down, D, ff);
   if (!f->probe && hy4_is_w4(f, L->ffn_gate) && hy4_is_w4(f, L->ffn_up) && hy4_is_w4(f, L->ffn_down) &&
       f->w4_h_q && f->w4_h_sx)
   {
@@ -262,32 +255,22 @@ bool hy4_layer(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n, int 
   const bool sw = g->sliding[l];
   /* F32 weights (router, ix_proj, ix_k) read F32 f->xn via mv_strided without clearing *ready, so keep fused x16 on
      for all mm-eligible projections and write f->xn alongside x16 only when an F32 projection or probe needs it */
-  const uint32_t qa_ty = hy4_mat_type(f, L->q_a), kva_ty = hy4_mat_type(f, L->kv_a), gt_ty = hy4_mat_type(f, L->gate);
-  const bool attn_x16 = read && n <= f->x16_tokens && !(D % MM_TILE) && mm_known(qa_ty) &&
-                        mm_fits(qa_ty, (uint32_t)g->q_lora, D) && mm_known(kva_ty) &&
-                        mm_fits(kva_ty, (uint32_t)(g->kv_lora + g->rope_dim), D) && mm_known(gt_ty) &&
-                        mm_fits(gt_ty, (uint32_t)g->n_heads[l] * (uint32_t)g->v_dim, D);
-  const uint32_t ixk_ty = sw ? 0 : hy4_mat_type(f, L->ix_k), ixp_ty = sw ? 0 : hy4_mat_type(f, L->ix_proj);
-  const bool attn_xn = f->probe || (!sw && (!mm_known(ixk_ty) || !mm_fits(ixk_ty, (uint32_t)g->ix_dim, D) ||
-                                            !mm_known(ixp_ty) || !mm_fits(ixp_ty, (uint32_t)g->ix_heads, D)));
+  const bool attn_x16 = read && n <= f->x16_tokens && !(D % MM_TILE) && hy4_mm_ok(f, L->q_a, (uint32_t)g->q_lora, D) &&
+                        hy4_mm_ok(f, L->kv_a, (uint32_t)(g->kv_lora + g->rope_dim), D) &&
+                        hy4_mm_ok(f, L->gate, (uint32_t)g->n_heads[l] * (uint32_t)g->v_dim, D);
+  const bool attn_xn = f->probe || (!sw && (!hy4_mm_ok(f, L->ix_k, (uint32_t)g->ix_dim, D) ||
+                                            !hy4_mm_ok(f, L->ix_proj, (uint32_t)g->ix_heads, D)));
   const bool ffn_x16 =
       read && n <= f->x16_tokens && !(D % MM_TILE) &&
       (l < g->n_dense
-           ? mm_known(hy4_mat_type(f, L->ffn_gate)) &&
-                 mm_fits(hy4_mat_type(f, L->ffn_gate), (uint32_t)g->n_ff, D) &&
-                 mm_known(hy4_mat_type(f, L->ffn_up)) && mm_fits(hy4_mat_type(f, L->ffn_up), (uint32_t)g->n_ff, D)
-           : mm_known(hy4_mat_type(f, L->routed_down)) &&
-                 mm_fits(hy4_mat_type(f, L->routed_down), (uint32_t)g->latent, D) &&
-                 mm_known(hy4_mat_type(f, L->sh_gate)) &&
-                 mm_fits(hy4_mat_type(f, L->sh_gate), (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D) &&
-                 mm_known(hy4_mat_type(f, L->sh_up)) &&
-                 mm_fits(hy4_mat_type(f, L->sh_up), (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D));
-  const bool ffn_xn =
-      f->probe || (l >= g->n_dense && (!mm_known(hy4_mat_type(f, L->router)) ||
-                                       !mm_fits(hy4_mat_type(f, L->router), (uint32_t)g->n_experts, D)));
+           ? hy4_mm_ok(f, L->ffn_gate, (uint32_t)g->n_ff, D) && hy4_mm_ok(f, L->ffn_up, (uint32_t)g->n_ff, D)
+           : hy4_mm_ok(f, L->routed_down, (uint32_t)g->latent, D) &&
+                 hy4_mm_ok(f, L->sh_gate, (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D) &&
+                 hy4_mm_ok(f, L->sh_up, (uint32_t)g->ff_exp * (uint32_t)g->n_shexp, D));
+  const bool ffn_xn = f->probe || (l >= g->n_dense && !hy4_mm_ok(f, L->router, (uint32_t)g->n_experts, D));
   void *attn_x16_buf = sw ? f->x16_sw1 : f->x16_sp1;
   void *ffn_x16_buf = l < g->n_dense ? f->x16_dense : f->x16_moe;
-  double t = f->pf.on > 1 ? hy4_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   return (!g->engram[l] || engram(f, n, l)) && hy4_part_done(f, 0, &t) &&
          (dot_ready ? (attn_x16 ? hy4_hc_pre_from_dot_x16(f->h, hy4_fv(f, L->hc_attn_scale), hy4_fv(f, L->hc_attn_base),
                                                           2 * hc, hc, D, g->rms_eps, g->hc_eps, g->hc_magnitude,

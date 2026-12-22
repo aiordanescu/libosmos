@@ -199,9 +199,9 @@ bool q4x_mgpu_create_stages(Q4xForward *f, const Q4xOptions *o, uint32_t kv_toke
   const Q4xWeights *w = f->w;
   const Q4xGeometry *g = &w->geo;
   const uint64_t n = f->max_tokens, hd = (uint64_t)g->hc * (uint64_t)g->n_embd, D = (uint64_t)g->n_embd;
-  if (!q4x_pinned(f, &f->h_bounce_h, n * hd * F))
+  if (!gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_h, n * hd * F))
     return gpu_fail_alloc(f->ledger, err, "q4x: pinned host memory refused (multi-GPU residual bounce)");
-  if (f->n_taps > 0 && !q4x_pinned(f, &f->h_bounce_taps, (uint64_t)f->n_taps * n * D * F))
+  if (f->n_taps > 0 && !gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_taps, (uint64_t)f->n_taps * n * D * F))
     return gpu_fail_alloc(f->ledger, err, "q4x: pinned host memory refused (multi-GPU tap bounce)");
 
   f->stage_moe_bytes = stage_moe_est(f, f->layer_lo, f->layer_hi);

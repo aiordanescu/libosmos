@@ -1,8 +1,10 @@
 /* the error shape (osmos/err.h) */
 #include "osmos/err.h"
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void mark_cut(char err[OSMOS_ERR], int wanted)
@@ -32,4 +34,19 @@ void osmos_context(char err[OSMOS_ERR], const char *who)
   char cause[OSMOS_ERR];
   snprintf(cause, sizeof cause, "%s", err[0] ? err : "failed, no cause given");
   mark_cut(err, snprintf(err, OSMOS_ERR, "%s: %s", who, cause));
+}
+
+int osmos_env_int(const char *name, int def, int lo, int hi)
+{
+  if (!name || lo > hi)
+    return def;
+  const char *s = getenv(name);
+  if (!s || !s[0])
+    return def;
+  errno = 0;
+  char *end = NULL;
+  const long v = strtol(s, &end, 10);
+  if (errno != 0 || end == s || *end != '\0' || v < (long)lo || v > (long)hi)
+    return def;
+  return (int)v;
 }

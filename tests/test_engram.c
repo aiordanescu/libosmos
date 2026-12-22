@@ -180,6 +180,21 @@ static void test_synthetic(void)
   /* column past table rows refused */
   rows_cap[0] = 59;
   assert(!engram_create_shape(&s, err) && strstr(err, "table"));
+  rows_cap[0] = 60;
+  /* negative base in ple.head_offsets refused even if offsets are monotonic */
+  offs[0] = -10, offs[1] = 1, offs[2] = 14, offs[3] = 31;
+  osmos_clear(err);
+  assert(!engram_create_shape(&s, err) && strstr(err, "head_offsets"));
+  offs[0] = 100, offs[1] = 111, offs[2] = 124, offs[3] = 141;
+  /* n_layers * cols > INT_MAX refused upfront with overflow */
+  {
+    EngramShape ovf = s;
+    ovf.n_layers = 65536;
+    ovf.ngram = 3;
+    ovf.heads = 20000;
+    osmos_clear(err);
+    assert(!engram_create_shape(&ovf, err) && strstr(err, "overflow"));
+  }
   printf("  synthetic EngramShape: exact hash, compressed=0 inference, bounds & error refusals ok\n");
 }
 

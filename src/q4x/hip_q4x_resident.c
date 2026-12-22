@@ -18,12 +18,13 @@
 #include "osmos/mem/moe_stage.h"
 #include "osmos/model/expert_units.h"
 #include "osmos/run/fit.h"
+#include "osmos/run/gpu.h"
 #include "osmos/model/qtype.h"
 #include "q4x_impl.h"
 #include "osmos/err.h"
 
 
-#define READ_PIECE (256ull << 20) /* a read's bytes: under a read's ~2 GB, the staging buffer's size */
+#define Q4X_DISCRETE_VRAM_SLACK (256ull << 20)
 #define F sizeof(float)
 
 /* a tensor's device bytes: the model's, the external table's, the overlay's, the MTP head's or the drafter's */
@@ -130,7 +131,7 @@ bool q4x_repack_bf16r(Q4xForward *f, char *err)
   if (ok && f->is_primary && f->mtp)
     ok = repack_one_bf16r(f, f->mtp->eh_proj) && repack_one_bf16r(f, f->mtp->head_down) &&
          repack_layer_bf16r(f, &f->mtp->layer);
-  if (!ok || hipDeviceSynchronize() != hipSuccess)
+  if (!ok || !gpu_stream_drain(NULL))
     return osmos_fail(err, "a GPU call failed (bf16r repack)");
   return true;
 }
@@ -139,46 +140,16 @@ bool q4x_is_w4a4(const Q4xForward *f, const GgufTensor *t)
 {
   if (!f || !t || !f->int4 || !f->w)
     return false;
-  const Gguf *m = f->w->model, *o = f->w->overlay;
-  if (f->w4_m && m && t >= m->tensors && t < m->tensors + m->n_tensors)
-    return f->w4_m[t - m->tensors] != 0;
-  if (f->w4_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
-    return f->w4_ov[t - o->tensors] != 0;
-  return false;
+  return gpu_tensor_flagged(f->w->model, f->w4_m, t) || gpu_tensor_flagged(f->w->overlay, f->w4_ov, t);
 }
 
 static bool repack_one_w4a4(Q4xForward *f, const GgufTensor *t, char *err)
 {
-  if (!t || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX)
+  if (!t)
     return true;
-  const uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
-  if (!w4a4_takes(t->type, rows, cols))
-    return true;
-  void **slot = NULL;
-  uint8_t *flag = NULL;
-  const Gguf *m = f->w->model, *o = f->w->overlay;
-  if (f->dev && f->w4_m && m && t >= m->tensors && t < m->tensors + m->n_tensors)
-    slot = &f->dev[t - m->tensors], flag = &f->w4_m[t - m->tensors];
-  else if (f->ov_dev && f->w4_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
-    slot = &f->ov_dev[t - o->tensors], flag = &f->w4_ov[t - o->tensors];
-  if (!slot || !*slot || !flag || *flag)
-    return true;
-  const uint64_t w4_bytes = w4a4_mat_bytes(rows, cols);
-  void *dst = NULL;
-  if (ledger_malloc(f->ledger, &dst, w4_bytes) != hipSuccess)
-    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (q4x W4H32 dense repack)");
-  const bool ok = w4a4_repack(t->type, *slot, rows, cols, dst, NULL) && hipDeviceSynchronize() == hipSuccess;
-  if (!ok)
-  {
-    (void)hipDeviceSynchronize();
-    ledger_free(f->ledger, dst);
-    return osmos_fail(err, "q4x: W4H32 repack failed for %s", t->name);
-  }
-  ledger_free(f->ledger, *slot);
-  *slot = dst;
-  *flag = 1;
-  f->w4_dense_delta += (int64_t)w4_bytes - (int64_t)t->bytes;
-  return true;
+  if (f->w->overlay && t >= f->w->overlay->tensors && t < f->w->overlay->tensors + f->w->overlay->n_tensors)
+    return gpu_repack_w4a4_one(f->ledger, f->w->overlay, f->ov_dev, f->w4_ov, t, &f->w4_dense_delta, NULL, err);
+  return gpu_repack_w4a4_one(f->ledger, f->w->model, f->dev, f->w4_m, t, &f->w4_dense_delta, NULL, err);
 }
 
 bool q4x_repack_w4a4(Q4xForward *f, char *err)
@@ -338,15 +309,16 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
                            Q4X_GROUP_TENSORS * (uint64_t)bd.entries * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
   const uint64_t tab_bytes = (uint64_t)L * E * Q4X_GROUP_TENSORS * sizeof(void *);
   const uint64_t post = P * 4 + 2 * moe_cap > tab_bytes ? P * 4 + 2 * moe_cap : tab_bytes;
-  if (ledger_is_discrete(f->ledger) && budget > f->fixed_bytes)
+  if (!huge_pages && ledger_is_discrete(f->ledger) && budget > f->fixed_bytes)
   {
     ExpertTensors et[Q4X_MAX_LAYERS];
     for (uint32_t l = 0; l < L; l++)
       et[l] = (ExpertTensors){w->layer[lo + (int)l].exp_gate, w->layer[lo + (int)l].exp_up,
                               w->layer[lo + (int)l].exp_down, false, false};
     const uint32_t nl = f->lanes ? f->lanes : 1u;
-    const uint64_t vres = (uint64_t)nl * (q4x_seq_vram_bytes(f) + (256ull << 20)) + post + (256ull << 20);
-    const ExpertsSetup s = {m, et, L, E, budget, f->fixed_bytes, Q4X_EXPERT_READERS, f->ledger, &f->bufs,
+    const uint64_t vres = (uint64_t)nl * (q4x_seq_vram_bytes(f) + Q4X_DISCRETE_VRAM_SLACK) + post +
+                          Q4X_DISCRETE_VRAM_SLACK;
+    const ExpertsSetup s = {m, et, L, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                             &f->exp_fds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL,
                             false, vres};
     if (!experts_setup_discrete(&s, err))
@@ -369,7 +341,7 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
   if (ok && !experts_plan(units, L, E, warm, NULL, 0, budget, f->fixed_bytes + post, ARENA_GRAIN, &plan))
     ok = osmos_fail(err, "the experts' plan refused");
   plan.huge_pages = huge_pages;
-  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, Q4X_EXPERT_READERS, experts_host_copy,
+  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, OSMOS_EXPERT_READERS, experts_host_copy,
                             NULL, 0, true, &f->ex, merr))
     ok = osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused");
   if (ok)
@@ -486,19 +458,19 @@ bool q4x_upload(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const Gguf *
                 void ***dev, char *err)
 {
   UploadSkip u = {f, shadow, skip};
-  return gpu_upload_table(l, g, READ_PIECE, not_uploaded, &u, dev, err);
+  return gpu_upload_table(l, g, GPU_READ_PIECE, not_uploaded, &u, dev, err);
 }
 
 bool q4x_upload_overlay(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const GgufTensor *skip, void ***dev,
                         char *err)
 {
   UploadSkip u = {f, NULL, skip};
-  return gpu_upload_table(l, g, READ_PIECE, not_uploaded_overlay, &u, dev, err);
+  return gpu_upload_table(l, g, GPU_READ_PIECE, not_uploaded_overlay, &u, dev, err);
 }
 
 bool q4x_upload_mtp(OsmosLedger *l, const Gguf *g, void ***dev, char *err)
 {
-  return gpu_upload_table(l, g, READ_PIECE, not_uploaded_mtp, NULL, dev, err);
+  return gpu_upload_table(l, g, GPU_READ_PIECE, not_uploaded_mtp, NULL, dev, err);
 }
 
 static float f16_to_f32(uint16_t h)

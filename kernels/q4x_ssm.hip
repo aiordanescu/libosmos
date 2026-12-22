@@ -448,6 +448,7 @@ __device__ inline uint32_t qk_at(uint32_t i) { return i + (i >= (uint32_t) kHalf
 // aligned, 0 bank conflicts on float4) turns 256B-strided loads/stores into 100%-coalesced 128B transactions with
 // zero __syncthreads() and compile-time constant indexing into s[64] (zero VGPR spills).
 constexpr int kRingPad = 36;
+static_assert(kRingPad % 4 == 0, "kRingPad must keep every row 16-byte aligned for float4 LDS ops");
 __device__ __attribute__((always_inline)) inline void ring_load_32(const float* __restrict__ wave_base,
                                                                    float lds_w[8][kRingPad], uint32_t lane,
                                                                    int half_off, float* dst32) {
@@ -507,7 +508,8 @@ __device__ __attribute__((always_inline)) inline void delta_body(
     uint32_t slots, uint32_t cur, uint32_t keep, float* __restrict__ out, const float* __restrict__ z = nullptr,
     float eps = 0.0f, const float* __restrict__ norm_w = nullptr, Q4xX16 side = {}, uint32_t run_row0 = 0) {
   constexpr uint32_t kCols = kHead / SPLIT, kThreadsHere = 2 * kCols, kWaves = kThreadsHere / 32;
-  __shared__ float qs[2][kQkLds], ks[2][kQkLds], nlds[NORM ? kHead : 1], lds_s[kWaves][8][kRingPad];
+  __shared__ float qs[2][kQkLds], ks[2][kQkLds], nlds[NORM ? kHead : 1];
+  __shared__ __attribute__((aligned(16))) float lds_s[kWaves][8][kRingPad];
   const uint32_t h = blockIdx.x, j = blockIdx.y * kCols + (threadIdx.x >> 1), half = threadIdx.x & 1, kg = h % k_heads;
   const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
   const uint32_t r0 = half * kHalfRows, l0 = qk_at(r0);
@@ -603,7 +605,9 @@ __device__ __attribute__((always_inline)) inline void delta_split8_body(
     const float* __restrict__ b, uint32_t n_tok, uint32_t k_heads, uint32_t v_heads, float* __restrict__ ring,
     uint32_t slots, uint32_t cur, uint32_t keep, float* __restrict__ out) {
   // +4 float pad between low [0..63] and high [68..131] halves removes the 2-way LDS bank conflict between even/odd lanes.
-  __shared__ float qs[kHead + 4], ks[kHead + 4], lds_s[8][kRingPad];
+  __shared__ __attribute__((aligned(16))) float qs[kHead + 4];
+  __shared__ __attribute__((aligned(16))) float ks[kHead + 4];
+  __shared__ __attribute__((aligned(16))) float lds_s[8][kRingPad];
   const uint32_t h = blockIdx.x, lane = threadIdx.x;
   const uint32_t j = blockIdx.y * 16u + (lane >> 1), half = lane & 1u, kg = h % k_heads;
   const uint32_t r0 = half * (kHalfRows + 4u);
@@ -1054,7 +1058,7 @@ extern "C" bool q4x_ssm_prep_runs(const Q4xSsmPrepRun* runs, uint32_t n_runs, ui
                                   uint32_t dim, uint32_t taps, const float* conv_w, const float* dt, const float* a,
                                   float eps, uint32_t slots, void* stream) {
   if (!runs || !n_runs || !k_heads || !v_heads || v_heads % k_heads || dim != kHead || taps != 4 || !conv_w || !slots ||
-      ((dt != nullptr) != (a != nullptr)) || 2ull * k_heads + v_heads > UINT32_MAX / kHead)
+      !launches::eps_ok(eps) || ((dt != nullptr) != (a != nullptr)) || 2ull * k_heads + v_heads > UINT32_MAX / kHead)
     return false;
   for (uint32_t i = 0; i < n_runs; i++) {
     const Q4xSsmPrepRun& r = runs[i];
@@ -1070,7 +1074,8 @@ extern "C" bool q4x_ssm_prep_runs(const Q4xSsmPrepRun* runs, uint32_t n_runs, ui
 extern "C" bool q4x_delta_fused_runs(const Q4xDeltaNormRun* runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads,
                                      uint32_t dim, float eps, uint32_t slots, bool skip_qk, const float* norm_w,
                                      const Q4xX16* side, void* stream) {
-  if (!runs || !n_runs || !k_heads || !v_heads || v_heads % k_heads || dim != kHead || !slots || !side_ok(side))
+  if (!runs || !n_runs || !k_heads || !v_heads || v_heads % k_heads || dim != kHead || !slots ||
+      !launches::eps_ok(eps) || !side_ok(side))
     return false;
   if (side && side->x16 && (!norm_w || side->cols != (uint64_t) v_heads * kHead)) return false;
   for (uint32_t i = 0; i < n_runs; i++) {
@@ -1087,7 +1092,9 @@ extern "C" bool q4x_delta_fused_runs(const Q4xDeltaNormRun* runs, uint32_t n_run
 
 extern "C" bool q4x_delta_runs(const Q4xDeltaRun* runs, uint32_t n_runs, uint32_t k_heads, uint32_t v_heads,
                                uint32_t dim, float eps, uint32_t slots, void* stream) {
-  if (!runs || !n_runs || !k_heads || !v_heads || v_heads % k_heads || dim != kHead || !slots) return false;
+  if (!runs || !n_runs || !k_heads || !v_heads || v_heads % k_heads || dim != kHead || !slots ||
+      !launches::eps_ok(eps))
+    return false;
   for (uint32_t i = 0; i < n_runs; i++)
     if (!runs[i].qkv || !runs[i].g || !runs[i].b || !runs[i].qk || !runs[i].ring || !runs[i].out || !runs[i].n_tok ||
         runs[i].cur >= slots)
@@ -1107,7 +1114,8 @@ extern "C" bool q4x_delta(const float* qkv, const float* g, const float* b, uint
 
 extern "C" bool q4x_gated_norm(const float* x, const float* w, const float* z, uint32_t n_tok, uint32_t heads,
                                uint32_t dim, float eps, float* y, const Q4xX16* side, void* stream) {
-  if (!x || !w || !z || (!y && !(side && side->x16)) || !n_tok || !heads || dim != kHead || !side_ok(side))
+  if (!x || !w || !z || (!y && !(side && side->x16)) || !n_tok || !heads || dim != kHead || !launches::eps_ok(eps) ||
+      !side_ok(side))
     return false;
   if (side && side->x16 && side->cols == (uint64_t) heads * kHead && (side->row0 & 1u) == 0u &&
       (((uintptr_t) side->x16) & 15u) == 0u && n_tok >= 2u) {

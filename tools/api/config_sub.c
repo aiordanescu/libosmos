@@ -9,10 +9,15 @@
 #include "osmos/recur/spec.h"
 #include "request.h"
 
+#define SLOT_GB_MIN 0.001
+#define SLOT_MIN_MAX 1e9
+#define SLOT_DAYS_MAX 1e5
+#define SLOT_NUM_MAX 1e6
+
 bool config_slots(Config *c, const char *cfg_dir, const Json *v, char *err)
 {
   if (v->type != JSON_OBJECT)
-    return config_fail(err, "an object (keep, dir, cap, gb, ram_gb, min, days)", "slots");
+    return config_fail(err, "an object (keep, shared, dir, cap, gb, ram_gb, min, days)", "slots");
   for (size_t i = 0; i < v->n; i++)
   {
     if (config_key_has_nul(v, i, err))
@@ -25,6 +30,13 @@ bool config_slots(Config *c, const char *cfg_dir, const Json *v, char *err)
       if (x->type != JSON_TRUE && x->type != JSON_FALSE)
         return config_fail(err, "true or false", "slots.keep");
       c->slots_off = x->type == JSON_FALSE;
+      continue;
+    }
+    if (!strcmp(k, "shared"))
+    {
+      if (x->type != JSON_TRUE && x->type != JSON_FALSE)
+        return config_fail(err, "true or false", "slots.shared");
+      c->slot_shared = x->type == JSON_TRUE;
       continue;
     }
     if (!strcmp(k, "dir"))
@@ -42,17 +54,16 @@ bool config_slots(Config *c, const char *cfg_dir, const Json *v, char *err)
     char name[48];
     snprintf(name, sizeof name, "slots.%.32s", k);
     if (!at)
-      return config_fail(err, "a key slots does not take (keep, dir, cap, gb, ram_gb, min, days)", name);
+      return config_fail(err, "a key slots does not take (keep, shared, dir, cap, gb, ram_gb, min, days)", name);
     const bool count = !strcmp(k, "cap") || !strcmp(k, "min");
     const bool zero_ok = !strcmp(k, "ram_gb") || !strcmp(k, "days");
-    const double lo = !strcmp(k, "gb") ? 0.001 : zero_ok ? 0.0 : 1.0;
-    const double hi = !strcmp(k, "min") ? 1e9 : !strcmp(k, "days") ? 1e5 : 1e6;
+    const double lo = !strcmp(k, "gb") ? SLOT_GB_MIN : zero_ok ? 0.0 : 1.0;
+    const double hi = !strcmp(k, "min") ? SLOT_MIN_MAX : !strcmp(k, "days") ? SLOT_DAYS_MAX : SLOT_NUM_MAX;
     if (zero_ok)
     {
-      if (x->type != JSON_INT && x->type != JSON_FLOAT)
+      if (!json_num_f64(x, &d))
         return config_fail(err, "a number, 0 or more", name);
-      d = x->type == JSON_INT ? strtod(x->s, NULL) : x->f;
-      if (!isfinite(d) || !(d >= lo) || d > hi)
+      if (!(d >= lo) || d > hi)
         return config_fail(err, "a number in range", name);
       if (!strcmp(k, "ram_gb"))
         c->slot_ram_gb_set = true;
@@ -85,17 +96,15 @@ bool config_recur(Config *c, const char *cfg_dir, const Json *v, char *err)
     }
     else if (!strcmp(k, "passes"))
     {
-      const long p = x->type == JSON_INT && x->s[0] != '-' && x->len <= 9 ? atol(x->s) : 0;
-      if (p < 1 || p > RECUR_PASSES_MAX)
-        return config_fail(err, "a whole count of the core's passes, 1 to 8", "recur.passes");
+      long long p = 0;
+      if (!json_num_i64(x, 1, RECUR_PASSES_MAX, &p))
+        return osmos_fail(err, "osmos.json: recur.passes: a whole count of the core's passes, 1 to %d",
+                          RECUR_PASSES_MAX);
       c->recur_passes = (unsigned)p;
     }
     else if (!strcmp(k, "cd"))
     {
-      if (x->type != JSON_INT && x->type != JSON_FLOAT)
-        return config_fail(err, "a number (LoopCD-Hidden's omega; 0 off)", "recur.cd");
-      c->recur_cd = x->type == JSON_INT ? strtod(x->s, NULL) : x->f;
-      if (!isfinite(c->recur_cd) || fabs(c->recur_cd) > (double)FLT_MAX)
+      if (!json_num_f64(x, &c->recur_cd) || fabs(c->recur_cd) > (double)FLT_MAX)
         return config_fail(err, "a finite number (LoopCD-Hidden's omega; 0 off)", "recur.cd");
     }
     else if (!strcmp(k, "cd_ref"))
@@ -185,9 +194,10 @@ bool config_vision(Config *c, const char *cfg_dir, const Json *v, char *err)
     }
     if (!strcmp(k, "tokens"))
     {
-      double t = 0;
-      if (x->type != JSON_INT || !config_num_val(x, &t, name, err) || t < 64 || t > 16384)
-        return config_fail(err, "an image's merged rows at most, 64 to 16384", name);
+      long long t = 0;
+      if (!json_num_i64(x, API_VISION_TOKENS_MIN, API_VISION_TOKENS_MAX, &t))
+        return osmos_fail(err, "osmos.json: %s: an image's merged rows at most, %u to %u", name, API_VISION_TOKENS_MIN,
+                          API_VISION_TOKENS_MAX);
       c->vision_tokens = (unsigned)t;
       continue;
     }
@@ -205,8 +215,13 @@ bool config_vision(Config *c, const char *cfg_dir, const Json *v, char *err)
       return config_fail(err,
                          "a key vision does not take (mmproj, rows, tokens, max_images, max_bytes, max_pixels, fetch_urls)",
                          name);
-    if (x->type != JSON_INT || !config_num_val(x, at, name, err) || *at > 1e12)
-      return config_fail(err, "a whole count above 0", name);
+    const long long cap = !strcmp(k, "max_images")   ? (long long)GEN_IMAGES_MAX
+                          : !strcmp(k, "max_bytes")  ? (long long)API_BODY_MAX_CAP
+                                                     : (long long)API_IMAGE_PIXELS;
+    long long val = 0;
+    if (!json_num_i64(x, 1, cap, &val))
+      return osmos_fail(err, "osmos.json: %s: a whole count from 1 to %lld", name, cap);
+    *at = (double)val;
   }
   if (!c->vision_rows[0] == !c->vision_mmproj[0])
     return config_fail(err,

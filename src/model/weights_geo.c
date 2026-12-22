@@ -8,9 +8,9 @@
 #include "weights_geo.h"
 
 #define ARCH "deepseek41"
-#define DIM_MAX (1 << 24)
+#define DIM_MAX GGUF_DIM_MAX
 #define LIST_MAX WEIGHTS_MAX_LAYERS
-_Static_assert(OSMOS_ERR == OSMOS_ERR && WEIGHTS_MAX_LAYERS <= GGUF_META_LIST_MAX, "the readers' buffers");
+_Static_assert(WEIGHTS_MAX_LAYERS <= GGUF_META_LIST_MAX, "the readers' buffers");
 #define GATING_SQRTSOFTPLUS 4 /* deepseek41.expert_gating_func, the one this build routes by */
 #define NGRAM_MIN 2
 
@@ -25,19 +25,6 @@ static const char *const kAliases[][2] = {
     {ARCH ".attention.candidate_source_layer_id", ARCH ".attention.indexer.candidate_source_layer"},
 };
 #define N_ALIASES (sizeof kAliases / sizeof kAliases[0])
-
-static bool clamps(GgufMeta *m, const char *key, int n_layers, float *out)
-{
-  const GgufKv *kv = meta_find(m, key, GGUF_ARRAY);
-  if (!kv)
-    return false;
-  if (kv->item != GGUF_FLOAT32 || kv->n < (uint64_t)n_layers)
-    return meta_fail(m, key, "not a float a layer");
-  for (int i = 0; i < n_layers; i++)
-    if (!isfinite(out[i] = ((const float *)kv->v.items)[i]) || !(out[i] > 0))
-      return meta_fail(m, key, "not finite and positive");
-  return true;
-}
 
 /* compression: a KV source compresses; every compressed layer reads the last source of its ratio at or before it */
 static bool sources(GgufMeta *m, Geometry *g)
@@ -207,8 +194,8 @@ bool weights_geometry(const Gguf *model, const Gguf *file, Geometry *g, char err
          (!meta_present(&m, ARCH ".dspark_target_layer_ids") || /* ISTA's GGUFs name none: the drafter's then */
           meta_layers(&m, ARCH ".dspark_target_layer_ids", n, g->dspark_target, NULL)) &&
          sources(&m, g) &&
-         clamps(&m, ARCH ".swiglu_clamp_exp", n, g->clamp_exp) &&
-         clamps(&m, ARCH ".swiglu_clamp_shexp", n, g->clamp_shexp) &&
+         meta_floats_pos(&m, ARCH ".swiglu_clamp_exp", (size_t)n, g->clamp_exp) &&
+         meta_floats_pos(&m, ARCH ".swiglu_clamp_shexp", (size_t)n, g->clamp_shexp) &&
          meta_real(&m, ARCH ".attention.layer_norm_rms_epsilon", &g->rms_eps) &&
          meta_real(&m, ARCH ".rope.freq_base", &g->rope_base) &&
          meta_real(&m, ARCH ".attention.compress_rope_freq_base", &g->compress_rope_base) &&

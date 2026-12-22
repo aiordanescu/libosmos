@@ -9,11 +9,6 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/run/gpu.h"
 
-static bool d2d(void *dst, const void *src, uint64_t bytes, void *st)
-{
-  return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, (hipStream_t)st) == hipSuccess;
-}
-
 static bool zero_paged(void *slab, const int32_t *pages, uint64_t row_bytes, uint64_t a, uint64_t b, void *st)
 {
   while (a < b)
@@ -56,8 +51,8 @@ static bool apply_seed_spans(M5Forward *f, M5Seq *const *seqs, const int32_t *ps
         continue;
       const int64_t s0 = (int64_t)s->step_pos0 + (int64_t)(sp->t - s->step_off), s1 = s0 + sp->n;
       const int64_t a = s0 > ps ? s0 : ps, b = s1 < pe ? s1 : pe;
-      if (a < b && !d2d(f->mtp_tmp + (off + (uint64_t)(a - ps)) * D, f->vis_dev + (sp->vis_off + (uint64_t)(a - s0)) * D,
-                        (uint64_t)(b - a) * D * M5_F, f->st))
+      if (a < b && !m5_d2d(f->mtp_tmp + (off + (uint64_t)(a - ps)) * D, f->vis_dev + (sp->vis_off + (uint64_t)(a - s0)) * D,
+                           (uint64_t)(b - a) * D * M5_F, f->st))
         return false;
     }
     off += (uint64_t)(pe - ps);
@@ -166,15 +161,15 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
     const float *step_h = f->h_out + (uint64_t)s->step_off * D;
     float *dst = f->mtp_x + (uint64_t)off * D;
     if (ok && at > 0)
-      ok = d2d(dst, step_h + (uint64_t)(at - 1u) * D, (uint64_t)cnt * D * M5_F, f->st);
+      ok = m5_d2d(dst, step_h + (uint64_t)(at - 1u) * D, (uint64_t)cnt * D * M5_F, f->st);
     else if (ok)
     {
       /* h_{ps-1}: the ring's row when it holds ps - 1, else zero (the gap above) */
       const bool held = s->mtp_pend_pos == ps - 1 && s->mtp_pend_slot[(uint32_t)(ps - 1) % M5_RING_SLOTS] == ps - 1;
-      ok = (held ? d2d(dst, mtp_slot_ptr(s, ps - 1), D * M5_F, f->st)
+      ok = (held ? m5_d2d(dst, mtp_slot_ptr(s, ps - 1), D * M5_F, f->st)
                  : hipMemsetAsync(dst, 0, D * M5_F, (hipStream_t)f->st) == hipSuccess);
       if (ok && cnt > 1u)
-        ok = d2d(dst + D, step_h, (uint64_t)(cnt - 1u) * D * M5_F, f->st);
+        ok = m5_d2d(dst + D, step_h, (uint64_t)(cnt - 1u) * D * M5_F, f->st);
     }
     off += cnt, kv_seq++;
   }
@@ -222,6 +217,8 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
       todo[i]->mtp_pend_pos = -1, todo[i]->mtp_seed_from = -1, todo[i]->mtp_ready = false;
       for (uint32_t k = 0; k < M5_RING_SLOTS; k++)
         todo[i]->mtp_pend_slot[k] = -1;
+      if (!drained)
+        todo[i]->broken = true;
     }
     char rerr[OSMOS_ERR] = "";
     overflow_reset(&f->ovf, rerr);

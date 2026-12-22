@@ -327,7 +327,7 @@ static void test_shape_render_aligned(void)
   JsonBuf text = {0}, shape = {0}, blind = {0};
   char err[OSMOS_ERR] = "";
   assert(musechat_render(m, t, NULL, NULL, &text, err));
-  assert(musechat_render_with(md, m, td, t, NULL, NULL, &shape, err));
+  assert(musechat_render_with(md, m, td, t, NULL, NULL, NULL, &shape, err));
   assert(shape.n == text.n);
   size_t diff = 0;
   for (size_t i = 0; i < text.n; i++)
@@ -337,9 +337,10 @@ static void test_shape_render_aligned(void)
   /* every kind of string keeps its defused byte, escaped at the text's place: content, a part, the timestamp, the
      reasoning, a call's header and argument, a tool's output, description, schema, and a namespace's recipient */
   static const char *const kept[] = {"sys = |start|>x", "a = |eot|>b", "[t= |eot|>] ", "r = |message|>",
-                                     "to=f= |eom|>", "v = |start|> w", "\"n\": \"= |patch|>\"", "out = |eot|>",
-                                     "d = |start|>", "\"description\": \"= |eom|>\"", "\"ns= |eot|>.*\"",
-                                     "k = |start|>", "go = |patch|>", NULL};
+                                     "to=f= |eom|>", "<|start|>tool f= |eom|>", "v = |start|> w",
+                                     "\"n\": \"= |patch|>\"", "out = |eot|>", "d = |start|>",
+                                     "\"description\": \"= |eom|>\"", "\"ns= |eot|>.*\"", "k = |start|>",
+                                     "go = |patch|>", NULL};
   for (int k = 0; kept[k]; k++)
     if (!strstr(shape.p, kept[k]))
       fprintf(stderr, "shape lacks %s\n%.*s\n", kept[k], (int)shape.n, shape.p), exit(1);
@@ -348,7 +349,7 @@ static void test_shape_render_aligned(void)
   /* the seam ("<" + "|eom|>" across two parts) is not escaped by either render: the shape alone tells it is text */
   assert(strstr(text.p, "<|eom|> c") && strstr(shape.p, "=|eom|> c"));
   /* without the branch the escapes follow the defused text: a different length (the API's refusal) */
-  assert(musechat_render_with(md, md, td, td, NULL, NULL, &blind, err));
+  assert(musechat_render_with(md, md, td, td, NULL, NULL, NULL, &blind, err));
   assert(blind.n != text.n);
   free(text.p), free(shape.p), free(blind.p);
   json_free(m), json_free(t), json_free(md), json_free(td), free(msgs_def), free(tools_def);
@@ -403,6 +404,61 @@ int main(void)
   test_shape_render_aligned();
   test_video_refused();
   test_parse_block_after_call();
+  /* 0.35.2: defused recipient, mismatched reasoning NULL safety, NUL-safe namespace recipients,
+     duplicate/unclosed ATEM parameter rejection */
+  {
+    char err[OSMOS_ERR] = "";
+    /* 1. assistant recipient must emit defused m field guided by bm */
+    Json *mr = must_json("[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"recipient\":\"r<|eot|>\",\"content\":\"x\"}]");
+    Json *md = must_json("[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"recipient\":\"r=|eot|>\",\"content\":\"x\"}]");
+    JsonBuf rt = {0}, rs = {0};
+    assert(musechat_render(mr, NULL, NULL, NULL, &rt, err));
+    assert(musechat_render_with(md, mr, NULL, NULL, NULL, NULL, NULL, &rs, err));
+    assert(rs.n == rt.n && strstr(rs.p, "to=r= |eot|>") && !strstr(rs.p, "to=r< |eot|>"));
+    free(rt.p), free(rs.p), json_free(mr), json_free(md);
+
+    /* 1b. response_format defusal guided by bresponse_format keeps equal length and defused byte */
+    Json *um = must_json("[{\"role\":\"user\",\"content\":\"q\"}]");
+    Json *rfr = must_json("{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"description\":\"<|eot|>\"}}}");
+    Json *rfd = must_json("{\"type\":\"json_schema\",\"json_schema\":{\"schema\":{\"description\":\"=|eot|>\"}}}");
+    JsonBuf rft = {0}, rfs = {0};
+    assert(musechat_render(um, NULL, rfr, NULL, &rft, err));
+    assert(musechat_render_with(um, um, NULL, NULL, rfd, rfr, NULL, &rfs, err));
+    assert(rfs.n == rft.n && strstr(rfs.p, "= |eot|>") && !strstr(rfs.p, "< |eot|>"));
+    free(rft.p), free(rfs.p), json_free(um), json_free(rfr), json_free(rfd);
+
+    /* 2. m lacking reasoning_content while bm has it must NOT crash */
+    Json *m_no_r = must_json("[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"hi\"}]");
+    Json *b_with_r = must_json("[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"reasoning_content\":\"think\",\"content\":\"hi\"}]");
+    JsonBuf nr = {0};
+    assert(musechat_render_with(m_no_r, b_with_r, NULL, NULL, NULL, NULL, NULL, &nr, err));
+    free(nr.p), json_free(m_no_r), json_free(b_with_r);
+
+    /* 3. embedded NUL in namespace tool names must keep ".*" suffix and both distinct recipients */
+    Json *m1 = must_json("[{\"role\":\"user\",\"content\":\"q\"}]");
+    Json *tn = must_json("[{\"type\":\"namespace\",\"name\":\"ns\\u0000a\",\"tools\":[]},"
+                         "{\"type\":\"namespace\",\"name\":\"ns\\u0000b\",\"tools\":[]}]");
+    JsonBuf tb = {0};
+    assert(musechat_render(m1, tn, NULL, NULL, &tb, err));
+    const char want_a[] = "\"ns\0a.*\"", want_b[] = "\"ns\0b.*\"";
+    assert(memmem(tb.p, tb.n, want_a, sizeof want_a - 1) && memmem(tb.p, tb.n, want_b, sizeof want_b - 1));
+    free(tb.p), json_free(m1), json_free(tn);
+
+    /* 4. duplicate ATEM parameter key and raw '>' bleed inside parameter name must be refused */
+    const char *dup_p = " to=f<|message|><atem:function_calls>\n<atem:invoke name=\"f\">\n"
+                        "<atem:parameter name=\"x\">1</atem:parameter>\n"
+                        "<atem:parameter name=\"x\">2</atem:parameter>\n"
+                        "</atem:invoke>\n</atem:function_calls><|eot|>";
+    const char *bleed_p = " to=f<|message|><atem:function_calls>\n<atem:invoke name=\"f\">\n"
+                          "<atem:parameter name=\"a>v</atem:parameter><atem:parameter name=\"b\">v2</atem:parameter>\n"
+                          "</atem:invoke>\n</atem:function_calls><|eot|>";
+    JsonBuf pb = {0};
+    assert(!musechat_parse(dup_p, strlen(dup_p), NULL, &pb, err) && err[0]);
+    free(pb.p);
+    pb = (JsonBuf){0};
+    assert(!musechat_parse(bleed_p, strlen(bleed_p), NULL, &pb, err) && err[0]);
+    free(pb.p);
+  }
   printf("[test_chat_muse] ok\n");
   return 0;
 }

@@ -7,8 +7,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "osmos/err.h"
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/model/gguf.h"
+
+/* default pinned H2D upload chunk size shared across engine families */
+#define GPU_READ_PIECE (64ull << 20)
 
 /* t's bytes into a new device allocation (*dev; a 0-byte tensor one byte), read from its file through the pinned
    host buffer pin (piece bytes) a piece at a time: NULL, or which step failed (for the caller's message; *dev then
@@ -47,5 +51,29 @@ bool gpu_q4_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_by
 bool gpu_q8_up(struct GpuBufs *b, const float *x, uint64_t rows, uint32_t cols, void **dev);
 /* chunked disk-to-GPU quantize of a 2-D BF16 or F32 GGUF tensor to Q8_0 or Q4_0 into GpuBufs (~50 MiB peak host RAM) */
 bool gpu_head_quant_up(struct GpuBufs *b, const Gguf *g, const GgufTensor *t, bool q4, void **dev);
+
+/* true iff t belongs to g and mask[t - g->tensors] is non-zero */
+static inline bool gpu_tensor_flagged(const Gguf *g, const uint8_t *mask, const GgufTensor *t)
+{
+  return g && mask && t && t >= g->tensors && (size_t)(t - g->tensors) < g->n_tensors &&
+         mask[t - g->tensors] != 0;
+}
+
+/* in-place W4H32 repack of one resident 2-D tensor (uses stream + gpu_stream_drain, never hipDeviceSynchronize):
+   skips cleanly (returns true) when t is NULL, already flagged, not in g, not resident, or not accepted by w4a4_takes.
+   on success swaps dev[idx], sets w4_mask[idx] = 1, and accumulates (new_bytes - old_bytes) into *delta_bytes */
+bool gpu_repack_w4a4_one(OsmosLedger *l, const Gguf *g, void **dev, uint8_t *w4_mask, const GgufTensor *t,
+                         int64_t *delta_bytes, void *stream, char err[OSMOS_ERR]);
+/* repack every tensor i of g with want[i] (and !skip_mask[i] when skip_mask != NULL) to W4H32 */
+bool gpu_repack_w4a4_table(OsmosLedger *l, const Gguf *g, void **dev, const bool *want, const uint8_t *skip_mask,
+                           uint8_t *w4_mask, int64_t *delta_bytes, void *stream, char err[OSMOS_ERR]);
+
+/* in-place Q5_K -> QUANT_Q5_KR repack of one resident 2-D tensor (stream + gpu_stream_drain):
+   skips cleanly when t is NULL, not Q5_K, not resident, or shape not 16x256-aligned */
+bool gpu_repack_q5k_one(OsmosLedger *l, const Gguf *g, void **dev, const GgufTensor *t, int64_t *delta_bytes,
+                        void *stream, char err[OSMOS_ERR]);
+/* repack every resident 2-D Q5_K tensor i of g (filtered by optional want[i] and !skip_mask[i]) to QUANT_Q5_KR */
+bool gpu_repack_q5k_table(OsmosLedger *l, const Gguf *g, void **dev, const bool *want, const bool *skip_mask,
+                          int64_t *delta_bytes, void *stream, char err[OSMOS_ERR]);
 
 #endif

@@ -61,13 +61,21 @@ __device__ inline float rht32(float v, uint32_t lane, uint32_t col_base) {
 // (each lane k in {0, 8, 16, 24} holds word k/8 with nibbles k..k+7 in bits [3:0]..[31:28], native iu4 WMMA order).
 __device__ inline void quant_pack_wave_i4(float v, uint32_t lane, bool f16_scale, uint32_t* dst_u32_4,
                                           float& scale_out) {
+  if (__ballot(isnan(v)) != 0u) {
+    if ((lane & 7u) == 0u) dst_u32_4[lane >> 3] = 0u;
+    scale_out = __builtin_nanf("");
+    return;
+  }
   const float amax = wave_max32(fabsf(v));
   float sc = amax > 0.0f ? (amax / 7.0f) : 0.0f;
   // a weight's f16 scale held finite and non-zero: past f16's largest the group saturates at +/-7 (never inf * 0 =
   // NaN in every dot of its row); below its least subnormal the group keeps its sign and order (never silently zero)
   if (f16_scale) sc = amax > 0.0f ? fminf(fmaxf((float) (_Float16) sc, kF16MinSub), kF16Max) : 0.0f;
-  const float inv = sc > 0.0f ? (1.0f / sc) : 0.0f;
-  int qi = sc > 0.0f ? (int) rintf(__fmul_rn(v, inv)) : 0;
+  const float inv_raw = sc > 0.0f ? (1.0f / sc) : 0.0f;
+  const bool sub_ovf = !isfinite(inv_raw);
+  if (sub_ovf) sc = 0.0f;
+  const float inv = sub_ovf ? 0.0f : inv_raw;
+  int qi = inv > 0.0f ? (isfinite(v) ? (int) rintf(__fmul_rn(v, inv)) : (v > 0.0f ? 7 : -7)) : 0;
   if (qi < -7) qi = -7;
   if (qi > 7) qi = 7;
   const uint32_t n0 = (uint32_t) (qi & 0x0F);

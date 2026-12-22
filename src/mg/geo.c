@@ -10,16 +10,6 @@
 #include "osmos/mg/weights.h"
 
 #define ARCH "muse-glimmer"
-#define DIM_MAX (1 << 24)
-
-static bool rope_base_ok(float base, int rope_dim)
-{
-  if (!(base > 1.0f && isfinite(base)) || rope_dim < 2)
-    return false;
-  const float f0 = 1.0f / powf(base, 0.0f);
-  const float f1 = 1.0f / powf(base, (float)(rope_dim - 2) / (float)rope_dim);
-  return isfinite(f0) && isfinite(f1) && f1 > 0.0f;
-}
 
 static bool attention(GgufMeta *m, MgGeometry *g)
 {
@@ -33,8 +23,7 @@ static bool attention(GgufMeta *m, MgGeometry *g)
       meta_uint_is(m, ARCH ".attention.key_length", Q4X_QK_HEAD_NARROW) && (g->head_dim = Q4X_QK_HEAD_NARROW) &&
       meta_uint_is(m, ARCH ".attention.value_length", (uint64_t)g->head_dim) &&
       meta_uint_is(m, ARCH ".rope.dimension_count", (uint64_t)g->head_dim) && (g->rope_dim = g->head_dim) &&
-      meta_real(m, rkey, &g->rope_base) &&
-      (rope_base_ok(g->rope_base, g->rope_dim) || meta_fail(m, rkey, "not > 1 or overflows rotary frequencies")) &&
+      meta_rope_base_for(m, rkey, g->rope_dim, &g->rope_base) &&
       meta_uint_in(m, ARCH ".attention.sliding_window", 1, OPS_ATTN_MAX_KEYS, &g->window) &&
       meta_flags(m, ARCH ".attention.sliding_window_pattern", (size_t)g->n_layers, g->is_swa);
   if (!ok)
@@ -62,7 +51,7 @@ bool mg_geometry(const Gguf *model, MgGeometry *g, char err[OSMOS_ERR])
       meta_uint_in(&m, ARCH ".embedding_length", FQ4_GROUP, OPS_RMS_ADD_MAX_DIM, &g->n_embd) &&
       (g->n_embd % FQ4_GROUP == 0 ||
        meta_fail(&m, ARCH ".embedding_length", "not a multiple of 256 (Q4_K / FQ4 block alignment)")) &&
-      meta_uint_in(&m, ARCH ".feed_forward_length", FQ4_GROUP, DIM_MAX, &g->n_ff) &&
+      meta_uint_in(&m, ARCH ".feed_forward_length", FQ4_GROUP, GGUF_DIM_MAX, &g->n_ff) &&
       (g->n_ff % FQ4_GROUP == 0 ||
        meta_fail(&m, ARCH ".feed_forward_length", "not a multiple of 256 (Q4_K / FQ4 block alignment)")) &&
       meta_uint_in(&m, ARCH ".context_length", 1, OPS_ATTN_MAX_KEYS, &ctx) &&
@@ -74,15 +63,11 @@ bool mg_geometry(const Gguf *model, MgGeometry *g, char err[OSMOS_ERR])
       attention(&m, g);
   if (!ok)
     return false;
-  if (meta_present(&m, ARCH ".final_logit_softcapping"))
-  {
-    if (!meta_real(&m, ARCH ".final_logit_softcapping", &g->softcap))
-      return false;
-    if (!(g->softcap >= 0.0f && isfinite(g->softcap)))
-      return meta_fail(&m, ARCH ".final_logit_softcapping", "negative or non-finite");
-  }
+  if (meta_present(&m, ARCH ".final_logit_softcapping") &&
+      !meta_real_nonneg(&m, ARCH ".final_logit_softcapping", &g->softcap))
+    return false;
   const GgufTensor *e = gguf_tensor(model, "token_embd.weight");
-  if (!e || e->n_dims != 2 || e->dims[0] != (uint64_t)g->n_embd || e->dims[1] < 1 || e->dims[1] > DIM_MAX)
+  if (!e || e->n_dims != 2 || e->dims[0] != (uint64_t)g->n_embd || e->dims[1] < 1 || e->dims[1] > GGUF_DIM_MAX)
     return osmos_fail(err, "token_embd.weight: missing, or not n_embd x the vocabulary");
   if (meta_present(&m, ARCH ".vocab_size") && !meta_uint_is(&m, ARCH ".vocab_size", e->dims[1]))
     return false;

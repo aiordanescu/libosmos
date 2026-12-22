@@ -47,7 +47,7 @@ static bool attention(Drafter *d, const DBlock *k, Seq *const *s, uint32_t lanes
                                  .rows = d->kv + r0 * HD,
                                  .sel = d->sel,
                                  .npick = d->n_sel,
-                                 .stride = OPS_MAX_SELECT}};
+                                 .stride = DRAFTER_BLOCK}};
   }
   ok = ok && attn_core_run_many(d->latent, ast, lanes, NULL);
   if (ok && mm_fits(QTYPE_Q8_0, OL, oin))

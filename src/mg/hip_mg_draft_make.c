@@ -8,8 +8,6 @@
 #include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 
-#define MG_DF_READ_PIECE (64ull << 20)
-
 bool mg_df_validate(MgForward *f, const Q4xDflash *df, uint32_t window, Q4xDflashGeometry *gw_out,
                     uint64_t *scratch_out, char *err)
 {
@@ -124,12 +122,10 @@ bool mg_df_make(MgForward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw, 
 {
   if (!df)
     return true;
-  const Q4xDflashGeometry *dg = &df->geo;
   f->df = df;
-  const uint64_t T = (uint64_t)dg->n_taps * (uint64_t)dg->n_embd;
   if (!(f->df_in_joint = calloc(df->model->n_tensors ? df->model->n_tensors : 1, sizeof *f->df_in_joint)))
     return osmos_fail(err, "out of memory");
-  if (!gpu_upload_table(f->ledger, df->model, MG_DF_READ_PIECE, NULL, NULL, &f->df_dev, err))
+  if (!gpu_upload_table(f->ledger, df->model, GPU_READ_PIECE, NULL, NULL, &f->df_dev, err))
     return false;
   if (want_w4a8 && !repack_df_weights(f, df, err))
     return false;
@@ -138,15 +134,6 @@ bool mg_df_make(MgForward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw, 
                   err))
     return false;
   f->df_bytes = gpu_table_bytes(df->model, f->df_dev, f->df_in_joint);
-  if (!mg_alloc(&f->bufs, &f->taps, (uint64_t)f->max_tokens * T * MG_F) ||
-      !mg_mapped(&f->bufs, &f->df_pin_overflow, &f->df_overflow, 4u) ||
-      !df_buffers_on(&f->d, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch, f->scratch_bytes))
-  {
-    if (!err || !err[0])
-      gpu_fail_alloc(f->ledger, err, "GPU memory refused (drafter buffers)");
-    return false;
-  }
-  *f->df_pin_overflow = 0;
-  f->df_ovf = (OverflowFlag){f->df_overflow, 4u, false, NULL};
-  return overflow_reset(&f->df_ovf, err);
+  return df_common_bufs_init(&f->bufs, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch,
+                             f->scratch_bytes, &f->taps, &f->df_pin_overflow, &f->df_overflow, &f->df_ovf, &f->d, err);
 }

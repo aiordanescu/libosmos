@@ -1,4 +1,5 @@
 /* osmos/gpu/moe_stage_gpu.h: shared GPU MoE routing-table staging and membrane expert acquisition */
+#include <stdlib.h>
 #include <string.h>
 
 #include <hip/hip_runtime_api.h>
@@ -6,6 +7,54 @@
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/run/gpu.h"
+
+void moe_stage_caps(uint64_t n, uint32_t K, uint32_t E, uint64_t *moe_cap_out, uint64_t *moe_dev_cap_out)
+{
+  const uint64_t nk = n * (uint64_t)K;
+  const uint64_t ecap = moe_read_entries(n, K, E);
+  const uint64_t scap = moe_read_slots(n, K, E);
+  const uint64_t moe_cap =
+      (3u * nk + 2u * scap + 5u * ecap + 3u * (uint64_t)E) * 4u + 3u * ecap * sizeof(void *) + 16u * MOE_STAGE_ALIGN;
+  Q4xExpertBounds bd;
+  q4x_expert_bounds((uint32_t)nk, E, &bd);
+  const uint64_t whole_cap = (5u * (uint64_t)bd.entries + 2u * (uint64_t)bd.slots + 3u * (uint64_t)E) * 4u +
+                             3u * (uint64_t)bd.entries * sizeof(void *) + 16u * MOE_STAGE_ALIGN;
+  if (moe_cap_out)
+    *moe_cap_out = moe_cap;
+  if (moe_dev_cap_out)
+    *moe_dev_cap_out = moe_cap > whole_cap ? moe_cap : whole_cap;
+}
+
+bool moe_stage_host_alloc(MoeHostScratch *sc, GpuBufs *bufs, OsmosLedger *l, uint64_t n, uint32_t K, uint32_t E,
+                          uint64_t moe_cap, char err[OSMOS_ERR])
+{
+  if (!sc || !bufs)
+    return osmos_fail(err, "moe_stage_host_alloc: invalid arguments");
+  const uint64_t nk = n * (uint64_t)K;
+  const uint64_t ecap = moe_read_entries(n, K, E);
+  const uint64_t scap = moe_read_slots(n, K, E);
+  sc->moe_cap = moe_cap;
+  const bool ok = (sc->h_rcnt = malloc(ecap * 4u)) && (sc->h_rgidx = malloc(scap * 4u)) &&
+                  (sc->h_rhidx = malloc(scap * 4u)) && (sc->moe_build = malloc(moe_cap)) &&
+                  (sc->h_estart = malloc(((size_t)E + 1u) * 4u)) && (sc->h_run = malloc((size_t)E * 16u)) &&
+                  (sc->h_ent = malloc(ecap * sizeof *sc->h_ent)) && (sc->h_sidx = malloc(nk * 4u)) &&
+                  (sc->h_by = malloc(nk * 4u)) && gpu_bufs_host(bufs, l, &sc->moe_pin, moe_cap) &&
+                  gpu_bufs_host(bufs, l, &sc->pin_idx, nk * 4u) &&
+                  gpu_bufs_host(bufs, l, &sc->pin_w, nk * sizeof(float));
+  return ok || gpu_fail_alloc(l, err, "out of memory (streamed MoE staging)");
+}
+
+void moe_stage_host_free(MoeHostScratch *sc)
+{
+  if (!sc)
+    return;
+  free(sc->h_rcnt), free(sc->h_rgidx), free(sc->h_rhidx), free(sc->moe_build);
+  free(sc->h_estart), free(sc->h_run), free(sc->h_ent), free(sc->h_sidx), free(sc->h_by);
+  sc->h_rcnt = sc->h_rgidx = sc->h_rhidx = sc->h_sidx = NULL;
+  sc->h_estart = sc->h_run = sc->h_by = NULL;
+  sc->h_ent = NULL;
+  sc->moe_build = NULL;
+}
 
 bool moe_experts_begin(Membrane *mem, bool whole, const void *const *h_tab, uint32_t ml, uint32_t E,
                        const MoeRoute *rt, uint32_t picks, char err[OSMOS_ERR])
@@ -104,7 +153,7 @@ static bool stage_read_impl(Membrane *mem, bool whole, const void *const *h_tab,
                             bool held, uint32_t *entries, MoeReadTab *out, char err[OSMOS_ERR])
 {
   uint32_t e_n = 0;
-  if (!moe_entries(rt, MM_MAX_TOKENS, sc->h_ent, sc->rkey, &e_n))
+  if (!moe_entries(rt, MM_MAX_TOKENS, sc->h_ent, &e_n))
     return osmos_fail(err, "moe stage: failed to plan read entries");
   if (!(held ? moe_experts_finish(mem, whole, h_tab, ml, E, rt, sc->h_ex, err)
              : moe_experts_in_memory(mem, whole, h_tab, ml, E, rt, nk, sc->h_ex, err)))

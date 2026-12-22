@@ -249,9 +249,71 @@ static void test_synthetic_tokenizer(void)
   n = tokenizer_encode(t, "\x80", 1, false, ids, 64); /* a lone continuation byte: invalid, U+FFFD's three bytes */
   assert(n == 3);
 
+  /* 0.35.2: tokenizer_piece must NUL-terminate all valid returns (normal, control special=true/false) */
+  memset(piece, 0x5A, sizeof piece);
+  const int pk0 = tokenizer_piece(t, 256, true, piece);
+  assert(pk0 == 2 && piece[2] == '\0' && memcmp(piece, "hi", 2) == 0);
+  memset(piece, 0x5A, sizeof piece);
+  const int pk1 = tokenizer_piece(t, 258, true, piece);
+  assert(pk1 == 10 && piece[10] == '\0' && memcmp(piece, "<|im_end|>", 10) == 0);
+  memset(piece, 0x5A, sizeof piece);
+  const int pk2 = tokenizer_piece(t, 258, false, piece);
+  assert(pk2 == 0 && piece[0] == '\0');
+  /* sizing pass with ids == NULL, cap == 0 */
+  assert(tokenizer_encode(t, "hi", 2, false, NULL, 0) == 1);
+
   tokenizer_destroy(t);
   free(w.b), free(kv.b);
   unlink(path), rmdir(dir);
+
+  /* 0.35.2: tokenizer_defuse chain > 4 & oscillating 1-byte pair fail-closed (never reverts shape == text) */
+  {
+    snprintf(dir, sizeof dir, "/tmp/osmos_df_XXXXXX");
+    assert(mkdtemp(dir));
+    const char *const specs[] = {"<", "=", "B0x", "C0x", "B1x"};
+    const uint64_t ns = sizeof specs / sizeof *specs;
+    const uint64_t nt = 256 + ns;
+    Buf dkv = {0};
+    str(&dkv, "tokenizer.ggml.model"), u32(&dkv, GGUF_STRING), str(&dkv, "gpt2");
+    str(&dkv, "tokenizer.ggml.pre"), u32(&dkv, GGUF_STRING), str(&dkv, "qwen4");
+    str(&dkv, "tokenizer.ggml.tokens"), u32(&dkv, GGUF_ARRAY), u32(&dkv, GGUF_STRING), u64(&dkv, nt);
+    for (int b = 0; b < 256; b++)
+    {
+      char s[4] = {0};
+      if (bcp[b] < 0x80)
+        s[0] = (char)bcp[b];
+      else
+        s[0] = (char)(0xC0 | (bcp[b] >> 6)), s[1] = (char)(0x80 | (bcp[b] & 0x3F));
+      str(&dkv, s);
+    }
+    for (size_t i = 0; i < ns; i++)
+      str(&dkv, specs[i]);
+    str(&dkv, "tokenizer.ggml.token_type"), u32(&dkv, GGUF_ARRAY), u32(&dkv, GGUF_INT32), u64(&dkv, nt);
+    for (int b = 0; b < 256; b++)
+      u32(&dkv, 1);
+    for (size_t i = 0; i < ns; i++)
+      u32(&dkv, 3);
+    str(&dkv, "tokenizer.ggml.merges"), u32(&dkv, GGUF_ARRAY), u32(&dkv, GGUF_STRING), u64(&dkv, 1);
+    str(&dkv, "h i");
+    Buf dw = model(NULL, 0, 32, 0, 0, &dkv, 5);
+    const char *dpath = write_file("syn_df.gguf", &dw);
+    Gguf *dg = gguf_header(dpath, err);
+    assert(dg);
+    Tokenizer *dt = tokenizer_create(dg, err);
+    assert(dt);
+    gguf_destroy(dg);
+    /* 1-byte oscillating pair "<" <-> "=": must stay flipped ('=' != '<') so encode_shaped refuses (-1) */
+    char osc[2] = "<";
+    assert(tokenizer_defuse(dt, osc, 1) >= 1 && osc[0] == '=');
+    assert(tokenizer_encode_shaped(dt, "<", osc, 1, ids, 64) == -1);
+    /* colliding cascade: byte 0 ('B'->'C') makes "C0x", byte 1 ('0'->'1') makes "B1x"; byte 2 ('x'->'y') is clean */
+    char ch[4] = "B0x";
+    assert(tokenizer_defuse(dt, ch, 3) >= 1 && !tokenizer_has_special(dt, ch, 3));
+    assert(tokenizer_encode_shaped(dt, "B0x", ch, 3, ids, 64) == 3 && specials_in(dt, ids, 3) == 0);
+    tokenizer_destroy(dt);
+    free(dw.b), free(dkv.b);
+    unlink(dpath), rmdir(dir);
+  }
   printf("  synthetic GGUF: normal-only BPE/whole isolation, surrogate/>10FFFF their bytes, NULL guards ok\n");
 }
 

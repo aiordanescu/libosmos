@@ -180,7 +180,7 @@ static bool scratch(Drafter *d)
       {&d->main_x, W * D * F},
       {&d->kvs, W * hd * F},
       {&d->ridx, P * 4},
-      {&d->sel, B * OPS_MAX_SELECT * 4},
+      {&d->sel, B * B * 4},
       {&d->n_sel, B * 4},
       {&d->pos_q, T * 4},
       {&d->pos_a, T * 4},
@@ -199,9 +199,9 @@ static bool scratch(Drafter *d)
       {&d->q_xrow, P * 4},
       {&d->q_wsel, P * F},
       {&d->q_x, T * D},
-      {&d->q_xd, T * (D / 32) * F},
+      {&d->q_xd, T * (D / QTYPE_Q8_0_VALUES) * F},
       {&d->q_h, P * FF},
-      {&d->q_hd, P * (FF / 32) * F},
+      {&d->q_hd, P * (FF / QTYPE_Q8_0_VALUES) * F},
   };
   if (!gpu_bufs_alloc(&d->bufs, d->bufs.ledger, want, sizeof want / sizeof *want) ||
       (need_hh && !fwd_alloc(&d->bufs, &d->hh, P * FF * F)) ||
@@ -214,13 +214,13 @@ static bool scratch(Drafter *d)
   for (uint32_t i = 0; i < DRAFTER_LANES; i++)
     if (hipEventCreateWithFlags(&d->tap_ev[i], hipEventDisableTiming) != hipSuccess)
       return false;
-  int32_t sel[DRAFTER_BLOCK * OPS_MAX_SELECT] = {0}, n_sel[DRAFTER_BLOCK], pair[DRAFTER_LANE_PAIRS];
+  int32_t sel[DRAFTER_BLOCK * DRAFTER_BLOCK] = {0}, n_sel[DRAFTER_BLOCK], pair[DRAFTER_LANE_PAIRS];
   float pre0[DRAFTER_ROWS * OPS_MAX_HC] = {0};
   for (uint32_t t = 0; t < B; t++)
   {
     n_sel[t] = (int32_t)B;
     for (uint32_t j = 0; j < B; j++)
-      sel[t * OPS_MAX_SELECT + j] = (int32_t)j;
+      sel[t * B + j] = (int32_t)j;
   }
   for (uint32_t t = 0; t < T; t++)
     pre0[t * hc] = 1.0f;

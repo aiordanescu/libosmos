@@ -26,6 +26,7 @@
 #include "osmos/gpu/npu_pack.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/step_common.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/lfm3/forward.h"
 #include "osmos/lsa.h"

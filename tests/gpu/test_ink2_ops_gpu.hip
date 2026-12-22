@@ -1236,6 +1236,9 @@ int main() {
                                        nullptr));
       CHECK(!ink2_mtp_markov_step_many(ds_a, dw1, dprev, 3, dw_sp, dinv, 3 * R - 1, dbias, lanes, R, ds_b, dlat1,
                                        nullptr));
+      // P0.3: unaligned w_sp (not 16-byte aligned for float4 loads) must be refused
+      CHECK(!ink2_mtp_markov_step_many(ds_a, dw1, dprev, 3, dw_sp + 1, dinv, inv_stride, dbias, lanes, R, ds_b, dlat1,
+                                       nullptr));
       for (void* p : {(void*) ds0, (void*) ds_a, (void*) ds_b, (void*) dinv, (void*) dvec, (void*) dp, (void*) dlat0,
                       (void*) dlat1, (void*) dprev})
         (void) hipFree(p);

@@ -13,14 +13,6 @@
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 
-#define DF_READ_PIECE (64ull << 20)
-
-typedef struct DfInkHostCtx
-{
-  Ink2Forward *f;
-  DfStdHost std;
-} DfInkHostCtx;
-
 static bool h_embed(void *c, const int32_t *tok, uint32_t n, float *h)
 {
   const Ink2Forward *f = c;
@@ -77,80 +69,44 @@ static bool df_mm_takes_cb(void *ctx, uint32_t type, uint32_t rows, uint32_t col
   return ink2_mm_takes(ctx, type, rows, cols); /* BF16 only where the dense weights are BF16 (f->bf16_mm) */
 }
 
-static bool df_make_host(void *ctx, bool use_mm, DfHost *out)
+static DfBatchCtx make_batch_ctx(Ink2Forward *f, DfStdBridge *br)
 {
-  DfInkHostCtx *hc = ctx;
-  Ink2Forward *f = hc->f;
-  hc->std = (DfStdHost){.df = f->df,
-                        .df_dev = f->df_dev,
-                        .stream = f->st,
-                        .x16 = f->x16,
-                        .x16_rows = f->x16_rows,
-                        .df_overflow = f->df_overflow,
-                        .df_pin_overflow = f->df_pin_overflow,
-                        .mm = use_mm,
-                        .bf16_mv = !f->bf16_mm,
-                        .all_mm = f->df_all_mm,
-                        .fam_ctx = f,
-                        .embed = h_embed,
-                        .head = h_head,
-                        .head_ready = h_head_ready};
-  df_std_host_init(&hc->std);
-  *out = hc->std.host;
-  return true;
-}
-
-static bool df_ovf_hit(void *ctx) { return ((const DfInkHostCtx *)ctx)->std.ovf_hit; }
-
-static bool df_settle_ovf(void *ctx, char err[OSMOS_ERR])
-{
-  return overflow_settle(&((DfInkHostCtx *)ctx)->f->df_ovf, err);
-}
-
-static bool df_reset_ovf(void *ctx, char err[OSMOS_ERR])
-{
-  return overflow_reset(&((DfInkHostCtx *)ctx)->f->df_ovf, err);
-}
-
-static void df_cleanup_err(void *ctx)
-{
-  Ink2Forward *f = ((DfInkHostCtx *)ctx)->f;
-  if (gpu_stream_drain((void *)f->st))
-    f->st_busy = false;
-  char rerr[OSMOS_ERR] = "";
-  overflow_reset(&f->df_ovf, rerr);
-}
-
-static uint64_t df_next_gen(void *ctx) { return ++((DfInkHostCtx *)ctx)->f->df_gen_next; }
-
-static DfBatchCtx make_batch_ctx(Ink2Forward *f, DfInkHostCtx *hc)
-{
-  hc->f = f;
   const uint64_t tail_b = f->scratch_bytes > f->df_scratch_end ? f->scratch_bytes - f->df_scratch_end : 0;
-  return (DfBatchCtx){.df = f->df,
-                      .d = &f->df_buf,
-                      .df_ring = f->df_ring,
-                      .max_ctx = f->max_ctx,
-                      .max_draft_cap = UINT32_MAX,
-                      .seed_mm_min = 0,
-                      .seed_mm_retry = false,
-                      .draft_mm_retry = false,
-                      .require_seeded = true,
-                      .f_steps = f->steps,
-                      .taps_base = f->df_taps,
-                      .stage_buf = tail_b ? (float *)((uint8_t *)f->scratch + f->df_scratch_end) : NULL,
-                      .stage_floats = tail_b / sizeof(float),
-                      .stream = f->st,
+  *br = (DfStdBridge){.proto = {.df = f->df,
+                                .df_dev = f->df_dev,
+                                .stream = f->st,
+                                .x16 = f->x16,
+                                .x16_rows = f->x16_rows,
+                                .df_overflow = f->df_overflow,
+                                .df_pin_overflow = f->df_pin_overflow,
+                                .bf16_mv = !f->bf16_mm,
+                                .all_mm = f->df_all_mm,
+                                .fam_ctx = f,
+                                .embed = h_embed,
+                                .head = h_head,
+                                .head_ready = h_head_ready},
+                      .df_ovf = &f->df_ovf,
                       .st_busy = &f->st_busy,
-                      .df_pin_overflow = f->df_pin_overflow,
-                      .ovf = &f->df_ovf_tr,
-                      .host_ctx = hc,
-                      .make_host = df_make_host,
-                      .ovf_hit = df_ovf_hit,
-                      .settle_ovf = df_settle_ovf,
-                      .reset_ovf = df_reset_ovf,
-                      .cleanup_err = df_cleanup_err,
-                      .next_gen = df_next_gen};
+                      .df_gen = &f->df_gen_next};
+  DfBatchCtx b = {.df = f->df,
+                  .d = &f->df_buf,
+                  .df_ring = f->df_ring,
+                  .max_ctx = f->max_ctx,
+                  .max_draft_cap = UINT32_MAX,
+                  .seed_mm_min = 0,
+                  .seed_mm_retry = false,
+                  .draft_mm_retry = false,
+                  .require_seeded = true,
+                  .f_steps = f->steps,
+                  .taps_base = f->df_taps,
+                  .stage_buf = tail_b ? (float *)((uint8_t *)f->scratch + f->df_scratch_end) : NULL,
+                  .stage_floats = tail_b / sizeof(float),
+                  .stream = f->st,
+                  .st_busy = &f->st_busy,
+                  .df_pin_overflow = f->df_pin_overflow,
+                  .ovf = &f->df_ovf_tr};
+  df_std_batch_bind(&b, br);
+  return b;
 }
 
 static DfSeqView make_seq_view(const Ink2Forward *f, Ink2Seq *s)
@@ -178,20 +134,15 @@ bool ink2_df_make(Ink2Forward *f, char *err)
     return osmos_fail(err, "dflash2: selector codebooks must be Q8_0");
   if (!df_validate_taps(dg, g->n_slots, true, NULL, 0, err))
     return false;
-  if (!gpu_upload_table(f->ledger, df->model, DF_READ_PIECE, NULL, NULL, &f->df_dev, err))
+  if (!gpu_upload_table(f->ledger, df->model, GPU_READ_PIECE, NULL, NULL, &f->df_dev, err))
     return false;
   f->df_all_mm = df_all_mm_ok(df, NULL, df_mm_takes_cb, f);
 
   Q4xDflashGeometry gw = *dg;
   gw.block = dg->block * INK2_DRAFT_LANES;
-  const uint64_t T = (uint64_t)dg->n_taps * (uint64_t)dg->n_embd;
-  if (!ink2_dalloc(f, (void **)&f->df_taps, (uint64_t)f->max_tokens * T * sizeof(float)) ||
-      !gpu_bufs_mapped_ptr(&f->bufs, f->ledger, &f->df_pin_overflow, &f->df_overflow, 4) ||
-      !df_buffers_on(&f->df_buf, f->ledger, &gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch, f->scratch_bytes))
-    return gpu_fail_alloc(f->ledger, err, "dflash2: GPU memory refused (buffers)");
-  *f->df_pin_overflow = 0;
-  f->df_ovf = (OverflowFlag){f->df_overflow, 4, false, NULL};
-  return overflow_reset(&f->df_ovf, err);
+  return df_common_bufs_init(&f->bufs, f->ledger, &gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch,
+                             f->scratch_bytes, &f->df_taps, &f->df_pin_overflow, &f->df_overflow, &f->df_ovf,
+                             &f->df_buf, err);
 }
 
 void ink2_df_free(Ink2Forward *f)
@@ -253,8 +204,8 @@ bool ink2_df_seed_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *from, co
   }
   if (!active)
     return true;
-  DfInkHostCtx hc = {0};
-  const DfBatchCtx b = make_batch_ctx(f, &hc);
+  DfStdBridge br = {0};
+  const DfBatchCtx b = make_batch_ctx(f, &br);
   return df_seed_all_exec(&b, views, af, at_to, active, err);
 }
 
@@ -274,7 +225,7 @@ bool ink2_df_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uint
       return osmos_fail(err, "a sequence of another forward");
     views[i] = make_seq_view(f, s[i]);
   }
-  DfInkHostCtx hc = {0};
-  const DfBatchCtx b = make_batch_ctx(f, &hc);
+  DfStdBridge br = {0};
+  const DfBatchCtx b = make_batch_ctx(f, &br);
   return df_draft_all_exec(&b, views, y, lanes, max, conf_min, cum_min, drafts, conf, stride, counts, err);
 }

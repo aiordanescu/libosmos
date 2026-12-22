@@ -78,16 +78,20 @@ static void refusals(void)
   refused("a misshapen tensor", &m, SIDECAR, "cross_pass_mixers.5.k_proj: [2, 16, 32], not [2, 16, 64]");
   refused("an unknown key", &l, "{" KEYS ",\"mixer_layers\":[3,5],\"zero_gates\":true}", "zero_gates: not a key");
   refused("another version", &l, "{\"version\":\"loop4-hc-v2\"}", "version: loop4-hc-v3.0-zero-lora");
-  refused("a LoRA rank", &l, "{" KEYS ",\"mixer_layers\":[3,5],\"lora_rank\":16}", "lora_rank: an integer 0 .. 0");
-  refused("query_dim 32", &l, "{" KEYS ",\"mixer_layers\":[3,5],\"query_dim\":32}", "query_dim: an integer 64 .. 64");
-  refused("rms_eps 1e-5", &l, "{" KEYS ",\"mixer_layers\":[3,5],\"rms_eps\":1e-05}", "rms_eps 1e-05");
-  refused("another hidden size", &l, "{" KEYS ",\"mixer_layers\":[3,5],\"hidden_size\":32}", "hidden_size: an integer 16 .. 16");
-  refused("other experts", &l, "{" KEYS ",\"mixer_layers\":[3,5],\"num_experts\":256}", "num_experts: an integer 8 .. 8");
+  refused("a LoRA rank", &l, ta_replace(SIDECAR, "\"lora_rank\":0", "\"lora_rank\":16"), "lora_rank: an integer 0 .. 0");
+  refused("query_dim 32", &l, ta_replace(SIDECAR, "\"query_dim\":64", "\"query_dim\":32"), "query_dim: an integer 64 .. 64");
+  refused("rms_eps 1e-5", &l, ta_replace(SIDECAR, "\"rms_eps\":1e-06", "\"rms_eps\":1e-05"), "rms_eps 1e-05");
+  refused("another hidden size", &l, ta_replace(SIDECAR, "\"hidden_size\":16", "\"hidden_size\":32"),
+          "hidden_size: an integer 16 .. 16");
+  refused("other experts", &l, ta_replace(SIDECAR, "\"num_experts\":8", "\"num_experts\":256"),
+          "num_experts: an integer 8 .. 8");
   refused("a mixer past the core", &l, "{" KEYS ",\"mixer_layers\":[3,7]}", "mixer_layers: core layers ascending");
   refused("mixers not ascending", &l, "{" KEYS ",\"mixer_layers\":[5,3]}", "mixer_layers: core layers ascending");
-  refused("no per-pass conditioning", &l, "{" KEYS ",\"mixer_layers\":[3,5],\"per_pass_conditioning\":false}",
+  refused("no per-pass conditioning", &l,
+          ta_replace(SIDECAR, "\"per_pass_conditioning\":true", "\"per_pass_conditioning\":false"),
           "per_pass_conditioning false");
   refused("a listed mixer's tensors absent", &l, "{" KEYS ",\"mixer_layers\":[3,4,5]}", "cross_pass_mixers.4.q_proj: missing");
+  refused("duplicate JSON key", &l, "{" KEYS ",\"mixer_layers\":[3,5],\"lora_rank\":0}", "duplicate");
 }
 
 static void accepted_and_folds(void)

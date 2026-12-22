@@ -75,11 +75,8 @@ static int match_opt(int argc, char **argv, int *i, const char *flag, const char
 
 static void scrub_str(char *p)
 {
-  if (!p)
-    return;
-  volatile char *vp = p;
-  while (*vp)
-    *vp++ = '\0';
+  if (p)
+    api_scrub(p, strlen(p));
 }
 
 bool cli_parse(int argc, char **argv, ApiCli *out)
@@ -199,7 +196,7 @@ int cli_tokenize(const char *model)
     return free(in.p), tokenizer_destroy(t), cli_die(in.oom ? "out of memory reading stdin" : "error reading stdin");
   int32_t *ids = malloc((in.n + 1) * sizeof *ids);
   const int64_t n = ids ? tokenizer_encode(t, in.p ? in.p : "", in.n, true, ids, in.n + 1) : -1;
-  if (n < 0)
+  if (n < 0 || (size_t)n > in.n + 1)
     return free(ids), free(in.p), tokenizer_destroy(t),
            cli_die(ids ? "tokenizer_encode failed" : "out of memory");
   for (int64_t i = 0; i < n; i++)

@@ -18,7 +18,7 @@ static bool rms_w4(Ink2Forward *f, const float *x, const float *w, uint32_t n, u
                    const W4a4Act *act)
 {
   const float eps = f->w->geo.rms_eps;
-  if (C <= 7168)
+  if (C <= OPS_RMS_ADD_MAX_DIM)
     return w4a4_rms_quant(x, C, w, eps, n, C, y, C, act, f->st);
   float *dst = y ? y : fallback;
   return ops_rms(x, C, C, w, eps, n, dst, C, f->st) && w4a4_quant_x(dst, C, n, C, act, f->st);

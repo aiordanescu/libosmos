@@ -7,21 +7,23 @@
 
 #include "osmos/gpu/npu_pack.h"
 
+static inline bool npu_chunk_take(uint32_t valid, uint32_t tail_cap, uint32_t *tails)
+{
+  if (valid >= NPU_TOKENS)
+    return true;
+  if (*tails >= tail_cap)
+    return false;
+  (*tails)++;
+  return true;
+}
+
 /* count how many parts from `off` fit into one NPU launch chunk bounded by max_n and tail_cap */
 static inline uint32_t npu_chunk_from_valid(const uint32_t *valid, uint32_t off, uint32_t parts, uint32_t max_n,
                                             uint32_t tail_cap)
 {
   uint32_t n = 0, tails = 0;
-  while (off + n < parts && n < max_n)
-  {
-    if (valid[off + n] < NPU_TOKENS)
-    {
-      if (tails >= tail_cap)
-        break;
-      tails++;
-    }
+  while (off + n < parts && n < max_n && npu_chunk_take(valid[off + n], tail_cap, &tails))
     n++;
-  }
   return n;
 }
 
@@ -29,16 +31,8 @@ static inline uint32_t npu_chunk_from_parts(const NpuPart *sel, uint32_t off, ui
                                             uint32_t tail_cap)
 {
   uint32_t n = 0, tails = 0;
-  while (off + n < parts && n < max_n)
-  {
-    if (sel[off + n].valid < NPU_TOKENS)
-    {
-      if (tails >= tail_cap)
-        break;
-      tails++;
-    }
+  while (off + n < parts && n < max_n && npu_chunk_take(sel[off + n].valid, tail_cap, &tails))
     n++;
-  }
   return n;
 }
 

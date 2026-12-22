@@ -49,6 +49,8 @@ static int64_t *list(const Gguf *g, const char *arch, const char *key, size_t n,
   if (!kv || kv->type != GGUF_ARRAY || kv->n != n)
     return fail(err, minus_first ? "ple.head_offsets: missing or not a column a layer"
                                  : "a hash list (ple.*): missing or not its length"), NULL;
+  if (n > SIZE_MAX / sizeof(int64_t))
+    return fail(err, "out of memory"), NULL;
   int64_t *v = malloc(n ? n * sizeof *v : 1);
   if (!v)
     return fail(err, "out of memory"), NULL;
@@ -61,8 +63,8 @@ static int64_t *list(const Gguf *g, const char *arch, const char *key, size_t n,
   for (size_t i = n; minus_first && i-- > 0;)
   {
     const int64_t base = v[i - i % per];
-    if (v[i] < base)
-      return free(v), fail(err, "ple.head_offsets: an offset before its layer's first"), NULL;
+    if (base < 0 || v[i] < base)
+      return free(v), fail(err, "ple.head_offsets: negative offset or before its layer's first"), NULL;
     v[i] = (int64_t)((uint64_t)v[i] - (uint64_t)base);
   }
   return v;
@@ -78,7 +80,7 @@ static bool from_meta(Engram *e, const EngramShape *s, char *err)
   if (!map || map->type != GGUF_ARRAY || map->n != s->n_vocab)
     return fail(err, "engram.token_map: missing, or not an entry a token");
   e->vocab = map->n;
-  if (!(e->map = malloc(e->vocab * sizeof *e->map)))
+  if (e->vocab > SIZE_MAX / sizeof *e->map || !(e->map = malloc(e->vocab * sizeof *e->map)))
     return fail(err, "out of memory");
   for (uint64_t i = 0; i < e->vocab; i++)
   {
@@ -102,12 +104,15 @@ static bool check(const Engram *e, const uint64_t *rows, char *err)
   for (int i = 0; i < e->n_layers; i++)
   {
     for (int s = 0; s < e->ngram; s++)
-      if (e->mult[i * e->ngram + s] <= 0 || !(e->mult[i * e->ngram + s] & 1) ||
-          e->mult[i * e->ngram + s] > INT64_MAX / e->compressed)
+    {
+      const int64_t mv = e->mult[(size_t)i * (size_t)e->ngram + (size_t)s];
+      if (mv <= 0 || !(mv & 1) || mv > INT64_MAX / e->compressed)
         return fail(err, "a multiplier not odd, positive and small enough that no product overflows");
+    }
     for (int c = 0; c < e->cols; c++)
     {
-      const int64_t p = e->primes[i * e->cols + c], o = e->off[i * e->cols + c];
+      const size_t idx = (size_t)i * (size_t)e->cols + (size_t)c;
+      const int64_t p = e->primes[idx], o = e->off[idx];
       if (p <= 0 || o < 0 || (uint64_t)o > rows[i] || (uint64_t)p > rows[i] - (uint64_t)o)
         return fail(err, "a column's rows past its table");
     }
@@ -150,13 +155,16 @@ Engram *engram_create_shape(const EngramShape *s, char err[OSMOS_ERR])
     return fail(err, "an n-gram longer than this build hashes"), NULL;
   if (s->heads > INT_MAX / (s->ngram - 1))
     return fail(err, "engram columns overflow"), NULL;
+  const int cols = (s->ngram - 1) * s->heads;
+  if (s->n_layers > INT_MAX / cols || s->n_layers > INT_MAX / s->ngram)
+    return fail(err, "engram columns overflow"), NULL;
   Engram *e = calloc(1, sizeof *e);
   if (!e)
     return fail(err, "out of memory"), NULL;
   e->n_layers = s->n_layers;
   e->ngram = s->ngram;
   e->heads = s->heads;
-  e->cols = (s->ngram - 1) * s->heads;
+  e->cols = cols;
   e->compressed = s->compressed;
   const bool ok = from_meta(e, s, err);
   return finish(e, ok, ok ? s->covered : 0, s->pad, s->rows, err);
@@ -183,6 +191,10 @@ Engram *engram_create(const Weights *w, const int *fds, char err[OSMOS_ERR])
     return fail(err, "no Engram layers or hash tensors"), NULL;
   if (g->engram_max_ngram < 2 || g->engram_max_ngram > ENGRAM_MAX_NGRAM)
     return fail(err, "an n-gram longer than this build hashes"), NULL;
+  if (g->engram_heads <= 0 || g->engram_heads > INT_MAX / (g->engram_max_ngram - 1) ||
+      g->engram_cols != (g->engram_max_ngram - 1) * g->engram_heads || n > INT_MAX / g->engram_cols ||
+      n > INT_MAX / g->engram_max_ngram)
+    return fail(err, "engram columns overflow"), NULL;
   Engram *e = calloc(1, sizeof *e);
   if (!e)
     return fail(err, "out of memory"), NULL;
@@ -222,15 +234,16 @@ bool engram_rows(const Engram *e, const int32_t *last, int n_last, int64_t *rows
   }
   for (int l = 0; l < e->n_layers; l++)
   {
-    const int64_t *m = e->mult + l * e->ngram;
+    const int64_t *m = e->mult + (size_t)l * (size_t)e->ngram;
     int64_t fold = tok[0] * m[0];
     for (int i = 1; i < e->ngram; i++)
     {
       fold ^= tok[i] * m[i];
       for (int h = 0; h < e->heads; h++)
       {
-        const int c = (i - 1) * e->heads + h;
-        rows[l * e->cols + c] = fold % e->primes[l * e->cols + c] + e->off[l * e->cols + c];
+        const size_t c = (size_t)(i - 1) * (size_t)e->heads + (size_t)h;
+        const size_t idx = (size_t)l * (size_t)e->cols + c;
+        rows[idx] = fold % e->primes[idx] + e->off[idx];
       }
     }
   }

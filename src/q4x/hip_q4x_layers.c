@@ -194,6 +194,41 @@ bool q4x_overflow_ok(Q4xForward *f, char *err)
   return osmos_fail(err, "an activation past f16's range (mm's): the step refused, its results not to be read");
 }
 
+bool q4x_overflow_settle_all(Q4xForward *f, char *err)
+{
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; d < ns; d++)
+  {
+    Q4xForward *st = f->stages[d] ? f->stages[d] : f;
+    if (ns > 1u && hipSetDevice(st->device_id) != hipSuccess)
+      return (void)hipSetDevice(f->device_id), osmos_fail(err, "q4x: hipSetDevice(%d) failed", st->device_id);
+    if (!overflow_settle(&st->ovf, err))
+    {
+      if (ns > 1u)
+        (void)hipSetDevice(f->device_id);
+      return false;
+    }
+  }
+  if (ns > 1u)
+    (void)hipSetDevice(f->device_id);
+  return true;
+}
+
+void q4x_overflow_reset_all(Q4xForward *f)
+{
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  for (uint32_t d = 0; d < ns; d++)
+  {
+    Q4xForward *st = f->stages[d] ? f->stages[d] : f;
+    if (ns > 1u)
+      (void)hipSetDevice(st->device_id);
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(&st->ovf, rerr);
+  }
+  if (ns > 1u)
+    (void)hipSetDevice(f->device_id);
+}
+
 const float *q4x_fv(const Q4xForward *f, const GgufTensor *t) { return (const float *)q4x_dev(f, t); }
 
 bool q4x_inj_wait(Q4xForward *f)

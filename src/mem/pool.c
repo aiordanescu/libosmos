@@ -256,6 +256,18 @@ uint64_t pool_unit_bytes(const PoolUnit *u, uint64_t read_align)
   return b;
 }
 
+int pool_unit_disk_cmp(const void *a, const void *b, void *ctx)
+{
+  const PoolUnit *units = ctx;
+  const uint32_t ua = *(const uint32_t *)a, ub = *(const uint32_t *)b;
+  const PoolRange *ra = &units[ua].part[0], *rb = &units[ub].part[0];
+  if (ra->fd != rb->fd)
+    return (ra->fd > rb->fd) - (ra->fd < rb->fd);
+  if (ra->offset != rb->offset)
+    return (ra->offset > rb->offset) - (ra->offset < rb->offset);
+  return (ua > ub) - (ua < ub);
+}
+
 #include "fd_size.h"
 
 static bool check_unit(Slot *s, size_t i, uint64_t align, FdSize *cache, size_t *n_cache, size_t cap, char *err)
@@ -276,7 +288,7 @@ static bool check_unit(Slot *s, size_t i, uint64_t align, FdSize *cache, size_t 
     }
     uint64_t head, mem;
     const uint64_t a = align > POOL_ALIGN ? align : POOL_ALIGN;
-    if (r->bytes > UINT64_MAX - a - align)
+    if (align > UINT64_MAX / 4u || r->bytes > UINT64_MAX - a - 2u * align)
     {
       osmos_fail(err, "unit %zu part %d: size overflow", i, k);
       return false;
@@ -303,8 +315,9 @@ Pool *pool_create(const PoolUnit *units, size_t n_units, uint64_t budget, Slots 
   osmos_clear(err);
   if ((n_units && (!units || !fetcher.fetch)) || !slots.alloc || !slots.free)
     return osmos_fail(err, "pool: missing units, allocator or fetcher"), NULL;
-  if (read_align & (read_align - 1))
-    return osmos_fail(err, "a read alignment of %llu: not a power of two", (unsigned long long)read_align), NULL;
+  if ((read_align & (read_align - 1)) || read_align > UINT64_MAX / 4u)
+    return osmos_fail(err, "a read alignment of %llu: not a supported power of two", (unsigned long long)read_align),
+           NULL;
   Pool *p = calloc(1, sizeof *p);
   const size_t cap = n_units ? n_units : 1;
   if (!p || !(p->s = calloc(cap, sizeof *p->s)) || !(p->pinned = malloc(cap * sizeof *p->pinned)) ||

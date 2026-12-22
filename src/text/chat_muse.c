@@ -95,32 +95,101 @@ static const char *effort_strength(const char *effort)
   return NULL;
 }
 
-static const Json *resolve_tool_name(const Json *msg, const Json *branch)
+typedef struct MuseCallRef
 {
-  const Json *nm = json_get(msg, "name");
-  if (nm && nm->type == JSON_STRING && nm->len)
-    return nm;
-  const Json *tcid = json_get(msg, "tool_call_id");
-  if (!tcid || tcid->type != JSON_STRING || !tcid->len)
-    return NULL;
-  const Json *found = tcid;
+  const Json *bid, *fnm, *bfnm;
+  size_t ord;
+} MuseCallRef;
+
+typedef struct MuseCallIndex
+{
+  MuseCallRef *v;
+  size_t n;
+  bool built;
+} MuseCallIndex;
+
+static int cmp_jstr(const Json *a, const Json *b)
+{
+  const size_t n = a->len < b->len ? a->len : b->len;
+  const int c = n ? memcmp(a->s, b->s, n) : 0;
+  return c ? c : (a->len > b->len) - (a->len < b->len);
+}
+
+static int cmp_mcall(const void *pa, const void *pb)
+{
+  const MuseCallRef *a = pa, *b = pb;
+  const int c = cmp_jstr(a->bid, b->bid);
+  return c ? c : (a->ord > b->ord) - (a->ord < b->ord);
+}
+
+static bool build_call_index(const Json *messages, const Json *branch, MuseCallIndex *idx, char err[OSMOS_ERR])
+{
+  if (idx->built)
+    return true;
+  size_t total = 0;
   for (size_t i = 0; i < branch->n; i++)
   {
-    const Json *tcs = json_get(branch->item[i], "tool_calls");
-    if (!tcs || tcs->type != JSON_ARRAY)
+    const Json *btcs = json_get(branch->item[i], "tool_calls");
+    if (btcs && btcs->type == JSON_ARRAY)
+      total += btcs->n;
+  }
+  idx->built = true;
+  if (!total)
+    return true;
+  idx->v = malloc(total * sizeof *idx->v);
+  if (!idx->v)
+    return osmos_fail(err, "out of memory");
+  size_t ord = 0;
+  for (size_t i = 0; i < branch->n; i++)
+  {
+    const Json *tcs = json_get(messages->item[i], "tool_calls"), *btcs = json_get(branch->item[i], "tool_calls");
+    if (!btcs || btcs->type != JSON_ARRAY)
       continue;
-    for (size_t j = 0; j < tcs->n; j++)
+    const bool aligned = tcs && tcs->type == JSON_ARRAY && tcs->n == btcs->n;
+    for (size_t j = 0; j < btcs->n; j++)
     {
-      const Json *tc = tcs->item[j];
-      const Json *id = json_get(tc, "id");
-      const Json *fn = json_get(tc, "function");
+      const Json *btc = btcs->item[j], *tc = aligned ? tcs->item[j] : btc;
+      const Json *bid = json_get(btc, "id");
+      const Json *bfn = json_get(btc, "function"), *fn = json_get(tc, "function");
+      const Json *bfnm = bfn && bfn->type == JSON_OBJECT ? json_get(bfn, "name") : NULL;
       const Json *fnm = fn && fn->type == JSON_OBJECT ? json_get(fn, "name") : NULL;
-      if (id && id->type == JSON_STRING && id->len == tcid->len && !memcmp(id->s, tcid->s, tcid->len) && fnm &&
-          fnm->type == JSON_STRING && fnm->len)
-        found = fnm;
+      if (bid && bid->type == JSON_STRING && bid->len && bfnm && bfnm->type == JSON_STRING && bfnm->len)
+        idx->v[idx->n++] = (MuseCallRef){bid, (fnm && fnm->type == JSON_STRING && fnm->len) ? fnm : bfnm, bfnm, ord++};
     }
   }
-  return found;
+  if (idx->n > 1)
+    qsort(idx->v, idx->n, sizeof *idx->v, cmp_mcall);
+  return true;
+}
+
+/* resolve a tool message's (defused name, branch guide) via O(C log C) index; last matching tool_call_id wins */
+static bool resolve_tool_name(const Json *msg, const Json *bmsg, const Json *messages, const Json *branch,
+                              MuseCallIndex *idx, const Json **tn_out, const Json **btn_out, char err[OSMOS_ERR])
+{
+  *tn_out = *btn_out = NULL;
+  const Json *bnm = json_get(bmsg, "name"), *nm = json_get(msg, "name");
+  if (bnm && bnm->type == JSON_STRING && bnm->len)
+    return *btn_out = bnm, *tn_out = (nm && nm->type == JSON_STRING && nm->len) ? nm : bnm, true;
+  const Json *btcid = json_get(bmsg, "tool_call_id"), *tcid = json_get(msg, "tool_call_id");
+  if (!btcid || btcid->type != JSON_STRING || !btcid->len)
+    return osmos_fail(err, "tool message has no name and no matching tool_call_id");
+  if (!build_call_index(messages, branch, idx, err))
+    return false;
+  /* upper_bound on btcid so v[hi - 1] is the last matching call in conversation order */
+  size_t lo = 0, hi = idx->n;
+  while (lo < hi)
+  {
+    const size_t mid = lo + (hi - lo) / 2;
+    if (cmp_jstr(idx->v[mid].bid, btcid) <= 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  if (hi > 0 && cmp_jstr(idx->v[hi - 1].bid, btcid) == 0)
+    return *tn_out = idx->v[hi - 1].fnm, *btn_out = idx->v[hi - 1].bfnm, true;
+  *btn_out = btcid;
+  *tn_out = (tcid && tcid->type == JSON_STRING && tcid->len) ? tcid : btcid;
+  return true;
 }
 
 static const Json *rf_schema_of(const Json *rf)
@@ -141,7 +210,7 @@ static bool emit_assistant(JsonBuf *out, const Json *m, const Json *bm, const ch
     r = json_get(m, "reasoning"), br = json_get(bm, "reasoning");
   if (r && r->type != JSON_NULL && r->type != JSON_STRING)
     return osmos_fail(err, "reasoning must be a string");
-  const bool has_r = br && br->type == JSON_STRING && br->len > 0;
+  const bool has_r = r && r->type == JSON_STRING && br && br->type == JSON_STRING && br->len > 0;
   if (has_r)
   {
     json_puts(out, MUSECHAT_START "assistant to=self" MUSECHAT_MSG);
@@ -184,13 +253,16 @@ static bool emit_assistant(JsonBuf *out, const Json *m, const Json *bm, const ch
   }
   if (body.n || !has_r)
   {
-    const Json *rv = json_get(bm, "recipient");
-    const char *rec = (rv && rv->type == JSON_STRING && rv->len) ? rv->s : "user";
-    const size_t rec_n = (rv && rv->type == JSON_STRING && rv->len) ? rv->len : 4;
+    const Json *rv = json_get(m, "recipient"), *brv = json_get(bm, "recipient");
+    const bool has_rec = brv && brv->type == JSON_STRING && brv->len;
+    const char *brec = has_rec ? brv->s : "user";
+    const size_t brec_n = has_rec ? brv->len : 4;
+    const char *rec = (has_rec && rv && rv->type == JSON_STRING && rv->len) ? rv->s : brec;
+    const size_t rec_n = (has_rec && rv && rv->type == JSON_STRING && rv->len) ? rv->len : brec_n;
     bool end_turn = false;
-    if (rec_n == 4 && !memcmp(rec, "user", 4))
+    if (brec_n == 4 && !memcmp(brec, "user", 4))
       end_turn = true;
-    else if ((rec_n == 4 && !memcmp(rec, "self", 4)) || (rec_n == 10 && !memcmp(rec, "commentary", 10)))
+    else if ((brec_n == 4 && !memcmp(brec, "self", 4)) || (brec_n == 10 && !memcmp(brec, "commentary", 10)))
       end_turn = false;
     else
     {
@@ -198,7 +270,7 @@ static bool emit_assistant(JsonBuf *out, const Json *m, const Json *bm, const ch
       end_turn = et && et->type == JSON_TRUE;
     }
     json_puts(out, MUSECHAT_START "assistant to=");
-    muse_esc_header(out, rec, rec_n);
+    muse_esc_header_g(out, rec, rec_n, has_rec ? muse_guide(rv, brv) : NULL, rec_n);
     json_puts(out, MUSECHAT_MSG);
     if (body.n)
       json_put(out, body.p, body.n);
@@ -209,28 +281,21 @@ static bool emit_assistant(JsonBuf *out, const Json *m, const Json *bm, const ch
 }
 
 bool musechat_render_with(const Json *messages, const Json *branch, const Json *tools, const Json *btools,
-                          const Json *response_format, const char *effort, JsonBuf *out, char err[OSMOS_ERR])
+                          const Json *response_format, const Json *bresponse_format, const char *effort, JsonBuf *out,
+                          char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if (!out)
-    return osmos_fail(err, "no output buffer");
-  if (!messages || messages->type != JSON_ARRAY || !messages->n)
-    return osmos_fail(err, "Conversation must have at least one message");
+  if (!chat_validate_render(messages, branch, tools, false, "Conversation must have at least one message", out, err))
+    return false;
   if (!branch)
     branch = messages;
-  if (branch->type != JSON_ARRAY || branch->n != messages->n)
-    return osmos_fail(err, "branch messages mismatch");
   const char *strength = effort_strength(effort);
   if (!strength)
     return osmos_fail(err, "Unsupported reasoning_effort: %.32s. Expected one of: low, medium, high, xhigh.", effort);
-  if (tools && tools->type != JSON_NULL && tools->type != JSON_ARRAY)
-    return osmos_fail(err, "tools must be an array");
 
   size_t start = 0;
   JsonBuf inst = {0};
   const Json *m0 = messages->item[0], *b0 = branch->item[0];
-  if (!b0 || b0->type != JSON_OBJECT)
-    return osmos_fail(err, "each message must be an object");
   const Json *r0 = json_get(b0, "role");
   if (is_jstr(r0, "system") || is_jstr(r0, "developer"))
   {
@@ -258,13 +323,10 @@ bool musechat_render_with(const Json *messages, const Json *branch, const Json *
   const Json *sc = rf_schema_of(response_format);
   if (sc)
   {
+    const Json *bsc = rf_schema_of(bresponse_format ? bresponse_format : response_format);
     json_puts(out, "\n\nIn your final response to the user's latest message the output must adhere to the following "
                    "json schema: ");
-    JsonBuf sb = {0};
-    json_dump(&sb, sc);
-    muse_esc(out, sb.p, sb.n);
-    out->oom |= sb.oom;
-    free(sb.p);
+    muse_esc_dump_g(out, sc, bsc);
   }
   if (!has_ci_needle(inst.p, inst.n, "reasoning strength:"))
     json_puts(out, "\n\nReasoning strength: "), json_puts(out, strength), json_puts(out, ".");
@@ -274,23 +336,20 @@ bool musechat_render_with(const Json *messages, const Json *branch, const Json *
     return false;
   json_puts(out, MUSECHAT_EOT);
 
-  for (size_t i = start; i < messages->n; i++)
+  MuseCallIndex idx = {0};
+  bool ok = true;
+  for (size_t i = start; ok && i < messages->n; i++)
   {
     const Json *m = messages->item[i], *bm = branch->item[i];
-    if (!m || m->type != JSON_OBJECT || !bm || bm->type != JSON_OBJECT)
-      return osmos_fail(err, "each message must be an object");
     const Json *role = json_get(bm, "role");
-    const Json *nrole = (i + 1 < messages->n && branch->item[i + 1]->type == JSON_OBJECT)
-                            ? json_get(branch->item[i + 1], "role")
-                            : NULL;
+    const Json *nrole = i + 1 < messages->n ? json_get(branch->item[i + 1], "role") : NULL;
     const bool same_next = nrole && role && role->type == JSON_STRING && nrole->type == JSON_STRING &&
                            role->len == nrole->len && !memcmp(role->s, nrole->s, role->len);
     const char *end_tok = same_next ? MUSECHAT_EOM : MUSECHAT_EOT;
     if (is_jstr(role, "system") || is_jstr(role, "developer"))
     {
       json_puts(out, MUSECHAT_START), json_put(out, role->s, role->len), json_puts(out, MUSECHAT_MSG);
-      if (!render_content(out, json_get(m, "content"), json_get(bm, "content"), err))
-        return false;
+      ok = render_content(out, json_get(m, "content"), json_get(bm, "content"), err);
       json_puts(out, MUSECHAT_EOT);
     }
     else if (is_jstr(role, "user"))
@@ -300,38 +359,39 @@ bool musechat_render_with(const Json *messages, const Json *branch, const Json *
       if (rt && rt->type == JSON_TRUE && ts && ts->type == JSON_STRING && ts->len)
         json_puts(out, "["), muse_esc_header_g(out, ts->s, ts->len, muse_guide(ts, json_get(bm, "timestamp")), ts->len),
             json_puts(out, "] ");
-      if (!render_content(out, json_get(m, "content"), json_get(bm, "content"), err))
-        return false;
+      ok = render_content(out, json_get(m, "content"), json_get(bm, "content"), err);
       json_puts(out, MUSECHAT_EOT);
     }
     else if (is_jstr(role, "tool"))
     {
-      const Json *tn = resolve_tool_name(bm, branch);
-      if (!tn)
-        return osmos_fail(err, "tool message has no name and no matching tool_call_id");
+      const Json *tn = NULL, *btn = NULL;
+      if (!resolve_tool_name(m, bm, messages, branch, &idx, &tn, &btn, err))
+      {
+        ok = false;
+        break;
+      }
+      const char *gt = muse_guide(tn, btn);
       json_puts(out, MUSECHAT_START "tool ");
-      muse_esc_header(out, tn->s, tn->len);
+      muse_esc_header_g(out, tn->s, tn->len, gt, tn->len);
       json_puts(out, MUSECHAT_MSG "<tool_output name=\"");
-      muse_esc_attr(out, tn->s, tn->len);
+      muse_esc_attr_g(out, tn->s, tn->len, gt, tn->len);
       json_puts(out, "\">\n");
-      if (!render_content(out, json_get(m, "content"), json_get(bm, "content"), err))
-        return false;
+      ok = render_content(out, json_get(m, "content"), json_get(bm, "content"), err);
       json_puts(out, "\n</tool_output>" MUSECHAT_EOT);
     }
     else if (is_jstr(role, "assistant"))
-    {
-      if (!emit_assistant(out, m, bm, end_tok, err))
-        return false;
-    }
+      ok = emit_assistant(out, m, bm, end_tok, err);
     else
-      return osmos_fail(err, "unsupported message role (expected system, developer, user, assistant, or tool)");
+      ok = osmos_fail(err, "unsupported message role (expected system, developer, user, assistant, or tool)");
   }
-  json_puts(out, MUSECHAT_START "assistant");
-  return !out->oom || osmos_fail(err, "out of memory");
+  free(idx.v);
+  if (ok)
+    json_puts(out, MUSECHAT_START "assistant");
+  return ok && (!out->oom || osmos_fail(err, "out of memory"));
 }
 
 bool musechat_render(const Json *messages, const Json *tools, const Json *response_format, const char *effort,
                      JsonBuf *out, char err[OSMOS_ERR])
 {
-  return musechat_render_with(messages, messages, tools, tools, response_format, effort, out, err);
+  return musechat_render_with(messages, messages, tools, tools, response_format, response_format, effort, out, err);
 }

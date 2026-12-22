@@ -150,27 +150,10 @@ static bool repack_dense_w4a4(Ink2Forward *f, const bool *w4_want, char *err)
   f->w4_m = calloc(m->n_tensors ? m->n_tensors : 1, 1);
   if (!f->w4_m)
     return osmos_fail(err, "out of memory (W4A4 dense mask)");
-  for (size_t i = 0; i < m->n_tensors; i++)
-  {
-    const GgufTensor *t = &m->tensors[i];
-    if (!w4_want[i] || t->n_dims != 2 || !w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
-      continue;
-    void *src = f->dense_dev[i], *dst = NULL;
-    const uint64_t packed = w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
-    if (ledger_malloc(f->ledger, &dst, packed) != hipSuccess)
-      return gpu_fail_alloc(f->ledger, err, "GPU memory refused (W4A4 dense repack)");
-    if (!w4a4_repack(t->type, src, (uint32_t)t->dims[1], (uint32_t)t->dims[0], dst, NULL) ||
-        hipDeviceSynchronize() != hipSuccess)
-    {
-      (void)hipDeviceSynchronize();
-      ledger_free(f->ledger, dst);
-      return osmos_fail(err, "%s: W4A4 repack failed", t->name);
-    }
-    ledger_free(f->ledger, src);
-    f->dense_dev[i] = dst;
-    f->w4_m[i] = 1;
-    f->dense_bytes = f->dense_bytes + packed - t->bytes;
-  }
+  int64_t delta = 0;
+  if (!gpu_repack_w4a4_table(f->ledger, m, f->dense_dev, w4_want, NULL, f->w4_m, &delta, f->st, err))
+    return false;
+  f->dense_bytes = (uint64_t)((int64_t)f->dense_bytes + delta);
   return true;
 }
 
@@ -178,38 +161,17 @@ static bool repack_dense_w4a4(Ink2Forward *f, const bool *w4_want, char *err)
 static bool repack_dense_q5k(Ink2Forward *f, const bool *want, char *err)
 {
   const Gguf *m = f->w->model;
-  bool any = false;
-  for (size_t i = 0; i < m->n_tensors && !any; i++)
-    if (want[i] && (!f->w4_m || !f->w4_m[i]) && &m->tensors[i] != f->w->embed && ink2_repacks_q5k(&m->tensors[i]))
-      any = true;
-  if (!any)
-    return true;
-  bool ok = true;
-  for (size_t i = 0; ok && i < m->n_tensors; i++)
+  int64_t delta = 0;
+  for (size_t i = 0; i < m->n_tensors; i++)
   {
     const GgufTensor *t = &m->tensors[i];
     if (!want[i] || (f->w4_m && f->w4_m[i]) || t == f->w->embed || !ink2_repacks_q5k(t))
       continue;
-    void *src = f->dense_dev[i], *dst = NULL;
-    const uint64_t packed = t->bytes / QUANT_Q5_K_BYTES * QUANT_Q5_KR_BYTES_A_BLOCK;
-    if (ledger_malloc(f->ledger, &dst, packed) != hipSuccess)
-    {
-      ok = gpu_fail_alloc(f->ledger, err, "GPU memory refused (Q5_K repack)");
-      break;
-    }
-    ok = quant_repack_q5k(src, (uint32_t)t->dims[1], (uint32_t)t->dims[0], dst, NULL) &&
-         hipDeviceSynchronize() == hipSuccess;
-    if (!ok)
-    {
-      (void)hipDeviceSynchronize();
-      ledger_free(f->ledger, dst);
-      return osmos_fail(err, "%s: Q5_K repack failed", t->name);
-    }
-    ledger_free(f->ledger, src);
-    f->dense_dev[i] = dst;
-    f->dense_bytes += packed - t->bytes;
+    if (!gpu_repack_q5k_one(f->ledger, m, f->dense_dev, t, &delta, f->st, err))
+      return false;
   }
-  return ok;
+  f->dense_bytes = (uint64_t)((int64_t)f->dense_bytes + delta);
+  return true;
 }
 
 static bool up_loop(Ink2Forward *f, char *err)
@@ -391,7 +353,7 @@ bool ink2_experts(Ink2Forward *f, uint64_t room, uint64_t budget, const uint64_t
   char merr[OSMOS_ERR] = "";
   if (ok && !experts_plan(units, L, E, warm, NULL, room, budget, f->fixed_bytes + post, ARENA_GRAIN, &plan))
     ok = osmos_fail(err, "the experts' plan refused");
-  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, INK2_EXPERT_READERS, experts_host_copy,
+  if (ok && !experts_create(f->ledger, units, L, E, warm, &plan, ARENA_GRAIN, OSMOS_EXPERT_READERS, experts_host_copy,
                             NULL, 0, true, &ex, merr))
     ok = osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused");
   if (ok)

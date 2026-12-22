@@ -8,9 +8,33 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 
 #define API_OOM_ERROR_BODY "{\"error\": {\"message\": \"out of memory\", \"type\": \"server_error\"}}"
+
+/* scrub sensitive memory in a way the compiler cannot dead-store-eliminate */
+static inline void api_scrub(void *p, size_t n)
+{
+  if (!p)
+    return;
+  volatile unsigned char *vp = (volatile unsigned char *)p;
+  while (n--)
+    *vp++ = 0;
+}
+
+/* non-blocking peer disconnect probe: true on EOF or socket error, false if alive or fd < 0 */
+static inline bool api_fd_closed(int fd)
+{
+  if (fd < 0)
+    return false;
+  char c;
+  ssize_t k;
+  do
+    k = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+  while (k < 0 && errno == EINTR);
+  return k == 0 || (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+}
 
 static inline int64_t api_now_ms(void)
 {

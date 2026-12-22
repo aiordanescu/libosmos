@@ -9,8 +9,10 @@
 #include <stdint.h>
 
 #include "osmos/err.h"
+#include "osmos/gpu/bufs.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/mem/ledger.h"
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/model/moe_route.h"
@@ -39,7 +41,6 @@ typedef struct MoeHostScratch
   int32_t *pin_idx, *h_sidx, *h_rgidx, *h_rhidx, *h_rcnt;
   float *pin_w;
   uint32_t *h_by, *h_run, *h_estart;
-  uint64_t *rkey;
   MoeEntry *h_ent;
   uint8_t *moe_build, *moe_pin, *moe_dev;
   uint64_t moe_cap;
@@ -57,6 +58,15 @@ static inline uint64_t moe_read_slots(uint64_t n, uint32_t n_used, uint32_t n_ex
   const uint64_t raw = n * (uint64_t)n_used + (uint64_t)n_experts * (MM_TILE - 1u);
   return (raw + MM_TILE - 1u) / MM_TILE * MM_TILE;
 }
+
+/* compute compact staging capacities for streamed host-routed (moe_cap_out) and device scratch (moe_dev_cap_out,
+   covering both streamed host-routed and whole GPU-tiled Q4xExpertTiles) */
+void moe_stage_caps(uint64_t n, uint32_t K, uint32_t E, uint64_t *moe_cap_out, uint64_t *moe_dev_cap_out);
+/* allocate streamed-MoE host arrays + pinned staging buffers into sc (pinned buffers owned by bufs; call
+   moe_stage_host_free to release the host malloc arrays) */
+bool moe_stage_host_alloc(MoeHostScratch *sc, GpuBufs *bufs, OsmosLedger *l, uint64_t n, uint32_t K, uint32_t E,
+                          uint64_t moe_cap, char err[OSMOS_ERR]);
+void moe_stage_host_free(MoeHostScratch *sc);
 
 /* acquire each run's 3 expert pointers into h_ex[0..rt->runs-1]: from h_tab when whole or Tier 0 VRAM-resident,
    else membrane visit/score/hold/wait; split begin/finish variants allow starting cold NVMe reads before

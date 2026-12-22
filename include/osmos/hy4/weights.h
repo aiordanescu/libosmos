@@ -9,8 +9,10 @@
 #include "osmos/model/gguf.h"
 
 #define HY4_MAX_LAYERS 64
-#define HY4_MAX_HC 4      /* the residual's streams (Hy4-flash's iHC: 4) */
-#define HY4_MAX_ENGRAM 8  /* the Engram layers (Hy4-flash's: 4) */
+#define HY4_MAX_HC 4           /* the residual's streams (Hy4-flash's iHC: 4) */
+#define HY4_MAX_ENGRAM 8       /* the Engram layers (Hy4-flash's: 4) */
+#define HY4_MAX_ENGRAM_COLS 64 /* max (engram_ngram - 1) * engram_heads columns per Engram layer */
+#define HY4_GEO_MAX_ROPE 128   /* mla_row.h kMaxRope */
 
 /* Tencent's Hy4-flash text model (general.architecture hy_v4_flash, llama.cpp's keys), from its metadata */
 typedef struct Hy4Geometry

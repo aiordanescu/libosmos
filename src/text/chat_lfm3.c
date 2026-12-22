@@ -59,16 +59,8 @@ static bool content(JsonBuf *b, const Json *c, char *err)
 /* tool_to_json: the function's (or the tool's own) keys but defer_loading, in order, each its JSON */
 static void tool_json(JsonBuf *b, const Json *fn)
 {
-  json_puts(b, "{");
-  bool first = true;
-  for (size_t i = 0; i < fn->n; i++)
-  {
-    if (fn->klen[i] == 13 && !memcmp(fn->key[i], "defer_loading", 13))
-      continue;
-    json_puts(b, first ? "" : ", "), first = false;
-    json_dump_string(b, fn->key[i], fn->klen[i]), json_puts(b, ": "), json_dump(b, fn->item[i]);
-  }
-  json_puts(b, "}");
+  static const char *const skip[1] = {"defer_loading"};
+  chat_dump_obj_except(b, fn, skip, 1);
 }
 
 static bool system_turn(JsonBuf *b, const Json *ms, const Json *tools, size_t *first, char *err)
@@ -89,7 +81,7 @@ static bool system_turn(JsonBuf *b, const Json *ms, const Json *tools, size_t *f
   for (size_t i = 0; ok && tools && i < tools->n; i++)
   {
     const Json *t = tools->item[i];
-    const Json *fn = json_get(t, "function") ? json_get(t, "function") : t;
+    const Json *fn = chat_fn_of(t);
     if (fn->type != JSON_OBJECT)
     {
       ok = osmos_fail(err, "tools: each a function tool (an object)");
@@ -114,33 +106,25 @@ static bool system_turn(JsonBuf *b, const Json *ms, const Json *tools, size_t *f
   return ok;
 }
 
+static bool lfm3_call_args(JsonBuf *b, const Json *args, const char *fn_name, char *err)
+{
+  (void)fn_name;
+  if (args && args->type == JSON_STRING)
+  {
+    const Span t = qchat_trim((Span){args->s, args->len});
+    if (!(t.n == 0 || (t.n == 2 && !memcmp(t.p, "{}", 2)) || (t.n == 4 && !memcmp(t.p, "null", 4))))
+      return osmos_fail(err, "Tool call arguments must be a mapping, got a JSON-encoded string: parse arguments with "
+                             "json.loads() before applying the chat template");
+    return true;
+  }
+  if (args && args->type != JSON_OBJECT && args->type != JSON_NULL)
+    return osmos_fail(err, "Tool call arguments must be a mapping");
+  return !args || args->type != JSON_OBJECT || qchat_emit_params(b, args, err);
+}
+
 static bool calls(JsonBuf *b, const Json *list, char *err)
 {
-  for (size_t k = 0; k < list->n; k++)
-  {
-    const Json *tc = list->item[k];
-    if (json_get(tc, "function"))
-      tc = json_get(tc, "function");
-    const Json *name = json_get(tc, "name");
-    if (!name || name->type != JSON_STRING || !qchat_name_ok(name->s, name->len))
-      return osmos_fail(err, "a tool call's function name: a string, without a newline or '<' (the format's own markup)");
-    const Json *args = json_get(tc, "arguments");
-    if (args && args->type == JSON_STRING)
-    {
-      const Span t = qchat_trim((Span){args->s, args->len});
-      if (!(t.n == 0 || (t.n == 2 && !memcmp(t.p, "{}", 2)) || (t.n == 4 && !memcmp(t.p, "null", 4))))
-        return osmos_fail(err, "Tool call arguments must be a mapping, got a JSON-encoded string: parse arguments with "
-                         "json.loads() before applying the chat template");
-    }
-    else if (args && args->type != JSON_OBJECT && args->type != JSON_NULL)
-      return osmos_fail(err, "Tool call arguments must be a mapping");
-    json_puts(b, k ? "\n\n<tool_call>\n<function=" : "<tool_call>\n<function="), json_put(b, name->s, name->len);
-    json_puts(b, ">\n");
-    if (args && args->type == JSON_OBJECT && !qchat_emit_params(b, args, err))
-      return false;
-    json_puts(b, "</function>\n</tool_call>");
-  }
-  return true;
+  return qchat_emit_calls(b, list, "", "\n\n", false, lfm3_call_args, err);
 }
 
 static const Json *thinking_of(const Json *m)
@@ -340,17 +324,8 @@ bool lchat_render_with(const Json *messages, const Json *branch, const Json *too
                        JsonBuf *out, char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if (!out)
-    return osmos_fail(err, "no output");
-  if (!messages || messages->type != JSON_ARRAY || !messages->n)
-    return osmos_fail(err, "No messages provided.");
-  if (branch && (branch->type != JSON_ARRAY || branch->n != messages->n))
-    return osmos_fail(err, "branch: messages of another length");
-  for (size_t i = 0; i < messages->n; i++)
-    if (messages->item[i]->type != JSON_OBJECT || (branch && branch->item[i]->type != JSON_OBJECT))
-      return osmos_fail(err, "messages: each an object");
-  if (tools && tools->type != JSON_ARRAY && tools->type != JSON_NULL)
-    return osmos_fail(err, "tools: a list of function tools");
+  if (!chat_validate_render(messages, branch, tools, false, "No messages provided.", out, err))
+    return false;
   const bool ok =
       render(messages, branch, tools && tools->type == JSON_ARRAY && tools->n ? tools : NULL, mode, preserve, out, err);
   if (ok && out->oom)

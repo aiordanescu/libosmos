@@ -68,7 +68,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"qwen4exp", (uint32_t)geo->n_vocab,
                         geo->native_ctx > 0 ? (uint32_t)geo->native_ctx : 0,
                         osmos_stream_round_tokens(geo->n_experts, geo->n_used), 0, true,
-                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0};
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0};
   facts->seed_window = facts->native_ctx; /* the MTP head's cache: every position seeded, as llama.cpp's process() */
   facts->vision = q4x_vision(geo, NULL), facts->embd = (uint32_t)geo->n_embd; /* (interleaved M-RoPE: image rows) */
   osmos_gguf_bytes(m->g, m->table, &facts->model_bytes, &facts->int4_bytes);
@@ -76,6 +76,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   for (int l = 0; l < geo->n_layers; l++)
     n_attn += !geo->recurrent[l];
   facts->kv_page_bytes = q4x_kv_page_bytes(geo, geo->has_mtp, n_attn);
+  facts->lane_state_bytes = 600ull << 20; /* DeltaNet recurrent state + QSA per lane */
   if (!facts->native_ctx)
     return osmos_fail(err, "qwen4exp.context_length: missing"), m_close(m), NULL;
   return m;
@@ -93,33 +94,21 @@ static void e_destroy(void *p)
   free(e);
 }
 
-static uint64_t q4x_total_need_est(const Model *m, const OsmosOptions *o)
+static uint64_t q4x_total_need_est(const Model *m, const OsmosOptions *o, bool has_mtp, bool inline_mtp)
 {
+  const Q4xGeometry *geo = &m->w->geo;
   uint64_t raw_b = 0, w4_b = 0;
-  osmos_gguf_bytes(m->g, NULL, &raw_b, &w4_b);
-  const uint64_t bytes = (o->int4 && !o->int4_dense && w4_b) ? w4_b : raw_b;
+  osmos_gguf_bytes(m->g, m->table, &raw_b, &w4_b);
+  uint64_t bytes = (o->int4 && !o->int4_dense && w4_b) ? w4_b : raw_b;
+  uint32_t n_attn = 0;
+  for (int l = 0; l < geo->n_layers; l++)
+    n_attn += !geo->recurrent[l];
+  const uint32_t kvt = o->kv_tokens ? o->kv_tokens : o->max_ctx;
+  bytes += (uint64_t)kv_pages_for(kvt, KV_PAGE_TOKENS) * q4x_kv_page_bytes(geo, has_mtp, n_attn);
+  if (o->drafter && !inline_mtp)
+    bytes += osmos_file_bytes(o->drafter);
   const uint32_t nl = o->lanes ? o->lanes : 1u;
   return bytes + (uint64_t)nl * (600ull << 20) + (2ull << 30);
-}
-
-static bool resolve_q4x_devices(const Model *m, const OsmosOptions *o, int out_devs[OSMOS_MAX_GPUS], uint32_t *out_n,
-                                char err[OSMOS_ERR])
-{
-  *out_n = 0;
-  if (!o->devices || !o->devices[0])
-    return true;
-  const int ng = gpu_device_count();
-  bool is_auto = false;
-  if (!mem_parse_devices(o->devices, ng, out_devs, out_n, &is_auto, err))
-    return false;
-  if (!is_auto)
-    return true;
-  if (ng <= 0)
-    return osmos_fail(err, "devices: no GPU devices available");
-  const uint64_t need = q4x_total_need_est(m, o);
-  if (!gpu_auto_devices(need, out_devs, OSMOS_MAX_GPUS, out_n))
-    return osmos_fail(err, "devices: could not query GPU device info");
-  return true;
 }
 
 static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger, char err[OSMOS_ERR])
@@ -190,15 +179,13 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                    .int4 = o->int4,
                    .int4_dense = o->int4_dense,
                    .lanes = o->lanes};
-  if (!resolve_q4x_devices(m, o, qo.devices, &qo.n_devices, err))
+  if (!osmos_resolve_devices(o->devices, q4x_total_need_est(m, o, e->mtp != NULL, inline_mtp), qo.devices,
+                             &qo.n_devices, err))
     return e_destroy(e), NULL;
   if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
     return e_destroy(e), NULL;
-  const uint32_t whole_r = OSMOS_LOGIT_ROWS < step ? OSMOS_LOGIT_ROWS : step;
-  uint32_t stream_r = (uint32_t)((m->w->geo.n_experts - 1) / m->w->geo.n_used);
-  if (!stream_r)
-    stream_r = 1;
-  e->round_tokens = q4x_forward_whole(e->f) ? whole_r : (stream_r < step ? stream_r : step);
+  e->round_tokens =
+      osmos_round_tokens_for(q4x_forward_whole(e->f), m->w->geo.n_experts, m->w->geo.n_used, OSMOS_LOGIT_ROWS, step);
   e->seed_window = e->df ? (uint32_t)e->df->geo.window : e->mtp ? (uint32_t)m->w->geo.native_ctx : 0;
   return e;
 }

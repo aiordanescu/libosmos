@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "osmos/model/qtype.h"
 #include "osmos/model/safetensors.h"
@@ -21,13 +22,20 @@ Json *recur_read_json(const char *dir, const char *name, char *err)
   if (!recur_join(path, dir, name, err))
     return NULL;
   FILE *f = fopen(path, "rb");
-  if (!f)
+  struct stat st;
+  if (!f || fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode))
+  {
+    if (f)
+      fclose(f);
     return osmos_fail(err, "%s: could not be opened", path), NULL;
+  }
   char *text = malloc(RECUR_CONFIG_BYTES_MAX + 1);
   const size_t n = text ? fread(text, 1, RECUR_CONFIG_BYTES_MAX + 1, f) : 0;
   fclose(f);
   char jerr[OSMOS_ERR] = "";
-  Json *j = n && n <= RECUR_CONFIG_BYTES_MAX ? json_parse(text, n, jerr) : NULL;
+  Json *j = n && n <= RECUR_CONFIG_BYTES_MAX
+                ? json_parse_unique_within(text, n, (size_t)RECUR_CONFIG_BYTES_MAX * 16u, NULL, jerr)
+                : NULL;
   free(text);
   if (!j || j->type != JSON_OBJECT)
     return json_free(j), osmos_fail(err, "%s: not a JSON object of at most 1 MiB%s%s", path, jerr[0] ? ": " : "", jerr),
@@ -219,15 +227,15 @@ bool recur_shape(const GgufTensor *t, uint32_t n_dims, const uint64_t *torch_sha
   return true;
 }
 
-const char *recur_shape_str(const GgufTensor *t, char buf[64])
+const char *recur_dims_str(const uint64_t *dims, uint32_t nd, bool rev, char buf[64])
 {
-  if (t->type != QTYPE_F32 && t->type != QTYPE_BF16)
-    return snprintf(buf, 64, "type %u, not F32 or BF16", t->type), buf;
   size_t at = (size_t)snprintf(buf, 64, "[");
-  const uint32_t nd = t->n_dims <= GGUF_MAX_DIMS ? t->n_dims : GGUF_MAX_DIMS;
+  if (nd > GGUF_MAX_DIMS)
+    nd = GGUF_MAX_DIMS;
   for (uint32_t i = 0; i < nd && at < 62; i++)
   {
-    const int w = snprintf(buf + at, 63 - at, "%s%llu", i ? ", " : "", (unsigned long long)t->dims[nd - 1 - i]);
+    const uint64_t d = dims[rev ? nd - 1 - i : i];
+    const int w = snprintf(buf + at, 63 - at, "%s%llu", i ? ", " : "", (unsigned long long)d);
     if (w < 0)
       break;
     at = at + (size_t)w < 62 ? at + (size_t)w : 62;
@@ -235,6 +243,13 @@ const char *recur_shape_str(const GgufTensor *t, char buf[64])
   buf[at++] = ']';
   buf[at] = '\0';
   return buf;
+}
+
+const char *recur_shape_str(const GgufTensor *t, char buf[64])
+{
+  if (t->type != QTYPE_F32 && t->type != QTYPE_BF16)
+    return snprintf(buf, 64, "type %u, not F32 or BF16", t->type), buf;
+  return recur_dims_str(t->dims, t->n_dims, true, buf);
 }
 
 bool recur_index(const char **p, int max, int *v)

@@ -8,8 +8,6 @@
 
 /* Hy4-flash's chat template rendered (osmos/text/chat_hy4.h): its macros and loop in its order */
 
-#define MAX_CLUSTER 256 /* a run of tool messages one turn holds (more refused, not cut) */
-
 static bool fmt_tok(char dst[64], const char *fmt, const char *tag)
 {
   const int w = snprintf(dst, 64, fmt, tag);
@@ -111,8 +109,6 @@ static bool equal(const Json *a, const Json *b) /* Python's == of two ids (strin
   return a->type == JSON_FLOAT ? a->f == b->f : a->type == JSON_NULL || a->type == JSON_TRUE || a->type == JSON_FALSE;
 }
 
-static const Json *role_of(const Json *m) { return json_get(m, "role"); }
-
 /* render_content: a string, text parts (or strings), null - an image or a video refused (text only) */
 static bool content(JsonBuf *b, const Json *c, char *err)
 {
@@ -147,24 +143,9 @@ static bool tool_json(JsonBuf *b, const Json *t, char *err)
 {
   if (!t || t->type != JSON_OBJECT)
     return osmos_fail(err, "a tool not an object");
-  json_puts(b, "{");
-  bool first = true;
-  for (size_t i = 0; i < t->n; i++)
-  {
-    if ((t->klen[i] == 13 && !memcmp(t->key[i], "defer_loading", 13)) ||
-        (t->klen[i] == 6 && !memcmp(t->key[i], "strict", 6)))
-      continue;
-    json_puts(b, first ? "" : ", "), json_dump_string(b, t->key[i], t->klen[i]), json_puts(b, ": ");
-    json_dump(b, t->item[i]);
-    first = false;
-  }
-  json_puts(b, "}");
+  static const char *const skip[2] = {"defer_loading", "strict"};
+  chat_dump_obj_except(b, t, skip, 2);
   return true;
-}
-
-static const Json *fn_of(const Json *tool) /* a tool's or a call's `function`, or itself */
-{
-  return tool && tool->type == JSON_OBJECT && json_get(tool, "function") ? json_get(tool, "function") : tool;
 }
 
 static bool tools_prompt(JsonBuf *b, const Json *tools, const HchatTokens *t, char *err)
@@ -174,7 +155,7 @@ static bool tools_prompt(JsonBuf *b, const Json *tools, const HchatTokens *t, ch
   bool first = true;
   for (size_t i = 0; i < tools->n; i++)
   {
-    const Json *f = fn_of(tools->item[i]);
+    const Json *f = chat_fn_of(tools->item[i]);
     if (f && f->type == JSON_OBJECT && json_truthy(json_get(f, "defer_loading")))
       continue;
     json_puts(b, first ? "" : "\n");
@@ -230,7 +211,10 @@ static bool tool_response(JsonBuf *b, const Json *m, const HchatTokens *t, char 
 static bool cluster(JsonBuf *b, const Json *const *msgs, const Json *const *bmsgs, size_t n, const Json *const *ids,
                     size_t n_ids, const HchatTokens *t, char *err)
 {
-  const Json *order[MAX_CLUSTER];
+  const Json *stk[64];
+  const Json **order = n <= 64 ? stk : malloc(n * sizeof *order);
+  if (!order)
+    return osmos_fail(err, "out of memory");
   bool matched = n_ids && n_ids == n;
   for (size_t k = 0; matched && k < n_ids; k++)
   {
@@ -241,11 +225,14 @@ static bool cluster(JsonBuf *b, const Json *const *msgs, const Json *const *bmsg
     matched = hits == 1;
   }
   head(b, t, "tool", 4);
-  for (size_t i = 0; i < n; i++)
-    if (!tool_response(b, matched ? order[i] : msgs[i], t, err))
-      return false;
-  json_puts(b, t->end);
-  return true;
+  bool ok = true;
+  for (size_t i = 0; ok && i < n; i++)
+    ok = tool_response(b, matched ? order[i] : msgs[i], t, err);
+  if (order != stk)
+    free(order);
+  if (ok)
+    json_puts(b, t->end);
+  return ok;
 }
 
 static bool name_ok(const Json *s)
@@ -255,7 +242,7 @@ static bool name_ok(const Json *s)
 
 /* an assistant turn: its think block, content, calls; its calls' ids (all, or none: *n_ids 0) */
 static bool assistant(JsonBuf *b, const Json *m, const Json *bm, bool think_kept, const HchatTokens *t,
-                      const Json **ids, size_t *n_ids, char *err)
+                      const Json ***ids_buf, size_t *ids_cap, size_t *n_ids, char *err)
 {
   const Json *r = json_get(m, "reasoning"), *rc = json_get(m, "reasoning_content");
   const Json *text = r && r->type == JSON_STRING && r->len ? r : rc && rc->type == JSON_STRING && rc->len ? rc : NULL;
@@ -269,12 +256,17 @@ static bool assistant(JsonBuf *b, const Json *m, const Json *bm, bool think_kept
   const Json *calls = json_get(m, "tool_calls"), *bcalls = json_get(bm, "tool_calls");
   *n_ids = 0;
   if (calls && calls->type != JSON_NULL && calls->type != JSON_ARRAY)
-    return osmos_fail(err, "an assistant's tool_calls not an array, or past the calls read");
+    return osmos_fail(err, "an assistant's tool_calls not an array");
   if (calls && calls->type == JSON_ARRAY && calls->n)
   {
-    if (calls->n > MAX_CLUSTER)
-      return osmos_fail(err, "an assistant's tool_calls not an array, or past the calls read");
     const Json *id_src = bcalls && bcalls->type == JSON_ARRAY && bcalls->n == calls->n ? bcalls : calls;
+    if (id_src->n > *ids_cap)
+    {
+      const Json **nv = realloc(*ids_buf, id_src->n * sizeof *nv);
+      if (!nv)
+        return osmos_fail(err, "out of memory");
+      *ids_buf = nv, *ids_cap = id_src->n;
+    }
     bool complete = true;
     for (size_t i = 0; i < id_src->n; i++)
     {
@@ -282,7 +274,7 @@ static bool assistant(JsonBuf *b, const Json *m, const Json *bm, bool think_kept
       if (!json_truthy(id))
         id = json_get(id_src->item[i], "tool_call_id");
       if (json_truthy(id))
-        ids[(*n_ids)++] = id;
+        (*ids_buf)[(*n_ids)++] = id;
       else
         complete = false;
     }
@@ -291,7 +283,7 @@ static bool assistant(JsonBuf *b, const Json *m, const Json *bm, bool think_kept
     json_puts(b, t->calls);
     for (size_t i = 0; i < calls->n; i++)
     {
-      const Json *f = fn_of(calls->item[i]), *name = json_get(f, "name"), *args = json_get(f, "arguments");
+      const Json *f = chat_fn_of(calls->item[i]), *name = json_get(f, "name"), *args = json_get(f, "arguments");
       if (!name_ok(name))
         return osmos_fail(err, "a tool call without a name, or its name empty / holding '<' or NUL");
       if (!args || args->type != JSON_OBJECT)
@@ -320,17 +312,12 @@ bool hchat_render_with(const Json *messages, const Json *branch, const Json *too
                        const HchatTokens *t, JsonBuf *out, char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if (!messages || messages->type != JSON_ARRAY || !t || !out)
-    return osmos_fail(err, "no messages (an array), tokens or output");
-  if (branch && (branch->type != JSON_ARRAY || branch->n != messages->n))
-    return osmos_fail(err, "branch: messages of another length");
-  for (size_t i = 0; i < messages->n; i++)
-    if (messages->item[i]->type != JSON_OBJECT || (branch && branch->item[i]->type != JSON_OBJECT))
-      return osmos_fail(err, "messages: each an object");
+  if (!t)
+    return osmos_fail(err, "no tokens");
+  if (!chat_validate_render(messages, branch, tools, true, NULL, out, err))
+    return false;
   if (tools && tools->type == JSON_NULL)
     tools = NULL;
-  if (tools && tools->type != JSON_ARRAY)
-    return osmos_fail(err, "tools not an array");
   const char *e = effort ? effort : "high";
   if (!effort_known(t, e))
   {
@@ -345,38 +332,38 @@ bool hchat_render_with(const Json *messages, const Json *branch, const Json *too
   size_t last_user = (size_t)-1, normed = 0;
   for (size_t i = 0; i < br->n; normed++)
   {
-    const bool tool = is_jstr(role_of(br->item[i]), "tool");
-    if (is_jstr(role_of(br->item[i]), "user"))
+    const bool tool = is_jstr(chat_role_of(br->item[i]), "tool");
+    if (is_jstr(chat_role_of(br->item[i]), "user"))
       last_user = normed;
-    for (i++; tool && i < br->n && is_jstr(role_of(br->item[i]), "tool");)
+    for (i++; tool && i < br->n && is_jstr(chat_role_of(br->item[i]), "tool");)
       i++;
   }
-  if (!messages->n || !is_jstr(role_of(br->item[0]), "system"))
+  if (!messages->n || !is_jstr(chat_role_of(br->item[0]), "system"))
   {
     head(out, t, "system", 6);
     if (has_tools && !tools_prompt(out, tools, t, err))
       return false;
     json_puts(out, t->mode), json_puts(out, "reasoning_effort:"), json_puts(out, e), json_puts(out, t->end);
   }
-  const Json *ids[MAX_CLUSTER], *run[MAX_CLUSTER], *brun[MAX_CLUSTER];
-  size_t n_ids = 0;
-  bool last_assistant = false;
-  for (size_t i = 0, k = 0; i < messages->n; k++)
+  const Json **ids = NULL;
+  size_t ids_cap = 0, n_ids = 0;
+  bool last_assistant = false, ok = true;
+  for (size_t i = 0, k = 0; ok && i < messages->n; k++)
   {
     const Json *m = messages->item[i], *bm = br->item[i];
-    const Json *role = role_of(bm);
+    const Json *role = chat_role_of(bm);
     if (!chat_role_ok(role))
-      return osmos_fail(err, "a message's role: non-empty string without control chars or '<'/'>'");
+    {
+      ok = osmos_fail(err, "a message's role: non-empty string without control chars or '<'/'>'");
+      break;
+    }
     if (is_jstr(role, "tool"))
     {
-      size_t n = 0;
-      for (; i < messages->n && is_jstr(role_of(br->item[i]), "tool"); i++)
-        if (n == MAX_CLUSTER)
-          return osmos_fail(err, "a run of tool messages past the most read");
-        else
-          run[n] = messages->item[i], brun[n] = br->item[i], n++;
-      if (!cluster(out, run, brun, n, ids, n_ids, t, err))
-        return false;
+      const size_t i0 = i;
+      while (i < messages->n && is_jstr(chat_role_of(br->item[i]), "tool"))
+        i++;
+      ok = cluster(out, (const Json *const *)&messages->item[i0], (const Json *const *)&br->item[i0], i - i0, ids, n_ids,
+                   t, err);
       n_ids = 0, last_assistant = false;
       continue;
     }
@@ -387,51 +374,54 @@ bool hchat_render_with(const Json *messages, const Json *branch, const Json *too
       if (k == 0)
       {
         JsonBuf c = {0};
-        bool ok = content(&c, json_get(m, "content"), err);
+        ok = content(&c, json_get(m, "content"), err);
         if (ok && c.oom)
           ok = osmos_fail(err, "out of memory");
-        if (ok && has_tools && !tools_prompt(out, tools, t, err))
-          return free(c.p), false;
+        if (ok && has_tools)
+          ok = tools_prompt(out, tools, t, err);
         if (ok && has_tools && c.n)
           json_puts(out, "\n\n");
         if (ok)
           json_put(out, c.p ? c.p : "", c.n);
         free(c.p);
-        if (!ok)
-          return false;
-        json_puts(out, t->mode), json_puts(out, "reasoning_effort:"), json_puts(out, e);
+        if (ok)
+          json_puts(out, t->mode), json_puts(out, "reasoning_effort:"), json_puts(out, e);
       }
-      else if (!content(out, json_get(m, "content"), err))
-        return false;
-      json_puts(out, t->end);
+      else
+        ok = content(out, json_get(m, "content"), err);
+      if (ok)
+        json_puts(out, t->end);
       n_ids = 0;
     }
     else if (is_jstr(role, "assistant"))
     {
       const bool kept = thinks && (keep || last_user == (size_t)-1 || k > last_user);
-      if (!assistant(out, m, bm, kept, t, ids, &n_ids, err))
-        return false;
+      ok = assistant(out, m, bm, kept, t, &ids, &ids_cap, &n_ids, err);
     }
     else
     {
-      const Json *mr = role_of(m);
+      const Json *mr = chat_role_of(m);
       if (!chat_role_ok(mr))
-        return osmos_fail(err, "a message's role: non-empty string without control chars or '<'/'>'");
-      head(out, t, mr->s, mr->len);
-      if (!content(out, json_get(m, "content"), err))
-        return false;
-      json_puts(out, t->end);
+        ok = osmos_fail(err, "a message's role: non-empty string without control chars or '<'/'>'");
+      else
+      {
+        head(out, t, mr->s, mr->len);
+        ok = content(out, json_get(m, "content"), err);
+        if (ok)
+          json_puts(out, t->end);
+      }
       n_ids = 0;
     }
     last_assistant = is_jstr(role, "assistant");
   }
-  if (!last_assistant)
+  free(ids);
+  if (ok && !last_assistant)
   {
     head(out, t, "assistant", 9), json_puts(out, t->think);
     if (!thinks)
       json_puts(out, t->think_end);
   }
-  return !out->oom || osmos_fail(err, "out of memory");
+  return ok && (!out->oom || osmos_fail(err, "out of memory"));
 }
 
 bool hchat_render(const Json *messages, const Json *tools, const char *effort, int preserve, const HchatTokens *t,

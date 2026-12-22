@@ -17,7 +17,9 @@
 #include "osmos/run/fit.h"
 
 #define FWD_REPACK_STAGE (64u << 20)
-#define FWD_FETCH_THREADS 12
+#define DS4_GUESS_NORM_EPS 1e-6f
+#define DS4_DISCRETE_VRAM_SLACK (512ull << 20)
+#define DS4_DISCRETE_RAM_SLACK (64ull << 20)
 #define TENSORS_A_LAYER (sizeof(LayerWeights) / sizeof(const GgufTensor *))
 _Static_assert(sizeof(LayerWeights) % sizeof(const GgufTensor *) == 0, "LayerWeights is its tensors and only them");
 _Static_assert(sizeof(Scratch) % sizeof(void *) == 0, "Scratch is its device buffers and only them");
@@ -225,11 +227,11 @@ bool fwd_dense(Forward *f, char *err)
   char perr[OSMOS_ERR] = "";
   if (ledger_is_discrete(f->ledger))
   {
-    if (!(f->res = resident_create_upload(res, n_t, fwd_vram_slots(f->ledger), fwd_vram_upload, FWD_FETCH_THREADS, perr)))
+    if (!(f->res = resident_create_upload(res, n_t, fwd_vram_slots(f->ledger), fwd_vram_upload, OSMOS_EXPERT_READERS, perr)))
       ok = osmos_fail(err, "%s", perr);
   }
   else if (!(f->gpu_slots = hip_slots_create(f->ledger, perr)) ||
-           !(f->res = resident_create(res, n_t, hip_slots(f->gpu_slots), FWD_FETCH_THREADS, perr)))
+           !(f->res = resident_create(res, n_t, hip_slots(f->gpu_slots), OSMOS_EXPERT_READERS, perr)))
     ok = osmos_fail(err, "%s", perr);
   for (size_t i = 0; ok && i < n_t; i++)
   {
@@ -305,7 +307,7 @@ bool fwd_guess_routers(Forward *f, const Weights *w, char *err)
     for (uint64_t i = 0; ok && i < n; i++)
     {
       const uint32_t c = (uint32_t)(i % D);
-      const float v = fabsf(na[c]) > 1e-6f ? x[i] * (nb[c] / na[c]) : x[i];
+      const float v = fabsf(na[c]) > DS4_GUESS_NORM_EPS ? x[i] * (nb[c] / na[c]) : x[i];
       uint32_t u;
       memcpy(&u, &v, 4);
       h[i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
@@ -391,7 +393,7 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
         ok = osmos_fail(err, "ds4: hipSetDevice(%d) failed", st->device_id);
         break;
       }
-      vres[d] = fwd_guess_router_bytes(st) + (512ull << 20);
+      vres[d] = fwd_guess_router_bytes(st) + DS4_DISCRETE_VRAM_SLACK;
       const uint64_t vl = ledger_vram_left_settled(st->ledger);
       vavail[d] = vl > vres[d] ? vl - vres[d] : 0;
       sum_vavail += vavail[d];
@@ -476,15 +478,16 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
         {
           free(in_vram), free(live_mem), free(order_mem), free(order);
           f->budget = fixed + total_vram_ex;
-          for (uint32_t d = 0; d < ns; d++)
+          for (uint32_t d = 0; ok && d < ns; d++)
           {
-            if (ns > 1u)
-              (void)hipSetDevice(f->stages[d]->device_id);
-            fwd_whole_init(f->stages[d]);
+            if (ns > 1u && hipSetDevice(f->stages[d]->device_id) != hipSuccess)
+              ok = osmos_fail(err, "ds4: hipSetDevice(%d) failed", f->stages[d]->device_id);
+            else
+              ok = fwd_whole_init(f->stages[d], err);
           }
           if (ns > 1u)
             (void)hipSetDevice(f->device_id);
-          return true;
+          return ok;
         }
       }
     }
@@ -496,7 +499,7 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
   if (ok && ledger_is_discrete(f->ledger))
   {
     const uint64_t rl = ledger_ram_left_settled(f->ledger);
-    const uint64_t r_cap = rl > (64ull << 20) ? rl - (64ull << 20) : 1;
+    const uint64_t r_cap = rl > DS4_DISCRETE_RAM_SLACK ? rl - DS4_DISCRETE_RAM_SLACK : 1;
     if (auto_fit)
       plan_budget = r_cap;
     else
@@ -539,7 +542,7 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
     plan.huge_pages = huge_pages;
     const membrane_copy_fn copy_fn = ledger_is_discrete(f->ledger) ? experts_host_copy : copy_on_stream;
     ok = experts_create(f->ledger, f->units, (uint32_t)f->n_layers, E, plan_order, &plan, ARENA_GRAIN,
-                        FWD_FETCH_THREADS, copy_fn, NULL, f->ahead_limit, false, &ex, err);
+                        OSMOS_EXPERT_READERS, copy_fn, NULL, f->ahead_limit, false, &ex, err);
     f->mem = ex.mem, f->hs = ex.slots, f->hs_stream = ex.stream;
     if (ok && ns > 1u)
       for (uint32_t d = 1; d < ns; d++)
@@ -551,13 +554,13 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
   return ok;
 }
 
-void fwd_whole_init(Forward *f)
+bool fwd_whole_init(Forward *f, char *err)
 {
   if (f->whole_checked)
-    return;
+    return true;
   f->whole_checked = true;
   if (f->mem && !membrane_whole(f->mem))
-    return;
+    return true;
   const uint32_t L = (uint32_t)f->n_layers, E = (uint32_t)f->g->n_experts;
   const size_t n = (size_t)L * E;
   const void **tab = NULL;
@@ -565,7 +568,7 @@ void fwd_whole_init(Forward *f)
   {
     tab = calloc(n * 3u, sizeof *tab);
     if (!tab)
-      return;
+      return osmos_fail(err, "out of memory (whole-resident expert table)");
     for (int l = f->layer_lo; l < f->layer_hi; l++)
       for (uint32_t e = 0; e < E; e++)
       {
@@ -580,7 +583,7 @@ void fwd_whole_init(Forward *f)
   {
     tab = experts_ready_tab(f->mem, L, E, 3);
     if (!tab)
-      return;
+      return osmos_fail(err, "out of memory (whole-resident expert table)");
   }
   const bool ok = fwd_alloc(&f->bufs, &f->exp_tab, n * 3 * sizeof *tab) &&
                   fwd_put((void *)f->exp_tab, tab, n * 3 * sizeof *tab) &&
@@ -601,9 +604,10 @@ void fwd_whole_init(Forward *f)
       hipStreamDestroy(f->s2), f->s2 = NULL;
     free(f->picks_all), f->picks_all = NULL;
     free(f->picks_tmp), f->picks_tmp = NULL;
-    return;
+    return gpu_fail_alloc(f->ledger, err, "GPU/host allocation refused (whole-resident experts)");
   }
   f->whole = true;
+  return true;
 }
 
 bool fwd_oa_tables(Forward *f, char *err)

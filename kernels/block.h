@@ -187,6 +187,13 @@ __device__ __attribute__((always_inline)) inline int wave_pick(const float* v, u
 
 __device__ inline float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ inline float silu(float x) { return x / (1.0f + expf(-x)); }
+// NaN-preserving SwiGLU with symmetric u-clamp and upper g-clamp (matches scalar swiglu_kernel & lane_swiglu 0-ULP)
+__device__ inline float swiglu_clamped(float g, float u, float lim) {
+  const float gv = g > lim ? lim : g;
+  const float u1 = u < -lim ? -lim : u;
+  const float uv = u1 > lim ? lim : u1;
+  return silu(gv) * uv;
+}
 // ggml's Q8_0 block (quantize_row_q8_0): N values v[0], v[stride], ...: amax, d = amax / 127, q = round(x * (1 / d))
 // (half away from zero) into q[0 .. N); d returned for the caller to store as f16 where its record keeps it
 template <int N> __device__ inline float q8_0_block(const float* v, uint64_t stride, uint8_t* q) {

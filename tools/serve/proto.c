@@ -110,14 +110,20 @@ void emit_done_q(const Multi *m, long long rid, long long produced, uint32_t pro
     out_q("DONE %lld %u %.1f %.1f %s %lld %lld %u 0 0\n", produced, prompt, pms, dms, why, acc, drafted, reused);
 }
 
-void emit_pp(const Multi *m, const Lane *ln, uint32_t n, double ms)
+void emit_pp_q(const Multi *m, const Lane *ln, uint32_t n, double ms)
 {
   const double rate = ms > 0.0 ? (ln->c->held.n - ln->reused) / (ms / 1e3) : 0.0;
   const char *via = ln->c->via ? ln->c->via : "none";
   if (m->framed)
-    out("PP %lld %u %u %.1f %.1f %u %s\n", ln->g.rid, ln->c->held.n, n, ms, rate, ln->reused, via);
+    out_q("PP %lld %u %u %.1f %.1f %u %s\n", ln->g.rid, ln->c->held.n, n, ms, rate, ln->reused, via);
   else
-    out("PP %u %u %.1f %.1f %u %s\n", ln->c->held.n, n, ms, rate, ln->reused, via);
+    out_q("PP %u %u %.1f %.1f %u %s\n", ln->c->held.n, n, ms, rate, ln->reused, via);
+}
+
+void emit_pp(const Multi *m, const Lane *ln, uint32_t n, double ms)
+{
+  emit_pp_q(m, ln, n, ms);
+  (void)out_flush();
 }
 
 void emit_img(const Multi *m, bool has_rid, long long rid, const char *hash, const OsmosImage *im)

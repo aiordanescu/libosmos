@@ -4,6 +4,7 @@
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 
 /* Q5_K dense matrices whose rows are whole MM_TILEs (and cols whole Q5_K blocks) are repacked at upload to Q5_KR;
@@ -19,10 +20,7 @@ uint32_t ink2_type(const GgufTensor *t) { return ink2_repacks_q5k(t) ? QUANT_Q5_
 
 bool ink2_is_w4(const Ink2Forward *f, const GgufTensor *t)
 {
-  if (!f || !f->w4_m || !t)
-    return false;
-  const Gguf *m = f->w->model;
-  return t >= m->tensors && t < m->tensors + m->n_tensors && f->w4_m[t - m->tensors] != 0;
+  return f && gpu_tensor_flagged(f->w->model, f->w4_m, t);
 }
 
 uint32_t ink2_mat_type(const Ink2Forward *f, const GgufTensor *t)
@@ -46,15 +44,16 @@ bool ink2_mv(const GgufTensor *t, const void *w, const float *x, uint32_t n, flo
 
 bool ink2_mat(Ink2Forward *f, const GgufTensor *t, const void *w, const float *x, uint32_t n, float *y)
 {
-  const uint32_t rows = (uint32_t)t->dims[1], cols = (uint32_t)t->dims[0], type = ink2_mat_type(f, t);
-  if (type == INK2_TYPE_W4A4)
-  {
-    const W4a4Act act = {f->w4_x_q, f->w4_x_sx, cols, f->max_tokens};
-    return w4a4_quant_x(x, cols, n, cols, &act, f->st) && w4a4_mat(w, rows, cols, &act, n, y, rows, f->st);
-  }
-  if (!ink2_mm_takes(f, type, rows, cols))
-    return mv_strided(type, w, rows, cols, x, cols, n, y, rows, f->st);
-  return mm_tokens(type, w, rows, y, rows, NULL, 0, NULL, 0, cols, x, cols, n, f->x16, f->overflow, false, f->st);
+  const uint32_t rows = (uint32_t)t->dims[1], cols = (uint32_t)t->dims[0];
+  const bool w4 = ink2_is_w4(f, t);
+  const GpuMatCtx c = {.stream = f->st,
+                       .x16 = f->x16,
+                       .overflow = f->overflow,
+                       .x16_tokens = f->x16_rows,
+                       .allow_bf16_mm = f->bf16_mm,
+                       .prefer_mm_tile = false,
+                       .w4_act = {f->w4_x_q, f->w4_x_sx, cols, f->max_tokens}};
+  return gpu_mat_one(&c, w4 ? t->type : ink2_type(t), w4, w, rows, cols, x, cols, n, y, rows, true);
 }
 
 bool ink2_mat2(Ink2Forward *f, const GgufTensor *t0, const void *w0, float *y0, const GgufTensor *t1, const void *w1,

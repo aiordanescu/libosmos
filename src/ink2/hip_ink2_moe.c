@@ -335,7 +335,7 @@ bool ink2_moe(Ink2Forward *f, int l, int next_l, uint32_t n, char *err)
     return moe_q8(f, l, n, &rt, hw, f->m_build + off0, tb_cap - off0, err);
   }
   uint32_t ne = 0;
-  if (!moe_entries(&rt, MM_MAX_TOKENS, f->m_ent, f->m_key, &ne))
+  if (!moe_entries(&rt, MM_MAX_TOKENS, f->m_ent, &ne))
     return osmos_fail(err, "the experts' entries refused");
   const uint32_t slots = rt.slots;
   MoeStage st = {f->m_build, (uint8_t *)f->m_dev, 0, ink2_table_bytes((uint64_t)f->max_tokens * K, E)};

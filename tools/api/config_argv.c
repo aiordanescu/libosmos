@@ -91,6 +91,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push(argv, &n, "--stats");
   if (ok && c->slots_off)
     ok = push(argv, &n, "--no-slots");
+  if (ok && c->slot_shared)
+    ok = push(argv, &n, "--slot-shared");
   if (ok && c->slot_dir[0])
     ok = push2(argv, &n, "--slot-dir", c->slot_dir);
   const struct

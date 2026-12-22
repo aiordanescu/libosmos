@@ -177,13 +177,7 @@ bool vision_muse_encode(OsmosVision *v, uint32_t gh, uint32_t gw, const OsmosVis
   ok = ok && vision_tap(v, taps ? taps->embed : NULL, v->h, (uint64_t)n * e * VISION_F, err);
 
   for (uint32_t i = 0; ok && i < s->n_layer; i++)
-  {
-    ok = block_muse(v, &v->layer[i], i, n, err);
-    ok = ok && vision_tap(v, taps && i == 0 ? taps->block_first : NULL, v->h, (uint64_t)n * e * VISION_F, err) &&
-         vision_tap(v, taps && i + 1u == s->n_layer ? taps->block_last : NULL, v->h, (uint64_t)n * e * VISION_F, err) &&
-         vision_tap(v, taps && taps->blocks ? taps->blocks + (uint64_t)i * n * e : NULL, v->h,
-                    (uint64_t)n * e * VISION_F, err);
-  }
+    ok = block_muse(v, &v->layer[i], i, n, err) && vision_layer_taps(v, taps, i, n, err);
   RUN(vit_layernorm(v->h, n, e, v->post_w, v->post_b, s->eps, v->a, NULL, 1, v->overflow, v->stream), "post_ln");
   ok = ok && vision_tap(v, taps ? taps->post_ln : NULL, v->a, (uint64_t)n * e * VISION_F, err);
 

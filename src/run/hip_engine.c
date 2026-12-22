@@ -15,6 +15,8 @@
 #include "osmos/mem/tier.h"
 #include "osmos/err_hip.h"
 
+_Static_assert(OSMOS_MAX_GPUS == OSMOS_MAX_DEVICES, "GPU device caps match");
+
 /* the dispatch: a model's family by its file's general.architecture, then every call that family's */
 
 static const OsmosFamily *const families[] = {&osmos_ds4, &osmos_q4x, &osmos_ink2, &osmos_lfm3,
@@ -127,7 +129,7 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
       {o->int4, OSMOS_TAKES_INT4, "int4 (opt-in W4A4 execution)"},
       {o->kv_q4, OSMOS_TAKES_KV_Q4, "kv_q4 (Mistral 5's Q4_0 KV cache)"},
       {o->devices != NULL, OSMOS_TAKES_DEVICES, "devices (DeepSeek, Mistral 5 & Qwen4's multi-GPU layer split)"},
-      {o->cpu_threads > 0, OSMOS_TAKES_CPU_THREADS, "cpu_threads (DeepSeek & Mistral 5's CPU offload)"},
+      {o->cpu_threads != 0, OSMOS_TAKES_CPU_THREADS, "cpu_threads (DeepSeek & Mistral 5's CPU offload)"},
   };
   for (size_t i = 0; i < sizeof opt / sizeof *opt; i++)
     if (opt[i].set && !(f->takes & opt[i].bit))
@@ -148,6 +150,8 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
     return osmos_fail(err, "both int4 and no_int8 given"), NULL;
   if (o->int4_dense && !o->int4)
     return osmos_fail(err, "int4_dense without int4"), NULL;
+  if (o->cpu_threads < 0)
+    return osmos_fail(err, "cpu_threads must be >= 0"), NULL;
   const char *opt = untaken(m->fam, o);
   if (opt) /* (refused before anything is made, the family named) */
     return engine_named(m->fam, err, osmos_fail(err, "an option it does not take: %s", opt)), NULL;
@@ -397,7 +401,10 @@ static KeptView kept_of(const Osmos *e)
 static const float *row_of(const Osmos *e, uint32_t row)
 {
   const KeptView k = kept_of(e);
-  return kept_row(&k, row);
+  const float *dev = kept_row(&k, row);
+  if (!dev || (k.settle && !k.settle(k.settle_ctx)))
+    return NULL;
+  return dev;
 }
 
 const float *osmos_logits(const Osmos *e, uint32_t row) { return e ? row_of(e, row) : NULL; }
@@ -437,12 +444,19 @@ bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t
 
 bool osmos_sampled(const OsmosSampling *s) { return s && isfinite(s->temperature) && s->temperature > 0; }
 
+static bool sampling_valid(const OsmosSampling *s, char err[OSMOS_ERR])
+{
+  if (!(s->temperature < 1e30f) || !(s->top_p > 0 && s->top_p <= 1) || !(s->min_p >= 0 && s->min_p <= 1))
+    return osmos_fail(err, "sampling: temperature finite and above 0, top_p in (0, 1], min_p in [0, 1]");
+  return true;
+}
+
 static bool draw_batch_u(Osmos *e, const float *dev, uint32_t rows, uint32_t stride, const KeptView *k,
                          const OsmosSampling *s, const uint64_t *seeds, const uint64_t *pos, uint64_t pos0,
                          int32_t *ids, char err[OSMOS_ERR])
 {
-  if (!(s->temperature < 1e30f) || !(s->top_p > 0 && s->top_p <= 1) || !(s->min_p >= 0 && s->min_p <= 1))
-    return osmos_fail(err, "sampling: temperature finite and above 0, top_p in (0, 1], min_p in [0, 1]");
+  if (!sampling_valid(s, err))
+    return false;
   const hipStream_t st = (hipStream_t)(k ? k->stream : NULL);
   for (uint32_t off = 0; off < rows; off += OSMOS_SAMPLE_MAX)
   {
@@ -516,8 +530,8 @@ bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_
     return osmos_greedy_except(e, row, except, n, id, err);
   if (!e || !id || (n && !except))
     return osmos_fail(err, "no engine, or no exceptions list");
-  if (!(s->temperature < 1e30f) || !(s->top_p > 0 && s->top_p <= 1) || !(s->min_p >= 0 && s->min_p <= 1))
-    return osmos_fail(err, "sampling: temperature finite and above 0, top_p in (0, 1], min_p in [0, 1]");
+  if (!sampling_valid(s, err))
+    return false;
   const KeptView k = kept_of(e);
   const float *dev = kept_row(&k, row);
   if (!dev)

@@ -100,7 +100,7 @@ const char *muse_guide(const Json *v, const Json *bv)
 }
 
 /* esc() of v's JSON with the guide bv's JSON (the same length when bv is v's branch) */
-static void esc_dump_g(JsonBuf *out, const Json *v, const Json *bv)
+void muse_esc_dump_g(JsonBuf *out, const Json *v, const Json *bv)
 {
   JsonBuf a = {0}, b = {0};
   json_dump(&a, v);
@@ -216,8 +216,7 @@ bool muse_render_tool_defs(JsonBuf *out, const Json *tools, const Json *btools, 
       bool has_t = false, has_f = false;
       for (size_t j = 0; mem && mem->type == JSON_ARRAY && j < mem->n; j++)
       {
-        const Json *mf = json_get(mem->item[j], "function");
-        const Json *mfn = (mf && mf->type == JSON_OBJECT) ? mf : mem->item[j];
+        const Json *mfn = chat_fn_obj(mem->item[j]);
         const Json *dl = json_get(mfn, "defer_loading");
         has_t |= (!dl || dl->type != JSON_FALSE);
         has_f |= (dl && dl->type == JSON_FALSE);
@@ -260,8 +259,10 @@ bool muse_render_tool_defs(JsonBuf *out, const Json *tools, const Json *btools, 
           JsonBuf qn = {0}, qg = {0};
           json_put(&qn, nm->s, nm->len), json_puts(&qn, "."), json_put(&qn, mn->s, mn->len);
           json_put(&qg, gnm ? gnm : nm->s, nm->len), json_puts(&qg, "."), json_put(&qg, gmn ? gmn : mn->s, mn->len);
-          ok = !qn.oom && !qg.oom &&
-               fn_line(&fns, qn.p, qn.n, qg.n == qn.n ? qg.p : NULL, mfn, bmfn, ns_def ? !eager : bool_true(dl), err);
+          if (qn.oom || qg.oom)
+            out->oom = true, ok = osmos_fail(err, "out of memory");
+          else
+            ok = fn_line(&fns, qn.p, qn.n, qg.n == qn.n ? qg.p : NULL, mfn, bmfn, ns_def ? !eager : bool_true(dl), err);
           free(qn.p), free(qg.p);
         }
       }
@@ -318,24 +319,32 @@ bool muse_render_tool_defs(JsonBuf *out, const Json *tools, const Json *btools, 
 typedef struct MuseName
 {
   char *s, *g; /* the name as rendered and its guide (the client's own text: the sort and de-duplication key) */
+  size_t len, glen;
 } MuseName;
+
+static int cmp_bytes(const char *a, size_t al, const char *b, size_t bl)
+{
+  const size_t n = al < bl ? al : bl;
+  const int c = n ? memcmp(a, b, n) : 0;
+  return c ? c : (al > bl) - (al < bl);
+}
 
 static int cmp_name(const void *a, const void *b)
 {
   const MuseName *x = a, *y = b;
-  const int c = strcmp(x->g, y->g);
-  return c ? c : strcmp(x->s, y->s);
+  const int c = cmp_bytes(x->g, x->glen, y->g, y->glen);
+  return c ? c : cmp_bytes(x->s, x->len, y->s, y->len);
 }
 
 static bool push_name(MuseName *names, size_t *nn, const char *pre, const Json *nm, const Json *bnm, const char *post)
 {
   const char *g = muse_guide(nm, bnm);
   JsonBuf b = {0}, gb = {0};
-  json_puts(&b, pre), json_put(&b, nm->s, nm->len), json_puts(&b, post), json_put(&b, "", 1);
-  json_puts(&gb, pre), json_put(&gb, g ? g : nm->s, nm->len), json_puts(&gb, post), json_put(&gb, "", 1);
+  json_puts(&b, pre), json_put(&b, nm->s, nm->len), json_puts(&b, post);
+  json_puts(&gb, pre), json_put(&gb, g ? g : nm->s, nm->len), json_puts(&gb, post);
   if (b.oom || gb.oom)
     return free(b.p), free(gb.p), false;
-  names[*nn].s = b.p, names[*nn].g = gb.p, (*nn)++;
+  names[*nn] = (MuseName){b.p, gb.p, b.n, gb.n}, (*nn)++;
   return true;
 }
 
@@ -382,10 +391,10 @@ bool muse_render_recipients(JsonBuf *out, const Json *tools, const Json *btools,
               "# Valid recipients: \"self\", \"commentary\"");
     for (size_t i = 0; i < nn; i++)
     {
-      if (i && !strcmp(names[i].g, names[i - 1].g))
+      if (i && cmp_bytes(names[i].g, names[i].glen, names[i - 1].g, names[i - 1].glen) == 0)
         continue;
       json_puts(out, ", \"");
-      muse_esc_header_g(out, names[i].s, strlen(names[i].s), names[i].g, strlen(names[i].g));
+      muse_esc_header_g(out, names[i].s, names[i].len, names[i].g, names[i].glen);
       json_puts(out, "\"");
     }
     json_puts(out, ", \"user\".");
@@ -442,7 +451,7 @@ bool muse_render_atem(JsonBuf *out, const Json *tc, const Json *btc, char err[OS
     else if (v->type == JSON_STRING)
       muse_esc_g(out, v->s, v->len, muse_guide(v, bv), v->len);
     else
-      esc_dump_g(out, v, bv);
+      muse_esc_dump_g(out, v, bv);
     json_puts(out, MUSECHAT_PARAM_CLOSE "\n");
   }
   json_puts(out, MUSECHAT_INVOKE_CLOSE "\n" MUSECHAT_CALLS_CLOSE);

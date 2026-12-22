@@ -309,6 +309,28 @@ static void check_parse_and_header(void)
            !strcmp(json_str(j, "content"), ""));
     json_free(j), free(out.p);
   }
+  /* 0.35.2: lookahead role_of must not overwrite earlier message's error; non-object messages[i] refused;
+     m5chat_loose sets out->oom on NULL text/shape */
+  {
+    const char *bad_then_role =
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"bogus\"}]},{\"role\":\"wizard\",\"content\":\"x\"}]";
+    Json *m = json_parse(bad_then_role, strlen(bad_then_role), err);
+    JsonBuf out = {0};
+    assert(m && !m5chat_render(m, NULL, NULL, &out, err) && strstr(err, "unsupported content chunk type"));
+    free(out.p), json_free(m);
+
+    Json *bad_m = json_parse("[123]", 5, err);
+    const char *good_s = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    Json *good_br = json_parse(good_s, strlen(good_s), err);
+    out = (JsonBuf){0};
+    assert(bad_m && good_br && !m5chat_render_with(bad_m, good_br, NULL, NULL, &out, err) && err[0]);
+    free(out.p), json_free(bad_m), json_free(good_br);
+
+    out = (JsonBuf){0};
+    m5chat_loose(NULL, "x", 1, &out);
+    assert(out.oom);
+    free(out.p);
+  }
   printf("  parser, shaped defuse, refusals, header classifier, and loose fallback ok\n");
 }
 

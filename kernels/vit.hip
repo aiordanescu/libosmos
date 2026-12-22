@@ -104,10 +104,11 @@ __global__ void layernorm_kernel(const float* __restrict__ x, uint32_t n, uint32
     const float rstd = 1.0f / sqrtf(var);
     bool bad = !isfinite(mean) || !isfinite(var) || !isfinite(rstd);
     for (uint32_t k = 0, c = threadIdx.x; c < dim; c += kThreads, k++) {
-      const float o = (xv[k] - mean) * rstd * w[c] + b[c];
+      float o = (xv[k] - mean) * rstd * w[c] + b[c];
       if (y) y[(uint64_t) t * dim + c] = o;
       if (x16) {
         bad |= !(fabsf(o) <= mm::kF16Max);
+        osmos_keep(o);
         x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) o;
       }
     }
@@ -126,10 +127,11 @@ __global__ void layernorm_kernel(const float* __restrict__ x, uint32_t n, uint32
   const float rstd = 1.0f / sqrtf(var);
   bool bad = !isfinite(mean) || !isfinite(var) || !isfinite(rstd);
   for (uint32_t c = threadIdx.x; c < dim; c += kThreads) {
-    const float o = (xr[c] - mean) * rstd * w[c] + b[c];
+    float o = (xr[c] - mean) * rstd * w[c] + b[c];
     if (y) y[(uint64_t) t * dim + c] = o;
     if (x16) {
       bad |= !(fabsf(o) <= mm::kF16Max);
+      osmos_keep(o);
       x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) o;
     }
   }
@@ -159,10 +161,11 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x, uint32_t n, uint32_t
     const float rstd = rsqrtf(ms);
     bool bad = !isfinite(ms) || !isfinite(rstd);
     for (uint32_t k = 0, c = threadIdx.x; c < dim; c += kThreads, k++) {
-      const float o = xv[k] * rstd * w[c];
+      float o = xv[k] * rstd * w[c];
       if (y) y[(uint64_t) t * dim + c] = o;
       if (x16) {
         bad |= !(fabsf(o) <= mm::kF16Max);
+        osmos_keep(o);
         x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) o;
       }
     }
@@ -175,10 +178,11 @@ __global__ void rmsnorm_kernel(const float* __restrict__ x, uint32_t n, uint32_t
   const float rstd = rsqrtf(ms);
   bool bad = !isfinite(ms) || !isfinite(rstd);
   for (uint32_t c = threadIdx.x; c < dim; c += kThreads) {
-    const float o = xr[c] * rstd * w[c];
+    float o = xr[c] * rstd * w[c];
     if (y) y[(uint64_t) t * dim + c] = o;
     if (x16) {
       bad |= !(fabsf(o) <= mm::kF16Max);
+      osmos_keep(o);
       x16[mm::x16_at(row, c0 + c, xts)] = (_Float16) o;
     }
   }
@@ -236,10 +240,12 @@ __global__ void bias_act_vec_kernel(const float* __restrict__ y, uint32_t n, uin
   bool bad = false;
 #pragma unroll
   for (uint32_t e = 0; e < kActVec; e++) {
-    bad |= !(fabsf(v[e]) <= mm::kF16Max);
-    const _Float16 h = (_Float16) v[e];
+    float ve = v[e];
+    bad |= !(fabsf(ve) <= mm::kF16Max);
+    osmos_keep(ve);
+    const _Float16 h = (_Float16) ve;
     hi[e] = h;
-    if (x16_lo) lo[e] = (_Float16) (v[e] - (float) h);
+    if (x16_lo) lo[e] = (_Float16) (ve - (float) h);
   }
   if (bad) atomicOr(overflow, 1);
   const uint64_t off = mm::x16_at(t, c, xts);
@@ -659,6 +665,7 @@ __global__ __launch_bounds__(256) void up_bias_act_kernel(const uint8_t* __restr
           val = act == VIT_GELU_TANH ? gelu_tanh(z) : gelu_erf(z);
           bad |= !(fabsf(val) <= mm::kF16Max);
         }
+        osmos_keep(val);
         const _Float16 hv = (_Float16) val;
         ep_hi[col * (RM * kTile) + i * kTile + rr] = hv;
         if (x16_lo) ep_lo[col * (RM * kTile) + i * kTile + rr] = (_Float16) (val - (float) hv);
@@ -886,10 +893,14 @@ __global__ __launch_bounds__(kThreads) void qkv_rope_tile_kernel(const float* __
       const float k1 = b ? (row[dim + a1] + b[dim + a1]) : row[dim + a1];
       const float v0 = b ? (row[2 * dim + a0] + b[2 * dim + a0]) : row[2 * dim + a0];
       const float v1 = b ? (row[2 * dim + a1] + b[2 * dim + a1]) : row[2 * dim + a1];
-      const float qa = q0 * c + (-q1) * s, qb = q1 * c + q0 * s;
-      const float ka = k0 * c + (-k1) * s, kb = k1 * c + k0 * s;
+      float qa = q0 * c + (-q1) * s, qb = q1 * c + q0 * s;
+      float ka = k0 * c + (-k1) * s, kb = k1 * c + k0 * s;
       bad |= !(fabsf(qa) <= mm::kF16Max && fabsf(qb) <= mm::kF16Max && fabsf(ka) <= mm::kF16Max &&
                fabsf(kb) <= mm::kF16Max && fabsf(v0) <= mm::kF16Max && fabsf(v1) <= mm::kF16Max);
+      osmos_keep(qa);
+      osmos_keep(qb);
+      osmos_keep(ka);
+      osmos_keep(kb);
       const _Float16 qah = (_Float16) qa, qbh = (_Float16) qb;
       const _Float16 kah = (_Float16) ka, kbh = (_Float16) kb;
       s_qh[r][d] = qah, s_ql[r][d] = (_Float16) (qa - (float) qah);
@@ -977,10 +988,14 @@ __global__ __launch_bounds__(kThreads) void qkv_rope_muse_tile_kernel(
       const float k1 = kb ? (kr[d1] + kb[hbase + d1]) : kr[d1];
       const float v0 = vb ? (vr[d0] + vb[hbase + d0]) : vr[d0];
       const float v1 = vb ? (vr[d1] + vb[hbase + d1]) : vr[d1];
-      const float qa = q0 * c + (-q1) * s, qb_ = q1 * c + q0 * s;
-      const float ka = k0 * c + (-k1) * s, kb_ = k1 * c + k0 * s;
+      float qa = q0 * c + (-q1) * s, qb_ = q1 * c + q0 * s;
+      float ka = k0 * c + (-k1) * s, kb_ = k1 * c + k0 * s;
       bad |= !(fabsf(qa) <= mm::kF16Max && fabsf(qb_) <= mm::kF16Max && fabsf(ka) <= mm::kF16Max &&
                fabsf(kb_) <= mm::kF16Max && fabsf(v0) <= mm::kF16Max && fabsf(v1) <= mm::kF16Max);
+      osmos_keep(qa);
+      osmos_keep(qb_);
+      osmos_keep(ka);
+      osmos_keep(kb_);
       const _Float16 qah = (_Float16) qa, qbh = (_Float16) qb_;
       const _Float16 kah = (_Float16) ka, kbh = (_Float16) kb_;
       s_qh[r][d0] = qah, s_ql[r][d0] = (_Float16) (qa - (float) qah);
@@ -1242,8 +1257,10 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
       for (int j = 0; j < 8; j++) {
         const uint32_t r16 = osmos_acc_row(j), c16 = osmos_acc_col(j);
         const uint32_t row = qt * kTile + r16, d = (uint32_t) dt * kTile + c16;
-        const float v = (row < n && d < hd) ? o[dt][j] / l[osmos_slot(j)] : 0.0f;
+        const float ls = l[osmos_slot(j)];
+        float v = (row < n && d < hd && ls > 0.0f) ? o[dt][j] / ls : 0.0f;
         bad |= (d < hd) && !(fabsf(v) <= mm::kF16Max);
+        osmos_keep(v);
         pw[r16 * kTile + c16] = (_Float16) v;
       }
       osmos_wave_barrier();
@@ -1259,8 +1276,10 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
       for (int j = 0; j < 8; j++) {
         const uint32_t row = qt * kTile + osmos_acc_row(j), d = dt * kTile + osmos_acc_col(j);
         if (row >= n16 || d >= hd) continue;
-        const float v = row < n ? o[dt][j] / l[osmos_slot(j)] : 0.0f;
+        const float ls = l[osmos_slot(j)];
+        float v = (row < n && ls > 0.0f) ? o[dt][j] / ls : 0.0f;
         bad |= !(fabsf(v) <= mm::kF16Max);
+        osmos_keep(v);
         x16[mm::x16_at(row, head * hd + d, xts)] = (_Float16) v;
       }
   }
@@ -1284,15 +1303,18 @@ bool attn_launch(const void* q16, const void* k16, const void* vt16, uint32_t n,
 extern "C" bool vit_patch_embed(const float* px, uint32_t n, uint32_t k, const float* w, const float* b, uint32_t dim,
                                 const int32_t* taps, const float* wts, const float* pos, float* h, void* stream) {
   const bool has_pos = taps || wts || pos;
-  if (!px || !n || !k || !w || !dim || !h || (has_pos && (!taps || !wts || !pos))) return false;
-  patch_embed_kernel<<<dim3(whole(dim, kPeTile) / kPeTile, whole(n, kPeTile) / kPeTile), kThreads, 0, st(stream)>>>(
+  const uint32_t gy = whole(n, kPeTile) / kPeTile;
+  if (!px || !n || !k || !w || !dim || !h || (has_pos && (!taps || !wts || !pos)) || gy > launches::kMaxGridY)
+    return false;
+  patch_embed_kernel<<<dim3(whole(dim, kPeTile) / kPeTile, gy), kThreads, 0, st(stream)>>>(
       px, n, k, w, b, dim, taps, wts, pos, h);
   return ok();
 }
 
 extern "C" bool vit_layernorm(const float* x, uint32_t n, uint32_t dim, const float* w, const float* b, float eps,
                               float* y, void* x16, uint32_t group, int32_t* overflow, void* stream) {
-  if (!x || !n || !dim || !w || !b || (!y && !x16) || !group || n % group || (x16 && (!overflow || (group * dim) % kTile)))
+  if (!x || !n || !dim || !w || !b || !launches::eps_ok(eps) || (!y && !x16) || !group || n % group ||
+      (x16 && (!overflow || (group * dim) % kTile)))
     return false;
   const uint32_t rows = x16 ? whole(n / group, kTile) * group : n;  // x16's whole tiles: their pad rows zero
   layernorm_kernel<<<rows, kThreads, 0, st(stream)>>>(x, n, dim, w, b, eps, y, (_Float16*) x16, group, overflow);
@@ -1301,7 +1323,8 @@ extern "C" bool vit_layernorm(const float* x, uint32_t n, uint32_t dim, const fl
 
 extern "C" bool vit_rmsnorm(const float* x, uint32_t n, uint32_t dim, const float* w, float eps, float* y, void* x16,
                             uint32_t group, int32_t* overflow, void* stream) {
-  if (!x || !n || !dim || !w || (!y && !x16) || !group || n % group || (x16 && (!overflow || (group * dim) % kTile)))
+  if (!x || !n || !dim || !w || !launches::eps_ok(eps) || (!y && !x16) || !group || n % group ||
+      (x16 && (!overflow || (group * dim) % kTile)))
     return false;
   const uint32_t rows = x16 ? whole(n / group, kTile) * group : n;
   rmsnorm_kernel<<<rows, kThreads, 0, st(stream)>>>(x, n, dim, w, eps, y, (_Float16*) x16, group, overflow);

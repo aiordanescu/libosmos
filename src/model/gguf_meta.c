@@ -122,6 +122,59 @@ bool meta_real(GgufMeta *m, const char *key, float *out)
   return true;
 }
 
+bool meta_real_nonneg(GgufMeta *m, const char *key, float *out)
+{
+  const GgufKv *kv = meta_find(m, key, GGUF_FLOAT32);
+  if (!kv)
+    return false;
+  if (!isfinite(kv->v.f) || !(kv->v.f >= 0))
+    return meta_fail(m, key, "not finite and non-negative");
+  *out = (float)kv->v.f;
+  return true;
+}
+
+bool meta_rope_base_ok(GgufMeta *m, const char *key, float *out)
+{
+  const GgufKv *kv = meta_find(m, key, GGUF_FLOAT32);
+  if (!kv)
+    return false;
+  if (!isfinite(kv->v.f) || !(kv->v.f > 1.0))
+    return meta_fail(m, key, "not finite and above 1");
+  *out = (float)kv->v.f;
+  return true;
+}
+
+bool meta_rope_base_valid(float base, int rope_dim)
+{
+  if (!isfinite(base) || !(base > 1.0f) || rope_dim < 2 || (rope_dim & 1))
+    return false;
+  const double p = pow((double)base, (double)(rope_dim - 2) / (double)rope_dim);
+  const float inv = (float)(1.0 / p);
+  return isfinite(p) && p > 0.0 && isfinite(inv) && inv > 0.0f;
+}
+
+bool meta_rope_base_for(GgufMeta *m, const char *key, int rope_dim, float *out)
+{
+  if (!meta_real(m, key, out))
+    return false;
+  if (!meta_rope_base_valid(*out, rope_dim))
+    return meta_fail(m, key, "not > 1 or overflows rotary frequencies");
+  return true;
+}
+
+bool meta_floats_pos(GgufMeta *m, const char *key, size_t n, float *out)
+{
+  const GgufKv *kv = meta_find(m, key, GGUF_ARRAY);
+  if (!kv)
+    return false;
+  if (kv->item != GGUF_FLOAT32 || kv->n < n)
+    return meta_fail(m, key, "not enough floats");
+  for (size_t i = 0; i < n; i++)
+    if (!isfinite(out[i] = ((const float *)kv->v.items)[i]) || !(out[i] > 0))
+      return meta_fail(m, key, "not finite and positive");
+  return true;
+}
+
 bool meta_text_is(GgufMeta *m, const char *key, const char *want)
 {
   const GgufKv *kv = meta_find(m, key, GGUF_STRING);
@@ -212,6 +265,22 @@ const GgufTensor *gguf_claim_tensor(const Gguf *model, bool *taken, const char *
     return NULL;
   taken[t - model->tensors] = true;
   return t;
+}
+
+bool gguf_claim_roles(const Gguf *model, bool *taken, const GgufRole *roles, size_t n, char *err)
+{
+  for (size_t i = 0; i < n; i++)
+  {
+    const GgufRole *r = &roles[i];
+    if (r->optional && !gguf_tensor(model, r->name))
+    {
+      *r->out = NULL;
+      continue;
+    }
+    if (!(*r->out = gguf_claim_tensor(model, taken, r->name, r->dims, r->n_dims, r->path, r->types_mask, err)))
+      return false;
+  }
+  return true;
 }
 
 bool gguf_check_unclaimed(const Gguf *model, const bool *taken, bool (*ignore)(const char *name, const void *arg),

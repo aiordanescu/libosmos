@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "fd_io.h"
 #include "osmos/mem/rowread.h"
 
 #define ROWREAD_CACHE_WAYS 4
@@ -146,21 +147,6 @@ uint32_t rowread_take(uint32_t n, int threads)
   return even < 1 ? 1u : even > ROWREAD_TAKE ? ROWREAD_TAKE : (uint32_t)even;
 }
 
-static bool pread_full(int fd, uint8_t *dst, uint32_t bytes, uint64_t off)
-{
-  uint32_t got = 0;
-  while (got < bytes)
-  {
-    const ssize_t n = pread(fd, dst + got, bytes - got, (off_t)(off + got));
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      return false;
-    got += (uint32_t)n;
-  }
-  return true;
-}
-
 static void read_one_cached(Rowread *r, uint64_t off, uint8_t *dst)
 {
   RowCache *c = r->cache;
@@ -236,7 +222,7 @@ static void read_one_cached(Rowread *r, uint64_t off, uint8_t *dst)
     /* All 4 ways pinned in-flight or waking: direct unlocked pread (deadlock-free) */
     st->misses++;
     pthread_mutex_unlock(&st->mu);
-    if (!pread_full(r->fd, dst, bytes, off))
+    if (!fd_pread_full(r->fd, dst, bytes, off))
       atomic_store(&r->failed, true);
     return;
   }
@@ -247,7 +233,7 @@ static void read_one_cached(Rowread *r, uint64_t off, uint8_t *dst)
   st->misses++;
   pthread_mutex_unlock(&st->mu);
 
-  const bool ok = pread_full(r->fd, dst, bytes, off);
+  const bool ok = fd_pread_full(r->fd, dst, bytes, off);
   if (ok)
     memcpy(slot_ptr(c, s, vic), dst, bytes); /* way is exclusively owned while ROW_INFLIGHT */
   else
@@ -282,7 +268,7 @@ static void read_rows(Rowread *r)
       uint8_t *dst = r->dst + (uint64_t)i * r->bytes;
       if (cached)
         read_one_cached(r, r->offset[i], dst);
-      else if (!pread_full(r->fd, dst, r->bytes, r->offset[i]))
+      else if (!fd_pread_full(r->fd, dst, r->bytes, r->offset[i]))
         atomic_store(&r->failed, true);
     }
   }

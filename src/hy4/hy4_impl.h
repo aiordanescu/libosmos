@@ -5,11 +5,14 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
-#include <time.h>
 
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/joint.h"
+#include "osmos/gpu/mat_dispatch.h"
+#include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/gpu/step_common.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/hy4/forward.h"
 #include "osmos/mem/experts.h"
@@ -30,24 +33,6 @@
 #define HY4_TOK_MASK (HY4_TOK_RING - 1u)
 #define HY4_SCORE_ROWS 256
 #define HY4_DFLY_KEEP (HY4_MAX_BACK + 1)
-
-/* matrices sharing one input on decode (concatenated by type into one matrix per run) */
-#define HY4_JOINT_MAX 6
-#define HY4_TYPE_W4A4 0x77346134u
-typedef struct Hy4Joint
-{
-  uint32_t n_runs, total;
-  struct
-  {
-    uint32_t type, rows, off;
-    const void *w;
-    uint32_t n_mem;
-    uint8_t mem[HY4_JOINT_MAX];
-    uint32_t m_rows[HY4_JOINT_MAX];
-    const void *m_w[HY4_JOINT_MAX]; /* per-member weights for HY4_TYPE_W4A4 (zero concat copy) */
-  } run[HY4_JOINT_MAX];
-  uint32_t off[HY4_JOINT_MAX];
-} Hy4Joint;
 
 struct Hy4Forward
 {
@@ -135,19 +120,13 @@ struct Hy4Forward
   void *ix_spread; /* standalone ledger-named HY4_IX_SPREAD allocation (SCOPE.md fault seam) */
   AttnCore *mla[HY4_MAX_LAYERS];
 
-  Hy4Joint j_attn[HY4_MAX_LAYERS], j_qb[HY4_MAX_LAYERS], j_ffn[HY4_MAX_LAYERS];
+  GpuJoint j_attn[HY4_MAX_LAYERS], j_qb[HY4_MAX_LAYERS], j_ffn[HY4_MAX_LAYERS];
   void **joints;
   bool *in_joint;
 
   /* Streamed-MoE host/pinned buffers (allocated ONLY when !f->whole) */
-  int32_t *h_rgidx, *h_rhidx, *h_rcnt, *h_sidx;
-  uint64_t *rkey;
-  uint32_t *h_estart, *h_by, *h_run;
-  MoeEntry *h_ent;
-  uint8_t *moe_build, *moe_pin;
+  MoeHostScratch moe_sc;
   uint64_t moe_cap;
-  int32_t *pin_idx;
-  float *pin_w;
 
   /* Routed experts behind membrane */
   Experts ex;
@@ -216,7 +195,7 @@ AttnCoreDesc hy4_mla_desc(const Hy4Forward *f, int l);
 
 /* Dense / joint / per-head matmuls (hip_hy4_mat.c) */
 bool hy4_is_w4(const Hy4Forward *f, const GgufTensor *t);
-uint32_t hy4_mat_type(const Hy4Forward *f, const GgufTensor *t);
+bool hy4_mm_ok(const Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols);
 bool hy4_mat(Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
              bool read);
 bool hy4_mat_on(Hy4Forward *f, const GgufTensor *t, uint32_t rows, float *y, const float *x, uint32_t cols, uint32_t n,
@@ -225,8 +204,8 @@ bool hy4_mat_raw(Hy4Forward *f, uint32_t type, const void *w, uint32_t rows, uin
                  float *y, bool read);
 bool hy4_mat_pair(Hy4Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
                   float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready);
-bool hy4_joint(Hy4Forward *f, const Hy4Joint *j, uint32_t cols, const float *x, float *out);
-bool hy4_joint_n(Hy4Forward *f, const Hy4Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts);
+bool hy4_joint(Hy4Forward *f, const GpuJoint *j, uint32_t cols, const float *x, float *out);
+bool hy4_joint_n(Hy4Forward *f, const GpuJoint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts);
 bool hy4_heads_mm(Hy4Forward *f, const void *const *tab, uint32_t heads, uint32_t rows, uint32_t cols, const float *x,
                   uint32_t xs, uint32_t xh, uint32_t n, float *y, uint32_t ys, const uint32_t *yo);
 
@@ -258,19 +237,12 @@ bool hy4_upload(Hy4Forward *f, char *err);
 
 bool hy4_seen(Hy4Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 
-static inline double hy4_now(void)
-{
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
-}
-
 static inline bool hy4_part_done(Hy4Forward *f, int k, double *t)
 {
   if (f->pf.on < 2 || f->pf.read != (f->pf.on > 2))
     return true;
   const bool ok = gpu_stream_drain((void *)f->st);
-  const double now = hy4_now();
+  const double now = osmos_now_s();
   f->pf.part_s[k] += now - *t, *t = now;
   return ok;
 }
@@ -280,7 +252,7 @@ static inline bool hy4_draft_part(Hy4Forward *f, int k, double *t)
   if (f->pf.on < 2)
     return true;
   const bool ok = gpu_stream_drain((void *)f->st);
-  const double now = hy4_now();
+  const double now = osmos_now_s();
   f->pf.part_s[k] += now - *t, *t = now;
   return ok;
 }

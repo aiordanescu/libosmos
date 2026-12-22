@@ -161,10 +161,14 @@ static Rows rows_of(RecurHist *h, const RecurRows *x, bool *ok)
     }
     for (uint32_t t = 0; t < x->n; t++)
       h->staged[t] = x->prompt_row[t] != 0;
-    *ok = hipMemcpyAsync(h->flags, h->staged, x->n * sizeof *h->staged, hipMemcpyHostToDevice, NULL) == hipSuccess &&
-          hipEventRecord((hipEvent_t)h->flags_ev, NULL) == hipSuccess;
-    h->flags_pending = *ok;
-    memcpy(h->seen, x->prompt_row, x->n), h->seen_n = *ok ? x->n : 0;
+    const bool copied = hipMemcpyAsync(h->flags, h->staged, x->n * sizeof *h->staged, hipMemcpyHostToDevice, NULL) ==
+                        hipSuccess;
+    const bool recorded = copied && hipEventRecord((hipEvent_t)h->flags_ev, NULL) == hipSuccess;
+    if (copied && !recorded)
+      (void)gpu_stream_drain(NULL);
+    *ok = recorded;
+    h->flags_pending = recorded;
+    memcpy(h->seen, x->prompt_row, x->n), h->seen_n = recorded ? x->n : 0;
   }
   return ROWS_SOME;
 }

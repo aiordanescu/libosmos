@@ -26,66 +26,6 @@ static int effort_of(const Json *v, char *err)
   return e;
 }
 
-/* clone message: developer->system, reasoning->reasoning_content; strips tools/response_format when overridden or
-   absent on non-system messages (validated upfront in request_ds) */
-static Json *clone_ds_message(const Json *m, Json **tools_io, Json **rf_io, bool keep_native_rf, size_t *rem,
-                              bool *budget_hit)
-{
-  const bool take_tools = tools_io && *tools_io;
-  const bool take_rf = rf_io && *rf_io;
-  const Json *rv = json_get(m, "role");
-  bool has_rc = false, drop_rc = false;
-  json_msg_reasoning_flags(m, &has_rc, &drop_rc);
-  size_t count = 1 + (take_tools ? 1 : 0) + (take_rf ? 1 : 0);
-  for (size_t i = 0; i < m->n; i++)
-  {
-    const char *k = m->key[i];
-    const size_t kl = m->klen[i];
-    if (json_eq(k, kl, "role") || (json_eq(k, kl, "reasoning") && has_rc) ||
-        (drop_rc && json_eq(k, kl, "reasoning_content")) || json_eq(k, kl, "tools") ||
-        (!keep_native_rf && json_eq(k, kl, "response_format")))
-      continue;
-    count++;
-  }
-  Json *o = json_new_container(JSON_OBJECT, count, rem, budget_hit);
-  if (!o)
-    return NULL;
-  Json *role_v = rv && rv->type == JSON_STRING && json_eq(rv->s, rv->len, "developer")
-                     ? json_new_string("system", 6, rem, budget_hit)
-                 : rv && rv->type == JSON_STRING ? json_new_string(rv->s, rv->len, rem, budget_hit)
-                                                 : json_new_string("", 0, rem, budget_hit);
-  if (!json_obj_put(o, "role", 4, role_v, rem, budget_hit))
-    return json_free(o), NULL;
-  for (size_t i = 0; i < m->n; i++)
-  {
-    const char *k = m->key[i];
-    const size_t kl = m->klen[i];
-    if (json_eq(k, kl, "role") || (json_eq(k, kl, "reasoning") && has_rc) ||
-        (drop_rc && json_eq(k, kl, "reasoning_content")) || json_eq(k, kl, "tools") ||
-        (!keep_native_rf && json_eq(k, kl, "response_format")))
-      continue;
-    const bool is_r = json_eq(k, kl, "reasoning");
-    Json *val = json_clone_within(m->item[i], rem, budget_hit);
-    if (!json_obj_put(o, is_r ? "reasoning_content" : k, is_r ? 17 : kl, val, rem, budget_hit))
-      return json_free(o), NULL;
-  }
-  if (take_tools)
-  {
-    Json *t = *tools_io;
-    *tools_io = NULL;
-    if (!json_obj_put(o, "tools", 5, t, rem, budget_hit))
-      return json_free(o), NULL;
-  }
-  if (take_rf)
-  {
-    Json *rf = *rf_io;
-    *rf_io = NULL;
-    if (!json_obj_put(o, "response_format", 15, rf, rem, budget_hit))
-      return json_free(o), NULL;
-  }
-  return o;
-}
-
 static bool system_role(const Json *m)
 {
   const Json *rv = json_get(m, "role");
@@ -175,8 +115,12 @@ bool request_ds(const Dialect *d, const Json *body, Request *r, char err[OSMOS_E
   for (size_t i = 0; i < msgs->n; i++)
   {
     const bool keep_native_rf = (i == 0 && !has_rf && system_role(msgs->item[0]));
-    Json *cm = clone_ds_message(msgs->item[i], i == 0 && first ? &tl : NULL, i == 0 && first ? &rf : NULL,
-                                keep_native_rf, &rem, &budget_hit);
+    const JsonMsgClone opt = {.ensure_role = true,
+                              .skip_tools = true,
+                              .skip_rf = !keep_native_rf,
+                              .attach_tools = i == 0 && first ? &tl : NULL,
+                              .attach_rf = i == 0 && first ? &rf : NULL};
+    Json *cm = json_clone_message(msgs->item[i], &opt, &rem, &budget_hit, err);
     if (!cm)
       return json_free(arr), json_free(tl), json_free(rf),
              osmos_fail(err, "%s", budget_hit ? "json: past its memory budget" : "out of memory");
@@ -184,10 +128,6 @@ bool request_ds(const Dialect *d, const Json *body, Request *r, char err[OSMOS_E
   }
   json_free(tl), json_free(rf);
   r->messages = arr;
-  const Json *eff = request_effort(body);
-  const bool eff_none = eff && eff->type == JSON_STRING && json_eq(eff->s, eff->len, "none");
-  if (eff && eff->type != JSON_NULL && !eff_none && effort_of(eff, err) < 0)
-    return false;
-  r->effort = r->mode == CHAT_PLAIN ? 75 : effort_of(eff, err);
+  r->effort = r->mode == CHAT_PLAIN ? 75 : effort_of(request_effort(body), err);
   return r->effort >= 0;
 }

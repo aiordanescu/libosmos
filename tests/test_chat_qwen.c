@@ -128,6 +128,16 @@ int main(void)
     b = (JsonBuf){0};
     assert(m && !qchat_render(m, NULL, CHAT_PLAIN, NULL, true, &b, cerr) && cerr[0]);
     free(b.p), json_free(m);
+
+    /* 0.35.2: Qwen vision special tokens refused in qchat_parse */
+    const char *vis_bad[] = {"hi <|vision_start|> x" QCHAT_EOS, "hi <|vision_end|> x" QCHAT_EOS,
+                             "hi <|image_pad|> x" QCHAT_EOS};
+    for (size_t i = 0; i < 3; i++)
+    {
+      b = (JsonBuf){0};
+      assert(!qchat_parse(vis_bad[i], strlen(vis_bad[i]), CHAT_PLAIN, NULL, &b, cerr) && cerr[0]);
+      free(b.p);
+    }
     printf("  0.31.3: qchat_space_*, lstrip NUL refusal, distinct shaped parse, branch/tool_calls checks ok\n");
   }
   printf("[test_chat_qwen] ok\n");

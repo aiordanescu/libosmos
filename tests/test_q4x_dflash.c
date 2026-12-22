@@ -124,6 +124,18 @@ static void ink2_mini_dflash(const char *home)
   assert(!q4x_dflash_create_for(df, &t, err) && strstr(err, "softcapping"));
   cap->v.f = old_cap;
 
+  /* rope.freq_base <= 1.0 or subnormal overflow refused */
+  GgufKv *rb = (GgufKv *)gguf_kv(df, "dflash2.rope.freq_base");
+  assert(rb);
+  const float old_rb = rb->v.f;
+  rb->v.f = 0.5f;
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &t, err) && strstr(err, "rope"));
+  rb->v.f = 1e-35f;
+  osmos_clear(err);
+  assert(!q4x_dflash_create_for(df, &t, err) && strstr(err, "rope"));
+  rb->v.f = old_rb;
+
   GgufKv *mode = (GgufKv *)gguf_kv(df, "dflash2.selector_softcap_mode");
   assert(mode);
   char m0 = mode->v.s[0];

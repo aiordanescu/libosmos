@@ -153,8 +153,6 @@ bool seq_rollback(Seq *s, uint32_t n)
   if (s->f->ckv_f_seq == s)
     s->f->ckv_f_seq = NULL, s->f->ckv_f_src = -1, s->f->ckv_f_valid = 0;
   kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)s->pos);
-  for (uint32_t d = 1; d < s->f->n_stages; d++)
-    if (s->stage_seq[d] && s->stage_seq[d]->kv_synced > s->kv.n_pages)
-      s->stage_seq[d]->kv_synced = s->kv.n_pages;
+  ds4_clamp_kv_synced(s);
   return true;
 }

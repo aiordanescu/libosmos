@@ -74,12 +74,16 @@ bool slots_grow(Slots *s)
   return true;
 }
 
-/* entry *idx from RAM to the folder (async when writer enabled, else synchronous .bin + .meta) */
-bool slots_to_dir(Slots *s, uint32_t *idx)
+bool slots_entry_older(const Entry *a, const Entry *b)
 {
-  if (s->writer)
-    return slots_async_enqueue(s, idx);
-  Entry *e = &s->e[*idx];
+  return a->used < b->used || (a->used == b->used && strcmp(a->name, b->name) < 0);
+}
+
+uint64_t slots_live_ram_bytes(const Slots *s) { return s->ram_bytes + s->inflight_bytes; }
+
+/* write a RAM entry synchronously to the folder and transition its counters; unlinks on write failure */
+bool slots_write_entry_sync(Slots *s, Entry *e)
+{
   if (!slots_write_bin(s, e->name, e->state, e->bytes) || !slots_write_meta(s, e))
   {
     slots_unlink_entry(s, e->name);
@@ -91,9 +95,17 @@ bool slots_to_dir(Slots *s, uint32_t *idx)
   return true;
 }
 
+/* entry *idx from RAM to the folder (async when writer enabled, else synchronous .bin + .meta) */
+bool slots_to_dir(Slots *s, uint32_t *idx)
+{
+  if (s->writer)
+    return slots_async_enqueue(s, idx);
+  return slots_write_entry_sync(s, &s->e[*idx]);
+}
+
 uint32_t slots_in_ram(const Slots *s) { return s ? s->n_ram : 0; }
 uint32_t slots_in_dir(const Slots *s) { return s ? s->n - s->n_ram : 0; }
-uint64_t slots_ram_bytes(const Slots *s) { return s ? s->ram_bytes : 0; }
+uint64_t slots_ram_bytes(const Slots *s) { return s ? slots_live_ram_bytes(s) : 0; }
 uint64_t slots_dir_bytes(const Slots *s) { return s ? s->dir_bytes : 0; }
 uint64_t slots_evictions(const Slots *s) { return s ? s->evictions : 0; }
 
@@ -114,14 +126,14 @@ int64_t slots_lru(const Slots *s, bool dir, int64_t keep)
   int64_t best = -1;
   for (uint32_t i = 0; i < s->n; i++)
     if ((s->e[i].state == NULL) == dir && (int64_t)i != keep && (int64_t)i != s->pin &&
-        (best < 0 || s->e[i].used < s->e[best].used))
+        (best < 0 || slots_entry_older(&s->e[i], &s->e[best])))
       best = i;
   return best;
 }
 
 static uint64_t gb_to_bytes(double gb)
 {
-  const double raw = gb * (double)(1ull << 30);
+  const double raw = gb * SLOTS_GIB;
   if (raw >= (double)UINT64_MAX)
     return UINT64_MAX;
   return (uint64_t)raw;
@@ -149,19 +161,15 @@ void slots_trim_dir(Slots *s, int64_t keep)
   }
 }
 
-/* evict one unpinned LRU RAM entry to folder (or drop if no folder); false if folder write failed */
-bool slots_evict_ram_one(Slots *s)
+/* evict RAM entry idx to folder (or drop if no folder); false if folder write failed (entry dropped) */
+bool slots_evict_ram_idx(Slots *s, uint32_t idx)
 {
-  const int64_t i = slots_lru(s, false, -1);
-  if (i < 0)
-    return true; /* nothing unpinned left */
   if (!s->dir)
   {
-    slots_drop(s, (uint32_t)i);
+    slots_drop(s, idx);
     s->evictions++;
     return true;
   }
-  uint32_t idx = (uint32_t)i;
   if (!slots_to_dir(s, &idx))
   {
     slots_drop(s, idx);
@@ -172,18 +180,13 @@ bool slots_evict_ram_one(Slots *s)
   return true;
 }
 
-/* RAM past its caps (conversations, bytes): the least recently used to the folder (or dropped without one); false
-   for a write that failed */
-bool slots_trim_ram(Slots *s)
+/* evict one unpinned LRU RAM entry to folder (or drop if no folder); false if folder write failed */
+bool slots_evict_ram_one(Slots *s)
 {
-  while (s->n_ram > s->o.cap || s->ram_bytes > s->o.ram_bytes)
-  {
-    if (slots_lru(s, false, -1) < 0)
-      break;
-    if (!slots_evict_ram_one(s))
-      return false;
-  }
-  return true;
+  const int64_t i = slots_lru(s, false, -1);
+  if (i < 0)
+    return true; /* nothing unpinned left */
+  return slots_evict_ram_idx(s, (uint32_t)i);
 }
 
 Slots *slots_create(const SlotsOptions *o, char err[OSMOS_ERR])

@@ -15,8 +15,8 @@
 #define SLOTS_META_MAX_TOKENS (1u << 26)
 #define SLOTS_STALE_NS (3600ull * 1000000000ull)       /* 1 hour */
 #define SLOTS_FUTURE_SKEW_NS (300ull * 1000000000ull)  /* 5 min NTP skew tolerance */
-#define SLOTS_ASYNC_MAX_JOBS 4u
-#define SLOTS_ASYNC_MIN_CAP_CHUNKS 16u
+#define SLOTS_ASYNC_MAX_JOBS 4u                        /* queue bound when o.ram_bytes is unconstrained (UINT64_MAX) */
+#define SLOTS_GIB ((double)(1ull << 30))
 
 typedef struct SlotSpill
 {
@@ -28,9 +28,11 @@ typedef struct SlotSpill
   uint64_t used;
   uint64_t seq_bin;
   uint64_t seq_meta;
+  bool queued; /* guarded by SlotWriter.mu: still in q_head..q_tail, unstarted (O(1) cancellable) */
   bool done;   /* guarded by SlotWriter.mu */
   bool ok;     /* guarded by SlotWriter.mu */
   bool cancel; /* guarded by SlotWriter.mu */
+  struct SlotSpill *prev;
   struct SlotSpill *next;
 } SlotSpill;
 
@@ -78,13 +80,16 @@ bool slots_fail(char *err, const char *why);
 uint64_t slots_now_ns(void);
 uint64_t slots_stamp(Slots *s);
 void slots_name_of(const Slots *s, const int32_t *tokens, uint32_t n, char out[SLOTS_NAME_CAP]);
+bool slots_entry_older(const Entry *a, const Entry *b);
+uint64_t slots_live_ram_bytes(const Slots *s);
 void slots_drop(Slots *s, uint32_t i);
 bool slots_grow(Slots *s);
 int64_t slots_lru(const Slots *s, bool dir, int64_t keep);
+bool slots_write_entry_sync(Slots *s, Entry *e);
+bool slots_evict_ram_idx(Slots *s, uint32_t idx);
 bool slots_evict_ram_one(Slots *s);
 bool slots_to_dir(Slots *s, uint32_t *idx);
 void slots_trim_dir(Slots *s, int64_t keep);
-bool slots_trim_ram(Slots *s);
 
 /* slots_fs.c */
 bool slots_dir_open(Slots *s, char *err);
@@ -110,5 +115,6 @@ void slots_async_stop(Slots *s);
 void slots_async_reap(Slots *s);
 bool slots_async_enqueue(Slots *s, uint32_t *idx);
 bool slots_async_wait_entry(Slots *s, uint32_t i, bool cancel, bool unlink_if_ok);
+bool slots_async_wait_oldest(Slots *s);
 void slots_async_cancel_name(Slots *s, const char *name);
 void slots_async_drain(Slots *s);

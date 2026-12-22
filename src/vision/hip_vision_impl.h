@@ -54,6 +54,7 @@ bool vision_upload(OsmosVision *v, const int *fds, const GgufTensor *t, void *p,
 bool vision_upload_down(OsmosVision *v, const int *fds, const GgufTensor *t, void *p, uint8_t *tmp, char *err);
 bool vision_upload_patch(OsmosVision *v, const Mmproj *m, const int *fds, float *tmp, char *err);
 bool vision_tap(OsmosVision *v, float *host, const float *dev, uint64_t bytes, char *err);
+bool vision_layer_taps(OsmosVision *v, const OsmosVisionTaps *taps, uint32_t i, uint32_t n, char *err);
 
 /* Muse-Glimmer-1.5 GPU hooks (src/vision/hip_vision_muse.c) */
 bool vision_muse_shapes(const OsmosVision *v, const Mmproj *m, char *err);

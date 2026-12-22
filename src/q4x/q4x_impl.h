@@ -107,8 +107,6 @@ typedef struct Q4xVspan
 #define Q4X_ROW_BUFS 96 /* b's buffers at most (hip_q4x_make.c's table) */
 #define Q4X_ROW_THREADS 64 /* stream_ngram's readers */
 
-#define Q4X_EXPERT_READERS 12 /* the experts' membrane's readers: FWD_FETCH_THREADS (DESIGN.md, the fetcher) */
-
 struct Q4xForward
 {
   OsmosLedger *ledger; /* borrowed (Q4xOptions'): every allocation of the forward and its sequences */
@@ -354,6 +352,8 @@ bool q4x_mat_n(Q4xForward *f, const GgufTensor *const *t, const uint32_t *rows, 
 /* the step's mm activations all within f16: coherent mapped flag checked after step sync (false with why, the flag
    reset, when set) */
 bool q4x_overflow_ok(Q4xForward *f, char *err);
+bool q4x_overflow_settle_all(Q4xForward *f, char *err);
+void q4x_overflow_reset_all(Q4xForward *f);
 const void *q4x_dev(const Q4xForward *f, const GgufTensor *t);
 uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t);
 bool q4x_is_w4a4(const Q4xForward *f, const GgufTensor *t);
@@ -431,6 +431,15 @@ bool q4x_upload_overlay(OsmosLedger *l, const Q4xForward *f, const Gguf *g, cons
 bool q4x_upload_mtp(OsmosLedger *l, const Gguf *g, void ***dev, char *err);
 bool q4x_mtp_own_rows(Q4xForward *f, Q4xSeq *s, int32_t from);
 bool q4x_drain_streams(const Q4xForward *f);
+
+static inline void q4x_clamp_kv_synced(Q4xSeq *s)
+{
+  if (!s || !s->f)
+    return;
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d] && s->stage_seq[d]->kv_synced > s->kv.n_pages)
+      s->stage_seq[d]->kv_synced = s->kv.n_pages;
+}
 uint64_t q4x_compute_identity(const Q4xForward *f);
 bool q4x_stage_has_taps(const Q4xForward *f);
 void q4x_stage_destroy_body(Q4xForward *f);

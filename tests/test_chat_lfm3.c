@@ -209,6 +209,14 @@ int main(void)
       assert(p1 && strstr(p1 + 15, "<tool_response>"));
       free(b.p), json_free(m);
     }
+    /* 0.35.2: Qwen vision tokens are NOT LFM3 special tokens and remain accepted in lchat_parse */
+    {
+      const char *ok_v = "hi <|image_pad|> ok" LCHAT_EOS;
+      char cerr[OSMOS_ERR] = "";
+      JsonBuf b = {0};
+      assert(lchat_parse(ok_v, strlen(ok_v), CHAT_PLAIN, NULL, &b, cerr) && strstr(b.p, "<|image_pad|>"));
+      free(b.p);
+    }
   }
   printf("  a call's name or argument key holding '<' or a newline refused; a value holding it rendered\n");
   printf("[test_chat_lfm3] ok\n");

@@ -59,12 +59,37 @@ static bool embed_with_spans(M5Forward *f, uint32_t n, const M5Span *spans, uint
   return m5_wide_init(f->xn, f->R, n, S, D, f->st) || osmos_fail(err, "m5: wide residual init failed");
 }
 
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+typedef struct M5StepCapCtx
+{
+  M5Forward *f;
+  uint32_t n_seqs, n, kept, graph_pos, graph_max_len, V, D;
+  bool graph_head;
+  bool *on_x;
+  char *err;
+} M5StepCapCtx;
+
+static bool m5_step_capture(void *arg)
+{
+  M5StepCapCtx *c = arg;
+  bool ok = embed_with_spans(c->f, c->n, NULL, 0, c->err) && m5_layer_prep0(c->f, c->n, false, c->on_x);
+  for (int l = c->f->layer_lo; ok && l < c->f->layer_hi; l++)
+    ok = m5_layer(c->f, c->n_seqs, c->n, 0u, c->graph_pos, c->graph_max_len, l, false, c->on_x);
+  if (ok && c->graph_head && c->kept)
+  {
+    c->f->x16 = c->f->x16_head;
+    ok = m5_mat(c->f, c->f->w->output, c->V, c->D, c->f->h_out, c->kept, c->f->logits, false);
+  }
+  return ok;
+}
+#endif
+
 static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, uint32_t n_seqs, const int32_t *tokens,
                       const M5Span *spans, uint32_t n_spans, const bool *keep, int read_mode, char err[OSMOS_ERR])
 {
   osmos_clear(err);
   if (f)
-    f->kv_full = false, f->rows = 0, f->kept_rows = 0;
+    f->kv_full = false, f->rows = 0, f->kept_rows = 0, f->last_n_spans = 0;
   if (!f || !seqs || !lens || !tokens || !n_seqs || n_seqs > M5_MAX_RUNS)
     return osmos_fail(err, "m5: invalid step arguments or past M5_MAX_RUNS");
   if (n_spans && !spans)
@@ -179,65 +204,20 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   const bool graph_head = use_graph && f->n_stages == 1u;
   if (use_graph)
   {
-    void *exec = NULL;
-    for (uint32_t i = 0; i < f->n_graphs; i++)
-      if (f->graphs[i].n_seqs == n_seqs && f->graphs[i].n == n && f->graphs[i].kept == kept &&
-          f->graphs[i].ix_bucket == ix_bucket && f->graphs[i].with_head == graph_head)
-      {
-        exec = f->graphs[i].exec;
-        break;
-      }
-    if (exec)
+    M5StepCapCtx cap = {f, n_seqs, n, kept, graph_pos, graph_max_len, V, D, graph_head, &on_x, err};
+    ok = m5_graph_exec(f->graphs, &f->n_graphs, &f->graphs_off, f->st,
+                       (struct M5GraphEntry){n_seqs, n, kept, ix_bucket, graph_head, NULL}, m5_step_capture, &cap,
+                       &graphed);
+    if (!graphed)
     {
-      graphed = true;
-      ok = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)f->st) == hipSuccess;
-    }
-    else
-    {
-      if (hipStreamBeginCapture((hipStream_t)f->st, hipStreamCaptureModeThreadLocal) == hipSuccess)
-      {
-        ok = embed_with_spans(f, n, NULL, 0, err) && m5_layer_prep0(f, n, false, &on_x);
-        for (int l = f->layer_lo; ok && l < f->layer_hi; l++)
-          ok = m5_layer(f, n_seqs, n, 0u, graph_pos, graph_max_len, l, false, &on_x);
-        if (ok && graph_head && kept)
-        {
-          f->x16 = f->x16_head;
-          ok = m5_mat(f, f->w->output, V, D, f->h_out, kept, f->logits, false);
-        }
-        hipGraph_t gr = NULL;
-        const hipError_t eend = hipStreamEndCapture((hipStream_t)f->st, &gr);
-        hipGraphExec_t ge = NULL;
-        if (ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
-        {
-          if (f->n_graphs == M5_GRAPH_CAP)
-          {
-            (void)hipGraphExecDestroy((hipGraphExec_t)f->graphs[0].exec);
-            memmove(&f->graphs[0], &f->graphs[1], (M5_GRAPH_CAP - 1u) * sizeof f->graphs[0]);
-            f->n_graphs--;
-          }
-          f->graphs[f->n_graphs++] = (struct M5GraphEntry){n_seqs, n, kept, ix_bucket, graph_head, (void *)ge};
-          graphed = true;
-          ok = hipGraphLaunch(ge, (hipStream_t)f->st) == hipSuccess;
-        }
-        if (gr)
-          (void)hipGraphDestroy(gr);
-      }
-      /* a capture refused (nothing ran: a captured stream executes nothing) - this stage eager from now on, this
-         step too, from its start */
-      if (!graphed)
-      {
-        f->graphs_off = true;
-        (void)hipGetLastError();
-        if (err)
-          err[0] = 0;
-        ok = true;
-        on_x = false;
-      }
+      if (err)
+        err[0] = 0;
+      on_x = false;
     }
     if (graphed && ok && f->n_stages > 1u)
     {
       ok = m5_mgpu_step(f, run, n_seqs, n, min_pos, max_pos, max_len, false, &on_x, err);
-      if (ok && kept)
+      if (ok && kept && !f->pin_flags[0] && !f->pin_flags[1])
       {
         f->x16 = f->x16_head;
         ok = m5_mat(f, f->w->output, V, D, f->h_out, kept, f->logits, false);
@@ -255,10 +235,12 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
     if (ok && f->n_stages > 1u)
       ok = m5_mgpu_step(f, run, n_seqs, n, min_pos, max_pos, max_len, read, &on_x, err);
 
-    ok = ok && m5_seen(f, "head_x", -1, f->h_out, (uint64_t)n * D, false);
+    const bool clean_flags = !f->pin_flags[0] && !f->pin_flags[1];
+    if (ok && clean_flags)
+      ok = m5_seen(f, "head_x", -1, f->h_out, (uint64_t)n * D, false);
 
-    /* 4. Output LM head for kept rows */
-    if (ok && kept)
+    /* 4. Output LM head for kept rows (skipped when a secondary stage already flagged overflow or router fault) */
+    if (ok && kept && clean_flags)
     {
       f->x16 = f->x16_head;
       const float *h_src = dense_kept ? f->h_out : kept_gather_device(f->h_out, D, f->slot, n, kept, f->hx, f->st);
@@ -281,19 +263,8 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   const int32_t fault = ok ? f->pin_flags[1] : 0;
   if (!ok || over || fault)
   {
-    for (uint32_t r = 0; r < n_seqs; r++)
-    {
-      if (drained)
-      {
-        kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);
-        for (uint32_t d = 1; d < f->n_stages; d++)
-          if (run[r].s->stage_seq[d] && run[r].s->stage_seq[d]->kv_synced > run[r].s->kv.n_pages)
-            run[r].s->stage_seq[d]->kv_synced = run[r].s->kv.n_pages;
-      }
-      run[r].s->broken = true;
-    }
     char rerr[OSMOS_ERR] = "";
-    overflow_reset(&f->ovf, rerr);
+    bool all_drained = drained;
     if (f->n_stages > 1u)
     {
       for (uint32_t d = 1; d < f->n_stages; d++)
@@ -301,13 +272,30 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
         M5Forward *st = f->stages[d];
         if (!st)
           continue;
-        (void)hipSetDevice(st->device_id);
-        (void)gpu_stream_drain(st->st);
-        if (st->ex.mem)
+        const bool sw = hipSetDevice(st->device_id) == hipSuccess;
+        const bool sd = sw && gpu_stream_drain(st->st);
+        const bool sc = !st->cpu || cpu_lane_wait(st->cpu);
+        if (!sd || !sc)
+          all_drained = false;
+        if (sd && st->ex.mem)
           membrane_end(st->ex.mem);
-        overflow_reset(&st->ovf, rerr);
+        if (sw)
+          overflow_reset(&st->ovf, rerr);
+        else
+          st->ovf.owed = true;
       }
       (void)hipSetDevice(f->device_id);
+    }
+    overflow_reset(&f->ovf, rerr);
+    /* Return shared KV pool pages ONLY after every GPU stage has confirmed drained */
+    for (uint32_t r = 0; r < n_seqs; r++)
+    {
+      if (all_drained)
+      {
+        kv_pool_trim(f->kv_pool, &run[r].s->kv, (uint64_t)run[r].s->pos);
+        m5_clamp_kv_synced(run[r].s);
+      }
+      run[r].s->broken = true;
     }
     if (!err || !*err)
       osmos_fail(err, "%s",
@@ -367,27 +355,18 @@ const float *m5_logits(const M5Forward *f, uint32_t row)
   if (!f || row >= f->rows || f->slot[row] < 0)
     return NULL;
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
-  if (!f->pin_logits)
-  {
-    M5Forward *fm = (M5Forward *)f;
-    const uint64_t before = fm->bufs.bytes;
-    if (!m5_pinned(&fm->bufs, &fm->pin_logits, (uint64_t)fm->logit_rows * V * M5_F))
-      return NULL;
-    fm->fixed_bytes += fm->bufs.bytes - before;
-  }
+  M5Forward *fm = (M5Forward *)f;
+  if (!kept_ensure_pin_logits(&fm->bufs, fm->ledger, &fm->pin_logits, &fm->fixed_bytes, fm->logit_rows, V, NULL))
+    return NULL;
   const int32_t sl = f->slot[row];
   float *dst = f->pin_logits + (uint64_t)sl * V;
-  if (hipMemcpy(dst, f->logits + (uint64_t)sl * V, (size_t)V * M5_F, hipMemcpyDeviceToHost) != hipSuccess)
-    return NULL;
-  return dst;
+  return kept_copy_host_logits(dst, f->logits + (uint64_t)sl * V, 1u, V, NULL) ? dst : NULL;
 }
 
 bool m5_greedy(M5Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
   KeptView k = m5_kept(f);
-  const char *why = kept_greedy(&k, row0, rows, ids);
-  return !why || osmos_fail(err, "%s", why);
+  return kept_greedy_err(&k, row0, rows, ids, err);
 }
 
 void *m5_stream(const M5Forward *f) { return f ? f->st : NULL; }

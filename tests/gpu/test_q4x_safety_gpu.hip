@@ -431,7 +431,13 @@ static void check_dflash_mark_ring() {
   }
   CHECK(oseq_position(s_mk) == (int32_t)(P + 16));
 
-  // Restore mark: DFlash2 ring slots [0, 128) must remain intact and yield 0-ULP identical drafts to s_ref
+  // Restore mark: corrupted payload byte MUST be refused by checksum, while intact mark restores cleanly
+  {
+    std::vector<uint8_t> mk_bad = mk;
+    mk_bad[mk_bad.size() - 16] ^= 0x01u;
+    osmos_clear(err);
+    CHECK(!oseq_mark_load(s_mk, mk_bad.data(), mk_bad.size(), err) && err[0]);
+  }
   CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err));
   const Q4xSeq* q_mk = (const Q4xSeq*)oseq_impl(s_mk);
   CHECK(q_mk->df.lo == 0 && q_mk->df.pos == (int32_t)P && oseq_draft_ready(s_mk));
@@ -888,6 +894,38 @@ static void check_bf16r_moe_parity() {
     CHECK(std::memcmp(&sl1, &sl_bat[t], 4) == 0);
     CHECK(std::memcmp(out1.data(), out_bat.data() + (size_t) t * D, D * 4) == 0);
   }
+  // P1-1: result_norm probe modifying b->mixed in place MUST NOT be bypassed by stale x16_head
+  {
+    Q4xSeq* sp = q4x_seq_create(f, err);
+    CHECK(sp);
+    q4x_forward_reading(f, false);
+    const int32_t tok = 1000;
+    const uint32_t one = 1u;
+    const uint32_t V = (uint32_t) w->geo.n_vocab;
+    CHECK(q4x_step(f, &sp, &one, 1, &tok, 0, err));
+    std::vector<float> base_lg(V), mod_lg(V);
+    CHECK(hipMemcpy(base_lg.data(), q4x_logits(f), (size_t) V * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(q4x_seq_reset(sp));
+    struct ProbeCtx { bool hit; } pctx = {false};
+    auto probe_cb = [](const char* step, int, int, void* dev, uint64_t n, bool, void* arg) {
+      if (std::strcmp(step, "result_norm") == 0 && n > 0) {
+        ((ProbeCtx*) arg)->hit = true;
+        std::vector<float> tmp(n);
+        CHECK(hipMemcpy(tmp.data(), dev, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        for (uint64_t i = 0; i < n; i++) tmp[i] += 1.0f;
+        CHECK(hipMemcpy(dev, tmp.data(), n * 4, hipMemcpyHostToDevice) == hipSuccess);
+      }
+    };
+    q4x_forward_probe(f, probe_cb, &pctx);
+    CHECK(q4x_step(f, &sp, &one, 1, &tok, 0, err));
+    q4x_forward_probe(f, nullptr, nullptr);
+    CHECK(pctx.hit);
+    CHECK(hipMemcpy(mod_lg.data(), q4x_logits(f), (size_t) V * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::memcmp(base_lg.data(), mod_lg.data(), (size_t) V * 4) != 0);
+    q4x_seq_destroy(sp);
+    std::printf("  P1-1 result_norm probe teacher-forcing (x16_head bypassed): ok\n");
+  }
+
   q4x_forward_destroy(f);
   q4x_weights_destroy(w);
   gguf_destroy(tab);

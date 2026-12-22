@@ -168,13 +168,7 @@ static bool bridge(RecurSpec *a, const L4Cfg *c, bool entry, int layer, int *cla
     uint64_t s[3] = {0};
     shape_of(kPart[k].shape, a, c->rows, rank, entry, &nd, s);
     if (!recur_shape(t, nd, s))
-    {
-      int at = snprintf(want, sizeof want, "[");
-      for (uint32_t i = 0; i < nd; i++)
-        at += snprintf(want + at, sizeof want - at, "%s%llu", i ? ", " : "", (unsigned long long)s[i]);
-      snprintf(want + at, sizeof want - at, "]");
-      return osmos_fail(err, "%s: %s, not %s", name, recur_shape_str(t, have), want);
-    }
+      return osmos_fail(err, "%s: %s, not %s", name, recur_shape_str(t, have), recur_dims_str(s, nd, false, want));
     b->part[0][kPart[k].part] = (RecurTensor){a->file[0], t};
     ++*claimed;
   }

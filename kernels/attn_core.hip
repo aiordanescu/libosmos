@@ -297,7 +297,8 @@ const char* draft_bad(const AttnCoreDesc& d) {
          : d.page_size && d.slots ? "page_size: not with a ring's slots"
          : !d.page_size && !d.slots ? "slots: the ring's rows"
          : !mtp && (!d.window || d.window < d.max_tokens) ? "window: DFlash's at least its block"
-         : !mtp && !df16 && ((uint64_t) d.slots + d.max_tokens) * sizeof(float) + 1536 > 65536
+         : !mtp && !df16 && ((uint64_t) d.slots + d.max_tokens) * sizeof(float) + attn_df::kPlainStaticLds >
+                                attn_df::kPlainMaxLds
                ? "slots: past the LDS DFlash's scores take"
          : d.term != ATTN_TERM_NONE ? "term: a drafter's none"
          : d.sink != ATTN_SINK_NONE ? "sink: a drafter's none"

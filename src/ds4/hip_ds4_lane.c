@@ -7,6 +7,8 @@
 #include "osmos/gpu/q8.h"
 #include "osmos/err.h"
 
+#define DS4_LOOKAHEAD_K 4u /* max next-layer experts requested from stall-time lookahead */
+
 /* the lane's small steps (ForwardOptions' lane): the step's (token, routed expert) pairs in rows by expert (then
    token), each expert - an entry, or a few of them past MV_MAX_TOKENS tokens - once for its rows through the matvec's
    group (gate and up on the rows' FFN inputs, the lane's activation with each row's weight - over int8 inputs one
@@ -382,7 +384,7 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
     {
       ok = fwd_lookahead_queue(f, l, picks, d->look_order) && fwd_wait(f, f->look_ev);
       if (ok)
-        fwd_guess_want_from(f, l, f->r_guess_look, 4u);
+        fwd_guess_want_from(f, l, f->r_guess_look, DS4_LOOKAHEAD_K);
     }
     /* sub-expert streaming + out-of-order wave launches: launch gate+up as soon as parts 0+1 land while part 2 (down)
        is still reading, and launch down (or full gu+dn) as soon as any cold expert finishes reading */

@@ -287,6 +287,27 @@ int main(void)
     }
     printf("  0.31.3: unique/within, truthy, NULL/overflow guards, branch sort, float binary-search round-trip ok\n");
   }
+  /* 0.35.2: dedupe scratch allocation (>32 keys) must be charged against json_parse_within's budget */
+  {
+    enum { N = 64 };
+    char big[2048], *w = big;
+    *w++ = '{';
+    for (int i = 0; i < N; i++)
+      w += sprintf(w, "%s\"k%02d\":1", i ? "," : "", i);
+    *w++ = '}', *w = 0;
+    const size_t len = (size_t)(w - big);
+    /* bare tree bytes: root Json + 64*(value Json + 4B key + 2B int) + 64*(ptr+ptr+size_t) */
+    const size_t bare =
+        sizeof(Json) + N * (sizeof(Json) + 4u + 2u) + N * (sizeof(Json *) + sizeof(char *) + sizeof(size_t));
+    size_t used = 0;
+    /* budget = bare + 64 bytes: fits the tree, must fail dedupe's 2*N*sizeof(size_t) = 1024B sort buffer */
+    Json *tight = json_parse_within(big, len, bare + 64u, &used, err);
+    assert(!tight && strstr(err, "memory budget"));
+    /* with generous budget it succeeds */
+    Json *ok = json_parse_within(big, len, bare + 4096u, &used, err);
+    assert(ok && ok->n == N);
+    json_free(ok);
+  }
   printf("[test_json] ok\n");
   return 0;
 }

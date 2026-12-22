@@ -110,7 +110,7 @@ bool hy4_seq_draft_all(Hy4Forward *f, Hy4Seq *const *s, const int32_t *y, uint32
     for (uint32_t j = 0; j < R; j++)
       d->pin_ids[k * R + j] = j ? HY4_DFLY_MASK_TOKEN : y[k], d->pin_pos[k * R + j] = s[k]->pos + (int32_t)j;
   }
-  double pt = f->pf.on > 1 ? hy4_now() : 0;
+  double pt = f->pf.on > 1 ? osmos_now_s() : 0;
   f->pf.drafts += f->pf.on > 1;
   const bool mm_fast = mm_known(d->wtype) && n <= MM_BATCH_TOKENS && D <= OPS_RMS_ADD_MAX_DIM && !(D % MM_TILE) &&
                        !(ql % MM_TILE) && !((H * vd) % MM_TILE) && !(d->ff % MM_TILE) &&

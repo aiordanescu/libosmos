@@ -60,7 +60,7 @@ bool answer_unbegun(const AnswerRule *r, const int32_t *a, uint32_t na, const in
 
 int32_t answer_best(const float *row, uint32_t vocab, const int32_t *except, uint32_t n_except)
 {
-  if (!row || !vocab)
+  if (!row || !vocab || (n_except && !except) || vocab > (uint32_t)INT32_MAX)
     return -1;
   int32_t best = -1;
   for (uint32_t id = 0; id < vocab; id++)

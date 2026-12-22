@@ -8,8 +8,6 @@
 #include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 
-#define READ_PIECE (64ull << 20)
-
 static bool df_mm_fits_cb(void *ctx, uint32_t type, uint32_t rows, uint32_t cols)
 {
   (void)ctx;
@@ -48,28 +46,33 @@ bool lfm3_df_make(Lfm3Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *
   const uint64_t T = (uint64_t)dg->n_taps * D;
   f->df_all_mm = df->fc && df_mm_fits_cb(NULL, df->fc->type, D, (uint32_t)T) && df->sel_proj &&
                  df_mm_fits_cb(NULL, df->sel_proj->type, R, D) && df_all_mm_ok(df, NULL, df_mm_fits_cb, NULL);
-  if (!gpu_upload_table(f->ledger, df->model, READ_PIECE, NULL, NULL, &f->df_dev, err))
+  if (!gpu_upload_table(f->ledger, df->model, GPU_READ_PIECE, NULL, NULL, &f->df_dev, err))
     return false;
   if (!(f->df_in_joint = calloc(df->model->n_tensors, sizeof *f->df_in_joint)))
     return osmos_fail(err, "out of memory");
   if (!df_join_kv(&f->bufs, f->ledger, df, f->df_dev, NULL, f->df_in_joint, f->df_joints,
                   (uint32_t)(sizeof f->df_joints / sizeof *f->df_joints), err))
     return false;
-  if (!lfm3_alloc(&f->bufs, &f->taps, (uint64_t)f->max_tokens * T * F) ||
-      !lfm3_mapped(&f->bufs, &f->df_pin_overflow, &f->df_overflow, 4) ||
-      !df_buffers_on(&f->d, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch, f->scratch_bytes))
-    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (the drafter's buffers)");
-  *f->df_pin_overflow = 0;
-  f->df_ovf = (OverflowFlag){f->df_overflow, 4, false, NULL};
-  /* the drafter's Q4_0 head: a speed-up alone - refused, the drafter reads the Q8_0 head (h_head_ready) */
+  if (!df_common_bufs_init(&f->bufs, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch,
+                           f->scratch_bytes, &f->taps, &f->df_pin_overflow, &f->df_overflow, &f->df_ovf, &f->d, err))
+    return false;
+  /* the drafter's Q4_0 head: a speed-up alone - skip proactively when VRAM is tight to avoid settle() stalls
+     and sticky ledger->why pollution on best-effort fallback */
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
   if (f->head_type == QTYPE_Q8_0 && D % QTYPE_Q4_0_VALUES == 0 && df_mm_fits_cb(NULL, QTYPE_Q4_0, V & ~15u, D))
   {
     const uint64_t q4_bytes = (uint64_t)V * (D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
-    if (!gpu_q4_rows(f->ledger, f->head_type, f->head, q4x_kv_row_bytes(D), V, D, &f->df_head))
-      (void)hipGetLastError(); /* a refused hipMalloc's error not left for the next launch's check */
-    else if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->df_head, q4_bytes))
-      ledger_free(f->ledger, f->df_head), f->df_head = NULL;
+    const uint64_t need = q4_bytes + 4096ull * (uint64_t)D * sizeof(float);
+    if (!f->ledger || ledger_vram_left(f->ledger) >= need)
+    {
+      if (!gpu_q4_rows(f->ledger, f->head_type, f->head, q4x_kv_row_bytes(D), V, D, &f->df_head))
+      {
+        (void)hipGetLastError(); /* a refused hipMalloc's error not left for the next launch's check */
+        ledger_clear_why(f->ledger);
+      }
+      else if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->df_head, q4_bytes))
+        ledger_free(f->ledger, f->df_head), f->df_head = NULL;
+    }
   }
-  return overflow_reset(&f->df_ovf, err);
+  return true;
 }

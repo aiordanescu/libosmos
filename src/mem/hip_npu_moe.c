@@ -71,8 +71,7 @@ bool npu_moe_run_staged(Npu *npu, const NpuMoeTail *t, NpuKind kind, uint32_t qt
   {
     if (!npu_copy_tail(t->tails, n_tails, cols, copy_stream))
       return osmos_fail(err, "the NPU's tail copy failed");
-    if (sync_after && (hipEventRecord((hipEvent_t)sync_ev, (hipStream_t)copy_stream) != hipSuccess ||
-                       !gpu_event_wait(sync_ev, false)))
+    if (sync_after && !gpu_stream_wait(sync_ev, copy_stream, false))
       return osmos_fail(err, "the NPU's tail sync failed");
   }
   return true;

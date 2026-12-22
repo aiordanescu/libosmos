@@ -10,21 +10,13 @@
 /* a completion read back as the message the template would render it from (osmos/text/chat_qwen.h): the reasoning
    before </think>, the content before the first <tool_call>, each call's parameters typed by its tool's schema */
 
-#define MAX_PARAMS 64 /* a call's parameters read at most - more refused, not cut (a tool schema's are a handful) */
-
-const char *const qchat_refused[] = {"<|im_start|>", QCHAT_EOS, "<|endoftext|>", NULL};
-
-static Span lstrip(Span s) /* the format's own whitespace between its tags (never eats NUL) */
-{
-  while (s.n && (*s.p == ' ' || *s.p == '\t' || *s.p == '\r' || *s.p == '\n'))
-    s.p++, s.n--;
-  return s;
-}
+const char *const qchat_refused[] = {"<|im_start|>", QCHAT_EOS, "<|endoftext|>", "<|vision_start|>", "<|vision_end|>",
+                                     "<|image_pad|>", NULL};
 
 /* rest past lit (after whitespace), or false */
 static bool take_ws(Span *rest, const char *lit)
 {
-  Span r = lstrip(*rest);
+  Span r = cspan_lstrip(*rest);
   if (!cspan_take(&r, lit))
     return false;
   *rest = r;
@@ -34,40 +26,75 @@ static bool take_ws(Span *rest, const char *lit)
 /* one <tool_call> block from rest: its call's JSON into calls */
 static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *text, const char *shape, char *err)
 {
-  Span fn, names[MAX_PARAMS];
+  Span fn;
   if (!take_ws(rest, QCHAT_CALL_OPEN) || !take_ws(rest, "<function=") || !cspan_upto(rest, ">", &fn))
     return osmos_fail(err, "a tool call's <tool_call><function=name> malformed");
   fn = cspan_on(fn, shape, text);
   if (!qchat_name_ok(fn.p, fn.n))
     return osmos_fail(err, "a tool call's <tool_call><function=name> malformed");
   JsonBuf args = {0};
-  size_t n = 0;
+  ChatParams seen;
+  chat_params_init(&seen, false);
   json_puts(&args, "{");
-  for (Span r = lstrip(*rest); cspan_starts(r, "<parameter="); r = lstrip(*rest))
+  for (Span r = cspan_lstrip(*rest); cspan_starts(r, "<parameter="); r = cspan_lstrip(*rest))
   {
     Span name, raw;
     *rest = cspan_past(r, strlen("<parameter="));
-    bool ok = cspan_upto(rest, ">", &name) && cspan_upto(rest, "</parameter>", &raw) && n < MAX_PARAMS;
+    bool ok = cspan_upto(rest, ">", &name) && cspan_upto(rest, "</parameter>", &raw);
     if (ok)
       name = cspan_on(name, shape, text), raw = cspan_on(raw, shape, text), ok = qchat_name_ok(name.p, name.n);
-    for (size_t i = 0; ok && i < n; i++)
-      ok = !(names[i].n == name.n && !memcmp(names[i].p, name.p, name.n));
-    if (!ok)
-      return free(args.p), osmos_fail(err, "a tool call's parameter malformed, repeated or past the most read");
+    const int dup = ok ? chat_params_add(&seen, name.p, name.n) : 0;
+    if (!ok || dup <= 0)
+      return chat_params_free(&seen), free(args.p),
+             osmos_fail(err, "%s", dup < 0 ? "out of memory" : "a tool call's parameter malformed or repeated");
     if (raw.n && raw.p[0] == '\n')
       raw.p++, raw.n--;
     if (raw.n && raw.p[raw.n - 1] == '\n')
       raw.n--;
-    json_puts(&args, n ? ", " : ""), json_dump_string(&args, name.p, name.n), json_puts(&args, ": ");
+    json_puts(&args, seen.n > 1 ? ", " : ""), json_dump_string(&args, name.p, name.n), json_puts(&args, ": ");
     chat_arg_value(&args, raw.p, raw.n, chat_arg_schema(tools, fn.p, fn.n, name.p, name.n));
-    names[n++] = name;
   }
+  chat_params_free(&seen);
   json_puts(&args, "}");
   if (!take_ws(rest, "</function>") || !take_ws(rest, "</tool_call>"))
     return free(args.p), osmos_fail(err, "a tool call not closed by </function></tool_call>");
   chat_emit_call(calls, fn.p, fn.n, args.p, args.n);
   const bool oom = args.oom;
   free(args.p);
+  return !oom || osmos_fail(err, "out of memory");
+}
+
+bool qchat_parse_with_refused(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
+                              const char *const *refused, JsonBuf *out, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!text || !shape || !out)
+    return osmos_fail(err, "no completion or output");
+  const size_t en = strlen(QCHAT_EOS);
+  if (len < en || memcmp(shape + len - en, QCHAT_EOS, en))
+    return osmos_fail(err, "%s", "no end of turn (" QCHAT_EOS ")");
+  Span body = {shape, len - en}, reasoning = {shape, 0};
+  if (!cspan_clean(body, refused))
+    return osmos_fail(err, "a special token in the completion's text");
+  if (mode == CHAT_THINKING && !cspan_upto(&body, QCHAT_THINK_END, &reasoning))
+    return osmos_fail(err, "%s", "no " QCHAT_THINK_END " in a thinking completion");
+  const char *at = memmem(body.p, body.n, QCHAT_CALL_OPEN, strlen(QCHAT_CALL_OPEN));
+  Span content = {body.p, at ? (size_t)(at - body.p) : body.n};
+  Span rest = cspan_past(body, content.n);
+  content = cspan_on(qchat_trim(content), shape, text);
+  reasoning = reasoning.n ? cspan_on(qchat_trim(reasoning), shape, text) : (Span){"", 0};
+  JsonBuf calls = {0};
+  json_puts(&calls, "[");
+  for (size_t k = 0; cspan_lstrip(rest).n; k++)
+  {
+    json_puts(&calls, k ? ", " : "");
+    if (!call(&rest, tools && tools->type == JSON_ARRAY ? tools : NULL, &calls, text, shape, err))
+      return free(calls.p), false;
+  }
+  json_puts(&calls, "]");
+  chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, calls.p, calls.n);
+  const bool oom = calls.oom || out->oom;
+  free(calls.p);
   return !oom || osmos_fail(err, "out of memory");
 }
 
@@ -79,33 +106,5 @@ bool qchat_parse(const char *text, size_t len, ChatMode mode, const Json *tools,
 bool qchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
                         JsonBuf *out, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!text || !shape || !out)
-    return osmos_fail(err, "no completion or output");
-  const size_t en = strlen(QCHAT_EOS);
-  if (len < en || memcmp(shape + len - en, QCHAT_EOS, en))
-    return osmos_fail(err, "%s", "no end of turn (" QCHAT_EOS ")");
-  Span body = {shape, len - en}, reasoning = {shape, 0};
-  if (!cspan_clean(body, qchat_refused))
-    return osmos_fail(err, "a special token in the completion's text");
-  if (mode == CHAT_THINKING && !cspan_upto(&body, QCHAT_THINK_END, &reasoning))
-    return osmos_fail(err, "%s", "no " QCHAT_THINK_END " in a thinking completion");
-  const char *at = memmem(body.p, body.n, QCHAT_CALL_OPEN, strlen(QCHAT_CALL_OPEN));
-  Span content = {body.p, at ? (size_t)(at - body.p) : body.n};
-  Span rest = cspan_past(body, content.n);
-  content = cspan_on(qchat_trim(content), shape, text);
-  reasoning = reasoning.n ? cspan_on(qchat_trim(reasoning), shape, text) : (Span){"", 0};
-  JsonBuf calls = {0};
-  json_puts(&calls, "[");
-  for (size_t k = 0; lstrip(rest).n; k++)
-  {
-    json_puts(&calls, k ? ", " : "");
-    if (!call(&rest, tools && tools->type == JSON_ARRAY ? tools : NULL, &calls, text, shape, err))
-      return free(calls.p), false;
-  }
-  json_puts(&calls, "]");
-  chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, calls.p, calls.n);
-  const bool oom = calls.oom || out->oom;
-  free(calls.p);
-  return !oom || osmos_fail(err, "out of memory");
+  return qchat_parse_with_refused(text, shape, len, mode, tools, qchat_refused, out, err);
 }

@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -325,6 +326,33 @@ static void test_corrupt(void)
   osmos_clear(err);
   assert(gguf_create(write_file("dup.gguf", &d), err) == NULL && err[0] != 0);
   free(d.b);
+  /* a duplicate metadata KV key must be refused */
+  {
+    Buf dkv = {0};
+    str(&dkv, "t.dup"), u32(&dkv, GGUF_UINT32), u32(&dkv, 1);
+    str(&dkv, "t.dup"), u32(&dkv, GGUF_UINT32), u32(&dkv, 2);
+    Buf dw = model(three, 1, 0, 0, 0, &dkv, 2);
+    osmos_clear(err);
+    assert(gguf_create(write_file("dupkv.gguf", &dw), err) == NULL && strstr(err, "duplicate"));
+    free(dkv.b), free(dw.b);
+  }
+  /* sparse file with header claiming > GGUF_MAX_TENSORS / GGUF_MAX_KV must be refused upfront before allocation */
+  for (int k = 0; k < 2; k++)
+  {
+    char spath[512];
+    snprintf(spath, sizeof spath, "%s/sparse%d.gguf", dir, k);
+    const int fd = open(spath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fd >= 0);
+    const uint32_t hdr32[2] = {0x46554747u, 3u};
+    const uint64_t hdr64[2] = {k == 0 ? 2000000ull : 0ull, k == 1 ? 2000000ull : 0ull};
+    assert(write(fd, hdr32, sizeof hdr32) == (ssize_t)sizeof hdr32);
+    assert(write(fd, hdr64, sizeof hdr64) == (ssize_t)sizeof hdr64);
+    assert(ftruncate(fd, 64 * 1024 * 1024) == 0);
+    close(fd);
+    osmos_clear(err);
+    assert(gguf_create(spath, err) == NULL && strstr(err, "too many"));
+    unlink(spath);
+  }
   free(w.b);
   printf("  corrupt: %zu patches and a duplicate name refused\n", sizeof patches / sizeof patches[0]);
 }

@@ -97,7 +97,7 @@ static void one(RecurSchedule *sch, int n, int start, int end, int T, float omeg
     assert(!(x->in & (RECUR_IN_MIXER | RECUR_IN_SPLIT)) && !(x->out & (RECUR_OUT_EXIT | RECUR_OUT_MIXER | RECUR_OUT_HIST)));
   }
   assert(last0 == n - 1 && entries == T - 1 && anchors == 1);
-  assert(cds == (omega != 0.0f && end < n) && refs == (omega != 0.0f));
+  assert(cds == (omega != 0.0f) && refs == (omega != 0.0f));
   assert(last_visits(sch));
   free(s);
   checked++;
@@ -204,7 +204,7 @@ int main(void)
     for (int start = 1; start < n && (n <= 24 || n == 40 || n == RECUR_LAYERS_MAX); start++) /* (DeepSeek's 40) */
       for (int end = start + 1; end <= n; end++)
         for (int T = 2; T <= RECUR_PASSES_MAX; T++)
-          one(sch, n, start, end, T, (n + T) % 2 ? 0.3f : 0.0f, (start + T) % 2);
+          one(sch, n, start, end, T, end < n && (n + T) % 2 ? 0.3f : 0.0f, (start + T) % 2);
   printf("  %d schedules: the visits and slots #93's, the flags at their visits alone, a layer's last visit the one "
          "a tap reads\n", checked);
   for (int n = 3; n <= 12; n++)
@@ -275,8 +275,10 @@ int main(void)
   s = spec_hist(4, 8, 0x5);
   osmos_clear(err);
   assert(!recur_schedule(s, 8, 3, 0, false, true, sch, err) && strstr(err, "coda")); /* (the core to the last layer) */
+  osmos_clear(err);
+  assert(!recur_schedule(s, 8, 3, 0.3f, false, false, sch, err) && strstr(err, "coda")); /* LoopCD with no coda */
   assert(recur_schedule(s, 8, 3, 0, false, false, sch, err));
-  printf("  refused (depth attention): Prompt-Split with no coda\n");
+  printf("  refused (depth attention): Prompt-Split or LoopCD with no coda\n");
   /* a drafter's taps: outside the core they run (DeepSeek's DSpark: 37-39 beside R5-A's [24, 36)); a core layer's,
      refused by name (the layer, the core); no schedule (no adapter, T 1): any */
   {

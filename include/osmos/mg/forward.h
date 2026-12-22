@@ -56,6 +56,7 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
 void mg_forward_destroy(MgForward *f);
 
 uint64_t mg_forward_bytes(const MgForward *f);
+uint64_t mg_kv_page_bytes(const MgGeometry *g, MgKvType kv_type);
 uint64_t mg_forward_kv_bytes(const MgForward *f);
 uint32_t mg_forward_kv_pages(const MgForward *f);
 uint32_t mg_forward_kv_used(const MgForward *f);

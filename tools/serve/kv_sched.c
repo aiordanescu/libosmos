@@ -29,7 +29,7 @@ uint32_t multi_count_state(const Multi *m, LaneState st)
 }
 
 /* uncommitted prompt pages (+ 1st answer token page boundary) already promised to READING lanes */
-static uint32_t committed_reading_pages(const Multi *m, uint32_t pt)
+uint32_t multi_committed_reading_pages(const Multi *m, uint32_t pt)
 {
   uint32_t sum = 0;
   for (int i = 0; i < m->n; i++)
@@ -97,7 +97,7 @@ bool multi_preempt_reading(Multi *m, uint64_t after)
     return false;
   Lane *ln = &m->lane[victim];
   const Gen saved = ln->g;
-  if (!multi_wait_push_front(m, &saved))
+  if (!multi_wait_push_front_t0(m, &saved, ln->t0))
     return false;
   const uint32_t had = oseq_pages(ln->c->s);
   ln->g.ids = NULL, ln->g.img = NULL, ln->g.n_img = 0, ln->st = IDLE;
@@ -146,8 +146,8 @@ uint32_t multi_pages_reachable(const Multi *m)
 }
 
 /* Tier 1 + Tier 2 admission gate: account for prompt + 1st answer token boundary, already-committed READING pages,
-   and 1 reserve page per ANSWERING lane */
-bool multi_can_admit(Multi *m, const Gen *g, int lane_idx)
+   and 1 reserve page per ANSWERING lane; reuses pick_lane's LaneMatch without repeating conv_reach/slots_find */
+bool multi_can_admit(Multi *m, const Gen *g, LaneMatch *lm)
 {
   uint32_t total_p = 0;
   multi_kv_free(m, &total_p);
@@ -155,26 +155,31 @@ bool multi_can_admit(Multi *m, const Gen *g, int lane_idx)
     return true;
   const uint32_t pt = multi_kv_page_tokens(m);
   const uint32_t want_p = kv_pages_for((uint64_t)g->n + 1, pt);
-  const uint32_t had_i = oseq_pages(m->lane[lane_idx].c->s);
-  const uint32_t committed = committed_reading_pages(m, pt);
+  const uint32_t had_i = oseq_pages(m->lane[lm->lane].c->s);
+  const uint32_t committed = multi_committed_reading_pages(m, pt);
   const uint32_t reserve = multi_count_state(m, ANSWERING);
   const uint32_t target = want_p + committed + reserve;
   if (multi_pages_reachable(m) < target)
     return false;
   /* lazy reclaim: only reclaim pages immediately required by conv_continue's slot load (if any);
-     piece() reclaims remaining pages lazily as chunks execute */
+     pin lm->slot_id across idle reclaim so saving evicted idle lanes cannot drop or stale-index it */
   uint32_t need_now = 0;
-  if (m->sv->slots && g->n > 1)
+  if (m->sv->slots && lm->slot_id >= 0)
   {
-    const uint32_t local = conv_reach(m->lane[lane_idx].c, m->sv, g->ids, g->n);
-    uint32_t slot_len = 0;
-    if (slots_find(m->sv->slots, g->ids, g->n - 1, local, &slot_len) >= 0)
-    {
-      const uint32_t sp = kv_pages_for(slot_len, pt);
-      need_now = sp + reserve > had_i ? sp + reserve - had_i : 0;
-    }
+    const uint32_t sp = kv_pages_for(lm->slot_len, pt);
+    need_now = sp + reserve > had_i ? sp + reserve - had_i : 0;
   }
-  return !need_now || multi_reclaim_idle(m, need_now, lane_idx) >= need_now;
+  if (!need_now)
+    return true;
+  if (m->sv->slots && lm->slot_id >= 0)
+    slots_pin(m->sv->slots, lm->slot_id);
+  const bool ok = multi_reclaim_idle(m, need_now, lm->lane) >= need_now;
+  if (m->sv->slots && lm->slot_id >= 0)
+  {
+    lm->slot_id = slots_pinned(m->sv->slots);
+    slots_pin(m->sv->slots, -1);
+  }
+  return ok;
 }
 
 uint32_t multi_piece_budget(const Multi *m, uint32_t n_ans)

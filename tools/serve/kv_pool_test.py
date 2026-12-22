@@ -180,9 +180,10 @@ def main():
               flush=True)
         with Multi(a.exe, base + ["--parallel", "3", "--kv-tokens", "2048", "--max-tokens", "64", "--no-slots"],
                    env) as e:
-            # All 3 arrive in one burst (1 + 1 + 2 = 4 pages <= 4); q0 & q1 (500 tok) finish reading first and enter
-            # ANSWERING while q2 (1000 tok) is still READING (having allocated page 2); crossing 512 triggers Tier 3
-            e.send_many([(0, q0, 32, 0), (1, q1, 32, 0), (2, q2, 16, 0)])
+            # All 3 arrive in one atomic burst (2 + 1 + 1 = 4 pages <= 4) with q2 (1000 tok) oldest: SRPT advances q0
+            # and q1 ahead of q2, while the anti-starvation cap gives q2 a piece so it holds a page mid-read; when q0
+            # and q1 cross 512 in ANSWERING, Tier 3 losslessly preempts q2 and resumes it bit-exact
+            e.send_many([(2, q2, 16, 0), (0, q0, 32, 0), (1, q1, 32, 0)])
             r0, r1, r2 = e.wait(0), e.wait(1), e.wait(2)
             notes3 = list(e.notes)
         chk.check("tier3: READING preemption triggered",

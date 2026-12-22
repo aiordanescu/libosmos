@@ -169,11 +169,11 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
     f->kv_bytes += 2 * mb;
   }
 
-  const AttnCoreDesc ad = ink2_mtp_desc(f, 0, B);
+  const uint64_t scr_bytes = (uint64_t)N * ink2_mtp_attn_scratch_one(f, B);
   for (int l = 0; l < m->n_layers; l++)
   {
     const AttnCoreDesc ld = ink2_mtp_desc(f, l, B);
-    if (!(d->attn[l] = attn_core_create(&ld, d->scr, (uint64_t)N * attn_core_scratch(&ad), err)))
+    if (!(d->attn[l] = attn_core_create(&ld, d->scr, scr_bytes, err)))
       return false;
   }
 

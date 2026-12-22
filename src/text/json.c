@@ -248,43 +248,25 @@ static bool grow(Cur *c, Json *j, size_t cap)
   return it || (fail(c, "out of memory"), false);
 }
 
-/* an object's keys in order: bytes, then length, then where they came - each key's first place at its run's head */
-static bool key_before(const Json *j, size_t a, size_t b)
-{
-  const size_t n = j->klen[a] < j->klen[b] ? j->klen[a] : j->klen[b];
-  const int c = memcmp(j->key[a], j->key[b], n);
-  return c ? c < 0 : j->klen[a] != j->klen[b] ? j->klen[a] < j->klen[b] : a < b;
-}
-
-static void merge_sort(const Json *j, size_t *x, size_t *tmp, size_t n)
-{
-  if (n < 2)
-    return;
-  const size_t h = n / 2;
-  merge_sort(j, x, tmp, h), merge_sort(j, x + h, tmp, n - h);
-  size_t a = 0, b = h, o = 0;
-  while (a < h && b < n)
-    tmp[o++] = key_before(j, x[b], x[a]) ? x[b++] : x[a++];
-  while (a < h)
-    tmp[o++] = x[a++];
-  while (b < n)
-    tmp[o++] = x[b++];
-  memcpy(x, tmp, n * sizeof *x);
-}
-
-/* an object's duplicate keys made one (Python's dict: the first's place, the last's value) once it closes - by a
-   merge sort of its keys, n log n whatever the keys (a client's body bounds no key count). when reject_dup is set,
-   returns -1 on a duplicate key, 0 on OOM, 1 on ok */
-static int dedupe(Json *j, bool reject_dup)
+/* an object's duplicate keys made one (Python's dict: the first's place, the last's value) once it closes - by
+   json_sort_keys (stable O(N log N); zero heap alloc when j->n <= 32, scratch budgeted via spend() above 32).
+   when reject_dup is set, returns -1 on duplicate key, -2 past budget, 0 on OOM, 1 on ok */
+static int dedupe(Cur *c, Json *j, bool reject_dup)
 {
   if (j->n < 2)
     return 1;
-  size_t *x = malloc(2 * j->n * sizeof *x);
-  if (!x)
-    return 0;
-  for (size_t i = 0; i < j->n; i++)
-    x[i] = i;
-  merge_sort(j, x, x + j->n, j->n);
+  size_t stk[32], *x = stk;
+  if (j->n > 32)
+  {
+    /* charge both order[j->n] and json_sort_keys' internal tmp[j->n] against c->budget */
+    if (j->n > SIZE_MAX / (2u * sizeof *x) || !spend(c, 2u * j->n * sizeof *x))
+      return -2;
+    x = malloc(j->n * sizeof *x);
+    if (!x)
+      return 0;
+  }
+  if (!json_sort_keys(j, x))
+    return (x != stk ? free(x) : (void)0), 0;
   bool dup = false;
   for (size_t r = 0; r < j->n;)
   {
@@ -294,7 +276,7 @@ static int dedupe(Json *j, bool reject_dup)
     if (e - r > 1) /* x[r] the first place, x[e - 1] the last value */
     {
       if (reject_dup)
-        return free(x), -1;
+        return (x != stk ? free(x) : (void)0), -1;
       dup = true;
       json_free(j->item[x[r]]), j->item[x[r]] = j->item[x[e - 1]];
       for (size_t k = r + 1; k < e; k++)
@@ -306,7 +288,8 @@ static int dedupe(Json *j, bool reject_dup)
     }
     r = e;
   }
-  free(x);
+  if (x != stk)
+    free(x);
   if (!dup)
     return 1;
   size_t o = 0;
@@ -357,9 +340,9 @@ static Json *container(Cur *c, JsonType t)
       c->p++;
       if (t == JSON_OBJECT)
       {
-        const int d = dedupe(j, c->reject_dup);
+        const int d = dedupe(c, j, c->reject_dup);
         if (d <= 0)
-          return json_free(j), fail(c, d < 0 ? "duplicate key" : "out of memory");
+          return json_free(j), fail(c, d == -2 ? "past its memory budget" : d < 0 ? "duplicate key" : "out of memory");
       }
       return j;
     }

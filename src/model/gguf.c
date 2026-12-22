@@ -15,6 +15,8 @@
 #define GGUF_MAGIC 0x46554747u
 #define GGUF_VERSION 3
 #define GGUF_ALIGN 32
+#define GGUF_MAX_TENSORS (1u << 20)
+#define GGUF_MAX_KV (1u << 20)
 
 static bool gguf_signed(GgufValueType t)
 {
@@ -83,6 +85,12 @@ static int cmp_name(const void *a, const void *b, void *arg)
   return strcmp(t[*(const size_t *)a].name, t[*(const size_t *)b].name);
 }
 
+static int cmp_kv_key(const void *a, const void *b, void *arg)
+{
+  const GgufKv *kv = arg;
+  return strcmp(kv[*(const size_t *)a].key, kv[*(const size_t *)b].key);
+}
+
 /* one file's header into g: its kv (kept for the first file only) and its tensors (appended) */
 static bool read_file(Gguf *g, int file, Reader *r, uint64_t *split_count, uint64_t *split_no)
 {
@@ -94,6 +102,10 @@ static bool read_file(Gguf *g, int file, Reader *r, uint64_t *split_count, uint6
     return gguf_fail(r, "not a GGUF file");
   if (version != GGUF_VERSION)
     return gguf_fail(r, "not GGUF version 3");
+  if (n_kv > GGUF_MAX_KV)
+    return gguf_fail(r, "too many metadata entries");
+  if (n_tensors > GGUF_MAX_TENSORS || n_tensors > GGUF_MAX_TENSORS - g->n_tensors)
+    return gguf_fail(r, "too many tensors");
   if (n_kv > (r->size - r->pos) / 12 || n_tensors > (r->size - r->pos) / 24)
     return gguf_fail(r, "more entries than the file holds");
   uint64_t align = GGUF_ALIGN;
@@ -122,6 +134,25 @@ static bool read_file(Gguf *g, int file, Reader *r, uint64_t *split_count, uint6
       *(strcmp(k->key, "split.count") == 0 ? split_count : split_no) = k->v.u;
     }
   }
+  if (ok && got > 1)
+  {
+    size_t *kord = malloc(got * sizeof *kord);
+    if (!kord)
+      ok = gguf_fail(r, "out of memory");
+    else
+    {
+      for (size_t i = 0; i < got; i++)
+        kord[i] = i;
+      qsort_r(kord, got, sizeof *kord, cmp_kv_key, kv);
+      for (size_t k = 1; k < got; k++)
+        if (strcmp(kv[kord[k - 1]].key, kv[kord[k]].key) == 0)
+        {
+          ok = gguf_fail(r, "duplicate metadata key");
+          break;
+        }
+      free(kord);
+    }
+  }
   if (ok && (align == 0 || (align & (align - 1))))
     ok = gguf_fail(r, "an alignment that is not a power of two");
   if (ok && file == 0)
@@ -135,7 +166,10 @@ static bool read_file(Gguf *g, int file, Reader *r, uint64_t *split_count, uint6
   free(kv);
   if (!ok)
     return false;
-  GgufTensor *t = realloc(g->tensors, (g->n_tensors + (size_t)n_tensors + 1) * sizeof *t);
+  const size_t need_t = g->n_tensors + (size_t)n_tensors + 1;
+  if (need_t > SIZE_MAX / sizeof *g->tensors)
+    return gguf_fail(r, "out of memory");
+  GgufTensor *t = realloc(g->tensors, need_t * sizeof *t);
   if (!t)
     return gguf_fail(r, "out of memory");
   g->tensors = t;

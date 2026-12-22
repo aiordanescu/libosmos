@@ -41,10 +41,12 @@ typedef enum MuseBlock
 /* effort: "low" (8), "medium" (32), "high" (256), "xhigh" (512; default when NULL). */
 bool musechat_render(const Json *messages, const Json *tools, const Json *response_format, const char *effort,
                      JsonBuf *out, char err[OSMOS_ERR]);
-/* branch / btools: the client's own messages and tools (osmos-api's shape render passes its strings defused in messages
-   and tools); the template's escapes are placed from them, so both renders are one length */
+/* branch / btools / bresponse_format: the client's own messages, tools, and response_format (osmos-api's shape render
+   passes its strings defused in messages, tools, and response_format); escapes are placed from the branch guides so
+   both renders keep identical length */
 bool musechat_render_with(const Json *messages, const Json *branch, const Json *tools, const Json *btools,
-                          const Json *response_format, const char *effort, JsonBuf *out, char err[OSMOS_ERR]);
+                          const Json *response_format, const Json *bresponse_format, const char *effort, JsonBuf *out,
+                          char err[OSMOS_ERR]);
 
 /* Parse completion starting after "<|start|>assistant" through <|eot|> or <|end_of_text|>. */
 bool musechat_parse(const char *text, size_t len, const Json *tools, JsonBuf *out, char err[OSMOS_ERR]);

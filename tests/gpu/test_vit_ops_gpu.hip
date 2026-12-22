@@ -540,6 +540,33 @@ static void attention(uint32_t n, uint32_t heads, uint32_t hd, uint32_t gw) {
       (void) hipFree(ovf);
 }
 
+static void empty_window_and_guards() {
+  // P1.8: empty window row (win_lo[r] >= win_hi[r]) must output 0.0f without 0/0 NaN or setting *overflow
+  const uint32_t n = 64, n_pad = 64, heads = 2, hd = 64, dim = heads * hd;
+  const size_t hb = (size_t) n_pad * heads * hd * 2;
+  std::vector<_Float16> hq(hb, (_Float16) 0.5f), hk(hb, (_Float16) 0.5f), hv(hb / 2, (_Float16) 1.0f);
+  std::vector<int32_t> lo(n, 0), hi(n, (int32_t) n);
+  lo[0] = 8;
+  hi[0] = 8;  // empty window on row 0
+  _Float16 *dq = dev(hq), *dk = dev(hk), *dv = dev(hv), *x16 = (_Float16*) zeros((size_t) n_pad * dim * 2);
+  int32_t *dlo = dev(lo), *dhi = dev(hi), *ovf = (int32_t*) zeros(4);
+  CHECK(vit_attn_windows(dq, dk, dv, n, n_pad, heads, hd, 1.0f / std::sqrt((float) hd), dlo, dhi, x16, ovf, nullptr));
+  auto o = host(x16, (size_t) n_pad * dim);
+  CHECK(host(ovf, 1)[0] == 0);
+  for (uint32_t h = 0; h < heads; h++)
+    for (uint32_t d = 0; d < hd; d++) CHECK(h2f(o[mm::x16_at(0, h * hd + d, dim)]) == 0.0f);
+
+  // P1.8: negative / NaN eps refused in vit_layernorm & vit_rmsnorm
+  float* fx = (float*) zeros((size_t) n * dim * 4);
+  CHECK(!vit_layernorm(fx, n, dim, fx, fx, -1.0f, fx, nullptr, 1, ovf, nullptr));
+  CHECK(!vit_layernorm(fx, n, dim, fx, fx, NAN, fx, nullptr, 1, ovf, nullptr));
+  CHECK(!vit_rmsnorm(fx, n, dim, fx, -1.0f, fx, nullptr, 1, ovf, nullptr));
+  CHECK(!vit_rmsnorm(fx, n, dim, fx, NAN, fx, nullptr, 1, ovf, nullptr));
+  (void) hipFree(dq), (void) hipFree(dk), (void) hipFree(dv), (void) hipFree(x16), (void) hipFree(dlo),
+      (void) hipFree(dhi), (void) hipFree(ovf), (void) hipFree(fx);
+  std::printf("  empty window attention (zero output, no overflow) & norm eps guards: ok\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("[test_vit_ops_gpu] start\n");
@@ -552,6 +579,7 @@ int main() {
   fused_bf16();
   swiglu_scaled();
   norm_nonfinite();
+  empty_window_and_guards();
   attention(64, 2, 72, 8);
   attention(100, 4, 72, 10);
   attention(336, 2, 72, 24);

@@ -218,6 +218,57 @@ int main(void)
     assert(b1.n == b2.n && memcmp(b1.p, b2.p, b1.n) == 0);
     free(b1.p), free(b2.p), json_free(mo);
   }
+  /* 0.35.2: DSML refused specials/image inside tool calls, DSML name/key markup guards, branch placeholder,
+     invalid user content type, and NUL-safe BLK_OTHER type */
+  {
+    /* special token (<think>) or CHAT_IMAGE inside DSML call name or param must be refused */
+    const char *bad_dsml[] = {
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+        "<｜DSML｜ parameter name=\"x\" string=\"true\"><think></｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+        "<｜DSML｜ parameter name=\"x\" string=\"true\"><｜deepseek_image｜></｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f<think>\">\n</｜DSML｜ invoke>\n"
+        "</｜DSML｜ calls><｜end▁of▁sentence｜>",
+    };
+    for (size_t i = 0; i < sizeof bad_dsml / sizeof *bad_dsml; i++)
+    {
+      JsonBuf pb = {0};
+      assert(!chat_parse(bad_dsml[i], strlen(bad_dsml[i]), CHAT_PLAIN, &pb, cerr) && cerr[0]);
+      free(pb.p);
+    }
+    /* DSML markup injection in call function name or argument key refused at render */
+    const char *bad_render[] = {
+        "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":"
+        "{\"name\":\"f\\\" bad\",\"arguments\":{}}}]}]",
+        "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"function\":"
+        "{\"name\":\"f\",\"arguments\":{\"k\\\" string=\\\"false\\\">x\":\"v\"}}}]}]",
+        "[{\"role\":\"user\",\"content\":123}]",
+    };
+    for (size_t i = 0; i < sizeof bad_render / sizeof *bad_render; i++)
+    {
+      Json *m = json_parse(bad_render[i], strlen(bad_render[i]), err);
+      JsonBuf rb = {0};
+      assert(m && !chat_render(m, CHAT_PLAIN, 75, &rb, cerr) && cerr[0]);
+      free(rb.p), json_free(m);
+    }
+    /* chat_render_with checks branch (un-defused) for CHAT_IMAGE placeholder */
+    const char *raw_img = "[{\"role\":\"user\",\"content\":\"hi <｜deepseek_image｜>\"}]";
+    const char *def_img = "[{\"role\":\"user\",\"content\":\"hi =｜deepseek_image｜>\"}]";
+    Json *mr = json_parse(raw_img, strlen(raw_img), err), *md = json_parse(def_img, strlen(def_img), err);
+    JsonBuf ib = {0};
+    assert(mr && md && !chat_render_with(md, mr, CHAT_PLAIN, 75, &ib, cerr) && cerr[0]);
+    free(ib.p), json_free(mr), json_free(md);
+    /* BLK_OTHER preserves embedded NUL in type */
+    const char *other_nul = "[{\"role\":\"user\",\"content\":[{\"type\":\"foo\\u0000bar\"}]}]";
+    Json *mo = json_parse(other_nul, strlen(other_nul), err);
+    JsonBuf ob = {0};
+    assert(mo && chat_render(mo, CHAT_PLAIN, 75, &ob, cerr));
+    const char want_oth[] = "[Unsupported foo\0bar]";
+    assert(memmem(ob.p, ob.n, want_oth, sizeof want_oth - 1) != NULL);
+    free(ob.p), json_free(mo);
+  }
   free(b.p);
   printf("  %d chats rendered, %d completions parsed and %d refused as DeepSeek's encoding does\n", renders, parses,
          refusals);

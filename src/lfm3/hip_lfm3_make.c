@@ -16,8 +16,9 @@
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 
-#define READ_PIECE (64ull << 20)
 #define STATE_VERSION 2u
+#define LFM3_ID_NPU_TAG 0x4e50553200000000ull  /* "NPU2" identity salt */
+#define LFM3_ID_W4A4_TAG 0x5734413400000001ull /* "W4A4" identity salt */
 
 static const void *join(Lfm3Forward *f, const GgufTensor *const *t, int k, bool *ok)
 {
@@ -114,8 +115,10 @@ static bool joints(Lfm3Forward *f, char *err)
   {
     const Lfm3Layer *L = &f->w->layer[l];
     const GgufTensor *ffn[2] = {L->ffn_gate, L->ffn_up}, *att[4] = {L->q, L->k, L->v, L->gate};
-    /* Skip FFN joint concat when fused mv_gate_up_swiglu takes separate gate & up directly */
-    if (!(L->ffn_gate && L->ffn_up && L->ffn_gate->type == L->ffn_up->type && mv_gate_up_swiglu_ok(L->ffn_gate->type)))
+    /* Skip FFN joint concat only when fused mv_gate_up_swiglu handles ALL decode token counts (Q8_0 uses j_ffn at n=1..4) */
+    const bool skip_ffn_joint = L->ffn_gate && L->ffn_up && L->ffn_gate->type == L->ffn_up->type &&
+                                L->ffn_gate->type != QTYPE_Q8_0 && mv_gate_up_swiglu_ok(L->ffn_gate->type);
+    if (!skip_ffn_joint)
       f->j_ffn[l] = join(f, ffn, 2, &ok);
     if (ok && g->kind[l] != LFM3_CONV)
       f->j_attn[l] = join(f, att, 4, &ok);
@@ -207,9 +210,9 @@ static uint64_t compute_identity(const Lfm3Forward *f)
   for (int i = 0; i < f->w->model->n_files; i++)
     h = fnv_file(f->w->model->paths[i], h);
   if (f->npu)
-    h = fnv_u64(0x4e50553200000000ull | NPU_DENSE_LFM3_COLS, h);
+    h = fnv_u64(LFM3_ID_NPU_TAG | NPU_DENSE_LFM3_COLS, h);
   if (f->int4)
-    h = fnv_u64(0x5734413400000001ull, h);
+    h = fnv_u64(LFM3_ID_W4A4_TAG, h);
   return h;
 }
 
@@ -345,9 +348,7 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   Lfm3Forward *f = calloc(1, sizeof *f);
   if (!f)
     return osmos_fail(err, "out of memory"), NULL;
-  const char *pe = getenv("LFM3_PROFILE");
-  if (pe && *pe)
-    f->prof.level = atoi(pe);
+  f->prof.level = osmos_env_int("LFM3_PROFILE", 0, 0, 2);
 
   f->bf16_mm = w->layer[0].ffn_gate && w->layer[0].ffn_gate->type == QTYPE_BF16;
   f->w = w, f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx, f->ledger = o->ledger, f->bufs.ledger = o->ledger;
@@ -380,7 +381,7 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   ok = ok && lfm3_df_validate(f, o->dflash, &df_gw, &df_scratch, err);
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the step's wait event not made"));
-  ok = ok && gpu_upload_table(f->ledger, f->w->model, READ_PIECE, NULL, NULL, &f->dev, err);
+  ok = ok && gpu_upload_table(f->ledger, f->w->model, GPU_READ_PIECE, NULL, NULL, &f->dev, err);
   ok = ok && transpose_conv_weights(f, err) && repack_w4a4(f, o->int4, err) && joints(f, err) &&
        (!o->lsa || lfm3_lsa_load(f, o->lsa, err)) && lfm3_kv_pool_make(f, o->kv_tokens, err);
   if (ok)

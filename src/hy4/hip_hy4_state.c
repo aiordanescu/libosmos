@@ -4,15 +4,14 @@
 #include "hy4_impl.h"
 #include "osmos/err.h"
 #include "osmos/gpu/hy4_ops.h"
-#include "osmos/gpu/state_parts.h"
+#include "osmos/gpu/state_seq.h"
 #include "osmos/run/gpu.h"
 
 #define STATE_MAGIC 0x53345948u /* "HY4S" */
 #define MARK_MAGIC 0x4B345948u  /* "HY4K" */
-#define STATE_VERSION 2u
-#define MARK_VERSION 3u /* 3: compact live sliding/sparse tails + 8-byte FNV-1a trailer */
+#define STATE_VERSION 3u        /* 3: compact live sliding/sparse tails (eliminates stale/uninitialized ring bytes) */
+#define MARK_VERSION 3u         /* 3: compact live sliding/sparse tails + 8-byte checksum trailer */
 #define HISTORY HY4_STATE_HISTORY
-#define MAX_PARTS (3 * HY4_MAX_LAYERS)
 
 typedef struct Header
 {
@@ -22,35 +21,22 @@ typedef struct Header
   int32_t last[HISTORY];
 } Header;
 
-static int state_parts_of(const Hy4Seq *s, int32_t pos, StatePart *p)
+/* Compact live tail parts at position pos (used by both marks and full states so unwritten ring slots are never read):
+   - sliding layers: only live window rows [max(0, pos - window), pos) in circular f->ring (<= 2 spans)
+   - sparse layers: full-state paged cache_pool + groups_pool (when !is_mark) plus unpooled trailing keys
+     [pos - (pos % ix_pool), pos) in f->kring (1 span, <= ix_pool - 1 rows) */
+static int hy4_s_parts(const void *seq, const void *head, bool is_mark, bool for_load, StatePart *p, int cap)
 {
+  (void)for_load;
+  const Hy4Seq *s = seq;
+  const Header *h = head;
   const Hy4Forward *f = s->f;
   const Hy4Geometry *g = &f->w->geo;
   const uint64_t row = hy4_mla_row_bytes((uint32_t)g->kv_lora, (uint32_t)g->rope_dim, f->kv8);
   const uint64_t key = (uint64_t)g->ix_dim * F;
   const uint64_t cache_page = (uint64_t)KV_PAGE_TOKENS * row;
   const uint64_t groups_page = (uint64_t)(KV_PAGE_TOKENS / (uint32_t)g->ix_pool) * key;
-  int n = 0;
-  for (int l = 0; l < g->n_layers; l++)
-    if (g->sliding[l])
-      p[n++] = state_part(s->cache[l], (uint64_t)f->ring * row);
-    else
-      p[n++] = state_part_paged(f->cache_pool[l], (uint64_t)pos * row, s->kv.h_pages, cache_page),
-      p[n++] = state_part(s->keys[l], (uint64_t)f->kring * key),
-      p[n++] = state_part_paged(f->groups_pool[l], (uint64_t)(pos / g->ix_pool) * key, s->kv.h_pages, groups_page);
-  return n;
-}
-
-/* Compact live tail parts for lightweight marks at position pos:
-   - sliding layers: only live window rows [max(0, pos - window), pos) in the circular f->ring (<= 2 spans)
-   - sparse layers: only unpooled trailing key rows [pos - (pos % ix_pool), pos) in f->kring (1 span, <= 3 rows) */
-static int mark_parts_of(const Hy4Seq *s, int32_t pos, StatePart *p)
-{
-  const Hy4Forward *f = s->f;
-  const Hy4Geometry *g = &f->w->geo;
-  const uint64_t row = hy4_mla_row_bytes((uint32_t)g->kv_lora, (uint32_t)g->rope_dim, f->kv8);
-  const uint64_t key = (uint64_t)g->ix_dim * F;
-  const uint32_t upos = (uint32_t)pos;
+  const uint32_t upos = (uint32_t)h->pos;
   const uint32_t sw_cnt = upos < (uint32_t)g->window ? upos : (uint32_t)g->window;
   const uint32_t sw_lo = upos - sw_cnt;
   const uint32_t sw_slot0 = sw_lo % f->ring;
@@ -64,141 +50,135 @@ static int mark_parts_of(const Hy4Seq *s, int32_t pos, StatePart *p)
     if (g->sliding[l])
     {
       if (sw_first)
+      {
+        if (n + 1 > cap)
+          return -1;
         p[n++] = state_part((uint8_t *)s->cache[l] + (uint64_t)sw_slot0 * row, (uint64_t)sw_first * row);
+      }
       if (sw_second)
+      {
+        if (n + 1 > cap)
+          return -1;
         p[n++] = state_part(s->cache[l], (uint64_t)sw_second * row);
+      }
     }
-    else if (sp_cnt)
+    else
     {
-      p[n++] = state_part((uint8_t *)s->keys[l] + (uint64_t)sp_slot0 * key, (uint64_t)sp_cnt * key);
+      if (!is_mark)
+      {
+        if (n + 2 > cap)
+          return -1;
+        p[n++] = state_part_paged(f->cache_pool[l], (uint64_t)h->pos * row, s->kv.h_pages, cache_page);
+        p[n++] = state_part_paged(f->groups_pool[l], (uint64_t)(h->pos / g->ix_pool) * key, s->kv.h_pages, groups_page);
+      }
+      if (sp_cnt)
+      {
+        if (n + 1 > cap)
+          return -1;
+        p[n++] = state_part((uint8_t *)s->keys[l] + (uint64_t)sp_slot0 * key, (uint64_t)sp_cnt * key);
+      }
     }
   }
   return n;
 }
 
-static uint64_t mark_bytes_at(const Hy4Seq *s, int32_t pos)
+static bool hy4_s_broken(const void *seq) { return ((const Hy4Seq *)seq)->broken; }
+static void hy4_s_mark_broken(void *seq) { ((Hy4Seq *)seq)->broken = true; }
+static bool hy4_s_drain(const void *seq) { return gpu_stream_drain((void *)((const Hy4Seq *)seq)->f->st); }
+static void hy4_s_reset(void *seq) { (void)hy4_seq_reset((Hy4Seq *)seq, NULL); }
+static KvSeqPages *hy4_s_kv(void *seq) { return &((Hy4Seq *)seq)->kv; }
+
+static int32_t hy4_s_pos(const void *head, bool is_mark)
 {
-  StatePart p[MAX_PARTS];
-  return state_parts_bytes(sizeof(Header), p, mark_parts_of(s, pos, p));
+  (void)is_mark;
+  return ((const Header *)head)->pos;
+}
+
+static void hy4_s_fill(const void *seq, void *head, bool is_mark)
+{
+  const Hy4Seq *s = seq;
+  Header *h = head;
+  h->magic = is_mark ? MARK_MAGIC : STATE_MAGIC;
+  h->version = is_mark ? MARK_VERSION : STATE_VERSION;
+  h->identity = hy4_identity(s->f);
+  h->pos = s->pos;
+  for (int j = 0; j < HISTORY; j++)
+    h->last[j] = s->pos > j ? s->tokens[(uint32_t)(s->pos - 1 - j) & HY4_TOK_MASK] : -1;
+}
+
+static const char *hy4_s_check(const void *seq, const void *head, bool is_mark)
+{
+  const Hy4Seq *s = seq;
+  const Header *h = head;
+  const char *bad = state_head_check(h->magic, is_mark ? MARK_MAGIC : STATE_MAGIC, h->version,
+                                     is_mark ? MARK_VERSION : STATE_VERSION, h->identity, hy4_identity(s->f));
+  bad = bad ? bad : state_pos_check(h->pos, is_mark ? (uint32_t)s->pos : s->f->max_ctx);
+  return bad ? bad : state_tokens_check(h->last, h->pos < HISTORY ? h->pos : HISTORY, (uint32_t)s->f->w->geo.n_vocab);
+}
+
+static void hy4_s_commit(void *seq, const void *head, bool is_mark)
+{
+  (void)is_mark;
+  Hy4Seq *s = seq;
+  const Header *h = head;
+  for (int j = 0; j < HISTORY && h->pos > j; j++)
+    s->tokens[(uint32_t)(h->pos - 1 - j) & HY4_TOK_MASK] = h->last[j];
+  s->pos = h->pos, s->back = 0, s->prompt_end = 0, s->dkeep = 0, s->broken = false;
+}
+
+static StateSeqOps hy4_s_ops(const Hy4Seq *s)
+{
+  Hy4Forward *f = s ? s->f : NULL;
+  return (StateSeqOps){.state_head_bytes = sizeof(Header),
+                       .mark_head_bytes = sizeof(Header),
+                       .stream = f ? (void *)f->st : NULL,
+                       .ledger = f ? f->ledger : NULL,
+                       .kv_pool = f ? f->kv_pool : NULL,
+                       .kv_full = f ? &f->kv_full : NULL,
+                       .is_broken = hy4_s_broken,
+                       .mark_broken = hy4_s_mark_broken,
+                       .drain = hy4_s_drain,
+                       .reset = hy4_s_reset,
+                       .fill_head = hy4_s_fill,
+                       .check_head = hy4_s_check,
+                       .head_pos = hy4_s_pos,
+                       .parts = hy4_s_parts,
+                       .seq_kv = hy4_s_kv,
+                       .commit = hy4_s_commit};
 }
 
 uint64_t hy4_seq_state_bytes(const Hy4Seq *s)
 {
-  if (!s)
-    return 0;
-  StatePart p[MAX_PARTS];
-  return state_parts_bytes(sizeof(Header), p, state_parts_of(s, s->pos, p));
+  const StateSeqOps ops = hy4_s_ops(s);
+  return state_seq_bytes(&ops, s, false);
 }
 
 bool hy4_seq_save_to(const Hy4Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !sink)
-    return osmos_fail(err, "no sequence or sink");
-  if (s->broken)
-    return osmos_fail(err, "a sequence after a failed step (its state part written): load it, or make another");
-  Header h;
-  memset(&h, 0, sizeof h);
-  h.magic = STATE_MAGIC, h.version = STATE_VERSION, h.identity = hy4_identity(s->f), h.pos = s->pos;
-  for (int j = 0; j < HISTORY; j++)
-    h.last[j] = s->pos > j ? s->tokens[(uint32_t)(s->pos - 1 - j) & HY4_TOK_MASK] : -1;
-  StatePart p[MAX_PARTS];
-  const char *why =
-      state_parts_save(&h, sizeof h, p, state_parts_of(s, s->pos, p), sink, ctx, (void *)s->f->st, s->f->ledger);
-  return !why || osmos_fail(err, "%s", why);
-}
-
-static bool refuse(Hy4Seq *s, char *err, const char *why)
-{
-  (void)hy4_seq_reset(s, NULL);
-  return osmos_fail(err, "%s", why);
+  const StateSeqOps ops = hy4_s_ops(s);
+  return state_seq_save(&ops, s, sink, ctx, err);
 }
 
 bool hy4_seq_load_from(Hy4Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (s && s->f)
-    s->f->kv_full = false;
-  if (!s)
-    return osmos_fail(err, "no sequence");
-  if (!src)
-    return refuse(s, err, "no source");
-  s->dkeep = 0;
-  Header h;
-  if (bytes < sizeof h + sizeof(uint64_t) || !src(ctx, &h, sizeof h))
-    return refuse(s, err, "a state shorter than its header, or its source failed");
-  const char *bad = state_head_check(h.magic, STATE_MAGIC, h.version, STATE_VERSION, h.identity, hy4_identity(s->f));
-  bad = bad ? bad : state_pos_check(h.pos, s->f->max_ctx);
-  bad = bad ? bad : state_tokens_check(h.last, h.pos < HISTORY ? h.pos : HISTORY, (uint32_t)s->f->w->geo.n_vocab);
-  if (bad)
-    return refuse(s, err, bad);
-  StatePart p[MAX_PARTS];
-  const int n = state_parts_of(s, h.pos, p);
-  if (bytes != state_parts_bytes(sizeof h, p, n))
-    return refuse(s, err, "a state not its position's size");
-  if (!gpu_stream_drain((void *)s->f->st))
-  {
-    s->broken = true;
-    return osmos_fail(err, "a GPU call failed (before the state's load)");
-  }
-  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
-  if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
-    return (void)hy4_seq_reset(s, NULL), false;
-  const char *why = state_parts_load(&h, sizeof h, p, n, src, ctx, (void *)s->f->st, s->f->ledger);
-  if (why)
-    return refuse(s, err, why);
-  for (int j = 0; j < HISTORY && h.pos > j; j++)
-    s->tokens[(uint32_t)(h.pos - 1 - j) & HY4_TOK_MASK] = h.last[j];
-  s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->broken = false;
-  return true;
+  const StateSeqOps ops = hy4_s_ops(s);
+  return state_seq_load(&ops, s, bytes, src, ctx, err);
 }
 
-uint64_t hy4_seq_mark_bytes(const Hy4Seq *s) { return s ? mark_bytes_at(s, s->pos) : 0; }
+uint64_t hy4_seq_mark_bytes(const Hy4Seq *s)
+{
+  const StateSeqOps ops = hy4_s_ops(s);
+  return state_seq_bytes(&ops, s, true);
+}
 
 bool hy4_seq_mark_save(const Hy4Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !out || bytes != hy4_seq_mark_bytes(s))
-    return osmos_fail(err, "no sequence, or a mark's room not its size");
-  if (s->broken)
-    return osmos_fail(err, "a sequence after a failed step (its state part written): no mark of it");
-  Header h;
-  memset(&h, 0, sizeof h);
-  h.magic = MARK_MAGIC, h.version = MARK_VERSION, h.identity = hy4_identity(s->f), h.pos = s->pos;
-  for (int j = 0; j < HISTORY; j++)
-    h.last[j] = s->pos > j ? s->tokens[(uint32_t)(s->pos - 1 - j) & HY4_TOK_MASK] : -1;
-  StatePart p[MAX_PARTS];
-  const int n = mark_parts_of(s, s->pos, p);
-  const char *why = state_parts_mark_save(&h, sizeof h, p, n, out, bytes, (void *)s->f->st);
-  return !why || osmos_fail(err, "%s", why);
+  const StateSeqOps ops = hy4_s_ops(s);
+  return state_seq_mark_save(&ops, s, out, bytes, err);
 }
 
 bool hy4_seq_mark_load(Hy4Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !in || bytes < sizeof(Header) + sizeof(uint64_t))
-    return osmos_fail(err, "no sequence, or a mark shorter than its header");
-  if (s->broken)
-    return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
-  Header h;
-  memcpy(&h, in, sizeof h);
-  const char *bad = state_head_check(h.magic, MARK_MAGIC, h.version, MARK_VERSION, h.identity, hy4_identity(s->f));
-  bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos);
-  bad = bad ? bad : state_tokens_check(h.last, h.pos < HISTORY ? h.pos : HISTORY, (uint32_t)s->f->w->geo.n_vocab);
-  if (bad)
-    return osmos_fail(err, "%s", bad);
-  StatePart p[MAX_PARTS];
-  const int n = mark_parts_of(s, h.pos, p);
-  const char *why = state_parts_mark_load(&h, sizeof h, p, n, in, bytes, (void *)s->f->st);
-  if (why)
-  {
-    if (strstr(why, "copy") || strstr(why, "GPU"))
-      (void)hy4_seq_reset(s, NULL);
-    return osmos_fail(err, "%s", why);
-  }
-  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
-  for (int j = 0; j < HISTORY && h.pos > j; j++)
-    s->tokens[(uint32_t)(h.pos - 1 - j) & HY4_TOK_MASK] = h.last[j];
-  s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->dkeep = 0, s->broken = false;
-  return true;
+  const StateSeqOps ops = hy4_s_ops(s);
+  return state_seq_mark_load(&ops, s, in, bytes, err);
 }

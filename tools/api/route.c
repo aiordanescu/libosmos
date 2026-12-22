@@ -6,6 +6,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include "api_util.h"
 #include "osmos/err.h"
 #include "server.h"
 
@@ -111,6 +112,7 @@ bool server_auth_ok(const Api *a, const Http *h)
   volatile unsigned char diff = (unsigned char)(glen != klen);
   for (size_t i = 0; i < sizeof gbuf; i++)
     diff |= (unsigned char)(gbuf[i] ^ (unsigned char)a->api_key[i]);
+  api_scrub(gbuf, sizeof gbuf);
   return diff == 0;
 }
 
@@ -218,7 +220,7 @@ void server_handle_conn(Api *a, Http *h)
     http_head_free(&rd);
     const bool ready = engine_ready(&a->engine, NULL);
     const char *b = ready ? "{\"status\": \"ok\"}" : "{\"status\": \"loading\"}";
-    const char *hdr = ready ? NULL : "Retry-After: 5\r\n";
+    const char *hdr = ready ? NULL : API_RETRY_AFTER_HEALTH_LOAD;
     if (head)
       http_send_head(h, ready ? 200 : 503, "application/json", strlen(b), hdr);
     else

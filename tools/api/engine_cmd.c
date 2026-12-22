@@ -72,7 +72,8 @@ bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned g
   else
   {
     osmos_fail(err, "%s", r->err[0] ? r->err : "the engine refused the image");
-    if (server_err && (!strcmp(err, "the engine exited") || !strcmp(err, "out of memory")))
+    if (server_err &&
+        (!strcmp(err, "the engine exited") || !strcmp(err, "out of memory") || !strncmp(err, "malformed ", 10)))
       *server_err = true;
   }
   pthread_mutex_unlock(&r->mu);
@@ -124,12 +125,18 @@ Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsig
   return r;
 }
 
-void engine_stop(Engine *e, Run *r)
+bool engine_stop(Engine *e, Run *r)
 {
   char msg[64];
   const int n = snprintf(msg, sizeof msg, "STOP %lld\n", r->rid);
   EngineSnapshot s;
   engine_snapshot(e, &s);
-  if (!s.dead && n > 0 && !engine_send_msg(e, msg, (size_t)n, ENGINE_QUIT_WRITE_MS, false))
+  if (s.dead)
+    return true;
+  if (n <= 0 || !engine_send_msg(e, msg, (size_t)n, ENGINE_STOP_WRITE_MS, false))
+  {
     fprintf(stderr, "osmos-api: STOP %lld not sent\n", r->rid);
+    return false;
+  }
+  return true;
 }

@@ -118,7 +118,8 @@ static bool compress_rows_finish(Forward *f, int l, char *err)
     if ((uint32_t)(f->pos_h[i] + 1) % r == 0)
     {
       const int32_t m = (f->pos_h[i] + 1) / (int32_t)r - 1;
-      const uint64_t phys_m = (uint64_t)(uint32_t)f->bs[i]->kv.h_pages[(uint32_t)m / pr] * pr + ((uint32_t)m % pr);
+      const Seq *s0 = f->bs[i]->root_seq ? f->bs[i]->root_seq : f->bs[i];
+      const uint64_t phys_m = (uint64_t)(uint32_t)s0->kv.h_pages[(uint32_t)m / pr] * pr + ((uint32_t)m % pr);
       uint8_t *row = f->ckv_pool[l] + phys_m * lb;
       ok = ops_kv_unpack(KV_FP4_E4M3, row, 1, hd, b->row_f, NULL);
       fwd_probe(f, "ckv", l, m, b->row_f, hd, false);

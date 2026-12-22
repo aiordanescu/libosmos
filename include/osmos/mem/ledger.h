@@ -52,6 +52,8 @@ uint64_t ledger_ram_taken(const OsmosLedger *l);
 uint64_t ledger_taken(const OsmosLedger *l);
 /* its last refusal, until an allocation after it holds ("" none): the bytes asked, the room left, the RAM kept */
 const char *ledger_why(const OsmosLedger *l);
+/* clear sticky refusal string after a best-effort optional allocation is intentionally skipped/recovered */
+void ledger_clear_why(OsmosLedger *l);
 /* an allocator not HIP's (mapped host slots, HSA's pools) counted alike: reserve the bytes before (false: refused, why
    kept), then keep them with the pointer it gave - or unreserve, the allocation failed - and release the pointer when
    it is freed. _host variants charge the RAM pool on discrete GPUs and the shared pool on unified APUs. */

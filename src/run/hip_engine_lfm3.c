@@ -58,7 +58,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   /* seed_window: a DFlash2 drafter's context the prompt's last Q4X_DFLASH_WINDOW_MAX positions (its sliding window at
      most, the loader's check) - 0 would leave every prompt unseeded, a drafted turn refused */
   *facts = (OsmosFacts){"lfm3", (uint32_t)geo->n_vocab, geo->native_ctx, LFM3_LOGIT_ROWS, Q4X_DFLASH_WINDOW_MAX, false,
-                        0, 0, false, false, 0, 0, 0, 0, 0};
+                        0, 0, false, false, 0, 0, 0, 0, 0, 0, 0};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = lfm3_kv_page_bytes(geo, m->lsa != NULL);
   return m;
@@ -100,7 +100,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (o->kv_bytes)
   {
     const uint64_t page_b = lfm3_kv_page_bytes(&m->w->geo, m->lsa != NULL);
-    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+    if (!kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }
   const Lfm3Options ho = {.max_tokens = steps,
@@ -149,21 +149,19 @@ static uint32_t e_block(const void *p)
 }
 static bool e_kv_full(const void *p) { return lfm3_forward_kv_full(((const Eng *)p)->f); }
 static bool e_apart(const void *p) { return lfm3_forward_reads_apart(((const Eng *)p)->f); }
+static uint32_t e_seed_window(const void *p) { const Eng *e = p; return e->df ? (uint32_t)e->df->geo.window : 0u; }
 
 OSMOS_SEQ_WRAPPERS(lfm3_seq_, lfm3_seq_reset)
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
-  Eng *e = p;
-  return !e->df || lfm3_dflash_seed(e->f, s, from, to, err); /* no drafter: nothing to seed */
+  return lfm3_dflash_seed(((Eng *)p)->f, s, from, to, err);
 }
 
 static bool s_seed_all(void *p, OsmosSeq *const *seqs, const int32_t *from, const int32_t *to, uint32_t n,
                        char err[OSMOS_ERR])
 {
   Eng *e = p;
-  if (!e->df)
-    return true;
   OSMOS_SEED_BATCH(Lfm3Seq, LFM3_MAX_RUNS, lfm3_dflash_seed_all, e->f, seqs, from, to, n, err);
   return true;
 }
@@ -177,12 +175,6 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
                         char err[OSMOS_ERR])
 {
   Eng *e = p;
-  if (!e->df)
-  {
-    for (uint32_t i = 0; i < n; i++)
-      counts[i] = 0;
-    return true;
-  }
   OSMOS_DRAFT_BATCH(Lfm3Seq, LFM3_DRAFT_LANES, lfm3_dflash_draft_all, e->f, e_block(e), seqs, y, n, conf_min, cum_min,
                     drafts, conf, counts, &e->draft_passes, err);
   return true;
@@ -204,5 +196,5 @@ const OsmosFamily osmos_lfm3 = {
     s_seed_all,
     s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
-    NULL, /* seed_window: facts.seed_window */
+    e_seed_window,
 };

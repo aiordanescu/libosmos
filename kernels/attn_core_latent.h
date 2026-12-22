@@ -37,7 +37,6 @@ constexpr int kVr = 8, kVc = 16, kVdims = 256;
 constexpr int kSmallHeads = 64, kSmallR = 4, kSmallC = 4, kSmallKeys = 8, kSmallDims = 64;
 constexpr uint32_t kSmallTok = 16;
 constexpr int kSmThreads = 256;  // the softmax's: a wave a (token, head)
-constexpr float kNegHuge = -1e30f;
 
 typedef float f4 __attribute__((ext_vector_type(4)));
 
@@ -196,11 +195,11 @@ __device__ inline void softmax_body(Keys K, uint32_t t, const float* __restrict_
   float m = sk;
   for (uint32_t k = lane; k < n; k += kWave) m = fmaxf(m, r[k]);
   for (int off = kWave / 2; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, kWave));
-  m = fmaxf(m, kNegHuge);
+  const bool neg_inf = (m == -INFINITY);
   float sum = 0;
-  for (uint32_t k = lane; k < n; k += kWave) sum += (r[k] = expf(r[k] - m));
+  for (uint32_t k = lane; k < n; k += kWave) sum += (r[k] = neg_inf ? 0.0f : expf(r[k] - m));
   for (int off = kWave / 2; off > 0; off >>= 1) sum += __shfl_xor(sum, off, kWave);
-  if (lane == 0) dent[h] = sum + expf(sk - m);
+  if (lane == 0) dent[h] = sum + (neg_inf ? 0.0f : expf(sk - m));
 }
 
 __global__ __launch_bounds__(kSmThreads) void softmax_kernel(Keys K, const float* __restrict__ sink, uint32_t heads,

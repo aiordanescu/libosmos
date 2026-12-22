@@ -25,7 +25,6 @@ typedef struct Tabs
 {
   MoeRoute r;
   MoeEntry *e;
-  uint64_t *key;
   void *mem;
 } Tabs;
 
@@ -34,8 +33,7 @@ static Tabs tabs(uint32_t picks, uint32_t experts)
   const uint64_t slots = moe_route_slots(picks, experts, TILE), ents = picks + experts;
   Tabs t;
   char *p = t.mem = calloc(1, (size_t)picks * 8 + (size_t)experts * 20 + 4 + (size_t)slots * 8 + (size_t)ents * 12);
-  t.key = calloc(ents, sizeof *t.key); /* (its own: 8-byte keys aligned, not carved after 12-byte entries) */
-  assert(p && t.key);
+  assert(p);
   t.r.by = (uint32_t *)p, p += picks * 4;
   t.r.row = (uint32_t *)p, p += picks * 4;
   t.r.expert = (uint32_t *)p, p += experts * 4;
@@ -110,7 +108,7 @@ int main(void)
     Tabs got = tabs(picks, E), want = tabs(picks, E);
     assert(moe_route(idx, picks, k, E, TILE, &got.r));
     uint32_t ne = 0;
-    assert(moe_entries(&got.r, chunk, got.e, got.key, &ne));
+    assert(moe_entries(&got.r, chunk, got.e, &ne));
     const uint32_t ne_ref = reference(idx, picks, k, E, chunk, &want.r, want.e);
     const MoeRoute *a = &got.r, *b = &want.r;
     assert(a->runs == b->runs && a->slots == b->slots && ne == ne_ref);
@@ -130,7 +128,7 @@ int main(void)
         double t0 = now_ms();
         assert(moe_route(idx, picks, k, E, TILE, &got.r));
         uint32_t ne2;
-        assert(moe_entries(&got.r, chunk, got.e, got.key, &ne2));
+        assert(moe_entries(&got.r, chunk, got.e, &ne2));
         const double t = now_ms() - t0;
         best = t < best ? t : best;
         t0 = now_ms();
@@ -175,7 +173,7 @@ int main(void)
     }
     free(keep);
     uint32_t nx;
-    assert(!moe_entries(&got.r, 0, got.e, got.key, &nx) && !moe_entries(&got.r, 4096, got.e, got.key, &nx));
+    assert(!moe_entries(&got.r, 0, got.e, &nx) && !moe_entries(&got.r, 4096, got.e, &nx));
     idx[picks / 2] = (int32_t)E; /* a pick out of range: refused */
     assert(!moe_route(idx, picks, k, E, TILE, &got.r));
     idx[picks / 2] = -1;
@@ -183,7 +181,7 @@ int main(void)
     assert(!moe_route(idx, picks, 0, E, TILE, &got.r) && !moe_route(idx, picks, k, 0, TILE, &got.r) &&
            !moe_route(idx, picks, k, E, 0, &got.r) && !moe_route(NULL, picks, k, E, TILE, &got.r) &&
            !moe_route(idx, picks, k, E, TILE, NULL));
-    free(got.mem), free(want.mem), free(got.key), free(want.key), free(idx);
+    free(got.mem), free(want.mem), free(idx);
   }
   printf("  an int8 decode's entries (moe_q8_entries): every run's rows once, parts of 1 .. chunk, the most rows first, "
          "a count's in run then part order; a keep filter splitting them\n");

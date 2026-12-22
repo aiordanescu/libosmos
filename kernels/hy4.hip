@@ -1549,7 +1549,7 @@ static bool hc_pre_impl(const float* h, const float* fn, const float* scale, con
                         uint32_t n_tok, float* x, float* post, float* scratch, void* x16, int32_t* overflow,
                         void* stream) {
   if (!h || !scale || !base || !norm_w || (!x && !x16) || !scratch || !dim || !n_tok ||
-      n_tok > (uint32_t) INT32_MAX || hc != HY4_HC_MAX || !(eps >= 0.0f && std::isfinite(eps)) ||
+      n_tok > (uint32_t) INT32_MAX || hc != HY4_HC_MAX || !launches::eps_ok(eps) ||
       !std::isfinite(hc_eps) || !std::isfinite(magnitude))
     return false;
   if (x16 && (!overflow || (dim % mm::kTile) || n_tok > MM_X16_ROWS_MAX)) return false;
@@ -1625,7 +1625,7 @@ extern "C" bool hy4_hc_pre_from_dot_x16(const float* h, const float* scale, cons
 extern "C" bool hy4_rms_hc_post(float* h, const float* x, const float* add, const float* norm_w, float eps,
                                 const float* post, uint32_t hc, uint32_t dim, uint32_t n_tok, void* stream) {
   if (!h || !x || !norm_w || !post || !hc || hc > HY4_HC_MAX || !dim || !n_tok || n_tok > (uint32_t) INT32_MAX ||
-      !(eps >= 0.0f && std::isfinite(eps)))
+      !launches::eps_ok(eps))
     return false;
   rms_hc_post_kernel<<<n_tok, kThreads, 0, st(stream)>>>(h, x, add, norm_w, eps, post, hc, dim);
   return ok();
@@ -1635,7 +1635,7 @@ extern "C" bool hy4_rms_hc_post_dot(float* h, const float* x, const float* add, 
                                     const float* post, uint32_t hc, uint32_t dim, uint32_t n_tok, const float* next_fn,
                                     uint32_t next_rows, float* next_scratch, void* stream) {
   if (!h || !x || !norm_w || !post || !next_fn || !next_scratch || hc != HY4_HC_MAX || !dim || !n_tok ||
-      n_tok > (uint32_t) INT32_MAX || !(eps >= 0.0f && std::isfinite(eps)))
+      n_tok > (uint32_t) INT32_MAX || !launches::eps_ok(eps))
     return false;
   const uint64_t len64 = (uint64_t) hc * dim;
   if (len64 > UINT32_MAX || len64 % kHcParts) return false;
@@ -1706,7 +1706,7 @@ extern "C" uint64_t hy4_mla_row_bytes(uint32_t latent, uint32_t rope_dim, bool q
 
 static bool mla_kv_args_ok(uint32_t latent, uint32_t rope_dim, float eps, bool q8) {
   return latent && latent <= HY4_MLA_MAX_LATENT && rope_dim && !(rope_dim % 2) &&
-         (eps >= 0.0f && std::isfinite(eps)) && (!q8 || !(latent % 64));
+         launches::eps_ok(eps) && (!q8 || !(latent % 64));
 }
 
 extern "C" bool hy4_mla_kv(const float* kva, const float* norm_w, uint32_t latent, uint32_t rope_dim, float eps,
@@ -1867,7 +1867,7 @@ extern "C" bool hy4_ix_pool(const float* keys, const void* w_value, const void* 
                             const float* freqs, uint32_t g0, uint32_t n_groups, float* groups, void* stream) {
   if (!keys || !w_value || !w_gate || !ape || !norm_w || !groups || !dim || dim > kIxDim || dim % kQ8Block || !pool ||
       pool > kIxPoolMax || rope_dim % 2 || rope_dim > dim || !n_groups || n_groups > (uint32_t) INT32_MAX ||
-      (uint64_t) g0 + n_groups > UINT32_MAX || !(eps >= 0.0f && std::isfinite(eps)))
+      (uint64_t) g0 + n_groups > UINT32_MAX || !launches::eps_ok(eps))
     return false;
   ix_pool_kernel<<<n_groups, kIxDim, 0, st(stream)>>>(keys, (const uint8_t*) w_value, (const uint8_t*) w_gate, ape,
                                                       norm_w, dim, pool, rope_dim, eps, freqs, g0, nullptr, groups, 0,
@@ -1882,7 +1882,7 @@ extern "C" bool hy4_ix_pool_at_paged(const float* keys, uint32_t slots, const vo
                                      void* stream) {
   if (!keys || !w_value || !w_gate || !ape || !norm_w || !groups || !pos || !dim || dim > kIxDim || dim % kQ8Block ||
       !pool || pool > kIxPoolMax || rope_dim % 2 || rope_dim > dim || !n_tok || n_tok > (uint32_t) INT32_MAX ||
-      !(eps >= 0.0f && std::isfinite(eps)) || (slots && (slots < pool || slots % pool)) ||
+      !launches::eps_ok(eps) || (slots && (slots < pool || slots % pool)) ||
       (block_table && (!pow2(pool) || !pow2(page_size) || page_size < pool)))
     return false;
   ix_pool_kernel<<<n_tok, kIxDim, 0, st(stream)>>>(keys, (const uint8_t*) w_value, (const uint8_t*) w_gate, ape, norm_w,
@@ -1903,7 +1903,7 @@ extern "C" bool hy4_ix_pool_at_runs(const Hy4IxPoolRun* runs, uint32_t n_runs, u
                                     const void* w_gate, const float* ape, const float* norm_w, uint32_t dim,
                                     uint32_t pool, uint32_t rope_dim, float eps, const float* freqs, void* stream) {
   if (!runs || !n_runs || !w_value || !w_gate || !ape || !norm_w || !dim || dim > kIxDim || dim % kQ8Block || !pool ||
-      pool > kIxPoolMax || rope_dim % 2 || rope_dim > dim || !(eps >= 0.0f && std::isfinite(eps)) ||
+      pool > kIxPoolMax || rope_dim % 2 || rope_dim > dim || !launches::eps_ok(eps) ||
       (slots && (slots < pool || slots % pool)))
     return false;
   for (uint32_t i = 0; i < n_runs; i++)
@@ -1970,7 +1970,7 @@ extern "C" bool hy4_rows_at_runs(const Hy4RowsAtRun* runs, uint32_t n_runs, uint
 
 extern "C" bool hy4_ix_k_norm_put_runs(const Hy4RowsAtRun* runs, uint32_t n_runs, const float* norm_w, uint32_t dim,
                                        float eps, uint32_t slots, void* stream) {
-  if (!runs || !n_runs || !norm_w || !dim || !(eps >= 0.0f && std::isfinite(eps))) return false;
+  if (!runs || !n_runs || !norm_w || !dim || !launches::eps_ok(eps)) return false;
   for (uint32_t i = 0; i < n_runs; i++)
     if (!runs[i].dst || !runs[i].src || !runs[i].pos || !runs[i].n_tok) return false;
   const hipStream_t s = st(stream);
@@ -2448,7 +2448,7 @@ extern "C" bool hy4_dfly_cat_rms(const float* a, uint32_t a_stride, const float*
                                  uint32_t b_stride, const float* const* b_ptrs, const float* wa, const float* wb,
                                  float eps, uint32_t dim, uint32_t lanes, float* cat, void* stream) {
   if ((!a && !a_ptrs) || (!b && !b_ptrs) || !wa || !wb || !cat || !dim || !lanes || lanes > HY4_RUNS_MAX ||
-      !(eps >= 0.0f && std::isfinite(eps)))
+      !launches::eps_ok(eps))
     return false;
   DflyPtrs ap{}, bp{};
   if (a_ptrs) {

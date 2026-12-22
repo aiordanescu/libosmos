@@ -25,6 +25,7 @@ constexpr uint32_t kConvThreads = 256;
 constexpr uint32_t kConvChunk = 32;
 constexpr uint32_t kMaxConv = 8;
 constexpr uint32_t kMaxHH = 8;
+constexpr float kL2NormEps = 1e-6f;  // GDP Q/K L2-norm denominator epsilon (upstream Mistral-5)
 
 // ---- Causal depthwise conv1d + SiLU with ring-buffered pre-conv state ----
 // conv_states[s] layout: [n_slots][d_conv][k_m1], where slot = (pos % n_slots) stores the state AFTER token `pos`
@@ -212,7 +213,7 @@ __global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* to
       ss += osmos_shfl_xor_f(ss, 4);
       ss += osmos_shfl_xor_f(ss, 2);
       ss += osmos_shfl_xor_f(ss, 1);
-      const float inv = rsqrtf(ss + 1e-6f) * extra_scale;
+      const float inv = rsqrtf(ss + kL2NormEps) * extra_scale;
       cv = make_float4(cv.x * inv, cv.y * inv, cv.z * inv, cv.w * inv);
     }
     *(float4*) (qkv_out + (uint64_t) off * d_conv + c0) = cv;
@@ -273,7 +274,7 @@ __global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* to
       ss += osmos_shfl_xor_f(ss, 4);
       ss += osmos_shfl_xor_f(ss, 2);
       ss += osmos_shfl_xor_f(ss, 1);
-      const float inv = rsqrtf(ss + 1e-6f) * extra_scale;
+      const float inv = rsqrtf(ss + kL2NormEps) * extra_scale;
       cv = make_float4(cv.x * inv, cv.y * inv, cv.z * inv, cv.w * inv);
     }
     *(float4*) (qkv_out + (uint64_t) (off + t) * d_conv + c0) = cv;
@@ -388,7 +389,7 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     ss += osmos_shfl_xor_f(ss, 4);
     ss += osmos_shfl_xor_f(ss, 2);
     ss += osmos_shfl_xor_f(ss, 1);
-    const float inv = rsqrtf(ss + 1e-6f) * extra_scale;
+    const float inv = rsqrtf(ss + kL2NormEps) * extra_scale;
     return make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
   };
 
@@ -612,7 +613,7 @@ __global__ __launch_bounds__(NW * 32) void gdp_recur_p3_mw_kernel(const uint32_t
     ss += osmos_shfl_xor_f(ss, 4);
     ss += osmos_shfl_xor_f(ss, 2);
     ss += osmos_shfl_xor_f(ss, 1);
-    const float inv = rsqrtf(ss + 1e-6f) * extra_scale;
+    const float inv = rsqrtf(ss + kL2NormEps) * extra_scale;
     return make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
   };
 
@@ -822,7 +823,7 @@ __global__ __launch_bounds__(256) void gdp_recur_reg_kernel(const uint32_t* tok_
       ss += osmos_shfl_xor_f(ss, 4);
       ss += osmos_shfl_xor_f(ss, 2);
       ss += osmos_shfl_xor_f(ss, 1);
-      const float inv = rsqrtf(ss + 1e-6f) * q_scale;
+      const float inv = rsqrtf(ss + kL2NormEps) * q_scale;
       sh_q[dst_buf][lane] = make_float4(qv.x * inv, qv.y * inv, qv.z * inv, qv.w * inv);
     } else if (warp <= 3u) {
       if constexpr (P_CONST == 3u) {
@@ -834,7 +835,7 @@ __global__ __launch_bounds__(256) void gdp_recur_reg_kernel(const uint32_t* tok_
         ss += osmos_shfl_xor_f(ss, 4);
         ss += osmos_shfl_xor_f(ss, 2);
         ss += osmos_shfl_xor_f(ss, 1);
-        const float inv = rsqrtf(ss + 1e-6f);
+        const float inv = rsqrtf(ss + kL2NormEps);
         sh_k[dst_buf][p][lane] = make_float4(kv.x * inv, kv.y * inv, kv.z * inv, kv.w * inv);
       } else {
         for (uint32_t p = warp - 1u; p < P; p += 3u) {
@@ -845,7 +846,7 @@ __global__ __launch_bounds__(256) void gdp_recur_reg_kernel(const uint32_t* tok_
           ss += osmos_shfl_xor_f(ss, 4);
           ss += osmos_shfl_xor_f(ss, 2);
           ss += osmos_shfl_xor_f(ss, 1);
-          const float inv = rsqrtf(ss + 1e-6f);
+          const float inv = rsqrtf(ss + kL2NormEps);
           sh_k[dst_buf][p][lane] = make_float4(kv.x * inv, kv.y * inv, kv.z * inv, kv.w * inv);
         }
       }
@@ -1089,7 +1090,9 @@ extern "C" bool m5_gdp_recur(const M5GdpBatch* b, const float* qkv, const float*
 
 extern "C" bool m5_gdp_o_gate_norm(const float* o, const float* z, const float* w, float eps, uint32_t n,
                                    uint32_t n_heads, uint32_t v_dim, float* out, const Q4xX16* side, void* stream) {
-  if (!o || !z || !w || !n || !n_heads || !v_dim || (!out && (!side || !side->x16)) || !side_ok(side)) return false;
+  if (!o || !z || !w || !n || n > launches::kMaxGridY || !n_heads || !v_dim || !launches::eps_ok(eps) ||
+      (!out && (!side || !side->x16)) || !side_ok(side))
+    return false;
   gdp_o_gate_norm_kernel<<<dim3(n_heads, n), 64, 0, st(stream)>>>(o, z, w, eps, n_heads, v_dim, out, side_of(side));
   return ok();
 }

@@ -8,8 +8,6 @@
 #include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 
-#define READ_PIECE (64ull << 20)
-
 /* convert the drafter's BF16 2D weight/markov matrices to Q8_0 in 4096-row chunks via gpu_q8_rows (cuts load VRAM peak
    by ~123.5 MiB and drains before freeing temp memory); confidence head stays BF16 */
 static bool to_q8(Mc5Forward *f, const Q4xDflash *df)
@@ -73,15 +71,13 @@ bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw
 {
   if (!df)
     return true;
-  const Q4xDflashGeometry *dg = &df->geo;
   f->df = df;
-  const uint64_t T = (uint64_t)dg->n_taps * (uint64_t)dg->n_embd;
   if (!(f->df_type = malloc((size_t)df->model->n_tensors * sizeof *f->df_type)) ||
       !(f->df_in_joint = calloc((size_t)df->model->n_tensors, sizeof *f->df_in_joint)))
     return osmos_fail(err, "out of memory");
   for (size_t i = 0; i < df->model->n_tensors; i++)
     f->df_type[i] = df->model->tensors[i].type;
-  if (!gpu_upload_table(f->ledger, df->model, READ_PIECE, NULL, NULL, &f->df_dev, err))
+  if (!gpu_upload_table(f->ledger, df->model, GPU_READ_PIECE, NULL, NULL, &f->df_dev, err))
     return false;
   if (q8 && !to_q8(f, df))
     return gpu_fail_alloc(f->ledger, err, "the drafter's Q8_0 copy not made (GPU memory)");
@@ -93,15 +89,6 @@ bool mc5_df_make(Mc5Forward *f, const Q4xDflash *df, const Q4xDflashGeometry *gw
   for (size_t i = 0; i < df->model->n_tensors; i++)
     if (!f->df_in_joint[i])
       f->df_bytes += df_tensor_bytes(f, i);
-  if (!mc5_alloc(&f->bufs, &f->taps, (uint64_t)f->max_tokens * T * F) ||
-      !mc5_mapped(&f->bufs, &f->df_pin_overflow, &f->df_overflow, 4) ||
-      !df_buffers_on(&f->d, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch, f->scratch_bytes))
-  {
-    if (!err || !err[0])
-      gpu_fail_alloc(f->ledger, err, "GPU memory refused (the drafter's buffers)");
-    return false;
-  }
-  *f->df_pin_overflow = 0;
-  f->df_ovf = (OverflowFlag){f->df_overflow, 4, false, NULL};
-  return overflow_reset(&f->df_ovf, err);
+  return df_common_bufs_init(&f->bufs, f->ledger, gw, f->max_tokens, f->max_ctx, f->df_ring, f->scratch,
+                             f->scratch_bytes, &f->taps, &f->df_pin_overflow, &f->df_overflow, &f->df_ovf, &f->d, err);
 }

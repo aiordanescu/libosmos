@@ -11,25 +11,11 @@
 
 #define MUSE_HDR_FIRST " to="
 #define MUSE_HDR_NEXT MUSECHAT_START "assistant to="
-#define MUSE_RECIP_MAX 256
+enum { MUSE_RECIP_MAX = 256 }; /* max streaming recipient header length before fallback */
 
 const char *const musechat_refused[] = {
     MUSECHAT_BOS, MUSECHAT_EOS, MUSECHAT_START, MUSECHAT_MSG, MUSECHAT_EOM, MUSECHAT_EOT, MUSECHAT_IMAGE_START,
     MUSECHAT_IMAGE_END, MUSECHAT_IMAGE_PAD, MUSECHAT_VIDEO_PAD, NULL};
-
-static bool starts_lit(const char *p, size_t n, const char *lit)
-{
-  const size_t k = strlen(lit);
-  return n >= k && !memcmp(p, lit, k);
-}
-
-static bool begins_lit(const char *p, size_t n, const char *lit)
-{
-  const size_t k = strlen(lit);
-  return n < k && !memcmp(p, lit, n);
-}
-
-static bool is_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
 /* Streaming boundary classifier: accepts either turn-initial " to=<recip><|message|>" or post-<|eom|>
    "<|start|>assistant to=<recip><|message|>", plus <|eot|>/<|end_of_text|>. Holds on any incomplete prefix. */
@@ -37,17 +23,19 @@ long musechat_header(const char *p, size_t n, MuseBlock *kind)
 {
   if (!n)
     return MUSECHAT_HOLD;
-  if (starts_lit(p, n, MUSECHAT_EOT) || starts_lit(p, n, MUSECHAT_EOS))
+  if (!p || !kind)
+    return 0;
+  if (cspan_starts_at(p, n, MUSECHAT_EOT) || cspan_starts_at(p, n, MUSECHAT_EOS))
     return *kind = MUSE_BLOCK_END, 0;
-  if (begins_lit(p, n, MUSECHAT_EOT) || begins_lit(p, n, MUSECHAT_EOS))
+  if (cspan_begins(p, n, MUSECHAT_EOT) || cspan_begins(p, n, MUSECHAT_EOS))
     return MUSECHAT_HOLD;
 
   size_t off = 0;
-  if (starts_lit(p, n, MUSE_HDR_FIRST))
+  if (cspan_starts_at(p, n, MUSE_HDR_FIRST))
     off = strlen(MUSE_HDR_FIRST);
-  else if (starts_lit(p, n, MUSE_HDR_NEXT))
+  else if (cspan_starts_at(p, n, MUSE_HDR_NEXT))
     off = strlen(MUSE_HDR_NEXT);
-  else if (begins_lit(p, n, MUSE_HDR_FIRST) || begins_lit(p, n, MUSE_HDR_NEXT))
+  else if (cspan_begins(p, n, MUSE_HDR_FIRST) || cspan_begins(p, n, MUSE_HDR_NEXT))
     return MUSECHAT_HOLD;
   else
     return *kind = MUSE_BLOCK_END, 0;
@@ -75,7 +63,7 @@ long musechat_header(const char *p, size_t n, MuseBlock *kind)
     return MUSECHAT_HOLD;
   }
   const size_t rlen = (size_t)(msg - r);
-  if (!rlen || !chat_ink2_name_ok(r, rlen))
+  if (!rlen || rlen > MUSE_RECIP_MAX || !chat_name_clean(r, rlen))
     return *kind = MUSE_BLOCK_END, 0;
   const long consumed = (long)((size_t)(msg - p) + ml);
   if (rlen == 4 && !memcmp(r, "self", 4))
@@ -87,23 +75,16 @@ long musechat_header(const char *p, size_t n, MuseBlock *kind)
   return *kind = MUSE_BLOCK_TOOL, 0;
 }
 
-static void unescape_attr(JsonBuf *out, const char *s, size_t n)
+/* raw XML attribute value: muse_esc_attr escapes '"', '<', '>' and replaces CR/LF, so none appear unescaped */
+static bool raw_attr_ok(Span s)
 {
-  for (size_t i = 0; i < n;)
+  for (size_t i = 0; i < s.n; i++)
   {
-    if (i + 5 <= n && !memcmp(s + i, "&amp;", 5))
-      json_put(out, "&", 1), i += 5;
-    else if (i + 6 <= n && !memcmp(s + i, "&quot;", 6))
-      json_put(out, "\"", 1), i += 6;
-    else if (i + 5 <= n && !memcmp(s + i, "&#39;", 5))
-      json_put(out, "'", 1), i += 5;
-    else if (i + 4 <= n && !memcmp(s + i, "&lt;", 4))
-      json_put(out, "<", 1), i += 4;
-    else if (i + 4 <= n && !memcmp(s + i, "&gt;", 4))
-      json_put(out, ">", 1), i += 4;
-    else
-      json_put(out, s + i, 1), i++;
+    const unsigned char c = (unsigned char)s.p[i];
+    if (c < 0x20u || c == '"' || c == '<' || c == '>')
+      return false;
   }
+  return s.n > 0;
 }
 
 /* Lookup parameter schema across both flat OpenAI tools and Muse namespace tools ("ns.fn") */
@@ -154,9 +135,8 @@ static void emit_param_val(JsonBuf *args, const char *raw, size_t n, const Json 
 static bool parse_atem_body(Span body, const char *recip, size_t recip_n, const Json *tools, JsonBuf *calls,
                             size_t *n_calls, char err[OSMOS_ERR])
 {
-  while (body.n && is_ws(body.p[0]))
-    body = cspan_past(body, 1);
-  while (body.n && is_ws(body.p[body.n - 1]))
+  body = cspan_lstrip(body);
+  while (body.n && cspan_is_ws(body.p[body.n - 1]))
     body.n--;
   const size_t cl_n = strlen(MUSECHAT_CALLS_CLOSE);
   if (!cspan_take(&body, MUSECHAT_CALLS_OPEN) || body.n < cl_n ||
@@ -166,56 +146,77 @@ static bool parse_atem_body(Span body, const char *recip, size_t recip_n, const 
   size_t invoked = 0;
   while (body.n)
   {
-    while (body.n && is_ws(body.p[0]))
-      body = cspan_past(body, 1);
+    body = cspan_lstrip(body);
     if (!body.n)
       break;
     if (!cspan_take(&body, MUSECHAT_INVOKE_OPEN))
       return osmos_fail(err, "expected <atem:invoke name=\"...\">");
     Span raw_name;
-    if (!cspan_upto(&body, "\">", &raw_name))
-      return osmos_fail(err, "unclosed <atem:invoke> tag");
-    JsonBuf fn = {0};
-    unescape_attr(&fn, raw_name.p, raw_name.n);
-    if (fn.oom)
-      return free(fn.p), osmos_fail(err, "out of memory");
+    if (!cspan_upto(&body, "\">", &raw_name) || !raw_attr_ok(raw_name))
+      return osmos_fail(err, "unclosed or malformed <atem:invoke> tag");
+    JsonBuf fn_buf = {0};
+    const Span fn = cspan_unescape_xml(raw_name, &fn_buf, true);
+    if (fn_buf.oom)
+      return free(fn_buf.p), osmos_fail(err, "out of memory");
     if (!fn.n || fn.n != recip_n || memcmp(fn.p, recip, recip_n))
-      return free(fn.p), osmos_fail(err, "ATEM invoke name does not match recipient");
+      return free(fn_buf.p), osmos_fail(err, "ATEM invoke name does not match recipient");
     Span inv;
     if (!cspan_upto(&body, MUSECHAT_INVOKE_CLOSE, &inv))
-      return free(fn.p), osmos_fail(err, "unclosed </atem:invoke>");
+      return free(fn_buf.p), osmos_fail(err, "unclosed </atem:invoke>");
 
     JsonBuf args = {0};
+    ChatParams seen;
+    chat_params_init(&seen, true);
     json_puts(&args, "{");
     size_t np = 0;
-    while (inv.n)
+    bool ok = true;
+    while (ok && inv.n)
     {
-      while (inv.n && is_ws(inv.p[0]))
-        inv = cspan_past(inv, 1);
+      inv = cspan_lstrip(inv);
       if (!inv.n)
         break;
       if (!cspan_take(&inv, MUSECHAT_PARAM_OPEN))
-        return free(fn.p), free(args.p), osmos_fail(err, "expected <atem:parameter name=\"...\">");
+      {
+        ok = osmos_fail(err, "expected <atem:parameter name=\"...\">");
+        break;
+      }
       Span raw_pn, val;
-      if (!cspan_upto(&inv, "\">", &raw_pn) || !cspan_upto(&inv, MUSECHAT_PARAM_CLOSE, &val))
-        return free(fn.p), free(args.p), osmos_fail(err, "malformed or unclosed <atem:parameter>");
-      JsonBuf pn = {0};
-      unescape_attr(&pn, raw_pn.p, raw_pn.n);
-      if (pn.oom || !pn.n)
-        return free(pn.p), free(fn.p), free(args.p), osmos_fail(err, "invalid ATEM parameter name");
-      if (np++)
-        json_puts(&args, ", ");
-      json_dump_string(&args, pn.p, pn.n);
-      json_puts(&args, ": ");
-      emit_param_val(&args, val.p, val.n, muse_arg_schema(tools, fn.p, fn.n, pn.p, pn.n));
-      free(pn.p);
+      if (!cspan_upto(&inv, "\">", &raw_pn) || !raw_attr_ok(raw_pn) || !cspan_upto(&inv, MUSECHAT_PARAM_CLOSE, &val))
+      {
+        ok = osmos_fail(err, "malformed or unclosed <atem:parameter>");
+        break;
+      }
+      JsonBuf pn_buf = {0};
+      const Span pn = cspan_unescape_xml(raw_pn, &pn_buf, true);
+      if (pn_buf.oom)
+        ok = osmos_fail(err, "out of memory");
+      else if (!pn.n)
+        ok = osmos_fail(err, "invalid ATEM parameter name");
+      else
+      {
+        const int dup = chat_params_add(&seen, pn.p, pn.n);
+        if (dup <= 0)
+          ok = osmos_fail(err, "%s", dup < 0 ? "out of memory" : "duplicate ATEM parameter name");
+        else
+        {
+          if (np++)
+            json_puts(&args, ", ");
+          json_dump_string(&args, pn.p, pn.n);
+          json_puts(&args, ": ");
+          emit_param_val(&args, val.p, val.n, muse_arg_schema(tools, fn.p, fn.n, pn.p, pn.n));
+        }
+      }
+      free(pn_buf.p);
     }
+    chat_params_free(&seen);
+    if (!ok)
+      return free(fn_buf.p), free(args.p), false;
     json_puts(&args, "}");
     if (args.oom)
-      return free(fn.p), free(args.p), osmos_fail(err, "out of memory");
+      return free(fn_buf.p), free(args.p), osmos_fail(err, "out of memory");
     json_puts(calls, (*n_calls)++ ? ", " : "");
     chat_emit_call(calls, fn.p, fn.n, args.p, args.n);
-    free(fn.p), free(args.p);
+    free(fn_buf.p), free(args.p);
     invoked++;
   }
   return invoked > 0 || osmos_fail(err, "empty <atem:function_calls> block");
@@ -238,6 +239,7 @@ bool musechat_parse_shaped(const char *text, const char *shape, size_t len, cons
 
   Span s = {shape, end};
   JsonBuf reason = {0}, content = {0}, calls = {0};
+  json_puts(&calls, "[");
   size_t n_calls = 0;
   bool ok = true, first = true, called = false;
   while (ok && s.n)
@@ -251,7 +253,7 @@ bool musechat_parse_shaped(const char *text, const char *shape, size_t len, cons
     }
     Span rec_sh;
     if (!cspan_upto(&s, MUSECHAT_MSG, &rec_sh) || !rec_sh.n || !cspan_clean(rec_sh, musechat_refused) ||
-        !chat_ink2_name_ok(text + (size_t)(rec_sh.p - shape), rec_sh.n))
+        !chat_name_clean(text + (size_t)(rec_sh.p - shape), rec_sh.n))
     {
       ok = osmos_fail(err, "invalid or missing block recipient");
       break;
@@ -285,11 +287,9 @@ bool musechat_parse_shaped(const char *text, const char *shape, size_t len, cons
   }
   if (ok)
   {
-    JsonBuf arr = {0};
-    json_puts(&arr, "["), json_put(&arr, calls.p ? calls.p : "", calls.n), json_puts(&arr, "]");
-    chat_emit_assistant(out, content.p, content.n, reason.p, reason.n, arr.p, arr.n);
-    ok = !(out->oom || reason.oom || content.oom || calls.oom || arr.oom) || osmos_fail(err, "out of memory");
-    free(arr.p);
+    json_puts(&calls, "]");
+    chat_emit_assistant(out, content.p, content.n, reason.p, reason.n, calls.p, calls.n);
+    ok = !(out->oom || reason.oom || content.oom || calls.oom) || osmos_fail(err, "out of memory");
   }
   free(reason.p), free(content.p), free(calls.p);
   return ok;

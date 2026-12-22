@@ -98,12 +98,17 @@ static void run_line(Engine *e, Run *r, const char *what, const char *l, char pp
   unsigned gt, gh, gw;
   if (!strcmp(what, "T") && sscanf(l, "T %lld %" SCNd32, &rid, &tok) == 2)
     append_tokens_locked(r, &tok, 1);
-  else if (!strcmp(what, "IMG") && sscanf(l, "IMG %lld %*16s %u %u %u", &rid, &gt, &gh, &gw) == 4)
+  else if (!strcmp(what, "IMG"))
   {
-    pthread_mutex_lock(&r->mu);
-    r->img_grid[0] = gt, r->img_grid[1] = gh, r->img_grid[2] = gw, r->imgs++;
-    pthread_cond_broadcast(&r->cv);
-    pthread_mutex_unlock(&r->mu);
+    if (sscanf(l, "IMG %lld %*16s %u %u %u", &rid, &gt, &gh, &gw) == 4)
+    {
+      pthread_mutex_lock(&r->mu);
+      r->img_grid[0] = gt, r->img_grid[1] = gh, r->img_grid[2] = gw, r->imgs++;
+      pthread_cond_broadcast(&r->cv);
+      pthread_mutex_unlock(&r->mu);
+    }
+    else
+      engine_end_locked(e, r, "error", "malformed IMG line from engine");
   }
   else if (!strcmp(what, "PP") &&
            sscanf(l, "PP %lld %u %u %lf %lf %u %15s", &rid, &held, &total, &ms, &rate, &reused, via) >= 6)
@@ -150,7 +155,6 @@ static void handle_line(Engine *e, char *l)
   {
     pthread_mutex_lock(&e->mu);
     e->ready = true, e->max_ctx = ctx;
-    pthread_cond_broadcast(&e->ready_cv);
     pthread_mutex_unlock(&e->mu);
     fprintf(stderr, "osmos-api: the engine is ready (%u tokens of context)\n", ctx);
     return;
@@ -290,7 +294,6 @@ void *engine_reader_main(void *arg)
     close(fd);
   pthread_mutex_lock(&e->mu);
   e->dead = true;
-  pthread_cond_broadcast(&e->ready_cv);
   for (Run *r = e->runs; r; r = r->next)
     engine_end_locked(e, r, "error", "the engine exited");
   pthread_mutex_unlock(&e->mu);

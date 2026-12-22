@@ -210,7 +210,7 @@ bool ink2_seq_seed_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *from, c
     ok = hipMemcpyAsync(as[i]->mlast, taps + (uint64_t)(off + an[i] - 1) * K * C, (uint64_t)K * C * 4,
                         hipMemcpyDeviceToDevice, f->st) == hipSuccess;
   f->st_busy = true;
-  ok = ok && gpu_stream_wait(d->ev, f->st, total <= 64u);
+  ok = ok && gpu_stream_wait(d->ev, f->st, total <= INK2_SPIN_TOKENS);
   if (ok)
     f->st_busy = false;
   if (!ok || *d->pin_overflow)

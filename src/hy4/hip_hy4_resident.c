@@ -14,8 +14,6 @@
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 
-#define READ_PIECE (64ull << 20)
-
 bool hy4_alloc(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_one(b, b->ledger, p, bytes); }
 bool hy4_pinned(GpuBufs *b, void *p, uint64_t bytes) { return gpu_bufs_host(b, b->ledger, p, bytes); }
 
@@ -89,7 +87,7 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
       return true;
     }
   }
-  const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, HY4_EXPERT_READERS, f->ledger, &f->bufs,
+  const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                           &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL, false,
                           0};
   return experts_setup_tensors(&s, err);
@@ -126,81 +124,15 @@ static bool repack_dense_w4a4(Hy4Forward *f, char *err)
       mark_w4(m, want, L->sh_gate), mark_w4(m, want, L->sh_up), mark_w4(m, want, L->sh_down);
     }
   }
-  bool ok = true;
-  for (size_t i = 0; ok && i < m->n_tensors; i++)
-  {
-    const GgufTensor *t = &m->tensors[i];
-    if (!want[i] || !f->dev[i] || t->n_dims != 2 || !w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
-      continue;
-    void *src = f->dev[i], *dst = NULL;
-    const uint64_t packed = w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
-    if (ledger_malloc(f->ledger, &dst, packed) != hipSuccess)
-    {
-      ok = gpu_fail_alloc(f->ledger, err, "GPU memory refused (W4A4 dense repack)");
-      break;
-    }
-    if (!w4a4_repack(t->type, src, (uint32_t)t->dims[1], (uint32_t)t->dims[0], dst, f->st) ||
-        !gpu_stream_drain(f->st))
-    {
-      (void)gpu_stream_drain(f->st);
-      ledger_free(f->ledger, dst);
-      ok = osmos_fail(err, "%s: W4A4 repack failed", t->name);
-      break;
-    }
-    ledger_free(f->ledger, src);
-    f->dev[i] = dst;
-    f->w4_m[i] = 1;
-    f->w4_dense_delta += (int64_t)packed - (int64_t)t->bytes;
-  }
+  const bool ok = gpu_repack_w4a4_table(f->ledger, m, f->dev, want, NULL, f->w4_m, &f->w4_dense_delta, f->st, err);
   free(want);
   return ok;
 }
 
 bool hy4_upload(Hy4Forward *f, char *err)
 {
-  return gpu_upload_table(f->ledger, f->w->model, READ_PIECE, not_resident, f, &f->dev, err) &&
+  return gpu_upload_table(f->ledger, f->w->model, GPU_READ_PIECE, not_resident, f, &f->dev, err) &&
          repack_dense_w4a4(f, err);
-}
-
-static bool joint_make(Hy4Forward *f, const GgufTensor *const *m, const uint32_t *rows, int k, Hy4Joint *j,
-                       uint32_t *n_joints)
-{
-  const Gguf *g = f->w->model;
-  memset(j, 0, sizeof *j);
-  bool done[HY4_JOINT_MAX] = {false};
-  for (int a = 0; a < k; a++)
-  {
-    if (!m[a] || done[a])
-      continue;
-    const uint32_t type = hy4_mat_type(f, m[a]);
-    uint32_t sum = 0;
-    const GgufTensor *grp[HY4_JOINT_MAX];
-    int count = 0;
-    for (int b = a; b < k; b++)
-      if (m[b] && !done[b] && hy4_mat_type(f, m[b]) == type)
-        j->off[b] = j->total + sum, sum += rows[b], grp[count++] = m[b];
-    const void *w = hy4_dev(f, m[a]);
-    if (type != HY4_TYPE_W4A4 && count > 1 &&
-        !(w = gpu_joint_concat(&f->bufs, f->ledger, g, f->dev, f->in_joint, grp, count, &f->joints[(*n_joints)++])))
-      return false;
-    uint32_t n_mem = 0;
-    uint8_t mem[HY4_JOINT_MAX] = {0};
-    uint32_t m_rows[HY4_JOINT_MAX] = {0};
-    const void *m_w[HY4_JOINT_MAX] = {NULL};
-    for (int b = a; b < k; b++)
-      if (m[b] && !done[b] && hy4_mat_type(f, m[b]) == type)
-      {
-        mem[n_mem] = (uint8_t)b, m_rows[n_mem] = rows[b], m_w[n_mem++] = hy4_dev(f, m[b]);
-        done[b] = true;
-      }
-    j->run[j->n_runs] = (typeof(j->run[0])){type, sum, j->total, w, n_mem, {0}, {0}, {NULL}};
-    memcpy(j->run[j->n_runs].mem, mem, n_mem);
-    memcpy(j->run[j->n_runs].m_rows, m_rows, n_mem * sizeof(uint32_t));
-    memcpy(j->run[j->n_runs].m_w, m_w, n_mem * sizeof(const void *));
-    j->n_runs++;
-    j->total += sum;
-  }
-  return true;
 }
 
 bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
@@ -210,7 +142,7 @@ bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
   const uint32_t qk = (uint32_t)(g->nope_dim + g->rope_dim);
   const uint32_t ID = (uint32_t)g->ix_dim, IH = (uint32_t)g->ix_heads, E = (uint32_t)g->n_experts;
   const uint32_t lat = (uint32_t)g->latent, sh = (uint32_t)(g->ff_exp * g->n_shexp), ff = (uint32_t)g->n_ff;
-  if (!(f->joints = calloc(3 * (size_t)g->n_layers * HY4_JOINT_MAX, sizeof *f->joints)))
+  if (!(f->joints = calloc(3 * (size_t)g->n_layers * GPU_JOINT_MAX, sizeof *f->joints)))
     return false;
   uint32_t n_joints = 0;
   for (int l = 0; l < g->n_layers; l++)
@@ -226,10 +158,14 @@ bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
     const uint32_t dr[4] = {E, lat, sh, sh};
     const GgufTensor *dd[2] = {L->ffn_gate, L->ffn_up};
     const uint32_t ddr[2] = {ff, ff};
-    if (!joint_make(f, a, ar, 5, &f->j_attn[l], &n_joints) ||
-        (!sw && !joint_make(f, qb, qbr, 2, &f->j_qb[l], &n_joints)) ||
-        !(l < g->n_dense ? joint_make(f, dd, ddr, 2, &f->j_ffn[l], &n_joints)
-                         : joint_make(f, d, dr, 4, &f->j_ffn[l], &n_joints)))
+    if (!gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, a, ar, 5, &f->j_attn[l],
+                         f->joints, &n_joints) ||
+        (!sw && !gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, qb, qbr, 2,
+                                 &f->j_qb[l], f->joints, &n_joints)) ||
+        !(l < g->n_dense ? gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, dd, ddr, 2,
+                                           &f->j_ffn[l], f->joints, &n_joints)
+                         : gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, d, dr, 4,
+                                           &f->j_ffn[l], f->joints, &n_joints)))
       return false;
     *most = f->j_attn[l].total > *most ? f->j_attn[l].total : *most;
     *most = f->j_ffn[l].total > *most ? f->j_ffn[l].total : *most;
@@ -256,8 +192,8 @@ bool hy4_as_f32(Hy4Forward *f, const GgufTensor *t, float **out, bool *needs_syn
 
 bool hy4_freqs(Hy4Forward *f, float base, uint32_t dim, float **out)
 {
-  float h[256];
-  if (!dim || (dim & 1u) || dim / 2 > 256 || !(base > 0.0f) || !isfinite(base))
+  float h[HY4_GEO_MAX_ROPE];
+  if (!dim || (dim & 1u) || dim / 2 > HY4_GEO_MAX_ROPE || !(base > 0.0f) || !isfinite(base))
     return false;
   for (uint32_t i = 0; i < dim / 2; i++)
   {

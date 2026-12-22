@@ -112,6 +112,12 @@ int main(void)
   check(fabsf(draft_lane_cum_min(2, false, 0.33f, 0.1f) - 0.55f) < 1e-6f, "S=2 streamed floor 0.55");
   check(fabsf(draft_lane_cum_min(4, false, 0.33f, 0.1f) - 0.70f) < 1e-6f, "S=4 streamed floor 0.70");
   check(fabsf(draft_lane_cum_min(8, false, 0.85f, 0.1f) - 0.70f) < 1e-6f, "S=8 streamed floor 0.70");
+  /* draft_lane_cum_min_for: B>=15 whole WMMA tile floor at S=1 (0.0) and S=2 (0.001), fallback at S>=3 or streamed */
+  check(fabsf(draft_lane_cum_min_for(1, 15, true, 1.0f, 0.1f) - 0.0f) < 1e-6f, "B=15 whole S=1 -> 0.0");
+  check(fabsf(draft_lane_cum_min_for(2, 15, true, 1.0f, 0.1f) - 0.001f) < 1e-6f, "B=15 whole S=2 -> 0.001");
+  check(fabsf(draft_lane_cum_min_for(3, 15, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=15 whole S=3 -> 0.30");
+  check(fabsf(draft_lane_cum_min_for(1, 15, false, 0.33f, 0.1f) - 0.45f) < 1e-6f, "B=15 streamed S=1 -> 0.45");
+  check(fabsf(draft_lane_cum_min_for(2, 8, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=8 whole S=2 -> 0.30");
 
   /* draft_depth_keep: the first draft kept iff its P raises e / c past the row it costs (e 1, c 1 + step: P > row / c);
      its step counted kept or not */

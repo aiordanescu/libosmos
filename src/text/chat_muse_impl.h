@@ -17,6 +17,8 @@ void muse_esc_header_g(JsonBuf *out, const char *s, size_t n, const char *g, siz
 void muse_esc_attr_g(JsonBuf *out, const char *s, size_t n, const char *g, size_t gn);
 /* bv's text when v and bv are strings of one length (bv v's branch twin), else NULL */
 const char *muse_guide(const Json *v, const Json *bv);
+/* esc() of v's JSON guided by bv's JSON (identical length when bv is v's branch) */
+void muse_esc_dump_g(JsonBuf *out, const Json *v, const Json *bv);
 
 /* b*: the branch twins (the client's own text) of tools / the call, or NULL */
 bool muse_render_tool_defs(JsonBuf *out, const Json *tools, const Json *btools, char err[OSMOS_ERR]);

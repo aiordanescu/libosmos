@@ -11,7 +11,7 @@ extern "C" {
 }
 
 namespace router {
-constexpr float kRouteEps = 1e-20f;
+constexpr float kRouteEps = 1e-20f;  // upstream DeepSeek/Inkling router denominator floor (sum + 1e-20f)
 constexpr uint32_t kLane = OPS_MAX_EXPERTS / 32;  // a lane's experts at most
 template <int Score, int R = (int) kLane>
 __device__ inline void token(const float* logits, const float* bias, uint32_t n_exp, uint32_t k, float scale,

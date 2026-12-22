@@ -5,13 +5,17 @@
 #include <string.h>
 
 #include "ds4_impl.h"
+#include "osmos/ds4/drafter.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/kvfmt.h"
+#include "osmos/gpu/mgpu.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
 
 #define TENSORS_A_LAYER (sizeof(LayerWeights) / sizeof(const GgufTensor *))
+#define DS4_MGPU_STAGE_SCR (2560ull << 20) /* per-stage activation & routing scratch estimate */
+#define DS4_MGPU_BOUNCE_MAX 256u           /* max rows transferred per host bounce chunk */
 
 static uint64_t layer_total_bytes(const Weights *w, int l, uint32_t kv_pages)
 {
@@ -87,8 +91,8 @@ bool ds4_mgpu_plan(const Weights *w, int n_layers, const ForwardOptions *o, uint
 
   const uint64_t top_b = (w->embed ? w->embed->bytes : 0) + (w->output ? w->output->bytes : 0) +
                          (w->output_norm ? w->output_norm->bytes : 0);
-  const uint64_t draft_est = o->drafter ? (4600ull << 20) : 0;
-  const uint64_t stage_scr = (2560ull << 20) + FIT_HEADROOM;
+  const uint64_t draft_est = o->drafter ? DRAFTER_VRAM_EST : 0;
+  const uint64_t stage_scr = DS4_MGPU_STAGE_SCR + FIT_HEADROOM;
 
   double cap[OSMOS_MAX_GPUS];
   for (uint32_t d = 0; d < ng; d++)
@@ -160,10 +164,12 @@ bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tok
 {
   const Geometry *g = f->g;
   const uint64_t hc = (uint64_t)g->hc, D = (uint64_t)g->n_embd, F = sizeof(float);
-  f->bounce_rows = f->step < 256u ? f->step : 256u;
-  if (!fwd_pinned(&f->bufs, &f->h_bounce_h, (uint64_t)f->bounce_rows * hc * D * F) ||
-      !fwd_pinned(&f->bufs, &f->h_bounce_fpre, (uint64_t)f->bounce_rows * hc * F) ||
-      (f->n_tap > 0 && !fwd_pinned(&f->bufs, &f->h_bounce_taps, (uint64_t)f->bounce_rows * (uint64_t)f->n_tap * D * F)))
+  f->bounce_rows = f->step < DS4_MGPU_BOUNCE_MAX ? f->step : DS4_MGPU_BOUNCE_MAX;
+  if (!gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_h, (uint64_t)f->bounce_rows * hc * D * F) ||
+      !gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_fpre, (uint64_t)f->bounce_rows * hc * F) ||
+      (f->n_tap > 0 &&
+       !gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_taps,
+                               (uint64_t)f->bounce_rows * (uint64_t)f->n_tap * D * F)))
     return gpu_fail_alloc(f->ledger, err, "ds4: pinned host memory refused (multi-GPU bounce buffers)");
 
   f->stages[0] = f;
@@ -248,22 +254,16 @@ bool ds4_mgpu_drain_all(const Forward *f)
 {
   if (!f)
     return true;
-  bool ok = gpu_stream_drain(NULL);
-  if (f->s2 && !gpu_stream_drain(f->s2))
-    ok = false;
-  if (f->n_stages <= 1u)
-    return ok;
-  for (uint32_t d = 1; d < f->n_stages; d++)
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  MgpuStageStream st[OSMOS_MAX_GPUS];
+  uint32_t n = 0;
+  for (uint32_t d = 0; d < ns && d < OSMOS_MAX_GPUS; d++)
   {
-    const Forward *s = f->stages[d];
-    if (!s)
-      continue;
-    if (hipSetDevice(s->device_id) != hipSuccess || !gpu_stream_drain(NULL) ||
-        (s->s2 && !gpu_stream_drain(s->s2)))
-      ok = false;
+    const Forward *s = f->stages[d] ? f->stages[d] : (d == 0u ? f : NULL);
+    if (s)
+      st[n++] = (MgpuStageStream){s->device_id, NULL, s->s2};
   }
-  (void)hipSetDevice(f->device_id);
-  return ok;
+  return mgpu_drain_all(st, n);
 }
 
 const Forward *ds4_mgpu_stage_for_layer(const Forward *f, int l, uint32_t *idx_out)

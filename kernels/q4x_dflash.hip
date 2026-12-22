@@ -845,7 +845,7 @@ __global__ __launch_bounds__(512) void select_lanes_cuda_kernel(
     uint32_t vocab, const int32_t* __restrict__ anchors, int32_t anchor0, float post_softcap,
     int32_t* __restrict__ path) {
   __shared__ float ph[kSelStage];
-  __shared__ uint16_t sh_bf16[Q4X_DF_TOPK][BF16 ? kSelStage : 1];
+  __shared__ __attribute__((aligned(16))) uint16_t sh_bf16[Q4X_DF_TOPK][BF16 ? kSelStage : 1];
   __shared__ int8_t sh_q8[Q4X_DF_TOPK][BF16 ? 1 : kSelStage];
   __shared__ float sh_q8s[Q4X_DF_TOPK][BF16 ? 1 : (kSelStage / Q4X_KV_BLOCK)];
   __shared__ float sh_sc[Q4X_DF_TOPK];

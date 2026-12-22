@@ -119,8 +119,21 @@ void images_destroy(Images *s)
 
 static void drop_at(Images *s, uint32_t i)
 {
+  s->bytes = s->bytes >= s->v[i].bytes ? s->bytes - s->v[i].bytes : 0;
   serve_rows_put(s->v[i].rows);
   s->v[i] = s->v[--s->n];
+}
+
+static bool evict_oldest_other(Images *s, long long keep_rid)
+{
+  int64_t best = -1;
+  for (uint32_t i = 0; i < s->n; i++)
+    if (s->v[i].rid != keep_rid && (best < 0 || s->v[i].seq < s->v[best].seq))
+      best = (int64_t)i;
+  if (best < 0)
+    return false;
+  drop_at(s, (uint32_t)best);
+  return true;
 }
 
 bool images_give(Images *s, long long rid, uint64_t hash, const char *path, uint32_t embd, OsmosImage *im,
@@ -135,23 +148,41 @@ bool images_give(Images *s, long long rid, uint64_t hash, const char *path, uint
       drop_at(s, i);
     else
       mine += s->v[i].rid == rid, i++;
-  if (mine >= GEN_IMAGES_MAX || s->n >= s->cap_max)
+  if (mine >= GEN_IMAGES_MAX)
     return osmos_fail(err, "IMG: more images waiting for their GEN than this engine holds (%u a request, %u in all)",
                       GEN_IMAGES_MAX, s->cap_max);
+  OsmosImage enc_im = {0};
+  ServeRows *enc_rows = NULL;
+  if (!s->src.encode(s->src.ctx, path, hash, embd, &enc_im, &enc_rows, err))
+    return false;
+  const uint64_t elems = (uint64_t)enc_im.rows * enc_im.embd;
+  const size_t bytes_max = s->bytes_max ? s->bytes_max : SERVE_IMG_BYTES_MAX;
+  if (elems > SIZE_MAX / sizeof(float) || (size_t)elems * sizeof(float) > bytes_max)
+    return serve_rows_put(enc_rows),
+           osmos_fail(err, "IMG: image rows exceed staged image memory limit (%.2f MiB)",
+                      (double)bytes_max / (double)(1ull << 20));
+  const size_t row_bytes = (size_t)elems * sizeof(float);
+  /* Evict oldest staged images from other (e.g., orphaned) rids before refusing */
+  while ((s->cap_max && s->n >= s->cap_max) || s->bytes > bytes_max - row_bytes)
+  {
+    if (!evict_oldest_other(s, rid))
+    {
+      serve_rows_put(enc_rows);
+      return osmos_fail(err, "IMG: staged image limit reached (%u a request, %.2f MiB total)", GEN_IMAGES_MAX,
+                        (double)bytes_max / (double)(1ull << 20));
+    }
+  }
   if (s->n == s->cap)
   {
     const uint32_t cap = s->cap ? 2 * s->cap : 16;
     Given *v = realloc(s->v, (size_t)cap * sizeof *v);
     if (!v)
-      return osmos_fail(err, "out of memory");
+      return serve_rows_put(enc_rows), osmos_fail(err, "out of memory");
     s->v = v, s->cap = cap;
   }
-  Given *g = &s->v[s->n];
-  *g = (Given){rid, hash, {0}, NULL};
-  if (!s->src.encode(s->src.ctx, path, hash, embd, &g->im, &g->rows, err))
-    return false;
-  s->n++;
-  *im = g->im;
+  s->v[s->n++] = (Given){rid, hash, ++s->seq, row_bytes, enc_im, enc_rows};
+  s->bytes += row_bytes;
+  *im = enc_im;
   return true;
 }
 
@@ -198,5 +229,5 @@ void images_drop_all(Images *s)
 {
   for (uint32_t i = 0; i < s->n; i++)
     serve_rows_put(s->v[i].rows);
-  s->n = 0;
+  s->n = 0, s->bytes = 0;
 }

@@ -10,6 +10,7 @@
 
 #include "osmos/model/fnv.h"
 #include "osmos/vision/image.h"
+#include "osmos/vision/pixtral.h"
 #include "png_writer.h"
 
 static void formats(void)
@@ -156,6 +157,13 @@ static void resize(void)
   VisionImage *src = vision_image_create(8, 8, NULL, err);
   assert(src && !vision_image_resize(src, 0, 8, err) && strstr(err, "a side of 0"));
   vision_image_destroy(src);
+  /* thin image in pixtral_resize: clamping rh to factor must shrink rw so rh*rw <= max_pixels */
+  {
+    uint32_t ph = 0, pw = 0;
+    osmos_clear(err);
+    assert(pixtral_resize(28, 1540, 28, 1540, 39200, &ph, &pw, err));
+    assert(ph == 28 && pw == 1400 && (uint64_t)ph * pw <= 39200);
+  }
   printf("  resize: %zu sizes (down, up, one side, both, the same) torchvision's bytes exactly\n",
          sizeof kCases / sizeof *kCases);
 }

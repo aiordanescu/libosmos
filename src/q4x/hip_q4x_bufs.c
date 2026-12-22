@@ -8,6 +8,7 @@
 #include "osmos/err.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/q8.h"
+#include "osmos/model/qtype.h"
 #include "q4x_impl.h"
 
 #define F sizeof(float)
@@ -46,7 +47,7 @@ static AttnCoreDesc attn_desc(const Q4xForward *f)
                         .gate = ATTN_GATE_VALUE,
                         .block = ATTN_BLOCK_HEADS,
                         .ratio = (uint32_t)g->ix_ratio,
-                        .unit = 128,
+                        .unit = ATTN_UNIT_HEADS,
                         .max_tokens = (uint32_t)part_tokens(f),
                         .max_keys = f->max_ctx,
                         .page_size = KV_PAGE_TOKENS};
@@ -71,7 +72,7 @@ bool q4x_stage_has_taps(const Q4xForward *f)
 static bool any_q8_layer(const Q4xForward *f)
 {
   const Q4xGeometry *g = &f->w->geo;
-  if (f->no_int8 || g->n_embd % 32 != 0 || g->ff_exp % 32 != 0)
+  if (f->no_int8 || g->n_embd % QTYPE_Q8_0_VALUES != 0 || g->ff_exp % QTYPE_Q8_0_VALUES != 0)
     return false;
   for (int l = f->layer_lo; f->exp_units && l < f->layer_hi; l++)
   {
@@ -238,9 +239,9 @@ bool q4x_buffers(Q4xForward *f, char *err)
       {&b->q_wsel, need_q8 ? dk * F : 0, 0},
       {&b->q_wptr, need_q8 ? 3 * dk * sizeof(void *) : 0, 0},
       {&b->q_x, need_q8 ? n * D : 0, 0},
-      {&b->q_xd, need_q8 ? n * (D / 32) * F : 0, 0},
+      {&b->q_xd, need_q8 ? n * (D / QTYPE_Q8_0_VALUES) * F : 0, 0},
       {&b->q_h, need_q8 ? dk * ff : 0, 0},
-      {&b->q_hd, need_q8 ? dk * (ff / 32) * F : 0, 0},
+      {&b->q_hd, need_q8 ? dk * (ff / QTYPE_Q8_0_VALUES) * F : 0, 0},
       {&b->w4_q, w4_q_b, 0},
       {&b->w4_sx, w4_sx_b, 0},
       {&b->w4_hq, w4_hq_b, 0},
@@ -310,7 +311,7 @@ bool q4x_buffers(Q4xForward *f, char *err)
   {
     const uint64_t pos = Q4X_POS_ROWS(f) * MROPE_AXES * 4;
     if (!q4x_alloc(f, &b->mpos, pos) ||
-        (prim && (!q4x_pinned(f, &b->pin_mpos, pos) || !q4x_alloc(f, &b->vrow, n * D * F) ||
+        (prim && (!gpu_bufs_host_portable(&f->bufs, f->ledger, &b->pin_mpos, pos) || !q4x_alloc(f, &b->vrow, n * D * F) ||
                   !(f->vspan = calloc(n, sizeof *f->vspan)) || !(f->vtok = calloc(n, sizeof *f->vtok)) ||
                   !(f->mspan = calloc(n, sizeof *f->mspan)))))
       return osmos_fail(err, "memory refused (a vision build's rotary tables and image rows)");

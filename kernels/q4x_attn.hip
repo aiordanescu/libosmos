@@ -504,7 +504,7 @@ extern "C" bool q4x_rope(uint32_t dim, uint32_t pairs, float base, uint32_t nati
 extern "C" bool q4x_qk_runs(const Q4xQkRun* runs, uint32_t n_runs, uint32_t heads, uint32_t kv_heads, uint32_t dim,
                             const Q4xRope* rope, const float* q_norm, const float* k_norm, float eps, void* stream) {
   if (!runs || !n_runs || (heads && (q_norm == nullptr) != (k_norm == nullptr)) || !kv_heads ||
-      (uint64_t) heads + kv_heads > 0xffffffffull || !std::isfinite(eps) || eps < 0.0f ||
+      (uint64_t) heads + kv_heads > 0xffffffffull || !launches::eps_ok(eps) ||
       (dim != kHead && dim != Q4X_QK_HEAD_NARROW))
     return false;
   bool any_mpos = false;
@@ -562,7 +562,7 @@ extern "C" bool q4x_qk_kv_put_runs(const Q4xQkKvRun* runs, uint32_t n_runs, uint
                                    uint32_t dim, const Q4xRope* rope, const float* q_norm, const float* k_norm,
                                    float eps, void* stream) {
   if (!runs || !n_runs || (heads && (q_norm == nullptr) != (k_norm == nullptr)) || !kv_heads ||
-      (uint64_t) heads + 2ull * kv_heads > 0xffffffffull || !std::isfinite(eps) || eps < 0.0f ||
+      (uint64_t) heads + 2ull * kv_heads > 0xffffffffull || !launches::eps_ok(eps) ||
       (dim != kHead && dim != Q4X_QK_HEAD_NARROW))
     return false;
   bool any_mpos = false;

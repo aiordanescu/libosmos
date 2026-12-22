@@ -26,6 +26,7 @@ extern "C" {
 #include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
 #include "osmos/q4x/dflash.h"
+#include "../../src/lfm3/lfm3_impl.h"
 }
 
 #define CHECK(c)                                                                       \
@@ -1328,9 +1329,10 @@ static void test_lfm3_model_invariants() {
     CHECK(lfm3_seq_save_to(a, sink, &wio, err) && wio.off == sb);
     MemIo rio = {buf.data(), 0, sb};
     CHECK(lfm3_seq_load_from(b, sb, source, &rio, err) && rio.off == sb);
-    // Step 1 token on both -> exact bit-identical logits & argmax
+    // Step 1 token on both -> stream synced before state commit (no deferred st_busy/tok_busy) + exact logits & argmax
     const uint32_t one = 1;
     CHECK(lfm3_step_runs(f, &a, &one, 1, &y_a, err));
+    CHECK(!f->st_busy && !f->tok_busy);
     int32_t n_a = -1, n_b = -1;
     CHECK(lfm3_greedy(f, 0, 1, &n_a, err));
     CHECK(lfm3_step_runs(f, &b, &one, 1, &y_a, err));

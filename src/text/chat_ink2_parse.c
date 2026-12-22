@@ -14,21 +14,12 @@ const char *const ichat_refused[] = {"<|message_user|>", "<|message_system|>", "
                                      "<|content_tool_error|>", "<|content_image|>", ICHAT_MODEL, ICHAT_THINKING,
                                      ICHAT_TEXT, ICHAT_CALL, NULL};
 
-static bool starts(const char *p, size_t n, const char *lit)
-{
-  const size_t k = strlen(lit);
-  return n >= k && !memcmp(p, lit, k);
-}
-
-/* a prefix of lit (more bytes could make it) */
-static bool begins(const char *p, size_t n, const char *lit)
-{
-  const size_t k = strlen(lit);
-  return n < k && !memcmp(p, lit, n);
-}
-
 long ichat_header(const char *p, size_t n, IchatBlock *kind)
 {
+  if (!n)
+    return ICHAT_HOLD;
+  if (!p || !kind)
+    return 0;
   static const struct
   {
     const char *lit;
@@ -36,16 +27,16 @@ long ichat_header(const char *p, size_t n, IchatBlock *kind)
   } heads[] = {{ICHAT_MODEL ICHAT_THINKING, ICHAT_BLOCK_THINKING}, {ICHAT_MODEL ICHAT_TEXT, ICHAT_BLOCK_TEXT}};
   for (size_t i = 0; i < 2; i++)
   {
-    if (starts(p, n, heads[i].lit))
+    if (cspan_starts_at(p, n, heads[i].lit))
       return *kind = heads[i].kind, (long)strlen(heads[i].lit);
-    if (begins(p, n, heads[i].lit))
+    if (cspan_begins(p, n, heads[i].lit))
       return ICHAT_HOLD;
   }
-  if (starts(p, n, ICHAT_EOS) || begins(p, n, ICHAT_EOS))
-    return starts(p, n, ICHAT_EOS) ? (*kind = ICHAT_BLOCK_END, 0) : ICHAT_HOLD;
-  if (starts(p, n, ICHAT_MODEL) && n > strlen(ICHAT_MODEL)) /* a name: a call's header (or none the model writes) */
+  if (cspan_starts_at(p, n, ICHAT_EOS) || cspan_begins(p, n, ICHAT_EOS))
+    return cspan_starts_at(p, n, ICHAT_EOS) ? (*kind = ICHAT_BLOCK_END, 0) : ICHAT_HOLD;
+  if (cspan_starts_at(p, n, ICHAT_MODEL) && n > strlen(ICHAT_MODEL)) /* a name: a call's header (or none the model writes) */
     return *kind = p[strlen(ICHAT_MODEL)] == '<' ? ICHAT_BLOCK_OTHER : ICHAT_BLOCK_CALL, 0;
-  if (starts(p, n, ICHAT_MODEL) || begins(p, n, ICHAT_MODEL))
+  if (cspan_starts_at(p, n, ICHAT_MODEL) || cspan_begins(p, n, ICHAT_MODEL))
     return ICHAT_HOLD;
   return *kind = ICHAT_BLOCK_OTHER, 0;
 }
@@ -73,11 +64,12 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
     return osmos_fail(err, "no end of turn");
   const size_t end = len - ne;
   JsonBuf reasoning = {0}, content = {0}, calls = {0};
+  json_puts(&calls, "[");
   size_t at = 0, n_calls = 0;
   bool ok = true;
   while (ok && at < end)
   {
-    if (!starts(shape + at, end - at, ICHAT_MODEL))
+    if (!cspan_starts_at(shape + at, end - at, ICHAT_MODEL))
     {
       ok = osmos_fail(err, "a block without its header");
       break;
@@ -94,7 +86,7 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
     const char *kinds[3] = {ICHAT_THINKING, ICHAT_TEXT, ICHAT_CALL};
     int kind = -1;
     for (int i = 0; i < 3; i++)
-      if (starts(shape + at, end - at, kinds[i]))
+      if (cspan_starts_at(shape + at, end - at, kinds[i]))
         kind = i;
     if (kind < 0)
     {
@@ -120,7 +112,7 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
       json_put(&content, text + body0, body_n);
     else
     {
-      if (!chat_ink2_name_ok(text + name0, name_n))
+      if (!chat_name_clean(text + name0, name_n))
       {
         ok = osmos_fail(err, "a call's header name holds control chars or '<'/'>'");
         break;
@@ -145,11 +137,9 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
   }
   if (ok)
   {
-    JsonBuf arr = {0};
-    json_puts(&arr, "["), json_put(&arr, calls.p ? calls.p : "", calls.n), json_puts(&arr, "]");
-    chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, arr.p, arr.n);
-    ok = !(out->oom || reasoning.oom || content.oom || calls.oom || arr.oom) || osmos_fail(err, "out of memory");
-    free(arr.p);
+    json_puts(&calls, "]");
+    chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, calls.p, calls.n);
+    ok = !(out->oom || reasoning.oom || content.oom || calls.oom) || osmos_fail(err, "out of memory");
   }
   free(reasoning.p), free(content.p), free(calls.p);
   return ok;

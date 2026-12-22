@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,6 +138,15 @@ int main(void)
            ichat_render_with(md, mo, NULL, NULL, NULL, &bd, cerr));
     assert(bo.n == bd.n && strstr(bo.p, "{\"<z\":1,\"=a\":2}") && strstr(bd.p, "{\"=z\":1,\"=a\":2}"));
     free(bo.p), free(bd.p), json_free(mo), json_free(md);
+
+    /* 0.35.2: ichat_header(NULL, 0, &bk) returns HOLD cleanly; NaN effort refused */
+    assert(ichat_header(NULL, 0, &bk) == ICHAT_HOLD);
+    const char *u1_s = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    Json *u1 = json_parse(u1_s, strlen(u1_s), err);
+    const Json nan_e = {.type = JSON_FLOAT, .f = NAN};
+    JsonBuf nb = {0};
+    assert(u1 && !ichat_render(u1, NULL, &nan_e, &nb, cerr) && cerr[0]);
+    free(nb.p), json_free(u1);
     printf("  0.31.3: injection guards, ichat_header/loose, distinct shaped parse, branch sort ok\n");
   }
   printf("[test_chat_ink2] ok\n");

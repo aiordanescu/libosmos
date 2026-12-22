@@ -24,6 +24,7 @@ extern "C" {
 #include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
 #include "osmos/run/engine.h"
+#include "../../src/ink2/ink2_impl.h"
 }
 
 #define CHECK(x)                                                                 \
@@ -562,6 +563,40 @@ static void check_model_backed() {
   std::printf("  model-backed ink2_forward bounds + oseq_draft_ready lifecycle: ok\n");
 }
 
+static void check_mtp_mixed_scratch() {
+  // P1-6: mixed local (layer 0, df16) + global (layer 1, mtp) drafter scratch must size across ALL layers
+  GgufTensor out_t = {};
+  out_t.dims[1] = 1024;
+  Ink2Weights w = {};
+  w.output = &out_t;
+  Ink2Mtp mtp = {};
+  mtp.n_layers = 2;
+  mtp.n_embd = 128;
+  mtp.rank = 16;
+  mtp.block = 6;
+  mtp.n_heads = 8;
+  mtp.n_kv_heads = 1;
+  mtp.ff = 256;
+  mtp.window = 1024;
+  mtp.local[0] = true;
+  mtp.local[1] = false;
+  Ink2Forward f = {};
+  f.w = &w;
+  f.mtp = &mtp;
+  f.max_ctx = 4096;
+  f.max_tokens = 32;
+  const AttnCoreDesc ad0 = ink2_mtp_desc(&f, 0, (uint32_t) mtp.block);
+  const AttnCoreDesc ad1 = ink2_mtp_desc(&f, 1, (uint32_t) mtp.block);
+  const uint64_t s0 = attn_core_scratch(&ad0), s1 = attn_core_scratch(&ad1);
+  CHECK(s1 > s0);
+  uint8_t dummy[16] = {};
+  f.scratch = dummy;
+  ink2_mtp_bind_scratch(&f);
+  const uint64_t got_scr = (uint64_t) ((uint8_t*) f.md.f_rnn - (uint8_t*) f.md.scr);
+  CHECK(got_scr >= (uint64_t) INK2_DRAFT_LANES * s1);
+  std::printf("  P1-6 ink2 MTP mixed local/global scratch sizing: ok\n");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::printf("[test_ink2_safety_gpu] start\n");
@@ -571,6 +606,7 @@ int main() {
     return 77;
   }
   check_null_api_guards();
+  check_mtp_mixed_scratch();
   check_kernel_validations_and_edge_cases();
   check_model_backed();
   std::printf("[test_ink2_safety_gpu] ok\n");

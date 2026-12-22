@@ -14,8 +14,6 @@
 #include "osmos/model/fnv.h"
 #include "osmos/run/gpu.h"
 
-#define MG_READ_PIECE (64ull << 20)
-
 static uint64_t compute_identity(const MgForward *f)
 {
   const MgWeights *w = f->w;
@@ -254,7 +252,7 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
   f->kv_type = o->kv_type, f->vision = o->vision;
-  f->pf.on = getenv("MG_PROFILE") ? atoi(getenv("MG_PROFILE")) : 0;
+  f->pf.on = osmos_env_int("MG_PROFILE", 0, 0, 2);
   const uint32_t pad_ring = o->max_tokens > MG_MAX_BACK ? o->max_tokens : MG_MAX_BACK;
   f->swa_ring = (uint32_t)g->window + pad_ring;
 
@@ -273,7 +271,7 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   bool ok = mg_df_validate(f, o->dflash, o->dflash_window, &df_gw, &df_scratch, err);
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "mg: stream not created"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "mg: wait event not created"));
-  ok = ok && gpu_upload_table(f->ledger, w->model, MG_READ_PIECE, NULL, NULL, &f->dev, err);
+  ok = ok && gpu_upload_table(f->ledger, w->model, GPU_READ_PIECE, NULL, NULL, &f->dev, err);
   ok = ok && repack_weights(f, o->int4, o->no_w4a8, err);
   ok = ok && mg_kv_make(f, o->kv_tokens, o->kv_bytes, err);
   ok = ok && mg_bufs_make(f, o->dflash ? &df_gw : NULL, df_scratch, err);

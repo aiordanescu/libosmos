@@ -12,6 +12,7 @@
 #define DRAFTER_BLOCK 5
 #define DRAFTER_NOISE 128799
 #define DRAFTER_TOPK 3
+#define DRAFTER_VRAM_EST (4600ull << 20) /* the DSpark drafter's GPU bytes, for device sizing (a directory: no file size) */
 #define DRAFTER_LANES 8 /* a draft pass's most sequences: MV_MAX_TOKENS, its one-row matvecs' (confidence, the markov
                            head) rows a launch - their weights read once for them all */
 

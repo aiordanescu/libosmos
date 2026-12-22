@@ -16,8 +16,9 @@
 
 static MoeHostScratch host_scratch(M5Forward *f)
 {
-  return (MoeHostScratch){f->pin_idx, f->h_sidx, f->h_rgidx, f->h_rhidx, f->h_rcnt, f->pin_w, f->h_by, f->h_run,
-                          f->h_estart, f->rkey, f->h_ent, f->moe_build, f->moe_pin, f->moe_dev, f->moe_cap, f->h_ex};
+  MoeHostScratch sc = f->moe_sc;
+  sc.moe_dev = f->moe_dev, sc.h_ex = f->h_ex;
+  return sc;
 }
 
 static void count_host_picks_buf(M5Forward *f, uint32_t moe_slot, const int32_t *idx, uint32_t nk, uint32_t E)
@@ -34,7 +35,7 @@ static void count_host_picks_buf(M5Forward *f, uint32_t moe_slot, const int32_t 
 
 static void count_host_picks(M5Forward *f, uint32_t moe_slot, uint32_t nk, uint32_t E)
 {
-  count_host_picks_buf(f, moe_slot, f->pin_idx, nk, E);
+  count_host_picks_buf(f, moe_slot, f->moe_sc.pin_idx, nk, E);
 }
 
 static bool stage_decode(M5Forward *f, uint32_t moe_slot, uint32_t n, uint32_t chunk, const M5MoePrefetch *pf,
@@ -203,7 +204,7 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
     if (use_q8)
     {
       const uint32_t max_e = f->whole ? route_tok_max_entries(nk, E, chunk) : 0u;
-      const int32_t *h_cnt = f->whole ? NULL : f->h_rcnt;
+      const int32_t *h_cnt = f->whole ? NULL : f->moe_sc.h_rcnt;
       return ok && (fused_route || pre || q8_round(rin, n, lat, lat, f->xq, f->xqd, f->st)) &&
              q8_group_by_count(mt->exp_up->type, dt.wg, h_cnt, dt.cnt, dt.xrow, dt.gidx, dt.ne, chunk, max_e, f->whole,
                                ffe, lat, f->xq, f->xqd, f->eg_u, ffe, f->st) &&
@@ -239,16 +240,16 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
   *sidx_out = rt.sidx;
   const bool rok =
       (fused_up ? (mm_x16_whole(rin, lat, n, lat, f->x16_moe, f->overflow, f->st) &&
-                   mm_group_runs_clamped_relu2(mt->exp_up->type, rt.wg, f->h_rcnt, rt.rcnt, entries, ffe, lat,
+                   mm_group_runs_clamped_relu2(mt->exp_up->type, rt.wg, f->moe_sc.h_rcnt, rt.rcnt, entries, ffe, lat,
                                                f->x16_moe, rt.rx, rt.rgidx, rt.wsel, rt.ry, g->clamp_scale, f->xe16,
                                                f->overflow, f->st))
                 : (mm_x16_rows(rin, lat, rt.rgidx, slots, lat, f->xe16, f->overflow, f->st) &&
-                   mm_group_runs(mt->exp_up->type, rt.wg, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx,
+                   mm_group_runs(mt->exp_up->type, rt.wg, f->moe_sc.h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx,
                                  f->eg_u, rt.ry, ffe, f->st) &&
                    m5_clamped_relu2_x16_rows(f->eg_u, ffe, g->clamp_scale, rt.wsel, rt.rhidx, slots, f->xe16,
                                              f->overflow, f->st))) &&
-      mm_group_runs(mt->exp_down->type, rt.wu, f->h_rcnt, rt.rcnt, entries, lat, ffe, f->xe16, rt.rxd, f->eg_y, rt.ryd,
-                    lat, f->st);
+      mm_group_runs(mt->exp_down->type, rt.wu, f->moe_sc.h_rcnt, rt.rcnt, entries, lat, ffe, f->xe16, rt.rxd, f->eg_y,
+                    rt.ryd, lat, f->st);
   if (rok && pf && pf->guess_k)
     m5_ahead_issue(f, layer_id, n, pf->guess_k);
   return rok;

@@ -49,12 +49,13 @@ static inline DraftRound draft_round_start_at(float base_cost)
 #define DRAFT_DS4_WC 0.6607f
 #define DRAFT_DS4_WM 0.4208f
 #define DRAFT_DS4_BIAS (-0.8429f)
+#define DRAFT_MARGIN_CLAMP 12.0f
 
 static inline float draft_margin_prob(float cval, float margin, float wc, float wm, float bias)
 {
   if (!(cval == cval && margin >= 0.0f && wc == wc && wm == wm && bias == bias))
     return NAN;
-  const float m = margin > 12.0f ? 12.0f : margin;
+  const float m = margin > DRAFT_MARGIN_CLAMP ? DRAFT_MARGIN_CLAMP : margin;
   return 1.0f / (1.0f + expf(-(wc * cval + wm * m + bias)));
 }
 
@@ -169,6 +170,10 @@ static inline uint32_t draft_rank_alloc(uint32_t n, const int *avail, const int 
        Ink2 Small S=4 improves through 0.70 (21.8 vs 21.4 at 0.50). */
 #define DRAFT_HEAVY_STREAM_FRAC 0.50f
 #define DRAFT_HEAVY_STREAM_CUM_MIN 0.45f
+/* B=16 whole-resident drafters (Muse-Glimmer DFlash-2): S=1 (16 rows) and S=2 (~14 rows at 1e-3) fit inside a single
+   16-row WMMA tile for free; S>=3 spill into multiple tiles where draft_lane_cum_min (0.30) peaks */
+#define DRAFT_WMMA_BLOCK_MIN 15u
+#define DRAFT_WMMA_S2_CUM_MIN 0.001f
 
 static inline float draft_lane_cum_min(uint32_t lanes, bool whole, float resident_frac, float base)
 {
@@ -181,6 +186,18 @@ static inline float draft_lane_cum_min(uint32_t lanes, bool whole, float residen
   else
     floor_ = whole ? 0.30f : (lanes < 4 ? 0.55f : 0.70f);
   return floor_ > base ? floor_ : base;
+}
+
+static inline float draft_lane_cum_min_for(uint32_t lanes, uint32_t block, bool whole, float resident_frac, float base)
+{
+  if (block >= DRAFT_WMMA_BLOCK_MIN && whole)
+  {
+    if (lanes <= 1)
+      return 0.0f;
+    if (lanes == 2)
+      return DRAFT_WMMA_S2_CUM_MIN;
+  }
+  return draft_lane_cum_min(lanes, whole, resident_frac, base);
 }
 
 #endif

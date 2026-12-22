@@ -178,7 +178,7 @@ static bool encoder_encode(void *ctx, const char *path, uint64_t hash, uint32_t 
     return false;
   if (!was_loaded && osmos_vision_loaded(c->v))
     out("NOTE vision: encoder loaded on first image (%.2f GiB in its ledger, %.0f ms)\n",
-        (double)ledger_taken(c->ledger) / (double)(1ull << 30), now_ms() - t0);
+        (double)ledger_taken(c->ledger) / SERVE_GIB, now_ms() - t0);
   if (e.n_embd != embd || !e.n_tokens || (uint64_t)e.t * e.h * e.w != e.n_tokens)
     return osmos_vision_embeds_free(&e), osmos_fail(err, "the encoder's rows: %u wide (the model's %u), or not its "
                                                          "grid's", e.n_embd, embd);
@@ -223,20 +223,18 @@ bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint6
   uint32_t patch = 0, merge = 0, ev = 0;
   float mean[3], std[3];
   osmos_vision_shape(c->v, &patch, &merge, &ev, mean, std);
-  if (patch * merge != 32 && patch * merge != 28)
+  if (!patch || !merge)
   {
-    osmos_fail(err, "--vision: a projector of %u-pixel patches merged %u x %u (supported: 32 or 28 pixels per token)",
-               patch, merge, merge);
+    osmos_fail(err, "--vision: invalid projector patch/merge dimensions (%u x %u)", patch, merge);
     encoder_destroy(c);
     return false;
   }
-  /* --vision-tokens counts merged patches: a 28-pixel token (Pixtral) covers 784 pixels, not Qwen's 1024 - remake the
-     (lazy, unloaded) encoder with the cap its own token size gives */
+  /* --vision-tokens counts merged patches: rescale pixel bounds to this projector's actual patch * merge size */
   const uint64_t token_px = (uint64_t)(patch * merge) * (patch * merge);
   if (token_px != VISION_QWEN_TOKEN_PX)
   {
     OsmosVisionOpts own = o;
-    own.min_pixels = 64u * token_px;
+    own.min_pixels = (uint64_t)OSMOS_VISION_MIN_TOKENS * token_px;
     own.max_pixels = (uint64_t)tokens * token_px;
     if (own.min_pixels > own.max_pixels)
       own.min_pixels = own.max_pixels;

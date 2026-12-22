@@ -143,18 +143,6 @@ void membrane_destroy(Membrane *m)
   free(m);
 }
 
-static int warm_disk_cmp(const void *a, const void *b, void *ctx)
-{
-  const PoolUnit *units = ctx;
-  const uint32_t ua = *(const uint32_t *)a, ub = *(const uint32_t *)b;
-  const PoolRange *ra = &units[ua].part[0], *rb = &units[ub].part[0];
-  if (ra->fd != rb->fd)
-    return (ra->fd > rb->fd) - (ra->fd < rb->fd);
-  if (ra->offset != rb->offset)
-    return (ra->offset > rb->offset) - (ra->offset < rb->offset);
-  return (ua > ub) - (ua < ub);
-}
-
 bool membrane_warm(Membrane *m, char err[OSMOS_ERR])
 {
   if (!m)
@@ -167,7 +155,7 @@ bool membrane_warm(Membrane *m, char err[OSMOS_ERR])
   if (ord)
   { /* read in file-offset order for sequential NVMe I/O; release in reverse warm order below to preserve eviction rank */
     memcpy(ord, m->warm, n * sizeof *ord);
-    qsort_r(ord, n, sizeof *ord, warm_disk_cmp, m->units);
+    qsort_r(ord, n, sizeof *ord, pool_unit_disk_cmp, m->units);
   }
   const uint32_t *pin_ord = ord ? ord : m->warm;
   size_t pinned = 0;

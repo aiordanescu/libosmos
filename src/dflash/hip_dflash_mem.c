@@ -94,24 +94,13 @@ static uint64_t df_scratch_layout(DfBuf *d, const Q4xDflashGeometry *g, uint32_t
       {d ? (void **)&d->mlog : NULL, g->confidence ? B * V * DF_F : 0},
   };
 
-  if (!arena)
-  {
-    const uint64_t b0 = gpu_arena_bytes(0, s_base, 2);
-    const uint64_t b_seed = gpu_arena_bytes(b0, s_seed, 1);
-    const uint64_t b_dp = gpu_arena_bytes(b0, s_dp, 3);
-    const uint64_t b_dl = gpu_arena_bytes(b_dp, s_dl, 7);
-    const uint64_t b_dh = gpu_arena_bytes(b_dp, s_dh, 5);
-    const uint64_t mlog_at = max_u64(b_seed, b_dh);
-    const uint64_t b_mlog = gpu_arena_bytes(mlog_at, s_mlog, 1);
-    return gpu_arena_align(max_u64(b_dl, b_mlog));
-  }
-  const uint64_t b0 = gpu_arena_carve(arena, 0, s_base, 2);
-  const uint64_t b_seed = gpu_arena_carve(arena, b0, s_seed, 1);
-  const uint64_t b_dp = gpu_arena_carve(arena, b0, s_dp, 3);
-  const uint64_t b_dl = gpu_arena_carve(arena, b_dp, s_dl, 7);
-  const uint64_t b_dh = gpu_arena_carve(arena, b_dp, s_dh, 5);
+  const uint64_t b0 = arena ? gpu_arena_carve(arena, 0, s_base, 2) : gpu_arena_bytes(0, s_base, 2);
+  const uint64_t b_seed = arena ? gpu_arena_carve(arena, b0, s_seed, 1) : gpu_arena_bytes(b0, s_seed, 1);
+  const uint64_t b_dp = arena ? gpu_arena_carve(arena, b0, s_dp, 3) : gpu_arena_bytes(b0, s_dp, 3);
+  const uint64_t b_dl = arena ? gpu_arena_carve(arena, b_dp, s_dl, 7) : gpu_arena_bytes(b_dp, s_dl, 7);
+  const uint64_t b_dh = arena ? gpu_arena_carve(arena, b_dp, s_dh, 5) : gpu_arena_bytes(b_dp, s_dh, 5);
   const uint64_t mlog_at = max_u64(b_seed, b_dh);
-  const uint64_t b_mlog = gpu_arena_carve(arena, mlog_at, s_mlog, 1);
+  const uint64_t b_mlog = arena ? gpu_arena_carve(arena, mlog_at, s_mlog, 1) : gpu_arena_bytes(mlog_at, s_mlog, 1);
   return gpu_arena_align(max_u64(b_dl, b_mlog));
 }
 

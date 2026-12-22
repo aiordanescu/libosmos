@@ -3,13 +3,12 @@
 
 #include "mg_impl.h"
 #include "osmos/err.h"
-#include "osmos/gpu/state_parts.h"
+#include "osmos/gpu/state_seq.h"
 #include "osmos/run/gpu.h"
 
 #define MG_STATE_MAGIC 0x53474d4fu /* "OMGS" */
 #define MG_MARK_MAGIC 0x4b474d4fu  /* "OMGK" */
 #define MG_STATE_VER 1u
-#define MG_MAX_PARTS (4 * MG_MAX_LAYERS + 2 * MG_MAX_LAYERS)
 
 typedef struct MgStateHeader
 {
@@ -20,7 +19,7 @@ typedef struct MgStateHeader
 } MgStateHeader;
 
 /* Collect live SWA ring window [lo, pos) in 1 or 2 exact ring-aligned slices per SWA layer (constant <= 82 MiB!) */
-static int swa_parts(const MgSeq *s, int32_t pos, StatePart *p)
+static int swa_parts(const MgSeq *s, int32_t pos, StatePart *p, int cap)
 {
   if (pos <= 0)
     return 0;
@@ -35,6 +34,9 @@ static int swa_parts(const MgSeq *s, int32_t pos, StatePart *p)
   const uint32_t n1 = cnt <= R - s0 ? cnt : R - s0;
   const uint32_t n2 = cnt - n1;
   const uint64_t row = mg_swa_row_bytes(g);
+  const int per_layer = n2 ? 4 : 2;
+  if (g->n_swa * per_layer > cap)
+    return -1;
   int n = 0;
   for (int si = 0; si < g->n_swa; si++)
   {
@@ -49,142 +51,132 @@ static int swa_parts(const MgSeq *s, int32_t pos, StatePart *p)
   return n;
 }
 
-static int state_parts_of(const MgSeq *s, int32_t pos, StatePart *p)
+static bool mg_s_broken(const void *seq) { return ((const MgSeq *)seq)->broken; }
+static void mg_s_mark_broken(void *seq) { ((MgSeq *)seq)->broken = true; }
+static bool mg_s_drain(const void *seq) { return mg_drain_if_busy(((const MgSeq *)seq)->f); }
+static void mg_s_reset(void *seq) { (void)mg_seq_reset((MgSeq *)seq, NULL); }
+static KvSeqPages *mg_s_kv(void *seq) { return &((MgSeq *)seq)->kv; }
+
+static int32_t mg_s_pos(const void *head, bool is_mark)
 {
-  int n = swa_parts(s, pos, p);
+  (void)is_mark;
+  return ((const MgStateHeader *)head)->pos;
+}
+
+static void mg_s_post_save(const void *seq, bool is_mark)
+{
+  (void)is_mark;
+  ((MgForward *)((const MgSeq *)seq)->f)->st_busy = false;
+}
+
+static void mg_s_fill(const void *seq, void *head, bool is_mark)
+{
+  const MgSeq *s = seq;
+  *(MgStateHeader *)head =
+      (MgStateHeader){is_mark ? MG_MARK_MAGIC : MG_STATE_MAGIC, MG_STATE_VER, mg_identity(s->f), s->pos, 0};
+}
+
+static const char *mg_s_check(const void *seq, const void *head, bool is_mark)
+{
+  const MgSeq *s = seq;
+  const MgStateHeader *h = head;
+  const char *bad = state_head_check(h->magic, is_mark ? MG_MARK_MAGIC : MG_STATE_MAGIC, h->version, MG_STATE_VER,
+                                     h->identity, mg_identity(s->f));
+  if (!bad && h->pad != 0)
+    bad = is_mark ? "mg: mark header pad is nonzero" : "mg: state header pad is nonzero";
+  return bad ? bad : state_pos_check(h->pos, is_mark ? (uint32_t)s->pos : s->f->max_ctx);
+}
+
+static int mg_s_parts(const void *seq, const void *head, bool is_mark, bool for_load, StatePart *p, int cap)
+{
+  (void)for_load;
+  const MgSeq *s = seq;
+  const MgStateHeader *h = head;
+  int n = swa_parts(s, h->pos, p, cap);
+  if (n < 0 || is_mark)
+    return n;
   const MgForward *f = s->f;
   const MgGeometry *g = &f->w->geo;
-  if (pos > 0 && g->n_global > 0)
+  if (h->pos > 0 && g->n_global > 0)
   {
+    if (n + 2 * g->n_global > cap)
+      return -1;
     const uint64_t row = mg_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim), f->kv_type);
     const uint64_t page_b = KV_PAGE_TOKENS * row;
     for (int gi = 0; gi < g->n_global; gi++)
     {
-      p[n++] = state_part_paged(f->gkc[gi], (uint64_t)pos * row, s->kv.h_pages, page_b);
-      p[n++] = state_part_paged(f->gvc[gi], (uint64_t)pos * row, s->kv.h_pages, page_b);
+      p[n++] = state_part_paged(f->gkc[gi], (uint64_t)h->pos * row, s->kv.h_pages, page_b);
+      p[n++] = state_part_paged(f->gvc[gi], (uint64_t)h->pos * row, s->kv.h_pages, page_b);
     }
   }
   return n;
 }
 
+static void mg_s_commit(void *seq, const void *head, bool is_mark)
+{
+  (void)is_mark;
+  MgSeq *s = seq;
+  const MgStateHeader *h = head;
+  s->f->st_busy = false;
+  s->pos = h->pos, s->back = 0, s->prompt_end = 0, s->broken = false, s->step_n = 0;
+  if (s->f->df)
+    df_cursor_reset(&s->df, s->pos, ++s->f->df_gen);
+}
+
+static StateSeqOps mg_s_ops(const MgSeq *s)
+{
+  MgForward *f = s ? s->f : NULL;
+  return (StateSeqOps){.state_head_bytes = sizeof(MgStateHeader),
+                       .mark_head_bytes = sizeof(MgStateHeader),
+                       .stream = f ? f->st : NULL,
+                       .ledger = f ? f->ledger : NULL,
+                       .kv_pool = f ? f->kv_pool : NULL,
+                       .kv_full = f ? &f->kv_full : NULL,
+                       .is_broken = mg_s_broken,
+                       .mark_broken = mg_s_mark_broken,
+                       .drain = mg_s_drain,
+                       .reset = mg_s_reset,
+                       .post_save = mg_s_post_save,
+                       .fill_head = mg_s_fill,
+                       .check_head = mg_s_check,
+                       .head_pos = mg_s_pos,
+                       .parts = mg_s_parts,
+                       .seq_kv = mg_s_kv,
+                       .commit = mg_s_commit};
+}
+
 uint64_t mg_seq_state_bytes(const MgSeq *s)
 {
-  if (!s)
-    return 0;
-  StatePart p[MG_MAX_PARTS];
-  return state_parts_bytes(sizeof(MgStateHeader), p, state_parts_of(s, s->pos, p));
+  const StateSeqOps ops = mg_s_ops(s);
+  return state_seq_bytes(&ops, s, false);
 }
 
 bool mg_seq_save_to(const MgSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !sink)
-    return osmos_fail(err, "mg: no sequence or sink");
-  if (s->broken)
-    return osmos_fail(err, "mg: cannot save broken sequence");
-  MgStateHeader h = {MG_STATE_MAGIC, MG_STATE_VER, mg_identity(s->f), s->pos, 0};
-  StatePart p[MG_MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, state_parts_of(s, s->pos, p), sink, ctx, s->f->st, s->f->ledger);
-  if (!why)
-    ((MgForward *)s->f)->st_busy = false;
-  return !why || osmos_fail(err, "%s", why);
-}
-
-static bool refuse(MgSeq *s, char *err, const char *why)
-{
-  (void)mg_seq_reset(s, NULL);
-  return osmos_fail(err, "%s", why);
+  const StateSeqOps ops = mg_s_ops(s);
+  return state_seq_save(&ops, s, sink, ctx, err);
 }
 
 bool mg_seq_load_from(MgSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !src)
-    return osmos_fail(err, "mg: no sequence or source");
-  s->f->kv_full = false;
-  MgStateHeader h;
-  if (bytes < sizeof h + sizeof(uint64_t) || !src(ctx, &h, sizeof h))
-    return refuse(s, err, "mg: state shorter than header or source failed");
-  const char *bad = state_head_check(h.magic, MG_STATE_MAGIC, h.version, MG_STATE_VER, h.identity, mg_identity(s->f));
-  if (!bad && h.pad != 0)
-    bad = "mg: state header pad is nonzero";
-  if ((bad = bad ? bad : state_pos_check(h.pos, s->f->max_ctx)))
-    return refuse(s, err, bad);
-  StatePart p[MG_MAX_PARTS];
-  const int n = state_parts_of(s, h.pos, p);
-  if (bytes != state_parts_bytes(sizeof h, p, n))
-    return refuse(s, err, "mg: state byte size mismatch");
-  if (!mg_drain_if_busy(s->f))
-    return s->broken = true, osmos_fail(err, "mg: GPU call failed before state load");
-  if (s->f->kv_pool)
-  {
-    kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
-    if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
-      return (void)mg_seq_reset(s, NULL), false;
-  }
-  const int m = state_parts_of(s, h.pos, p);
-  const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx, s->f->st, s->f->ledger);
-  if (why)
-    return refuse(s, err, why);
-  s->f->st_busy = false;
-  s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->broken = false, s->step_n = 0;
-  if (s->f->df)
-    df_cursor_reset(&s->df, s->pos, ++s->f->df_gen);
-  return true;
+  const StateSeqOps ops = mg_s_ops(s);
+  return state_seq_load(&ops, s, bytes, src, ctx, err);
 }
 
 uint64_t mg_seq_mark_bytes(const MgSeq *s)
 {
-  if (!s)
-    return 0;
-  StatePart p[MG_MAX_PARTS];
-  return state_parts_bytes(sizeof(MgStateHeader), p, swa_parts(s, s->pos, p));
+  const StateSeqOps ops = mg_s_ops(s);
+  return state_seq_bytes(&ops, s, true);
 }
 
 bool mg_seq_mark_save(const MgSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !out || bytes != mg_seq_mark_bytes(s))
-    return osmos_fail(err, "mg: invalid mark buffer or size");
-  if (s->broken)
-    return osmos_fail(err, "mg: cannot mark broken sequence");
-  MgStateHeader h = {MG_MARK_MAGIC, MG_STATE_VER, mg_identity(s->f), s->pos, 0};
-  StatePart p[MG_MAX_PARTS];
-  const char *why = state_parts_mark_save(&h, sizeof h, p, swa_parts(s, s->pos, p), out, bytes, s->f->st);
-  if (!why)
-    ((MgForward *)s->f)->st_busy = false;
-  return !why || osmos_fail(err, "%s", why);
+  const StateSeqOps ops = mg_s_ops(s);
+  return state_seq_mark_save(&ops, s, out, bytes, err);
 }
 
 bool mg_seq_mark_load(MgSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !in || bytes < sizeof(MgStateHeader) + sizeof(uint64_t))
-    return osmos_fail(err, "mg: invalid mark buffer");
-  if (s->broken)
-    return osmos_fail(err, "mg: cannot load mark onto broken sequence");
-  MgStateHeader h;
-  memcpy(&h, in, sizeof h);
-  const char *bad = state_head_check(h.magic, MG_MARK_MAGIC, h.version, MG_STATE_VER, h.identity, mg_identity(s->f));
-  if (!bad && h.pad != 0)
-    bad = "mg: mark header pad is nonzero";
-  if ((bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos)))
-    return osmos_fail(err, "%s", bad);
-  if (!mg_drain_if_busy(s->f))
-    return s->broken = true, osmos_fail(err, "mg: GPU call failed before mark load");
-  StatePart p[MG_MAX_PARTS];
-  const char *why = state_parts_mark_load(&h, sizeof h, p, swa_parts(s, h.pos, p), in, bytes, s->f->st);
-  if (why)
-  {
-    if (strstr(why, "copy") || strstr(why, "GPU"))
-      (void)mg_seq_reset(s, NULL);
-    return osmos_fail(err, "%s", why);
-  }
-  s->f->st_busy = false;
-  if (s->f->kv_pool)
-    kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
-  s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->step_n = 0;
-  if (s->f->df)
-    df_cursor_reset(&s->df, h.pos, ++s->f->df_gen);
-  return true;
+  const StateSeqOps ops = mg_s_ops(s);
+  return state_seq_mark_load(&ops, s, in, bytes, err);
 }

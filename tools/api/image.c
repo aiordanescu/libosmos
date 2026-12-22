@@ -24,7 +24,8 @@ static bool image_part(const Json *p)
     return false;
   const char *type = json_str(p, "type");
   const Json *im = json_get(p, "image"), *iu = json_get(p, "image_url");
-  return is(type, "image") || is(type, "image_url") || (im && im->type != JSON_NULL) || (iu && iu->type != JSON_NULL);
+  return is(type, "image") || is(type, "image_url") || is(type, "input_image") || (im && im->type != JSON_NULL) ||
+         (iu && iu->type != JSON_NULL);
 }
 
 static const Json *url_of(const Json *p)

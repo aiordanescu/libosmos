@@ -17,15 +17,22 @@ bool mrope_fits(uint32_t block, uint32_t back)
 
 static const int32_t *cell(const MropeRing *r, int32_t c) { return r->at[(uint32_t)c % MROPE_RING]; }
 
-static int32_t after(const int32_t *p)
+static bool after_ok(const int32_t *p, int32_t *out)
 {
   int32_t m = p[0];
   for (int a = 1; a < MROPE_AXES; a++)
     m = p[a] > m ? p[a] : m;
-  return m + 1;
+  if (m >= INT32_MAX)
+    return false;
+  *out = m + 1;
+  return true;
 }
 
-int32_t mrope_text(const MropeRing *r, int32_t pos) { return pos <= 0 ? 0 : after(cell(r, pos - 1)); }
+int32_t mrope_text(const MropeRing *r, int32_t pos)
+{
+  int32_t v = 0;
+  return pos <= 0 ? 0 : after_ok(cell(r, pos - 1), &v) ? v : INT32_MAX;
+}
 
 static void grid_at(MropeGrid g, uint64_t row, int32_t *p)
 {
@@ -38,6 +45,8 @@ const char *mrope_run(const MropeRing *r, int32_t pos, uint32_t back, uint32_t n
 {
   if (!r || (!out && (back || n)) || pos < 0 || back > (uint32_t)pos || back >= MROPE_RING || (k && !sp))
     return "positions: back past the sequence or the ring";
+  if ((uint64_t)pos + n > (uint64_t)INT32_MAX)
+    return "positions: position past INT32_MAX";
   for (uint32_t i = 0; i < back; i++)
   {
     const int32_t *p = cell(r, pos - (int32_t)back + (int32_t)i);
@@ -53,7 +62,9 @@ const char *mrope_run(const MropeRing *r, int32_t pos, uint32_t back, uint32_t n
       return "an image span out of order, empty or past its run";
     for (; t < end; t++) /* text: the position after the cell before */
     {
-      const int32_t v = pos + (int32_t)t == 0 ? 0 : after(t ? run[t - 1] : cell(r, pos - 1));
+      int32_t v = 0;
+      if (pos + (int32_t)t != 0 && !after_ok(t ? run[t - 1] : cell(r, pos - 1), &v))
+        return "positions: position overflow";
       for (int a = 0; a < MROPE_AXES; a++)
         run[t][a] = v;
     }
@@ -83,13 +94,15 @@ const char *mrope_run(const MropeRing *r, int32_t pos, uint32_t back, uint32_t n
       if (origin < 0) /* (a cell its image's row before by its axes' differences, but past position 0) */
         return "an image span continuing a cell not its image's row before";
     }
-    else
-      origin = pos + (int32_t)t == 0 ? 0 : after(t ? run[t - 1] : cell(r, pos - 1));
+    else if (pos + (int32_t)t != 0 && !after_ok(t ? run[t - 1] : cell(r, pos - 1), &origin))
+      return "positions: position overflow";
     for (uint32_t i = 0; i < q->n; i++, t++)
     {
       if (flat) /* 1-D: each row at the text position after the one before */
       {
-        const int32_t v = pos + (int32_t)t == 0 ? 0 : after(t ? run[t - 1] : cell(r, pos - 1));
+        int32_t v = 0;
+        if (pos + (int32_t)t != 0 && !after_ok(t ? run[t - 1] : cell(r, pos - 1), &v))
+          return "positions: position overflow";
         for (int a = 0; a < MROPE_AXES; a++)
           run[t][a] = v;
         continue;
@@ -97,7 +110,11 @@ const char *mrope_run(const MropeRing *r, int32_t pos, uint32_t back, uint32_t n
       int32_t g[MROPE_AXES];
       grid_at(q->grid, (uint64_t)q->from + i, g);
       for (int a = 0; a < MROPE_AXES; a++)
+      {
+        if (origin > INT32_MAX - g[a])
+          return "positions: position overflow";
         run[t][a] = origin + g[a];
+      }
     }
   }
   return 0;

@@ -489,6 +489,8 @@ __global__ __launch_bounds__(kThreads) void attn_res_mix_kernel(uint32_t queries
   for (uint32_t q = 0; q < queries; q++) out[((uint64_t) q * n_tok + t) * dim + c] = o[q];
 }
 
+constexpr float kNormClipEps = 1e-6f;  // L2 norm clipping denominator epsilon (upstream Inkling-2)
+
 // token t's row j, by a block of NT threads: times w, the L2 clip, tau - a thread its values d = threadIdx.x + k NT
 template <int NT>
 __device__ inline void clip_row(float* row, uint32_t t, uint32_t j, uint32_t dim, const float* w, float clip,
@@ -499,7 +501,7 @@ __device__ inline void clip_row(float* row, uint32_t t, uint32_t j, uint32_t dim
     row[d] = v, sq += v * v;
   }
   float f = 1.0f;
-  if (clip > 0) f = fminf(1.0f, clip / (sqrtf(block_sum<NT>(sq, lds)) + 1e-6f));
+  if (clip > 0) f = fminf(1.0f, clip / (sqrtf(block_sum<NT>(sq, lds)) + kNormClipEps));
   if (tau.alpha > 0) f *= 1.0f + tau.alpha * logf(fmaxf(1.0f, (float) (tau.pos0 + t + 1) / tau.floor));
   for (uint32_t d = threadIdx.x; d < dim; d += NT) row[d] *= f;
 }
@@ -686,7 +688,7 @@ __device__ inline void prep_row(const Ink2Prep& p, uint32_t b, uint32_t page_shi
                   : conv_at(s.x, t, c, ch, p.taps, s.w, s.hist, p.conv_res, p.conv_scale);
   if (key) {
     float f = 1.0f;
-    if (p.k_clip > 0) f = fminf(1.0f, p.k_clip / (sqrtf(block_sum<kPrepThreads>(v * v, lds)) + 1e-6f));
+    if (p.k_clip > 0) f = fminf(1.0f, p.k_clip / (sqrtf(block_sum<kPrepThreads>(v * v, lds)) + kNormClipEps));
     v *= f;
   } else {
     const float rr = 1.0f / sqrtf(block_sum<kPrepThreads>(v * v, lds) / (float) D + p.eps);
@@ -696,9 +698,10 @@ __device__ inline void prep_row(const Ink2Prep& p, uint32_t b, uint32_t page_shi
   if (s.y) s.y[at * D + d] = v;
   const uint64_t dst_tok = p.block_table ? paged::phys_row(p.tau.pos0 + t, p.block_table, page_shift) : (uint64_t) t;
   const uint64_t dst_at = dst_tok * KV + kvh;
-  if (!p.records)
+  if (!p.records) {
+    osmos_keep(v);
     ((_Float16*) s.store)[dst_at * D + d] = (_Float16) v;
-  else if (key || p.v8)
+  } else if (key || p.v8)
     kv8_wave(v, d & 31u, d >> 5, (uint8_t*) s.store + dst_at * INK2_KV8_RECORD);
   else
     kv5_wave(v, d & 31u, d >> 5, (uint8_t*) s.store + dst_at * INK2_KV5_RECORD);
@@ -763,7 +766,7 @@ __global__ __launch_bounds__(kPrepThreads) void attn_prep_runs_kernel(Ink2PrepSh
 
 extern "C" bool ink2_attn_prep(const Ink2Prep* p, void* stream) {
   if (!p || !p->n_tok || !p->q || !p->rel || !p->heads || !p->kv_heads || p->head_dim != INK2_MAX_HEAD ||
-      !p->d_rel || p->d_rel > INK2_MAX_HEAD || p->taps < 2 || p->taps > INK2_MAX_TAPS ||
+      !p->d_rel || p->d_rel > INK2_MAX_HEAD || p->taps < 2 || p->taps > INK2_MAX_TAPS || !launches::eps_ok(p->eps) ||
       (p->tau.alpha > 0 && !(p->tau.floor > 0)) || (p->block_table != nullptr) != (p->page_size != 0) ||
       (p->page_size && !paged::is_pow2(p->page_size)))
     return false;
@@ -782,8 +785,8 @@ extern "C" bool ink2_attn_prep(const Ink2Prep* p, void* stream) {
 extern "C" bool ink2_attn_prep_runs(const Ink2PrepShared* sh, const Ink2PrepRun* runs, uint32_t n_runs, void* stream) {
   if (!sh || !runs || !n_runs || n_runs > INK2_RUNS_MAX || !sh->heads || !sh->kv_heads ||
       sh->head_dim != INK2_MAX_HEAD || !sh->d_rel || sh->d_rel > INK2_MAX_HEAD || sh->taps < 2 ||
-      sh->taps > INK2_MAX_TAPS || (sh->alpha > 0 && !(sh->floor > 0)) || !sh->kw || !sh->vw ||
-      (sh->page_size && !paged::is_pow2(sh->page_size)))
+      sh->taps > INK2_MAX_TAPS || !launches::eps_ok(sh->eps) || (sh->alpha > 0 && !(sh->floor > 0)) || !sh->kw ||
+      !sh->vw || (sh->page_size && !paged::is_pow2(sh->page_size)))
     return false;
   if (n_runs == 1) {
     const Ink2PrepRun& r = runs[0];
@@ -1075,7 +1078,7 @@ extern "C" bool ink2_attn_res(const float* query, uint32_t queries, const float*
                               uint32_t b_stride, const float* partial, uint32_t n_tok, uint32_t dim, float eps,
                               float scale, float* out, float* scratch, void* stream) {
   if (!query || !partial || !out || (n_blocks && !blocks) || !queries || queries > INK2_MAX_QUERIES ||
-      n_blocks >= INK2_MAX_RES || n_blocks > b_stride || !n_tok || !dim)
+      n_blocks >= INK2_MAX_RES || n_blocks > b_stride || !n_tok || !dim || !launches::eps_ok(eps))
     return false;
   if (scratch && n_tok <= INK2_RES_SPLIT_TOKENS) {
     if (n_tok >= 4)

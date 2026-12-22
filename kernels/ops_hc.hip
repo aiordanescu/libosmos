@@ -372,7 +372,8 @@ extern "C" bool ops_hc_dot(const float* fn, const float* h, uint32_t hc, uint32_
 extern "C" bool ops_hc_mix(const float* partial, const float* scale, const float* base, uint32_t hc, uint32_t dim,
                            float eps, float hc_eps, uint32_t iters, uint32_t n_tok, float* pre, float* post,
                            float* comb, void* stream) {
-  if (!partial || !scale || !base || !pre || !post || !comb || !hc || hc > OPS_MAX_HC || !dim || !iters || !n_tok)
+  if (!partial || !scale || !base || !pre || !post || !comb || !hc || hc > OPS_MAX_HC || !dim || !iters || !n_tok ||
+      !launches::eps_ok(eps) || !launches::eps_ok(hc_eps))
     return false;
   static_assert(OPS_MAX_HC == 8, "hc_mix instantiates 1 .. 8");
   const hipStream_t s = st(stream);
@@ -390,7 +391,7 @@ extern "C" bool ops_hc_mix(const float* partial, const float* scale, const float
 
 extern "C" bool ops_hc_pre_rms(const float* h, const float* pre, uint32_t hc, uint32_t dim, const float* w, float eps,
                                uint32_t n_tok, float* x, void* stream) {
-  if (!h || !pre || !w || !x || !hc || hc > OPS_MAX_HC || !dim || !n_tok) return false;
+  if (!h || !pre || !w || !x || !hc || hc > OPS_MAX_HC || !dim || !n_tok || !launches::eps_ok(eps)) return false;
   hc_pre_rms_kernel<<<n_tok, kWide, 0, st(stream)>>>(h, pre, hc, dim, w, eps, x, n_tok, nullptr, nullptr);
   return ok();
 }
@@ -398,7 +399,7 @@ extern "C" bool ops_hc_pre_rms(const float* h, const float* pre, uint32_t hc, ui
 extern "C" bool ops_hc_pre_rms_x16(const float* h, const float* pre, uint32_t hc, uint32_t dim, const float* w,
                                    float eps, uint32_t n_tok, float* x, void* x16, int32_t* overflow, void* stream) {
   if (!h || !pre || !w || !x || !hc || hc > OPS_MAX_HC || !dim || dim % mm::kTile || !n_tok || n_tok > MM_MAX_TOKENS ||
-      !x16 || !overflow)
+      !x16 || !overflow || !launches::eps_ok(eps))
     return false;
   hc_pre_rms_kernel<<<tiles(n_tok), kWide, 0, st(stream)>>>(h, pre, hc, dim, w, eps, x, n_tok, (_Float16*) x16,
                                                              overflow);
@@ -465,7 +466,7 @@ extern "C" bool ops_hc_mix_pre_rms(const float* partial, const float* scale, con
                                    float* post, float* comb, const float* h, const float* pre, const float* w,
                                    float* x, void* x16, int32_t* overflow, int8_t* q8, float* q8d, void* stream) {
   if (!partial || !scale || !base || !mpre || !post || !comb || !h || !hc || hc > OPS_MAX_HC || !dim || !iters ||
-      !n_tok || !pre || !w || !x || (!x16) != (!overflow))
+      !n_tok || !pre || !w || !x || (!x16) != (!overflow) || !launches::eps_ok(eps) || !launches::eps_ok(hc_eps))
     return false;
   if (x16 && (dim % mm::kTile || n_tok > MM_MAX_TOKENS)) return false;
   if ((!q8) != (!q8d) || (q8 && dim % LANE_Q8_VALUES)) return false;  // a wave a block of the int8 contract

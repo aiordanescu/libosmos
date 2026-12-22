@@ -54,9 +54,6 @@ bool m5_layernorm(const float *x, const float *w, const float *b, float eps, uin
 bool m5_route_sigmoid(const float *logits, const float *bias, uint32_t n, uint32_t n_experts, uint32_t topk,
                       float routed_scale, int32_t *out_ids, float *out_w, void *stream);
 
-/* scatter src[i] -> dst[idx[i]] for i < n (for routing weights into expert-sorted rows) */
-bool m5_scatter_f32(float *dst, const float *src, const int32_t *idx, uint32_t n, void *stream);
-
 /* fused gather-sum over K expert rows + RMSNorm (+ optional tiled f16 side output) for M5 Latent MoE */
 bool m5_gather_sum_rms(const float *src, const int32_t *sidx, uint32_t K, uint32_t n, uint32_t dim, const float *gamma,
                        float eps, float *out, const Q4xX16 *side, void *stream);

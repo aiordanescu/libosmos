@@ -125,7 +125,6 @@ typedef struct Engine
   _Atomic bool quitting;
   pthread_mutex_t mu;  /* runs, state, and metrics */
   pthread_mutex_t wmu; /* child's stdin (separate so a full pipe never blocks reader) */
-  pthread_cond_t ready_cv;
   Run *runs;
   long long next_rid;
   bool ready, dead;
@@ -160,11 +159,9 @@ bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned g
                   char err[OSMOS_ERR]);
 void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
                 const GenImg *img, size_t k);
-void engine_stop(Engine *e, Run *r);
+bool engine_stop(Engine *e, Run *r);
 void engine_release(Engine *e, Run *r);
 bool engine_ready(Engine *e, unsigned *max_ctx);
-uint64_t engine_kv_tokens(Engine *e);
-void engine_metrics(Engine *e, EngineMetrics *out);
 void engine_snapshot(Engine *e, EngineSnapshot *out);
 void engine_mark_error(Engine *e, Run *r);
 void engine_note_stuck(Engine *e);
@@ -202,8 +199,8 @@ void http_head_free(HttpHead *rd);
 bool http_send(const Http *h, int status, const char *type, const char *body, size_t n);
 bool http_send_h(const Http *h, int status, const char *type, const char *body, size_t n, const char *head);
 bool http_send_head(const Http *h, int status, const char *type, size_t n, const char *head);
+void http_send_buf(const Http *h, const char *type, JsonBuf *b, bool head_only);
 bool http_preflight(const Http *h);
-bool http_stream_open_h(const Http *h, const char *head);
 bool http_stream_open_raw_h(const Http *h, const char *head, const char *first, size_t n);
 bool http_stream_raw(int fd, const char *data, size_t n);
 bool http_stream_event(int fd, const char *data, size_t n);

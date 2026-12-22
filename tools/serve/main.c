@@ -87,31 +87,49 @@ static bool answer_of(Server *sv, const char *model, const char *after, char err
   return ok;
 }
 
+static uint64_t sat_add_u64(uint64_t a, uint64_t b) { return a <= UINT64_MAX - b ? a + b : UINT64_MAX; }
+
 /* Free GPU VRAM available for KV pool auto-sizing. On unified APUs (Strix Halo), falls back to osmos_machine_room
-   (min of GPU free and host RAM past ram_kept). On discrete GPUs, osmos_machine_room includes host RAM for tiered
-   expert offloading; since the KV cache lives strictly in GPU VRAM, sum only the selected GPU(s)' free VRAM here. */
-static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, int lanes, uint64_t weight_est)
+   (min of GPU free and host RAM past ram_kept + enc_reserve). On discrete GPUs, resolves --devices before checking
+   integrated, sums the selected GPU(s)' free VRAM, and reserves per-lane state + enc_reserve + discrete scratch. */
+static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, uint64_t enc_reserve, int lanes,
+                             uint64_t lane_state_bytes, uint64_t weight_est)
 {
   const int ng = gpu_device_count();
-  GpuDeviceInfo info;
-  if (ng <= 0 || !gpu_device_info(0, &info) || info.integrated)
-  {
-    uint64_t room = 0;
-    return osmos_machine_room(ram_kept, &room) ? room : 0;
-  }
-  /* Reserve per-lane recurrent/SSM sequence state + step scratch so auto-KV never crowds out lanes on discrete VRAM
-     (Qwen4 DeltaNet + QSA is ~566 MiB/lane). */
-  const uint64_t lane_res = (uint64_t)(lanes > 0 ? lanes : 1) * (600ull << 20);
-  uint64_t tot = info.free_bytes;
+  if (ng <= 0)
+    return 0;
   int devs[OSMOS_MAX_GPUS] = {0};
   uint32_t nd = 0;
   bool is_auto = false;
   char derr[OSMOS_ERR] = "";
-  if (devices && devices[0] && mem_parse_devices(devices, ng, devs, &nd, &is_auto, derr))
+  const bool has_devs = devices && devices[0] && mem_parse_devices(devices, ng, devs, &nd, &is_auto, derr);
+  int primary = 0;
+  if (has_devs && nd > 0)
+    primary = devs[0];
+  else if (has_devs && is_auto)
   {
-    /* auto: the GPUs the engine will pick (same rule, gpu_auto_devices, with weights + lane state + ~2 GiB margin)
+    double best_bw = -1.0;
+    for (int d = 0; d < ng; d++)
+    {
+      GpuDeviceInfo di;
+      if (gpu_device_info(d, &di) && di.bw_gbps > best_bw)
+        best_bw = di.bw_gbps, primary = d;
+    }
+  }
+  GpuDeviceInfo info;
+  if (!gpu_device_info(primary, &info) || info.integrated)
+  {
+    uint64_t room = 0;
+    return osmos_machine_room(sat_add_u64(ram_kept, enc_reserve), &room) ? room : 0;
+  }
+  const uint64_t nl = (uint64_t)(lanes > 0 ? lanes : 1);
+  const uint64_t lane_res = lane_state_bytes && nl > UINT64_MAX / lane_state_bytes ? UINT64_MAX : nl * lane_state_bytes;
+  uint64_t tot = info.free_bytes;
+  if (has_devs)
+  {
+    /* auto: the GPUs the engine will pick (same rule, gpu_auto_devices, with weights + lane/vision + 2 GiB margin)
        - not every GPU in the machine, which sized the pool for VRAM the engine never uses */
-    const uint64_t need = weight_est + lane_res + (2ull << 30);
+    const uint64_t need = sat_add_u64(sat_add_u64(weight_est, lane_res), sat_add_u64(enc_reserve, 2u * FIT_HEADROOM));
     if (is_auto && !gpu_auto_devices(need, devs, OSMOS_MAX_GPUS, &nd))
       nd = 0;
     uint64_t sum = 0;
@@ -119,12 +137,12 @@ static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, int lanes, 
     {
       if (!gpu_device_info(devs[i], &info))
         continue;
-      sum = info.free_bytes <= UINT64_MAX - sum ? sum + info.free_bytes : UINT64_MAX;
+      sum = sat_add_u64(sum, info.free_bytes);
     }
     if (sum > 0)
       tot = sum;
   }
-  const uint64_t reserve = lane_res + (1ull << 30); /* +1 GiB discrete forward/MTP scratch past FIT_FIRST_COST */
+  const uint64_t reserve = sat_add_u64(sat_add_u64(lane_res, enc_reserve), FIT_HEADROOM);
   return tot > reserve ? tot - reserve : 0;
 }
 
@@ -144,7 +162,7 @@ int main(int argc, char **argv)
     return printf("osmos %s\n", OSMOS_VERSION), out_flush(), 0;
 
   Server sv = {0};
-  sv.max_ctx = a.max_ctx, sv.max_tokens = a.max_tokens;
+  sv.max_ctx = a.max_ctx, sv.max_tokens = a.max_tokens, sv.slot_shared = a.sf.shared;
   sv.draft_max = a.draft_max, sv.draft_cum = a.draft_cum, sv.ram_kept = a.ram_kept;
   memcpy(sv.eos, a.eos, sizeof sv.eos), sv.n_eos = a.n_eos;
 
@@ -202,7 +220,8 @@ int main(int argc, char **argv)
   }
   sv.vision_reserve = enc_reserve;
   sv.embd = fx.embd, sv.round_tokens = fx.round_tokens, sv.window = fx.seed_window;
-  const uint64_t build_fill = enc_reserve <= UINT64_MAX - sv.ram_kept ? sv.ram_kept + enc_reserve : UINT64_MAX;
+  sv.read_batch_cap = fx.read_batch_cap;
+  const uint64_t build_fill = sat_add_u64(sv.ram_kept, enc_reserve);
   uint64_t weight_est = (a.int4 && !a.int4_dense && fx.int4_bytes) ? fx.int4_bytes : fx.model_bytes;
   if (a.stream_ngram && a.engram)
   {
@@ -211,7 +230,9 @@ int main(int argc, char **argv)
       weight_est -= (uint64_t)st.st_size;
   }
   const uint64_t start_room =
-      (!a.kv_bytes && !a.kv_tokens && a.lanes > 1) ? kv_vram_room(a.devices, build_fill, a.lanes, weight_est) : 0;
+      (!a.kv_bytes && !a.kv_tokens && a.lanes > 1)
+          ? kv_vram_room(a.devices, sv.ram_kept, enc_reserve, a.lanes, fx.lane_state_bytes, weight_est)
+          : 0;
   const uint64_t kv_page_b = (a.kv_q4 && fx.kv_q4_page_bytes) ? fx.kv_q4_page_bytes : fx.kv_page_bytes;
   const uint32_t auto_kv = serve_auto_kv_tokens(sv.max_ctx, a.lanes, start_room, weight_est, kv_page_b,
                                                 a.budget_bytes, fx.streams);
@@ -246,7 +267,7 @@ int main(int argc, char **argv)
                           .recur_cd_first = a.recur_cd_first,
                           .recur_prompt_split = a.recur_prompt_split,
                           .vision = vision};
-  if (!a.no_fit_hint && !o.budget && fx.streams && !(o.int4 && !o.int4_dense))
+  if (!a.no_fit_hint && !o.budget && fx.streams && !(o.int4 && !o.int4_dense) && !(o.devices && o.devices[0]))
   {
     char gpu_id[256] = "";
     (void)gpu_identity(gpu_id, sizeof gpu_id);
@@ -280,11 +301,11 @@ int main(int argc, char **argv)
       out("NOTE keep: %u of %u experts a layer (the rest never routed to, never read)\n", kst.keep, kst.keep_of);
     if (kst.kv_pages)
       out("NOTE kv-pool: %u pages (%llu tokens, %.2f GiB; page=%u)\n", kst.kv_pages,
-          (unsigned long long)kst.kv_pages * kst.kv_page_tokens, (double)kst.kv_bytes / (double)(1ull << 30),
+          (unsigned long long)kst.kv_pages * kst.kv_page_tokens, (double)kst.kv_bytes / SERVE_GIB,
           kst.kv_page_tokens);
     if (kst.vram_held || kst.ram_held)
       out("NOTE memory: %.2f GiB VRAM + %.2f GiB pinned RAM (whole=%s)\n",
-          (double)kst.vram_held / (double)(1ull << 30), (double)kst.ram_held / (double)(1ull << 30),
+          (double)kst.vram_held / SERVE_GIB, (double)kst.ram_held / SERVE_GIB,
           sv.whole ? "yes" : "no");
     if (kst.devices_note[0])
       out("NOTE devices: %s\n", kst.devices_note);
@@ -295,7 +316,7 @@ int main(int argc, char **argv)
     out("NOTE vision: image rows %u wide, from %s\n", sv.embd, a.vision_rows);
   if (a.mmproj)
     out("NOTE vision: the encoder from %s, rows %u wide, %u an image at most, lazy (%.2f GiB on first image)\n",
-        a.mmproj, sv.embd, a.vision_tokens, (double)enc_reserve / (double)(1ull << 30));
+        a.mmproj, sv.embd, a.vision_tokens, (double)enc_reserve / SERVE_GIB);
   if (osmos_reads_apart(sv.e))
     out("NOTE reads apart: a turn's earlier answer is read again from its prompt's point, never continued on\n");
   uint64_t vid = 0;
@@ -330,7 +351,7 @@ int main(int argc, char **argv)
             "%llu, the guess read %llu; kv_pool %u/%u pages (%.2f GiB)\n",
             (unsigned long long)st.waits[0], st.wait_ns[0] / 1e6, (unsigned long long)st.waits[1], st.wait_ns[1] / 1e6,
             (unsigned long long)st.streamed, (unsigned long long)st.guessed, (unsigned long long)st.guess_read,
-            st.kv_used, st.kv_pages, (double)st.kv_bytes / (double)(1ull << 30));
+            st.kv_used, st.kv_pages, (double)st.kv_bytes / SERVE_GIB);
   }
 cleanup:
   if (conv)

@@ -18,56 +18,6 @@ static void call_id_bytes(const Json *call, const char **s_out, size_t *len_out)
     *s_out = "", *len_out = 0;
 }
 
-bool loop_fill(const Json *body, JsonBuf *out)
-{
-  const Json *ms = json_get(body, "messages");
-  if (!ms || ms->type != JSON_ARRAY || body->type != JSON_OBJECT)
-    return false;
-  json_puts(out, "{");
-  for (size_t k = 0; k < body->n; k++)
-  {
-    json_puts(out, k ? ", " : ""), json_dump_string(out, body->key[k], body->klen[k]), json_puts(out, ": ");
-    if (body->item[k] != ms)
-    {
-      json_dump(out, body->item[k]);
-      continue;
-    }
-    json_puts(out, "[");
-    for (size_t i = 0; i < ms->n; i++)
-    {
-      json_puts(out, i ? ", " : ""), json_dump(out, ms->item[i]);
-      const Json *c = loop_calls_of(ms->item[i]);
-      if (!c)
-        continue;
-      size_t end = i + 1;
-      while (end < ms->n && loop_is_role(ms->item[end], "tool"))
-        end++;
-      for (size_t t = i + 1; t < end; t++)
-        json_puts(out, ", "), json_dump(out, ms->item[t]);
-      size_t stk[LOOP_STACK_CALLS], *map = NULL;
-      if (!loop_match_calls(ms, i, end, c, stk, &map, NULL))
-        return out->oom = true, false;
-      for (size_t q = 0; q < c->n; q++)
-        if (map[q] == SIZE_MAX)
-        {
-          const char *cid = "";
-          size_t clen = 0;
-          call_id_bytes(c->item[q], &cid, &clen);
-          json_puts(out, ", {\"role\": \"tool\", \"tool_call_id\": ");
-          json_dump_string(out, cid, clen);
-          json_puts(out, ", \"content\": "), json_dump_string(out, LOOP_ORPHAN_TEXT, strlen(LOOP_ORPHAN_TEXT));
-          json_puts(out, "}");
-        }
-      if (map != stk)
-        free(map);
-      i = end - 1;
-    }
-    json_puts(out, "]");
-  }
-  json_puts(out, "}");
-  return !out->oom;
-}
-
 static Json *make_orphan_msg(const char *cid, size_t clen, size_t *rem, bool *budget_hit)
 {
   Json *o = json_new_container(JSON_OBJECT, 3, rem, budget_hit);
@@ -109,10 +59,7 @@ bool loop_fill_view_create(const Json *body, size_t budget, LoopFillView *v, cha
   for (size_t i = 0; i < ms->n; i++)
   {
     const Json *c = loop_calls_of(ms->item[i]);
-    size_t end = i + 1;
-    if (c)
-      while (end < ms->n && loop_is_role(ms->item[end], "tool"))
-        end++;
+    const size_t end = c ? loop_tool_run_end(ms, i) : i + 1;
     const size_t span = end - i;
     if (mn + span > mcap)
     {

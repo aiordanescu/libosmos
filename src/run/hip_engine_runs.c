@@ -2,11 +2,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include <hip/hip_runtime_api.h>
 
 #include "engine_impl.h"
 #include "osmos/gpu/w4a4.h"
+#include "osmos/run/gpu.h"
 
 bool osmos_runs_consecutive(OsmosSeq *const *seqs, uint32_t n, char err[OSMOS_ERR])
 {
@@ -99,4 +101,31 @@ void osmos_gguf_bytes(const Gguf *g, const Gguf *extra, uint64_t *raw_out, uint6
     *raw_out = raw;
   if (int4_out)
     *int4_out = w4;
+}
+
+uint64_t osmos_file_bytes(const char *path)
+{
+  if (!path || !path[0])
+    return 0;
+  struct stat st;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 ? (uint64_t)st.st_size : 0;
+}
+
+bool osmos_resolve_devices(const char *spec, uint64_t need, int out_devs[OSMOS_MAX_GPUS], uint32_t *out_n,
+                           char err[OSMOS_ERR])
+{
+  *out_n = 0;
+  if (!spec || !spec[0])
+    return true;
+  const int ng = gpu_device_count();
+  bool is_auto = false;
+  if (!mem_parse_devices(spec, ng, out_devs, out_n, &is_auto, err))
+    return false;
+  if (!is_auto)
+    return true;
+  if (ng <= 0)
+    return osmos_fail(err, "devices: no GPU devices available");
+  if (!gpu_auto_devices(need, out_devs, OSMOS_MAX_GPUS, out_n))
+    return osmos_fail(err, "devices: could not query GPU device info");
+  return true;
 }

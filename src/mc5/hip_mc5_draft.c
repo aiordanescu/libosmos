@@ -14,7 +14,7 @@
 typedef struct Mc5DfAdapter
 {
   Mc5Forward *f;
-  DfStdHost std;
+  DfStdBridge br;
 } Mc5DfAdapter;
 
 static bool h_embed(void *c, const int32_t *tok, uint32_t n, float *h)
@@ -30,7 +30,7 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
   const GgufTensor *t = f->w->output;
   const uint32_t V = (uint32_t)f->w->geo.n_vocab, D = (uint32_t)f->w->geo.n_embd;
   const uint32_t v16 = V & ~15u, rem = V - v16;
-  const bool mm = a->std.mm && (t->type == QTYPE_BF16 || mm_known(t->type)) && mm_fits(t->type, v16, D);
+  const bool mm = a->br.std.mm && (t->type == QTYPE_BF16 || mm_known(t->type)) && mm_fits(t->type, v16, D);
   if (v16 && (!rem || !(V % 8)) && mm)
   {
     const uint8_t *w = mc5_dev(f, t);
@@ -46,78 +46,47 @@ static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logi
   return h_head_ready(c, x, xs, n, logits, false);
 }
 
-static bool a_make_host(void *c, bool use_mm, DfHost *out)
-{
-  Mc5DfAdapter *a = c;
-  Mc5Forward *f = a->f;
-  a->std = (DfStdHost){.df = f->df,
-                       .df_dev = f->df_dev,
-                       .df_type = f->df_type,
-                       .stream = f->st,
-                       .x16 = f->x16,
-                       .x16_rows = f->x16_rows,
-                       .df_overflow = f->df_overflow,
-                       .df_pin_overflow = f->df_pin_overflow,
-                       .mm = use_mm,
-                       .all_mm = f->df_all_mm,
-                       .fam_ctx = a,
-                       .embed = h_embed,
-                       .head = h_head,
-                       .head_ready = h_head_ready};
-  df_std_host_init(&a->std);
-  *out = a->std.host;
-  return true;
-}
-
-static bool a_ovf_hit(void *c) { return ((const Mc5DfAdapter *)c)->std.ovf_hit; }
-static bool a_settle_ovf(void *c, char err[OSMOS_ERR]) { return overflow_settle(&((Mc5DfAdapter *)c)->f->df_ovf, err); }
-static bool a_reset_ovf(void *c, char err[OSMOS_ERR]) { return overflow_reset(&((Mc5DfAdapter *)c)->f->df_ovf, err); }
-static uint64_t a_next_gen(void *c) { return ++((Mc5DfAdapter *)c)->f->df_gen; }
-
-static void a_cleanup_err(void *c)
-{
-  Mc5Forward *f = ((Mc5DfAdapter *)c)->f;
-  if (gpu_stream_drain((void *)f->st))
-  {
-    f->st_busy = false;
-    char rerr[OSMOS_ERR] = "";
-    overflow_reset(&f->df_ovf, rerr);
-  }
-  else
-  {
-    f->df_ovf.owed = true;
-  }
-}
-
 static DfBatchCtx batch_ctx(Mc5Forward *f, Mc5DfAdapter *a)
 {
   const uint32_t tok_cap = f->max_tokens > 1u ? f->max_tokens - 1u : 0u;
   const uint32_t back_cap = MC5_MAX_BACK - 1u;
-  return (DfBatchCtx){.df = f->df,
-                      .d = &f->d,
-                      .df_ring = f->df_ring,
-                      .window_override = f->df_window,
-                      .max_ctx = f->max_ctx,
-                      .max_draft_cap = tok_cap < back_cap ? tok_cap : back_cap,
-                      .seed_mm_min = 0,
-                      .seed_mm_retry = false,
-                      .draft_mm_retry = false,
-                      .require_seeded = true,
-                      .f_steps = f->steps,
-                      .taps_base = f->taps,
-                      .stage_buf = f->d.mlog,
-                      .stage_floats = f->d.mlog_floats,
-                      .stream = f->st,
-                      .st_busy = &f->st_busy,
-                      .df_pin_overflow = f->df_pin_overflow,
-                      .ovf = &f->df_ovf_trk,
-                      .host_ctx = a,
-                      .make_host = a_make_host,
-                      .ovf_hit = a_ovf_hit,
-                      .settle_ovf = a_settle_ovf,
-                      .reset_ovf = a_reset_ovf,
-                      .cleanup_err = a_cleanup_err,
-                      .next_gen = a_next_gen};
+  a->f = f;
+  a->br = (DfStdBridge){.proto = {.df = f->df,
+                                  .df_dev = f->df_dev,
+                                  .df_type = f->df_type,
+                                  .stream = f->st,
+                                  .x16 = f->x16,
+                                  .x16_rows = f->x16_rows,
+                                  .df_overflow = f->df_overflow,
+                                  .df_pin_overflow = f->df_pin_overflow,
+                                  .all_mm = f->df_all_mm,
+                                  .fam_ctx = a,
+                                  .embed = h_embed,
+                                  .head = h_head,
+                                  .head_ready = h_head_ready},
+                        .df_ovf = &f->df_ovf,
+                        .st_busy = &f->st_busy,
+                        .df_gen = &f->df_gen};
+  DfBatchCtx b = {.df = f->df,
+                  .d = &f->d,
+                  .df_ring = f->df_ring,
+                  .window_override = f->df_window,
+                  .max_ctx = f->max_ctx,
+                  .max_draft_cap = tok_cap < back_cap ? tok_cap : back_cap,
+                  .seed_mm_min = 0,
+                  .seed_mm_retry = false,
+                  .draft_mm_retry = false,
+                  .require_seeded = true,
+                  .f_steps = f->steps,
+                  .taps_base = f->taps,
+                  .stage_buf = f->d.mlog,
+                  .stage_floats = f->d.mlog_floats,
+                  .stream = f->st,
+                  .st_busy = &f->st_busy,
+                  .df_pin_overflow = f->df_pin_overflow,
+                  .ovf = &f->df_ovf_trk};
+  df_std_batch_bind(&b, &a->br);
+  return b;
 }
 
 static DfSeqView seq_view(const Mc5Forward *f, Mc5Seq *s)
@@ -146,8 +115,8 @@ bool mc5_dspark_seed_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *from, c
       return osmos_fail(err, "no sequence, or a sequence of another forward");
     views[i] = seq_view(f, s[i]);
   }
-  const double t0 = f->pf.on > 0 ? mc5_now() : 0.0;
-  Mc5DfAdapter a = {f, {0}};
+  const double t0 = f->pf.on > 0 ? osmos_now_s() : 0.0;
+  Mc5DfAdapter a = {0};
   const DfBatchCtx b = batch_ctx(f, &a);
   if (!df_seed_all_exec(&b, views, from, to, lanes, err))
     return false;
@@ -155,7 +124,7 @@ bool mc5_dspark_seed_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *from, c
   {
     if (f->pf.on > 1 && f->st_busy && gpu_stream_drain((void *)f->st))
       f->st_busy = false;
-    f->pf.seed_calls++, f->pf.seed_wall_s += mc5_now() - t0;
+    f->pf.seed_calls++, f->pf.seed_wall_s += osmos_now_s() - t0;
   }
   return true;
 }
@@ -182,13 +151,13 @@ bool mc5_dspark_draft_all(Mc5Forward *f, Mc5Seq *const *s, const int32_t *y, uin
       return osmos_fail(err, "no forward with a drafter, or a sequence of another forward");
     views[i] = seq_view(f, s[i]);
   }
-  const double t0 = f->pf.on > 0 ? mc5_now() : 0.0;
-  Mc5DfAdapter a = {f, {0}};
+  const double t0 = f->pf.on > 0 ? osmos_now_s() : 0.0;
+  Mc5DfAdapter a = {0};
   const DfBatchCtx b = batch_ctx(f, &a);
   if (!df_draft_all_exec(&b, views, y, lanes, max, conf_min, cum_min, drafts, conf, stride, counts, err))
     return false;
   if (f->pf.on > 0)
-    f->pf.draft_calls++, f->pf.draft_wall_s += mc5_now() - t0;
+    f->pf.draft_calls++, f->pf.draft_wall_s += osmos_now_s() - t0;
   return true;
 }
 

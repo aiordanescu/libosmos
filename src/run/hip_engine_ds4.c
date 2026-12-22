@@ -45,6 +45,20 @@ static void m_close(void *p)
   free(m);
 }
 
+static uint64_t ds4_kv_page_bytes(const Geometry *geo)
+{
+  uint64_t page_b = 0;
+  for (int l = 0; l < geo->n_layers; l++)
+    if (geo->kv_source[l] && geo->compress[l])
+    {
+      const uint64_t rows = KV_PAGE_TOKENS / (uint32_t)geo->compress[l];
+      page_b += rows * kv_row_bytes(KV_FP4_E4M3, (uint32_t)geo->head_dim);
+      if (geo->ix_source[l])
+        page_b += rows * kv_row_bytes(KV_FP4_POW2, (uint32_t)geo->ix_head_dim);
+    }
+  return page_b;
+}
+
 static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_ERR])
 {
   Model *m = calloc(1, sizeof *m);
@@ -63,16 +77,11 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"deepseek41", (uint32_t)geo->n_vocab,
                          ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
                          osmos_stream_round_tokens(geo->n_experts, geo->n_used), (uint32_t)geo->window, true,
-                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0, 0, 0, 0, 0};
+                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0, 0, 0, 0, 0, 0, 0};
   osmos_gguf_bytes(m->g, m->table, &facts->model_bytes, &facts->int4_bytes);
-  for (int l = 0; l < geo->n_layers; l++)
-    if (geo->kv_source[l] && geo->compress[l])
-    {
-      const uint64_t rows = KV_PAGE_TOKENS / (uint32_t)geo->compress[l];
-      facts->kv_page_bytes += rows * kv_row_bytes(KV_FP4_E4M3, (uint32_t)geo->head_dim);
-      if (geo->ix_source[l])
-        facts->kv_page_bytes += rows * kv_row_bytes(KV_FP4_POW2, (uint32_t)geo->ix_head_dim);
-    }
+  facts->kv_page_bytes = ds4_kv_page_bytes(geo);
+  facts->lane_state_bytes = 512ull << 20;
+  facts->read_batch_cap = MM_MAX_TOKENS; /* DSpark tap ring holds last FWD_MAX_BATCH rows per step */
   if (!facts->native_ctx)
     return osmos_fail(err, "deepseek41.context_length: missing"), m_close(m), NULL;
   return m;
@@ -89,28 +98,18 @@ static void e_destroy(void *p)
   free(e);
 }
 
-static bool resolve_ds4_devices(const Model *m, const OsmosOptions *o, int out_devs[OSMOS_MAX_GPUS], uint32_t *out_n,
-                                char err[OSMOS_ERR])
+static uint64_t ds4_total_need_est(const Model *m, const OsmosOptions *o, uint32_t kv_tokens, uint64_t page_b)
 {
-  *out_n = 0;
-  if (!o->devices || !o->devices[0])
-    return true;
-  const int ng = gpu_device_count();
-  bool is_auto = false;
-  if (!mem_parse_devices(o->devices, ng, out_devs, out_n, &is_auto, err))
-    return false;
-  if (!is_auto)
-    return true;
-  if (ng <= 0)
-    return osmos_fail(err, "devices: no GPU devices available");
-  uint64_t need = 0;
-  for (size_t i = 0; i < m->g->n_tensors; i++)
-    need += m->g->tensors[i].bytes;
+  uint64_t raw_b = 0, w4_b = 0;
+  osmos_gguf_bytes(m->g, m->table, &raw_b, &w4_b);
+  uint64_t need = (o->int4 && !o->int4_dense && w4_b) ? w4_b : raw_b;
+  const uint32_t kvt = kv_tokens ? kv_tokens : o->max_ctx;
+  need += (uint64_t)kv_pages_for(kvt, KV_PAGE_TOKENS) * page_b;
   if (o->drafter)
-    need += 4600ull << 20;
-  if (!gpu_auto_devices(need, out_devs, OSMOS_MAX_GPUS, out_n))
-    return osmos_fail(err, "devices: could not query GPU device info");
-  return true;
+    need += DRAFTER_VRAM_EST;
+  const uint32_t nl = o->lanes ? o->lanes : 1u;
+  need += (uint64_t)nl * (512ull << 20) + (1536ull << 20);
+  return need;
 }
 
 static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger, char err[OSMOS_ERR])
@@ -123,22 +122,10 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (o->picks && !(e->picks = osmos_read_picks(o->picks, n_picks, err)))
     return e_destroy(e), NULL;
   const uint32_t rows = osmos_stream_round_tokens(m->w->geo.n_experts, m->w->geo.n_used); /* m_open's round_tokens */
+  const uint64_t page_b = ds4_kv_page_bytes(&m->w->geo);
   uint32_t kv_tokens = o->kv_tokens;
-  if (o->kv_bytes)
-  {
-    const Geometry *g = &m->w->geo;
-    uint64_t page_b = 0;
-    for (int l = 0; l < g->n_layers; l++)
-      if (g->kv_source[l] && g->compress[l])
-      {
-        const uint64_t rows = KV_PAGE_TOKENS / (uint32_t)g->compress[l];
-        page_b += rows * kv_row_bytes(KV_FP4_E4M3, (uint32_t)g->head_dim);
-        if (g->ix_source[l])
-          page_b += rows * kv_row_bytes(KV_FP4_POW2, (uint32_t)g->ix_head_dim);
-      }
-    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
-      return e_destroy(e), NULL;
-  }
+  if (o->kv_bytes && !kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+    return e_destroy(e), NULL;
   /* 6 MiB decode speculative cap: 6 of 12 readers saturate Gen4 NVMe on 1 MiB split guesses while 6 stay free for
      zero-head-of-line demand misses; automatically lifted to 0 during passing prompt visits (membrane_visit). */
   const uint64_t ahead_bytes = 6ull << 20;
@@ -169,7 +156,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                        o->int4_dense,
                        {0},
                        0};
-  if (!resolve_ds4_devices(m, o, fo.devices, &fo.n_devices, err))
+  if (!osmos_resolve_devices(o->devices, ds4_total_need_est(m, o, kv_tokens, page_b), fo.devices, &fo.n_devices, err))
     return e_destroy(e), NULL;
   e->experts = (uint32_t)m->w->geo.n_experts;
   if (!(e->f = forward_create_with(m->w, &fo, err)))

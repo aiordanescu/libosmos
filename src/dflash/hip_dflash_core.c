@@ -212,10 +212,10 @@ static bool layer_attn(const DfHost *h, const Q4xDflashGeometry *g, DfBuf *d, co
                                   .own_v = d->v}};
     return attn_core_run(d->attn, &st, s);
   }
-  for (uint32_t i0 = 0; i0 < lanes; i0 += 16)
+  for (uint32_t i0 = 0; i0 < lanes; i0 += DF_ATTN_BATCH_MAX)
   {
-    AttnStep st[16];
-    const uint32_t m = lanes - i0 < 16 ? lanes - i0 : 16;
+    AttnStep st[DF_ATTN_BATCH_MAX];
+    const uint32_t m = lanes - i0 < DF_ATTN_BATCH_MAX ? lanes - i0 : DF_ATTN_BATCH_MAX;
     for (uint32_t j = 0; j < m; j++)
     {
       const uint32_t i = i0 + j;
@@ -274,7 +274,8 @@ static bool plain_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
   const GgufTensor *qkv_t[3] = {L->q, L->k, L->v};
   const uint32_t qkv_r[3] = {q, kv, kv};
   float *const qkv_y[3] = {d->q, d->k, d->v};
-  const bool att_x16 = use_x16 && lanes <= 16 && df_ring_f16(g, r[0].ring);
+  const bool att_x16 = use_x16 && lanes <= DF_ATTN_BATCH_MAX && df_ring_f16(g, r[0].ring);
+  const bool need_f32_ffn = !use_x16 || h->f32_layer_in || h->ffn != NULL;
   return (h->mat_n ? h->mat_n(h->ctx, qkv_t, qkv_r, qkv_y, qkv_r, 3, D, d->x, D, N, use_x16)
                    : h->mat(h->ctx, L->q, q, D, d->x, D, N, d->q, q) &&
                          mat2(h, L->k, kv, d->k, kv, L->v, kv, d->v, kv, D, d->x, D, N)) &&
@@ -283,7 +284,7 @@ static bool plain_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
          layer_attn(h, g, d, r, l, lanes, B, pos0, ctx_from, att_x16) &&
          (h->mat_n ? h->mat_n(h->ctx, &L->out, &D, &d->a, &D, 1, q, d->att, q, N, att_x16)
                    : h->mat(h->ctx, L->out, D, q, d->att, q, N, d->a, D)) &&
-         add_and_norm(h, g, d->h, d->a, L->ffn_norm, N, use_x16, use_x16 ? NULL : d->x) &&
+         add_and_norm(h, g, d->h, d->a, L->ffn_norm, N, use_x16, need_f32_ffn ? d->x : NULL) &&
          ffn_block(h, L, d, D, ff, N, d->x, use_x16) &&
          add_and_norm(h, g, d->h, d->a, next_w, N, use_x16, next_dst);
 }
@@ -305,7 +306,7 @@ static bool block_layer(const DfHost *h, const Q4xDflash *df, DfBuf *d, const Df
   float *const qkv_y[3] = {d->q, d->k, d->v};
   const Q4xX16 d_side = {h->x16, h->overflow, D, 0u};
   const bool conv_x = use_x16 && !h->f32_layer_in;
-  const bool att_x16 = conv_x && lanes <= 16 && df_ring_f16(g, r[0].ring);
+  const bool att_x16 = conv_x && lanes <= DF_ATTN_BATCH_MAX && df_ring_f16(g, r[0].ring);
   return (h->mat_n ? h->mat_n(h->ctx, &L->attn_conv_proj, &dyn, &d->dyn, &dyn, 1, D, d->x, D, N, use_x16)
                    : h->mat(h->ctx, L->attn_conv_proj, dyn, D, d->x, D, N, d->dyn, dyn)) &&
          conv_x16(h, df, d, L->attn_conv, d->x, 0, conv_x ? NULL : d->xc, conv_x ? &d_side : NULL, lanes, B) &&
@@ -584,16 +585,17 @@ bool df_draft_lanes(const DfHost *h, const Q4xDflash *df, DfBuf *d, const DfRing
   const bool use_x16 = h->x16 && h->overflow && h->mat_n && N <= MM_MAX_TOKENS && N <= x16_cap && D % MM_TILE == 0;
   const bool fuse_out = !plain && !g->confidence && !h->seen && use_x16 && h->head_ready && D <= OPS_RMS_ADD_MAX_DIM &&
                         g->n_layers > 0 && most == B - 1 && lanes * (B - 1) <= MM_MAX_TOKENS;
+  const bool need_f32_in = !use_x16 || h->f32_layer_in;
   bool ok = h->embed(h->ctx, d->tok, N, d->h);
   if (ok && g->n_layers > 0)
-    ok = use_x16 ? ops_rms_x16(d->h, D, D, f32(h, df->layer[0].attn_norm), g->eps, N, plain ? NULL : d->x, D, h->x16,
-                               h->overflow, s)
+    ok = use_x16 ? ops_rms_x16(d->h, D, D, f32(h, df->layer[0].attn_norm), g->eps, N, (plain && !need_f32_in) ? NULL : d->x,
+                               D, h->x16, h->overflow, s)
                  : ops_rms(d->h, D, D, f32(h, df->layer[0].attn_norm), g->eps, N, d->x, D, s);
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     const bool last = l + 1 == g->n_layers;
     const GgufTensor *next_w = last ? ((g->confidence || fuse_out) ? df->output_norm : NULL) : df->layer[l + 1].attn_norm;
-    float *next_dst = last ? (g->confidence ? d->hn : fuse_out ? d->x : NULL) : (plain && use_x16 ? NULL : d->x);
+    float *next_dst = last ? (g->confidence ? d->hn : fuse_out ? d->x : NULL) : ((plain && !need_f32_in) ? NULL : d->x);
     ok = plain ? plain_layer(h, df, d, r, l, lanes, B, pos0, ctx_from, use_x16, next_w, next_dst)
                : block_layer(h, df, d, r, l, lanes, B, pos0, ctx_from, use_x16, next_w, next_dst, last && fuse_out);
   }

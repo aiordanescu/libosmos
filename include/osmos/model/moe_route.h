@@ -33,14 +33,14 @@ moe_route_slots
   the most slots a step's picks take: picks + experts (tile - 1).
 moe_entries
   r's runs in parts of at most chunk rows, out in ascending count, a count's in build order (run, then part): a
-  launch a run of one column-tile count. *n its entries (at most picks / chunk + runs: out's and key's room). false
+  launch a run of one column-tile count. *n its entries (at most picks / chunk + runs: out's room). false
   for a chunk 0 or past MOE_CHUNK_BITS, or runs past MOE_RUN_BITS.
 */
 #define MOE_CHUNK_BITS 12 /* moe_entries' most chunk: under 4,096 rows (MM_MAX_TOKENS' 2,048) */
 #define MOE_RUN_BITS 20   /* its most runs (experts a step) */
 bool moe_route(const int32_t *idx, uint32_t picks, uint32_t k, uint32_t experts, uint32_t tile, MoeRoute *r);
 uint64_t moe_route_slots(uint64_t picks, uint64_t experts, uint32_t tile);
-bool moe_entries(const MoeRoute *r, uint32_t chunk, MoeEntry *out, uint64_t *key, uint32_t *n);
+bool moe_entries(const MoeRoute *r, uint32_t chunk, MoeEntry *out, uint32_t *n);
 /*
 moe_q8_entries
   an int8 decode's tables (q8_experts, every family's one way): r's runs - those with keep[j] == want (keep NULL: every

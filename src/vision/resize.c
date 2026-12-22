@@ -35,6 +35,7 @@ static void taps_free(Taps *t)
 {
   free(t->bounds);
   free(t->weight);
+  *t = (Taps){0};
 }
 
 /* each output pixel's input pixels and their weights: Pillow's, then int16 with as many fractional bits as the largest

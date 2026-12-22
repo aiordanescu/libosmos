@@ -59,12 +59,13 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
     return osmos_fail(err, "mistral5.context_length: missing"), m_close(m), NULL;
   const uint32_t sr = geo->n_moe > 0 ? osmos_stream_round_tokens(geo->n_experts, geo->n_used) : OSMOS_LOGIT_ROWS;
   *facts = (OsmosFacts){"mistral5", (uint32_t)geo->n_vocab, ctx, sr, 0, geo->n_moe > 0, (uint32_t)geo->n_experts,
-                        (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0};
+                        (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0};
   facts->seed_window = ctx;
   facts->vision = true, facts->embd = (uint32_t)geo->n_embd;
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = m5_kv_page_bytes(geo, geo->mtp_layers > 0);
   facts->kv_q4_page_bytes = m5_kv_page_bytes_fmt(geo, geo->mtp_layers > 0, true);
+  facts->lane_state_bytes = 512ull << 20;
   return m;
 }
 
@@ -81,45 +82,27 @@ static void e_destroy(void *p)
 static uint64_t m5_total_need_est(const M5Weights *w, const OsmosOptions *o, bool inline_mtp)
 {
   const M5Geometry *g = &w->geo;
-  uint64_t b = 0;
-  for (size_t i = 0; i < w->model->n_tensors; i++)
-  {
-    const GgufTensor *t = &w->model->tensors[i];
-    if (w->overlay && gguf_tensor(w->overlay, t->name))
-      continue;
-    b += t->bytes;
-  }
+  uint64_t raw_b = 0, w4_b = 0;
+  osmos_gguf_bytes(w->model, NULL, &raw_b, &w4_b);
+  uint64_t b = (o->int4 && !o->int4_dense && w4_b) ? w4_b : raw_b;
   if (w->overlay)
+  {
     for (size_t i = 0; i < w->overlay->n_tensors; i++)
-      b += w->overlay->tensors[i].bytes;
+    {
+      const GgufTensor *ot = &w->overlay->tensors[i];
+      const GgufTensor *mt = gguf_tensor(w->model, ot->name);
+      if (mt && ot->bytes > mt->bytes)
+        b += ot->bytes - mt->bytes;
+      else if (mt && mt->bytes > ot->bytes && b > mt->bytes - ot->bytes)
+        b -= mt->bytes - ot->bytes;
+    }
+  }
   const uint32_t kvt = o->kv_tokens ? o->kv_tokens : o->max_ctx;
   const uint32_t kv_pages = kv_pages_for(kvt, KV_PAGE_TOKENS);
-  const M5KvFmt kf = o->kv_q4 ? M5_KV_Q4_0 : (g->fp8_kv_cache ? M5_KV_FP8 : M5_KV_BF16);
-  const uint64_t kv_row = (uint64_t)m5_kv_row_bytes(kf, (uint32_t)g->head_dim);
-  b += (uint64_t)kv_pages * KV_PAGE_TOKENS * (uint64_t)(g->n_dsa + (inline_mtp ? 1 : 0)) * (kv_row + M5_IX_FP8_BYTES);
+  b += (uint64_t)kv_pages * m5_kv_page_bytes_fmt(g, inline_mtp, o->kv_q4);
   const uint32_t nl = o->lanes ? o->lanes : 1u;
   b += (uint64_t)nl * (512ull << 20) + (1536ull << 20);
   return b;
-}
-
-static bool resolve_m5_devices(const M5Weights *w, const OsmosOptions *o, bool inline_mtp, int out_devs[OSMOS_MAX_GPUS],
-                               uint32_t *out_n, char err[OSMOS_ERR])
-{
-  *out_n = 0;
-  if (!o->devices || !o->devices[0])
-    return true;
-  const int ng = gpu_device_count();
-  bool is_auto = false;
-  if (!mem_parse_devices(o->devices, ng, out_devs, out_n, &is_auto, err))
-    return false;
-  if (!is_auto)
-    return true;
-  if (ng <= 0)
-    return osmos_fail(err, "devices: no GPU devices available");
-  const uint64_t need = m5_total_need_est(w, o, inline_mtp);
-  if (!gpu_auto_devices(need, out_devs, OSMOS_MAX_GPUS, out_n))
-    return osmos_fail(err, "devices: could not query GPU device info");
-  return true;
 }
 
 static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger, char err[OSMOS_ERR])
@@ -138,8 +121,13 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
 
   const size_t n_moe_all = (size_t)geo->n_moe + (geo->mtp_layers > 0 ? 1u : 0u);
   const size_t n_picks = n_moe_all * (size_t)geo->n_experts;
-  if (o->picks && (!n_picks || !(e->picks = osmos_read_picks(o->picks, n_picks, err))))
-    return e_destroy(e), NULL;
+  if (o->picks)
+  {
+    if (!n_picks)
+      return osmos_fail(err, "picks: model has no MoE experts"), e_destroy(e), NULL;
+    if (!(e->picks = osmos_read_picks(o->picks, n_picks, err)))
+      return e_destroy(e), NULL;
+  }
 
   const uint32_t step = osmos_step_tokens(o, M5_STEP_TOKENS);
   M5Options mo = {
@@ -161,14 +149,13 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .lanes = o->lanes,
       .cpu_threads = o->cpu_threads,
   };
-  if (!resolve_m5_devices(m->w, o, inline_mtp, mo.devices, &mo.n_devices, err))
+  if (!osmos_resolve_devices(o->devices, m5_total_need_est(m->w, o, inline_mtp), mo.devices, &mo.n_devices, err))
     return e_destroy(e), NULL;
   if (!(e->f = m5_forward_create_with(m->w, &mo, err)))
     return e_destroy(e), NULL;
 
-  const uint32_t whole_r = OSMOS_LOGIT_ROWS < step ? OSMOS_LOGIT_ROWS : step;
-  const uint32_t stream_r = geo->n_moe > 0 ? osmos_stream_round_tokens(geo->n_experts, geo->n_used) : whole_r;
-  e->round_tokens = m5_forward_whole(e->f) ? whole_r : (stream_r < step ? stream_r : step);
+  e->round_tokens = osmos_round_tokens_for(m5_forward_whole(e->f) || geo->n_moe <= 0, geo->n_experts, geo->n_used,
+                                           OSMOS_LOGIT_ROWS, step);
   e->seed_window = m5_forward_has_mtp(e->f) ? (uint32_t)geo->native_ctx : 0u;
   return e;
 }

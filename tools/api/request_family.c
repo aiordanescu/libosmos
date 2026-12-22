@@ -37,16 +37,15 @@ bool request_qwen(const Dialect *d, const Json *body, Request *r, char err[OSMOS
 {
   (void)d;
   const Json *eff = request_effort(body);
-  if (eff && eff->type != JSON_NULL && !effort_short_str(eff, sizeof r->level))
-    return osmos_fail(err, "reasoning_effort: low, medium, high, xhigh or none");
-  if (eff && eff->type == JSON_STRING)
+  if (eff && eff->type != JSON_NULL)
   {
+    if (!effort_short_str(eff, sizeof r->level) ||
+        (!json_eq(eff->s, eff->len, "none") && !json_eq(eff->s, eff->len, "low") &&
+         !json_eq(eff->s, eff->len, "medium") && !json_eq(eff->s, eff->len, "high") &&
+         !json_eq(eff->s, eff->len, "xhigh")))
+      return osmos_fail(err, "reasoning_effort: invalid reasoning effort (expected low, medium, high, xhigh or none)");
     if (r->mode == CHAT_THINKING)
       memcpy(r->level, eff->s, eff->len + 1);
-    else if (!json_eq(eff->s, eff->len, "none") && !json_eq(eff->s, eff->len, "low") &&
-             !json_eq(eff->s, eff->len, "medium") && !json_eq(eff->s, eff->len, "high") &&
-             !json_eq(eff->s, eff->len, "xhigh"))
-      return osmos_fail(err, "reasoning_effort: low, medium, high, xhigh or none");
   }
   return finish_family(body, r, err);
 }
@@ -55,31 +54,21 @@ bool request_qwen4(const Dialect *d, const Json *body, Request *r, char err[OSMO
 {
   (void)d;
   const Json *eff = request_effort(body);
-  const Json *et = json_get(json_get(body, "chat_template_kwargs"), "enable_thinking");
-  const Json *tt = json_get(json_get(body, "thinking"), "type");
-  const bool forced_on = (et && et->type == JSON_TRUE) ||
-                         (tt && tt->type == JSON_STRING && json_eq(tt->s, tt->len, "enabled"));
-  if (eff && eff->type != JSON_NULL && !effort_short_str(eff, sizeof r->level))
-    return osmos_fail(err, "reasoning_effort: xhigh, high, medium, low, minimal, off or none");
-  if (eff && eff->type == JSON_STRING)
+  if (eff && eff->type != JSON_NULL)
   {
-    const bool off = json_eq(eff->s, eff->len, "off") || json_eq(eff->s, eff->len, "none");
-    if (off)
+    if (!effort_short_str(eff, sizeof r->level))
+      return osmos_fail(
+          err, "reasoning_effort: invalid reasoning effort (expected xhigh, high, medium, low, minimal, off or none)");
+    if (r->mode == CHAT_THINKING)
     {
-      if (forced_on)
-        return osmos_fail(err, "conflict thinking settings: enable_thinking=true with reasoning_effort=%s", eff->s);
-      r->mode = CHAT_PLAIN, r->level[0] = 0;
-    }
-    else
-    {
-      if (r->mode == CHAT_PLAIN)
-        return osmos_fail(err, "conflict thinking settings: thinking disabled with reasoning_effort=%s", eff->s);
-      const char *word =
-          json_eq(eff->s, eff->len, "medium") ? "high" : json_eq(eff->s, eff->len, "minimal") ? "low" : NULL;
-      if (word)
-        snprintf(r->level, sizeof r->level, "%s", word);
-      else
-        memcpy(r->level, eff->s, eff->len + 1);
+      const char *word = json_eq(eff->s, eff->len, "xhigh")                                    ? "xhigh"
+                         : json_eq(eff->s, eff->len, "high") || json_eq(eff->s, eff->len, "medium") ? "high"
+                         : json_eq(eff->s, eff->len, "low") || json_eq(eff->s, eff->len, "minimal") ? "low"
+                                                                                                    : NULL;
+      if (!word)
+        return osmos_fail(
+            err, "reasoning_effort: invalid reasoning effort (expected xhigh, high, medium, low, minimal, off or none)");
+      snprintf(r->level, sizeof r->level, "%s", word);
     }
   }
   return finish_family(body, r, err);
@@ -99,12 +88,17 @@ bool request_hy4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_
     }
     return osmos_fail(err, "reasoning_effort: %s or none", list);
   }
-  if (eff && eff->type == JSON_STRING)
+  if (eff && eff->type == JSON_STRING && r->mode == CHAT_THINKING)
   {
-    if (json_eq(eff->s, eff->len, "no_think"))
-      r->mode = CHAT_PLAIN;
-    else if (!json_eq(eff->s, eff->len, "none"))
-      memcpy(r->level, eff->s, eff->len + 1);
+    if (d && d->hy4 && d->hy4->efforts[0][0])
+    {
+      bool ok = false;
+      for (int i = 0; i < HCHAT_EFFORTS && d->hy4->efforts[i][0]; i++)
+        ok = ok || json_eq(eff->s, eff->len, d->hy4->efforts[i]);
+      if (!ok)
+        return osmos_fail(err, "reasoning_effort error : %.64s, not one the template names", eff->s);
+    }
+    memcpy(r->level, eff->s, eff->len + 1);
   }
   if (!r->preserve_given && r->preserve_set)
     r->preserve_given = true, r->preserve = r->preserve_default;
@@ -132,8 +126,8 @@ bool request_ink2(const Dialect *d, const Json *body, Request *r, char err[OSMOS
     }
     else if (eff->type == JSON_INT || eff->type == JSON_FLOAT)
     {
-      const double v = eff->type == JSON_INT ? strtod(eff->s, NULL) : eff->f;
-      if (!isfinite(v) || v < 0.0 || v > 0.99)
+      double v = 0;
+      if (!json_num_f64(eff, &v) || v < 0.0 || v > 0.99)
         return osmos_fail(err, "reasoning_effort must be in [0.0, 0.99]");
     }
     else
@@ -169,37 +163,21 @@ bool request_m5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_E
 {
   (void)d;
   const Json *eff = request_effort(body);
-  const Json *et = json_get(json_get(body, "chat_template_kwargs"), "enable_thinking");
-  const Json *tt = json_get(json_get(body, "thinking"), "type");
-  const bool forced_on = (et && et->type == JSON_TRUE) ||
-                         (tt && tt->type == JSON_STRING && json_eq(tt->s, tt->len, "enabled"));
   if (eff && eff->type != JSON_NULL && !effort_short_str(eff, sizeof r->level))
     return osmos_fail(err, "reasoning_effort: none, minimal, low, medium, high, or max");
-  if (eff && eff->type == JSON_STRING)
-  {
-    if (json_eq(eff->s, eff->len, "none"))
-    {
-      if (forced_on)
-        return osmos_fail(err, "conflict thinking settings: enable_thinking=true with reasoning_effort=none");
-      r->mode = CHAT_PLAIN;
-      snprintf(r->level, sizeof r->level, "none");
-    }
-    else
-    {
-      /* the pack's own levels, plus OpenAI's words mapped as Qwen4 does (medium, a client's default -> high) */
-      const char *word = json_eq(eff->s, eff->len, "low") || json_eq(eff->s, eff->len, "minimal") ? "low"
-                         : json_eq(eff->s, eff->len, "high") || json_eq(eff->s, eff->len, "medium") ? "high"
-                         : json_eq(eff->s, eff->len, "max")                                         ? "max"
-                                                                                                    : NULL;
-      if (!word)
-        return osmos_fail(err, "reasoning_effort: none, minimal, low, medium, high, or max");
-      if (r->mode == CHAT_PLAIN)
-        return osmos_fail(err, "conflict thinking settings: thinking disabled with reasoning_effort=%s", eff->s);
-      snprintf(r->level, sizeof r->level, "%s", word);
-    }
-  }
-  else if (r->mode == CHAT_PLAIN)
+  if (r->mode == CHAT_PLAIN)
     snprintf(r->level, sizeof r->level, "none");
+  else if (eff && eff->type == JSON_STRING)
+  {
+    /* the pack's own levels, plus OpenAI's words mapped as Qwen4 does (medium, a client's default -> high) */
+    const char *word = json_eq(eff->s, eff->len, "low") || json_eq(eff->s, eff->len, "minimal") ? "low"
+                       : json_eq(eff->s, eff->len, "high") || json_eq(eff->s, eff->len, "medium") ? "high"
+                       : json_eq(eff->s, eff->len, "max")                                         ? "max"
+                                                                                                  : NULL;
+    if (!word)
+      return osmos_fail(err, "reasoning_effort: none, minimal, low, medium, high, or max");
+    snprintf(r->level, sizeof r->level, "%s", word);
+  }
   return finish_family(body, r, err);
 }
 

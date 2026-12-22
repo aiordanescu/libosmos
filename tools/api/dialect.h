@@ -43,6 +43,7 @@ typedef struct Dialect
   bool has_preserve; /* true when the template supports chat_template_kwargs.preserve_thinking */
   bool has_format;   /* true when the template supports response_format (DeepSeek only; others refuse non-text once) */
   const char *image_pad; /* its image placeholder token's text, or NULL: no images */
+  const char *off_effort; /* dialect-specific off effort alias besides "none" ("off", "no_think", or NULL) */
   const HchatTokens *hy4; /* per-instance Hy4 template tokens (owned by DialectStore; NULL for static dialects) */
 } Dialect;
 

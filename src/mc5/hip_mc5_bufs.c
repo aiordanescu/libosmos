@@ -36,7 +36,7 @@ AttnCoreDesc mc5_attn_desc(const Mc5Forward *f)
                         .term = ATTN_TERM_NONE,
                         .gate = ATTN_GATE_VALUE,
                         .block = ATTN_BLOCK_HEADS,
-                        .unit = 128,
+                        .unit = ATTN_UNIT_HEADS,
                         .apart = false,
                         .max_tokens = f->max_tokens,
                         .max_keys = f->max_ctx,
@@ -68,7 +68,6 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
   const uint64_t sh = ffe * (uint64_t)g->n_shexp, ff_dense = (uint64_t)g->n_ff;
   const bool has_dense = g->n_dense > 0, has_moe = g->n_layers > g->n_dense;
   const uint64_t nk = has_moe ? n * K : 0;
-  const uint64_t ecap = has_moe ? mc5_read_entries(n, g) : 0;
   const uint64_t scap = has_moe ? mc5_read_slots(n, g) : 0;
 
   /* x16 row slab: cover max(n16, df_block16) without inflating small steps, capped at MC5_X16_ROWS_MAX */
@@ -93,15 +92,7 @@ bool mc5_bufs_make(Mc5Forward *f, const Q4xDflashGeometry *df_gw, uint64_t df_sc
 
   /* MoE staging cap (covers both streamed host-routed and whole GPU-tiled) */
   if (has_moe)
-  {
-    f->moe_cap = (3 * nk + 2 * scap + 5 * ecap + 3 * E) * 4 + 3 * ecap * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
-    Q4xExpertBounds bd;
-    q4x_expert_bounds((uint32_t)nk, (uint32_t)E, &bd);
-    const uint64_t whole_cap =
-        (5 * (uint64_t)bd.entries + 2 * (uint64_t)bd.slots + 3 * E) * 4 + 3 * (uint64_t)bd.entries * sizeof(void *) +
-        16 * MOE_STAGE_ALIGN;
-    f->moe_dev_cap = max_u64(f->moe_cap, whole_cap);
-  }
+    moe_stage_caps(n, (uint32_t)K, (uint32_t)E, &f->moe_cap, &f->moe_dev_cap);
 
   /* 1. Persistent step buffers (live across sublayers or read after step) */
   const GpuWant persist[] = {
@@ -264,13 +255,6 @@ bool mc5_stream_bufs_make(Mc5Forward *f, char *err)
   const Mc5Geometry *g = &f->w->geo;
   if (f->whole || g->n_dense >= g->n_layers)
     return true;
-  const uint64_t n = f->max_tokens, K = (uint64_t)g->n_used, nk = n * K, E = (uint64_t)g->n_experts;
-  const uint64_t ecap = mc5_read_entries(n, g), scap = mc5_read_slots(n, g);
-  const bool ok = (f->h_sidx = malloc(nk * 4)) && (f->h_by = malloc(nk * 4)) && (f->h_rcnt = malloc(ecap * 4)) &&
-                  (f->rkey = malloc(ecap * 8)) && (f->h_rgidx = malloc(scap * 4)) && (f->h_rhidx = malloc(scap * 4)) &&
-                  (f->moe_build = malloc(f->moe_cap)) && (f->h_estart = malloc((E + 1) * 4)) &&
-                  (f->h_run = malloc(E * 16)) && (f->h_ent = malloc(ecap * sizeof *f->h_ent)) &&
-                  mc5_pinned(&f->bufs, &f->moe_pin, f->moe_cap) && mc5_pinned(&f->bufs, &f->pin_idx, nk * 4) &&
-                  mc5_pinned(&f->bufs, &f->pin_w, nk * F);
-  return ok || gpu_fail_alloc(f->ledger, err, "out of memory (streamed MoE staging)");
+  return moe_stage_host_alloc(&f->moe_sc, &f->bufs, f->ledger, f->max_tokens, (uint32_t)g->n_used,
+                              (uint32_t)g->n_experts, f->moe_cap, err);
 }

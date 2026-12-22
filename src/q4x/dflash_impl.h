@@ -92,6 +92,50 @@ static inline bool df_meta_in(GgufMeta *m, const char *key, int lo, int hi, cons
   return true;
 }
 
+static inline bool df_validate_target(const Q4xDflashTarget *t, const char *fn, int *valid_out, char err[OSMOS_ERR])
+{
+  if (t->n_embd < 1 || t->n_layers < 1 || t->n_vocab < 1)
+    return osmos_fail(err, "%s: invalid target geometry", fn);
+  const int valid = t->valid_vocab ? t->valid_vocab : t->n_vocab;
+  if (valid < 1 || valid > t->n_vocab)
+    return osmos_fail(err, "%s: target valid_vocab past n_vocab", fn);
+  *valid_out = valid;
+  return true;
+}
+
+static inline bool df_check_heads(GgufMeta *m, const Q4xDflashGeometry *g, const char *k_heads, const char *k_kv)
+{
+  if (g->n_heads % g->n_kv_heads)
+    return meta_fail(m, k_kv, "the heads not a multiple of it");
+  if ((uint64_t)g->n_heads * (uint64_t)g->head_dim > INT_MAX)
+    return meta_fail(m, k_heads, "heads * head_dim out of range");
+  return true;
+}
+
+static inline bool df_check_conv_sel_win(GgufMeta *m, const Q4xDflashGeometry *g, int embd, const char *k_conv,
+                                         const char *k_rank, const char *k_win)
+{
+  if (embd % g->conv_group)
+    return meta_fail(m, k_conv, "does not divide the width");
+  if (g->sel_rank % QTYPE_Q8_0_VALUES) /* (q4x_df_select's: its codebooks' rows Q8_0, 32 a block) */
+    return meta_fail(m, k_rank, "not a multiple of 32 (its codebooks' Q8_0 blocks)");
+  if (g->window < g->block) /* (q4x_df_attn's: a block's queries within its window) */
+    return meta_fail(m, k_win, "below the block size");
+  return true;
+}
+
+static inline bool df_check_hc_mixed(GgufMeta *m, const Q4xDflashGeometry *g, const Q4xDflashTarget *t, int last_tap,
+                                     const char *k_feat)
+{
+  if (g->feature != Q4X_DF_FEATURE_HC_MIXED)
+    return true;
+  if (!t->hc_mixed)
+    return meta_fail(m, k_feat, "hc_mixed, but this target captures no mixed taps (q4x's alone)");
+  if (last_tap + 1 >= t->n_layers) /* (read in layer taps[i] + 1) */
+    return meta_fail(m, k_feat, "hc_mixed with a tap at the last layer: no layer after it to mix");
+  return true;
+}
+
 static inline bool df_claim_all(const Gguf *g, Q4xDflash *d, const DfRole *top, size_t n_top, const DfRole *lay,
                                 size_t n_lay, char err[OSMOS_ERR])
 {

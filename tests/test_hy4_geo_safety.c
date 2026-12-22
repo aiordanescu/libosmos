@@ -178,6 +178,7 @@ typedef struct
   int n_shexp;
   int engram_dim;
   int engram_ngram;
+  int engram_heads;
   float rope_base;
   float rope_base_swa;
   int64_t eg_off[4];
@@ -212,6 +213,7 @@ static Hy4Cfg valid_cfg(void)
   c.n_shexp = 1;
   c.engram_dim = 32;
   c.engram_ngram = 3;
+  c.engram_heads = 2;
   c.rope_base = 1e7f;
   c.rope_base_swa = 1e4f;
   for (int i = 0; i < 4; i++)
@@ -283,7 +285,7 @@ static Gguf *build_hy4(const Hy4Cfg *c, const char *fname, bool include_tensors)
   uint32_t eg_layers[1] = {1};
   kv_u32_arr(&kv, &nkv, ARCH "ple.layers", eg_layers, 1);
   kv_u32(&kv, &nkv, ARCH "ple.ngram_size", (uint32_t)c->engram_ngram);
-  kv_u32(&kv, &nkv, ARCH "ple.heads_per_ngram", (uint32_t)eg_heads);
+  kv_u32(&kv, &nkv, ARCH "ple.heads_per_ngram", (uint32_t)c->engram_heads);
   kv_u32(&kv, &nkv, ARCH "embedding_length_per_layer_input", (uint32_t)c->engram_dim);
   kv_u32(&kv, &nkv, ARCH "engram.pad_token_id", 0);
 
@@ -496,6 +498,7 @@ int main(void)
     c = valid_cfg(); c.n_experts = 32; c.n_used = 17; expect_geo_refused(&c, "n_used > 16");
     c = valid_cfg(); c.ff_exp = 1 << 20; c.n_shexp = 1 << 12; expect_geo_refused(&c, "ff_exp*n_shexp overflow");
     c = valid_cfg(); c.engram_dim = 129; expect_geo_refused(&c, "engram_dim > 128");
+    c = valid_cfg(); c.engram_heads = 33; expect_geo_refused(&c, "engram_cols > 64");
     c = valid_cfg(); c.engram_ngram = 4; expect_geo_refused(&c, "engram_ngram > 3");
     c = valid_cfg(); c.rope_base = 1e-44f; expect_geo_refused(&c, "rope_base underflow");
     c = valid_cfg(); c.rope_base_swa = 1e-44f; expect_geo_refused(&c, "rope_base_swa underflow");

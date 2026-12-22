@@ -191,8 +191,9 @@ bool drafter_draft_all(Drafter *d, Seq *const *s, const int32_t *y, uint32_t lan
         continue;
       if (use_depth)
       {
-        /* exact upper bound at max clamped margin (12): skips head/markov only when impossible to accept */
-        const float p_max = draft_margin_prob(d->cval_h[i], 12.0f, DRAFT_DS4_WC, DRAFT_DS4_WM, DRAFT_DS4_BIAS);
+        /* exact upper bound at max clamped margin: skips head/markov only when impossible to accept */
+        const float p_max =
+            draft_margin_prob(d->cval_h[i], DRAFT_MARGIN_CLAMP, DRAFT_DS4_WC, DRAFT_DS4_WM, DRAFT_DS4_BIAS);
         float c_probe = cum[i];
         DraftRound r_probe = rd[i];
         if (!draft_accept(p_max, conf_min, cum_min, &c_probe) || !draft_depth_keep(&depth, p_max, &r_probe))

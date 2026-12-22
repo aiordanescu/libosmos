@@ -86,7 +86,9 @@ LANE_FN float lane_swiglu(float g, float u, float lim, float scale)
 /* Mistral 5 clamped squared-ReLU: (clamp_scale * tanh(x / clamp_scale))^2 for x > 0, else 0 (0-ULP CPU/GPU/HIP) */
 LANE_FN float lane_clamped_relu2(float x, float clamp_scale, float inv_clamp)
 {
-  if (!(x > 0.0f))
+  if (isnan(x))
+    return x;
+  if (x <= 0.0f)
     return 0.0f;
   const float z = x * inv_clamp;
   float th;

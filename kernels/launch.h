@@ -3,6 +3,9 @@
 #pragma once
 #include <hip/hip_runtime.h>
 
+#include <cmath>
+#include <cstdint>
+
 namespace launches {
 
 constexpr int kThreads = 256;
@@ -13,6 +16,9 @@ constexpr uint32_t kMaxGridY = 65535u;
 inline bool grid_ok(uint64_t n) { return n > 0 && (n - 1) / kThreads < 0xffffffffull; }
 inline unsigned grid(uint64_t n) { return n ? (unsigned) ((n - 1) / kThreads + 1) : 0u; }
 inline uint32_t grid_y(uint32_t n) { return n < kMaxGridY ? n : kMaxGridY; }
+inline bool eps_ok(float eps) { return std::isfinite(eps) && eps >= 0.0f; }
+inline bool pos_finite(float x) { return std::isfinite(x) && x > 0.0f; }
+inline bool a16(const void* p) { return ((uintptr_t) p & 15u) == 0u; }
 inline hipStream_t st(void* s) { return (hipStream_t) s; }
 inline bool ok() { return hipGetLastError() == hipSuccess; }
 

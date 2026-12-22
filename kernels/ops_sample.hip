@@ -20,19 +20,17 @@ using launches::st;
 // a NaN offers (+inf, -1), which block_argmax's rule - the greater, the lower index among equals - carries to the top
 constexpr int kArgSplit = 64, kArgThreads = 256;
 constexpr int kArgNone = INT32_MAX;  // a thread, or a slice, with no value: after every index among equals
-template <bool ADD>
-__global__ __launch_bounds__(kArgThreads) void argmax_part_kernel(const float* x, uint32_t stride, const float* a,
-                                                                  uint32_t a_stride, uint32_t n, float* pv, int* pi) {
+__global__ __launch_bounds__(kArgThreads) void argmax_part_kernel(const float* x, uint32_t stride, uint32_t n,
+                                                                  float* pv, int* pi) {
   __shared__ float lds[kArgThreads];
   __shared__ int ldi[kArgThreads];
   const float* row = x + (uint64_t) blockIdx.x * stride;
-  const float* add_row = ADD ? a + (uint64_t) blockIdx.x * a_stride : nullptr;
   const uint32_t per = (n + kArgSplit - 1) / kArgSplit, lo = blockIdx.y * per, hi = lo + per < n ? lo + per : n;
   float bv = -INFINITY;
   int bi = kArgNone;
   bool nan = false;
   for (uint32_t i = lo + threadIdx.x; i < hi; i += kArgThreads) {
-    const float c = ADD ? (row[i] + add_row[i]) : row[i];
+    const float c = row[i];
     if (c != c) nan = true;
     else if (bi == kArgNone || c > bv) bv = c, bi = (int) i;  // (i ascends a thread: equals keep the lower)
   }
@@ -156,6 +154,14 @@ constexpr int kSampBlockThreads = 256;
 constexpr int kSampBatchMax = 32;
 constexpr int kSampLdsMax = 4096;  // 16 KB LDS for coalesced expf (covers vocab <= 262,144)
 
+constexpr uint32_t kHistBins = 2048u;        // 11-bit top-k radix histogram (passes 1 & 2)
+constexpr uint32_t kMassHistBins = 1024u;    // 10-bit top-k pass-3 and top-p mass histogram
+constexpr uint32_t kPass1Shift = 21u;        // bits [31:21] (11 bits)
+constexpr uint32_t kPass2Shift = 10u;        // bits [20:10] (11 bits)
+constexpr uint32_t kPass1Mask = 0xFFE00000u; // top 11 bits matched before pass 2
+constexpr uint32_t kPass2Mask = 0xFFFFFC00u; // top 22 bits matched before pass 3
+constexpr uint32_t kToppPass1Shift = 20u;    // bits [29:20] (10 bits)
+
 struct alignas(16) SampState {
   float m;
   int bad;
@@ -169,8 +175,8 @@ struct alignas(16) SampState {
   int block_bad[kSampBlocks];
   float slice_sum[kSampThreads];
   union {
-    uint32_t hist[2048];
-    unsigned long long mass_hist[1024];
+    uint32_t hist[kHistBins];
+    unsigned long long mass_hist[kMassHistBins];
   };
 };
 
@@ -359,16 +365,16 @@ __global__ __launch_bounds__(kSampBlocks) void samp_max_merge_kernel(uint32_t n,
     st[r].need_mass = 0;
   }
   if (top_k && top_k < n) {
-    for (uint32_t i = t; i < 2048; i += kSampBlocks) st[r].hist[i] = 0;
+    for (uint32_t i = t; i < kHistBins; i += kSampBlocks) st[r].hist[i] = 0;
   } else if (top_p < 1.0f) {
-    for (uint32_t i = t; i < 1024; i += kSampBlocks) st[r].mass_hist[i] = 0;
+    for (uint32_t i = t; i < kMassHistBins; i += kSampBlocks) st[r].mass_hist[i] = 0;
   }
 }
 
 __global__ __launch_bounds__(kSampBlockThreads) void samp_topk_hist_kernel(const float* x, uint32_t n, uint32_t stride,
                                                                            uint32_t shift, uint32_t bins,
                                                                            uint32_t pref_mask, SampState* st) {
-  __shared__ uint32_t lh[2048];
+  __shared__ uint32_t lh[kHistBins];
   const uint32_t b = blockIdx.x, r = blockIdx.y;
   if (st[r].bad) return;
   for (uint32_t i = threadIdx.x; i < bins; i += kSampBlockThreads) lh[i] = 0;
@@ -431,9 +437,9 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_topk_pick_kernel(uint3
   }
   __syncthreads();
   if (shift > 0) {
-    for (uint32_t i = t; i < 2048; i += kSampBlockThreads) st[r].hist[i] = 0;
+    for (uint32_t i = t; i < kHistBins; i += kSampBlockThreads) st[r].hist[i] = 0;
   } else if (top_p < 1.0f) {
-    for (uint32_t i = t; i < 1024; i += kSampBlockThreads) st[r].mass_hist[i] = 0;
+    for (uint32_t i = t; i < kMassHistBins; i += kSampBlockThreads) st[r].mass_hist[i] = 0;
   }
 }
 
@@ -441,10 +447,10 @@ __global__ __launch_bounds__(kSampBlockThreads) void samp_topp_hist_kernel(const
                                                                            float temp, uint32_t shift,
                                                                            uint32_t pref_mask, double mass_scale,
                                                                            SampState* st) {
-  __shared__ unsigned long long lh[1024];
+  __shared__ unsigned long long lh[kMassHistBins];
   const uint32_t b = blockIdx.x, r = blockIdx.y;
   if (st[r].bad) return;
-  for (uint32_t i = threadIdx.x; i < 1024; i += kSampBlockThreads) lh[i] = 0;
+  for (uint32_t i = threadIdx.x; i < kMassHistBins; i += kSampBlockThreads) lh[i] = 0;
   __syncthreads();
   const uint32_t per = (n + kSampThreads - 1) / kSampThreads;
   const uint64_t blo64 = (uint64_t) b * kSampSlices * per;
@@ -617,19 +623,7 @@ extern "C" bool ops_argmax(const float* x, uint32_t n, uint32_t rows, uint32_t s
   if (!x || !out || !scratch || !n || n >= (uint32_t) kArgNone || !rows || stride < n) return false;
   float* pv = (float*) scratch;
   int* pi = (int*) (pv + (uint64_t) rows * kArgSplit);
-  argmax_part_kernel<false><<<dim3(rows, kArgSplit), kArgThreads, 0, st(stream)>>>(x, stride, nullptr, 0, n, pv, pi);
-  if (!ok()) return false;
-  argmax_merge_kernel<<<rows, kArgSplit, 0, st(stream)>>>(pv, pi, out);
-  return ok();
-}
-
-extern "C" bool ops_argmax_add(const float* x, uint32_t x_stride, const float* a, uint32_t a_stride, uint32_t n,
-                               uint32_t rows, int32_t* out, void* scratch, void* stream) {
-  if (!x || !a || !out || !scratch || !n || n >= (uint32_t) kArgNone || !rows || x_stride < n || a_stride < n)
-    return false;
-  float* pv = (float*) scratch;
-  int* pi = (int*) (pv + (uint64_t) rows * kArgSplit);
-  argmax_part_kernel<true><<<dim3(rows, kArgSplit), kArgThreads, 0, st(stream)>>>(x, x_stride, a, a_stride, n, pv, pi);
+  argmax_part_kernel<<<dim3(rows, kArgSplit), kArgThreads, 0, st(stream)>>>(x, stride, n, pv, pi);
   if (!ok()) return false;
   argmax_merge_kernel<<<rows, kArgSplit, 0, st(stream)>>>(pv, pi, out);
   return ok();
@@ -704,30 +698,30 @@ extern "C" bool ops_sample_batch(const float* x, uint32_t n, uint32_t rows, uint
     samp_max_merge_kernel<<<nr, kSampBlocks, 0, s>>>(n, top_k, top_p, min_p, sst);
     if (!ok()) return false;
     if (top_k && top_k < n) {
-      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 21u, 2048u, 0u, sst);
+      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, kPass1Shift, kHistBins, 0u, sst);
       if (!ok()) return false;
-      samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(21u, 2048u, temperature, top_p, sst);
+      samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(kPass1Shift, kHistBins, temperature, top_p, sst);
       if (!ok()) return false;
-      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 10u, 2048u, 0xFFE00000u, sst);
+      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, kPass2Shift, kHistBins, kPass1Mask, sst);
       if (!ok()) return false;
-      samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(10u, 2048u, temperature, top_p, sst);
+      samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(kPass2Shift, kHistBins, temperature, top_p, sst);
       if (!ok()) return false;
-      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 0u, 1024u, 0xFFFFFC00u, sst);
+      samp_topk_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, 0u, kMassHistBins, kPass2Mask, sst);
       if (!ok()) return false;
-      samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(0u, 1024u, temperature, top_p, sst);
+      samp_topk_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(0u, kMassHistBins, temperature, top_p, sst);
       if (!ok()) return false;
     }
     if (top_p < 1.0f) {
-      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 20u, 0u, mass_scale, sst);
+      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, kToppPass1Shift, 0u, mass_scale, sst);
       if (!ok()) return false;
-      samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(20u, top_p, sst);
+      samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(kToppPass1Shift, top_p, sst);
       if (!ok()) return false;
-      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 10u, ~0u << 20, mass_scale,
+      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, kPass2Shift, ~0u << kToppPass1Shift, mass_scale,
                                                                  sst);
       if (!ok()) return false;
-      samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(10u, top_p, sst);
+      samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(kPass2Shift, top_p, sst);
       if (!ok()) return false;
-      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 0u, ~0u << 10, mass_scale,
+      samp_topp_hist_kernel<<<grid_b, kSampBlockThreads, 0, s>>>(xr, n, stride, temperature, 0u, ~0u << kPass2Shift, mass_scale,
                                                                  sst);
       if (!ok()) return false;
       samp_topp_pick_kernel<<<nr, kSampBlockThreads, 0, s>>>(0u, top_p, sst);

@@ -174,7 +174,7 @@ void ink2_forward_destroy(Ink2Forward *f)
   gpu_bufs_free(&f->bufs);
   kv_pool_destroy(f->kv_pool);
   free(f->picks), free(f->picks_all), free(f->slot), free(f->m_at), free(f->m_by);
-  free(f->m_key), free(f->m_build), free(f->m_ent), free(f->m_run), free(f->m_ex), free(f->m_cold);
+  free(f->m_build), free(f->m_ent), free(f->m_run), free(f->m_ex), free(f->m_cold);
   free(f->m_gidx), free(f->m_hidx);
   free(f);
 }

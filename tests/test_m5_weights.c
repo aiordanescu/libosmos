@@ -8,6 +8,7 @@
 #include "gguf_writer.h"
 #undef model
 #include "osmos/err.h"
+#include "osmos/gpu/ops.h"
 #include "osmos/m5/weights.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/qtype.h"
@@ -232,6 +233,22 @@ static void check_synthetic_and_overlay(void)
   ov = gguf_create(p_ex, err);
   assert(ov && !m5_weights_create_with(g, ov, err) && strstr(err, "routed expert"));
   gguf_destroy(ov);
+
+  /* Kernel expert_count / expert_used_count caps enforced at geometry load */
+  {
+    GgufKv *ke = (GgufKv *)gguf_kv(g, "mistral5.expert_count");
+    GgufKv *ku = (GgufKv *)gguf_kv(g, "mistral5.expert_used_count");
+    assert(ke && ku);
+    const uint64_t oe = ke->v.u, ou = ku->v.u;
+    ke->v.u = OPS_MAX_EXPERTS + 1;
+    osmos_clear(err);
+    assert(!m5_weights_create(g, err) && strstr(err, "expert_count"));
+    ke->v.u = OPS_MAX_EXPERTS;
+    ku->v.u = OPS_MAX_TOPK + 1;
+    osmos_clear(err);
+    assert(!m5_weights_create(g, err) && strstr(err, "expert_used_count"));
+    ke->v.u = oe, ku->v.u = ou;
+  }
 
   gguf_destroy(g);
 

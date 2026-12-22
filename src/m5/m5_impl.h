@@ -2,13 +2,18 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "osmos/cpu/lane.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/m5_ops.h"
+#include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/quant.h"
+#include "osmos/gpu/step_common.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/m5/forward.h"
 #include "osmos/mem/experts.h"
@@ -26,7 +31,6 @@ static inline bool m5_mm_known(uint32_t type) { return type == QTYPE_BF16 || mm_
 
 #define M5_F sizeof(float)
 #define M5_RING_SLOTS (M5_MAX_BACK + 1u) /* 9 ring slots for GDP rollback */
-#define M5_EXPERT_READERS 12
 #define M5_MV_TOKENS 8u /* <= 8 tokens uses decode path; > 8 uses WMMA prefill */
 #define M5_CPU_MAX_ROWS 256u /* max decode (token * topk) rows for CPU-offload lane */
 
@@ -172,14 +176,9 @@ struct M5Forward
   void *mtp_top_scr;
 
   /* Streamed-MoE host/pinned buffers (allocated ONLY when !f->whole) */
-  int32_t *h_rgidx, *h_rhidx, *h_rcnt, *h_sidx;
-  uint64_t *rkey;
-  uint32_t *h_estart, *h_by, *h_run;
-  MoeEntry *h_ent;
-  uint8_t *moe_build, *moe_pin;
+  MoeHostScratch moe_sc;
   uint64_t moe_cap;
-  int32_t *pin_idx, *pin_gidx;
-  float *pin_w;
+  int32_t *pin_gidx;
 
   /* Routed experts behind membrane (trunk n_moe slots + optional MTP slot n_moe) */
   Experts ex;
@@ -208,18 +207,11 @@ struct M5Forward
 #define M5_GRAPH_CAP 16
   struct M5GraphEntry
   {
-    uint32_t n_seqs, n, kept, ix_bucket;
-    bool with_head;
+    uint32_t k0, k1, k2, ix_bucket;
+    bool flag;
     void *exec; /* hipGraphExec_t */
-  } graphs[M5_GRAPH_CAP];
-  uint32_t n_graphs;
-  struct M5MtpGraphEntry
-  {
-    uint32_t na, ix_bucket;
-    bool swapped;
-    void *exec;
-  } mtp_graphs[M5_GRAPH_CAP];
-  uint32_t n_mtp_graphs;
+  } graphs[M5_GRAPH_CAP], mtp_graphs[M5_GRAPH_CAP];
+  uint32_t n_graphs, n_mtp_graphs;
   /* a capture or instantiate refused once: this stage runs eagerly from then on (the same kernels, the same bits) */
   bool graphs_off;
 
@@ -288,25 +280,118 @@ typedef struct M5Run
   uint32_t off, len;
 } M5Run;
 
+static inline bool m5_d2d(void *dst, const void *src, uint64_t bytes, void *st)
+{
+  return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, (hipStream_t)st) == hipSuccess;
+}
+
+static inline void m5_gdp_slab_bytes(const M5Forward *f, uint64_t *conv_each, uint64_t *ssm_each)
+{
+  const M5Geometry *g = &f->w->geo;
+  if (conv_each)
+    *conv_each =
+        gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)f->d_conv * (uint64_t)(g->gdp_conv - 1) * M5_F);
+  if (ssm_each)
+    *ssm_each = gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)g->gdp_v_heads * (uint64_t)g->gdp_v_dim *
+                                (uint64_t)g->gdp_qk_dim * M5_F);
+}
+
+static inline uint64_t m5_w4_tensor_bytes(const GgufTensor *t, bool use_w4)
+{
+  if (!t)
+    return 0;
+  if (use_w4 && t->n_dims >= 2 && w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+  {
+    const uint64_t slices = t->n_dims >= 3 ? (uint64_t)t->dims[2] : 1u;
+    return slices * w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+  }
+  return t->bytes;
+}
+
+static inline void m5_clamp_kv_synced(M5Seq *s)
+{
+  if (!s || !s->f)
+    return;
+  for (uint32_t d = 1; d < s->f->n_stages; d++)
+    if (s->stage_seq[d] && s->stage_seq[d]->kv_synced > s->kv.n_pages)
+      s->stage_seq[d]->kv_synced = s->kv.n_pages;
+}
+
 static inline bool m5_is_w4a4(const M5Forward *f, const GgufTensor *t)
 {
   if (!f || !t || !f->int4)
     return false;
+  return gpu_tensor_flagged(f->w->overlay, f->w4_ov, t) || gpu_tensor_flagged(f->w->model, f->w4_m, t);
+}
+
+static inline bool m5_in_joint(const M5Forward *f, const GgufTensor *t)
+{
+  if (!f || !t)
+    return false;
   const Gguf *o = f->w->overlay;
-  if (f->w4_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
-    return f->w4_ov[t - o->tensors] != 0;
+  if (f->in_joint_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
+    return f->in_joint_ov[t - o->tensors];
   const Gguf *m = f->w->model;
-  if (f->w4_m && m && t >= m->tensors && t < m->tensors + m->n_tensors)
-    return f->w4_m[t - m->tensors] != 0;
+  if (f->in_joint && m && t >= m->tensors && t < m->tensors + m->n_tensors)
+    return f->in_joint[t - m->tensors];
   return false;
 }
+
 /* Q5_K dense matrices whose rows are whole MM_TILEs (and cols whole Q5_K blocks) are repacked at upload to Q5_KR
-   for coalesced tiled decode/prefill; token_embd.weight stays row-major (ops_embed) */
+   for coalesced tiled decode/prefill; token_embd.weight and joint-concatenated tensors stay row-major */
 static inline bool m5_repacks_q5k(const M5Forward *f, const GgufTensor *t)
 {
-  return t && t != f->w->embed && !m5_is_w4a4(f, t) && t->type == QUANT_Q5_K && t->n_dims == 2 &&
+  return t && t != f->w->embed && !m5_is_w4a4(f, t) && !m5_in_joint(f, t) && t->type == QUANT_Q5_K && t->n_dims == 2 &&
          t->dims[1] % MM_TILE == 0 && t->dims[0] % QUANT_Q5_K_VALUES == 0;
 }
+
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+/* Lookup, capture-and-cache (FIFO eviction at M5_GRAPH_CAP), or launch a CUDA Graph on st.
+   On capture refusal, sets *graphs_off = true, clears hipGetLastError, sets *graphed = false, and returns true so
+   the caller falls back cleanly to eager execution on the same step. */
+static inline bool m5_graph_exec(struct M5GraphEntry *cache, uint32_t *n_cache, bool *graphs_off, void *st,
+                                 struct M5GraphEntry key, bool (*capture)(void *ctx), void *ctx, bool *graphed)
+{
+  *graphed = false;
+  for (uint32_t i = 0; i < *n_cache; i++)
+    if (cache[i].k0 == key.k0 && cache[i].k1 == key.k1 && cache[i].k2 == key.k2 &&
+        cache[i].ix_bucket == key.ix_bucket && cache[i].flag == key.flag)
+    {
+      *graphed = true;
+      return hipGraphLaunch((hipGraphExec_t)cache[i].exec, (hipStream_t)st) == hipSuccess;
+    }
+  bool ok = false;
+  if (hipStreamBeginCapture((hipStream_t)st, hipStreamCaptureModeThreadLocal) == hipSuccess)
+  {
+    ok = capture(ctx);
+    hipGraph_t gr = NULL;
+    const hipError_t eend = hipStreamEndCapture((hipStream_t)st, &gr);
+    hipGraphExec_t ge = NULL;
+    if (ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
+    {
+      if (*n_cache == M5_GRAPH_CAP)
+      {
+        (void)hipGraphExecDestroy((hipGraphExec_t)cache[0].exec);
+        memmove(&cache[0], &cache[1], (M5_GRAPH_CAP - 1u) * sizeof cache[0]);
+        (*n_cache)--;
+      }
+      key.exec = (void *)ge;
+      cache[(*n_cache)++] = key;
+      *graphed = true;
+      ok = hipGraphLaunch(ge, (hipStream_t)st) == hipSuccess;
+    }
+    if (gr)
+      (void)hipGraphDestroy(gr);
+  }
+  if (!*graphed)
+  {
+    *graphs_off = true;
+    (void)hipGetLastError();
+    return true;
+  }
+  return ok;
+}
+#endif
 static inline uint32_t m5_type(const M5Forward *f, const GgufTensor *t)
 {
   return m5_is_w4a4(f, t) ? M5_TYPE_W4A4 : m5_repacks_q5k(f, t) ? QUANT_Q5_KR : t->type;

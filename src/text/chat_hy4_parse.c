@@ -13,13 +13,11 @@
    the think block's end, the content before the calls, each call's arguments typed by its tool's schema. the
    template writes no whitespace between its tags: none read */
 
-#define MAX_ARGS 64 /* a call's arguments read at most - more refused, not cut */
-
 /* one call from rest: its JSON into calls */
 static bool call(Span *rest, const Json *tools, const HchatTokens *t, const char *const *refused, JsonBuf *calls,
                  const char *shape, const char *text, char *err)
 {
-  Span fn, keys[MAX_ARGS];
+  Span fn;
   if (!cspan_take(rest, t->call))
     return osmos_fail(err, "a tool call not opened");
   const char *k = memmem(rest->p, rest->n, t->key, strlen(t->key));
@@ -32,24 +30,25 @@ static bool call(Span *rest, const Json *tools, const HchatTokens *t, const char
   if (!rfn.n || memchr(rfn.p, '<', rfn.n) || memchr(rfn.p, '\0', rfn.n) || !cspan_clean(fn, refused))
     return osmos_fail(err, "a tool call's name empty, or holding '<', NUL or a special token");
   JsonBuf args = {0};
-  size_t n = 0;
+  ChatParams seen;
+  chat_params_init(&seen, false);
   json_puts(&args, "{");
   while (cspan_take(rest, t->key))
   {
     Span key, raw;
     bool ok = cspan_upto(rest, t->key_end, &key) && cspan_take(rest, t->value) && cspan_upto(rest, t->value_end, &raw) &&
-              n < MAX_ARGS && cspan_clean(key, refused) && cspan_clean(raw, refused);
+              cspan_clean(key, refused) && cspan_clean(raw, refused);
     const Span rkey = ok ? cspan_on(key, shape, text) : (Span){"", 0};
     const Span rraw = ok ? cspan_on(raw, shape, text) : (Span){"", 0};
     ok = ok && !memchr(rkey.p, '<', rkey.n) && !memchr(rkey.p, '\0', rkey.n);
-    for (size_t i = 0; ok && i < n; i++)
-      ok = !(keys[i].n == rkey.n && !memcmp(keys[i].p, rkey.p, rkey.n));
-    if (!ok)
-      return free(args.p), osmos_fail(err, "a tool call's argument malformed, repeated or past the most read");
-    json_puts(&args, n ? ", " : ""), json_dump_string(&args, rkey.p, rkey.n), json_puts(&args, ": ");
+    const int dup = ok ? chat_params_add(&seen, rkey.p, rkey.n) : 0;
+    if (!ok || dup <= 0)
+      return chat_params_free(&seen), free(args.p),
+             osmos_fail(err, "%s", dup < 0 ? "out of memory" : "a tool call's argument malformed or repeated");
+    json_puts(&args, seen.n > 1 ? ", " : ""), json_dump_string(&args, rkey.p, rkey.n), json_puts(&args, ": ");
     chat_arg_value(&args, rraw.p, rraw.n, chat_arg_schema(tools, rfn.p, rfn.n, rkey.p, rkey.n));
-    keys[n++] = rkey;
   }
+  chat_params_free(&seen);
   json_puts(&args, "}");
   if (!cspan_take(rest, t->call_end))
     return free(args.p), osmos_fail(err, "a tool call not closed after its arguments");

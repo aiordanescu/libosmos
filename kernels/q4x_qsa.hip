@@ -782,7 +782,8 @@ static bool ix_pick_one(const Q4xIxPickRun& r, uint32_t heads, uint32_t ratio, u
       if (!ok()) return false;
     }
     const uint64_t score_floats = (uint64_t) n * nv;
-    if (sel::chunked(n, nv, blocks) && scratch_floats >= score_floats + sel::chunk_words(n, blocks)) {
+    if (n <= launches::kMaxGridY && sel::chunked(n, nv, blocks) &&
+        scratch_floats >= score_floats + sel::chunk_words(n, blocks)) {
       uint32_t* ck = (uint32_t*) (scratch + score_floats);
       uint32_t* ci = ck + (uint64_t) n * sel::kChunks * blocks;
       uint32_t* cc = ci + (uint64_t) n * sel::kChunks * blocks;
@@ -811,7 +812,7 @@ static bool ix_pick_one(const Q4xIxPickRun& r, uint32_t heads, uint32_t ratio, u
 
 extern "C" bool q4x_ix_q_runs(const Q4xIxQRun* runs, uint32_t n_runs, uint32_t heads, const Q4xRope* rope,
                               const float* norm, float eps, void* stream) {
-  if (!runs || !n_runs || !heads || !norm) return false;
+  if (!runs || !n_runs || !heads || !norm || !launches::eps_ok(eps)) return false;
   bool any_mpos = false;
   for (uint32_t i = 0; i < n_runs; i++) {
     if (!runs[i].x || !runs[i].q || !runs[i].n_tok || runs[i].pos0 < 0 ||
@@ -839,7 +840,7 @@ extern "C" bool q4x_ix_q(const float* x, uint32_t n_tok, uint32_t heads, const Q
 
 extern "C" bool q4x_ix_pool_runs(const Q4xIxPoolRun* runs, uint32_t n_runs, uint32_t ratio, uint32_t ring_rows,
                                  const Q4xRope* rope, const float* norm, float eps, void* stream) {
-  if (!runs || !n_runs || ratio < 2 || ring_rows < ratio - 1 || !norm) return false;
+  if (!runs || !n_runs || ratio < 2 || ring_rows < ratio - 1 || !norm || !launches::eps_ok(eps)) return false;
   bool any_mpos = false;
   for (uint32_t i = 0; i < n_runs; i++) {
     if (!runs[i].raw || !runs[i].ring || !runs[i].pooled || !runs[i].n_tok || runs[i].pos0 < 0 ||

@@ -12,20 +12,11 @@
 #include "osmos/lfm3/forward.h"
 
 #define ARCH "lfm3"
-#define DIM_MAX (1 << 24)
 
 _Static_assert(LFM3_MAX_LAYERS <= GGUF_META_LIST_MAX, "the readers' buffers");
 _Static_assert(LFM3_CONV_TAPS_MAX == Q4X_CONV_TAPS_MAX, "conv taps max aligned");
 
 static bool gqa_apart_ok(int g) { return g == 1 || g == 2 || g == 4 || g == 6 || g == 8; }
-
-static bool rope_base_ok(float base)
-{
-  if (!isfinite(base) || !(base > 1.0f))
-    return false;
-  const float step = powf(base, -2.0f / (float)LFM3_HEAD_DIM);
-  return isfinite(step) && step > 0.0f;
-}
 
 bool lfm3_geometry(const Gguf *model, Lfm3Geometry *g, char err[OSMOS_ERR])
 {
@@ -45,7 +36,7 @@ bool lfm3_geometry(const Gguf *model, Lfm3Geometry *g, char err[OSMOS_ERR])
   bool ok =
       meta_uint_in(&m, ARCH ".embedding_length", 1, OPS_RMS_ADD_MAX_DIM, &g->n_embd) &&
       (g->n_embd % 32 == 0 || meta_fail(&m, ARCH ".embedding_length", "not a multiple of 32")) &&
-      meta_uint_in(&m, ARCH ".feed_forward_length", 1, DIM_MAX, &g->n_ff) &&
+      meta_uint_in(&m, ARCH ".feed_forward_length", 1, GGUF_DIM_MAX, &g->n_ff) &&
       (g->n_ff % 32 == 0 || meta_fail(&m, ARCH ".feed_forward_length", "not a multiple of 32")) &&
       meta_uint_in(&m, ARCH ".context_length", 1, OPS_ATTN_MAX_KEYS, &ctx) &&
       meta_real(&m, ARCH ".attention.layer_norm_rms_epsilon", &g->rms_eps) &&
@@ -55,12 +46,10 @@ bool lfm3_geometry(const Gguf *model, Lfm3Geometry *g, char err[OSMOS_ERR])
       meta_uint_is(&m, ARCH ".attention.key_length", LFM3_HEAD_DIM) && (g->head_dim = LFM3_HEAD_DIM) &&
       meta_uint_is(&m, ARCH ".attention.value_length", LFM3_HEAD_DIM) &&
       meta_uint_is(&m, ARCH ".rope.dimension_count", LFM3_HEAD_DIM) &&
-      meta_real(&m, ARCH ".rope.freq_base", &g->rope_base) &&
-      (rope_base_ok(g->rope_base) || meta_fail(&m, ARCH ".rope.freq_base", "must be finite and > 1")) &&
-      meta_real(&m, ARCH ".rope.freq_base_swa", &g->rope_base_swa) &&
-      (rope_base_ok(g->rope_base_swa) || meta_fail(&m, ARCH ".rope.freq_base_swa", "must be finite and > 1")) &&
+      meta_rope_base_for(&m, ARCH ".rope.freq_base", LFM3_HEAD_DIM, &g->rope_base) &&
+      meta_rope_base_for(&m, ARCH ".rope.freq_base_swa", LFM3_HEAD_DIM, &g->rope_base_swa) &&
       meta_uint_in(&m, ARCH ".attention.sliding_window", 1, OPS_ATTN_MAX_KEYS, &g->window) &&
-      meta_uint_in(&m, ARCH ".shortconv.l_cache", 2, DIM_MAX, &g->conv_taps) &&
+      meta_uint_in(&m, ARCH ".shortconv.l_cache", 2, GGUF_DIM_MAX, &g->conv_taps) &&
       (g->conv_taps <= LFM3_CONV_TAPS_MAX ||
        meta_fail(&m, ARCH ".shortconv.l_cache", "more taps than the convolution's kernel (LFM3_CONV_TAPS_MAX)")) &&
       meta_ints(&m, ARCH ".attention.head_count_kv", (size_t)L, (size_t)L, kv, &n_kv) &&

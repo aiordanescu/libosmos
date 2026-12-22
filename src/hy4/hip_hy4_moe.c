@@ -14,8 +14,9 @@
 
 static MoeHostScratch host_scratch(Hy4Forward *f)
 {
-  return (MoeHostScratch){f->pin_idx, f->h_sidx, f->h_rgidx, f->h_rhidx, f->h_rcnt, f->pin_w, f->h_by, f->h_run,
-                          f->h_estart, f->rkey, f->h_ent, f->moe_build, f->moe_pin, f->moe_dev, f->moe_cap, f->h_ex};
+  MoeHostScratch sc = f->moe_sc;
+  sc.moe_dev = f->moe_dev, sc.h_ex = f->h_ex;
+  return sc;
 }
 
 static bool route(Hy4Forward *f, int l, uint32_t n, uint32_t *entries, uint32_t *slots, MoeReadTab *out)
@@ -74,7 +75,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
     const void *const *tab = f->exp_tab + (uint64_t)(l - g->n_dense) * 3 * E;
     const W4a4Act x_act = {f->w4_x_q, f->w4_x_sx, lat, f->max_tokens};
     const W4a4Act h_act = {f->w4_q, f->w4_sx, ffe, f->max_tokens * K};
-    double t = f->pf.on > 1 ? hy4_now() : 0;
+    double t = f->pf.on > 1 ? osmos_now_s() : 0;
     *sidx_out = f->sidx;
     if (!w4a4_route(f->idx, f->wtok, n, K, E, chunk, tab, NULL, f->w4_gidx, f->sidx, f->wsel, NULL, NULL,
                     f->w4_cnt, f->w4_xrow, f->w4_wptr, f->fault, NULL, f->st) ||
@@ -103,7 +104,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
                         q8_takes(L->exp_up->type) && q8_takes(L->exp_down->type);
     const uint32_t chunk = use_q8 ? q8_decode_chunk(n) : (n < MV_MAX_TOKENS ? n : MV_MAX_TOKENS);
     const void *const *tab = f->exp_tab + (uint64_t)(l - g->n_dense) * 3 * E;
-    double t = f->pf.on > 1 ? hy4_now() : 0;
+    double t = f->pf.on > 1 ? osmos_now_s() : 0;
     MoeDecTab dt = {(const void **)f->wptr, (const void **)f->wptr + nk, (const void **)f->wptr + 2 * nk,
                     f->gidx, f->sidx, f->cnt, f->xrow, f->wsel, nk};
     const bool fused_route = f->whole && !f->probe;
@@ -123,7 +124,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
       const Q8Experts e = {.gate_type = L->exp_gate->type, .up_type = L->exp_up->type, .down_type = L->exp_down->type,
                            .wg = dt.wg, .wu = dt.wu, .wd = dt.wd, .cnt = dt.cnt, .xrow = dt.xrow, .xin = dt.gidx,
                            .n = dt.ne, .max_cnt = chunk, .max_entries = f->whole ? route_tok_max_entries(nk, E, chunk) : 0,
-                           .by_count = f->whole, .h_cnt = f->whole ? NULL : f->h_rcnt,
+                           .by_count = f->whole, .h_cnt = f->whole ? NULL : f->moe_sc.h_rcnt,
                            .d = lat, .ff = ffe, .x = fused_route ? NULL : rin, .x_rows = n, .xq = f->xq, .xqd = f->xqd,
                            .scale = dt.wsel, .lim = g->clamp[l], .ga = f->eg_g, .up = f->eg_u,
                            .h = fused_round ? NULL : f->eg_h, .h_rows = nk, .hq = f->hq, .hqd = f->hqd, .y = f->eg_y};
@@ -136,7 +137,7 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
            ops_swiglu(f->eg_g, f->eg_u, ffe, g->clamp[l], dt.wsel, nk, f->eg_h, f->st) &&
            mv_experts(L->exp_down, dt.wd, dt.cnt, dt.xrow, f, dt.ne, chunk, lat, ffe, f->eg_h, f->eg_y) && hy4_part_done(f, 20, &t);
   }
-  double t = f->pf.on > 1 ? hy4_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   if (f->whole)
   {
     Q4xExpertBounds bd;
@@ -188,16 +189,16 @@ static bool routed(Hy4Forward *f, int l, uint32_t n, bool read, const float *log
     return false;
   *sidx_out = rt.sidx;
   return hy4_part_done(f, 17, &t) && mm_x16_rows(rin, lat, rt.rgidx, slots, lat, f->xe16, f->overflow, f->st) &&
-         mm_group_runs(L->exp_gate->type, rt.wg, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_g, rt.ry,
-                       ffe, f->st) &&
+         mm_group_runs(L->exp_gate->type, rt.wg, f->moe_sc.h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_g,
+                       rt.ry, ffe, f->st) &&
          hy4_part_done(f, 18, &t) &&
-         mm_group_runs(L->exp_up->type, rt.wu, f->h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_u, rt.ry,
-                       ffe, f->st) &&
+         mm_group_runs(L->exp_up->type, rt.wu, f->moe_sc.h_rcnt, rt.rcnt, entries, ffe, lat, f->xe16, rt.rx, f->eg_u,
+                       rt.ry, ffe, f->st) &&
          hy4_part_done(f, 19, &t) && seen_experts(f, l, nk, rt.wsel, rt.sidx) &&
          ops_swiglu_x16_rows(f->eg_g, f->eg_u, ffe, g->clamp[l], rt.wsel, rt.rhidx, slots, f->xe16, f->overflow,
                              f->st) &&
-         mm_group_runs(L->exp_down->type, rt.wd, f->h_rcnt, rt.rcnt, entries, lat, ffe, f->xe16, rt.rxd, f->eg_y,
-                       rt.ryd, lat, f->st) &&
+         mm_group_runs(L->exp_down->type, rt.wd, f->moe_sc.h_rcnt, rt.rcnt, entries, lat, ffe, f->xe16, rt.rxd,
+                       f->eg_y, rt.ryd, lat, f->st) &&
          hy4_part_done(f, 20, &t);
 }
 
@@ -209,11 +210,11 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
   const uint32_t lat = (uint32_t)g->latent, sh = (uint32_t)g->ff_exp * (uint32_t)g->n_shexp;
   f->x16 = f->x16_moe;
   const bool joint1 = n == 1 && !read, joint_n = n > 1 && !read;
-  const Hy4Joint *J = &f->j_ffn[l];
+  const GpuJoint *J = &f->j_ffn[l];
   float *logit = joint1 ? f->jo_ffn + J->off[0] : f->logit_r, *rin = joint1 ? f->jo_ffn + J->off[1] : f->rin;
   float *ga = joint1 ? f->jo_ffn + J->off[2] : f->sh_ga, *up = joint1 ? f->jo_ffn + J->off[3] : f->sh_up;
   float *dsts[4] = {logit, rin, ga, up};
-  double t = f->pf.on > 1 ? hy4_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   const bool on_x = joint1    ? hy4_joint(f, J, D, f->xn, f->jo_ffn)
                     : joint_n ? hy4_joint_n(f, J, D, f->xn, n, dsts)
                               : hy4_mat_on(f, L->router, E, logit, f->xn, D, n, read, &on_xn) &&
@@ -221,17 +222,14 @@ bool hy4_moe(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const floa
                                     hy4_mat_pair(f, L->sh_gate, sh, ga, L->sh_up, sh, up, f->xn, D, n, read, &on_xn);
   const int32_t *sidx = f->sidx;
   const bool fused_route = !read && f->whole && !f->probe && !f->w4a4_experts;
-  const uint32_t rup_ty = hy4_mat_type(f, L->routed_up), sh_ty = hy4_mat_type(f, L->sh_down);
-  const bool rup_mm = read && n <= f->x16_tokens && !(lat % MM_TILE) && mm_known(rup_ty) &&
-                      mm_fits(rup_ty, D, lat);
-  const bool sh_mm = read && n <= f->x16_tokens && !(sh % MM_TILE) && mm_known(sh_ty) &&
-                     mm_fits(sh_ty, D, sh);
+  const bool rup_mm = read && n <= f->x16_tokens && !(lat % MM_TILE) && hy4_mm_ok(f, L->routed_up, D, lat);
+  const bool sh_mm = read && n <= f->x16_tokens && !(sh % MM_TILE) && hy4_mm_ok(f, L->sh_down, D, sh);
   return on_x && hy4_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
          hy4_seen(f, "rin", l, rin, (uint64_t)n * lat, false) && hy4_part_done(f, 15, &t) &&
          (fused_route || ops_router_scored(logit, hy4_fv(f, L->router_bias), E, K, g->expert_scale, OPS_SCORE_SIGMOID,
                                            n, f->idx, f->wtok, f->st)) &&
          hy4_part_done(f, 16, &t) && routed(f, l, n, read, logit, rin, &sidx) &&
-         (t = f->pf.on > 1 ? hy4_now() : 0, true) &&
+         (t = f->pf.on > 1 ? osmos_now_s() : 0, true) &&
          (rup_mm ? ops_gather_sum_x16(f->probe ? f->rsum : NULL, f->eg_y, sidx, K, n, lat, f->x16, f->overflow, f->st)
                  : ops_gather_sum(f->rsum, f->eg_y, sidx, K, n, lat, f->st)) &&
          hy4_part_done(f, 23, &t) && hy4_seen(f, "routed_up_x", l, f->rsum, (uint64_t)n * lat, false) &&

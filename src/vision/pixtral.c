@@ -32,6 +32,13 @@ bool pixtral_resize(uint32_t height, uint32_t width, uint32_t factor, uint32_t m
     const double fw = floor((double)rw / beta / (double)factor) * (double)factor;
     rh = fh >= (double)factor ? (uint64_t)fh : factor;
     rw = fw >= (double)factor ? (uint64_t)fw : factor;
+    while (rh * rw > max_pixels && (rh > factor || rw > factor))
+    {
+      if (rh >= rw && rh > factor)
+        rh -= factor;
+      else
+        rw -= factor;
+    }
   }
   if (!rh || !rw || rh > VISION_IMAGE_SIDE_MAX || rw > VISION_IMAGE_SIDE_MAX || rh * rw > max_pixels)
     return osmos_fail(err, "pixtral_resize: image %ux%u does not fit max_pixels %llu", width, height,

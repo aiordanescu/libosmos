@@ -91,38 +91,18 @@ static uint64_t room_settled(uint64_t kept)
   return a;
 }
 
-static void discrete_settled(uint64_t kept, uint64_t *v_out, uint64_t *r_out)
+static uint64_t ram_settled(uint64_t kept)
 {
-  uint64_t va = vram_now(), ra = ram_now(kept);
+  uint64_t a = ram_now(kept);
   for (int i = 0; i < LEDGER_WAIT_NAPS; i++)
   {
     nap(LEDGER_NAP_MS);
-    const uint64_t vb = vram_now(), rb = ram_now(kept);
-    const uint64_t dv = vb > va ? vb - va : va - vb;
-    const uint64_t dr = rb > ra ? rb - ra : ra - rb;
-    if (dv < LEDGER_STILL && dr < LEDGER_STILL)
-    {
-      *v_out = vb < va ? vb : va;
-      *r_out = rb < ra ? rb : ra;
-      return;
-    }
-    va = vb, ra = rb;
+    const uint64_t b = ram_now(kept);
+    if ((b > a ? b - a : a - b) < LEDGER_STILL)
+      return b < a ? b : a;
+    a = b;
   }
-  *v_out = va, *r_out = ra;
-}
-
-static void discrete_settled_dev(int dev, uint64_t kept, uint64_t *v_out, uint64_t *r_out)
-{
-  int prev = 0;
-  const bool sw = dev >= 0 && hipGetDevice(&prev) == hipSuccess && prev != dev;
-  if (sw && hipSetDevice(dev) != hipSuccess)
-  {
-    *v_out = 0, *r_out = ram_now(kept);
-    return;
-  }
-  discrete_settled(kept, v_out, r_out);
-  if (sw)
-    (void)hipSetDevice(prev);
+  return a;
 }
 
 OsmosLedger *ledger_create(uint64_t ram_kept, char err[OSMOS_ERR])
@@ -219,21 +199,33 @@ void ledger_read(OsmosLedger *l)
     ledger_read(l->ram_of);
 }
 
-static void settle(OsmosLedger *l)
+/* Settle only the specific pool being queried/refused:
+   - discrete VRAM frees are synchronous (no TTM count-back lag), so one direct vram_now_dev() refresh suffices
+   - discrete host RAM settles only the owning ram_pool(l) once (never double-settling stage + primary)
+   - unified shares one pool and uses room_settled() */
+static void settle_vram(OsmosLedger *l)
 {
   if (!l || !l->read)
     return;
   if (l->discrete)
-  {
-    uint64_t vf = 0, rf = 0;
-    discrete_settled_dev(l->dev, l->kept, &vf, &rf);
-    l->room = vf + l->taken;
-    l->ram_room = rf + l->ram_taken + l->ram_others;
-  }
+    l->room = vram_now_dev(l->dev) + l->taken;
   else
     l->room = room_settled(l->kept) + l->taken;
-  if (l->ram_of)
-    settle(l->ram_of);
+}
+
+static void settle_ram(OsmosLedger *l)
+{
+  if (!l)
+    return;
+  if (!l->discrete)
+  {
+    if (l->read)
+      l->room = room_settled(l->kept) + l->taken;
+    return;
+  }
+  OsmosLedger *r = ram_pool(l);
+  if (r->read)
+    r->ram_room = ram_settled(r->kept) + r->ram_taken + r->ram_others;
 }
 
 static uint64_t pool_left(uint64_t room, uint64_t taken)
@@ -249,7 +241,7 @@ uint64_t ledger_vram_left(const OsmosLedger *l) { return !l ? UINT64_MAX : pool_
 uint64_t ledger_vram_left_settled(OsmosLedger *l)
 {
   if (l)
-    settle(l);
+    settle_vram(l);
   return ledger_vram_left(l);
 }
 
@@ -267,7 +259,7 @@ uint64_t ledger_ram_left(const OsmosLedger *l)
 uint64_t ledger_ram_left_settled(OsmosLedger *l)
 {
   if (l)
-    settle(l);
+    settle_ram(l);
   return ledger_ram_left(l);
 }
 
@@ -280,6 +272,12 @@ uint64_t ledger_ram_taken(const OsmosLedger *l) { return !l ? 0 : (l->discrete ?
 uint64_t ledger_taken(const OsmosLedger *l) { return !l ? 0 : (l->discrete ? l->taken + l->ram_taken : l->taken); }
 
 const char *ledger_why(const OsmosLedger *l) { return l ? l->why : ""; }
+
+void ledger_clear_why(OsmosLedger *l)
+{
+  if (l)
+    l->why[0] = 0;
+}
 
 bool ledger_check(const OsmosLedger *l, hipError_t e, char err[OSMOS_ERR], const char *what)
 {
@@ -335,7 +333,10 @@ static bool take_pool(OsmosLedger *l, size_t bytes, bool host)
   uint64_t left = use_ram ? ledger_ram_left(l) : ledger_vram_left(l);
   if ((uint64_t)bytes > left)
   {
-    settle(l);
+    if (use_ram)
+      settle_ram(l);
+    else
+      settle_vram(l);
     left = use_ram ? ledger_ram_left(l) : ledger_vram_left(l);
   }
   if ((uint64_t)bytes > left)

@@ -1,6 +1,5 @@
 /* LFM3 step orchestration, kept-row gather, final head, greedy picks, and LFM3_PROFILE=1/2 (osmos/lfm3/forward.h) */
 #include <string.h>
-#include <time.h>
 
 #include <hip/hip_runtime_api.h>
 
@@ -11,13 +10,6 @@
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/run/gpu.h"
-
-static double now_us(void)
-{
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
-}
 
 static bool kept_settle(void *ctx)
 {
@@ -40,58 +32,31 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     return false;
   lfm3_join_closer(f);
 
-  Lfm3Run run[LFM3_MAX_RUNS];
-  uint32_t n = 0, kept = 0;
+  StepRunIn in[LFM3_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
   {
     Lfm3Seq *s = seqs[r];
-    if (!s || s->f != f || !lens[r])
-      return osmos_fail(err, "a run of no sequence, of another forward, or of no tokens");
-    if (s->broken)
-      return osmos_fail(err, "a sequence after a failed step: load it, or make another");
-    for (uint32_t k = 0; k < r; k++)
-      if (seqs[k] == s)
-        return osmos_fail(err, "a sequence twice in one step");
-    if ((uint64_t)n + lens[r] > f->max_tokens || (uint64_t)s->pos + lens[r] > f->max_ctx)
-      return osmos_fail(err, "the tokens past the forward's step, or a sequence past its context");
-    run[r] = (Lfm3Run){s, n, lens[r]};
-    for (uint32_t t = 0; t < lens[r]; t++)
-    {
-      const bool keep = n + t >= keep_from && (!honor_prompt || !s->prompt_end || s->pos + t + 1 >= s->prompt_end);
-      f->slot[n + t] = keep ? (int32_t)kept : -1;
-      kept += keep;
-    }
-    n += lens[r];
+    in[r] = s ? (StepRunIn){s->f, s, s->pos, lens[r], s->prompt_end, s->broken, &s->kv} : (StepRunIn){0};
   }
-  if (kept > f->logit_rows)
-    return osmos_fail(err, "a step's kept rows past the logits' (Lfm3Options' logit_rows)");
   const Lfm3Geometry *g = &f->w->geo;
+  StepPlan plan;
+  if (!step_validate_and_reserve(in, runs, LFM3_MAX_RUNS, f, tokens, g->n_vocab, f->max_tokens, f->max_ctx,
+                                 f->logit_rows, keep_from, honor_prompt, NULL, NULL, f->kv_pool, f->st, &f->kv_full,
+                                 f->slot, &plan, err))
+    return false;
+  const uint32_t n = plan.n_tokens, kept = plan.kept;
+  Lfm3Run run[LFM3_MAX_RUNS];
   uint32_t stage[LFM3_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
   {
+    run[r] = (Lfm3Run){seqs[r], plan.off[r], lens[r]};
     const uint64_t end = (uint64_t)run[r].s->pos + run[r].len;
     stage[r] = run[r].s->stage;
     while (stage[r] + 1 < f->stages && end > f->stage[stage[r] + 1].from)
       stage[r]++;
   }
-  for (uint32_t i = 0; i < n; i++)
-    if (tokens[i] < 0 || tokens[i] >= g->n_vocab)
-      return osmos_fail(err, "a token outside the vocabulary");
-  {
-    bool need_kv = false;
-    KvSeqPages *sp[LFM3_MAX_RUNS];
-    uint64_t target[LFM3_MAX_RUNS];
-    for (uint32_t r = 0; r < runs; r++)
-    {
-      sp[r] = &run[r].s->kv, target[r] = (uint64_t)run[r].s->pos + run[r].len;
-      if (target[r] > (uint64_t)sp[r]->n_pages * KV_PAGE_TOKENS)
-        need_kv = true;
-    }
-    if (need_kv && !kv_pool_reserve_gpu(f->kv_pool, sp, target, runs, f->st, &f->kv_full, err))
-      return false;
-  }
 
-  const double step_t0 = f->prof.level ? now_us() : 0.0;
+  const double step_t0 = f->prof.level ? osmos_now_s() * 1e6 : 0.0;
   double part_t0 = f->prof.level >= 2 ? step_t0 : 0.0;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   bool ok = true;
@@ -126,7 +91,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   if (f->prof.level >= 2)
   {
     (void)gpu_stream_drain((void *)f->st);
-    const double t1 = now_us();
+    const double t1 = osmos_now_s() * 1e6;
     f->prof.t_emb += t1 - part_t0;
     part_t0 = t1;
   }
@@ -139,7 +104,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
       f->tap(f->tap_arg, l, "residual", f->h, n, D);
   }
   if (f->prof.level >= 2)
-    part_t0 = now_us();
+    part_t0 = osmos_now_s() * 1e6;
   const float *h_kept = NULL;
   if (ok && kept)
     ok = (h_kept = kept_gather_device(f->h, D, f->slot, n, kept, f->hk, f->st)) != NULL &&
@@ -148,19 +113,20 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   if (f->prof.level >= 2)
   {
     (void)gpu_stream_drain((void *)f->st);
-    const double t1 = now_us();
+    const double t1 = osmos_now_s() * 1e6;
     f->prof.t_head += t1 - part_t0;
     part_t0 = t1;
   }
-  /* Defer host sync on decode/verify steps (!read && honor_prompt && kept) so osmos_greedy / osmos_sample_batch
-     run back-to-back on f->st with a single wait; coherent mapped overflow still checked synchronously on read */
-  const bool need_sync = read || !honor_prompt || !kept || f->prof.level != 0;
-  if (ok && need_sync)
-    ok = gpu_stream_wait(f->wait_ev, f->st, !read);
+  /* Synchronize f->st before checking overflow or committing sequence state so osmos_logits() never reads
+     in-flight GPU buffers and any async GPU failure poisons the originating batch rather than the next step */
   if (ok)
-    f->st_busy = !need_sync, f->tok_busy = !need_sync;
+  {
+    ok = gpu_stream_wait(f->wait_ev, f->st, !read);
+    if (ok)
+      f->st_busy = false, f->tok_busy = false;
+  }
   if (f->prof.level >= 2)
-    f->prof.t_wait += now_us() - part_t0;
+    f->prof.t_wait += osmos_now_s() * 1e6 - part_t0;
   const int32_t over = ok && read ? *f->pin_overflow : 0;
   f->rows = ok && !over ? n : 0;
   if (!ok || over)
@@ -206,7 +172,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
   }
   if (f->prof.level)
   {
-    const double dt = now_us() - step_t0;
+    const double dt = osmos_now_s() * 1e6 - step_t0;
     if (read)
       f->prof.rd_steps++, f->prof.rd_toks += n, f->prof.rd_us += dt;
     else
@@ -234,12 +200,11 @@ bool lfm3_step(Lfm3Forward *f, Lfm3Seq *s, const int32_t *tokens, uint32_t n, ui
     return osmos_fail(err, "a step of no tokens, or more rows than tokens or the logits'");
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
   /* Allocate host staging BEFORE running step() so allocation failure leaves sequence state untouched */
-  if (!f->pin_logits && !lfm3_pinned(&f->bufs, &f->pin_logits, (uint64_t)f->logit_rows * V * F))
-    return gpu_fail_alloc(f->ledger, err, "out of pinned host memory (the logits)");
+  if (!kept_ensure_pin_logits(&f->bufs, f->ledger, &f->pin_logits, NULL, f->logit_rows, V, err))
+    return false;
   if (!step(f, &s, &n, 1, tokens, n > LFM3_MV_TOKENS, n - rows, false, err))
     return false;
-  return hipMemcpy(f->pin_logits, f->logits, (uint64_t)rows * V * F, hipMemcpyDeviceToHost) == hipSuccess ||
-         osmos_fail(err, "a GPU call failed (the logits' copy)");
+  return kept_copy_host_logits(f->pin_logits, f->logits, rows, V, err);
 }
 
 const float *lfm3_logits(const Lfm3Forward *f) { return f ? f->pin_logits : NULL; }
@@ -265,9 +230,7 @@ const float *lfm3_row_logits(const Lfm3Forward *f, uint32_t row)
 
 bool lfm3_greedy(Lfm3Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
   KeptView k;
   lfm3_kept(f, &k);
-  const char *why = kept_greedy(&k, row0, rows, ids);
-  return !why || osmos_fail(err, "%s", why);
+  return kept_greedy_err(&k, row0, rows, ids, err);
 }

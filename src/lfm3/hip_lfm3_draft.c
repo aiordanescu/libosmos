@@ -15,7 +15,7 @@
 typedef struct DfLfm3Ctx
 {
   Lfm3Forward *f;
-  DfStdHost std;
+  DfStdBridge br;
 } DfLfm3Ctx;
 
 static bool h_embed(void *c, const int32_t *tok, uint32_t n, float *h)
@@ -32,7 +32,7 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
   const uint32_t v16 = V & ~15u, rem = V - v16;
   const uint32_t htype = f->df_head ? QTYPE_Q4_0 : f->head_type;
   const uint8_t *w = f->df_head ? (const uint8_t *)f->df_head : (const uint8_t *)f->head;
-  if (hc->std.mm && v16 && (!rem || !(V % 8)) && (mm_known(htype) || htype == QTYPE_BF16) && mm_fits(htype, v16, D))
+  if (hc->br.std.mm && v16 && (!rem || !(V % 8)) && (mm_known(htype) || htype == QTYPE_BF16) && mm_fits(htype, v16, D))
   {
     const bool ok = ready && n <= f->x16_rows
                         ? mm_tokens_x16(htype, w, v16, logits, V, NULL, 0, NULL, 0, D, f->x16, n, f->st)
@@ -53,50 +53,6 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
 static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logits)
 {
   return h_head_ready(c, x, xs, n, logits, false);
-}
-
-static bool df_make_host(void *ctx, bool use_mm, DfHost *out)
-{
-  DfLfm3Ctx *hc = ctx;
-  Lfm3Forward *f = hc->f;
-  hc->std = (DfStdHost){.df = f->df,
-                        .df_dev = f->df_dev,
-                        .stream = f->st,
-                        .x16 = f->x16,
-                        .x16_rows = f->x16_rows,
-                        .df_overflow = f->df_overflow,
-                        .df_pin_overflow = f->df_pin_overflow,
-                        .mm = use_mm && f->df_all_mm,
-                        .all_mm = f->df_all_mm,
-                        .fam_ctx = hc,
-                        .embed = h_embed,
-                        .head = h_head,
-                        .head_ready = h_head_ready};
-  df_std_host_init(&hc->std);
-  *out = hc->std.host;
-  return true;
-}
-
-static bool df_ovf_hit(void *ctx) { return ((DfLfm3Ctx *)ctx)->std.ovf_hit; }
-static bool df_settle_ovf(void *ctx, char err[OSMOS_ERR]) { return overflow_settle(&((DfLfm3Ctx *)ctx)->f->df_ovf, err); }
-static bool df_reset_ovf(void *ctx, char err[OSMOS_ERR]) { return overflow_reset(&((DfLfm3Ctx *)ctx)->f->df_ovf, err); }
-static uint64_t df_next_gen(void *ctx) { return ++((DfLfm3Ctx *)ctx)->f->df_gen; }
-
-static void df_cleanup_err(void *ctx)
-{
-  Lfm3Forward *f = ((DfLfm3Ctx *)ctx)->f;
-  const bool drained = gpu_stream_drain((void *)f->st);
-  if (drained)
-  {
-    f->st_busy = false;
-    f->tok_busy = false;
-    char rerr[OSMOS_ERR] = "";
-    overflow_reset(&f->df_ovf, rerr);
-  }
-  else
-  {
-    f->df_ovf.owed = true;
-  }
 }
 
 /* a round's drafts at most: verify (y + drafts) must stay within max_tokens, never close an LSA block, and never cross
@@ -121,30 +77,43 @@ static uint32_t round_room(const Lfm3Forward *f, const Lfm3Seq *s)
 static DfBatchCtx make_batch(Lfm3Forward *f, DfLfm3Ctx *hc)
 {
   const uint32_t D = (uint32_t)f->w->geo.n_embd;
-  return (DfBatchCtx){.df = f->df,
-                      .d = &f->d,
-                      .df_ring = f->df_ring,
-                      .max_ctx = f->max_ctx,
-                      .max_draft_cap = UINT32_MAX,
-                      .seed_mm_min = 0,
-                      .seed_mm_retry = false,
-                      .draft_mm_retry = false,
-                      .require_seeded = true,
-                      .f_steps = f->steps,
-                      .taps_base = f->taps,
-                      .stage_buf = f->h,
-                      .stage_floats = (uint64_t)f->max_tokens * D,
-                      .stream = f->st,
-                      .st_busy = &f->st_busy,
-                      .df_pin_overflow = f->df_pin_overflow,
-                      .ovf = &f->df_ovf_trk,
-                      .host_ctx = hc,
-                      .make_host = df_make_host,
-                      .ovf_hit = df_ovf_hit,
-                      .settle_ovf = df_settle_ovf,
-                      .reset_ovf = df_reset_ovf,
-                      .cleanup_err = df_cleanup_err,
-                      .next_gen = df_next_gen};
+  hc->f = f;
+  hc->br = (DfStdBridge){.proto = {.df = f->df,
+                                   .df_dev = f->df_dev,
+                                   .stream = f->st,
+                                   .x16 = f->x16,
+                                   .x16_rows = f->x16_rows,
+                                   .df_overflow = f->df_overflow,
+                                   .df_pin_overflow = f->df_pin_overflow,
+                                   .all_mm = f->df_all_mm,
+                                   .fam_ctx = hc,
+                                   .embed = h_embed,
+                                   .head = h_head,
+                                   .head_ready = h_head_ready},
+                         .df_ovf = &f->df_ovf,
+                         .st_busy = &f->st_busy,
+                         .tok_busy = &f->tok_busy,
+                         .df_gen = &f->df_gen,
+                         .mm_gate_all = true};
+  DfBatchCtx b = {.df = f->df,
+                  .d = &f->d,
+                  .df_ring = f->df_ring,
+                  .max_ctx = f->max_ctx,
+                  .max_draft_cap = UINT32_MAX,
+                  .seed_mm_min = 0,
+                  .seed_mm_retry = false,
+                  .draft_mm_retry = false,
+                  .require_seeded = true,
+                  .f_steps = f->steps,
+                  .taps_base = f->taps,
+                  .stage_buf = f->h,
+                  .stage_floats = (uint64_t)f->max_tokens * D,
+                  .stream = f->st,
+                  .st_busy = &f->st_busy,
+                  .df_pin_overflow = f->df_pin_overflow,
+                  .ovf = &f->df_ovf_trk};
+  df_std_batch_bind(&b, &hc->br);
+  return b;
 }
 
 static bool fill_views(Lfm3Forward *f, Lfm3Seq *const *s, uint32_t lanes, bool with_cap, DfSeqView *v,
@@ -185,7 +154,7 @@ bool lfm3_dflash_seed_all(Lfm3Forward *f, Lfm3Seq *const *s, const int32_t *from
   DfSeqView views[LFM3_MAX_RUNS];
   if (!fill_views(f, s, lanes, false, views, err))
     return false;
-  DfLfm3Ctx hc = {f, {0}};
+  DfLfm3Ctx hc = {0};
   const DfBatchCtx b = make_batch(f, &hc);
   return df_seed_all_exec(&b, views, from, to, lanes, err);
 }
@@ -209,7 +178,7 @@ bool lfm3_dflash_draft_all(Lfm3Forward *f, Lfm3Seq *const *s, const int32_t *y, 
   DfSeqView views[LFM3_DRAFT_LANES];
   if (!fill_views(f, s, lanes, true, views, err))
     return false;
-  DfLfm3Ctx hc = {f, {0}};
+  DfLfm3Ctx hc = {0};
   const DfBatchCtx b = make_batch(f, &hc);
   const bool ok = df_draft_all_exec(&b, views, y, lanes, max, conf_min, cum_min, drafts, conf, stride, counts, err);
   if (!f->st_busy)

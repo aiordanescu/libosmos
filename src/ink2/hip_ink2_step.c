@@ -196,36 +196,17 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   f->kv_full = false;
   if (!overflow_settle(&f->ovf, err))
     return false;
-  uint64_t total = 0, kept = 0;
+  StepRunIn in[INK2_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++)
   {
-    if (!seqs[i] || seqs[i]->f != f || seqs[i]->failed || !lens[i])
-      return osmos_fail(err, "a run of no tokens, or a sequence of another forward or failed");
-    for (uint32_t j = 0; j < i; j++)
-      if (seqs[j] == seqs[i])
-        return osmos_fail(err, "a sequence twice in a step");
-    if ((uint64_t)seqs[i]->pos + lens[i] > f->max_ctx)
-      return osmos_fail(err, "a sequence past max_ctx");
-    total += lens[i];
-    const uint32_t pos = (uint32_t)seqs[i]->pos, end = seqs[i]->prompt_end;
-    const uint32_t first = end && end - 1 > pos ? (end - 1 - pos < lens[i] ? end - 1 - pos : lens[i]) : 0;
-    kept += lens[i] - first;
+    Ink2Seq *s = seqs[i];
+    in[i] = s ? (StepRunIn){s->f, s, s->pos, lens[i], s->prompt_end, s->failed, &s->kv} : (StepRunIn){0};
   }
-  if (total > f->max_tokens)
-    return osmos_fail(err, "a step's tokens past max_tokens");
-  if (kept > f->logit_rows)
-    return osmos_fail(err, "a step's kept rows past the logits' (Ink2Options' logit_rows)");
-  for (uint64_t i = 0; i < total; i++)
-    if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
-      return osmos_fail(err, "a token outside the vocabulary");
-  {
-    KvSeqPages *qpages[INK2_MAX_RUNS];
-    uint64_t need_tok[INK2_MAX_RUNS];
-    for (uint32_t i = 0; i < runs; i++)
-      qpages[i] = &seqs[i]->kv, need_tok[i] = (uint64_t)seqs[i]->pos + lens[i];
-    if (!kv_pool_reserve_gpu(f->kv_pool, qpages, need_tok, runs, f->st, &f->kv_full, err))
-      return false;
-  }
+  StepPlan plan;
+  if (!step_validate_and_reserve(in, runs, INK2_MAX_RUNS, f, tokens, f->w->geo.n_vocab, f->max_tokens, f->max_ctx,
+                                 f->logit_rows, 0u, true, NULL, NULL, f->kv_pool, f->st, &f->kv_full, NULL, &plan, err))
+    return false;
+  const uint64_t total = plan.n_tokens;
   f->n = 0;
   for (uint32_t r = 0; r < f->max_tokens; r++)
     f->slot[r] = -1;
@@ -234,7 +215,7 @@ bool ink2_step(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint3
   f->steps++;
   f->st_busy = true;
   bool ok = run(f, seqs, lens, runs, tokens, (uint32_t)total, err);
-  ok = ok && (gpu_stream_wait(f->wait_ev, f->st, total <= 64u) || osmos_fail(err, "a GPU call failed"));
+  ok = ok && (gpu_stream_wait(f->wait_ev, f->st, total <= INK2_SPIN_TOKENS) || osmos_fail(err, "a GPU call failed"));
   bool drained = ok;
   if (!ok)
     drained = gpu_stream_drain((void *)f->st);
@@ -299,6 +280,5 @@ bool ink2_greedy(Ink2Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, cha
 {
   KeptView k;
   ink2_kept_view(f, &k);
-  const char *why = kept_greedy(&k, row0, rows, ids);
-  return why ? osmos_fail(err, "%s", why) : true;
+  return kept_greedy_err(&k, row0, rows, ids, err);
 }

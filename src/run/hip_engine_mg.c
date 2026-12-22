@@ -51,10 +51,9 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
     return m_close(m), NULL;
   const MgGeometry *geo = &m->w->geo;
   *facts = (OsmosFacts){"muse-glimmer", (uint32_t)geo->n_vocab, geo->native_ctx, MG_LOGIT_ROWS,
-                        Q4X_DFLASH_WINDOW_MAX, false, 0, 0, false, true, (uint32_t)geo->n_embd, 0, 0, 0, 0};
+                        Q4X_DFLASH_WINDOW_MAX, false, 0, 0, false, true, (uint32_t)geo->n_embd, 0, 0, 0, 0, 0, 0};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
-  facts->kv_page_bytes =
-      2ull * (uint64_t)geo->n_global * KV_PAGE_TOKENS * (uint64_t)geo->n_kv_heads * (uint64_t)geo->head_dim * 2u;
+  facts->kv_page_bytes = mg_kv_page_bytes(geo, MG_KV_Q4_1);
   return m;
 }
 
@@ -172,15 +171,13 @@ OSMOS_SEQ_WRAPPERS(mg_seq_, mg_seq_reset)
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
-  return !((const Eng *)p)->df || mg_dflash_seed(fwd(p), s, from, to, err);
+  return mg_dflash_seed(fwd(p), s, from, to, err);
 }
 
 static bool s_seed_all(void *p, OsmosSeq *const *seqs, const int32_t *from, const int32_t *to, uint32_t n,
                        char err[OSMOS_ERR])
 {
   Eng *e = p;
-  if (!e->df)
-    return true;
   OSMOS_SEED_BATCH(MgSeq, MG_MAX_RUNS, mg_dflash_seed_all, e->f, seqs, from, to, n, err);
   return true;
 }
@@ -190,12 +187,6 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
                         char err[OSMOS_ERR])
 {
   Eng *e = p;
-  if (!e->df)
-  {
-    for (uint32_t i = 0; i < n; i++)
-      counts[i] = 0;
-    return true;
-  }
   OSMOS_DRAFT_BATCH(MgSeq, MG_DRAFT_LANES, mg_dflash_draft_all, e->f, e_block(p), seqs, y, n, conf_min, cum_min, drafts,
                     conf, counts, &e->draft_passes, err);
   return true;

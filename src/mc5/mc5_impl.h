@@ -5,13 +5,16 @@
 #include <hip/hip_runtime_api.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <time.h>
 
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/joint.h"
+#include "osmos/gpu/mat_dispatch.h"
+#include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/step_common.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/mc5/forward.h"
 #include "osmos/mem/experts.h"
@@ -22,27 +25,12 @@
 #include "osmos/run/gpu.h"
 
 #define F sizeof(float)
-#define MC5_EXPERT_READERS 12
 #define MC5_PARTS 11 /* MC5_PROFILE=2 part buckets (hip_mc5_make.c names them) */
-#define MC5_JOINT_MAX 2 /* shared-expert gate+up joint when non-WMMA */
 #define MC5_X16_ROWS_MAX 4096u /* cap x16 row slab to prevent blowup on huge max_tokens */
 /* a decode / verify step's tokens up to which its attention writes the output projection's f16 rows itself (fa_dec16's
    side output) - past it they are rounded from att: 0.25.2's bound, a speed choice (the same f16 either way) */
 #define MC5_ATT_X16_DECODE 64
-#define MC5_W4_SIDE_TOKENS 64u
-
-/* matrices on one input, for a non-WMMA shared expert on decode: each type's members concatenated into one matrix */
-typedef struct Mc5Joint
-{
-  uint32_t n_runs;
-  struct
-  {
-    uint32_t type, n_mem;
-    const void *w;
-    uint8_t mem[MC5_JOINT_MAX];
-    uint32_t rows[MC5_JOINT_MAX];
-  } run[MC5_JOINT_MAX];
-} Mc5Joint;
+#define MC5_W4_SIDE_TOKENS 64u /* max tokens for overlapped W4A4 shared-expert s2 side stream (scratch cap) */
 
 struct Mc5Forward
 {
@@ -51,7 +39,7 @@ struct Mc5Forward
   uint32_t max_tokens, max_ctx, logit_rows;
   uint64_t identity; /* cached FNV64 over explicit geometry fields + model files */
   void **dev;        /* the model's dense tensors on the GPU, by index in its table (the routed experts the membrane's) */
-  Mc5Joint j_ffn[MC5_MAX_LAYERS]; /* non-WMMA MoE shared-expert gate+up joints (empty when WMMA takes them) */
+  GpuJoint j_ffn[MC5_MAX_LAYERS]; /* non-WMMA MoE shared-expert gate+up joints (empty when WMMA takes them) */
   void **joints;                  /* their concatenated buffers (the record's), n_joints of them */
   uint32_t n_joints;
   bool *in_joint; /* a tensor's device bytes inside a joint (not freed alone) */
@@ -82,14 +70,9 @@ struct Mc5Forward
   const void *(*h_ex)[POOL_PARTS];
   uint64_t fixed_bytes, pinned_bytes;
   /* streamed-MoE host/pinned routing tables (allocated ONLY when !f->whole via mc5_stream_bufs_make) */
-  uint32_t *h_estart, *h_by, *h_run;
-  int32_t *h_sidx, *h_rgidx, *h_rhidx, *h_rcnt;
-  uint64_t *rkey;
-  MoeEntry *h_ent;
-  uint8_t *moe_build, *moe_pin, *moe_dev;
+  MoeHostScratch moe_sc;
+  uint8_t *moe_dev;
   uint64_t moe_cap, moe_dev_cap;
-  int32_t *pin_idx;
-  float *pin_w;
   /* persistent activation & control buffers */
   void *x16;
   uint32_t x16_rows;
@@ -203,15 +186,20 @@ bool mc5_mat_pair(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0
 bool mc5_mat_pair_on(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1,
                      uint32_t rows1, float *y1, const float *x, uint32_t cols, uint32_t n, bool *ready, void *st);
 bool mc5_joints_make(Mc5Forward *f);
-bool mc5_joint_on(const Mc5Joint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts, void *st);
+bool mc5_joint_on(const GpuJoint *j, uint32_t cols, const float *x, uint32_t n, float *const *dsts, void *st);
 bool mc5_seen(Mc5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 
 /* hip_mc5_layer.c & hip_mc5_moe.c */
 bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int l, bool read, bool fuse_out,
                bool head_x16, bool head_rem, bool *tap_done);
-bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, const GgufTensor *next_w, float *next_xn, bool next_x16,
-             float *tap_dst, uint32_t tap_stride, bool *post_done);
+bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, bool xq_prepared, const GgufTensor *next_w, float *next_xn,
+             bool next_x16, float *tap_dst, uint32_t tap_stride, bool *post_done);
 bool mc5_moe_q8(const Mc5Forward *f, int l);
+/* true iff decode_experts runs overlapped s2 side stream (shared predicate between residual defer_q8 and mc5_moe) */
+static inline bool mc5_moe_side(const Mc5Forward *f, uint32_t n, bool read)
+{
+  return !read && !f->probe && f->pf.on < 2 && (!f->int4 || n <= MC5_W4_SIDE_TOKENS);
+}
 uint64_t mc5_read_entries(uint64_t n, const Mc5Geometry *g);
 uint64_t mc5_read_slots(uint64_t n, const Mc5Geometry *g);
 
@@ -227,20 +215,13 @@ static inline const void *mc5_dev(const Mc5Forward *f, const GgufTensor *t)
 }
 static inline const float *mc5_fv(const Mc5Forward *f, const GgufTensor *t) { return (const float *)mc5_dev(f, t); }
 
-static inline double mc5_now(void)
-{
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
-}
-
 /* MC5_PROFILE=2: time the part just queued to a stream sync (both decode and prefill read steps) */
 static inline bool mc5_part(Mc5Forward *f, int k, double *t)
 {
   if (f->pf.on < 2)
     return true;
   const bool ok = gpu_stream_drain((void *)f->st);
-  const double now = mc5_now();
+  const double now = osmos_now_s();
   (f->pf.read ? f->pf.read_part_s : f->pf.dec_part_s)[k] += now - *t;
   *t = now;
   return ok;

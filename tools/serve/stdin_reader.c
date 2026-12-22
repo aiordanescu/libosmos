@@ -17,7 +17,7 @@
 #define SERVE_LINE_MIN (16u << 20)
 #define SERVE_LINE_CAP (256u << 20)
 #define SERVE_IN_CHUNK 65536u
-#define SERVE_OWN_THRESH 4096u
+#define SERVE_OWN_THRESH (256u << 10) /* reuse reader buffer up to 256 KiB across GEN lines (avoids realloc cascade) */
 #define SERVE_LINE_Q_MAX 64u
 #define SERVE_LINE_BYTES_MAX (64u << 20)
 
@@ -195,7 +195,8 @@ static bool post_ev_gen(Multi *m, LineKind kind, bool has_rid, long long rid, ch
   r->head = ev;
   r->queued_n++, r->queued_bytes += bytes;
   pthread_mutex_unlock(&r->mu);
-  if (!engine_add(m->evt, ctx, PRIO_LINE))
+  const int prio = kind == LINE_QUIT ? PRIO_CTRL : PRIO_LINE;
+  if (!engine_add(m->evt, ctx, prio))
   {
     stdin_reader_release_ev(r, ev);
     pthread_mutex_lock(&r->mu);
@@ -399,9 +400,14 @@ void stdin_reader_join_and_destroy(StdinReader *r)
     pthread_join(r->th, NULL), r->started = false;
   if (r->install_signals)
   {
+    /* Restore SIG_DFL via sigaction before closing wake_wfd so no signal can enter on_term_signal on fd reuse */
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGTERM, &dfl, NULL);
+    sigaction(SIGINT, &dfl, NULL);
     atomic_store_explicit(&g_sig_wfd, -1, memory_order_relaxed);
-    signal(SIGTERM, SIG_DFL);
-    signal(SIGINT, SIG_DFL);
     atomic_store_explicit(&g_sig_stop, 0, memory_order_relaxed);
   }
   LineEv *ev = r->head;

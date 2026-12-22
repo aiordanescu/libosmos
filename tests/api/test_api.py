@@ -1719,8 +1719,8 @@ class Profile(Served, unittest.TestCase):
 class SlotsAndStats(Served, unittest.TestCase):
     """osmos.json's slots and stats: osmos-serve's --no-slots / --slot-* and --stats (0.16.0: the env knobs
     OSMOS_SLOT_KEEP, _DIR, _CAP, _GB, _RAM_GB, _MIN, _DAYS and OSMOS_STATS, options now); each its type and range"""
-    settings = {"slots": {"keep": True, "dir": "/tmp/osmos-slots-test", "cap": 6, "gb": 12.5, "ram_gb": 4,
-                          "min": 2048, "days": 3}, "stats": True}
+    settings = {"slots": {"keep": True, "shared": True, "dir": "/tmp/osmos-slots-test", "cap": 6, "gb": 12.5,
+                          "ram_gb": 4, "min": 2048, "days": 3}, "stats": True}
 
     @unittest.skipUnless(os.path.exists(MODEL), "no UD-IQ1_M first shard (the tokenizer's)")
     def test_0_passed_on(self):
@@ -1729,14 +1729,15 @@ class SlotsAndStats(Served, unittest.TestCase):
         for flag, value in (("--slot-dir", "/tmp/osmos-slots-test"), ("--slot-cap", "6"), ("--slot-gb", "12.5"),
                             ("--slot-ram-gb", "4"), ("--slot-min", "2048"), ("--slot-days", "3")):
             self.assertEqual(args[args.index(flag) + 1], value, flag)
+        self.assertIn("--slot-shared", args)
         self.assertIn("--stats", args)
         self.assertNotIn("--no-slots", args)
 
     def test_1_refused(self):
         with tempfile.TemporaryDirectory(prefix="osmos_slots_") as d:
             cfg = os.path.join(d, "osmos.json")
-            for bad in ({"slots": {"keep": 1}}, {"slots": {"cap": -1}}, {"slots": {"gb": "x"}}, {"slots": {"what": 1}},
-                        {"slots": []}, {"stats": 1}):
+            for bad in ({"slots": {"keep": 1}}, {"slots": {"shared": 1}}, {"slots": {"cap": -1}}, {"slots": {"gb": "x"}},
+                        {"slots": {"what": 1}}, {"slots": []}, {"stats": 1}):
                 with open(cfg, "w") as f:
                     json.dump({"pack": "test", "model": MODEL, "max_context": 4096, **bad}, f)
                 r = subprocess.run([API, "--config", cfg, "--port", "0", "--engine", FAKE],
@@ -1844,7 +1845,7 @@ class RecurMaxArgv(Served, unittest.TestCase):
         "parallel": 4, "max_tokens": 2048, "engram": "/e", "picks": "/p", "drafter": "/d", "overlay": "/o", "lsa": "/l",
         "no_guess": True, "stream_ngram": True, "kv_q8": True, "int8": False, "keep": 271, "profile": True,
         "stats": True, "rope_stages": "0:1", "npu": "/n", "npu_share": 0.15, "fill_gib": 8, "kv_tokens": 4096,
-        "slots": {"keep": False, "dir": "/s", "cap": 4, "gb": 16, "ram_gb": 8, "min": 1024, "days": 7},
+        "slots": {"keep": False, "shared": True, "dir": "/s", "cap": 4, "gb": 16, "ram_gb": 8, "min": 1024, "days": 7},
         "recur": {"path": "/r", "passes": 2, "cd": 0.3, "cd_ref": "first", "prompt_split": True},
     }
 
@@ -2629,10 +2630,14 @@ class InklingApi(Served, unittest.TestCase):
         self.ready()
         msgs = [{"role": "user", "content": "three primary colors?"}]
         for off in ({"chat_template_kwargs": {"enable_thinking": False}}, {"thinking": {"type": "disabled"}},
-                    {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "high"}):
+                    {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none"}):
             self.reply(I_TEXT + "ok" + I_END + I_EOS)
             self.assertEqual(self.post(dict({"messages": msgs}, **off)).status, 200)
             self.assertEqual(self.last_gen()[-1], self.prompt(msgs, effort="none"), off)
+        r_conflict = self.post({"messages": msgs, "chat_template_kwargs": {"enable_thinking": False},
+                                "reasoning_effort": "high"})
+        self.assertEqual(r_conflict.status, 400)
+        self.assertIn("conflict", r_conflict.read().decode().lower())
         self.reply(I_TEXT + "ok" + I_END + I_EOS)
         r = self.post({"messages": [{"role": "developer", "content": "Be brief."}] + msgs})
         self.assertEqual(r.status, 200)
@@ -4692,6 +4697,61 @@ class MuseGlimmerApi(Served, unittest.TestCase):
             {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAA"}}, {"type": "text", "text": "hi"}]}]})
         self.assertEqual(r.status, 400)
         self.assertIn("a video", json.loads(r.read())["error"]["message"])
+
+
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek shard")
+class Audit0352Api(Served, unittest.TestCase):
+    """0.35.2 API hardening: HEAD error 0-body RFC 9110 framing, wait queue full -> 503 + Retry-After,
+    uniform thinking/reasoning_effort conflict refusal, --check --host validation, and kv_q8+kv_q4 refusal"""
+    model = MODEL
+
+    def test_1_head_errors_zero_body(self):
+        self.ready()
+        for raw, expect in (
+            (b"HEAD /v1/models/no-such-model HTTP/1.1\r\nHost: localhost\r\n\r\n", b"404 Not Found"),
+            (b"HEAD /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\r\n", b"405 Method Not Allowed"),
+            (b"HEAD /v1/models HTTP/1.1\r\nHost: evil.example\r\n\r\n", b"403 Forbidden"),
+        ):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+                s.sendall(raw)
+                resp = recv_all(s)
+            self.assertIn(expect, resp, raw)
+            sep = resp.find(b"\r\n\r\n")
+            self.assertGreater(sep, 0, resp)
+            self.assertEqual(resp[sep + 4:], b"", f"non-empty HEAD error body for {raw!r}: {resp[sep + 4:]!r}")
+
+    def test_2_wait_queue_full_503_and_conflicts(self):
+        self.ready()
+        self.reply("ignored", finish="wait_full")
+        r = self.post({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"})
+        self.assertEqual(r.status, 503)
+        self.assertTrue(r.getheader("Retry-After"))
+        r.read()
+        for bad in (
+            {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none",
+             "chat_template_kwargs": {"enable_thinking": True}},
+            {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high",
+             "thinking": {"type": "disabled"}},
+        ):
+            r = self.post(bad)
+            self.assertEqual(r.status, 400, bad)
+            self.assertIn("conflict", r.read().decode().lower(), bad)
+
+    def test_3_check_host_and_kv_conflict(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_0352_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "p", "model": MODEL, "max_context": 4096}, f)
+            r = subprocess.run([API, "--config", cfg, "--engine", FAKE, "--host", "not-a-host.invalid", "--check"],
+                               capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--host", r.stderr)
+            with open(cfg, "w") as f:
+                json.dump({"pack": "p", "model": MODEL, "max_context": 4096, "kv_q8": True, "kv_q4": True}, f)
+            r = subprocess.run([API, "--config", cfg, "--engine", FAKE, "--check"],
+                               capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("kv_q4", r.stderr)
 
 
 if __name__ == "__main__":

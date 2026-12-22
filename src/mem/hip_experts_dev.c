@@ -8,6 +8,7 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include "fd_io.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/mem/arena.h"
@@ -34,37 +35,6 @@ static uint64_t dev_unit_bytes(const PoolUnit *u)
   for (int p = 0; p < u->n_parts && p < POOL_PARTS; p++)
     b += align_up(u->part[p].bytes, DEV_PART_ALIGN);
   return b;
-}
-
-static bool pread_full(int fd, uint8_t *dst, uint64_t len, uint64_t off)
-{
-  uint64_t got = 0;
-  while (got < len)
-  {
-    const ssize_t r = pread(fd, dst + got, (size_t)(len - got), (off_t)(off + got));
-    if (r < 0)
-    {
-      if (errno == EINTR)
-        continue;
-      return false;
-    }
-    if (r == 0)
-      return false;
-    got += (uint64_t)r;
-  }
-  return true;
-}
-
-static int cmp_unit_disk(const void *pa, const void *pb, void *ctx)
-{
-  const PoolUnit *units = ctx;
-  const uint32_t ua = *(const uint32_t *)pa, ub = *(const uint32_t *)pb;
-  const PoolRange *ra = &units[ua].part[0], *rb = &units[ub].part[0];
-  if (ra->fd != rb->fd)
-    return (ra->fd > rb->fd) - (ra->fd < rb->fd);
-  if (ra->offset != rb->offset)
-    return (ra->offset > rb->offset) - (ra->offset < rb->offset);
-  return (ua > ub) - (ua < ub);
 }
 
 static void record_parts(const void **h_tab, const ExpertTensors *tensors, uint32_t E, uint32_t u,
@@ -167,7 +137,7 @@ static bool load_vram_slabs(OsmosLedger *ledger, const PoolUnit *units, uint32_t
         while (done < pu->part[p].bytes)
         {
           const uint64_t chunk = pu->part[p].bytes - done < DEV_STAGE_MAX ? pu->part[p].bytes - done : DEV_STAGE_MAX;
-          if (!pread_full(pu->part[p].fd, stage, chunk, pu->part[p].offset + done))
+          if (!fd_pread_full(pu->part[p].fd, stage, chunk, pu->part[p].offset + done))
           {
             free(stage), dev_experts_destroy(de);
             return osmos_fail(err, "VRAM experts: failed reading expert unit %u", u), false;
@@ -248,7 +218,7 @@ bool dev_experts_load_tier0(OsmosLedger *ledger, const PoolUnit *units, uint32_t
     if (tier_of[u] == 0)
       vlist[vcnt++] = (uint32_t)u;
   if (vcnt > 1)
-    qsort_r(vlist, vcnt, sizeof *vlist, cmp_unit_disk, (void *)units);
+    qsort_r(vlist, vcnt, sizeof *vlist, pool_unit_disk_cmp, (void *)units);
   const bool ok = load_vram_slabs(ledger, units, experts, NULL, vlist, vcnt, vram_tab, in_vram, de, err);
   if (ok)
     de->total_units = n_live;
@@ -280,7 +250,7 @@ static bool load_ram_tier_whole(const ExpertsSetup *s, const PoolUnit *units, co
     {
       uint8_t *dst = base + off;
       ptrs[p] = dst;
-      if (!pread_full(pu->part[p].fd, dst, pu->part[p].bytes, pu->part[p].offset))
+      if (!fd_pread_full(pu->part[p].fd, dst, pu->part[p].bytes, pu->part[p].offset))
       {
         host_slots_destroy(hs);
         return osmos_fail(err, "pinned RAM experts: failed reading expert unit %u", u), false;
@@ -357,9 +327,9 @@ bool experts_setup_discrete(const ExpertsSetup *s, char err[OSMOS_ERR])
         rlist[rcnt++] = (uint32_t)u;
     }
     if (vcnt > 1)
-      qsort_r(vlist, vcnt, sizeof *vlist, cmp_unit_disk, units);
+      qsort_r(vlist, vcnt, sizeof *vlist, pool_unit_disk_cmp, units);
     if (rcnt > 1)
-      qsort_r(rlist, rcnt, sizeof *rlist, cmp_unit_disk, units);
+      qsort_r(rlist, rcnt, sizeof *rlist, pool_unit_disk_cmp, units);
   }
 
   ok = ok && load_vram_tier(s, units, vlist, vcnt, h_tab, &s->ex->dev, err);

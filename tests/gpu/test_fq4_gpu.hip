@@ -612,6 +612,78 @@ static void test_scale_softcap() {
   CHECK(hipFree(dx) == hipSuccess);
 }
 
+static void test_nan_subnormal_and_guards() {
+  std::printf("  testing FQ4 NaN propagation, subnormal scale safety, KV store & eps guards...\n");
+  constexpr uint32_t C = 256u, NS = C / 32u;
+  std::vector<float> hx(2u * C, 0.0f);
+  hx[0] = NAN;        // row 0, sub-block 0 -> sx[0] must be NaN
+  hx[32] = 1.0f;      // row 0, sub-block 1 -> finite
+  hx[C + 0] = 1e-40f; // row 1, sub-block 0 -> subnormal amax -> 127/amax overflows or subnormal inv; must flush cleanly
+  float *dx = nullptr, *dsx = nullptr, *dxsum = nullptr;
+  int8_t* dq = nullptr;
+  CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess && hipMalloc(&dq, 2u * C) == hipSuccess &&
+        hipMalloc(&dsx, 2u * NS * 4) == hipSuccess && hipMalloc(&dxsum, 2u * 4) == hipSuccess);
+  CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  Fq4Act act = {dq, dsx, dxsum, C, 2u, nullptr};
+  CHECK(fq4_quant_x(dx, C, 2u, C, &act, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> hsx(2u * NS);
+  std::vector<int8_t> hq(2u * C);
+  CHECK(hipMemcpy(hsx.data(), dsx, hsx.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(hq.data(), dq, hq.size(), hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(std::isnan(hsx[0]) && std::isfinite(hsx[1]));
+  CHECK(hsx[NS + 0] == 0.0f);
+  for (uint32_t i = 0; i < 32u; i++) CHECK(hq[C + i] == 0);
+  CHECK(hipFree(dx) == hipSuccess && hipFree(dq) == hipSuccess && hipFree(dsx) == hipSuccess &&
+        hipFree(dxsum) == hipSuccess);
+
+  // P1.4: mg_qk_rope_kv_runs store_kv_head (n_tok=1) and store_kv_head_wave (n_tok=8 fast path) NaN & Q4_1 extreme range
+  constexpr uint32_t H = 2u, HKV = 1u, HD = 128u, RING = 16u;
+  std::vector<float> hq0(8u * H * HD, 1.0f), hk0(8u * HKV * HD, 1.0f), hv0(8u * HKV * HD, 0.0f);
+  std::vector<float> hw(HD, 1.0f);
+  hv0[5] = NAN;                                   // token 0, blk 0: NaN -> f16 scale must be NaN
+  hv0[HD + 0] = -1e38f, hv0[HD + 1] = 1e38f;     // token 1, blk 0: Q4_1 mx - mn overflows F32 to +INF
+  float *dqd = nullptr, *dkd = nullptr, *dvd = nullptr, *dwq = nullptr, *dwk = nullptr;
+  CHECK(hipMalloc(&dqd, hq0.size() * 4) == hipSuccess && hipMalloc(&dkd, hk0.size() * 4) == hipSuccess &&
+        hipMalloc(&dvd, hv0.size() * 4) == hipSuccess && hipMalloc(&dwq, HD * 4) == hipSuccess &&
+        hipMalloc(&dwk, HD * 4) == hipSuccess);
+  CHECK(hipMemcpy(dqd, hq0.data(), hq0.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dkd, hk0.data(), hk0.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dvd, hv0.data(), hv0.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dwq, hw.data(), HD * 4, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dwk, hw.data(), HD * 4, hipMemcpyHostToDevice) == hipSuccess);
+  for (uint32_t fmt : {(uint32_t) ATTN_ROWS_Q8_0, (uint32_t) ATTN_ROWS_Q4_1}) {
+    const uint32_t bsz = fmt == ATTN_ROWS_Q8_0 ? 34u : 20u;
+    const size_t cbytes = (size_t) RING * HKV * 4u * bsz;
+    uint8_t *dkc = nullptr, *dvc = nullptr;
+    CHECK(hipMalloc(&dkc, cbytes) == hipSuccess && hipMalloc(&dvc, cbytes) == hipSuccess);
+    for (uint32_t nt : {1u, 8u}) {
+      CHECK(hipMemset(dvc, 0, cbytes) == hipSuccess);
+      CHECK(hipMemcpy(dqd, hq0.data(), hq0.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+      MgKvRun r = {dqd, dkd, dvd, dkc, dvc, nullptr, nt, 0};
+      CHECK(mg_qk_rope_kv_runs(&r, 1u, H, HKV, HD, dwq, dwk, 1e-5f, true, 500000.0f, fmt, RING, 0u, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      std::vector<uint8_t> hvc(cbytes);
+      CHECK(hipMemcpy(hvc.data(), dvc, cbytes, hipMemcpyDeviceToHost) == hipSuccess);
+      uint16_t sc0 = 0;
+      std::memcpy(&sc0, hvc.data(), 2);
+      CHECK(std::isnan(f16_bits_to_f32(sc0)));
+      if (nt == 8u && fmt == ATTN_ROWS_Q4_1) {
+        uint16_t sc1 = 0;
+        std::memcpy(&sc1, hvc.data() + 4u * bsz, 2);
+        CHECK(!std::isfinite(f16_bits_to_f32(sc1)));
+      }
+    }
+    // P1.8: negative / NaN eps refused
+    MgKvRun r = {dqd, dkd, dvd, dkc, dvc, nullptr, 1u, 0};
+    CHECK(!mg_qk_rope_kv_runs(&r, 1u, H, HKV, HD, dwq, dwk, -1.0f, true, 500000.0f, fmt, RING, 0u, nullptr));
+    CHECK(!mg_qk_rope_kv_runs(&r, 1u, H, HKV, HD, dwq, dwk, NAN, true, 500000.0f, fmt, RING, 0u, nullptr));
+    CHECK(hipFree(dkc) == hipSuccess && hipFree(dvc) == hipSuccess);
+  }
+  CHECK(hipFree(dqd) == hipSuccess && hipFree(dkd) == hipSuccess && hipFree(dvd) == hipSuccess &&
+        hipFree(dwq) == hipSuccess && hipFree(dwk) == hipSuccess);
+}
+
 int main() {
   std::printf("[test_fq4_gpu] start\n");
   int devices = 0;
@@ -623,6 +695,7 @@ int main() {
   test_fq4_w4a8_invariance();
   test_mg_qk_rope_kv_fast();
   test_scale_softcap();
+  test_nan_subnormal_and_guards();
   std::printf("[test_fq4_gpu] ok\n");
   return 0;
 }

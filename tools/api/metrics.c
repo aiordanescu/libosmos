@@ -129,11 +129,5 @@ void api_metrics(Api *a, Http *h, bool head_only)
              a->recur_prompt_split ? "prompt_split" : "uniform");
     json_puts(&b, tail);
   }
-  if (b.oom)
-    http_error(h, 500, "out of memory");
-  else if (head_only)
-    http_send_head(h, 200, PROM_TYPE, b.n, NULL);
-  else
-    http_send(h, 200, PROM_TYPE, b.p, b.n);
-  free(b.p);
+  http_send_buf(h, PROM_TYPE, &b, head_only);
 }

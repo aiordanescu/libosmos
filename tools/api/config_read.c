@@ -18,6 +18,11 @@
 
 #define CONFIG_MAX (1u << 20)
 #define CONFIG_GIB_MAX 1e6
+#define CONFIG_CPU_THREADS_MAX 64
+#define CONFIG_CTX_MAX 10000000ull
+#define CONFIG_MAX_TOKENS_CAP 10000000LL
+#define CONFIG_TEMP_MAX 100.0
+#define CONFIG_INT_CAP 999999999LL
 
 bool config_fail(char *err, const char *what, const char *key)
 {
@@ -58,10 +63,9 @@ bool config_path_val(const Json *v, const char *cfg_dir, char *out, size_t cap, 
 
 bool config_num_val(const Json *v, double *out, const char *key, char *err)
 {
-  if (v->type != JSON_INT && v->type != JSON_FLOAT)
+  if (!json_num_f64(v, out))
     return config_fail(err, "a number", key);
-  *out = v->type == JSON_INT ? strtod(v->s, NULL) : v->f;
-  if (!isfinite(*out) || *out <= 0)
+  if (*out <= 0)
     return config_fail(err, "a positive number", key);
   return true;
 }
@@ -104,7 +108,6 @@ static bool bool_field(const Json *v, bool *out, bool invert, const char *k, cha
 
 static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, char *err)
 {
-  double x = 0;
   if (!strcmp(k, "pack"))
     return config_str_val(v, c->pack, sizeof c->pack, k, err);
   if (!strcmp(k, "served_name"))
@@ -139,10 +142,8 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
            (c->drafted_budget_gib <= CONFIG_GIB_MAX || config_fail(err, "a positive number of GiB", k));
   if (!strcmp(k, "fill_gib"))
   {
-    if (v->type != JSON_INT && v->type != JSON_FLOAT)
-      return config_fail(err, "a number of GiB, 0 or more", k);
-    c->fill_gib = v->type == JSON_INT ? strtod(v->s, NULL) : v->f, c->fill_set = true;
-    return (isfinite(c->fill_gib) && c->fill_gib >= 0 && c->fill_gib <= CONFIG_GIB_MAX) ||
+    c->fill_set = true;
+    return (json_num_f64(v, &c->fill_gib) && c->fill_gib >= 0 && c->fill_gib <= CONFIG_GIB_MAX) ||
            config_fail(err, "a number of GiB, 0 or more", k);
   }
   if (!strcmp(k, "preserve_thinking"))
@@ -161,9 +162,9 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return config_str_val(v, c->devices, sizeof c->devices, k, err);
   if (!strcmp(k, "cpu_threads"))
   {
-    const long nt = v->type == JSON_INT && v->s[0] != '-' && v->len <= 9 ? atol(v->s) : -1;
-    if (nt < 0 || nt > 64)
-      return config_fail(err, "an integer from 0 (off) to 64", k);
+    long long nt = 0;
+    if (!json_num_i64(v, 0, CONFIG_CPU_THREADS_MAX, &nt))
+      return osmos_fail(err, "osmos.json: %s: an integer from 0 (off) to %d", k, CONFIG_CPU_THREADS_MAX);
     c->cpu_threads = (unsigned)nt;
     return true;
   }
@@ -183,37 +184,36 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
   if (!strcmp(k, "profile"))
     return bool_field(v, &c->profile, false, k, err);
   if (!strcmp(k, "npu_share"))
-    return (v->type == JSON_INT || v->type == JSON_FLOAT) &&
-                   (c->npu_share = v->type == JSON_INT ? strtod(v->s, NULL) : v->f) > 0 && isfinite(c->npu_share) &&
-                   c->npu_share < 1
+    return json_num_f64(v, &c->npu_share) && c->npu_share > 0 && c->npu_share < 1
                ? true
                : config_fail(err, "a share between 0 and 1", k);
   if (!strcmp(k, "temperature"))
-    return (v->type == JSON_INT || v->type == JSON_FLOAT) &&
-                   isfinite(c->temperature = v->type == JSON_INT ? strtod(v->s, NULL) : v->f) && c->temperature >= 0 &&
-                   c->temperature <= 100 && (c->temperature == 0 || c->temperature >= (double)FLT_MIN)
+    return json_num_f64(v, &c->temperature) && c->temperature >= 0 && c->temperature <= CONFIG_TEMP_MAX &&
+                   (c->temperature == 0 || c->temperature >= (double)FLT_MIN)
                ? true
                : config_fail(err, "0 (greedy) or a positive float (>= 1.2e-38, <= 100)", k);
   if (!strcmp(k, "top_p"))
-    return (v->type == JSON_INT || v->type == JSON_FLOAT) &&
-                   isfinite(c->top_p = v->type == JSON_INT ? strtod(v->s, NULL) : v->f) &&
-                   c->top_p >= (double)FLT_MIN && c->top_p <= 1
+    return json_num_f64(v, &c->top_p) && c->top_p >= (double)FLT_MIN && c->top_p <= 1
                ? true
                : config_fail(err, "a float above 0 (>= 1.2e-38), 1 at most", k);
   if (!strcmp(k, "top_k"))
-    return v->type == JSON_INT && v->s[0] != '-' && v->len <= 9
-               ? (c->top_k = (unsigned)atol(v->s), true)
+  {
+    long long tk = 0;
+    return json_num_i64(v, 0, CONFIG_INT_CAP, &tk)
+               ? (c->top_k = (unsigned)tk, true)
                : config_fail(err, "an integer, 0 (every token) or more", k);
+  }
   if (!strcmp(k, "min_p"))
-    return (v->type == JSON_INT || v->type == JSON_FLOAT) &&
-                   isfinite(c->min_p = v->type == JSON_INT ? strtod(v->s, NULL) : v->f) && c->min_p >= 0 &&
-                   c->min_p <= 1
+    return json_num_f64(v, &c->min_p) && c->min_p >= 0 && c->min_p <= 1
                ? true
                : config_fail(err, "a float in [0, 1] (0 off)", k);
   if (!strcmp(k, "keep"))
-    return v->type == JSON_INT && v->s[0] != '-' && v->s[0] != '0' && v->len <= 9
-               ? (snprintf(c->keep, sizeof c->keep, "%s", v->s), true)
+  {
+    long long kv = 0;
+    return json_num_i64(v, 1, CONFIG_INT_CAP, &kv)
+               ? (snprintf(c->keep, sizeof c->keep, "%lld", kv), true)
                : config_fail(err, "a whole count of experts a layer, 1 or more", k);
+  }
   if (!strcmp(k, "slots"))
     return config_slots(c, cfg_dir, v, err);
   if (!strcmp(k, "recur"))
@@ -229,22 +229,23 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return scaled_u32(v, KV_PAGE_TOKENS, UINT32_MAX, &c->kv_tokens, k,
                       "an integer (or Nk/Nm string) from 512 (one KV page) to 4294967295", err);
   if (!strcmp(k, "max_context"))
-    return scaled_u32(v, 1, 10000000ull, &c->max_context, k, "a positive integer (or Nk/Nm string)", err);
+    return scaled_u32(v, 1, CONFIG_CTX_MAX, &c->max_context, k, "a positive integer (or Nk/Nm string)", err);
   if (!strcmp(k, "max_body_mb"))
   {
-    const long mb = v->type == JSON_INT && v->s[0] != '-' && v->len <= 9 ? atol(v->s) : 0;
-    if (mb < 1 || mb > (long)(API_BODY_MAX_CAP >> 20))
-      return config_fail(err, "an integer MiB cap from 1 to 128", k);
+    long long mb = 0;
+    if (!json_num_i64(v, 1, (long long)(API_BODY_MAX_CAP >> 20), &mb))
+      return osmos_fail(err, "osmos.json: %s: an integer MiB cap from 1 to %u", k, (unsigned)(API_BODY_MAX_CAP >> 20));
     c->max_body_mb = (unsigned)mb;
     return true;
   }
   if (!strcmp(k, "parallel") || !strcmp(k, "max_tokens"))
   {
-    if (v->type != JSON_INT || !config_num_val(v, &x, k, err) || x > 1e7)
+    long long n = 0;
+    if (!json_num_i64(v, 1, CONFIG_MAX_TOKENS_CAP, &n))
       return config_fail(err, "a positive integer", k);
-    if (!strcmp(k, "parallel") && (x < 1 || x > OSMOS_MAX_LANES))
-      return config_fail(err, "1 to 64 (osmos-serve's lanes at most)", k);
-    *(!strcmp(k, "parallel") ? &c->parallel : &c->max_tokens) = (unsigned)x;
+    if (!strcmp(k, "parallel") && n > OSMOS_MAX_LANES)
+      return osmos_fail(err, "osmos.json: %s: 1 to %d (osmos-serve's lanes at most)", k, OSMOS_MAX_LANES);
+    *(!strcmp(k, "parallel") ? &c->parallel : &c->max_tokens) = (unsigned)n;
     return true;
   }
   return config_fail(err, "not a setting osmos-api knows", k);
@@ -307,6 +308,8 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return config_fail(err, "needs a drafter file (a DFlash2 drafter's taps)", "drafter_feature");
   if (ok && c->kv_tokens && c->kv_gb > 0)
     return config_fail(err, "cannot both be set with kv_gb", "kv_tokens");
+  if (ok && c->kv_q8 && c->kv_q4)
+    return config_fail(err, "cannot both be set with kv_q4", "kv_q8");
   if (ok && c->int4 && c->no_int8)
     return config_fail(err, "cannot be true when int8 is false", "int4");
   if (ok && c->int4 && c->npu[0])

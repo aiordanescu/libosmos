@@ -1073,7 +1073,7 @@ static void test_crelu2_and_route_scored() {
     W4a4Act alias_out = {daq, dosx_f, R, kMaxM};
     CHECK(!w4a4_mat_crelu2(dw, R, C, &in_act, 1, 7.0f, &alias_out, nullptr));
 
-    for (float clamp_v : {7.0f, INFINITY}) {
+    for (float clamp_v : {7.0f, 32.0f}) {
       for (uint32_t M : {1u, 2u, 7u, 16u, 17u, 32u, 33u, 64u, 128u}) {
         W4a4Act out_f = {doq_f, dosx_f, R, M}, out_r = {doq_r, dosx_r, R, M};
         CHECK(hipMemset(doq_f, 0xA5, w4a4_act_q_bytes(M, R)) == hipSuccess);
@@ -1389,6 +1389,54 @@ static void test_route_softmax_quant() {
   CHECK(hipFree(dasx_f) == hipSuccess && hipFree(dasx_r) == hipSuccess);
 }
 
+static void test_nan_subnormal_and_guards() {
+  std::printf("  testing W4A4 NaN propagation, subnormal scale safety & host guards...\n");
+  constexpr uint32_t C = 64u;
+  std::vector<float> hx(2u * C, 0.0f);
+  // Row 0, group 0: one NaN -> sx[0] must be NaN; group 1: finite 1.0f -> finite sx[1]
+  hx[0] = NAN;
+  hx[32] = 1.0f;
+  // Row 1, group 0: tiny subnormal 1e-40f -> sc = amax/7 subnormal -> 1/sc = +INF; must flush cleanly to 0 without UB
+  hx[C + 0] = 1e-40f;
+  float *dx = nullptr, *dasx = nullptr, *dy = nullptr;
+  uint8_t *daq = nullptr, *dw = nullptr;
+  CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess && hipMalloc(&dy, hx.size() * 4) == hipSuccess);
+  CHECK(hipMalloc(&daq, w4a4_act_q_bytes(2, C)) == hipSuccess &&
+        hipMalloc(&dasx, w4a4_act_sx_bytes(2, C)) == hipSuccess);
+  CHECK(hipMalloc(&dw, w4a4_mat_bytes(32, C)) == hipSuccess);
+  CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  W4a4Act act = {daq, dasx, C, 2};
+  CHECK(w4a4_quant_x(dx, C, 2, C, &act, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> hsx(4);
+  std::vector<uint8_t> hq(w4a4_act_q_bytes(2, C));
+  CHECK(hipMemcpy(hsx.data(), dasx, hsx.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(hq.data(), daq, hq.size(), hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(std::isnan(hsx[0]) && std::isfinite(hsx[1]));
+  CHECK(hsx[2] == 0.0f);
+  for (uint32_t i = 0; i < 16u; i++) CHECK(hq[32u + i] == 0u);
+
+  // P1.8: clamp_scale == +INF, negative/NaN eps, and n > 65535 refused
+  W4a4Act out_act = {daq, dasx, 32, 2};
+  CHECK(!w4a4_mat_crelu2(dw, 32, C, &act, 1, INFINITY, &out_act, nullptr));
+  const void* hw1 = dw;
+  const void** dw1 = nullptr;
+  int32_t *dcnt = nullptr, *dxr = nullptr;
+  CHECK(hipMalloc(&dw1, sizeof(void*)) == hipSuccess && hipMalloc(&dcnt, 4) == hipSuccess &&
+        hipMalloc(&dxr, 4) == hipSuccess);
+  CHECK(hipMemcpy(dw1, &hw1, sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(!w4a4_group_up_crelu2(dw1, dcnt, dxr, nullptr, 1, 1, 32, C, &act, INFINITY, nullptr, &out_act, nullptr));
+  CHECK(!w4a4_rms_quant(dx, C, nullptr, -1.0f, 1, C, dy, C, &act, nullptr));
+  CHECK(!w4a4_rms_quant(dx, C, nullptr, NAN, 1, C, dy, C, &act, nullptr));
+  CHECK(!w4a4_post_add_pre(dy, dy, dx, -1.0f, dx, 1e-6f, 1, C, dy, &act, nullptr, nullptr, nullptr, 0, nullptr));
+  CHECK(!w4a4_post_add_pre(dy, dy, dx, 1e-6f, dx, -1.0f, 1, C, dy, &act, nullptr, nullptr, nullptr, 0, nullptr));
+  W4a4Act big_act = {daq, dasx, C, 70000u};
+  CHECK(!w4a4_quant_x(dx, C, 65536u, C, &big_act, nullptr));
+  CHECK(hipFree(dw1) == hipSuccess && hipFree(dcnt) == hipSuccess && hipFree(dxr) == hipSuccess);
+  CHECK(hipFree(dx) == hipSuccess && hipFree(dy) == hipSuccess && hipFree(daq) == hipSuccess &&
+        hipFree(dasx) == hipSuccess && hipFree(dw) == hipSuccess);
+}
+
 int main() {
   std::printf("[test_w4a4_gpu] start\n");
   int devs = 0;
@@ -1411,6 +1459,7 @@ int main() {
   test_w4a4_route_and_group();
   test_crelu2_and_route_scored();
   test_route_softmax_quant();
+  test_nan_subnormal_and_guards();
   std::printf("[test_w4a4_gpu] PASS\n");
   return 0;
 }

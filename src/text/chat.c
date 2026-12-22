@@ -114,8 +114,12 @@ static void put_blocks(JsonBuf *b, const Msg *m)
         json_put(b, x->v->s, x->v->len);
     }
     else if (x->kind == BLK_OTHER)
-      json_puts(b, "[Unsupported "), json_puts(b, json_str(x->v, "type") ? json_str(x->v, "type") : "None"),
+    {
+      const Json *tj = json_get(x->v, "type");
+      json_puts(b, "[Unsupported "),
+          json_put(b, tj && tj->type == JSON_STRING ? tj->s : "None", tj && tj->type == JSON_STRING ? tj->len : 4),
           json_puts(b, "]");
+    }
     else
     {
       json_puts(b, "<tool_result>");
@@ -153,7 +157,7 @@ static bool render(JsonBuf *b, const Msg *ms, size_t n, size_t i, long lu, ChatM
     json_puts(b, CHAT_SYSTEM);
   if (i == 0 && think)
   {
-    char e[160];
+    char e[128]; /* max formatted length: 104 bytes + NUL */
     snprintf(e, sizeof e,
              "Reasoning Effort: %d (range 1-100, the higher the value, the more thorough the reasoning)\n\n", effort);
     json_puts(b, e);
@@ -196,13 +200,8 @@ bool chat_render_with(const Json *messages, const Json *branch, ChatMode mode, i
                       char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if (!messages || messages->type != JSON_ARRAY || !messages->n || !out)
-    return chat_fail(err, "messages", "not a non-empty list");
-  if (branch && (branch->type != JSON_ARRAY || branch->n != messages->n))
-    return chat_fail(err, "branch", "messages of another length");
-  for (size_t i = 0; i < messages->n; i++)
-    if (messages->item[i]->type != JSON_OBJECT || (branch && branch->item[i]->type != JSON_OBJECT))
-      return chat_fail(err, "messages", "each must be an object");
+  if (!chat_validate_render(messages, branch, NULL, false, "chat: messages: not a non-empty list", out, err))
+    return false;
   size_t n = 0;
   Msg *ms = chat_read(messages, branch, &n, err);
   bool ok = ms != NULL, drop = true;

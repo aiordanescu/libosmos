@@ -54,6 +54,9 @@ static void hand(void)
   answer_rule_destroy(NULL);
   assert(!answer_unbegun(NULL, closed, 2, NULL, 0));
   assert(answer_best(NULL, 0, NULL, 0) == -1);
+  /* 0.35.2: NULL except with n_except > 0 and vocab > INT32_MAX must return -1 without UB/crash */
+  assert(answer_best(row, V, NULL, 1) == -1);
+  assert(answer_best(row, (uint32_t)INT32_MAX + 1u, NULL, 0) == -1);
   printf("  by hand: unbegun past blanks, begun at a word, a and b one sequence; the best outside a set; NULL guards\n");
 }
 

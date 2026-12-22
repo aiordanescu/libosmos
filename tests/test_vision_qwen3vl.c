@@ -124,6 +124,10 @@ static void patches(void)
   VisionImage *odd = vision_image_create(40, 32, NULL, err);
   assert(odd && !qwen3vl_patches(odd, P, M, mean, std, out, err) && strstr(err, "whole"));
   vision_image_destroy(odd);
+  /* NULL out / mean / std must fail closed instead of dereferencing NULL */
+  assert(!qwen3vl_patches(im, P, M, mean, std, NULL, err));
+  assert(!qwen3vl_patches(im, P, M, NULL, std, out, err));
+  assert(!qwen3vl_patches(im, P, M, mean, NULL, out, err));
   free(out);
   vision_image_destroy(im);
   printf("  patches: the merger's order, (channel, row, column), (p - 127.5) / 127.5\n");

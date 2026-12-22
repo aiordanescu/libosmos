@@ -273,6 +273,9 @@ int main(void)
     const uint32_t want_gl[6] = {5, 1, 2, 3, 0, 4};
     assert(gl && memcmp(gl, want_gl, sizeof want_gl) == 0);
     assert(!experts_order(0, 3, NULL, false) && !experts_order(2, 0, pk, true));
+    /* layers * experts > UINT32_MAX (and size_t multiply wrap 2^62 * 4 == 0) must fail closed */
+    assert(!experts_order(0x80000000u, 0x80000000u, NULL, false));
+    assert(!experts_order(0x10000u, 0x10001u, NULL, false));
     char src[4] = "abc", dst[4] = {0};
     assert(experts_host_copy(dst, src, 4, NULL) && memcmp(dst, src, 4) == 0);
     free(rr), free(pl), free(gl);

@@ -1,6 +1,9 @@
 #pragma once
+#include <errno.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "loop.h"
@@ -17,6 +20,30 @@ static inline bool json_eq(const char *s, size_t len, const char *lit)
 
 static inline bool json_has_nul(const Json *v) { return v && v->type == JSON_STRING && memchr(v->s, '\0', v->len) != NULL; }
 
+static inline bool json_num_f64(const Json *v, double *out)
+{
+  if (!v || (v->type != JSON_INT && v->type != JSON_FLOAT))
+    return false;
+  const double x = v->type == JSON_INT ? strtod(v->s, NULL) : v->f;
+  if (!isfinite(x))
+    return false;
+  *out = x;
+  return true;
+}
+
+static inline bool json_num_i64(const Json *v, long long lo, long long hi, long long *out)
+{
+  if (!v || v->type != JSON_INT || !v->s || !v->len)
+    return false;
+  errno = 0;
+  char *end = NULL;
+  const long long x = strtoll(v->s, &end, 10);
+  if (errno || end != v->s + v->len || x < lo || x > hi)
+    return false;
+  *out = x;
+  return true;
+}
+
 struct Dialect;
 struct ApiIgnore;
 struct ApiIgnoreLog;
@@ -28,6 +55,7 @@ typedef struct Request
   Json *tools;    /* OpenAI function tools apart from them (owned; NULL: none, or the template's own place) */
   const Json *branch;       /* the messages the template's choices read (NULL: messages) - the text's, for shape render */
   const Json *branch_tools; /* the tools the template's choices read (NULL: tools) - the text's, for shape render */
+  const Json *branch_response_format; /* un-defused response_format guide for shape render (NULL: response_format) */
   ChatMode mode;
   int effort;             /* DeepSeek's reasoning budget */
   char level[16];         /* Qwen/Hy4's reasoning effort as asked ("": the template's default) */
@@ -74,6 +102,19 @@ char *json_dup_key(const char *s, size_t len, size_t *rem, bool *budget_hit);
 bool json_obj_put(Json *o, const char *k, size_t kl, Json *v, size_t *rem, bool *budget_hit);
 bool json_obj_append_str(Json *o, const char *k, size_t kl, const char *v, size_t vl);
 void json_msg_reasoning_flags(const Json *m, bool *has_rc, bool *drop_rc);
+
+typedef struct JsonMsgClone
+{
+  bool ensure_role;
+  bool skip_tools;
+  bool skip_rf;
+  Json **attach_tools;
+  Json **attach_rf;
+  /* returns true if key was handled (storing cloned value or NULL on failure into *val_out) */
+  bool (*on_field)(const char *k, size_t kl, const Json *v, Json **val_out, size_t *rem, bool *budget_hit, char *err);
+} JsonMsgClone;
+
+Json *json_clone_message(const Json *m, const JsonMsgClone *opt, size_t *rem, bool *budget_hit, char *err);
 
 /* the messages as Qwen/Inkling/LFM3/Hy4/MiniCPM5 templates take them (request_messages.c): `reasoning` as
    reasoning_content, a call's arguments given as a JSON string parsed into an object - *out owned, NULL on refusal */

@@ -4,6 +4,7 @@
 #include "../model/gguf_meta.h"
 #include "m5_geo.h"
 #include "osmos/err.h"
+#include "osmos/gpu/ops.h"
 
 /* Mistral 5 GGUF metadata reader (m5_geo.h): fail-closed validation of all dimensions and hybrid block layout */
 
@@ -98,8 +99,8 @@ bool m5_geo_read(const Gguf *model, M5Geometry *g, char err[OSMOS_ERR])
       !meta_uint_in(&m, ARCH ".gdp.num_householder", 1, M5_MAX_HOUSEHOLDER, &g->gdp_householder) ||
       !meta_uint_in(&m, ARCH ".feed_forward_length", 32, DIM_MAX, &g->n_ff) ||
       !meta_real(&m, ARCH ".ffn.clamp_scale", &g->clamp_scale) ||
-      !meta_uint_in(&m, ARCH ".expert_count", 1, 4096, &g->n_experts) ||
-      !meta_uint_in(&m, ARCH ".expert_used_count", 1, 64, &g->n_used) ||
+      !meta_uint_in(&m, ARCH ".expert_count", 1, OPS_MAX_EXPERTS, &g->n_experts) ||
+      !meta_uint_in(&m, ARCH ".expert_used_count", 1, OPS_MAX_TOPK, &g->n_used) ||
       !meta_uint_in(&m, ARCH ".expert_feed_forward_length", 32, DIM_MAX, &g->ff_exp) ||
       !meta_uint_in(&m, ARCH ".expert_shared_count", 1, 16, &g->n_shared) ||
       !meta_uint_in(&m, ARCH ".expert_latent_dim", 32, DIM_MAX, &g->latent_dim) ||
@@ -173,5 +174,8 @@ bool m5_geo_kernels_ok(const M5Geometry *g, char err[OSMOS_ERR])
   if (g->n_gdp && (g->gdp_qk_dim != M5_KERNEL_GDP_K || g->gdp_v_dim != M5_KERNEL_GDP_V))
     return osmos_fail(err, ARCH ".gdp: head dims %d / %d (the kernels run %d / %d)", g->gdp_qk_dim, g->gdp_v_dim,
                       M5_KERNEL_GDP_K, M5_KERNEL_GDP_V);
+  if (g->n_moe && (g->n_experts < 1 || g->n_experts > OPS_MAX_EXPERTS || g->n_used < 1 || g->n_used > OPS_MAX_TOPK))
+    return osmos_fail(err, ARCH ".moe: %d experts / top-%d past router kernel bounds (%d / %d)", g->n_experts,
+                      g->n_used, OPS_MAX_EXPERTS, OPS_MAX_TOPK);
   return true;
 }

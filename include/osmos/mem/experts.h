@@ -41,6 +41,7 @@ experts_keep
   contract (osmos/run/engine.h). false for no picks, or keep 0 or past experts.
 */
 #define EXPERTS_PASSES 8
+#define OSMOS_EXPERT_READERS 12 /* default NVMe O_DIRECT reader threads for streamed MoE experts */
 
 bool experts_plan(const PoolUnit *units, uint32_t layers, uint32_t experts, const uint32_t *order, const bool *live,
                   uint64_t room, uint64_t budget, uint64_t fixed, uint64_t grain, ExpertsPlan *p);

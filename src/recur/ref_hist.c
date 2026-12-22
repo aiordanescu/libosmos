@@ -86,8 +86,11 @@ bool recur_ref_hist(const RecurHistDev *h, const float *base, const float *const
                     const int32_t *prompt, float *out)
 {
   if (!h || !h->q_proj || !h->k_proj || !h->q_hor || !h->bias || !h->norm1 || !h->a || !h->b || !h->g1 || !h->g2 ||
-      !h->hc || !h->d || !base || !K || K > RECUR_CAND_MAX || (K > 1 && !prev) || !n || !out)
+      !h->hc || !h->d || !recur_rank_ok(h->rank) || !base || !K || K > RECUR_CAND_MAX || (K > 1 && !prev) || !n || !out)
     return false;
+  for (uint32_t j = 0; j + 1 < K; j++)
+    if (!prev[j])
+      return false;
   const uint64_t D = (uint64_t)h->hc * h->d;
   const uint32_t in = h->norm2 ? 2 * (uint32_t)D : (uint32_t)D;
   float *s = malloc(sizeof *s * n * D), *xin = malloc(sizeof *xin * n * in), *delta = malloc(sizeof *delta * n * D);

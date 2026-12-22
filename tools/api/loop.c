@@ -17,14 +17,6 @@ static const Json *fn_of(const Json *call)
   return f ? f : call;
 }
 
-static size_t tool_run_end(const Json *ms, size_t i)
-{
-  size_t end = i + 1;
-  while (end < ms->n && loop_is_role(ms->item[end], "tool"))
-    end++;
-  return end;
-}
-
 static const JsonStyle kCanon = {true, true};
 
 typedef struct CallCache
@@ -32,6 +24,7 @@ typedef struct CallCache
   const Json *call[CALL_CACHE_MAX];
   JsonBuf buf[CALL_CACHE_MAX];
   size_t n;
+  size_t tree_budget;
 } CallCache;
 
 static void call_cache_free(CallCache *cc)
@@ -40,7 +33,7 @@ static void call_cache_free(CallCache *cc)
     free(cc->buf[i].p);
 }
 
-static void compute_identity(const Json *call, JsonBuf *b)
+static void compute_identity(const Json *call, size_t budget, JsonBuf *b)
 {
   const Json *f = fn_of(call), *a = json_get(f, "arguments");
   const char *name = NULL;
@@ -51,7 +44,7 @@ static void compute_identity(const Json *call, JsonBuf *b)
   if (a && a->type == JSON_STRING)
   {
     char jerr[OSMOS_ERR] = "";
-    Json *o = json_parse_within(a->s, a->len, API_TREE_MAX, NULL, jerr);
+    Json *o = json_parse_within(a->s, a->len, budget ? budget : API_TREE_MAX, NULL, jerr);
     if (o)
       json_dump_with(b, o, kCanon), json_free(o);
     else
@@ -70,12 +63,12 @@ static const JsonBuf *cached_identity(CallCache *cc, const Json *call, JsonBuf *
   {
     JsonBuf *b = &cc->buf[cc->n];
     *b = (JsonBuf){0};
-    compute_identity(call, b);
+    compute_identity(call, cc->tree_budget, b);
     cc->call[cc->n++] = call;
     return b;
   }
   *fallback = (JsonBuf){0};
-  compute_identity(call, fallback);
+  compute_identity(call, cc->tree_budget, fallback);
   return fallback;
 }
 
@@ -139,7 +132,7 @@ static void turn_calls_results(const Json *ms, size_t i, CallCache *cc, JsonBuf 
   if (!c)
     return;
   size_t stk[LOOP_STACK_CALLS], *map = NULL;
-  if (!loop_match_calls(ms, i, tool_run_end(ms, i), c, stk, &map, NULL))
+  if (!loop_match_calls(ms, i, loop_tool_run_end(ms, i), c, stk, &map, NULL))
   {
     calls->oom = results->oom = true;
     return;
@@ -203,7 +196,7 @@ static unsigned assistant_text_run(const Json *ms, CallCache *cc)
 static bool dump_turn_results(const Json *ms, size_t i, const Json *c, JsonBuf *out)
 {
   size_t stk[LOOP_STACK_CALLS], *map = NULL;
-  if (!loop_match_calls(ms, i, tool_run_end(ms, i), c, stk, &map, NULL))
+  if (!loop_match_calls(ms, i, loop_tool_run_end(ms, i), c, stk, &map, NULL))
     return out->oom = true, false;
   bool all_res = true;
   for (size_t q = 0; q < c->n; q++)
@@ -276,7 +269,7 @@ static unsigned unchanged_run(const Json *ms, CallCache *cc)
     if (!c)
       continue;
     size_t stk[LOOP_STACK_CALLS], *map = NULL;
-    if (!loop_match_calls(ms, i, tool_run_end(ms, i), c, stk, &map, NULL))
+    if (!loop_match_calls(ms, i, loop_tool_run_end(ms, i), c, stk, &map, NULL))
       break;
     for (size_t j = c->n; !done && j-- > 0;)
     {
@@ -327,7 +320,7 @@ static unsigned unchanged_run(const Json *ms, CallCache *cc)
   return run;
 }
 
-void loop_read_for(const Json *ms, bool has_tools, Loop *l)
+void loop_read_with(const Json *ms, bool has_tools, size_t tree_budget, Loop *l)
 {
   memset(l, 0, sizeof *l);
   if (!ms || ms->type != JSON_ARRAY)
@@ -346,6 +339,7 @@ void loop_read_for(const Json *ms, bool has_tools, Loop *l)
   }
   CallCache cc;
   memset(&cc, 0, sizeof cc);
+  cc.tree_budget = tree_budget ? tree_budget : API_TREE_MAX;
   l->assistant_repeats = assistant_text_run(ms, &cc);
   const JsonBuf *wid[LOOP_WINDOW] = {0};
   JsonBuf wfb[LOOP_WINDOW] = {{0}};
@@ -396,7 +390,7 @@ void loop_read_for(const Json *ms, bool has_tools, Loop *l)
     }
     if (!c)
       continue;
-    const size_t end = tool_run_end(ms, i);
+    const size_t end = loop_tool_run_end(ms, i);
     size_t stk[LOOP_STACK_CALLS], *map = NULL;
     if (loop_match_calls(ms, i, end, c, stk, &map, l))
     {
@@ -420,4 +414,6 @@ void loop_read_for(const Json *ms, bool has_tools, Loop *l)
              l->unchanged_repeats >= LOOP_UNCHANGED || l->repeat_count >= LOOP_REPEAT_ANY;
 }
 
-void loop_read(const Json *ms, Loop *l) { loop_read_for(ms, false, l); }
+void loop_read_for(const Json *ms, bool has_tools, Loop *l) { loop_read_with(ms, has_tools, API_TREE_MAX, l); }
+
+void loop_read(const Json *ms, Loop *l) { loop_read_with(ms, false, API_TREE_MAX, l); }

@@ -347,7 +347,8 @@ extern "C" bool ops_rms_rope_fp4(const float* x, uint32_t dim, const float* w, f
                                  const float* freqs, const int32_t* pos, uint32_t block, bool e4m3_scale,
                                  uint32_t n_tok, void* packed, void* stream) {
   if (!x || !packed || !pos || !n_tok || !dim || dim > OPS_MAX_KV_DIM || dim % block || dim % 4 ||
-      (block != 16u && block != 32u) || block != (e4m3_scale ? KV_FP4_E4M3_BLOCK : KV_FP4_POW2_BLOCK) ||
+      !launches::eps_ok(eps) || (block != 16u && block != 32u) ||
+      block != (e4m3_scale ? KV_FP4_E4M3_BLOCK : KV_FP4_POW2_BLOCK) ||
       (rope_dim && (!freqs || rope_dim > dim || rope_dim % 2)))
     return false;
   rms_rope_fp4_kernel<<<n_tok, kThreads, 0, st(stream)>>>(x, dim, w, eps, rope_dim, freqs, pos, block, e4m3_scale,

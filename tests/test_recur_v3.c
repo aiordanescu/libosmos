@@ -88,20 +88,23 @@ static void refusals(void)
   refused("an unknown key", &l, "{\"version\":3,\"zero_gate\":true,\"loop_config\":{" LC "}}", "zero_gate: not a key");
   refused("an unknown loop_config key", &l, "{\"version\":3,\"loop_config\":{" LC ",\"foo\":1}}", "loop_config.foo: not a key");
   refused("mixer_source layer_tap", &l, "{\"version\":3,\"loop_config\":{" LC ",\"mixer_source\":\"layer_tap\"}}", "mixer_source: layer_tap");
-  refused("another mode", &l, "{\"version\":3,\"loop_config\":{" LC ",\"mode\":\"x\"}}", "mode: x");
+  refused("another mode", &l, ta_replace(SIDECAR, "\"mode\":\"gated_workspace\"", "\"mode\":\"x\""), "mode: x");
   refused("loop_cd_rms_match false", &l, "{\"version\":3,\"loop_config\":{" LC ",\"loop_cd_rms_match\":false}}", "loop_cd_rms_match false");
   refused("per_pass_conditioning false", &l, "{\"version\":3,\"loop_config\":{" LC ",\"per_pass_conditioning\":false}}", "per_pass_conditioning false");
   refused("version 2", &l, "{\"version\":2,\"loop_config\":{" LC "}}", "version: not one this build knows");
   refused("another arch", &l, "{\"version\":3,\"arch\":\"deepseek4\",\"loop_config\":{" LC "}}", "arch: qwen4_exp");
-  refused("another hidden size", &l, "{\"version\":3,\"loop_config\":{" LC ",\"hidden_size\":32}}", "hidden_size 32");
+  refused("another hidden size", &l, ta_replace(SIDECAR, "\"hidden_size\":16", "\"hidden_size\":32"), "hidden_size 32");
   refused("a core holding the Engram", &l, ta_fmt("{\"version\":3,\"loop_config\":{%s}}",
           "\"core_start\":1,\"core_end\":6,\"max_passes\":4,\"mixer_layers\":[3]"), "the Engram");
   refused("num_tensors not the file's", &l, "{\"version\":3,\"num_tensors\":99,\"loop_config\":{" LC "}}", "num_tensors 99");
-  refused("max_passes not the rows'", &l, "{\"version\":3,\"loop_config\":{" LC ",\"max_passes\":5}}", "max_passes 5");
-  refused("lora_rank not the tensors'", &l, "{\"version\":3,\"loop_config\":{" LC ",\"lora_rank\":4}}", "the sidecar's lora_rank 4");
-  refused("router rank 0 with routers", &l, "{\"version\":3,\"loop_config\":{" LC ",\"router_lora_rank\":0}}", "router_lora_rank 0");
+  refused("max_passes not the rows'", &l, ta_replace(SIDECAR, "\"max_passes\":4", "\"max_passes\":5"), "max_passes 5");
+  refused("lora_rank not the tensors'", &l, ta_replace(SIDECAR, "\"lora_rank\":2", "\"lora_rank\":4"),
+          "the sidecar's lora_rank 4");
+  refused("router rank 0 with routers", &l, ta_replace(SIDECAR, "\"router_lora_rank\":2", "\"router_lora_rank\":0"),
+          "router_lora_rank 0");
   refused("mixer_rank not the tensors'", &l, "{\"version\":3,\"loop_config\":{" LC ",\"mixer_rank\":8}}", "mixer_rank 8");
-  refused("mixer_layers missing a mixer", &l, "{\"version\":3,\"loop_config\":{" LC ",\"mixer_layers\":[4]}}", "does not list layer 3");
+  refused("mixer_layers missing a mixer", &l, ta_replace(SIDECAR, "\"mixer_layers\":[3]", "\"mixer_layers\":[4]"),
+          "does not list layer 3");
   refused("a v3 mixer every step, one missing", &l, ta_fmt("{\"version\":3,\"loop_config\":{%s}}",
           "\"core_start\":2,\"core_end\":6,\"max_passes\":4,\"coda_lora_layers\":2"), "core_steps.0.mixer.*: missing");
   TaList m = l;
@@ -135,6 +138,7 @@ static void refusals(void)
           "\"mixer_rank\":2,\"lora_rank\":2,\"coda_lora_rank\":2,\"lora_alpha\":8.0,\"coda_lora_layers\":2,"
           "\"mixer_layers\":[3],\"hc_count\":2,\"hidden_size\":16}}",
           "core_end");
+  refused("duplicate JSON key", &l, "{\"version\":3,\"version\":3,\"loop_config\":{" LC "}}", "duplicate");
   { /* Q4x repeatable() refuses a 1-layer core (matching DS4: end - start < 2) */
     char rerr[OSMOS_ERR] = "";
     TA_CHECK(!G->repeatable(G->fam, 4, 5, rerr) && strstr(rerr, "1-layer"));
@@ -262,6 +266,8 @@ static void folds(void)
     TA_CHECK(t < 32 && !seen[t] && (t % 16) * 2 + t / 16 == v);
     seen[t] = true;
   }
+  /* zero divisors (k_heads == 0 or v_heads < k_heads) must return v safely instead of SIGFPE */
+  TA_CHECK(recur_vhead_tiled(5, 0, 32) == 5 && recur_vhead_tiled(5, 32, 16) == 5);
   printf("  folds: A, B transposed; the pass gate on B; value heads tiled (qkv's V, z, out's inputs); BF16 widened;\n"
          "         a coda LoRA ungated; an all-zero B skipped; gates (base + pass) + rem, tanh by form\n");
 }

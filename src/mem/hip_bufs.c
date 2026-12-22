@@ -49,6 +49,11 @@ bool gpu_bufs_one(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes) { return 
 
 bool gpu_bufs_host(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes) { return one(b, l, p, bytes, true, 0); }
 
+bool gpu_bufs_host_portable(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes)
+{
+  return one(b, l, p, bytes, true, hipHostMallocPortable);
+}
+
 bool gpu_bufs_mapped(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes)
 {
   return one(b, l, p, bytes, true, hipHostMallocMapped | hipHostMallocCoherent);

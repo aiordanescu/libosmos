@@ -78,6 +78,8 @@ bool recur_schedule(const RecurSpec *s, int n_layers, uint32_t T, float omega, b
   if (prompt_split && end >= n_layers)
     return osmos_fail(err, "recur: Prompt-Split with no coda after the core [%d, %d): its rows' exit read nowhere",
                       start, end);
+  if (omega != 0.0f && end >= n_layers)
+    return osmos_fail(err, "recur: LoopCD (omega %g) with no coda after the core [%d, %d)", (double)omega, start, end);
   const int cd_pass = cd_first ? 0 : t - 2;
   memset(out, 0, sizeof *out);
   out->n_layers = n_layers, out->T = t, out->core_start = start, out->core_end = end;

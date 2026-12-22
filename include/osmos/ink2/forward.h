@@ -15,7 +15,6 @@ struct Q4xDflash;
    that many rows past what the next token reads */
 #define INK2_MAX_BACK 8
 #define INK2_MAX_RUNS 64 /* a step's sequences at most (ink2_step) */
-#define INK2_EXPERT_READERS 12 /* the experts' membrane's readers: DeepSeek's (FWD_FETCH_THREADS) */
 #define INK2_DRAFT_LANES 8 /* a draft pass's most sequences: MV_MAX_TOKENS, the fold matvec's rows a launch (its weights
                               read once for them all) */
 

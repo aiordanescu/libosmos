@@ -128,7 +128,7 @@ static void prefetch(Forward *f, int l, uint32_t picks)
   bool named[OPS_MAX_EXPERTS];
   if (fwd_prompt_ahead(f, l)) /* the experts the next router picks for these tokens (fwd_guess_queue's), not all */
   {
-    const uint32_t pk = (uint32_t)f->g->n_used < 6u ? (uint32_t)f->g->n_used : 6u;
+    const uint32_t pk = (uint32_t)f->g->n_used < FWD_GUESS_K ? (uint32_t)f->g->n_used : FWD_GUESS_K;
     ahead_union(f->r_guess, f->n, pk, pk, E, named);
   }
   else /* the last layer's: the next step's first, no guess for it */
@@ -476,10 +476,9 @@ bool fwd_moe(Forward *f, int l, char *err)
   const bool npu_gu = takes & 1, npu_dn = takes & 2;
   uint32_t nq[OPS_MAX_EXPERTS], parts = takes ? fwd_npu_pick(f, rt.expert, cnt_j, nd, nq) : 0;
   /* (moe_entries: in ascending count, then expert, then part - group()'s runs of one column-tile count) */
-  uint64_t key[OPS_MAX_EXPERTS + FWD_MAX_STEP * OPS_MAX_TOPK / MM_MAX_TOKENS];
   MoeEntry ent[OPS_MAX_EXPERTS + FWD_MAX_STEP * OPS_MAX_TOPK / MM_MAX_TOKENS];
   uint32_t ne2 = 0;
-  ok = ok && moe_entries(&rt, MM_MAX_TOKENS, ent, key, &ne2) && ne2 == ne;
+  ok = ok && moe_entries(&rt, MM_MAX_TOKENS, ent, &ne2) && ne2 == ne;
   const void *ex_g[OPS_MAX_EXPERTS], *ex_u[OPS_MAX_EXPERTS], *ex_d[OPS_MAX_EXPERTS];
   for (uint32_t j = 0; ok && j < nd; j++) /* wait once per distinct expert instead of per part */
   {

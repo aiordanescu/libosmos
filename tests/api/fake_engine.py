@@ -65,6 +65,9 @@ def answer(rid, prompt_n):
     if finish == "kv_full":
         out(f"ERR {rid} KV cache pool full")
         return
+    if finish == "wait_full":
+        out(f"ERR {rid} wait queue full")
+        return
     n = 0
     for t in ids:
         if is_stopped(rid):

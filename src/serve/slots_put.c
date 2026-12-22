@@ -7,7 +7,8 @@
 
 static bool same(const Entry *e, const int32_t *t, uint32_t n)
 {
-  return e->n == n && !memcmp(e->tokens, t, (uint64_t)n * sizeof *t);
+  return e->n == n && e->tokens[0] == t[0] && e->tokens[n - 1] == t[n - 1] &&
+         !memcmp(e->tokens, t, (uint64_t)n * sizeof *t);
 }
 
 /* drop any existing entry with identical tokens OR identical filename; unlink_disk false when the new files already
@@ -50,46 +51,42 @@ static bool commit_dir_entry(Slots *s, Entry *e, const int32_t *tokens, uint32_t
   return true;
 }
 
-/* evict unpinned RAM LRU entries until a new RAM entry of `bytes` fits, excluding any existing entry we will replace */
+/* evict unpinned RAM LRU entries (and wait on inflight spills) until a new RAM entry of `bytes` fits within both
+   o.cap and unified o.ram_bytes (ram_bytes + inflight_bytes), excluding any existing RAM entry we will replace */
 static bool make_ram_space_before_put(Slots *s, const int32_t *tokens, uint32_t n, const char *name, uint64_t bytes,
                                       bool *can_fit)
 {
   *can_fit = true;
+  const uint64_t room = s->o.ram_bytes - bytes;
   for (;;)
   {
+    slots_async_reap(s);
     uint32_t dup_n = 0;
     uint64_t dup_b = 0;
     for (uint32_t i = 0; i < s->n; i++)
       if (s->e[i].state && (same(&s->e[i], tokens, n) || !strcmp(s->e[i].name, name)))
         dup_n++, dup_b += s->e[i].bytes;
     const uint32_t after_n = s->n_ram - dup_n + 1u;
-    const uint64_t after_b = s->ram_bytes - dup_b;
-    if (after_n <= s->o.cap && bytes <= s->o.ram_bytes - after_b)
+    const uint64_t after_b = (s->ram_bytes - dup_b) + s->inflight_bytes;
+    if (after_n <= s->o.cap && after_b <= room)
       return true;
+    if (after_n <= s->o.cap && s->inflight_n > 0)
+    {
+      (void)slots_async_wait_oldest(s);
+      continue;
+    }
     int64_t victim = -1;
     for (uint32_t i = 0; i < s->n; i++)
       if (s->e[i].state && (int64_t)i != s->pin && !same(&s->e[i], tokens, n) && strcmp(s->e[i].name, name) != 0 &&
-          (victim < 0 || s->e[i].used < s->e[victim].used))
+          (victim < 0 || slots_entry_older(&s->e[i], &s->e[victim])))
         victim = (int64_t)i;
     if (victim < 0)
     {
       *can_fit = false; /* only pinned RAM entries remain: caller drops the new entry without failing */
       return true;
     }
-    if (!s->dir)
-    {
-      slots_drop(s, (uint32_t)victim);
-      s->evictions++;
-      continue;
-    }
-    uint32_t idx = (uint32_t)victim;
-    if (!slots_to_dir(s, &idx))
-    {
-      slots_drop(s, idx);
-      s->evictions++;
+    if (!slots_evict_ram_idx(s, (uint32_t)victim))
       return false;
-    }
-    slots_trim_dir(s, (int64_t)idx);
   }
 }
 
@@ -155,6 +152,26 @@ int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t b
   return best;
 }
 
+bool slots_touch(Slots *s, const int32_t *tokens, uint32_t n)
+{
+  if (!s || !tokens || !n)
+    return false;
+  slots_async_reap(s);
+  for (uint32_t i = 0; i < s->n; i++)
+    if (same(&s->e[i], tokens, n))
+    {
+      s->e[i].used = slots_stamp(s);
+      return true;
+    }
+  return false;
+}
+
+void slots_poll(Slots *s)
+{
+  if (s)
+    slots_async_reap(s);
+}
+
 uint32_t slots_shared(const Slots *s, const int32_t *prompt, uint32_t n)
 {
   uint32_t best = 0;
@@ -162,6 +179,8 @@ uint32_t slots_shared(const Slots *s, const int32_t *prompt, uint32_t n)
   {
     const Entry *e = &s->e[i];
     const uint32_t m = e->n < n ? e->n : n;
+    if (m <= best || e->tokens[best] != prompt[best])
+      continue;
     uint32_t k = 0;
     while (k < m && e->tokens[k] == prompt[k])
       k++;
@@ -174,6 +193,8 @@ typedef struct FilePieces
 {
   FILE *f;
   uint64_t done;
+  uint64_t limit;
+  bool io_err;
 } FilePieces;
 
 static bool file_sink(void *ctx, const void *bytes, uint64_t n)
@@ -188,8 +209,13 @@ static bool file_sink(void *ctx, const void *bytes, uint64_t n)
 static bool file_source(void *ctx, void *bytes, uint64_t n)
 {
   FilePieces *p = ctx;
+  if (n > p->limit - p->done)
+    return false; /* caller asked past state's bytes: not a backing-file I/O error */
   if (fread(bytes, 1, n, p->f) != n)
+  {
+    p->io_err = true;
     return false;
+  }
   p->done += n;
   return true;
 }
@@ -229,25 +255,34 @@ bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t byte
   memcpy(e.name, name, sizeof e.name);
   char bin_fn[SLOTS_NAME_CAP + 16], tmp_fn[SLOTS_NAME_CAP + 64];
   snprintf(bin_fn, sizeof bin_fn, "%s.bin", e.name);
-  FilePieces fp = {slots_open_tmp(s, bin_fn, tmp_fn, sizeof tmp_fn), 0};
+  FilePieces fp = {slots_open_tmp(s, bin_fn, tmp_fn, sizeof tmp_fn), 0, bytes, false};
   const bool wrote = fp.f && save(ctx, file_sink, &fp) && fp.done == bytes;
   if (!slots_commit_tmp(s, fp.f, tmp_fn, bin_fn, wrote))
     return free(e.tokens), slots_fail(err, "a conversation's state could not be written to the folder");
   return commit_dir_entry(s, &e, tokens, n, name, kept, err);
 }
 
-static bool load_entry_bytes(const Slots *s, const Entry *e, SlotsLoad load, void *ctx)
+static bool load_entry_bytes(const Slots *s, const Entry *e, SlotsLoad load, void *ctx, bool *io_err)
 {
+  if (io_err)
+    *io_err = false;
   const uint8_t *ram = e->state ? e->state : (e->spill ? e->spill->state : NULL);
   if (ram)
   {
     MemPieces m = {ram, 0, e->bytes};
     return load(ctx, e->bytes, mem_source, &m) && m.at == e->bytes;
   }
-  FilePieces fp = {slots_open_bin_read(s, e->name), 0};
-  const bool ok = fp.f && load(ctx, e->bytes, file_source, &fp) && fp.done == e->bytes;
-  if (fp.f)
-    fclose(fp.f);
+  FilePieces fp = {slots_open_bin_read(s, e->name), 0, e->bytes, false};
+  if (!fp.f)
+  {
+    if (io_err)
+      *io_err = true;
+    return false;
+  }
+  const bool ok = load(ctx, e->bytes, file_source, &fp) && fp.done == e->bytes;
+  fclose(fp.f);
+  if (io_err)
+    *io_err = fp.io_err;
   return ok;
 }
 
@@ -256,12 +291,13 @@ bool slots_take_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err
   if (!s || id < 0 || (uint64_t)id >= s->n || !load)
     return slots_fail(err, "no such conversation, or no load");
   Entry *e = &s->e[id];
-  const bool ok = load_entry_bytes(s, e, load, ctx);
+  const bool ok = load_entry_bytes(s, e, load, ctx, NULL);
   if (e->spill)
     (void)slots_async_wait_entry(s, (uint32_t)id, true, true);
   else if (!e->state)
     slots_unlink_entry(s, e->name);
   slots_drop(s, (uint32_t)id);
+  slots_async_reap(s);
   return ok || slots_fail(err, "a kept conversation's state could not be taken back");
 }
 
@@ -269,10 +305,17 @@ bool slots_read_stream(Slots *s, int64_t id, SlotsLoad load, void *ctx, char err
 {
   if (!s || id < 0 || (uint64_t)id >= s->n || !load)
     return slots_fail(err, "no such conversation, or no load");
-  Entry *e = &s->e[id];
-  const bool ok = load_entry_bytes(s, e, load, ctx);
+  bool io_err = false;
+  const bool ok = load_entry_bytes(s, &s->e[id], load, ctx, &io_err);
   if (ok)
-    e->used = slots_stamp(s);
+    s->e[id].used = slots_stamp(s);
+  else if (io_err && !s->e[id].state && !s->e[id].spill)
+  {
+    /* Missing/truncated backing .bin: drop broken entry so shorter valid prefixes stay findable */
+    slots_unlink_entry(s, s->e[id].name);
+    slots_drop(s, (uint32_t)id);
+  }
+  slots_async_reap(s);
   return ok || slots_fail(err, "a kept conversation's state could not be read back");
 }
 
@@ -290,18 +333,13 @@ bool slots_flush(Slots *s, char err[OSMOS_ERR])
       i++;
       continue;
     }
-    Entry *e = &s->e[i];
-    if (!slots_write_bin(s, e->name, e->state, e->bytes) || !slots_write_meta(s, e))
+    if (!slots_write_entry_sync(s, &s->e[i]))
     {
-      slots_unlink_entry(s, e->name);
       slots_drop(s, i);
       s->evictions++;
       ok = false;
       continue; /* flush remaining RAM entries & still enforce folder cap below */
     }
-    free(e->state);
-    e->state = NULL;
-    s->n_ram--, s->ram_bytes -= e->bytes, s->dir_bytes += e->bytes;
     i++;
   }
   int64_t last = -1;
@@ -319,11 +357,18 @@ bool slots_room(Slots *s, uint64_t bytes, char err[OSMOS_ERR])
   if (!s || bytes > s->o.ram_bytes)
     return slots_fail(err, "a state larger than RAM's room for kept conversations");
   slots_async_reap(s);
-  while (s->n_ram >= s->o.cap || s->ram_bytes > s->o.ram_bytes - bytes)
+  const uint64_t room = s->o.ram_bytes - bytes;
+  while (s->n_ram >= s->o.cap || slots_live_ram_bytes(s) > room)
   {
-    if (slots_lru(s, false, -1) < 0)
+    if (s->n_ram < s->o.cap && s->inflight_n > 0)
+    {
+      (void)slots_async_wait_oldest(s);
+      continue;
+    }
+    const int64_t victim = slots_lru(s, false, -1);
+    if (victim < 0)
       return slots_fail(err, "a pinned conversation holds RAM");
-    if (!slots_evict_ram_one(s))
+    if (!slots_evict_ram_idx(s, (uint32_t)victim))
       return slots_fail(err, "a conversation could not be written to the folder");
   }
   return true;

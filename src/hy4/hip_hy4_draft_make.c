@@ -17,7 +17,6 @@
 #include "osmos/run/gpu.h"
 
 #define DFLY_PREFIX "model.dfly_layers."
-#define DFLY_READ_PIECE (64u << 20)
 
 static const GgufTensor *need(const Gguf *g, const char *name, uint64_t d0, uint64_t d1, char *err)
 {
@@ -81,7 +80,7 @@ static bool matrix(struct Hy4Dfly *d, const GgufTensor *t, void *pin, const void
       if (!ok)
         return false;
     }
-    else if (gpu_read_tensor(d->bufs.ledger, d->st, t, pin, DFLY_READ_PIECE, slot) ||
+    else if (gpu_read_tensor(d->bufs.ledger, d->st, t, pin, GPU_READ_PIECE, slot) ||
              !gpu_bufs_adopt(&d->bufs, d->bufs.ledger, slot, t->bytes))
     {
       if (*slot)
@@ -151,7 +150,7 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
     return hy4_dfly_free(f), false;
   void *pin = NULL;
   if (!(d->dev = calloc(d->st->n_tensors, sizeof *d->dev)) ||
-      ledger_host_malloc(f->ledger, &pin, DFLY_READ_PIECE, 0) != hipSuccess)
+      ledger_host_malloc(f->ledger, &pin, GPU_READ_PIECE, 0) != hipSuccess)
     return hy4_dfly_free(f), fail_dfly(f, err, "out of memory (DFly2's table or a pinned piece)");
   bool ok = true;
   {
@@ -236,8 +235,8 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
     {
       void *tg = NULL, *tu = NULL;
       ok = (hy4_alloc(&d->bufs, &d->corr_gu, cg->bytes + cu->bytes) &&
-            !gpu_read_tensor(d->bufs.ledger, d->st, cg, pin, DFLY_READ_PIECE, &tg) &&
-            !gpu_read_tensor(d->bufs.ledger, d->st, cu, pin, DFLY_READ_PIECE, &tu) &&
+            !gpu_read_tensor(d->bufs.ledger, d->st, cg, pin, GPU_READ_PIECE, &tg) &&
+            !gpu_read_tensor(d->bufs.ledger, d->st, cu, pin, GPU_READ_PIECE, &tu) &&
             hipMemcpy(d->corr_gu, tg, cg->bytes, hipMemcpyDeviceToDevice) == hipSuccess &&
             hipMemcpy((uint8_t *)d->corr_gu + cg->bytes, tu, cu->bytes, hipMemcpyDeviceToDevice) == hipSuccess) ||
            fail_dfly(f, err, "DFly2: corr_gu BF16 not made");

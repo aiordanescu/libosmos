@@ -2,10 +2,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "chat_common.h"
+#include "chat_m5_impl.h"
 #include "chat_parse_impl.h"
-#include "osmos/err.h"
-#include "osmos/text/chat_m5.h"
 
 /* Mistral 5 (v15) completion parser, streaming header classifier, and loose fallback (osmos/text/chat_m5.h) */
 
@@ -15,57 +13,32 @@ const char *const m5chat_refused[] = {
     "[TOOL_CONTENT]", M5CHAT_IMAGE_PAD,  "[IMG_BREAK]",    "[IMG_END]",         M5CHAT_THINK,  M5CHAT_ARGS,
     M5CHAT_CALL_ID,  M5CHAT_CALLS,       NULL};
 
-static bool name_ok(const char *s, size_t n)
-{
-  if (!s || !n)
-    return false;
-  for (size_t i = 0; i < n; i++)
-  {
-    const unsigned char c = (unsigned char)s[i];
-    if (c < 0x20u || c == '[' || c == '<')
-      return false;
-  }
-  return true;
-}
-
-static bool begins(const char *p, size_t n, const char *lit)
-{
-  const size_t k = strlen(lit);
-  return n < k && !memcmp(p, lit, n);
-}
-
-static bool starts_lit(const char *p, size_t n, const char *lit)
-{
-  const size_t k = strlen(lit);
-  return n >= k && !memcmp(p, lit, k);
-}
-
 long m5chat_header(const char *p, size_t n, M5chatBlock *kind)
 {
   if (!n)
     return M5CHAT_HOLD;
-  if (starts_lit(p, n, M5CHAT_THINK))
+  if (!p || !kind)
+    return 0;
+  if (cspan_starts_at(p, n, M5CHAT_THINK))
     return *kind = M5CHAT_BLOCK_THINKING, (long)strlen(M5CHAT_THINK);
-  if (begins(p, n, M5CHAT_THINK))
+  if (cspan_begins(p, n, M5CHAT_THINK))
     return M5CHAT_HOLD;
-  if (starts_lit(p, n, M5CHAT_CALLS))
+  if (cspan_starts_at(p, n, M5CHAT_CALLS))
     return *kind = M5CHAT_BLOCK_CALL, 0;
-  if (begins(p, n, M5CHAT_CALLS))
+  if (cspan_begins(p, n, M5CHAT_CALLS))
     return M5CHAT_HOLD;
-  if (starts_lit(p, n, M5CHAT_EOS))
+  if (cspan_starts_at(p, n, M5CHAT_EOS))
     return *kind = M5CHAT_BLOCK_END, 0;
-  if (begins(p, n, M5CHAT_EOS))
+  if (cspan_begins(p, n, M5CHAT_EOS))
     return M5CHAT_HOLD;
   return *kind = M5CHAT_BLOCK_TEXT, 0;
 }
-
-static bool is_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
 /* scan one complete JSON object {...} starting at s[0..n), respecting JSON strings and escapes; returns length or 0 */
 static size_t scan_json_object(const char *s, size_t n)
 {
   size_t i = 0;
-  while (i < n && is_ws(s[i]))
+  while (i < n && cspan_is_ws(s[i]))
     i++;
   if (i >= n || s[i] != '{')
     return 0;
@@ -110,7 +83,7 @@ static bool parse_calls(Span s, const char *shape, const char *text, JsonBuf *ca
     const char *at_id = memmem(s.p, (size_t)(at_args - s.p), M5CHAT_CALL_ID, strlen(M5CHAT_CALL_ID));
     const Span name_sh = {s.p, (size_t)((at_id ? at_id : at_args) - s.p)};
     const Span name_tx = cspan_on(name_sh, shape, text);
-    if (!name_sh.n || !cspan_clean(name_sh, m5chat_refused) || !name_ok(name_tx.p, name_tx.n))
+    if (!name_sh.n || !cspan_clean(name_sh, m5chat_refused) || !m5chat_name_ok(name_tx.p, name_tx.n))
       return osmos_fail(err, "invalid tool call name");
     if (at_id)
     {
@@ -143,9 +116,7 @@ static bool parse_calls(Span s, const char *shape, const char *text, JsonBuf *ca
     free(dumped.p);
     if (calls->oom)
       return osmos_fail(err, "out of memory");
-    s = cspan_past(s, obj_n);
-    while (s.n && is_ws(s.p[0]))
-      s = cspan_past(s, 1);
+    s = cspan_lstrip(cspan_past(s, obj_n));
   }
   return true;
 }
@@ -176,20 +147,17 @@ bool m5chat_parse_shaped(const char *text, const char *shape, size_t len, JsonBu
   const Span content = cspan_on(content_sh, shape, text);
 
   JsonBuf calls = {0};
+  json_puts(&calls, "[");
   if (at_call)
   {
     const Span tail = cspan_past(s, (size_t)(at_call - s.p));
     if (!parse_calls(tail, shape, text, &calls, err))
       return free(calls.p), false;
   }
-  JsonBuf arr = {0};
-  json_puts(&arr, "[");
-  if (calls.n)
-    json_put(&arr, calls.p, calls.n);
-  json_puts(&arr, "]");
-  chat_emit_assistant(out, content.p, content.n, reason.p, reason.n, arr.p, arr.n);
-  const bool oom = calls.oom || arr.oom || out->oom;
-  free(calls.p), free(arr.p);
+  json_puts(&calls, "]");
+  chat_emit_assistant(out, content.p, content.n, reason.p, reason.n, calls.p, calls.n);
+  const bool oom = calls.oom || out->oom;
+  free(calls.p);
   return oom ? osmos_fail(err, "out of memory") : true;
 }
 
@@ -200,8 +168,13 @@ bool m5chat_parse(const char *text, size_t len, JsonBuf *out, char err[OSMOS_ERR
 
 void m5chat_loose(const char *text, const char *shape, size_t len, JsonBuf *out)
 {
-  if (!text || !shape || !out)
+  if (!out)
     return;
+  if (!text || !shape)
+  {
+    out->oom = true;
+    return;
+  }
   const size_t ne = strlen(M5CHAT_EOS);
   if (len >= ne && !memcmp(shape + len - ne, M5CHAT_EOS, ne))
     len -= ne;

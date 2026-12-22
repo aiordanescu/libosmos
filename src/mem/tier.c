@@ -3,13 +3,17 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
 static int cmp_tier(const void *pa, const void *pb)
 {
   const MemTier *a = pa, *b = pb;
-  if (a->bw_gbps != b->bw_gbps)
+  const bool an = isnan(a->bw_gbps), bn = isnan(b->bw_gbps);
+  if (an != bn)
+    return an ? 1 : -1;
+  if (!an && a->bw_gbps != b->bw_gbps)
     return a->bw_gbps > b->bw_gbps ? -1 : 1;
   if (a->kind != b->kind)
     return a->kind < b->kind ? -1 : 1;
@@ -81,7 +85,7 @@ bool mem_gpu_layer_split(uint32_t n_layers, const uint64_t *layer_bytes, uint32_
   }
   for (uint32_t d = 0; d < n_gpus; d++)
   {
-    if (dev_fixed[d] > dev_vram[d])
+    if (dev_fixed[d] > dev_vram[d] || !isfinite(dev_bw[d]))
       return false;
     avail[d] = dev_vram[d] - dev_fixed[d];
     if (avail[d] > UINT64_MAX - total_avail)
@@ -100,12 +104,10 @@ bool mem_gpu_layer_split(uint32_t n_layers, const uint64_t *layer_bytes, uint32_
 
   /* Compute bandwidth-weighted target byte budget per device, water-filling clamped to avail[d] */
   double score[OSMOS_MAX_GPUS];
-  double score_sum = 0.0;
   for (uint32_t d = 0; d < n_gpus; d++)
   {
     const double bw = dev_bw[d] > 0.0 ? dev_bw[d] : 1.0;
     score[d] = bw * (double)avail[d];
-    score_sum += score[d];
   }
   double target[OSMOS_MAX_GPUS] = {0};
   bool pinned[OSMOS_MAX_GPUS] = {false};
@@ -142,7 +144,7 @@ bool mem_gpu_layer_split(uint32_t n_layers, const uint64_t *layer_bytes, uint32_
   uint64_t suffix_avail[OSMOS_MAX_GPUS + 1];
   suffix_avail[n_gpus] = 0;
   for (int d = (int)n_gpus - 1; d >= 0; d--)
-    suffix_avail[d] = suffix_avail[d + 1] + avail[d];
+    suffix_avail[d] = avail[d] > UINT64_MAX - suffix_avail[d + 1] ? UINT64_MAX : suffix_avail[d + 1] + avail[d];
 
   uint32_t cur = 0;
   uint64_t rem_layer_bytes = total_layers;
@@ -203,6 +205,7 @@ bool mem_parse_devices(const char *spec, int max_devs, int out_devs[OSMOS_MAX_GP
     return true;
   }
   uint32_t n = 0;
+  int seen[OSMOS_MAX_GPUS];
   const char *p = spec;
   for (;;)
   {
@@ -216,11 +219,14 @@ bool mem_parse_devices(const char *spec, int max_devs, int out_devs[OSMOS_MAX_GP
     if (errno || end == p || v > (unsigned long)INT_MAX || (*end && *end != ','))
       return osmos_fail(err, "--devices '%s': invalid GPU id list", spec);
     const int id = (int)v;
-    if (max_devs > 0 && id >= max_devs)
+    if (max_devs <= 0)
+      return osmos_fail(err, "--devices: no GPUs available");
+    if (id >= max_devs)
       return osmos_fail(err, "--devices: GPU %d out of range (0..%d)", id, max_devs - 1);
     for (uint32_t i = 0; i < n; i++)
-      if (out_devs && out_devs[i] == id)
+      if (seen[i] == id)
         return osmos_fail(err, "--devices: duplicate GPU id %d", id);
+    seen[n] = id;
     if (out_devs)
       out_devs[n] = id;
     n++;

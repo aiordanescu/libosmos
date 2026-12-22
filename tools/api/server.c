@@ -37,9 +37,8 @@ static void on_stop(int sig)
   }
 }
 
-/* bind IPv4 / IPv6 / localhost non-blocking listening socket; supports port == 0 (OS ephemeral port) */
-int server_listen(const char *host, int port, int backlog, int *port_out, bool *loopback_out, char host_out[64],
-                  char err[OSMOS_ERR])
+static bool parse_host_addr(const char *host, int port, struct sockaddr_storage *ss, socklen_t *slen, int *family,
+                            bool *is_loop, char host_out[64], char err[OSMOS_ERR])
 {
   const char *addr_s = !strcmp(host, "localhost") ? "127.0.0.1" : host;
   char stripped[64];
@@ -50,29 +49,49 @@ int server_listen(const char *host, int port, int backlog, int *port_out, bool *
     stripped[alen - 2] = 0;
     addr_s = stripped;
   }
-  struct sockaddr_storage ss;
-  memset(&ss, 0, sizeof ss);
-  socklen_t slen = 0;
-  int family = AF_INET;
-  bool is_loop = false;
-  struct sockaddr_in *a4 = (struct sockaddr_in *)&ss;
-  struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&ss;
+  memset(ss, 0, sizeof *ss);
+  struct sockaddr_in *a4 = (struct sockaddr_in *)ss;
+  struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)ss;
   if (inet_pton(AF_INET, addr_s, &a4->sin_addr) == 1)
   {
     a4->sin_family = AF_INET, a4->sin_port = htons((uint16_t)port);
-    slen = sizeof *a4, family = AF_INET;
-    is_loop = (ntohl(a4->sin_addr.s_addr) >> 24) == 127u;
-    snprintf(host_out, 64, "%s", addr_s);
+    *slen = sizeof *a4, *family = AF_INET;
+    *is_loop = (ntohl(a4->sin_addr.s_addr) >> 24) == 127u;
+    if (host_out)
+      snprintf(host_out, 64, "%s", addr_s);
+    return true;
   }
-  else if (inet_pton(AF_INET6, addr_s, &a6->sin6_addr) == 1)
+  if (inet_pton(AF_INET6, addr_s, &a6->sin6_addr) == 1)
   {
     a6->sin6_family = AF_INET6, a6->sin6_port = htons((uint16_t)port);
-    slen = sizeof *a6, family = AF_INET6;
-    is_loop = IN6_IS_ADDR_LOOPBACK(&a6->sin6_addr) != 0;
-    snprintf(host_out, 64, "[%.60s]", addr_s);
+    *slen = sizeof *a6, *family = AF_INET6;
+    *is_loop = IN6_IS_ADDR_LOOPBACK(&a6->sin6_addr) != 0;
+    if (host_out)
+      snprintf(host_out, 64, "[%.60s]", addr_s);
+    return true;
   }
-  else
-    return osmos_fail(err, "--host %.64s: not localhost, an IPv4 address, or an IPv6 address", host), -1;
+  return osmos_fail(err, "--host %.64s: not localhost, an IPv4 address, or an IPv6 address", host);
+}
+
+bool server_valid_host(const char *host, char err[OSMOS_ERR])
+{
+  struct sockaddr_storage ss;
+  socklen_t slen = 0;
+  int family = AF_INET;
+  bool is_loop = false;
+  return parse_host_addr(host, 0, &ss, &slen, &family, &is_loop, NULL, err);
+}
+
+/* bind IPv4 / IPv6 / localhost non-blocking listening socket; supports port == 0 (OS ephemeral port) */
+int server_listen(const char *host, int port, int backlog, int *port_out, bool *loopback_out, char host_out[64],
+                  char err[OSMOS_ERR])
+{
+  struct sockaddr_storage ss;
+  socklen_t slen = 0;
+  int family = AF_INET;
+  bool is_loop = false;
+  if (!parse_host_addr(host, port, &ss, &slen, &family, &is_loop, host_out, err))
+    return -1;
   const int fd = socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1;
   if (fd < 0)
     return osmos_fail(err, "socket(%s): %s", host, strerror(errno)), -1;
@@ -140,6 +159,12 @@ static void *conn_worker(void *arg)
   if (a->conns == 0)
     pthread_cond_broadcast(&a->conn_cv);
   pthread_mutex_unlock(&a->conn_mu);
+  if (a->wake_wfd >= 0)
+  {
+    const char b = 'c';
+    const ssize_t wr = write(a->wake_wfd, &b, 1);
+    (void)wr;
+  }
   return NULL;
 }
 
@@ -189,9 +214,9 @@ static bool drain_conns(Api *a, int wait_s)
 
 /* wait briefly for clean responses, force-close remaining sockets, then unconditionally join every worker thread
    so no worker can ever outlive slots[] or Api teardown (SCOPE.md ownership invariant) */
-static void finish_active_conns(Api *a, ConnSlot slots[API_CONNS_MAX])
+static void finish_active_conns(Api *a, ConnSlot slots[API_CONNS_MAX], int wait_s)
 {
-  if (!drain_conns(a, 2))
+  if (wait_s <= 0 || !drain_conns(a, wait_s))
     shutdown_active_conns(a);
   for (int i = 0; i < API_CONNS_MAX; i++)
   {
@@ -210,9 +235,9 @@ static void finish_active_conns(Api *a, ConnSlot slots[API_CONNS_MAX])
 
 static void reject_fast(int fd, const char *msg)
 {
-  const struct timeval quick = {0, 50000}; /* 50ms: never stall accept loop */
+  const struct timeval quick = {0, API_REJECT_TIMEO_US};
   (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &quick, sizeof quick);
-  http_error_head(&(Http){.fd = fd}, 503, msg, NULL, NULL, "Retry-After: 1\r\n");
+  http_error_head(&(Http){.fd = fd}, 503, msg, NULL, NULL, API_RETRY_AFTER_BUSY);
   http_linger(fd, false);
   close(fd);
 }
@@ -246,7 +271,8 @@ int server_run(Api *a, int lfd)
               : was_ready ? "stopping: the engine's conversations set aside"
                           : "stopping while engine is loading");
       const bool clean = engine_quit(&a->engine, force ? 0 : API_QUIT_S, &g_stop_count);
-      finish_active_conns(a, slots);
+      const bool force_after = atomic_load_explicit(&g_stop_count, memory_order_relaxed) >= 2;
+      finish_active_conns(a, slots, force_after ? 0 : API_DRAIN_S);
       fprintf(stderr, "osmos-api: %s\n", clean ? "the engine ended" : "the engine killed (it did not end in time)");
       exit_code = clean ? 0 : 1;
       break;
@@ -256,14 +282,14 @@ int server_run(Api *a, int lfd)
     if (snap.dead)
     {
       close(lfd);
-      (void)engine_quit(&a->engine, 2, &g_stop_count);
-      finish_active_conns(a, slots);
+      (void)engine_quit(&a->engine, API_DRAIN_S, &g_stop_count);
+      finish_active_conns(a, slots, API_DRAIN_S);
       fprintf(stderr, "osmos-api: the engine exited: this server with it\n");
       exit_code = 1;
       break;
     }
     struct pollfd pfds[2] = {{.fd = lfd, .events = POLLIN}, {.fd = a->wake_rfd, .events = POLLIN}};
-    const int pr = poll(pfds, a->wake_rfd >= 0 ? 2 : 1, API_POLL_MS);
+    const int pr = poll(pfds, a->wake_rfd >= 0 ? 2 : 1, a->wake_rfd >= 0 ? -1 : API_POLL_MS);
     if (pr <= 0)
       continue;
     if (a->wake_rfd >= 0 && (pfds[1].revents & POLLIN))
@@ -274,8 +300,11 @@ int server_run(Api *a, int lfd)
     }
     if (!(pfds[0].revents & POLLIN))
       continue;
-    for (;;)
+    const int accept_cap = a->max_conns > 0 ? a->max_conns : API_CONNS;
+    for (int accepted = 0; accepted < accept_cap; accepted++)
     {
+      if (atomic_load_explicit(&g_stop_count, memory_order_relaxed))
+        break;
       const int fd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
       if (fd < 0)
       {
@@ -284,7 +313,7 @@ int server_run(Api *a, int lfd)
         if (errno == EMFILE || errno == ENFILE)
         {
           fprintf(stderr, "osmos-api: accept4: %s (backing off)\n", strerror(errno));
-          usleep(20 * 1000);
+          usleep(API_EMFILE_BACKOFF_US);
         }
         break;
       }

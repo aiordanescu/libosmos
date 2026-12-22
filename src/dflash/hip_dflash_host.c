@@ -175,30 +175,21 @@ static bool std_mat_n(void *c, const GgufTensor *const *t, const uint32_t *rows,
                                  cols, s->x16, n, s->stream)
                  : mm_tokens(ty, std_dev(c, t[0]), rows[0], y[0], ys[0], std_dev(c, t[1]), rows[1], y[1], ys[1], cols,
                              x, xs, n, s->x16, s->df_overflow, false, s->stream);
-    for (uint32_t i = 0; i < 2; i++)
-    {
-      const uint32_t ti = std_type(c, t[i]);
-      if (ready && n <= cap && std_mm_takes(s, ti, rows[i], cols))
-      {
-        if (!mm_tokens_x16(ti, std_dev(c, t[i]), rows[i], y[i], ys[i], NULL, 0, NULL, 0, cols, s->x16, n, s->stream))
-          return false;
-      }
-      else if (!std_mat(c, t[i], rows[i], cols, x, xs, n, y[i], ys[i]))
-        return false;
-    }
-    return true;
   }
-  const uint32_t ty = std_type(c, t[0]);
-  bool all_mm = k <= MM_BATCH_MAX && n <= MM_BATCH_TOKENS && n <= cap && std_mm_takes(s, ty, rows[0], cols);
-  for (uint32_t i = 1; all_mm && i < k; i++)
-    all_mm = std_type(c, t[i]) == ty && std_mm_takes(s, ty, rows[i], cols);
-  if (all_mm)
+  else
   {
-    MmPart parts[MM_BATCH_MAX];
-    for (uint32_t i = 0; i < k; i++)
-      parts[i] = (MmPart){std_dev(c, t[i]), rows[i], s->x16, y[i], ys[i]};
-    return (ready || mm_x16(x, xs, n, cols, s->x16, s->df_overflow, s->stream)) &&
-           mm_batch(ty, cols, parts, k, n, s->stream);
+    const uint32_t ty = std_type(c, t[0]);
+    bool all_mm = k <= MM_BATCH_MAX && n <= MM_BATCH_TOKENS && n <= cap && std_mm_takes(s, ty, rows[0], cols);
+    for (uint32_t i = 1; all_mm && i < k; i++)
+      all_mm = std_type(c, t[i]) == ty && std_mm_takes(s, ty, rows[i], cols);
+    if (all_mm)
+    {
+      MmPart parts[MM_BATCH_MAX];
+      for (uint32_t i = 0; i < k; i++)
+        parts[i] = (MmPart){std_dev(c, t[i]), rows[i], s->x16, y[i], ys[i]};
+      return (ready || mm_x16(x, xs, n, cols, s->x16, s->df_overflow, s->stream)) &&
+             mm_batch(ty, cols, parts, k, n, s->stream);
+    }
   }
   for (uint32_t i = 0; i < k; i++)
   {
@@ -280,6 +271,12 @@ static void invalidate_cursor(const DfBatchCtx *b, DfCursor *c, int32_t pos)
   df_cursor_reset(c, pos, b->next_gen ? b->next_gen(b->host_ctx) : c->gen + 1u);
 }
 
+static void invalidate_group(const DfBatchCtx *b, const DfSeqView *lanes, uint32_t n_lanes)
+{
+  for (uint32_t i = 0; i < n_lanes; i++)
+    invalidate_cursor(b, lanes[i].cursor, lanes[i].pos);
+}
+
 static bool sweep_async_overflow(const DfBatchCtx *b, char err[OSMOS_ERR])
 {
   if (!b->df_pin_overflow || !*b->df_pin_overflow)
@@ -295,21 +292,14 @@ static bool sweep_async_overflow(const DfBatchCtx *b, char err[OSMOS_ERR])
 }
 
 static bool seed_group(const DfBatchCtx *b, const DfSeqView *lanes, const int32_t *ef, const int32_t *to,
-                       const uint32_t *ns, uint32_t n_lanes, bool use_mm, char err[OSMOS_ERR])
+                       const uint32_t *ns, uint32_t n_lanes, bool contig, bool use_mm, char err[OSMOS_ERR])
 {
   const uint32_t T = (uint32_t)b->df->geo.n_taps * (uint32_t)b->df->geo.n_embd;
   DfRings r[DF_BATCH_MAX];
   const float *src0 = b->taps_base + (uint64_t)(lanes[0].step_t0 + (uint32_t)(ef[0] - lanes[0].step_pos0)) * T;
-  bool contig = true;
   uint64_t total = 0;
   for (uint32_t i = 0; i < n_lanes; i++)
-  {
-    r[i] = lanes[i].rings;
-    const float *srci = b->taps_base + (uint64_t)(lanes[i].step_t0 + (uint32_t)(ef[i] - lanes[i].step_pos0)) * T;
-    if (srci != src0 + total * T)
-      contig = false;
-    total += ns[i];
-  }
+    r[i] = lanes[i].rings, total += ns[i];
   const float *taps = src0;
   if (!contig)
   {
@@ -327,8 +317,7 @@ static bool seed_group(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
   DfHost h;
   if (!b->make_host(b->host_ctx, use_mm, &h) || !df_seed_lanes(&h, b->df, b->d, r, n_lanes, taps, ef, ns))
   {
-    for (uint32_t i = 0; i < n_lanes; i++)
-      invalidate_cursor(b, lanes[i].cursor, lanes[i].pos);
+    invalidate_group(b, lanes, n_lanes);
     return b->cleanup_err(b->host_ctx), osmos_fail(err, "a GPU call failed (the drafter's context)");
   }
   if (b->st_busy)
@@ -336,23 +325,31 @@ static bool seed_group(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
   if (use_mm && b->seed_mm_retry)
   {
     if (!gpu_stream_wait(b->d->wait_ev, b->stream, false))
+    {
+      invalidate_group(b, lanes, n_lanes);
       return b->cleanup_err(b->host_ctx), osmos_fail(err, "a GPU call failed (the drafter's context)");
+    }
     if (b->st_busy)
       *b->st_busy = false;
     if (b->df_pin_overflow && *b->df_pin_overflow)
     {
       if (!b->reset_ovf(b->host_ctx, err))
+      {
+        invalidate_group(b, lanes, n_lanes);
         return false;
+      }
       df_ovf_record_overflow(b->ovf);
       if (!b->make_host(b->host_ctx, false, &h) || !df_seed_lanes(&h, b->df, b->d, r, n_lanes, taps, ef, ns) ||
           !gpu_stream_wait(b->d->wait_ev, b->stream, false))
+      {
+        invalidate_group(b, lanes, n_lanes);
         return b->cleanup_err(b->host_ctx), osmos_fail(err, "a GPU call failed (the drafter's context)");
+      }
       if (b->df_pin_overflow && *b->df_pin_overflow)
       {
         char rerr[OSMOS_ERR] = "";
         b->reset_ovf(b->host_ctx, rerr);
-        for (uint32_t i = 0; i < n_lanes; i++)
-          invalidate_cursor(b, lanes[i].cursor, lanes[i].pos);
+        invalidate_group(b, lanes, n_lanes);
         return osmos_fail(err, "the drafter's context past f16's range");
       }
     }
@@ -420,14 +417,41 @@ bool df_seed_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_t
   const bool can_batch = n_lanes > 1 && !(any_mm && any_mv) && total <= b->d->seed_cap &&
                          (contig || (b->stage_buf && total * (uint64_t)T <= b->stage_floats));
   if (can_batch)
-    return seed_group(b, lanes, ef, to, ns, n_lanes, any_mm, err);
+    return seed_group(b, lanes, ef, to, ns, n_lanes, contig, any_mm, err);
   for (uint32_t i = 0; i < n_lanes; i++)
-    if (!seed_group(b, &lanes[i], &ef[i], &to[i], &ns[i], 1, !b->seed_mm_min || ns[i] > b->seed_mm_min, err))
-    {
-      invalidate_cursor(b, lanes[i].cursor, lanes[i].pos);
+    if (!seed_group(b, &lanes[i], &ef[i], &to[i], &ns[i], 1, true, !b->seed_mm_min || ns[i] > b->seed_mm_min, err))
       return false;
-    }
   return true;
+}
+
+static void copy_draft_chunk(const DfBatchCtx *b, const DfSeqView *lanes, const uint32_t *idx, uint32_t m, uint32_t B,
+                             uint32_t stride, const int32_t *ldrafts, const float *lconf, const int *lcounts,
+                             int32_t *drafts, float *conf, int *counts)
+{
+  if (b->st_busy)
+    *b->st_busy = false;
+  for (uint32_t j = 0; j < m; j++)
+  {
+    const uint32_t i = idx[j];
+    lanes[i].cursor->seed_gen = 0;
+    counts[i] = lcounts[j];
+    if (lcounts[j] > 0)
+    {
+      memcpy(drafts + (uint64_t)i * stride, ldrafts + (uint64_t)j * B, (size_t)lcounts[j] * sizeof(int32_t));
+      memcpy(conf + (uint64_t)i * stride, lconf + (uint64_t)j * B, (size_t)lcounts[j] * sizeof(float));
+    }
+  }
+}
+
+/* Consume a draft overflow hit (resetting the device flag); returns false on fatal non-overflow or reset error. */
+static bool consume_draft_ovf(const DfBatchCtx *b, char err[OSMOS_ERR])
+{
+  if (!b->ovf_hit(b->host_ctx))
+    return b->cleanup_err(b->host_ctx), false;
+  if (b->st_busy)
+    *b->st_busy = false;
+  osmos_clear(err);
+  return b->reset_ovf(b->host_ctx, err);
 }
 
 bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_t *y, uint32_t n_lanes,
@@ -502,28 +526,11 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
     if (df_draft_lanes(&h, b->df, b->d, rs + a, m, ys + a, pos0 + a, cfrom + a, ns + a, conf_min, cum_min, ldrafts,
                        lconf, B, lcounts, err))
     {
-      if (b->st_busy)
-        *b->st_busy = false;
       df_ovf_mark_clean(b->ovf);
-      for (uint32_t j = 0; j < m; j++)
-      {
-        const uint32_t i = idx[a + j];
-        lanes[i].cursor->seed_gen = 0;
-        counts[i] = lcounts[j];
-        if (lcounts[j] > 0)
-        {
-          memcpy(drafts + (uint64_t)i * stride, ldrafts + (uint64_t)j * B, (size_t)lcounts[j] * sizeof(int32_t));
-          memcpy(conf + (uint64_t)i * stride, lconf + (uint64_t)j * B, (size_t)lcounts[j] * sizeof(float));
-        }
-      }
+      copy_draft_chunk(b, lanes, idx + a, m, B, stride, ldrafts, lconf, lcounts, drafts, conf, counts);
       continue;
     }
-    if (!b->ovf_hit(b->host_ctx))
-      return b->cleanup_err(b->host_ctx), false;
-    if (b->st_busy)
-      *b->st_busy = false;
-    osmos_clear(err);
-    if (!b->reset_ovf(b->host_ctx, err))
+    if (!consume_draft_ovf(b, err))
       return false;
     df_ovf_record_overflow(b->ovf);
     /* invalidate any lane in this chunk whose seed fell in the overflow window; collect clean lanes for retry */
@@ -547,64 +554,93 @@ bool df_draft_all_exec(const DfBatchCtx *b, const DfSeqView *lanes, const int32_
     const bool retry_f32 = !retry_mm && b->draft_mm_retry && rm > 0;
     if (!retry_mm && !retry_f32)
       continue;
-    if (!b->make_host(b->host_ctx, retry_mm, &h))
-      return osmos_fail(err, "a GPU call failed (a draft)");
-    if (df_draft_lanes(&h, b->df, b->d, rrs, rm, rys, rpos, rcfrom, rns, conf_min, cum_min, ldrafts, lconf, B, lcounts,
-                       err))
+    for (int attempt = 0; attempt < 2; attempt++)
     {
-      if (b->st_busy)
-        *b->st_busy = false;
-      for (uint32_t j = 0; j < rm; j++)
-      {
-        const uint32_t i = ridx[j];
-        lanes[i].cursor->seed_gen = 0;
-        counts[i] = lcounts[j];
-        if (lcounts[j] > 0)
-        {
-          memcpy(drafts + (uint64_t)i * stride, ldrafts + (uint64_t)j * B, (size_t)lcounts[j] * sizeof(int32_t));
-          memcpy(conf + (uint64_t)i * stride, lconf + (uint64_t)j * B, (size_t)lcounts[j] * sizeof(float));
-        }
-      }
-      continue;
-    }
-    if (!b->ovf_hit(b->host_ctx))
-      return b->cleanup_err(b->host_ctx), false;
-    if (b->st_busy)
-      *b->st_busy = false;
-    osmos_clear(err);
-    if (!b->reset_ovf(b->host_ctx, err))
-      return false;
-    /* if retry_mm itself overflowed and draft_mm_retry is on, do one final F32 matvec attempt */
-    if (retry_mm && b->draft_mm_retry)
-    {
-      if (!b->make_host(b->host_ctx, false, &h))
+      const bool try_mm = attempt == 0 ? retry_mm : false;
+      if (attempt == 1 && !(retry_mm && b->draft_mm_retry))
+        break;
+      if (!b->make_host(b->host_ctx, try_mm, &h))
         return osmos_fail(err, "a GPU call failed (a draft)");
       if (df_draft_lanes(&h, b->df, b->d, rrs, rm, rys, rpos, rcfrom, rns, conf_min, cum_min, ldrafts, lconf, B,
                          lcounts, err))
       {
-        if (b->st_busy)
-          *b->st_busy = false;
-        for (uint32_t j = 0; j < rm; j++)
-        {
-          const uint32_t i = ridx[j];
-          lanes[i].cursor->seed_gen = 0;
-          counts[i] = lcounts[j];
-          if (lcounts[j] > 0)
-          {
-            memcpy(drafts + (uint64_t)i * stride, ldrafts + (uint64_t)j * B, (size_t)lcounts[j] * sizeof(int32_t));
-            memcpy(conf + (uint64_t)i * stride, lconf + (uint64_t)j * B, (size_t)lcounts[j] * sizeof(float));
-          }
-        }
-        continue;
+        copy_draft_chunk(b, lanes, ridx, rm, B, stride, ldrafts, lconf, lcounts, drafts, conf, counts);
+        break;
       }
-      if (!b->ovf_hit(b->host_ctx))
-        return b->cleanup_err(b->host_ctx), false;
-      if (b->st_busy)
-        *b->st_busy = false;
-      osmos_clear(err);
-      if (!b->reset_ovf(b->host_ctx, err))
+      if (!consume_draft_ovf(b, err))
         return false;
     }
   }
   return true;
+}
+
+static bool bridge_make_host(void *ctx, bool use_mm, DfHost *out)
+{
+  DfStdBridge *br = ctx;
+  br->std = br->proto;
+  br->std.mm = br->mm_gate_all ? (use_mm && br->proto.all_mm) : use_mm;
+  br->std.ovf_hit = false;
+  df_std_host_init(&br->std);
+  *out = br->std.host;
+  if (br->customize_host)
+    br->customize_host(br->proto.fam_ctx, out);
+  return true;
+}
+
+static bool bridge_ovf_hit(void *ctx) { return ((const DfStdBridge *)ctx)->std.ovf_hit; }
+
+static bool bridge_settle_ovf(void *ctx, char err[OSMOS_ERR])
+{
+  return overflow_settle(((DfStdBridge *)ctx)->df_ovf, err);
+}
+
+static bool bridge_reset_ovf(void *ctx, char err[OSMOS_ERR])
+{
+  return overflow_reset(((DfStdBridge *)ctx)->df_ovf, err);
+}
+
+static void bridge_cleanup_err(void *ctx)
+{
+  DfStdBridge *br = ctx;
+  if (gpu_stream_drain(br->proto.stream))
+  {
+    if (br->st_busy)
+      *br->st_busy = false;
+    if (br->tok_busy)
+      *br->tok_busy = false;
+    char rerr[OSMOS_ERR] = "";
+    overflow_reset(br->df_ovf, rerr);
+  }
+  else
+  {
+    br->df_ovf->owed = true;
+  }
+}
+
+static uint64_t bridge_next_gen(void *ctx) { return ++(*((DfStdBridge *)ctx)->df_gen); }
+
+void df_std_batch_bind(DfBatchCtx *b, DfStdBridge *br)
+{
+  b->host_ctx = br;
+  b->make_host = bridge_make_host;
+  b->ovf_hit = bridge_ovf_hit;
+  b->settle_ovf = bridge_settle_ovf;
+  b->reset_ovf = bridge_reset_ovf;
+  b->cleanup_err = bridge_cleanup_err;
+  b->next_gen = bridge_next_gen;
+}
+
+bool df_common_bufs_init(GpuBufs *bufs, OsmosLedger *l, const Q4xDflashGeometry *gw, uint32_t max_tokens,
+                         uint32_t max_ctx, uint32_t df_ring, void *scratch, uint64_t scratch_bytes, float **taps_out,
+                         int32_t **pin_ovf_out, int32_t **dev_ovf_out, OverflowFlag *ovf_out, DfBuf *d_out,
+                         char err[OSMOS_ERR])
+{
+  const uint64_t T = (uint64_t)gw->n_taps * (uint64_t)gw->n_embd;
+  if (!gpu_bufs_one(bufs, l, taps_out, (uint64_t)max_tokens * T * sizeof(float)) ||
+      !gpu_bufs_mapped_ptr(bufs, l, pin_ovf_out, dev_ovf_out, sizeof(int32_t)) ||
+      !df_buffers_on(d_out, l, gw, max_tokens, max_ctx, df_ring, scratch, scratch_bytes))
+    return gpu_fail_alloc(l, err, "GPU memory refused (the drafter's buffers)");
+  **pin_ovf_out = 0;
+  *ovf_out = (OverflowFlag){*dev_ovf_out, sizeof(int32_t), false, NULL};
+  return overflow_reset(ovf_out, err);
 }

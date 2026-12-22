@@ -66,7 +66,8 @@ static void fail(CpuLane *c) { __atomic_store_n(&c->failed, true, __ATOMIC_RELAX
 /* worker id's share of `total` items */
 static void share(int id, int n, uint64_t total, uint64_t *a, uint64_t *b)
 {
-  *a = total * (uint64_t)id / (uint64_t)n, *b = total * (uint64_t)(id + 1) / (uint64_t)n;
+  *a = (uint64_t)((__uint128_t)total * (uint64_t)id / (uint64_t)n);
+  *b = (uint64_t)((__uint128_t)total * (uint64_t)(id + 1) / (uint64_t)n);
 }
 
 /* expert rows a .. b of the experts' rows laid end to end (each `rows` long): fn on each expert's part */

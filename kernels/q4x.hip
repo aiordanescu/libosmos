@@ -407,7 +407,7 @@ extern "C" bool q4x_tap(const float* h, uint32_t n_tok, uint32_t hc, uint32_t di
 
 extern "C" bool q4x_hc_norm(const float* h, const float* w, uint32_t n_tok, uint32_t hc, uint32_t dim, float eps,
                             float* xn, const Q4xX16* side, void* stream) {
-  if (!shape(n_tok, hc, dim) || !h || !w || !xn || !side_ok(side)) return false;
+  if (!shape(n_tok, hc, dim) || !h || !w || !xn || !launches::eps_ok(eps) || !side_ok(side)) return false;
   hc_norm_base_kernel<false><<<dim3(hc, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
       const_cast<float*>(h), nullptr, nullptr, n_tok, hc, dim, 0.0f, w, eps, xn, side_of(side));
   return ok();
@@ -437,7 +437,8 @@ extern "C" bool q4x_hc_gated_mean(const float* xn, const float* gate, uint32_t n
 extern "C" bool q4x_hc_combine_norm(float* h, const float* out, const float* inject, uint32_t n_tok, uint32_t hc,
                                     uint32_t dim, float inject_scale, const float* w, float eps, float* xn,
                                     const Q4xX16* side, void* stream) {
-  if (!shape(n_tok, hc, dim) || !h || !out || !inject || !w || !xn || !side_ok(side)) return false;
+  if (!shape(n_tok, hc, dim) || !h || !out || !inject || !w || !xn || !launches::eps_ok(eps) || !side_ok(side))
+    return false;
   hc_norm_base_kernel<true><<<dim3(hc, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
       h, out, inject, n_tok, hc, dim, inject_scale, w, eps, xn, side_of(side));
   return ok();
@@ -476,7 +477,7 @@ extern "C" bool q4x_hc_norm_inject_t(float* h, const float* out, const float* in
                                      void* stream) {
   constexpr uint32_t kChunk = quant::kChunk, kWaves = kThreads / 32, kMaxLds = 48 * 1024;
   if (!shape(n_tok, hc, dim) || hc > kWaves || dim % kChunk || dim > kMaxLds / 4 || !h || !w || !xn || !winj || !inj ||
-      !side_ok(side) || (combine && (!out || !inject)))
+      !launches::eps_ok(eps) || !side_ok(side) || (combine && (!out || !inject)))
     return false;
   if (winj_type == quant::kF32)
     return hc_norm_inject_launch<quant::kF32>(h, out, inject, n_tok, hc, dim, inject_scale, w, eps, xn, side, winj, inj,

@@ -378,11 +378,7 @@ __global__ void swiglu_kernel(const float* g, const float* u, uint32_t n, float 
       continue;
     }
     const uint64_t i = (uint64_t) t * n + c;
-    const float gi = g[i], ui = u[i];
-    const float gv = gi > lim ? lim : gi;
-    const float u1 = ui < -lim ? -lim : ui;
-    const float uv = u1 > lim ? lim : u1;
-    const float v = silu(gv) * uv, o = scale ? v * scale[t] : v;
+    const float v = swiglu_clamped(g[i], u[i], lim), o = scale ? v * scale[t] : v;
     if (h) h[i] = o;
     if (x16) mm::x16_put(x16, t, c, n, o, overflow);
   }
@@ -401,8 +397,7 @@ __global__ __launch_bounds__(kSwi4Threads) void swiglu4_kernel(const float4* __r
     const float4 gv = g[i], uv = u[i];
     const float sc = scale ? scale[t] : 1.0f;
     const auto op = [&](float a, float b) -> float {
-      const float g1 = fminf(a, lim), u1 = fminf(fmaxf(b, -lim), lim);
-      const float v = silu(g1) * u1;
+      const float v = swiglu_clamped(a, b, lim);
       return scale ? v * sc : v;
     };
     h[i] = make_float4(op(gv.x, uv.x), op(gv.y, uv.y), op(gv.z, uv.z), op(gv.w, uv.w));
@@ -435,8 +430,7 @@ __global__ void swiglu_x16_rows_kernel(const float* __restrict__ g, const float*
     const float sc = scale ? scale[r] : 1.0f;
 #pragma unroll
     for (uint32_t j = 0; j < kSwiRun; j++) {
-      const float g1 = fminf(gv[j], lim), u1 = fminf(fmaxf(uv[j], -lim), lim);
-      const float v = silu(g1) * u1;
+      const float v = swiglu_clamped(gv[j], uv[j], lim);
       float val = scale ? v * sc : v;
       over |= !(fabsf(val) <= mm::kF16Max);
       osmos_keep(val);
@@ -1087,7 +1081,8 @@ extern "C" bool ops_kv_finish(float* kv, uint32_t head_dim, const float* w, floa
                               const float* freqs, const int32_t* pos, void* ring, uint32_t slots, float* q,
                               uint32_t q_heads, uint32_t n_tok, void* stream) {
   if (!kv || !w || !pos || (rope_dim && !freqs) || (ring && !slots) || !n_tok || !head_dim ||
-      head_dim > OPS_MAX_KV_DIM || head_dim % rnd::kFp8Block || rope_dim > head_dim || rope_dim % 2 || (q && !q_heads))
+      head_dim > OPS_MAX_KV_DIM || head_dim % rnd::kFp8Block || rope_dim > head_dim || rope_dim % 2 || (q && !q_heads) ||
+      !launches::eps_ok(eps))
     return false;
   kv_finish_kernel<<<n_tok, kThreads, 0, st(stream)>>>(kv, head_dim, w, eps, rope_dim, freqs, pos, (uint8_t*) ring,
                                                        slots, q, q_heads);
@@ -1112,7 +1107,7 @@ extern "C" bool ops_kv_finish_runs(const OpsKvFinishRun* runs, uint32_t n_runs, 
                                    float eps, uint32_t rope_dim, const float* freqs, uint32_t slots, uint32_t q_heads,
                                    void* stream) {
   if (!runs || !n_runs || !w || (rope_dim && !freqs) || !slots || !head_dim || head_dim > OPS_MAX_KV_DIM ||
-      head_dim % rnd::kFp8Block || rope_dim > head_dim || rope_dim % 2)
+      head_dim % rnd::kFp8Block || rope_dim > head_dim || rope_dim % 2 || !launches::eps_ok(eps))
     return false;
   for (uint32_t i = 0; i < n_runs; i++)
     if (!runs[i].kv || !runs[i].pos || !runs[i].ring || !runs[i].n_tok || (runs[i].q && !q_heads)) return false;
@@ -1164,7 +1159,7 @@ extern "C" bool ops_rope(float* x, uint32_t heads, uint32_t head_dim, uint32_t r
 
 extern "C" bool ops_engram_gate(float* h, const float* kv, const float* gate, uint32_t hc, uint32_t dim, float eps,
                                 uint32_t n_tok, void* stream) {
-  if (!h || !kv || !gate || !hc || hc > OPS_MAX_HC || !dim || !n_tok) return false;
+  if (!h || !kv || !gate || !hc || hc > OPS_MAX_HC || !dim || !n_tok || !launches::eps_ok(eps)) return false;
   engram_gate_kernel<<<dim3(hc, launches::grid_y(n_tok)), kThreads, 0, st(stream)>>>(
       h, kv, gate, n_tok, hc, dim, eps, (float) std::pow((double) dim, -0.5));
   return ok();
@@ -1321,8 +1316,10 @@ __global__ void gather_sum4_x16_kernel(float4* __restrict__ y, const float4* __r
     _Float16 h[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) {
-      over |= !(fabsf(vals[j]) <= mm::kF16Max);
-      h[j] = (_Float16) vals[j];
+      float val = vals[j];
+      over |= !(fabsf(val) <= mm::kF16Max);
+      osmos_keep(val);
+      h[j] = (_Float16) val;
     }
     if (over) atomicOr(overflow, 1);
     __builtin_memcpy(x16 + mm::x16_at(t, c0, dim), h, sizeof h);

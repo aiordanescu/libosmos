@@ -258,7 +258,7 @@ __global__ __launch_bounds__(kThreads) void markov_step_many_kernel(const float*
                                                                     const float* __restrict__ bias, uint32_t rank,
                                                                     float* __restrict__ state_out,
                                                                     float* __restrict__ latent) {
-  __shared__ float vec[2 * kStepMaxRank];
+  __shared__ __attribute__((aligned(16))) float vec[2 * kStepMaxRank];
   const uint32_t lane = blockIdx.y, tid = threadIdx.x;
   const int32_t tok = prev[(uint64_t) lane * prev_stride];
   const float* si = state_in + (uint64_t) lane * rank;
@@ -361,7 +361,7 @@ __global__ __launch_bounds__(kThreads) void fold_pick_part_kernel(const uint8_t*
   constexpr bool kRegLat = Fast256 && MaxL <= 4u;
   constexpr uint32_t kR = MaxL <= 4u ? 4u : 2u;
   constexpr uint32_t kLatDim = Fast256 ? 256u : kFoldMaxRank;
-  __shared__ float lat_lds[kRegLat ? 1u : MaxL][kRegLat ? 1u : kLatDim];
+  __shared__ __attribute__((aligned(16))) float lat_lds[kRegLat ? 1u : MaxL][kRegLat ? 1u : kLatDim];
   __shared__ float lds[kThreads];
   __shared__ int ldi[kThreads];
   const uint32_t tid = threadIdx.x, wave = tid >> 5, ll = tid & 31u;
@@ -743,8 +743,8 @@ extern "C" bool ink2_mtp_markov_step_many(const float* state_in, const uint16_t*
                                           uint32_t prev_stride, const float* w_sp, const float* inv,
                                           uint32_t inv_stride, const float* bias, uint32_t lanes, uint32_t rank,
                                           float* state_out, float* latent, void* stream) {
-  if (!state_in || !w1 || !prev || !w_sp || !inv || !bias || !state_out || !latent || state_in == state_out ||
-      !lanes || lanes > kMaxGridY || !rank || rank > kStepMaxRank || (2u * rank) % 8u != 0u ||
+  if (!state_in || !w1 || !prev || !w_sp || !launches::a16(w_sp) || !inv || !bias || !state_out || !latent ||
+      state_in == state_out || !lanes || lanes > kMaxGridY || !rank || rank > kStepMaxRank || (2u * rank) % 8u != 0u ||
       inv_stride < 3ull * rank)
     return false;
   const uint32_t gx = (rank + kStepWaves - 1u) / kStepWaves;

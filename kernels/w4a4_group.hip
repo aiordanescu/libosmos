@@ -2878,8 +2878,9 @@ bool w4a4_group_gate_up_swiglu(const void* const* wg, const void* const* wu, con
                                const int32_t* xin, uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols,
                                const W4a4Act* in_act, float lim, const float* scale, const W4a4Act* out_act,
                                void* stream) {
-  if (!wg || !wu || !cnt || !xrow || !n_mat || n_mat > 65535u || !max_cnt || !rows || (rows % kGroup) || !cols ||
-      (cols % kGroup) || !in_act || !in_act->q || !in_act->sx || !a16(in_act->q) || !in_act->cap_rows ||
+  if (!wg || !wu || !cnt || !xrow || !n_mat || n_mat > launches::kMaxGridY || !max_cnt ||
+      (max_cnt > (uint32_t) kCntSmall && (max_cnt + 31u) / 32u > launches::kMaxGridY) || !rows || (rows % kGroup) ||
+      !cols || (cols % kGroup) || !in_act || !in_act->q || !in_act->sx || !a16(in_act->q) || !in_act->cap_rows ||
       in_act->cols != cols || !out_act || !out_act->q || !out_act->sx || !a16(out_act->q) || !out_act->cap_rows ||
       out_act->cols != rows ||
       !apart(in_act->q, w4a4_act_q_bytes(in_act->cap_rows, cols), out_act->q,

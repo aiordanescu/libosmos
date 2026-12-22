@@ -80,6 +80,17 @@ static bool take_load(void *ctx, uint64_t bytes, StateSource src, void *src_ctx)
   return !src(src_ctx, &past, 1); /* nothing past the state's bytes */
 }
 
+/* load callback that reads a small prefix then refuses (simulating transient osmos_kv_full) */
+static bool refuse_load(void *ctx, uint64_t bytes, StateSource src, void *src_ctx)
+{
+  (void)ctx;
+  uint8_t buf[16];
+  const uint64_t take = bytes < sizeof buf ? bytes : sizeof buf;
+  if (take && !src(src_ctx, buf, take))
+    return false;
+  return false;
+}
+
 /* conversation k found by a prompt that continues it (its tokens and 50 more), taken, its bytes its own */
 static void take_back(Slots *s, int k, uint32_t n, uint64_t bytes)
 {
@@ -784,6 +795,181 @@ int main(void)
       put(s, k, N, big, true);
     slots_destroy(s);
     printf("  0.34.3: slots_read_stream (non-destructive + LRU) and async_spill background writer ok\n");
+  }
+
+  /* 0.35.2 hardening: ghost-entry cancel, unified RAM+inflight cap, prompt reap, broken-.bin drop, LRU determinism */
+  {
+    /* P0-1: cancelled/failed async spill overwritten by failing slots_put_stream leaves no ghost entry */
+    if (geteuid() != 0)
+    {
+      clear();
+      SlotsOptions g_o = opts(dir, 1, 0, 0, 7);
+      g_o.async_spill = true;
+      assert((s = slots_create(&g_o, err)));
+      put(s, 1, N, STATE, true); /* shorter valid prefix flushed to disk first */
+      assert(slots_flush(s, err) && slots_in_dir(s) == 1);
+      put(s, 1, N + 100, STATE, true); /* longer prefix in RAM (cap=1) */
+      assert(chmod(dir, 0500) == 0);   /* force async spill & overwrite write to fail deterministically */
+      put(s, 2, N, STATE, true);       /* evicts longer conv 1 into async spill */
+      int32_t *tlong = conv(1, N + 100);
+      Saved sv0 = {state(1, STATE), STATE, 0};
+      bool kept_g = true;
+      assert(!slots_put_stream(s, tlong, N + 100, STATE, save_pieces, &sv0, &kept_g, err) && !kept_g);
+      assert(chmod(dir, 0700) == 0);
+      /* Ghost must NOT remain: only the shorter valid N-token prefix is in dir and findable */
+      assert(slots_in_dir(s) == 1 && slots_dir_bytes(s) == STATE);
+      int64_t fid = slots_find(s, tlong, N + 100, 0, &len);
+      assert(fid >= 0 && len == N);
+      Taken tg = {0};
+      assert(slots_read_stream(s, fid, take_load, &tg, err) && tg.bytes == STATE);
+      free(tg.got), free(sv0.b), free(tlong);
+      slots_destroy(s);
+    }
+
+    /* P1-3: unified RAM + inflight_bytes budget never exceeds o.ram_bytes, and slots_read_stream reaps completed spills */
+    clear();
+    const uint64_t big = 512u * 1024u;
+    SlotsOptions u_o = opts(dir, 8, 0, 0, 7);
+    u_o.ram_bytes = 2 * big;
+    u_o.async_spill = true;
+    assert((s = slots_create(&u_o, err)));
+    for (int k = 1; k <= 6; k++)
+    {
+      put(s, k, N, big, true);
+      assert(s->ram_bytes + s->inflight_bytes <= u_o.ram_bytes);
+      assert(slots_ram_bytes(s) <= u_o.ram_bytes);
+    }
+    slots_destroy(s);
+
+    clear();
+    SlotsOptions rp_o = opts(dir, 1, 0, 0, 7);
+    rp_o.async_spill = true;
+    assert((s = slots_create(&rp_o, err)));
+    put(s, 1, N, STATE, true);
+    put(s, 2, N, STATE, true); /* spills 1 asynchronously */
+    /* Wait for tiny 4 KiB spill to finish on worker, then verify slots_read_stream reaps it */
+    usleep(50000);
+    int32_t *p2r = conv(2, N + 10);
+    int64_t id2r = slots_find(s, p2r, N + 10, 0, &len);
+    assert(id2r >= 0);
+    Taken tr = {0};
+    assert(slots_read_stream(s, id2r, take_load, &tr, err));
+    free(tr.got), free(p2r);
+    assert(s->inflight_n == 0 && s->inflight_bytes == 0);
+    slots_destroy(s);
+
+    /* P1-6: missing/truncated .bin drops broken entry (unshadowing shorter prefix); load() refusal preserves valid slot */
+    clear();
+    SlotsOptions io_o = opts(dir, 2, 0, 0, 7);
+    assert((s = slots_create(&io_o, err)));
+    put(s, 1, N, STATE, true);
+    put(s, 1, N + 100, STATE, true);
+    assert(slots_flush(s, err) && slots_in_dir(s) == 2 && slots_dir_bytes(s) == 2 * STATE);
+    int32_t *p1long = conv(1, N + 100);
+    char long_nm[SLOTS_NAME_CAP], bin_p[700];
+    slots_name_of(s, p1long, N + 100, long_nm);
+    snprintf(bin_p, sizeof bin_p, "%s/%s.bin", dir, long_nm);
+    /* First: load() refusal on intact .bin must preserve slot */
+    int64_t lid = slots_find(s, p1long, N + 100, 0, &len);
+    assert(lid >= 0 && len == N + 100);
+    assert(!slots_read_stream(s, lid, refuse_load, NULL, err));
+    assert(slots_in_dir(s) == 2 && slots_dir_bytes(s) == 2 * STATE && files(".bin") == 2);
+    Taken tok = {0};
+    assert(slots_read_stream(s, lid, take_load, &tok, err) && tok.bytes == STATE);
+    free(tok.got);
+    /* Second: unlinking .bin externally -> slots_read_stream drops broken slot and falls back to N-token prefix */
+    assert(unlink(bin_p) == 0);
+    tok = (Taken){0};
+    assert(!slots_read_stream(s, lid, take_load, &tok, err));
+    free(tok.got);
+    assert(slots_in_dir(s) == 1 && slots_dir_bytes(s) == STATE && files(".meta") == 1);
+    int64_t sid = slots_find(s, p1long, N + 100, 0, &len);
+    assert(sid >= 0 && len == N);
+    /* Third: truncated .bin -> slots_read_stream drops broken slot */
+    char short_nm[SLOTS_NAME_CAP];
+    slots_name_of(s, p1long, N, short_nm);
+    snprintf(bin_p, sizeof bin_p, "%s/%s.bin", dir, short_nm);
+    assert(truncate(bin_p, STATE / 2) == 0);
+    tok = (Taken){0};
+    assert(!slots_read_stream(s, sid, take_load, &tok, err));
+    free(tok.got);
+    assert(slots_in_dir(s) == 0 && slots_dir_bytes(s) == 0 && files(".bin") == 0 && files(".meta") == 0);
+    free(p1long);
+    slots_destroy(s);
+
+    /* P1-8: deterministic slots_lru tie-break independent of entry order */
+    SlotsOptions tie_o = opts(NULL, 4, 0, 0, 7);
+    assert((s = slots_create(&tie_o, err)));
+    put(s, 1, N, STATE, true);
+    put(s, 2, N, STATE, true);
+    s->e[0].used = s->e[1].used = 123456789ull;
+    const char *want_nm = strcmp(s->e[0].name, s->e[1].name) < 0 ? s->e[0].name : s->e[1].name;
+    char want_copy[SLOTS_NAME_CAP];
+    memcpy(want_copy, want_nm, sizeof want_copy);
+    int64_t lru1 = slots_lru(s, false, -1);
+    assert(lru1 >= 0 && strcmp(s->e[lru1].name, want_copy) == 0);
+    Entry tmp_e = s->e[0];
+    s->e[0] = s->e[1];
+    s->e[1] = tmp_e;
+    int64_t lru2 = slots_lru(s, false, -1);
+    assert(lru2 >= 0 && strcmp(s->e[lru2].name, want_copy) == 0);
+    slots_destroy(s);
+
+    /* P1-4 + P1-2 + P1-3: slots_touch (exact match + LRU bump + prefix/miss false), slots_poll, slots_room unified cap,
+       and O(1) cancel of unstarted queued async spills */
+    clear();
+    SlotsOptions tc_o = opts(dir, 2, 0, 0, 7);
+    tc_o.async_spill = true;
+    tc_o.ram_bytes = 2 * big;
+    assert((s = slots_create(&tc_o, err)));
+    put(s, 1, N, big, true);
+    put(s, 2, N, big, true);
+    int32_t *t1 = conv(1, N), *t1_short = conv(1, N - 1), *t9 = conv(9, N);
+    assert(!slots_touch(NULL, t1, N) && !slots_touch(s, t1, 0));
+    assert(!slots_touch(s, t1_short, N - 1) && !slots_touch(s, t9, N)); /* prefix / miss -> false */
+    assert(slots_touch(s, t1, N));                                      /* exact match -> true & bumps recency */
+    /* slots_room honors unified ram_bytes + inflight_bytes <= o.ram_bytes, and spills slot 2 (not touched slot 1) */
+    assert(slots_room(s, big, err));
+    assert(s->ram_bytes + s->inflight_bytes <= big && slots_in_ram(s) == 1);
+    assert(slots_touch(s, t1, N)); /* slot 1 still in RAM (touched) */
+    free(t1), free(t1_short), free(t9);
+    slots_destroy(s);
+
+    /* slots_poll reaps completed async spills; O(1) cancel of queued spills on trim/take/drop leaves no leaks */
+    clear();
+    SlotsOptions q_o = opts(dir, 1, 2.0 * big / (1u << 30), 0, 7);
+    q_o.async_spill = true;
+    assert((s = slots_create(&q_o, err)));
+    for (int k = 1; k <= 6; k++)
+      put(s, k, N, big, true); /* cap=1 spills asynchronously, dir cap=2*big cancels & trims queued spills */
+    assert(slots_dir_bytes(s) <= 2 * big);
+    usleep(50000);
+    slots_poll(s);
+    assert(s->inflight_n == 0 && s->inflight_bytes == 0);
+    assert(slots_flush(s, err));
+    slots_destroy(s);
+
+    /* slots_shared: NULL/0, RAM + dir entries, fast-reject at best and earlier-mismatch fallback */
+    clear();
+    SlotsOptions sh_o = opts(dir, 2, 0, 0, 7);
+    sh_o.min_tokens = 4;
+    assert((s = slots_create(&sh_o, err)));
+    int32_t a[16], b[16], c[16], q[16];
+    for (int i = 0; i < 16; i++)
+      a[i] = 100 + i, b[i] = i < 10 ? 100 + i : 200 + i, c[i] = i == 5 ? 999 : (i < 12 ? 100 + i : 300 + i),
+      q[i] = i < 10 ? 100 + i : 400 + i;
+    bool kept_sh = false;
+    assert(slots_put(s, a, 16, state(1, STATE), STATE, &kept_sh, err) && kept_sh);
+    assert(slots_put(s, b, 16, state(2, STATE), STATE, &kept_sh, err) && kept_sh);
+    assert(slots_put(s, c, 16, state(3, STATE), STATE, &kept_sh, err) && kept_sh); /* spills a to dir */
+    assert(slots_shared(NULL, q, 16) == 0 && slots_shared(s, NULL, 16) == 0 && slots_shared(s, q, 0) == 0);
+    assert(slots_shared(s, q, 16) == 10); /* b & dir-entry a match 10; c matches index 10 but differs at index 5 */
+    q[10] = a[10], q[11] = a[11];
+    assert(slots_shared(s, q, 16) == 12); /* dir-entry a beats RAM-entry b (10) and c (differs at 5) */
+    q[0] = 777;
+    assert(slots_shared(s, q, 16) == 0);
+    slots_destroy(s);
+    printf("  0.35.2 hardening: ghost cancel, unified RAM+inflight, prompt reap, touch/poll, broken-.bin drop, LRU tie-break, slots_shared ok\n");
   }
 
   printf("[test_slots] ok\n");

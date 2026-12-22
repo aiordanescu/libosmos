@@ -923,6 +923,9 @@ static void test_read_align(int fd)
   }
   assert(!pool_create(u, 1, 1 << 20, (Slots){al_alloc, al_free, NULL}, (Fetcher){fake_fetch, &reads, fake_need}, 3000,
                       NULL, NULL, err) && err[0]);
+  /* read_align = 2^63 must not underflow UINT64_MAX - a - align */
+  assert(!pool_create(u + 1, 1, UINT64_MAX, (Slots){al_alloc, al_free, NULL}, (Fetcher){fake_fetch, &reads, fake_need},
+                      1ull << 63, NULL, NULL, err) && err[0]);
   Pool *p = pool_create(u, 1, 1 << 20, (Slots){al_alloc, al_free, NULL}, (Fetcher){fake_fetch, &reads, fake_need}, AL,
                         NULL, NULL, err);
   assert(p);

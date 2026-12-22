@@ -24,15 +24,63 @@ static std::vector<int32_t> dump_ids() {
   return v;
 }
 
+// P1.3 / P1.8: NaN propagation in PLE gate & eps guards (standalone GPU unit check, runs without Qwen3.8 weights)
+static void test_ple_nan_and_guards() {
+  for (uint32_t dim : {64u, 2816u}) {  // exercises both kPleCache register-cached and fallback paths
+    const uint32_t hc = 2;
+    std::vector<float> hk((size_t) hc * dim, 1.0f), hq((size_t) hc * dim, 1.0f), hv(dim, 1.0f), hw((size_t) hc * dim, 1.0f);
+    hk[3] = NAN;
+    float *dk = dev_from(hk), *dq = dev_from(hq), *dv = dev_from(hv), *dw = dev_from(hw);
+    float *dg = dev_alloc<float>(hc), *dgated = dev_alloc<float>((size_t) hc * dim), *dnrm = dev_alloc<float>((size_t) hc * dim);
+    CHECK(q4x_ple_gate(dk, dq, dv, 1, hc, dim, dg, dgated, nullptr));
+    auto gg = host_of(dg, hc);
+    CHECK(std::isnan(gg[0]) && std::isfinite(gg[1]));
+    CHECK(q4x_ple_gate_norm(dk, dq, dv, dw, dw, dw, 1, hc, dim, kEps, dg, dgated, dnrm, nullptr));
+    auto ggn = host_of(dg, hc);
+    CHECK(std::isnan(ggn[0]) && std::isfinite(ggn[1]));
+    CHECK(!q4x_ple_gate_norm(dk, dq, dv, dw, dw, dw, 1, hc, dim, -1.0f, dg, dgated, dnrm, nullptr));
+    CHECK(!q4x_ple_gate_norm(dk, dq, dv, dw, dw, dw, 1, hc, dim, NAN, dg, dgated, dnrm, nullptr));
+    CHECK(hipFree(dk) == hipSuccess && hipFree(dq) == hipSuccess && hipFree(dv) == hipSuccess &&
+          hipFree(dw) == hipSuccess && hipFree(dg) == hipSuccess && hipFree(dgated) == hipSuccess &&
+          hipFree(dnrm) == hipSuccess);
+  }
+  std::printf("  ple_gate / ple_gate_norm NaN propagation & eps guards: ok\n");
+}
+
+// a zero dot is sign(0) = 0 inside the sigmoid: the gate is exactly one half (the |dot| floor applies to the root only)
+static void test_ple_zero_dot_half() {
+  for (uint32_t dim : {64u, 2816u}) {
+    const uint32_t hc = 2;
+    std::vector<float> hk((size_t) hc * dim, 1.0f), hq((size_t) hc * dim, 0.0f), hv(dim, 1.0f), hw((size_t) hc * dim, 1.0f);
+    float *dk = dev_from(hk), *dq = dev_from(hq), *dv = dev_from(hv), *dw = dev_from(hw);
+    float *dg = dev_alloc<float>(hc), *dgated = dev_alloc<float>((size_t) hc * dim), *dnrm = dev_alloc<float>((size_t) hc * dim);
+    CHECK(q4x_ple_gate(dk, dq, dv, 1, hc, dim, dg, dgated, nullptr));
+    for (float g : host_of(dg, hc)) CHECK(g == 0.5f);
+    CHECK(q4x_ple_gate_norm(dk, dq, dv, dw, dw, dw, 1, hc, dim, kEps, dg, dgated, dnrm, nullptr));
+    for (float g : host_of(dg, hc)) CHECK(g == 0.5f);
+    CHECK(hipFree(dk) == hipSuccess && hipFree(dq) == hipSuccess && hipFree(dv) == hipSuccess &&
+          hipFree(dw) == hipSuccess && hipFree(dg) == hipSuccess && hipFree(dgated) == hipSuccess &&
+          hipFree(dnrm) == hipSuccess);
+  }
+  std::printf("  ple_gate / ple_gate_norm zero dot: gate exactly 0.5\n");
+}
+
 int main() {
   std::printf("[test_q4x_ple_gpu] start\n");
   int ndev = 0;
+  if (hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
+    std::printf("[test_q4x_ple_gpu] skipped: no GPU\n");
+    return 77;
+  }
+  test_ple_nan_and_guards();
+  test_ple_zero_dot_half();
   Ref probe;
   char err[OSMOS_ERR] = "", werr[OSMOS_ERR] = "";
   Gguf* g = gguf_create(home_path(kQwenFirst).c_str(), err);
   const std::vector<int32_t> ids = dump_ids();
-  if (!g || !ref_read("ple_embd", &probe) || ids.size() != kTok || hipGetDeviceCount(&ndev) != hipSuccess || !ndev) {
-    std::printf("[test_q4x_ple_gpu] skipped: no Qwen3.8 UD-IQ3_XXS, its dump or a GPU\n");
+  if (!g || !ref_read("ple_embd", &probe) || ids.size() != kTok) {
+    if (g) gguf_destroy(g);
+    std::printf("[test_q4x_ple_gpu] skipped: no Qwen3.8 UD-IQ3_XXS or its dump (synthetic NaN/guard checks passed)\n");
     return 77;
   }
   Q4xWeights* w = q4x_weights_create(g, nullptr, werr);

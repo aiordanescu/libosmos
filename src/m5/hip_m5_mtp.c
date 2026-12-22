@@ -12,11 +12,6 @@
 #include "osmos/run/draft.h"
 #include "osmos/run/gpu.h"
 
-static bool d2d(void *dst, const void *src, uint64_t bytes, void *st)
-{
-  return hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, (hipStream_t)st) == hipSuccess;
-}
-
 /* Full single-pass MTP block (used during speculative drafting: writes temporary KV + outputs h_out for lm_head) */
 static bool mtp_block(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_pos, const float *h_in, float *h_out)
 {
@@ -48,6 +43,27 @@ static bool mtp_block(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_po
          ops_add(f->mtp_x, f->out_moe, (uint64_t)n * D, f->st) &&
          ops_rms_add_rms(f->mtp_x, f->sh_o, NULL, F->output_norm, g->rms_eps, D, n, h_out, f->st);
 }
+
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+typedef struct M5MtpCapCtx
+{
+  M5Forward *f;
+  uint32_t na, graph_pos, dv, D;
+  const float *in_h;
+  float *out_h;
+} M5MtpCapCtx;
+
+static bool m5_mtp_capture(void *arg)
+{
+  M5MtpCapCtx *c = arg;
+  return mtp_block(c->f, c->na, c->na, c->graph_pos, c->in_h, c->out_h) &&
+         (c->f->mtp_head
+              ? mv_strided(c->f->mtp_head_type, c->f->mtp_head, c->dv, c->D, c->out_h, c->D, c->na, c->f->logits, c->dv,
+                           c->f->st)
+              : m5_mat(c->f, c->f->w->output, c->dv, c->D, c->out_h, c->na, c->f->logits, false)) &&
+         q4x_top_fast(c->f->logits, c->dv, c->na, c->dv, c->f->mtp_id_dev, c->f->mtp_p_dev, c->f->mtp_top_scr, c->f->st);
+}
+#endif
 
 bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32_t n_seqs, uint32_t max_depth,
                       float conf_min, float cum_min, int32_t *drafts, float *conf, uint32_t stride, int *counts,
@@ -113,7 +129,10 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
   if (n_res)
   {
     f->stream_idle = false;
-    (void)kv_pool_reserve_gpu(f->kv_pool, r_sp, r_need, n_res, f->st, NULL, NULL);
+    bool draft_full = false;
+    char derr[OSMOS_ERR] = "";
+    if (!kv_pool_reserve_gpu(f->kv_pool, r_sp, r_need, n_res, f->st, &draft_full, derr) && !draft_full)
+      return osmos_fail(err, "%s", derr[0] ? derr : "m5_mtp_draft_all: KV page reservation failed");
   }
   bool ok = true;
   float *in_h = f->mtp_in_h, *out_h = f->mtp_out_h;
@@ -131,7 +150,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     {
       who[na] = i, as[na] = s, tok[na] = y[i], pos[na] = s->mtp_pos, cum[na] = 1.0f, rd[na] = draft_round_start();
       const float *pend = s->mtp_pend_h + (uint64_t)((uint32_t)s->mtp_pend_pos % M5_RING_SLOTS) * D;
-      ok = ok && d2d(in_h + (uint64_t)na * D, pend, (uint64_t)D * M5_F, f->st);
+      ok = ok && m5_d2d(in_h + (uint64_t)na * D, pend, (uint64_t)D * M5_F, f->st);
       na++;
     }
   }
@@ -159,50 +178,9 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     bool graphed = false;
     if (mtp_graph)
     {
-      void *exec = NULL;
-      for (uint32_t i = 0; i < f->n_mtp_graphs; i++)
-        if (f->mtp_graphs[i].na == na && f->mtp_graphs[i].ix_bucket == ix_bucket &&
-            f->mtp_graphs[i].swapped == swapped)
-        {
-          exec = f->mtp_graphs[i].exec;
-          break;
-        }
-      if (exec)
-      {
-        graphed = true;
-        ok = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)f->st) == hipSuccess;
-      }
-      else if (hipStreamBeginCapture((hipStream_t)f->st, hipStreamCaptureModeThreadLocal) == hipSuccess)
-      {
-        ok = mtp_block(f, na, na, graph_pos, in_h, out_h) &&
-             (f->mtp_head ? mv_strided(f->mtp_head_type, f->mtp_head, dv, D, out_h, D, na, f->logits, dv, f->st)
-                          : m5_mat(f, f->w->output, dv, D, out_h, na, f->logits, false)) &&
-             q4x_top_fast(f->logits, dv, na, dv, f->mtp_id_dev, f->mtp_p_dev, f->mtp_top_scr, f->st);
-        hipGraph_t gr = NULL;
-        const hipError_t eend = hipStreamEndCapture((hipStream_t)f->st, &gr);
-        hipGraphExec_t ge = NULL;
-        if (ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
-        {
-          if (f->n_mtp_graphs == M5_GRAPH_CAP)
-          {
-            (void)hipGraphExecDestroy((hipGraphExec_t)f->mtp_graphs[0].exec);
-            memmove(&f->mtp_graphs[0], &f->mtp_graphs[1], (M5_GRAPH_CAP - 1u) * sizeof f->mtp_graphs[0]);
-            f->n_mtp_graphs--;
-          }
-          f->mtp_graphs[f->n_mtp_graphs++] = (struct M5MtpGraphEntry){na, ix_bucket, swapped, (void *)ge};
-          graphed = true;
-          ok = hipGraphLaunch(ge, (hipStream_t)f->st) == hipSuccess;
-        }
-        if (gr)
-          (void)hipGraphDestroy(gr);
-      }
-      /* a capture refused (nothing ran) - this forward's graphs off from now on, this draft eager */
-      if (!graphed)
-      {
-        f->graphs_off = true;
-        (void)hipGetLastError();
-        ok = true;
-      }
+      M5MtpCapCtx cap = {f, na, graph_pos, dv, D, in_h, out_h};
+      ok = m5_graph_exec(f->mtp_graphs, &f->n_mtp_graphs, &f->graphs_off, f->st,
+                         (struct M5GraphEntry){na, 0, 0, ix_bucket, swapped, NULL}, m5_mtp_capture, &cap, &graphed);
     }
     if (!graphed)
 #endif
@@ -254,7 +232,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     else
     {
       for (uint32_t k = 0; ok && k < kept; k++)
-        ok = d2d(in_h + (uint64_t)k * D, out_h + (uint64_t)src_idx[k] * D, (uint64_t)D * M5_F, f->st);
+        ok = m5_d2d(in_h + (uint64_t)k * D, out_h + (uint64_t)src_idx[k] * D, (uint64_t)D * M5_F, f->st);
     }
     na = kept;
   }
@@ -264,9 +242,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     if (drained)
     {
       kv_pool_trim(f->kv_pool, &seqs[i]->kv, (uint64_t)seqs[i]->pos);
-      for (uint32_t d = 1; d < f->n_stages; d++)
-        if (seqs[i]->stage_seq[d] && seqs[i]->stage_seq[d]->kv_synced > seqs[i]->kv.n_pages)
-          seqs[i]->stage_seq[d]->kv_synced = seqs[i]->kv.n_pages;
+      m5_clamp_kv_synced(seqs[i]);
     }
     else
       seqs[i]->broken = true;

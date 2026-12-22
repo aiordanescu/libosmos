@@ -45,6 +45,7 @@ static void check_null_guards() {
   CHECK(a == 0 && b == 0 && c == 0);
   forward_waits(nullptr, n, ns);
   CHECK(n[0] == 0 && n[1] == 0 && ns[0] == 0 && ns[1] == 0);
+  forward_npu_stats(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
   CHECK(forward_recur_line(nullptr) != nullptr && forward_recur_line(nullptr)[0] == 0);
   // B9: NULL forward in forward_batch
   CHECK(!forward_batch(nullptr, nullptr, &tok, 1, err) && err[0]);

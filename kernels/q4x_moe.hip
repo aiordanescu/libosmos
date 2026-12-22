@@ -463,14 +463,16 @@ __global__ __launch_bounds__(kThreads) void swiglu_rows_vec_kernel(const float* 
     const float v[8] = {silu(g0.x) * u0.x, silu(g0.y) * u0.y, silu(g0.z) * u0.z, silu(g0.w) * u0.w,
                         silu(g1.x) * u1.x, silu(g1.y) * u1.y, silu(g1.z) * u1.z, silu(g1.w) * u1.w};
     bool ovf = false;
-    _Float16 hv[8];
+    __attribute__((aligned(16))) _Float16 hv[8];
 #pragma unroll
     for (int q = 0; q < 8; q++) {
-      ovf |= !(fabsf(v[q]) <= mm::kF16Max);
-      hv[q] = (_Float16) v[q];
+      float val = v[q];
+      ovf |= !(fabsf(val) <= mm::kF16Max);
+      osmos_keep(val);
+      hv[q] = (_Float16) val;
     }
     if (ovf) atomicOr(overflow, 1);
-    *dst = *(const uint4*) hv;
+    __builtin_memcpy(dst, hv, sizeof hv);
   }
 }
 

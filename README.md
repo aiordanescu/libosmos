@@ -7,7 +7,7 @@ Run 1.7B–768B models at 256K–1M context — including multiple concurrent co
 > ### This fork: what it adds to upstream libosmos
 >
 > [aiordanescu/libosmos](https://github.com/aiordanescu/libosmos) branch **`strix`** tracks upstream
-> [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) tag `v0.35.1` (`3b3320b2`).
+> [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) tag `v0.35.2` (`0268e33d`).
 > Our Strix Halo runs one model at a time on port 8081. Muse-Glimmer-1.5-30B uses W4A8,
 > DFlash-2 and vision. Qwen4-35B-A3B uses stock GSQ-RCO IQ3_XXS, inline MTP and vision.
 > Both use one lane and 1M context. DeepSeek-V4.1-Flash-1214 uses `osmos-evo-1214-s`,
@@ -17,9 +17,9 @@ Run 1.7B–768B models at 256K–1M context — including multiple concurrent co
 > | Feature | What it does | Measured (Strix Halo) | Upstream |
 > |---|---|---|---|
 > | `--liberated` for `osmos-evo-1214-s` | Uncensored DeepSeek-V4.1-Flash-1214 as a 4.85 GB overlay on the stock pack, from [AtomicChat's adapter](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF). [The file](https://huggingface.co/aiordanescu/DeepSeek-V4.1-Flash-1214-osmos-evo-s-liberated-overlay), its converter, and `kld` for packs with an external Engram | KL to stock 0.030, top-1 95.5%; 1 of 10 JailbreakBench prompts refused; code 32.5, prose 22.1 tok/s (stock on v0.34.0: 33.9, 22.5) | [#157](https://github.com/mrsirg97-rgb/libosmos/pull/157), open |
-> | A shared start kept | Chats that begin with the same system prompt and tools, and a chat after it is compacted, reuse that start from the third one on. On by default, off with `--no-slots` | 9,000-token prompt with a 6,000-token shared start, drafted: 11.6 s, was 19.8; same bits as read whole | [#159](https://github.com/mrsirg97-rgb/libosmos/pull/159), merged for v0.35.2 (there opt-in: `--slot-shared`) |
 >
-> Upstream now (were this fork's rows): Qwen4's DFlash2 drafter (#123) and a DFlash2 drafter beside a looped core
+> Upstream now (were this fork's rows): the start two chats share kept as its own saved conversation (#159, #160;
+> opt-in there, `--slot-shared`, and on for our DeepSeek stack) in v0.35.2; Qwen4's DFlash2 drafter (#123) and a DFlash2 drafter beside a looped core
 > (#124) in v0.29.1; IQ3_S and the `qwen4-35b-a3b-gsq-iq3xxs` pack (#119) in v0.28.1; Qwen's 2026-12-07 MTP head
 > (#116) and osmos-api `served_name` / `ignore_fields` (#117) in v0.27.1; image input, the contract (#115) and the
 > native encoder (#114) in v0.28.0. Our prompt-path gate/up/SwiGLU fusion (#125) was superseded by v0.29.0's
@@ -152,6 +152,7 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 Common options:
 - **Restart / validate a pack:** `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`
 - **Multiple concurrent agents:** set `"parallel": 4` (or `8`/`16`) in `osmos.json`. All streams share one dynamic paged KV pool.
+- **Coding agents & compacted chats (opt-in shared-prefix cache):** add `"slots": {"shared": true}` to `osmos.json` (or pass `--slot-shared` to `osmos-serve`) to checkpoint the shared system-prompt + tools prefix once two chats or compactions share it, so later chats and post-compaction turns skip re-reading that prefix from token 0.
 - **Browser UIs / LAN access:** pass `--allow-origin http://localhost:3000` for CORS; pass `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`) for remote access.
 - **Custom model ID / SDK compatibility:** set `"served_name"` and `"ignore_fields"` (or `["*"]`) in `osmos.json`.
 
@@ -176,7 +177,7 @@ Common options:
 Key `osmos.json` fields (relative paths resolve beside `osmos.json`):
 - **Required:** `pack`, `model`, `max_context`
 - **Serving:** `served_name`, `parallel` (`1..64`), `max_tokens`, `max_body_mb` (`1..128`), `ignore_fields`, `fill_orphans`, `preserve_thinking`, `temperature`, `top_p`, `top_k`, `min_p`
-- **Memory & KV:** `budget_gib`, `drafted_budget_gib`, `fill_gib`, `kv_tokens`, `kv_gb`, `kv_q8`, `kv_q4`, `devices` (`"0,1"` / `"auto"`), `cpu_threads`, `slots` (`keep`, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`)
+- **Memory & KV:** `budget_gib`, `drafted_budget_gib`, `fill_gib`, `kv_tokens`, `kv_gb`, `kv_q8`, `kv_q4`, `devices` (`"0,1"` / `"auto"`), `cpu_threads`, `slots` (`keep`, `shared` *(opt-in `--slot-shared`)*, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`)
 - **Add-ons:** `drafter` (`"inline"` or path), `drafter_feature` (`"mean"` \| `"hc_mixed"`), `draft_depth`, `engram`, `overlay`, `picks`, `keep` (requires `picks`), `lsa`, `rope_stages`, `int8`, `int4` (`true` or `"dense"`), `no_guess`, `stream_ngram`, `npu`, `npu_share`, `recur` (`path`, `passes`, `cd`, `cd_ref`, `prompt_split`), `vision` (`mmproj` or `rows`, `tokens`, `max_images`, `max_bytes`, `max_pixels`, `fetch_urls`)
 
 </details>
@@ -279,7 +280,7 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 
 ### Qwen4 DFlash2 (`--dflash2`) vs inline MTP
 
-Opt-in parallel block drafting on Qwen4 (`--dflash2`), same tokens as plain and inline MTP, **1.1–1.5 GiB** less VRAM. On the `decode_bench.py` runs below (`S=1..16`, looped `T=3`) it decodes **3.0–18.1%** faster than inline MTP measured in the same runs. On the coding-session replay, inline MTP is faster across all four Qwen4 packs (sampled / greedy MTP vs `--dflash2`: `qwen4-gsq` 135.7 / 150.8 vs 96.0 tok/s, `qwen4-q4` 124.2 / 124.2 vs 77.4, `osmos35b` 112.2 / 132.4 vs 86.8, `qwen4-fp8` 81.0 / 86.3 vs 53.5), so inline MTP stays the default. The `--dflash2` session numbers (and the DF2 columns below) are from v0.29.1 (`osmos35b`'s v0.29.2); the MTP numbers are v0.31.3's.
+Opt-in parallel block drafting on Qwen4 (`--dflash2`), same tokens as plain and inline MTP, **1.1–1.5 GiB** less VRAM. On the `decode_bench.py` runs below (`S=1..16`, looped `T=3`) it decodes **3.0–18.1%** faster than inline MTP measured in the same runs. On the coding-session replay, inline MTP is faster across all four Qwen4 packs (sampled / greedy MTP vs `--dflash2`: `qwen4-gsq` 135.7 / 150.8 vs 96.0 tok/s, `qwen4-q4` 124.2 / 124.2 vs 77.4, `osmos35b` 112.2 / 132.4 vs 86.8, `qwen4-fp8` 81.0 / 86.3 vs 53.5), so inline MTP stays the default. The `--dflash2` session numbers (and the DF2 columns below) are from v0.29.1 (`osmos35b`'s v0.29.2); the MTP numbers are v0.30.1's.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/dflash2_scaling-dark.png">

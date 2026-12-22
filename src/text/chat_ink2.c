@@ -49,7 +49,7 @@ static bool effort_line(const Json *e, JsonBuf *out, char *err)
     else
       return osmos_fail(err, "reasoning_effort: a name or a number");
   }
-  if (v < 0.0 || v > 0.99)
+  if (!(v >= 0.0 && v <= 0.99))
     return osmos_fail(err, "reasoning_effort must be in [0.0, 0.99]");
   json_puts(out, "<|message_system|><|content_text|>Thinking effort level: ");
   if (v == 0.0)
@@ -78,8 +78,8 @@ static bool tools_block(const Json *tools, const Json *btools, JsonBuf *out, cha
     const Json *tool = tools->item[i], *btool = bt->item[i];
     if (!is_obj(tool))
       return osmos_fail(err, "a tool: an object");
-    const Json *fn = json_get(tool, "function") ? json_get(tool, "function") : tool;
-    const Json *bfn = is_obj(btool) && json_get(btool, "function") ? json_get(btool, "function") : btool;
+    const Json *fn = chat_fn_of(tool);
+    const Json *bfn = is_obj(btool) ? chat_fn_of(btool) : btool;
     if (!is_obj(fn))
       return osmos_fail(err, "a tool's function: an object");
     const Json *name = json_get(fn, "name");
@@ -200,7 +200,7 @@ static bool result_names(const Json *messages, const Json *branch, CallIndex *id
       return osmos_fail(err, "a tool call's name: a string");
     if (name)
     {
-      if (!chat_ink2_name_ok(name->s, name->len))
+      if (!chat_name_clean(name->s, name->len))
         return osmos_fail(err, "a tool call's name empty or holding control chars or '<'/'>'");
       put_str(head, name);
     }
@@ -264,7 +264,7 @@ static bool calls_blocks(const Json *msg, const Json *calls, const Json *bcalls,
     const Json *name = is_obj(fn) ? json_get(fn, "name") : NULL;
     if (!is_str(name))
       return osmos_fail(err, "tool call function name must be a string");
-    if (!chat_ink2_name_ok(name->s, name->len))
+    if (!chat_name_clean(name->s, name->len))
       return osmos_fail(err, "tool call function name must be non-empty without control chars or '<'/'>'");
     if (json_truthy(mname) && (!is_str(mname) || mname->len != name->len || memcmp(mname->s, name->s, name->len)))
       return osmos_fail(err, "assistant name %.*s does not match its tool call %.*s",
@@ -321,13 +321,13 @@ static bool message(const Json *messages, const Json *branch, CallIndex *idx, co
   const Json *name = json_get(msg, "name"), *id = json_get(bmsg, "tool_call_id");
   bool ok = true;
   if (!strcmp(role, "tool") && json_truthy(name))
-    ok = is_str(name) && chat_ink2_name_ok(name->s, name->len)
+    ok = is_str(name) && chat_name_clean(name->s, name->len)
              ? (put_str(&head, name), true)
              : osmos_fail(err, "a tool message's name: a non-empty string without control chars or '<'/'>'");
   else if (!strcmp(role, "tool") && json_truthy(id))
     ok = result_names(messages, branch, idx, id, &head, err);
   else if (assistant && json_truthy(name))
-    ok = is_str(name) && chat_ink2_name_ok(name->s, name->len)
+    ok = is_str(name) && chat_name_clean(name->s, name->len)
              ? (put_str(&head, name), true)
              : osmos_fail(err, "an assistant's name: a non-empty string without control chars or '<'/'>'");
   const Json *reasoning = json_get(msg, "reasoning_content"), *content = json_get(msg, "content");
@@ -357,12 +357,10 @@ bool ichat_render_with(const Json *messages, const Json *branch, const Json *too
                        const Json *effort, JsonBuf *out, char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if (!out)
-    return osmos_fail(err, "no output");
-  if (!messages || messages->type != JSON_ARRAY || !messages->n)
-    return osmos_fail(err, "Cannot apply chat template to an empty conversation. Provide at least one message.");
-  if (branch && (branch->type != JSON_ARRAY || branch->n != messages->n))
-    return osmos_fail(err, "branch: messages of another length");
+  if (!chat_validate_render(messages, branch, NULL, false,
+                            "Cannot apply chat template to an empty conversation. Provide at least one message.", out,
+                            err))
+    return false;
   const Json *br = branch ? branch : messages;
   if (tools && json_truthy(tools) && !tools_block(tools, branch_tools, out, err))
     return false;
@@ -371,11 +369,6 @@ bool ichat_render_with(const Json *messages, const Json *branch, const Json *too
   for (size_t i = 0; ok && i < messages->n; i++)
   {
     const Json *msg = messages->item[i], *bmsg = br->item[i];
-    if (!is_obj(msg) || !is_obj(bmsg))
-    {
-      ok = osmos_fail(err, "a message: an object");
-      break;
-    }
     const Json *role = json_get(bmsg, "role");
     if (!is_jstr(role, "user") && !is_jstr(role, "assistant") && !is_jstr(role, "system") && !is_jstr(role, "tool"))
     {

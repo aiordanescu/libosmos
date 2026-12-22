@@ -153,6 +153,15 @@ int main(void)
   assert(!recur_ref_entry_r5a(an, s, gs, gm, ea, eb, HC, (1u << 31), R, 1, out));
   assert(!recur_ref_entry_r5a(an, s, gs, gm, ea, eb, 1u << 20, D, R, 1u << 16, out));
   assert(!memcmp(cd, an, sizeof cd));
+  { /* recur_ref_hist: NULL prev[j] and invalid rank must fail closed */
+    static float dummy[64];
+    const RecurHistDev hh = {dummy, dummy, dummy, dummy, dummy, NULL, dummy, dummy, dummy, dummy, 1, 8, 4};
+    const float *bad_prev[1] = {NULL};
+    assert(!recur_ref_hist(&hh, dummy, bad_prev, 2, 1, NULL, dummy));
+    RecurHistDev bad_r = hh;
+    bad_r.rank = 3;
+    assert(!recur_ref_hist(&bad_r, dummy, NULL, 1, 1, NULL, dummy));
+  }
   printf("  cd             omega 0 the input's bits\n");
   printf("[test_recur_ref] ok\n");
   return 0;

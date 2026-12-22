@@ -149,17 +149,18 @@ bool gpu_device_info(int dev, GpuDeviceInfo *out)
   return true;
 }
 
+#define GPU_SCAN_MAX 32 /* max visible devices inspected by gpu_auto_devices() */
+
 bool gpu_auto_devices(uint64_t need, int *out, uint32_t cap, uint32_t *n)
 {
   if (!out || !n || !cap)
     return false;
-  enum { MAX = 16 };
-  GpuDeviceInfo infos[MAX];
-  int order[MAX];
+  GpuDeviceInfo infos[GPU_SCAN_MAX];
+  int order[GPU_SCAN_MAX];
   int n_ok = 0;
   const int ng = gpu_device_count();
   *n = 0;
-  for (int d = 0; d < ng && n_ok < MAX; d++)
+  for (int d = 0; d < ng && n_ok < GPU_SCAN_MAX; d++)
     if (gpu_device_info(d, &infos[n_ok]))
       order[n_ok] = n_ok, n_ok++;
   if (!n_ok)

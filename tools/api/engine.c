@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -87,6 +88,7 @@ void engine_mark_error(Engine *e, Run *r)
 {
   pthread_mutex_lock(&e->mu);
   pthread_mutex_lock(&r->mu);
+  const bool was_done = r->done;
   if (r->counted && r->counted_bucket != METRIC_ERROR)
   {
     if (e->metrics.requests[r->counted_bucket] > 0)
@@ -95,6 +97,8 @@ void engine_mark_error(Engine *e, Run *r)
     r->counted_bucket = METRIC_ERROR;
   }
   pthread_mutex_unlock(&r->mu);
+  if (!was_done)
+    engine_end_locked(e, r, "error", "out of memory");
   pthread_mutex_unlock(&e->mu);
 }
 
@@ -190,12 +194,11 @@ bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char er
     return osmos_fail(err, "pipes: %s", strerror(se));
   }
 #ifdef F_SETPIPE_SZ
-  (void)fcntl(in[1], F_SETPIPE_SZ, 1024 * 1024);
-  (void)fcntl(out[1], F_SETPIPE_SZ, 256 * 1024);
+  (void)fcntl(in[1], F_SETPIPE_SZ, ENGINE_PIPE_IN_BYTES);
+  (void)fcntl(out[1], F_SETPIPE_SZ, ENGINE_PIPE_OUT_BYTES);
 #endif
   pthread_mutex_init(&e->mu, NULL);
   pthread_mutex_init(&e->wmu, NULL);
-  pthread_cond_init(&e->ready_cv, NULL);
   e->spec = spec, e->next_rid = 1;
   const pid_t ppid = getpid();
   e->pid = fork();
@@ -203,7 +206,7 @@ bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char er
   {
     const int se = errno;
     close(in[0]), close(in[1]), close(out[0]), close(out[1]);
-    pthread_mutex_destroy(&e->mu), pthread_mutex_destroy(&e->wmu), pthread_cond_destroy(&e->ready_cv);
+    pthread_mutex_destroy(&e->mu), pthread_mutex_destroy(&e->wmu);
     return osmos_fail(err, "fork: %s", strerror(se));
   }
   if (e->pid == 0)
@@ -240,7 +243,7 @@ bool engine_start(Engine *e, char *const argv[], bool spec, int wake_fd, char er
     while (waitpid(e->pid, NULL, 0) < 0 && errno == EINTR)
       ;
     e->pid = 0;
-    pthread_mutex_destroy(&e->mu), pthread_mutex_destroy(&e->wmu), pthread_cond_destroy(&e->ready_cv);
+    pthread_mutex_destroy(&e->mu), pthread_mutex_destroy(&e->wmu);
     return osmos_fail(err, "the engine's reader did not start");
   }
   e->reader_started = true;
@@ -265,20 +268,6 @@ bool engine_ready(Engine *e, unsigned *max_ctx)
   if (s.ready && max_ctx)
     *max_ctx = s.max_ctx;
   return s.ready;
-}
-
-uint64_t engine_kv_tokens(Engine *e)
-{
-  EngineSnapshot s;
-  engine_snapshot(e, &s);
-  return s.kv_tokens;
-}
-
-void engine_metrics(Engine *e, EngineMetrics *out)
-{
-  EngineSnapshot s;
-  engine_snapshot(e, &s);
-  *out = s.metrics;
 }
 
 void engine_note_stuck(Engine *e)
@@ -380,10 +369,15 @@ bool engine_quit(Engine *e, int wait_s, const _Atomic int *stops)
       kill(e->pid, SIGTERM);
     if (e->pid > 0)
     {
-      const int limit = dead ? 30 : ready ? wait_s * 10 : 30;
+      const int cap_s = (ready && !dead) ? wait_s : (wait_s < ENGINE_EXIT_WAIT_S ? wait_s : ENGINE_EXIT_WAIT_S);
+      const int64_t deadline = api_now_ms() + (int64_t)cap_s * 1000;
+      int pfd = -1;
+#ifdef SYS_pidfd_open
+      pfd = (int)syscall(SYS_pidfd_open, e->pid, 0u);
+#endif
       bool reaped = false;
       int st = 0;
-      for (int i = 0; i < limit && !(i && stops && atomic_load_explicit(stops, memory_order_relaxed) >= 2); i++)
+      for (int iter = 0;; iter++)
       {
         const pid_t w = waitpid(e->pid, &st, WNOHANG);
         if (w == e->pid)
@@ -397,8 +391,22 @@ bool engine_quit(Engine *e, int wait_s, const _Atomic int *stops)
           reaped = true;
           break;
         }
-        usleep(100 * 1000);
+        if (iter && stops && atomic_load_explicit(stops, memory_order_relaxed) >= 2)
+          break;
+        const int64_t rem = deadline - api_now_ms();
+        if (rem <= 0)
+          break;
+        const int slice = rem < ENGINE_WAIT_SLICE_MS ? (int)rem : ENGINE_WAIT_SLICE_MS;
+        if (pfd >= 0)
+        {
+          struct pollfd q = {pfd, POLLIN, 0};
+          (void)poll(&q, 1, slice);
+        }
+        else
+          (void)poll(NULL, 0, slice);
       }
+      if (pfd >= 0)
+        close(pfd);
       if (!reaped)
       {
         kill(e->pid, SIGKILL);
@@ -421,11 +429,12 @@ void engine_destroy(Engine *e)
 {
   if (!e)
     return;
+  if (e->reader_started || e->pid > 0)
+    (void)engine_quit(e, 0, NULL);
   if (e->in_fd >= 0)
     close(e->in_fd), e->in_fd = -1;
   if (e->out_fd >= 0)
     close(e->out_fd), e->out_fd = -1;
   pthread_mutex_destroy(&e->mu);
   pthread_mutex_destroy(&e->wmu);
-  pthread_cond_destroy(&e->ready_cv);
 }

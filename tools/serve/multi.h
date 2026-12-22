@@ -1,5 +1,5 @@
-/* --parallel's lanes, event loop, stdin reader, KV scheduler and rounds (multi.c, stdin_reader.c, kv_sched.c,
-   round_plan.c, round.c) */
+/* --parallel's lanes, event loop, stdin reader, KV scheduler, prefill and rounds (multi.c, prefill.c,
+   stdin_reader.c, kv_sched.c, round_plan.c, round.c) */
 #pragma once
 
 #include <pthread.h>
@@ -12,11 +12,13 @@
 
 #define SERVE_INTERLEAVE_CHUNK_PAGES 4u /* 2048-tok prefill chunk cap when resident & decoding concurrently */
 #define SERVE_SHORT_STREAK_MAX 4        /* max consecutive SRPT / wait-backfill bypasses ahead of oldest request */
+#define SERVE_WAIT_BYTES_MAX (256ull << 20) /* default cap on queued Gen token/image bytes in Multi.wait */
 
 enum
 {
   PRIO_TURN = 1,
-  PRIO_LINE = 2
+  PRIO_LINE = 2,
+  PRIO_CTRL = 3
 };
 
 typedef enum
@@ -72,12 +74,25 @@ typedef struct Lane
   LaneState st;
   Gen g;
   uint32_t reused;
-  int32_t t; /* an answering lane's next token: fed at the next decode round */
-  bool t_emitted; /* true when ln->t has already been emitted & checked for stop/limit/max_ctx */
+  int32_t t; /* an answering lane's next token: already emitted, fed at the next decode round */
   long long produced, limit, accepted, drafted;
   double t0, t1;
   uint64_t used; /* when it last took a request (the loop's count): the least recently used is set aside first */
 } Lane;
+
+typedef struct WaitEntry
+{
+  Gen g;
+  double t0; /* original start clock preserved across KV-full preemption (0.0 until first admission) */
+} WaitEntry;
+
+typedef struct LaneMatch
+{
+  int lane;
+  uint32_t local;
+  int64_t slot_id;
+  uint32_t slot_len;
+} LaneMatch;
 
 struct Multi
 {
@@ -86,8 +101,9 @@ struct Multi
   int n;
   bool framed; /* --parallel N: every GEN needs rid=, every T/PP/DONE/ERR carries it; false: single unframed */
   Engine *evt;
-  Gen *wait; /* circular deque of waiting requests in arrival order */
+  WaitEntry *wait; /* circular deque of waiting requests in arrival order */
   int wait_head, nwait, capwait;
+  size_t wait_bytes, wait_bytes_max;
   bool turn_queued, last_piece, fatal, stdout_closed;
   int short_streak; /* consecutive pieces given to a shorter READING lane ahead of the oldest READING lane */
   int wait_backfill_streak; /* consecutive shorter queued requests admitted ahead of a blocked wait[0] */
@@ -101,6 +117,7 @@ void emit_tok_q(const Multi *m, const Lane *ln, int32_t tok);
 void emit_err(const Multi *m, bool has_rid, long long rid, const char *why);
 void emit_done_q(const Multi *m, long long rid, long long produced, uint32_t prompt, double pms, double dms,
                  const char *why, long long acc, long long drafted, uint32_t reused);
+void emit_pp_q(const Multi *m, const Lane *ln, uint32_t n, double ms);
 void emit_pp(const Multi *m, const Lane *ln, uint32_t n, double ms);
 void emit_img(const Multi *m, bool has_rid, long long rid, const char *hash, const OsmosImage *im);
 
@@ -112,11 +129,15 @@ void lane_finish_q(Multi *m, Lane *ln, const char *why);
 void lane_fail(Multi *m, Lane *ln);
 bool multi_emit_pending(Multi *m, Lane *ln);
 bool multi_wait_push_back(Multi *m, const Gen *g);
-bool multi_wait_push_front(Multi *m, const Gen *g);
-Gen multi_wait_pop_front(Multi *m);
+bool multi_wait_push_front_t0(Multi *m, const Gen *g, double t0);
+Gen multi_wait_pop_front_t0(Multi *m, double *t0_out);
 void multi_wait_remove_at(Multi *m, int pos);
 Gen *multi_wait_at(Multi *m, int pos);
+double multi_wait_t0_at(const Multi *m, int pos);
 void multi_on_line(void *scope);
+
+/* prefill.c */
+void multi_prefill_piece(Multi *m);
 
 /* stdin_reader.c */
 bool stdin_reader_init(StdinReader *r, int in_fd, bool install_signals);
@@ -130,12 +151,13 @@ void stdin_reader_join_and_destroy(StdinReader *r);
 uint32_t multi_kv_page_tokens(const Multi *m);
 uint32_t multi_kv_free(const Multi *m, uint32_t *total_out);
 uint32_t multi_count_state(const Multi *m, LaneState st);
+uint32_t multi_committed_reading_pages(const Multi *m, uint32_t pt);
 uint32_t multi_pages_reachable(const Multi *m);
 uint32_t multi_reclaim_idle(Multi *m, uint32_t want, int skip_lane);
 bool multi_preempt_reading(Multi *m, uint64_t after);
 bool multi_reclaim_any(Multi *m, bool allow_preempt, uint64_t after);
 void multi_refuse_kv_full(Multi *m, Lane *v, int lane_idx);
-bool multi_can_admit(Multi *m, const Gen *g, int lane_idx);
+bool multi_can_admit(Multi *m, const Gen *g, LaneMatch *lm);
 uint32_t multi_piece_budget(const Multi *m, uint32_t n_ans);
 uint32_t multi_piece_need_k(const Lane *ln, uint32_t k, uint32_t pt);
 uint32_t multi_piece_len(const Multi *m, const Lane *ln, uint32_t pt, uint32_t reach, uint32_t reserve,
@@ -145,10 +167,11 @@ bool multi_piece_fits(const Multi *m, const Lane *ln, uint32_t pt, uint32_t reac
 bool multi_can_read_piece(const Multi *m);
 
 /* round_plan.c & round.c */
-bool round_lane_will_step(const Multi *m, const Lane *ln);
+bool multi_same_samp_params(const OsmosSampling *a, const OsmosSampling *b);
 int round_lane_cap(const Multi *m, const Lane *ln, int k);
 void round_ensure_decode_pages(Multi *m);
 int round_plan_lanes(Multi *m, Lane **go, int32_t (*dr)[OSMOS_MAX_BLOCK], float (*cf)[OSMOS_MAX_BLOCK], int *k,
                      uint32_t *need1_out);
-void round_trim_draft_pages(const Multi *m, Lane *const *go, int n, uint32_t need1, int *take);
+void round_trim_draft_pages(const Multi *m, Lane *const *go, int n, uint32_t need1,
+                            const float (*cf)[OSMOS_MAX_BLOCK], int *take);
 void round_all(Multi *m);

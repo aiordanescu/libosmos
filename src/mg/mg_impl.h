@@ -10,13 +10,14 @@
 #include <hip/hip_runtime_api.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <time.h>
 
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/fq4.h"
+#include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/gpu/step_common.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
@@ -196,19 +197,12 @@ static inline uint64_t mg_swa_row_bytes(const MgGeometry *g)
   return (uint64_t)g->n_kv_heads * (uint64_t)g->head_dim * 2u;
 }
 
-static inline double mg_now(void)
-{
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
-}
-
 static inline bool mg_part(MgForward *f, int k, double *t)
 {
   if (f->pf.on < 2)
     return true;
   const bool ok = gpu_stream_drain(f->st);
-  const double now = mg_now();
+  const double now = osmos_now_s();
   f->pf.part_s[k] += now - *t;
   *t = now;
   return ok;

@@ -40,21 +40,21 @@ static bool image(const Json *part) /* an image part: text-only here */
   return is_jstr(t, "image") || is_jstr(t, "image_url");
 }
 
-/* a message's content as text: a string, or text parts joined by blank lines (none for null) */
-static bool text_of(Msg *m, const Json *c, char *err)
+/* a message's content as text: a string, or text parts joined by blank lines (none for null); bc is branch twin */
+static bool text_of(Msg *m, const Json *c, const Json *bc, char *err)
 {
   if (!c || c->type == JSON_NULL)
     return true;
   if (c->type == JSON_STRING)
   {
-    if (memmem(c->s, c->len, CHAT_IMAGE, strlen(CHAT_IMAGE))) /* by length: past a NUL too */
+    if (placeholder(bc) || placeholder(c))
       return chat_fail(err, m->role, "the image placeholder in its text (images: not taken yet)");
     m->content = c->s, m->clen = c->len;
     return true;
   }
   if (c->type != JSON_ARRAY)
     return chat_fail(err, m->role, "content not a string nor parts");
-  if (placeholder(c))
+  if (placeholder(bc) || placeholder(c))
     return chat_fail(err, m->role, "the image placeholder in its text (images: not taken yet)");
   JsonBuf b = {0};
   for (size_t i = 0, k = 0; i < c->n; i++)
@@ -96,16 +96,19 @@ Msg *chat_read(const Json *src, const Json *branch, size_t *n_out, char *err)
     return chat_fail(err, "messages", "out of memory"), NULL;
   for (size_t i = 0; i < src->n; i++)
   {
-    const Json *s = src->item[i], *bs = branch ? branch->item[i] : s, *c = json_get(s, "content");
+    const Json *s = src->item[i], *bs = branch ? branch->item[i] : s;
+    const Json *c = json_get(s, "content"), *bc = json_get(bs, "content");
     const Json *rj_role = json_get(bs, "role");
     if (!rj_role || rj_role->type != JSON_STRING)
       return chat_fail(err, "a message", "no role"), read_fail(ms, n);
     const char *role = rj_role->s;
     if (json_get(s, "task") || json_get(s, "content_blocks"))
       return chat_fail(err, role, "an internal field (task, content_blocks)"), read_fail(ms, n);
-    const Json *rj = json_get(s, "reasoning_content");
+    const Json *rj = json_get(s, "reasoning_content"), *brj = json_get(bs, "reasoning_content");
     const char *rc = rj && rj->type == JSON_STRING ? rj->s : NULL;
-    if (rc && memmem(rc, rj->len, CHAT_IMAGE, strlen(CHAT_IMAGE)))
+    const char *brc = brj && brj->type == JSON_STRING ? brj->s : NULL;
+    if ((brc && memmem(brc, brj->len, CHAT_IMAGE, strlen(CHAT_IMAGE))) ||
+        (rc && memmem(rc, rj->len, CHAT_IMAGE, strlen(CHAT_IMAGE))))
       return chat_fail(err, role, "the image placeholder in its reasoning"), read_fail(ms, n);
     if (is_jstr(rj_role, "tool") || is_jstr(rj_role, "user"))
     {
@@ -115,7 +118,7 @@ Msg *chat_read(const Json *src, const Json *branch, size_t *n_out, char *err)
       if (!u)
         *m = (Msg){.role = "user", .src = s, .bsrc = bs}, n++;
       bool ok = true;
-      if (placeholder(c))
+      if (placeholder(bc) || placeholder(c))
         return chat_fail(err, role, "the image placeholder in its text"), read_fail(ms, n);
       if (is_jstr(rj_role, "tool"))
       {
@@ -138,8 +141,10 @@ Msg *chat_read(const Json *src, const Json *branch, size_t *n_out, char *err)
           const bool is_text = is_jstr(json_get(c->item[k], "type"), "text");
           ok = add_block(m, is_text ? BLK_TEXT : BLK_OTHER, is_text ? json_get(c->item[k], "text") : c->item[k], NULL, 0);
         }
-      else
+      else if (!c || c->type == JSON_STRING)
         ok = add_block(m, BLK_TEXT, c, NULL, 0);
+      else
+        return chat_fail(err, role, "content not a string nor parts"), read_fail(ms, n);
       if (!ok)
         return chat_fail(err, role, "out of memory"), read_fail(ms, n);
       continue;
@@ -147,7 +152,7 @@ Msg *chat_read(const Json *src, const Json *branch, size_t *n_out, char *err)
     if (!is_jstr(rj_role, "system") && !is_jstr(rj_role, "assistant") && !is_jstr(rj_role, "latest_reminder"))
       return chat_fail(err, role, "a role the encoding does not take"), read_fail(ms, n);
     ms[n] = (Msg){.role = role, .src = s, .bsrc = bs, .reasoning = rc, .rlen = rc ? rj->len : 0};
-    if (!text_of(&ms[n++], c, err))
+    if (!text_of(&ms[n++], c, bc, err))
       return read_fail(ms, n);
     if (is_jstr(rj_role, "latest_reminder") && !ms[n - 1].content)
       return chat_fail(err, role, "no content"), read_fail(ms, n);

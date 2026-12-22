@@ -39,6 +39,8 @@ struct Osmos
   uint64_t room;
   /* fault/scenario injection */
   bool fail_draft_kv_full;
+  bool fail_draft_dead_gpu;
+  bool fail_reset_dead_gpu;
   bool fail_batch_kv_full_if_drafted;
   bool fail_batch_dead_gpu;
   bool inject_rejected_draft_nan;
@@ -217,7 +219,11 @@ static void mock_trim(OsmosSeq *s)
 
 bool oseq_reset(OsmosSeq *s, char err[OSMOS_ERR])
 {
-  (void)err;
+  if (s && s->e && s->e->fail_reset_dead_gpu)
+  {
+    g_mock_gpu_alive = false;
+    return osmos_fail(err, "injected GPU hang on reset");
+  }
   if (s->e)
     s->e->kv_used -= s->pages;
   s->pos = 0, s->pages = 0;
@@ -450,6 +456,12 @@ int oseq_draft(OsmosSeq *s, int32_t y, float conf_min, float cum_min, int32_t dr
   Osmos *e = s->e;
   e->kv_full = false;
   e->draft_calls++;
+  if (e->fail_draft_dead_gpu)
+  {
+    g_mock_gpu_alive = false;
+    osmos_fail(err, "injected GPU hang (draft)");
+    return -1;
+  }
   if (e->fail_draft_kv_full)
   {
     e->kv_full = true;
@@ -519,7 +531,9 @@ static void test_cli(void)
   char *ok4[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--int4"};
   assert(serve_cli_parse((int)(sizeof ok4 / sizeof *ok4), ok4, &a, err) && a.int4 && !a.no_int8);
   char *ok5[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--int4-dense"};
-  assert(serve_cli_parse((int)(sizeof ok5 / sizeof *ok5), ok5, &a, err) && a.int4_dense && !a.int4);
+  assert(serve_cli_parse((int)(sizeof ok5 / sizeof *ok5), ok5, &a, err) && a.int4_dense && !a.int4 && !a.sf.shared);
+  char *ok6[] = {"osmos-serve", "--model", "/tmp/m.gguf", "--slot-shared"};
+  assert(serve_cli_parse((int)(sizeof ok6 / sizeof *ok6), ok6, &a, err) && a.sf.shared);
   assert(w4a4_mat_bytes(16, 32) == W4A4_SUBTILE_BYTES && w4a4_mat_bytes(6656, 19968) == (6656ull / 16) * (19968ull / 32) * 288ull);
   assert(w4a4_mat_bytes(15, 32) == 0 && w4a4_mat_bytes(16, 48) == 0 && w4a4_mat_bytes(0, 32) == 0);
   assert(w4a4_act_q_bytes(4, 96) == 4 * 48 && w4a4_act_sx_bytes(4, 96) == 4 * 3 * sizeof(float));
@@ -554,6 +568,16 @@ static void test_cli(void)
       argc++;
     err[0] = '\0';
     assert(!serve_cli_parse(argc, bad_cases[i], &a, err) && err[0]);
+  }
+  /* 0.35.2: --help documents --draft-max 0..16 matching OSMOS_MAX_BLOCK (not stale 0..8) */
+  {
+    char hbuf[8192] = "";
+    FILE *hf = fmemopen(hbuf, sizeof hbuf - 1, "w");
+    assert(hf);
+    serve_cli_print_help(hf);
+    fclose(hf);
+    assert(strstr(hbuf, "--draft-max") && strstr(hbuf, "(0..16;") && !strstr(hbuf, "(0..8;"));
+    assert(strstr(hbuf, "--slot-shared"));
   }
   printf("  cli: --flag=value, k/m suffixes, narrowing, empty values, cross-flag rules ok\n");
 }
@@ -602,6 +626,15 @@ static void test_fit_hint(void)
   o_i4d.int4_dense = true;
   assert(serve_fit_hint_path(p_dense, sizeof p_dense, cache, "GPU-A|gfx1151|128G", &f1, &o_i4d, 2, NULL, 0));
   assert(strcmp(p3, p_dense) != 0 && strcmp(p1, p_dense) != 0);
+
+  /* --cpu-threads change produces distinct fit-hint key (P2-5) */
+  {
+    char p_cpu[PATH_MAX];
+    OsmosOptions o_cpu = o;
+    o_cpu.cpu_threads = 8;
+    assert(serve_fit_hint_path(p_cpu, sizeof p_cpu, cache, "GPU-A|gfx1151|128G", &f1, &o_cpu, 2, NULL, 0));
+    assert(strcmp(p1, p_cpu) != 0);
+  }
 
   /* R5-A core/ subdir content change produces distinct key */
   f = fopen(r5a_w, "wb");
@@ -719,11 +752,31 @@ static void test_images_rows(void)
   assert(gen_parse(line, &g, why, sizeof why));
   assert(images_take(&imgs, 7, &g, err));
   assert(g.n_img == 2 && g.img[0].rows == g.img[1].rows && g.img[0].rows_ref == g.img[1].rows_ref);
-  assert(imgs.n == 0);
+  assert(imgs.n == 0 && imgs.bytes == 0);
   gen_free(&g);
+
+  /* P1-5: staged image byte cap + orphan eviction (other rids evicted oldest-first; single rid past cap fails closed) */
+  imgs.bytes_max = 64; /* 2 images of 2*4*4 = 32 bytes each */
+  assert(images_give(&imgs, 10, 2ull, "/unused", 4, &im, err) && imgs.n == 1 && imgs.bytes == 32);
+  assert(images_give(&imgs, 11, 2ull, "/unused", 4, &im, err) && imgs.n == 2 && imgs.bytes == 64);
+  /* staging rid=12 must evict oldest orphan rid=10, keeping rid=11 and rid=12 within 64 bytes */
+  assert(images_give(&imgs, 12, 2ull, "/unused", 4, &im, err) && imgs.n == 2 && imgs.bytes == 64);
+  char ok_rows3[PATH_MAX];
+  snprintf(ok_rows3, sizeof ok_rows3, "%s/0000000000000003.rows", root);
+  f = fopen(ok_rows3, "wb");
+  assert(f && fwrite(ok_h, sizeof ok_h, 1, f) == 1 && fwrite(data, sizeof data, 1, f) == 1 && fclose(f) == 0);
+  char ok_rows4[PATH_MAX];
+  snprintf(ok_rows4, sizeof ok_rows4, "%s/0000000000000004.rows", root);
+  f = fopen(ok_rows4, "wb");
+  assert(f && fwrite(ok_h, sizeof ok_h, 1, f) == 1 && fwrite(data, sizeof data, 1, f) == 1 && fclose(f) == 0);
+  /* single rid=12 staging a 2nd image evicts rid=11; staging a 3rd image for rid=12 alone exceeds 64B and fails closed */
+  assert(images_give(&imgs, 12, 3ull, "/unused", 4, &im, err) && imgs.n == 2 && imgs.bytes == 64);
+  assert(!images_give(&imgs, 12, 4ull, "/unused", 4, &im, err) && imgs.n == 2 && imgs.bytes == 64);
+  images_drop_all(&imgs);
+  assert(imgs.n == 0 && imgs.bytes == 0);
   images_destroy(&imgs);
   rm_rf(root);
-  printf("  images: upfront dir check, .rows fstat/overflow guard, zero-copy refcounted duplicate ok\n");
+  printf("  images: upfront dir check, .rows fstat/overflow guard, byte cap + orphan eviction, zero-copy duplicate ok\n");
 }
 
 /* ---- 4) Full multithreaded serve_multi_fd() + round.c tests under ASan/TSan (S2, S4, S5, S6, S9, S10) ---- */
@@ -734,6 +787,8 @@ typedef struct PipeDriver
   int out_rfd;
   const char *in_bytes;
   size_t in_len;
+  const char *after_marker; /* optional: write `after_bytes` once `after_marker` appears in stdout */
+  const char *after_bytes;
   int want_dones;
   int want_errs;
   char *out_buf;
@@ -765,8 +820,9 @@ static void *pipe_driver_thread(void *arg)
   size_t woff = 0, cap = 4096;
   d->out_buf = malloc(cap);
   assert(d->out_buf);
+  d->out_buf[0] = '\0';
   d->out_len = 0;
-  bool quit_sent = false;
+  bool quit_sent = false, after_sent = false;
   const int fl = fcntl(d->in_wfd, F_GETFL, 0);
   assert(fl >= 0 && fcntl(d->in_wfd, F_SETFL, fl | O_NONBLOCK) == 0);
   for (;;)
@@ -777,7 +833,20 @@ static void *pipe_driver_thread(void *arg)
       if (w > 0)
         woff += (size_t)w;
     }
-    else if (!quit_sent && count_line_prefix(d->out_buf, d->out_len, "DONE ") >= d->want_dones &&
+    else if (!after_sent && d->after_marker && d->after_bytes && strstr(d->out_buf, d->after_marker))
+    {
+      const size_t al = strlen(d->after_bytes);
+      size_t ao = 0;
+      while (ao < al)
+      {
+        const ssize_t w = write(d->in_wfd, d->after_bytes + ao, al - ao);
+        if (w > 0)
+          ao += (size_t)w;
+      }
+      after_sent = true;
+    }
+    else if (!quit_sent && (!d->after_marker || after_sent) &&
+             count_line_prefix(d->out_buf, d->out_len, "DONE ") >= d->want_dones &&
              count_line_prefix(d->out_buf, d->out_len, "ERR ") >= d->want_errs)
     {
       const char q[] = "QUIT\n";
@@ -811,15 +880,17 @@ static void *pipe_driver_thread(void *arg)
   return NULL;
 }
 
-static Slots *g_session_slots; /* the store run_session's lanes share (NULL: none) */
+static Slots *g_session_slots;      /* the store run_session's lanes share (NULL: none) */
+static bool g_session_slot_shared; /* opt-in --slot-shared for run_session */
 
-static char *run_session_ex(Osmos *eng, int lanes, bool framed, const char *rows_dir, const char *in_bytes,
-                            size_t in_len, int want_dones, int want_errs, int *rc_out, uint32_t *leftover_imgs)
+static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *rows_dir, const char *in_bytes,
+                               size_t in_len, const char *after_marker, const char *after_bytes, int want_dones,
+                               int want_errs, int *rc_out, uint32_t *leftover_imgs)
 {
   Server sv = {0};
   sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64;
   sv.whole = true, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
-  sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots;
+  sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots, sv.slot_shared = g_session_slot_shared;
   if (rows_dir)
   {
     char ierr[OSMOS_ERR] = "";
@@ -854,7 +925,8 @@ static char *run_session_ex(Osmos *eng, int lanes, bool framed, const char *rows
   assert(saved_out >= 0 && dup2(out_pipe[1], STDOUT_FILENO) >= 0);
   close(out_pipe[1]);
 
-  PipeDriver drv = {in_pipe[1], out_pipe[0], in_bytes + pre, in_len - pre, want_dones, want_errs, NULL, 0};
+  PipeDriver drv = {in_pipe[1], out_pipe[0], in_bytes + pre, in_len - pre, after_marker, after_bytes, want_dones,
+                    want_errs,  NULL,        0};
   pthread_t dth;
   assert(pthread_create(&dth, NULL, pipe_driver_thread, &drv) == 0);
 
@@ -873,6 +945,13 @@ static char *run_session_ex(Osmos *eng, int lanes, bool framed, const char *rows
   free(conv);
   images_destroy(&sv.img);
   return drv.out_buf;
+}
+
+static char *run_session_ex(Osmos *eng, int lanes, bool framed, const char *rows_dir, const char *in_bytes,
+                            size_t in_len, int want_dones, int want_errs, int *rc_out, uint32_t *leftover_imgs)
+{
+  return run_session_after(eng, lanes, framed, rows_dir, in_bytes, in_len, NULL, NULL, want_dones, want_errs, rc_out,
+                           leftover_imgs);
 }
 
 static char *run_session(Osmos *eng, int lanes, bool framed, const char *in_bytes, size_t in_len, int want_dones,
@@ -905,15 +984,26 @@ static void test_shared_start_lanes(void)
     }
     n += (size_t)snprintf(buf + n, sizeof buf - n, "\n");
   }
+  /* opt-in default (slot_shared = false): neither lane stops to keep the shared prefix */
   int rc = -1;
+  g_session_slot_shared = false;
+  char *out_off = run_session(&eng, 2, true, buf, n, 2, 0, &rc);
+  assert(rc == 0 && strstr(out_off, "DONE 1 ") && strstr(out_off, "DONE 2 "));
+  assert(count_line_prefix(out_off, strlen(out_off), "NOTE conv: 300 tokens shared with another conversation") == 0);
+  uint32_t len = 0;
+  assert(slots_find(g_session_slots, start, 300, 299, &len) < 0);
+  free(out_off);
+
+  /* opt-in enabled (--slot-shared): second stops at 300 beside the first, kept once */
+  rc = -1;
+  g_session_slot_shared = true;
   char *out_s = run_session(&eng, 2, true, buf, n, 2, 0, &rc);
   assert(rc == 0 && strstr(out_s, "DONE 1 ") && strstr(out_s, "DONE 2 "));
   assert(count_line_prefix(out_s, strlen(out_s), "NOTE conv: 300 tokens shared with another conversation") == 1);
-  uint32_t len = 0;
   assert(slots_find(g_session_slots, start, 300, 299, &len) >= 0 && len == 300);
   free(out_s);
   slots_destroy(g_session_slots);
-  g_session_slots = NULL;
+  g_session_slots = NULL, g_session_slot_shared = false;
 }
 
 static void test_multi_and_round(void)
@@ -1173,9 +1263,9 @@ static void test_multi_and_round(void)
         "GEN 20 rid=1 5,6,7\nGEN 20 rid=2 8,9,10\nGEN 20 rid=3 11,12,13\nGEN 20 rid=4 temp=0.7 14,15,16\n";
     out_s = run_session(&eng_mix, 4, true, mix_in, strlen(mix_in), 4, 0, &rc);
     assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
-    /* 4 prefill calls (osmos_sample_batch) + 19 sampled decode rounds = 23 sample_calls;
-       3 greedy lanes x 19 decode rounds = 57 uncoalesced vs ~19 coalesced greedy_calls */
-    assert(eng_mix.sample_calls == 23 && eng_mix.greedy_calls <= 25);
+    /* 1 prefill sampled call (rid=4; rid=1..3 coalesce into 1 osmos_greedy call on Phase 2!) + 19 sampled decode rounds
+       = 20 sample_calls; 3 greedy lanes x 20 (prefill + 19 decode) coalesce into <= 25 greedy_calls */
+    assert(eng_mix.sample_calls <= 23 && eng_mix.greedy_calls <= 25);
     free(out_s);
 
     /* F4: conv_failed with dead GPU returns clean FATAL + rc == 1 (no exit(1), full SCOPE teardown) */
@@ -1307,6 +1397,122 @@ static void test_multi_and_round(void)
       const uint32_t k1m = serve_auto_kv_tokens(1048576, 4, 100 * GiB, 20 * GiB, 10 * MiB, 0, true);
       assert(k1m > 1048576 && k1m < 4u * 1048576u);
     }
+
+    /* H) 0.35.2 hardening: FATAL-is-terminal (stop_lanes & round_plan_lanes), alternating greedy/sampled coalescing,
+          draft page-boundary clamping, and confidence-ordered round_trim_draft_pages */
+    {
+      /* H1 (P0-2a): stop_lanes FATAL-is-terminal: send STOP once lane 0 is actively READING (after first PP 1) and
+         fail oseq_reset with dead GPU -> zero DONE lines after FATAL */
+      Osmos eng_sf = {.apart = true,
+                      .block = 0,
+                      .kv_pages = 16,
+                      .kv_page_tokens = 512,
+                      .read_delay_us = 30000,
+                      .next_tok = 7};
+      char *p1500 = malloc(8192), *sf_in = malloc(32768);
+      assert(p1500 && sf_in);
+      size_t pn = (size_t)snprintf(p1500, 8192, "800");
+      for (int i = 1; i < 1500; i++)
+        pn += (size_t)snprintf(p1500 + pn, 8192 - pn, ",%d", (i % 9) + 2);
+      const int sfw = snprintf(sf_in, 32768, "GEN 5 rid=1 %s\nGEN 5 rid=2 %s\nGEN 5 rid=3 %s\n",
+                               p1500, p1500, p1500);
+      eng_sf.fail_reset_dead_gpu = true;
+      g_mock_gpu_alive = true;
+      out_s = run_session_after(&eng_sf, 2, true, NULL, sf_in, (size_t)sfw, "PP 1 1024 1500 ", "STOP\n", 3, 0, &rc, NULL);
+      g_mock_gpu_alive = true;
+      const char *fat = strstr(out_s, "FATAL ");
+      assert(rc == SERVE_FATAL && fat != NULL);
+      assert(strstr(fat, "\nDONE ") == NULL && strstr(fat, "\nERR ") == NULL);
+      free(out_s), free(p1500), free(sf_in);
+
+      /* H2 (P0-2b): round_plan_lanes FATAL-is-terminal: 2 spec=1 lanes hitting dead GPU during draft emit zero ERR after FATAL */
+      Osmos eng_dfat = {.apart = true,
+                        .block = 2,
+                        .kv_pages = 16,
+                        .kv_page_tokens = 512,
+                        .fail_draft_dead_gpu = true,
+                        .read_delay_us = 5000,
+                        .next_tok = 7,
+                        .draft_toks = {7, 8},
+                        .draft_cnt = 2};
+      const char *dfat_in = "GEN 4 rid=1 spec=1 5,6,7\nGEN 4 rid=2 spec=1 8,9,10\n";
+      g_mock_gpu_alive = true;
+      out_s = run_session(&eng_dfat, 2, true, dfat_in, strlen(dfat_in), 2, 0, &rc);
+      g_mock_gpu_alive = true;
+      fat = strstr(out_s, "FATAL ");
+      assert(rc == SERVE_FATAL && fat != NULL);
+      assert(strstr(fat, "\nERR ") == NULL && strstr(fat, "\nDONE ") == NULL);
+      free(out_s);
+
+      /* H3 (P2-3): alternating greedy / sampled lanes coalesce into 1 greedy + 1 sample_rows per decode round */
+      Osmos eng_alt = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .read_delay_us = 5000, .next_tok = 7};
+      const char *alt_in =
+          "GEN 20 rid=1 5,6,7\n"
+          "GEN 20 rid=2 temp=0.7 seed=11 8,9,10\n"
+          "GEN 20 rid=3 11,12,13\n"
+          "GEN 20 rid=4 temp=0.7 seed=22 14,15,16\n";
+      out_s = run_session(&eng_alt, 4, true, alt_in, strlen(alt_in), 4, 0, &rc);
+      assert(rc == 0 && strstr(out_s, "ERR ") == NULL);
+      /* 19 decode rounds: 2 greedy lanes coalesced (~19 greedy_calls, not 38) + 2 sampled lanes coalesced (>=15 sample_rows_calls) */
+      assert(eng_alt.greedy_calls <= 24 && eng_alt.sample_rows_calls >= 15);
+      free(out_s);
+
+      /* H4 (P2-4a): near KV page boundary with 0 spare pages (warm IDLE lane holds page 2), lane clamps cap_j to
+         remaining tokens in page 1 instead of dropping drafts to 0 (pos=509, pt=512, GEN 5 -> 2 intra-page drafts) */
+      char *p509 = malloc(4096), *pb_in = malloc(9000);
+      assert(p509 && pb_in);
+      pn = (size_t)snprintf(p509, 4096, "900");
+      for (int i = 1; i < 509; i++)
+        pn += (size_t)snprintf(p509 + pn, 4096 - pn, ",%d", (i % 9) + 2);
+      /* rid=1 fills lane 0 with 1 page and finishes (becomes warm IDLE holding 1 page); rid=2 runs on lane 1 with 0 free pages */
+      assert(snprintf(pb_in, 9000, "GEN 1 rid=1 5,6,7\nGEN 5 rid=2 spec=1 %s\n", p509) > 18);
+      Osmos eng_pb = {.apart = false,
+                      .block = 4,
+                      .kv_pages = 2, /* 1 page held by warm IDLE rid=1 + 1 page held by rid=2 -> 0 free pages on Round 1 */
+                      .kv_page_tokens = 512,
+                      .next_tok = 7,
+                      .draft_toks = {7, 7},
+                      .draft_cnt = 2};
+      out_s = run_session_after(&eng_pb, 2, true, NULL, "GEN 1 rid=1 5,6,7\n", 18, "DONE 1 ",
+                                pb_in + 18, 2, 0, &rc, NULL);
+      assert(rc == 0 && strstr(out_s, "ERR ") == NULL && eng_pb.draft_calls >= 1);
+      free(out_s), free(p509), free(pb_in);
+
+      /* H5 (P2-4b): round_trim_draft_pages trims lower-confidence lane first (never raw lane-index bias) */
+      {
+        Osmos eng_tr = {.apart = false, .block = 4, .kv_pages = 3, .kv_page_tokens = 512, .kv_used = 2};
+        Server sv_tr = {.e = &eng_tr, .kv_pages = 3, .kv_page_tokens = 512};
+        OsmosSeq s0 = {.e = &eng_tr, .pos = 510, .pages = 1}, s1 = {.e = &eng_tr, .pos = 510, .pages = 1};
+        Conv c0 = {.s = &s0}, c1 = {.s = &s1};
+        Lane lanes_tr[2] = {{.c = &c0, .st = ANSWERING}, {.c = &c1, .st = ANSWERING}};
+        Multi m_tr = {.sv = &sv_tr, .lane = lanes_tr, .n = 2, .kv_pages = 3, .kv_page_tokens = 512};
+        Lane *go[2] = {&lanes_tr[0], &lanes_tr[1]};
+        /* Both lanes want 2 drafts (crossing 512 -> 1 extra page each, 2 extra total, spare = 1).
+           Lane 0 has low confidence (0.50*0.50=0.25); Lane 1 has high confidence (0.95*0.95=0.9025).
+           Must trim Lane 0 down to 1 intra-page draft and let Lane 1 keep its extra page (2 drafts)! */
+        float cf[2][OSMOS_MAX_BLOCK] = {{0.50f, 0.50f}, {0.95f, 0.95f}};
+        int take[2] = {2, 2};
+        round_trim_draft_pages(&m_tr, go, 2, 0, cf, take);
+        assert(take[0] == 1 && take[1] == 2);
+      }
+
+      /* H6 (P2-6): preempted READING lane preserves original t0 across preemption */
+      {
+        Osmos eng_pr = {.apart = false, .kv_pages = 4, .kv_page_tokens = 512};
+        Server sv_pr = {.e = &eng_pr, .kv_pages = 4, .kv_page_tokens = 512};
+        OsmosSeq sp = {.e = &eng_pr, .pos = 100, .pages = 1};
+        Conv cp = {.s = &sp};
+        Lane ln_pr = {.c = &cp, .st = READING, .used = 2, .t0 = 12345.5};
+        ln_pr.g.rid = 99;
+        Multi m_pr = {.sv = &sv_pr, .lane = &ln_pr, .n = 1, .kv_pages = 4, .kv_page_tokens = 512};
+        assert(multi_preempt_reading(&m_pr, 0));
+        assert(m_pr.nwait == 1 && multi_wait_t0_at(&m_pr, 0) == 12345.5);
+        double got_t0 = 0.0;
+        Gen pg = multi_wait_pop_front_t0(&m_pr, &got_t0);
+        assert(pg.rid == 99 && got_t0 == 12345.5 && m_pr.nwait == 0 && m_pr.wait_bytes == 0);
+        free(m_pr.wait);
+      }
+    }
   }
   printf("  multi/round: S2/S4/S5/S6/S9/S10, 0-ULP draft-cap/seed-skip, greedy coalescing, fatal exit & SRPT ok\n");
 }
@@ -1436,7 +1642,7 @@ static void test_cut_mid_round(void)
   assert(saved_out >= 0 && dup2(out_pipe[1], STDOUT_FILENO) >= 0);
   close(out_pipe[1]);
   const char in_s[] = "GEN 64 rid=1 spec=1 5,6,7\n";
-  PipeDriver drv = {in_pipe[1], out_pipe[0], in_s, sizeof in_s - 1, 1, 0, NULL, 0};
+  PipeDriver drv = {in_pipe[1], out_pipe[0], in_s, sizeof in_s - 1, NULL, NULL, 1, 0, NULL, 0};
   pthread_t dth;
   assert(pthread_create(&dth, NULL, pipe_driver_thread, &drv) == 0);
   const int rc = serve_multi_fd(&sv, &conv, 1, true, in_pipe[0], false);

@@ -51,7 +51,8 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
     return fail(err, "a pre-tokenizer this build does not split by (deepseek-v3, joyai-llm, hy_v4, qwen35, qwen4, "
                      "inkling, inkling2, lfm2, minicpm5, tekken-num3)"),
            NULL;
-  if (!tok || (!mer && !tekken) || !typ || typ->type != GGUF_ARRAY || typ->n != tok->n || tok->n > INT32_MAX)
+  if (!tok || (!mer && !tekken) || !typ || typ->type != GGUF_ARRAY || typ->n != tok->n || tok->n > INT32_MAX ||
+      (mer && mer->n > INT32_MAX))
     return fail(err, "no tokens, token types or merges, or of unequal lengths"), NULL;
   Tokenizer *t = calloc(1, sizeof *t);
   bool ok = t != NULL;
@@ -110,16 +111,27 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
         t->special_len[k] = xl;
         if (!xl)
           continue;
+        if (xl > t->max_special_len)
+          t->max_special_len = xl;
         const unsigned char lead = (unsigned char)x[0];
         if (!t->lead_mask[lead])
           t->lead_mask[lead] = 1, only_lead = lead, n_leads++;
+        if (xl > t->lead_max[lead])
+          t->lead_max[lead] = (uint16_t)xl;
+        if (xl <= 64)
+          t->lead_len_mask[lead] |= 1ull << (xl - 1);
         counts[lead]++;
       }
       t->has_single_lead = n_leads == 1;
       t->single_lead = only_lead;
       uint32_t cur[256], sum = 0;
+      bool need_hash = false;
       for (int b = 0; b < 256; b++)
+      {
         t->spec_off[b] = cur[b] = sum, sum += counts[b];
+        if (counts[b] >= TOK_HASH_BUCKET_MIN && t->lead_max[b] <= 64)
+          need_hash = true;
+      }
       t->spec_off[256] = sum;
       for (int32_t k = 0; k < t->n_special; k++)
       {
@@ -127,6 +139,43 @@ Tokenizer *tokenizer_create(const Gguf *g, char err[OSMOS_ERR])
           continue;
         const unsigned char lead = (unsigned char)t->text[t->special[k]][0];
         t->spec_by_lead[cur[lead]++] = k;
+      }
+      if (need_hash && t->n_special > 0)
+      {
+        size_t cap = 16;
+        while (cap < (size_t)t->n_special * 2u + 2u)
+          cap <<= 1;
+        t->spec_hash = malloc(cap * sizeof *t->spec_hash);
+        if (!t->spec_hash)
+          ok = fail(err, "out of memory");
+        else
+        {
+          t->spec_hash_mask = cap - 1;
+          for (size_t i = 0; i < cap; i++)
+            t->spec_hash[i] = (SpecHashEnt){0, -1};
+          for (int32_t k = 0; k < t->n_special; k++)
+          {
+            const size_t xl = t->special_len[k];
+            if (!xl || xl > 64)
+              continue;
+            const char *x = t->text[t->special[k]];
+            uint64_t h = 1469598103934665603ull;
+            for (size_t j = 0; j < xl; j++)
+              h = (h ^ (unsigned char)x[j]) * 1099511628211ull;
+            for (size_t s = h & t->spec_hash_mask;; s = (s + 1) & t->spec_hash_mask)
+            {
+              if (t->spec_hash[s].k < 0)
+              {
+                t->spec_hash[s] = (SpecHashEnt){h, k};
+                break;
+              }
+              const int32_t ek = t->spec_hash[s].k;
+              if (t->spec_hash[s].hash == h && t->special_len[ek] == xl &&
+                  memcmp(t->text[t->special[ek]], x, xl) == 0)
+                break; /* duplicate text: keep earliest k (lowest id) */
+            }
+          }
+        }
       }
     }
   }
@@ -144,7 +193,7 @@ void tokenizer_destroy(Tokenizer *t)
     return;
   for (int32_t i = 0; t->text && i < t->n; i++)
     free(t->text[i]);
-  free(t->text), free(t->type), free(t->special), free(t->special_len), free(t->spec_by_lead);
+  free(t->text), free(t->type), free(t->special), free(t->special_len), free(t->spec_by_lead), free(t->spec_hash);
   bpe_destroy(t->bpe);
   free(t);
 }
@@ -161,11 +210,18 @@ int tokenizer_piece(const Tokenizer *t, int32_t id, bool special, char out[TOKEN
     return -1;
   const char *x = t->text[id];
   if (t->type[id] == TOK_TYPE_NORMAL)
-    return bpe_decode(x, (unsigned char *)out, TOKENIZER_PIECE_MAX);
+  {
+    const int n = bpe_decode(x, (unsigned char *)out, TOKENIZER_PIECE_MAX - 1);
+    if (n >= 0)
+      out[n] = '\0';
+    return n;
+  }
   if (t->type[id] == TOK_TYPE_CONTROL && !special)
-    return 0;
+    return out[0] = '\0', 0;
   const size_t n = strlen(x);
-  memcpy(out, x, n);
+  if (n >= TOKENIZER_PIECE_MAX)
+    return -1;
+  memcpy(out, x, n + 1);
   return (int)n;
 }
 

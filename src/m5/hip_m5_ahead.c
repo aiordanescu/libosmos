@@ -60,6 +60,8 @@ void m5_ahead_issue(M5Forward *f, int layer_id, uint32_t n, uint32_t gk)
   if (nl < 0)
     return;
   const uint32_t E = (uint32_t)g->n_experts;
+  if (E > OPS_MAX_EXPERTS)
+    return;
   const uint32_t next_base = ((uint32_t)g->moe_idx[nl] - f->moe_slot_base) * E;
   bool seen[OPS_MAX_EXPERTS];
   memset(seen, 0, E * sizeof *seen);

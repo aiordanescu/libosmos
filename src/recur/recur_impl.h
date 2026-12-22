@@ -73,7 +73,8 @@ bool recur_key_pick(const Json *obj, const char *key, bool *have, const char *co
 Json *recur_sidecar(RecurSpec *s, const char *st_path, char name[RECUR_PATH_MAX], char side[RECUR_PATH_MAX], char *err);
 /* a tensor's dims (ggml's order: the row's values first) as torch's shape is written ([d1][d0] etc.), F32 or BF16 */
 bool recur_shape(const GgufTensor *t, uint32_t n_dims, const uint64_t *torch_shape);
-/* "[a, b, c]" of a tensor's torch shape, for errors */
+/* "[a, b, c]" of a shape (rev: reverse order, as GGUF dims -> torch), for errors */
+const char *recur_dims_str(const uint64_t *dims, uint32_t nd, bool rev, char buf[64]);
 const char *recur_shape_str(const GgufTensor *t, char buf[64]);
 /* a decimal index without sign or leading zero at *p, advanced past it; false if none or past max */
 bool recur_index(const char **p, int max, int *v);

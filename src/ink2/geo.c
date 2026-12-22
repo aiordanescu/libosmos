@@ -8,7 +8,6 @@
 
 #define ARCH "inkling2"
 #define ARCH_LOOP "inkling2_loop"
-#define DIM_MAX (1 << 24)
 #define CTX_MAX (1 << 30)
 #define PASSES_MAX 64
 #define GATING_SIGMOID 2 /* llama.cpp's LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID */
@@ -77,7 +76,7 @@ static bool loop(GgufMeta *m, Ink2Geometry *g)
   if (!meta_uint_in(m, ARCH ".num_loops", 2, PASSES_MAX, &p->passes) ||
       !meta_uint_in(m, ARCH ".loop.core_start", 1, g->n_slots, &p->start) ||
       !meta_uint_in(m, ARCH ".loop.core_end", p->start + 1, g->n_slots, &p->end) ||
-      !meta_uint_in(m, ARCH ".loop.gate_rank", 1, DIM_MAX, &p->gate_rank))
+      !meta_uint_in(m, ARCH ".loop.gate_rank", 1, GGUF_DIM_MAX, &p->gate_rank))
     return false;
   const int more = (p->passes - 1) * (p->end - p->start);
   if (more >= g->n_slots)
@@ -99,7 +98,7 @@ static bool loop_upstream(GgufMeta *m, Ink2Geometry *g)
   if (!meta_uint_in(m, ARCH_LOOP ".loop.count", 2, PASSES_MAX, &p->passes) ||
       !meta_uint_in(m, ARCH_LOOP ".loop.start", 1, g->n_layers, &p->start) ||
       !meta_uint_in(m, ARCH_LOOP ".loop.end", p->start + 1, g->n_layers, &p->end) ||
-      !meta_uint_in(m, ARCH_LOOP ".loop.gate_rank", 1, DIM_MAX, &p->gate_rank))
+      !meta_uint_in(m, ARCH_LOOP ".loop.gate_rank", 1, GGUF_DIM_MAX, &p->gate_rank))
     return false;
   if (meta_present(m, ARCH_LOOP ".loop.varying"))
   {
@@ -135,8 +134,8 @@ static bool unsloth_small_keys(GgufMeta *m, Ink2Geometry *g)
 {
   int ext_swa = 0;
   g->keys = INK2_KEYS_UNSLOTH_SMALL;
-  const bool ok = slot_flags(m, g, ARCH, false) && meta_uint_in(m, ARCH ".unpadded_vocab_size", 1, DIM_MAX, &g->n_vocab) &&
-         meta_uint_in(m, ARCH ".d_rel", 1, DIM_MAX, &g->d_rel) &&
+  const bool ok = slot_flags(m, g, ARCH, false) && meta_uint_in(m, ARCH ".unpadded_vocab_size", 1, GGUF_DIM_MAX, &g->n_vocab) &&
+         meta_uint_in(m, ARCH ".d_rel", 1, GGUF_DIM_MAX, &g->d_rel) &&
          meta_uint_in(m, ARCH ".rel_extent", 1, CTX_MAX, &g->rel_extent) &&
          meta_uint_in(m, ARCH ".rel_extent_swa", 1, CTX_MAX, &ext_swa) &&
          (ext_swa == g->window || meta_fail(m, ARCH ".rel_extent_swa", "not the sliding window's")) &&
@@ -163,8 +162,8 @@ static bool upstream_keys(GgufMeta *m, Ink2Geometry *g, const char *arch, bool l
   char k[96];
   g->keys = loop_arch ? INK2_KEYS_UPSTREAM_LOOP : INK2_KEYS_UPSTREAM;
   const bool ok = slot_flags(m, g, arch, loop_arch) &&
-         meta_uint_in(m, kname(k, arch, "vocab_size_unpadded"), 1, DIM_MAX, &g->n_vocab) &&
-         meta_uint_in(m, kname(k, arch, "attention.relative_length"), 1, DIM_MAX, &g->d_rel) &&
+         meta_uint_in(m, kname(k, arch, "vocab_size_unpadded"), 1, GGUF_DIM_MAX, &g->n_vocab) &&
+         meta_uint_in(m, kname(k, arch, "attention.relative_length"), 1, GGUF_DIM_MAX, &g->d_rel) &&
          meta_uint_in(m, kname(k, arch, "attention.relative_extent"), 1, CTX_MAX, &g->rel_extent) &&
          meta_uint_in(m, kname(k, arch, "attention.log_scale_floor"), 1, CTX_MAX, &g->log_floor) &&
          meta_real(m, kname(k, arch, "attention.log_scale_alpha"), &g->log_alpha) &&
@@ -221,10 +220,10 @@ bool ink2_geometry(const Gguf *model, Ink2Geometry *g, char err[OSMOS_ERR])
       return false;
   }
   const bool common =
-      meta_uint_in(&m, kname(k, arch, "embedding_length"), 1, DIM_MAX, &g->n_embd) &&
+      meta_uint_in(&m, kname(k, arch, "embedding_length"), 1, GGUF_DIM_MAX, &g->n_embd) &&
       meta_uint_in(&m, kname(k, arch, "context_length"), 1, CTX_MAX, &ctx) &&
       meta_real(&m, kname(k, arch, "attention.layer_norm_rms_epsilon"), &g->rms_eps) &&
-      slot_uint(&m, g, arch, loop_arch, "attention.head_count", 1, DIM_MAX, &g->n_heads) &&
+      slot_uint(&m, g, arch, loop_arch, "attention.head_count", 1, GGUF_DIM_MAX, &g->n_heads) &&
       slot_uint(&m, g, arch, loop_arch, "attention.head_count_kv", 1, g->n_heads, &g->n_kv_heads) &&
       (g->n_heads % g->n_kv_heads == 0 ||
        meta_fail(&m, kname(k, arch, "attention.head_count_kv"), "not a heads' divisor")) &&
@@ -241,7 +240,7 @@ bool ink2_geometry(const Gguf *model, Ink2Geometry *g, char err[OSMOS_ERR])
       meta_uint_in(&m, kname(k, arch, "expert_count"), 1, Q4X_EXPERTS_MAX, &g->n_experts) &&
       meta_uint_in(&m, kname(k, arch, "expert_used_count"), 1,
                    g->n_experts < OPS_MAX_TOPK ? g->n_experts : OPS_MAX_TOPK, &g->n_used) &&
-      meta_uint_in(&m, kname(k, arch, "expert_feed_forward_length"), 1, DIM_MAX, &g->ff_exp) &&
+      meta_uint_in(&m, kname(k, arch, "expert_feed_forward_length"), 1, GGUF_DIM_MAX, &g->ff_exp) &&
       meta_real(&m, kname(k, arch, "final_logit_softcapping"), &g->logit_softcap);
   const bool ok = common &&
                   (loop_arch || meta_present(&m, ARCH ".attention.relative_length")
@@ -267,8 +266,8 @@ static bool kinds(GgufMeta *m, Ink2Geometry *g)
 static bool ours(GgufMeta *m, Ink2Geometry *g)
 {
   g->keys = INK2_KEYS_OURS;
-  return meta_uint_in(m, ARCH ".vocab_size", 1, DIM_MAX, &g->n_vocab) && kinds(m, g) &&
-      meta_uint_in(m, ARCH ".attention.relative_dim", 1, DIM_MAX, &g->d_rel) &&
+  return meta_uint_in(m, ARCH ".vocab_size", 1, GGUF_DIM_MAX, &g->n_vocab) && kinds(m, g) &&
+      meta_uint_in(m, ARCH ".attention.relative_dim", 1, GGUF_DIM_MAX, &g->d_rel) &&
       meta_uint_in(m, ARCH ".attention.relative_extent", 1, CTX_MAX, &g->rel_extent) &&
       meta_uint_in(m, ARCH ".attention.log_scaling_floor", 1, CTX_MAX, &g->log_floor) &&
       meta_real(m, ARCH ".attention.log_scaling_alpha", &g->log_alpha) &&

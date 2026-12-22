@@ -33,22 +33,18 @@ static const char kToolsTail[] =
     "</function>\n"
     "</tool_call>";
 
-static bool is(const char *s, const char *lit) { return s && !strcmp(s, lit); }
-static const Json *role_of(const Json *m) { return json_get(m, "role"); }
-static void put(JsonBuf *b, Span s) { json_put(b, s.p, s.n); }
-
 static bool effort_word(ChatMode mode, const char *effort, const char **word, char *err)
 {
   const bool given = effort && effort[0];
   if (mode == CHAT_PLAIN)
   {
-    if (given && !is(effort, "off") && !is(effort, "none"))
+    if (given && !chat_is(effort, "off") && !chat_is(effort, "none"))
       return osmos_fail(err, "conflict thinking settings: thinking disabled with reasoning_effort %s", effort);
     *word = "off";
     return true;
   }
   const char *e = given ? effort : "high";
-  if (!is(e, "xhigh") && !is(e, "high") && !is(e, "low"))
+  if (!chat_is(e, "xhigh") && !chat_is(e, "high") && !chat_is(e, "low"))
     return osmos_fail(err, "Unexpected reasoning effort %s. Supported types are xhigh, high (default), low, and off.", e);
   *word = e;
   return true;
@@ -186,25 +182,7 @@ static bool call_args(JsonBuf *b, const Json *args, const char *fn_name, char *e
 
 static bool calls(JsonBuf *b, const Json *list, char *err)
 {
-  for (size_t k = 0; k < list->n; k++)
-  {
-    const Json *tc = list->item[k];
-    if (tc->type != JSON_OBJECT)
-      return osmos_fail(err, "Tool call must be an object.");
-    const Json *fn = json_get(tc, "function");
-    if (fn && fn->type == JSON_OBJECT)
-      tc = fn;
-    const Json *name = json_get(tc, "name");
-    if (!name || name->type != JSON_STRING)
-      return osmos_fail(err, "Tool call is missing a function name.");
-    if (!qchat_name_ok(name->s, name->len))
-      return osmos_fail(err, "a tool call's function name holds a newline or '<' (the format's own markup)");
-    json_puts(b, "<tool_call>\n<function="), json_put(b, name->s, name->len), json_puts(b, ">\n");
-    if (!call_args(b, json_get(tc, "arguments"), name->s, err))
-      return false;
-    json_puts(b, "</function>\n</tool_call>");
-  }
-  return true;
+  return qchat_emit_calls(b, list, "", "", true, call_args, err);
 }
 
 /* Python str(id) for matching tool_call_id against assistant tool_calls[].id */
@@ -253,7 +231,7 @@ static bool reorder_tools(const Json *branch, size_t *order, char *err)
     order[i] = i;
   for (size_t i = 0; i < n;)
   {
-    const Json *role = role_of(branch->item[i]);
+    const Json *role = chat_role_of(branch->item[i]);
     if (is_jstr(role, "assistant"))
     {
       tcs = json_get(branch->item[i], "tool_calls");
@@ -267,7 +245,7 @@ static bool reorder_tools(const Json *branch, size_t *order, char *err)
     }
     const size_t start = i;
     bool unresolved = false;
-    for (; i < n && is_jstr(role_of(branch->item[i]), "tool"); i++)
+    for (; i < n && is_jstr(chat_role_of(branch->item[i]), "tool"); i++)
     {
       const Json *tm = branch->item[i];
       const Json *cid = json_get(tm, "tool_call_id");
@@ -301,7 +279,7 @@ static bool render(const Json *ms, const Json *branch, const Json *tools, ChatMo
     return false;
   for (size_t i = 0; i < ms->n; i++)
   {
-    const Json *role = role_of(branch->item[i]);
+    const Json *role = chat_role_of(branch->item[i]);
     if (!is_jstr(role, "system") && !is_jstr(role, "developer") && !is_jstr(role, "user") &&
         !is_jstr(role, "assistant") && !is_jstr(role, "tool"))
       return osmos_fail(err, "Unexpected message role.");
@@ -326,7 +304,7 @@ static bool render(const Json *ms, const Json *branch, const Json *tools, ChatMo
   ptrdiff_t last_user = -1;
   if (!preserve)
     for (size_t i = 0; i < ms->n; i++)
-      if (is_jstr(role_of(branch->item[order[i]]), "user"))
+      if (is_jstr(chat_role_of(branch->item[order[i]]), "user"))
         last_user = (ptrdiff_t)i;
 
   JsonBuf rbuf = {0};
@@ -334,7 +312,7 @@ static bool render(const Json *ms, const Json *branch, const Json *tools, ChatMo
   for (size_t i = 0; ok && i < ms->n; i++)
   {
     const Json *m = ms->item[order[i]];
-    const Json *role = role_of(branch->item[order[i]]);
+    const Json *role = chat_role_of(branch->item[order[i]]);
     const bool is_sys = is_jstr(role, "system") || is_jstr(role, "developer");
     buf->n = 0;
     if (!content_to(json_get(m, "content"), is_sys, buf, err))
@@ -344,11 +322,11 @@ static bool render(const Json *ms, const Json *branch, const Json *tools, ChatMo
     }
     const Span raw = {buf->p ? buf->p : "", buf->n};
     if (is_sys)
-      json_puts(b, IM_START "system\n"), put(b, raw), json_puts(b, QCHAT_EOS "\n");
+      json_puts(b, IM_START "system\n"), cspan_put(b, raw), json_puts(b, QCHAT_EOS "\n");
     else if (is_jstr(role, "user"))
-      json_puts(b, IM_START "user\n"), put(b, raw), json_puts(b, QCHAT_EOS "\n");
+      json_puts(b, IM_START "user\n"), cspan_put(b, raw), json_puts(b, QCHAT_EOS "\n");
     else if (is_jstr(role, "tool"))
-      json_puts(b, IM_START "tool\n"), put(b, raw), json_puts(b, "\n" QCHAT_EOS "\n");
+      json_puts(b, IM_START "tool\n"), cspan_put(b, raw), json_puts(b, "\n" QCHAT_EOS "\n");
     else /* assistant */
     {
       rbuf.n = 0;
@@ -361,7 +339,7 @@ static bool render(const Json *ms, const Json *branch, const Json *tools, ChatMo
       }
       const Span r = qchat_trim((Span){rbuf.p ? rbuf.p : "", rbuf.n});
       const Span c = qchat_trim(raw);
-      json_puts(b, IM_START "assistant\n<think>"), put(b, r), json_puts(b, "</think>"), put(b, c);
+      json_puts(b, IM_START "assistant\n<think>"), cspan_put(b, r), json_puts(b, "</think>"), cspan_put(b, c);
       const Json *tc = json_get(m, "tool_calls");
       if (tc && tc->type != JSON_NULL && tc->type != JSON_ARRAY)
       {
@@ -394,17 +372,10 @@ bool q4chat_render_with(const Json *messages, const Json *branch, const Json *to
                         bool preserve, JsonBuf *out, char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if (!out)
-    return osmos_fail(err, "no output");
-  if (!branch || branch->type != JSON_ARRAY || !messages || messages->type != JSON_ARRAY || branch->n != messages->n)
+  if (!branch)
     return osmos_fail(err, "a branch's messages not the messages' count");
-  if (!messages->n)
-    return osmos_fail(err, "No messages provided.");
-  for (size_t i = 0; i < messages->n; i++)
-    if (messages->item[i]->type != JSON_OBJECT || branch->item[i]->type != JSON_OBJECT)
-      return osmos_fail(err, "messages: each an object");
-  if (tools && tools->type != JSON_ARRAY && tools->type != JSON_NULL)
-    return osmos_fail(err, "tools: a list of function tools");
+  if (!chat_validate_render(messages, branch, tools, false, "No messages provided.", out, err))
+    return false;
   JsonBuf buf = {0};
   const bool ok = render(messages, branch, tools && tools->type == JSON_ARRAY && tools->n ? tools : NULL, mode, effort,
                          preserve, out, &buf, err);

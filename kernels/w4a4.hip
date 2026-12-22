@@ -2394,8 +2394,8 @@ bool w4a4_repack(uint32_t src_type, const void* src, uint32_t rows, uint32_t col
 }
 
 bool w4a4_quant_x(const float* x, uint32_t xs, uint32_t n, uint32_t cols, const W4a4Act* act, void* stream) {
-  if (!x || !act || !act->q || !act->sx || !a16(act->q) || !n || n > act->cap_rows || !cols || cols != act->cols ||
-      (cols % kGroup) || xs < cols)
+  if (!x || !act || !act->q || !act->sx || !a16(act->q) || !n || n > act->cap_rows || n > launches::kMaxGridY ||
+      !cols || cols != act->cols || (cols % kGroup) || xs < cols)
     return false;
   const uint32_t ng = cols / kGroup;
   quant_x_kernel<<<dim3((ng + 7u) / 8u, n), dim3(256), 0, st(stream)>>>(x, xs, ng, act->q, act->sx);
@@ -2404,7 +2404,8 @@ bool w4a4_quant_x(const float* x, uint32_t xs, uint32_t n, uint32_t cols, const 
 
 bool w4a4_rms_quant(const float* x, uint32_t xs, const float* w, float eps, uint32_t n, uint32_t cols, float* y,
                     uint32_t ys, const W4a4Act* act, void* stream) {
-  if (!x || !n || !cols || (cols % kGroup) || cols > OPS_RMS_ADD_MAX_DIM || xs < cols) return false;
+  if (!x || !n || !cols || (cols % kGroup) || cols > OPS_RMS_ADD_MAX_DIM || xs < cols || !launches::eps_ok(eps))
+    return false;
   if (y && ys < cols) return false;
   if (act && (!act->q || !act->sx || !a16(act->q) || n > act->cap_rows || cols != act->cols)) return false;
 #if defined(__CUDACC__)
@@ -2420,7 +2421,9 @@ bool w4a4_rms_quant(const float* x, uint32_t xs, const float* w, float eps, uint
 bool w4a4_post_add_pre(float* h, float* y, const float* w_post, float post_eps, const float* w_next, float pre_eps,
                        uint32_t n, uint32_t cols, float* xn, const W4a4Act* act, void* x16, int32_t* overflow,
                        float* tap_dst, uint32_t tap_stride, void* stream) {
-  if (!h || !y || !n || !cols || (cols % kGroup) || cols > OPS_RMS_ADD_MAX_DIM) return false;
+  if (!h || !y || !n || !cols || (cols % kGroup) || cols > OPS_RMS_ADD_MAX_DIM || !launches::eps_ok(post_eps) ||
+      !launches::eps_ok(pre_eps))
+    return false;
   if (act && (!act->q || !act->sx || !a16(act->q) || n > act->cap_rows || cols != act->cols)) return false;
   if (x16 && !overflow) return false;
   if (!w_next && (xn || act || x16)) return false; /* (the next norm's outputs without the next norm: refused, never a
@@ -2440,7 +2443,7 @@ bool w4a4_post_add_pre(float* h, float* y, const float* w_post, float post_eps, 
 
 bool w4a4_swiglu_quant(const float* gate, const float* up, uint32_t n, uint32_t cols, float* out, const W4a4Act* act,
                        void* stream) {
-  if (!gate || !up || !n || !cols || (cols % kGroup)) return false;
+  if (!gate || !up || !n || n > launches::kMaxGridY || !cols || (cols % kGroup)) return false;
   if (act && (!act->q || !act->sx || !a16(act->q) || n > act->cap_rows || cols != act->cols)) return false;
   const uint32_t ng = cols / kGroup;
   swiglu_quant_kernel<<<dim3((ng + 7u) / 8u, n), dim3(256), 0, st(stream)>>>(
@@ -2505,7 +2508,9 @@ bool w4a4_mat_multi(const W4a4Out* outs, uint32_t n_out, uint32_t cols, const W4
         ms, ng, n, act->q, act->sx);
     return ok();
   }
-  w4a4_wmma_blds_cuda<4, 4, 16><<<dim3((total_tiles + 7u) / 8u, (n + 63u) / 64u), dim3(256), 0, st(stream)>>>(
+  const uint32_t gy = (n + 63u) / 64u;
+  if (gy > launches::kMaxGridY) return false;
+  w4a4_wmma_blds_cuda<4, 4, 16><<<dim3((total_tiles + 7u) / 8u, gy), dim3(256), 0, st(stream)>>>(
       ms, ng, n, act->q, act->sx);
   return ok();
 #else
@@ -2522,7 +2527,9 @@ bool w4a4_mat_multi(const W4a4Out* outs, uint32_t n_out, uint32_t cols, const W4
         ms, ng, n, act->q, act->sx);
     return ok();
   }
-  w4a4_wmma_blds_kernel<4, 8, 8><<<dim3((total_tiles + 7u) / 8u, (n + 63u) / 64u), dim3(256), 0, st(stream)>>>(
+  const uint32_t gy = (n + 63u) / 64u;
+  if (gy > launches::kMaxGridY) return false;
+  w4a4_wmma_blds_kernel<4, 8, 8><<<dim3((total_tiles + 7u) / 8u, gy), dim3(256), 0, st(stream)>>>(
       ms, ng, n, act->q, act->sx);
   return ok();
 #endif
@@ -2575,7 +2582,9 @@ bool w4a4_gate_up_swiglu(const void* wg, const void* wu, uint32_t rows, uint32_t
         (const uint8_t*) wg, (const uint8_t*) wu, in_ng, out_ng, n, in_act->q, in_act->sx, out_act->q, out_act->sx);
     return ok();
   }
-  w4a4_gate_up_swiglu_wmma_cuda<4, 4, 16><<<dim3(gx2, (n + 63u) / 64u), dim3(256), 0, st(stream)>>>(
+  const uint32_t gy = (n + 63u) / 64u;
+  if (gy > launches::kMaxGridY) return false;
+  w4a4_gate_up_swiglu_wmma_cuda<4, 4, 16><<<dim3(gx2, gy), dim3(256), 0, st(stream)>>>(
       (const uint8_t*) wg, (const uint8_t*) wu, in_ng, out_ng, n, in_act->q, in_act->sx, out_act->q, out_act->sx);
   return ok();
 #else
@@ -2595,7 +2604,9 @@ bool w4a4_gate_up_swiglu(const void* wg, const void* wu, uint32_t rows, uint32_t
         (const uint8_t*) wg, (const uint8_t*) wu, in_ng, out_ng, n, in_act->q, in_act->sx, out_act->q, out_act->sx);
     return ok();
   }
-  w4a4_gate_up_swiglu_wmma<4, 8, 8><<<dim3(gx, (n + 63u) / 64u), dim3(256), 0, st(stream)>>>(
+  const uint32_t gy = (n + 63u) / 64u;
+  if (gy > launches::kMaxGridY) return false;
+  w4a4_gate_up_swiglu_wmma<4, 8, 8><<<dim3(gx, gy), dim3(256), 0, st(stream)>>>(
       (const uint8_t*) wg, (const uint8_t*) wu, in_ng, out_ng, n, in_act->q, in_act->sx, out_act->q, out_act->sx);
   return ok();
 #endif

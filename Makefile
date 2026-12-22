@@ -79,9 +79,9 @@ $(OBJ_DIR)/npu/npu_xrt.o: $(SRC_DIR)/npu/npu_xrt.cpp
 	@mkdir -p $(dir $@)
 	$(HIPCC) -O2 -Wall -Werror $(DEPFLAGS) -Iinclude -I$(SRC_DIR)/npu/include -c $< -o $@
 
-# the CPU lane (src/cpu) and recur reference (src/recur/ref.c): no contraction but the fmaf they write (as the kernels')
+# the CPU lane (src/cpu) and LSA reference (src/lsa/lsa.c): no contraction but the fmaf they write (as the kernels')
 $(OBJ_DIR)/cpu/%.o: override CFLAGS += -ffp-contract=off -mavx2 -mfma -mf16c -I$(KERNEL_DIR)
-$(OBJ_DIR)/recur/ref.o: override CFLAGS += -ffp-contract=off
+$(OBJ_DIR)/lsa/lsa.o: override CFLAGS += -ffp-contract=off
 # test_cpu_q8's and test_cpu_lane's replays of lane.h's contract: their products each rounded, as the kernels'
 $(BIN_DIR)/test_cpu_q8: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
 $(BIN_DIR)/test_cpu_lane: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)

@@ -70,12 +70,9 @@ bool q4x_dflash_llama_is(const Gguf *g)
 static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, int feature, Q4xDflashGeometry *g, char *err)
 {
   GgufMeta m = {gg, err, NULL, 0};
-  int embd = 0, kernel = 0, rot = 0;
-  if (t->n_embd < 1 || t->n_layers < 1 || t->n_vocab < 1)
-    return osmos_fail(err, "q4x_dflash_llama_create: invalid target geometry");
-  const int valid = t->valid_vocab ? t->valid_vocab : t->n_vocab;
-  if (valid < 1 || valid > t->n_vocab)
-    return osmos_fail(err, "q4x_dflash_llama_create: target valid_vocab past n_vocab");
+  int embd = 0, kernel = 0, rot = 0, valid = 0;
+  if (!df_validate_target(t, "q4x_dflash_llama_create", &valid, err))
+    return false;
   if (!meta_text_is(&m, "general.architecture", "dflash"))
     return false;
   if (!gguf_tensor(gg, "selector_hidden.weight"))
@@ -99,21 +96,13 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, int feature, Q4xD
       !in(&m, SP("conv_group_size"), 1, t->n_embd, "no group", &g->conv_group) ||
       !in(&m, SP("selector_rank"), 1, INT_MAX, "no rank", &g->sel_rank) ||
       !in(&m, SP("selector_top_k"), 1, Q4X_DFLASH_TOPK_MAX, "more candidates than Q4X_DFLASH_TOPK_MAX", &g->sel_top_k) ||
-      !meta_real(&m, SP("attention.layer_norm_rms_epsilon"), &g->eps) || !meta_real(&m, SP("rope.freq_base"), &g->rope_base))
+      !meta_real(&m, SP("attention.layer_norm_rms_epsilon"), &g->eps) ||
+      !meta_rope_base_for(&m, SP("rope.freq_base"), Q4X_DFLASH_HEAD_DIM, &g->rope_base))
     return false;
-  if (g->n_heads % g->n_kv_heads)
-    return meta_fail(&m, SP("attention.head_count_kv"), "the heads not a multiple of it");
-  if ((uint64_t)g->n_heads * (uint64_t)g->head_dim > INT_MAX)
-    return meta_fail(&m, SP("attention.head_count"), "heads * head_dim out of range");
-  if (!(g->rope_base > 1.0f && isfinite(g->rope_base)) ||
-      !isfinite(1.0 / pow((double)g->rope_base, (double)(Q4X_DFLASH_HEAD_DIM - 2) / (double)Q4X_DFLASH_HEAD_DIM)))
-    return meta_fail(&m, SP("rope.freq_base"), "not > 1 or overflows rotary frequencies");
-  if (embd % g->conv_group)
-    return meta_fail(&m, SP("conv_group_size"), "does not divide the width");
-  if (g->sel_rank % 32) /* (q4x_df_select's: its codebooks' rows Q8_0, 32 a block) */
-    return meta_fail(&m, SP("selector_rank"), "not a multiple of 32 (its codebooks' Q8_0 blocks)");
-  if (g->window < g->block) /* (q4x_df_attn's: a block's queries within its window) */
-    return meta_fail(&m, SP("attention.sliding_window"), "below the block size");
+  if (!df_check_heads(&m, g, SP("attention.head_count"), SP("attention.head_count_kv")) ||
+      !df_check_conv_sel_win(&m, g, embd, SP("conv_group_size"), SP("selector_rank"),
+                             SP("attention.sliding_window")))
+    return false;
   if (meta_present(&m, SP("attention.sliding_window_pattern")))
   {
     bool swa[Q4X_DFLASH_MAX_LAYERS];
@@ -167,10 +156,8 @@ static bool geometry(const Gguf *gg, const Q4xDflashTarget *t, int feature, Q4xD
   }
   else if (feature != Q4X_DF_FEATURE_FILE) /* (none recorded: the pack's) */
     g->feature = feature;
-  if (g->feature == Q4X_DF_FEATURE_HC_MIXED && !t->hc_mixed)
-    return meta_fail(&m, SP("target_feature"), "hc_mixed, but this target captures no mixed taps (q4x's alone)");
-  if (g->feature == Q4X_DF_FEATURE_HC_MIXED && g->taps[n - 1] + 1 >= t->n_layers) /* (read in layer taps[i] + 1) */
-    return meta_fail(&m, SP("target_feature"), "hc_mixed with a tap at the last layer: no layer after it to mix");
+  if (!df_check_hc_mixed(&m, g, t, n ? g->taps[n - 1] : -1, SP("target_feature")))
+    return false;
   g->n_taps = (int)n, g->n_embd = embd, g->n_vocab = t->n_vocab, g->valid_vocab = valid, g->final_tap = false;
   g->sel_hidden = true, g->from_anchor = false, g->confidence = false;
   return true;

@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "fd_io.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/w4a4.h"
@@ -54,25 +55,6 @@ void w4a4_experts_destroy(W4a4Experts *we)
     free(we->slabs);
   }
   memset(we, 0, sizeof *we);
-}
-
-static bool pread_full(int fd, uint8_t *dst, uint64_t len, uint64_t off)
-{
-  uint64_t got = 0;
-  while (got < len)
-  {
-    const ssize_t n = pread(fd, dst + got, (size_t)(len - got), (off_t)(off + got));
-    if (n < 0)
-    {
-      if (errno == EINTR)
-        continue;
-      return false;
-    }
-    if (n == 0)
-      return false;
-    got += (uint64_t)n;
-  }
-  return true;
 }
 
 static bool expert_part_shape(const GgufTensor *t, uint32_t experts, bool fused_half, uint32_t *rows_out,
@@ -254,7 +236,7 @@ bool experts_try_w4a4(const PoolUnit *units, const W4a4ExpertLayer *layer_info, 
               break;
             j++;
           }
-          if (!pread_full(r0->fd, h_stage + (uint64_t)i * raw_slice, (uint64_t)(j - i) * raw_slice, r0->offset))
+          if (!fd_pread_full(r0->fd, h_stage + (uint64_t)i * raw_slice, (uint64_t)(j - i) * raw_slice, r0->offset))
             ok = osmos_fail(err, "w4a4 experts: disk read failed");
           i = j;
         }
@@ -282,7 +264,9 @@ bool experts_try_w4a4(const PoolUnit *units, const W4a4ExpertLayer *layer_info, 
     }
   }
 
-  /* 5. Free staging buffers immediately, then upload device pointer table. */
+  /* 5. Drain stream on failure before freeing staging/slab buffers (in-flight async DMA/repack). */
+  if (!ok)
+    (void)hipStreamSynchronize((hipStream_t)stream);
   if (d_stage)
     ledger_free(ledger, d_stage);
   free(h_stage);

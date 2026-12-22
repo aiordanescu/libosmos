@@ -8,8 +8,7 @@
 
 #include "mc5_impl.h"
 #include "osmos/err.h"
-#include "osmos/gpu/state_parts.h"
-#include "osmos/model/fnv.h"
+#include "osmos/gpu/state_seq.h"
 #include "osmos/run/gpu.h"
 
 #define STATE_MAGIC 0x53354d43u /* "CM5S" */
@@ -118,129 +117,123 @@ typedef struct Header
   uint32_t pad;
 } Header;
 
-/* every layer's K and V rows below pos, in its pages */
-static int parts(const Mc5Seq *s, int32_t pos, StatePart *p)
+static bool mc5_s_broken(const void *seq) { return ((const Mc5Seq *)seq)->broken; }
+static void mc5_s_mark_broken(void *seq) { ((Mc5Seq *)seq)->broken = true; }
+static bool mc5_s_drain(const void *seq) { return drain_if_busy(((const Mc5Seq *)seq)->f); }
+static void mc5_s_reset(void *seq) { (void)mc5_seq_reset((Mc5Seq *)seq, NULL); }
+static void mc5_s_post_save(const void *seq, bool is_mark)
 {
+  if (!is_mark)
+    ((Mc5Forward *)((const Mc5Seq *)seq)->f)->st_busy = false;
+}
+static int32_t mc5_s_pos(const void *head, bool is_mark)
+{
+  (void)is_mark;
+  return ((const Header *)head)->pos;
+}
+static KvSeqPages *mc5_s_kv(void *seq) { return &((Mc5Seq *)seq)->kv; }
+
+static void mc5_s_fill(const void *seq, void *head, bool is_mark)
+{
+  const Mc5Seq *s = seq;
+  *(Header *)head = (Header){is_mark ? MARK_MAGIC : STATE_MAGIC, STATE_VERSION, mc5_identity(s->f), s->pos, 0};
+}
+
+static const char *mc5_s_check(const void *seq, const void *head, bool is_mark)
+{
+  const Mc5Seq *s = seq;
+  const Header *h = head;
+  const char *bad = state_head_check(h->magic, is_mark ? MARK_MAGIC : STATE_MAGIC, h->version, STATE_VERSION,
+                                     h->identity, mc5_identity(s->f));
+  if (!bad && h->pad != 0)
+    bad = is_mark ? "a mark header's reserved pad is nonzero" : "a state header's reserved pad is nonzero";
+  return bad ? bad : state_pos_check(h->pos, is_mark ? (uint32_t)s->pos : s->f->max_ctx);
+}
+
+static int mc5_s_parts(const void *seq, const void *head, bool is_mark, bool for_load, StatePart *p, int cap)
+{
+  (void)for_load;
+  if (is_mark)
+    return 0;
+  const Mc5Seq *s = seq;
+  const Header *h = head;
   const Mc5Forward *f = s->f;
+  if (2 * f->w->geo.n_layers > cap)
+    return -1;
   const uint64_t row = kv_row(&f->w->geo);
   int n = 0;
   for (int l = 0; l < f->w->geo.n_layers; l++)
   {
-    p[n++] = state_part_paged(f->kc[l], (uint64_t)pos * row, s->kv.h_pages, KV_PAGE_TOKENS * row);
-    p[n++] = state_part_paged(f->vc[l], (uint64_t)pos * row, s->kv.h_pages, KV_PAGE_TOKENS * row);
+    p[n++] = state_part_paged(f->kc[l], (uint64_t)h->pos * row, s->kv.h_pages, KV_PAGE_TOKENS * row);
+    p[n++] = state_part_paged(f->vc[l], (uint64_t)h->pos * row, s->kv.h_pages, KV_PAGE_TOKENS * row);
   }
   return n;
 }
 
+static void mc5_s_commit(void *seq, const void *head, bool is_mark)
+{
+  (void)is_mark;
+  Mc5Seq *s = seq;
+  const Header *h = head;
+  s->f->st_busy = false;
+  s->pos = h->pos, s->back = 0, s->prompt_end = 0, s->broken = false, s->step_n = 0;
+  df_cursor_reset(&s->df, s->pos, ++s->f->df_gen);
+}
+
+static StateSeqOps mc5_s_ops(const Mc5Seq *s)
+{
+  Mc5Forward *f = s ? s->f : NULL;
+  return (StateSeqOps){.state_head_bytes = sizeof(Header),
+                       .mark_head_bytes = sizeof(Header),
+                       .stream = f ? f->st : NULL,
+                       .ledger = f ? f->ledger : NULL,
+                       .kv_pool = f ? f->kv_pool : NULL,
+                       .kv_full = f ? &f->kv_full : NULL,
+                       .is_broken = mc5_s_broken,
+                       .mark_broken = mc5_s_mark_broken,
+                       .drain = mc5_s_drain,
+                       .reset = mc5_s_reset,
+                       .post_save = mc5_s_post_save,
+                       .fill_head = mc5_s_fill,
+                       .check_head = mc5_s_check,
+                       .head_pos = mc5_s_pos,
+                       .parts = mc5_s_parts,
+                       .seq_kv = mc5_s_kv,
+                       .commit = mc5_s_commit};
+}
+
 uint64_t mc5_seq_state_bytes(const Mc5Seq *s)
 {
-  if (!s)
-    return 0;
-  StatePart p[2 * MC5_MAX_LAYERS];
-  return state_parts_bytes(sizeof(Header), p, parts(s, s->pos, p));
+  const StateSeqOps ops = mc5_s_ops(s);
+  return state_seq_bytes(&ops, s, false);
 }
 
 bool mc5_seq_save_to(const Mc5Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !sink)
-    return osmos_fail(err, "no sequence or sink");
-  if (s->broken)
-    return osmos_fail(err, "a sequence after a failed step: load it, or make another");
-  Header h = {STATE_MAGIC, STATE_VERSION, mc5_identity(s->f), s->pos, 0};
-  StatePart p[2 * MC5_MAX_LAYERS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, p), sink, ctx, (void *)s->f->st, s->f->ledger);
-  if (!why)
-    ((Mc5Forward *)s->f)->st_busy = false;
-  return !why || osmos_fail(err, "%s", why);
-}
-
-static bool refuse(Mc5Seq *s, char *err, const char *why)
-{
-  (void)mc5_seq_reset(s, NULL);
-  return osmos_fail(err, "%s", why);
+  const StateSeqOps ops = mc5_s_ops(s);
+  return state_seq_save(&ops, s, sink, ctx, err);
 }
 
 bool mc5_seq_load_from(Mc5Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !src)
-    return osmos_fail(err, "no sequence or source");
-  s->f->kv_full = false;
-  Header h;
-  if (bytes < sizeof h + sizeof(uint64_t) || !src(ctx, &h, sizeof h))
-    return refuse(s, err, "a state shorter than its header, or its source failed");
-  const char *bad = state_head_check(h.magic, STATE_MAGIC, h.version, STATE_VERSION, h.identity, mc5_identity(s->f));
-  if (!bad && h.pad != 0)
-    bad = "a state header's reserved pad is nonzero";
-  if ((bad = bad ? bad : state_pos_check(h.pos, s->f->max_ctx)))
-    return refuse(s, err, bad);
-  StatePart p[2 * MC5_MAX_LAYERS];
-  const int n = parts(s, h.pos, p);
-  if (bytes != state_parts_bytes(sizeof h, p, n))
-    return refuse(s, err, "a state not its position's size");
-  if (!drain_if_busy(s->f))
-    return s->broken = true, osmos_fail(err, "a GPU call failed (before state load)");
-  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
-  if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
-    return (void)mc5_seq_reset(s, NULL), false;
-  const int m = parts(s, h.pos, p); /* (the pages now reserved: their addresses the parts') */
-  const char *why = state_parts_load(&h, sizeof h, p, m, src, ctx, (void *)s->f->st, s->f->ledger);
-  if (why)
-    return refuse(s, err, why);
-  s->f->st_busy = false;
-  s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->broken = false;
-  s->step_n = 0;
-  df_cursor_reset(&s->df, s->pos, ++s->f->df_gen); /* the drafter's rings not the state's: its context starts here */
-  return true;
+  const StateSeqOps ops = mc5_s_ops(s);
+  return state_seq_load(&ops, s, bytes, src, ctx, err);
 }
 
-typedef struct MarkHeader
+uint64_t mc5_seq_mark_bytes(const Mc5Seq *s)
 {
-  uint32_t magic, version;
-  uint64_t identity;
-  int32_t pos;
-  uint32_t pad;
-  uint64_t checksum;
-} MarkHeader;
-
-static uint64_t mark_checksum(const MarkHeader *h) { return fnv(h, offsetof(MarkHeader, checksum), FNV_SEED); }
-
-uint64_t mc5_seq_mark_bytes(const Mc5Seq *s) { return s ? sizeof(MarkHeader) : 0; }
+  const StateSeqOps ops = mc5_s_ops(s);
+  return state_seq_bytes(&ops, s, true);
+}
 
 bool mc5_seq_mark_save(const Mc5Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !out || bytes != mc5_seq_mark_bytes(s))
-    return osmos_fail(err, "no sequence, or a mark's room not its size");
-  if (s->broken)
-    return osmos_fail(err, "a sequence after a failed step: no mark of it");
-  MarkHeader h = {MARK_MAGIC, STATE_VERSION, mc5_identity(s->f), s->pos, 0, 0};
-  h.checksum = mark_checksum(&h);
-  memcpy(out, &h, sizeof h);
-  return true;
+  const StateSeqOps ops = mc5_s_ops(s);
+  return state_seq_mark_save(&ops, s, out, bytes, err);
 }
 
 bool mc5_seq_mark_load(Mc5Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || !in || bytes != mc5_seq_mark_bytes(s))
-    return osmos_fail(err, "no sequence, or a mark not its size");
-  if (s->broken)
-    return osmos_fail(err, "a sequence after a failed step: its rows below the mark not known (load a state)");
-  MarkHeader h;
-  memcpy(&h, in, sizeof h);
-  if (h.checksum != mark_checksum(&h))
-    return osmos_fail(err, "a damaged mark (checksum mismatch)");
-  const char *bad = state_head_check(h.magic, MARK_MAGIC, h.version, STATE_VERSION, h.identity, mc5_identity(s->f));
-  if (!bad && h.pad != 0)
-    bad = "a mark header's reserved pad is nonzero";
-  if ((bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos)))
-    return osmos_fail(err, "%s", bad);
-  if (!drain_if_busy(s->f))
-    return s->broken = true, osmos_fail(err, "a GPU call failed (before the mark's load)");
-  kv_pool_trim(s->f->kv_pool, &s->kv, (uint64_t)h.pos);
-  s->pos = h.pos, s->back = 0, s->prompt_end = 0, s->step_n = 0;
-  df_cursor_reset(&s->df, h.pos, ++s->f->df_gen); /* (the drafter's context from here: past the mark another path's) */
-  return true;
+  const StateSeqOps ops = mc5_s_ops(s);
+  return state_seq_mark_load(&ops, s, in, bytes, err);
 }

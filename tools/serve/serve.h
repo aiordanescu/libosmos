@@ -16,6 +16,7 @@
 #define SERVE_MAX_EOS 16
 #define SERVE_PATH_CAP PATH_MAX
 #define SERVE_GIB ((double)(1ull << 30))
+#define SERVE_IMG_BYTES_MAX (512ull << 20) /* default staged IMG float-row byte cap across all clients */
 
 static inline uint64_t serve_gib_to_bytes(double gib)
 {
@@ -54,6 +55,8 @@ typedef struct Given
 {
   long long rid; /* its request's (-1: an unframed engine's one) */
   uint64_t hash;
+  uint64_t seq;  /* monotonic arrival order for orphan eviction */
+  size_t bytes;  /* rows * embd * sizeof(float) */
   OsmosImage im;
   ServeRows *rows;
 } Given;
@@ -63,6 +66,8 @@ typedef struct Images
   ImageSource src; /* NULL encode: no images taken */
   Given *v;
   uint32_t n, cap, cap_max; /* cap_max: the given at most - GEN_IMAGES_MAX a lane */
+  size_t bytes, bytes_max;  /* live staged row bytes and cap (0: SERVE_IMG_BYTES_MAX) */
+  uint64_t seq;
 } Images;
 
 bool images_rows_dir(ImageSource *src, const char *dir, char err[OSMOS_ERR]);
@@ -79,9 +84,11 @@ typedef struct Server
 {
   Osmos *e;        /* the model's engine: its drafter when osmos_block is not 0 */
   Slots *slots;    /* or NULL (--no-slots) */
+  bool slot_shared; /* opt-in (--slot-shared): checkpoint prefixes shared across conversations */
   uint32_t max_tokens, max_ctx;
-  uint32_t round_tokens; /* a decode step's most tokens: osmos_round_tokens after build */
-  bool whole;            /* every routed expert resident in GPU memory (osmos_whole) */
+  uint32_t round_tokens;   /* a decode step's most tokens: osmos_round_tokens after build */
+  uint32_t read_batch_cap; /* max tokens in a multi-lane batched prefill when drafting (0: none) */
+  bool whole;              /* every routed expert resident in GPU memory (osmos_whole) */
   float resident_frac;   /* expert cache pool room / live expert bytes (0..1; 1.0 when whole) */
   uint32_t window;       /* a drafter seed's window: the positions it reads back from a prompt's end */
   uint32_t draft_max;    /* a lane's most drafts a round (--draft-max; 0: its drafter's block) */
@@ -148,6 +155,8 @@ void conv_share_with(Conv *c, const Server *sv, const int32_t *q, uint32_t m, co
 void conv_take_point(Conv *c, Point *pt, const char *what);
 uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t n);
 bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n);
+bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n, bool have_slot, int64_t slot_id,
+                         uint32_t slot_len);
 uint32_t conv_prompt_end(const Conv *c, uint32_t n, uint32_t mark);
 bool conv_piece_has_images(const Gen *g, uint32_t at, uint32_t k);
 bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, uint32_t mark, bool seed,

@@ -90,8 +90,10 @@ def main():
     args = model_args + ["--max-tokens", "2048", "--max-context", "65536", "--no-fit-hint"] + \
         (["--budget", a.budget] if a.budget else []) + a.osmos_flag
 
-    def engine(keep, d, gb=None):
+    def engine(keep, d, gb=None, shared=False):
         flags = ["--slot-dir", d] + ([] if keep else ["--no-slots"])
+        if shared:
+            flags += ["--slot-shared"]
         if gb is not None:
             flags += ["--slot-gb", str(gb)]
         if a.ram_gb is not None:
@@ -178,23 +180,44 @@ def main():
         print("shared: A, then D and E that start as A does", flush=True)
         n_sh = 6000
         D, E = A[:n_sh] + B[:3000], A[:n_sh] + C[:3000]
+        E_short = A[:n_sh] + C[:64]
         modes = [0, 1] if has_drafter else [0]
+        whole = []
+        whole_short = None
         with engine(False, f"{tmp}/none2") as e:
-            whole = [e.gen(E, 32, spec=m) for m in modes if m == 0 or not e.gen(B, 8).get("err")]
+            for m in modes:
+                if m:
+                    rsep = e.gen(B, 8)
+                    chk.check("shared: separator prompt before drafted reference", "err" not in rsep)
+                whole.append(e.gen(E, 32, spec=m))
+            if has_drafter:
+                rsep = e.gen(B, 8)
+                chk.check("shared: separator prompt before short-suffix drafted reference", "err" not in rsep)
+                whole_short = e.gen(E_short, 32, spec=1)
         shared = []
+        shared_short = None
         for m in modes:
-            with engine(True, f"{tmp}/shared{m}") as e:
+            with engine(True, f"{tmp}/shared{m}", shared=True) as e:
                 e.gen(A, 8)
                 rd = e.gen(D, 8, spec=m)
                 chk.check(f"shared{', drafted' if m else ''}: D reads the start whole ({rd.get('reused')} reused)",
                           "err" not in rd and rd.get("reused") == 0)
                 shared.append(e.gen(E, 32, spec=m))
+                if m == 1:
+                    shared_short = e.gen(E_short, 32, spec=1)
         for m, r, w in zip(modes, shared, whole):
             how = ", drafted" if m else ""
             chk.check(f"shared{how}: E reuses it ({r.get('reused')} of {n_sh}), in {r['s']:.1f} s against {w['s']:.1f}",
                       "err" not in r and r.get("reused") == n_sh)
             chk.check(f"shared{how}: E's answer the bits of E read from token 0",
                       "err" not in r and "err" not in w and hash_tokens(r["tokens"]) == hash_tokens(w["tokens"]))
+        if has_drafter and shared_short is not None and whole_short is not None:
+            chk.check(f"shared, short-suffix drafted: reuses {shared_short.get('reused')} of {n_sh}, drafted={shared_short.get('drafted')}",
+                      "err" not in shared_short and shared_short.get("reused") == n_sh and
+                      (whole_short.get("drafted", 0) == 0 or shared_short.get("drafted", 0) > 0))
+            chk.check("shared, short-suffix drafted: answer matches read from token 0",
+                      "err" not in shared_short and "err" not in whole_short and
+                      hash_tokens(shared_short["tokens"]) == hash_tokens(whole_short["tokens"]))
 
     return chk.exit_code()
 

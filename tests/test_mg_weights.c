@@ -199,6 +199,19 @@ static void test_synthetic(void)
   edit_f(g, ARCH "rope.freq_base_swa", 0.5f, "rope_base <= 1");
   edit_f(g, ARCH "logit_scale", 0.0f, "zero logit_scale");
   edit_f(g, ARCH "final_logit_softcapping", -1.0f, "negative softcap");
+  edit_f(g, ARCH "final_logit_softcapping", NAN, "NaN softcap");
+  {
+    GgufKv *sc = find_kv(g, ARCH "final_logit_softcapping");
+    const float was = sc->v.f;
+    sc->v.f = 0.0f;
+    char serr[OSMOS_ERR] = "";
+    MgWeights *w0 = mg_weights_create(g, serr);
+    if (!w0)
+      fprintf(stderr, "  softcap=0.0f unexpectedly refused: %s\n", serr);
+    assert(w0 != NULL && w0->geo.softcap == 0.0f);
+    mg_weights_destroy(w0);
+    sc->v.f = was;
+  }
 
   GgufKv *pkv = find_kv(g, ARCH "attention.sliding_window_pattern");
   pkv->n = 3;

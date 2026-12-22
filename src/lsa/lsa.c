@@ -113,7 +113,7 @@ static bool ward(LsaWork *w, int *label)
       cc[i][j] = cc[j][i] = c;
     }
   int left = POOLS;
-  for (int round = 0; round < 256 && left > LSA_BUCKETS; round++)
+  for (int round = 0; round < POOLS - LSA_BUCKETS && left > LSA_BUCKETS; round++)
   {
     const int need = left - LSA_BUCKETS;
     for (int i = 0; i < POOLS; i++)
@@ -297,7 +297,7 @@ uint32_t lsa_read(const float *iq, uint32_t p, const float *cent, const int32_t 
   }
   for (uint32_t q = win0; q <= p; q++)
     out[n++] = q;
-  const uint32_t sinks = LSA_SINK < win0 ? LSA_SINK : win0 < p + 1 ? win0 : p + 1;
+  const uint32_t sinks = LSA_SINK < win0 ? LSA_SINK : win0;
   for (uint32_t q = 0; q < sinks; q++)
     out[n++] = q;
   return n;

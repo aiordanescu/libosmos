@@ -78,7 +78,7 @@ static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, 
 {
   const MgGeometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
-  double t = f->pf.on > 1 ? mg_now() : 0.0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0.0;
   bool ok = embed_and_norm0(f, n, spans, n_spans) && mg_part(f, 0, &t);
 
   const GgufTensor *ot = f->w->output;
@@ -104,7 +104,7 @@ static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, 
   if (ok && kept && kept < n)
     ok = (hk = kept_gather_device(f->h, D, f->slot, n, kept, f->hk, f->st)) != NULL;
 
-  t = f->pf.on > 1 ? mg_now() : 0.0;
+  t = f->pf.on > 1 ? osmos_now_s() : 0.0;
   if (ok && kept)
   {
     const float *head_in = fuse_out ? f->xn : f->xf;
@@ -141,6 +141,26 @@ static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, 
   return ok && mg_part(f, 7, &t);
 }
 
+typedef struct MgSpanCheckCtx
+{
+  const MgSpan *spans;
+  uint32_t n_spans;
+} MgSpanCheckCtx;
+
+static bool mg_step_extra(void *ctx, uint32_t n, uint32_t kept, char err[OSMOS_ERR])
+{
+  (void)kept;
+  const MgSpanCheckCtx *c = ctx;
+  for (uint32_t i = 0; i < c->n_spans; i++)
+  {
+    if (c->spans[i].n && !c->spans[i].rows)
+      return osmos_fail(err, "mg: vision span missing rows");
+    if ((uint64_t)c->spans[i].t + c->spans[i].n > n)
+      return osmos_fail(err, "mg: vision span exceeds step tokens");
+  }
+  return true;
+}
+
 static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, uint32_t runs, const int32_t *tokens,
                       const MgSpan *spans, uint32_t n_spans, uint32_t keep_from, char *err)
 {
@@ -155,68 +175,28 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
   if (!overflow_settle(&f->ovf, err))
     return false;
 
-  MgRun run[MG_MAX_RUNS];
-  uint32_t n = 0, kept = 0;
+  StepRunIn in[MG_MAX_RUNS];
   for (uint32_t r = 0; r < runs; r++)
   {
     MgSeq *s = seqs[r];
-    if (!s || s->f != f || !lens[r])
-      return osmos_fail(err, "mg: invalid sequence or zero-length run");
-    if (s->broken)
-      return osmos_fail(err, "mg: sequence is broken after prior failure");
-    for (uint32_t k = 0; k < r; k++)
-      if (seqs[k] == s)
-        return osmos_fail(err, "mg: duplicate sequence in one step");
-    if ((uint64_t)n + lens[r] > f->max_tokens || (uint64_t)s->pos + lens[r] > f->max_ctx)
-      return osmos_fail(err, "mg: step past max_tokens or sequence max_ctx");
-    run[r] = (MgRun){s, n, lens[r]};
-    for (uint32_t t = 0; t < lens[r]; t++)
-      kept += (n + t >= keep_from && (!s->prompt_end || (uint64_t)s->pos + t + 1u >= s->prompt_end));
-    n += lens[r];
+    in[r] = s ? (StepRunIn){s->f, s, s->pos, lens[r], s->prompt_end, s->broken, &s->kv} : (StepRunIn){0};
   }
-  if (kept > f->logit_rows)
-    return osmos_fail(err, "mg: kept rows past logit_rows");
-  for (uint32_t i = 0; i < n_spans; i++)
-  {
-    if (spans[i].n && !spans[i].rows)
-      return osmos_fail(err, "mg: vision span missing rows");
-    if ((uint64_t)spans[i].t + spans[i].n > n)
-      return osmos_fail(err, "mg: vision span exceeds step tokens");
-  }
-  for (uint32_t i = 0; i < n; i++)
-    if (tokens[i] < 0 || tokens[i] >= f->w->geo.n_vocab)
-      return osmos_fail(err, "mg: token outside vocabulary");
-
-  if (f->kv_pool)
-  {
-    KvSeqPages *sp[MG_MAX_RUNS];
-    uint64_t need[MG_MAX_RUNS];
-    bool need_res = false;
-    for (uint32_t r = 0; r < runs; r++)
-    {
-      sp[r] = &run[r].s->kv, need[r] = (uint64_t)run[r].s->pos + run[r].len;
-      if (kv_pages_for(need[r], KV_PAGE_TOKENS) > sp[r]->n_pages)
-        need_res = true;
-    }
-    if (need_res && !kv_pool_reserve_gpu(f->kv_pool, sp, need, runs, f->st, &f->kv_full, err))
-      return false;
-  }
-
-  for (uint32_t r = 0, kslot = 0; r < runs; r++)
-  {
-    MgSeq *s = run[r].s;
-    for (uint32_t t = 0; t < run[r].len; t++)
-    {
-      const uint32_t row = run[r].off + t;
-      const bool keep = row >= keep_from && (!s->prompt_end || (uint64_t)s->pos + t + 1u >= s->prompt_end);
-      f->slot[row] = keep ? (int32_t)(kslot++) : -1;
-    }
-  }
+  MgSpanCheckCtx chk = {spans, n_spans};
+  StepPlan plan;
+  if (!step_validate_and_reserve(in, runs, MG_MAX_RUNS, f, tokens, f->w->geo.n_vocab, f->max_tokens, f->max_ctx,
+                                 f->logit_rows, keep_from, true, n_spans ? mg_step_extra : NULL, &chk, f->kv_pool,
+                                 f->st, &f->kv_full, f->slot, &plan, err))
+    return false;
+  const uint32_t n = plan.n_tokens, kept = plan.kept;
+  MgRun run[MG_MAX_RUNS];
+  for (uint32_t r = 0; r < runs; r++)
+    run[r] = (MgRun){seqs[r], plan.off[r], lens[r]};
   memcpy(f->pin_tok, tokens, (size_t)n * 4u);
 
-  const double t0 = f->pf.on > 0 ? mg_now() : 0.0;
+  const double t0 = f->pf.on > 0 ? osmos_now_s() : 0.0;
   bool ok = launches(f, run, runs, n, kept, spans, n_spans);
-  const bool drained = gpu_stream_wait(f->wait_ev, f->st, n <= 96u);
+  enum { MG_SPIN_WAIT_TOKENS = 96u, MG_PROF_READ_TOKENS = 32u };
+  const bool drained = gpu_stream_wait(f->wait_ev, f->st, n <= MG_SPIN_WAIT_TOKENS);
   if (drained)
     f->st_busy = false;
   ok = ok && drained;
@@ -244,8 +224,8 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
   }
   if (f->pf.on > 0)
   {
-    const double dt = mg_now() - t0;
-    if (n > 32u)
+    const double dt = osmos_now_s() - t0;
+    if (n > MG_PROF_READ_TOKENS)
       f->pf.read_steps++, f->pf.read_wall_s += dt;
     else
       f->pf.dec_steps++, f->pf.dec_wall_s += dt;
@@ -285,17 +265,11 @@ bool mg_step(MgForward *f, MgSeq *s, const int32_t *tokens, uint32_t n, uint32_t
   if (s->prompt_end && (uint64_t)s->pos + (n - rows) + 1u < s->prompt_end)
     return osmos_fail(err, "mg_step: requested rows suppressed by prompt_end");
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
-  if (!f->pin_logits)
-  {
-    const uint64_t before = f->bufs.bytes;
-    if (!mg_pinned(&f->bufs, &f->pin_logits, (uint64_t)f->logit_rows * V * MG_F))
-      return gpu_fail_alloc(f->ledger, err, "out of memory (logits pinned buffer)");
-    f->fixed_bytes += f->bufs.bytes - before;
-  }
+  if (!kept_ensure_pin_logits(&f->bufs, f->ledger, &f->pin_logits, &f->fixed_bytes, f->logit_rows, V, err))
+    return false;
   if (!step_impl(f, &s, &n, 1, tokens, NULL, 0, n - rows, err))
     return false;
-  return hipMemcpy(f->pin_logits, f->logits, (uint64_t)rows * V * MG_F, hipMemcpyDeviceToHost) == hipSuccess ||
-         osmos_fail(err, "mg: GPU copy failed (logits)");
+  return kept_copy_host_logits(f->pin_logits, f->logits, rows, V, err);
 }
 
 const float *mg_logits(const MgForward *f) { return f ? f->pin_logits : NULL; }
@@ -328,9 +302,7 @@ const float *mg_row_logits(const MgForward *f, uint32_t row)
 
 bool mg_greedy(MgForward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
   KeptView k;
   mg_kept(f, &k);
-  const char *why = kept_greedy(&k, row0, rows, ids);
-  return !why || osmos_fail(err, "%s", why);
+  return kept_greedy_err(&k, row0, rows, ids, err);
 }

@@ -1693,7 +1693,8 @@ extern "C" {
 
 bool w4a4_mat_crelu2(const void* wu, uint32_t rows, uint32_t cols, const W4a4Act* in_act, uint32_t n, float clamp_scale,
                      const W4a4Act* out_act, void* stream) {
-  if (!wu || !a16(wu) || !rows || (rows % kGroup) || !cols || (cols % kGroup) || !n || !(clamp_scale > 0.0f) ||
+  if (!wu || !a16(wu) || !rows || (rows % kGroup) || !cols || (cols % kGroup) || !n ||
+      !launches::pos_finite(clamp_scale) || (n > 32u && (n + 63u) / 64u > launches::kMaxGridY) ||
       !in_act || !in_act->q || !in_act->sx || !a16(in_act->q) || in_act->cols != cols || n > in_act->cap_rows ||
       !out_act || !out_act->q || !out_act->sx || !a16(out_act->q) || out_act->cols != rows || n > out_act->cap_rows ||
       !apart(in_act->q, w4a4_act_q_bytes(in_act->cap_rows, cols), out_act->q, w4a4_act_q_bytes(out_act->cap_rows, rows)) ||
@@ -1768,8 +1769,10 @@ bool w4a4_mat_crelu2(const void* wu, uint32_t rows, uint32_t cols, const W4a4Act
 bool w4a4_group_up_crelu2(const void* const* wu, const int32_t* cnt, const int32_t* xrow, const int32_t* xin,
                           uint32_t n_mat, uint32_t max_cnt, uint32_t rows, uint32_t cols, const W4a4Act* in_act,
                           float clamp_scale, const float* scale, const W4a4Act* out_act, void* stream) {
-  if (!wu || !cnt || !xrow || !n_mat || n_mat > 65535u || !max_cnt || !rows || (rows % kGroup) || !cols ||
-      (cols % kGroup) || !(clamp_scale > 0.0f) || !in_act || !in_act->q || !in_act->sx || !a16(in_act->q) ||
+  if (!wu || !cnt || !xrow || !n_mat || n_mat > launches::kMaxGridY || !max_cnt || !rows || (rows % kGroup) || !cols ||
+      (cols % kGroup) || !launches::pos_finite(clamp_scale) ||
+      (max_cnt > (uint32_t) kCntMid && (max_cnt + 63u) / 64u > launches::kMaxGridY) ||
+      !in_act || !in_act->q || !in_act->sx || !a16(in_act->q) ||
       !in_act->cap_rows || in_act->cols != cols || !out_act || !out_act->q || !out_act->sx || !a16(out_act->q) ||
       !out_act->cap_rows || out_act->cols != rows ||
       !apart(in_act->q, w4a4_act_q_bytes(in_act->cap_rows, cols), out_act->q, w4a4_act_q_bytes(out_act->cap_rows, rows)) ||

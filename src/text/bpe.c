@@ -60,6 +60,8 @@ static uint64_t hash(const char *s, size_t n)
 
 static bool map_init(Map *m, size_t n)
 {
+  if (n > SIZE_MAX / 4u - 2u)
+    return false;
   size_t cap = 1;
   while (cap < 2 * n + 2)
     cap <<= 1;
@@ -245,7 +247,7 @@ int32_t bpe_whole(const Bpe *b, const unsigned char *word, size_t len)
   char stack[129];
   char *buf = len <= 64 ? stack : malloc(2 * len + 1);
   if (!buf)
-    return -1;
+    return -2;
   size_t at = 0;
   for (size_t i = 0; i < len; i++)
     at += put_cp(buf + at, byte_cp[word[i]]);

@@ -19,12 +19,18 @@ static const char kToolsHead[] =
 static const char kToolsTail[] =
     "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
 
+/* DSML attribute value: non-empty, no control chars (< 0x20, incl. NUL/CR/LF), '"', '<' or '>' */
+static bool dsml_attr_ok(const char *s, size_t n)
+{
+  return chat_name_clean(s, n) && !memchr(s, '"', n);
+}
+
 bool chat_tool_name(const char *name, size_t nlen, const char *ns, size_t nslen, JsonBuf *out, char *err)
 {
-  if (!name || !nlen || memchr(name, '\0', nlen))
-    return chat_fail(err, "a tool", "no name");
-  if (ns && nslen && memchr(ns, '\0', nslen))
-    return chat_fail(err, "a tool", "a NUL byte in its namespace");
+  if (!name || !nlen || !dsml_attr_ok(name, nlen))
+    return chat_fail(err, "a tool", "no name, or its name holds control chars, '\"', '<' or '>'");
+  if (ns && nslen && !dsml_attr_ok(ns, nslen))
+    return chat_fail(err, "a tool", "invalid characters in its namespace");
   if (ns && !nslen)
     ns = NULL;
   const char *sep = memmem(name, nlen, "::", 2);
@@ -127,17 +133,23 @@ bool chat_tools(JsonBuf *b, const Json *tools, char *err)
 }
 
 /* a call's arguments as encode_arguments_to_dsml takes them: an object, or a JSON string of one (read twice, for a
-   double-encoded one), else {"arguments": as given}; bounded to CHAT_ARGS_BUDGET (chat_common.h) */
-static void arguments(JsonBuf *b, const Json *args)
+   double-encoded one), else {"arguments": as given}; bounded to CHAT_ARGS_BUDGET (chat_common.h), failing closed on
+   budget/OOM or DSML markup in parameter names */
+static bool arguments(JsonBuf *b, const Json *args, char *err)
 {
   Json *own = NULL;
   const Json *a = args;
-  char err[OSMOS_ERR] = "";
+  char jerr[OSMOS_ERR] = "";
   for (int i = 0; i < 2 && a && a->type == JSON_STRING; i++)
   {
-    Json *next = json_parse_within(a->s, a->len, CHAT_ARGS_BUDGET, NULL, err);
+    jerr[0] = 0;
+    Json *next = json_parse_within(a->s, a->len, CHAT_ARGS_BUDGET, NULL, jerr);
     if (!next)
+    {
+      if (strstr(jerr, "memory budget") || strstr(jerr, "out of memory"))
+        return json_free(own), chat_fail(err, "a tool call", jerr);
       break;
+    }
     json_free(own);
     a = own = next;
   }
@@ -146,6 +158,8 @@ static void arguments(JsonBuf *b, const Json *args)
   for (size_t i = 0; i < n; i++)
   {
     const Json *v = obj ? a->item[i] : args;
+    if (obj && !dsml_attr_ok(a->key[i], a->klen[i]))
+      return json_free(own), chat_fail(err, "a tool call", "a parameter name holds control chars, '\"', '<' or '>'");
     if (i)
       json_puts(b, "\n");
     json_puts(b, CHAT_PARAM_OPEN " name=\"");
@@ -161,6 +175,7 @@ static void arguments(JsonBuf *b, const Json *args)
     json_puts(b, CHAT_PARAM_CLOSE);
   }
   json_free(own);
+  return true;
 }
 
 bool chat_calls(JsonBuf *b, const Json *calls, char *err)
@@ -186,7 +201,8 @@ bool chat_calls(JsonBuf *b, const Json *calls, char *err)
         !chat_tool_name(fn_name->s, fn_name->len, ns ? ns->s : NULL, ns ? ns->len : 0, b, err))
       return (!err || !err[0]) ? chat_fail(err, "a tool call", "no name") : false;
     json_puts(b, "\">\n");
-    arguments(b, args);
+    if (!arguments(b, args, err))
+      return false;
     json_puts(b, "\n" CHAT_INVOKE_CLOSE ">");
   }
   json_puts(b, "\n" CHAT_CALLS_CLOSE);

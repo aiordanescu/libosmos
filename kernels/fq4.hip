@@ -123,16 +123,32 @@ __device__ inline float wave_sum32(float v) {
   return v;
 }
 
+__device__ inline void quant_wave_i8(float v, float& sx_out, int8_t& q_out) {
+  if (__ballot(isnan(v)) != 0u) {
+    sx_out = __builtin_nanf("");
+    q_out = 0;
+    return;
+  }
+  const float amax = wave_max32(fabsf(v));
+  float sx = amax > 0.0f ? amax / 127.0f : 0.0f;
+  const float inv_raw = amax > 0.0f ? 127.0f / amax : 0.0f;
+  const bool sub_ovf = !isfinite(inv_raw);
+  if (sub_ovf) sx = 0.0f;
+  const float inv = sub_ovf ? 0.0f : inv_raw;
+  int qi = inv > 0.0f ? (isfinite(v) ? (int) rintf(v * inv) : (v > 0.0f ? 127 : -127)) : 0;
+  if (qi > 127) qi = 127;
+  if (qi < -127) qi = -127;
+  sx_out = sx;
+  q_out = (int8_t) qi;
+}
+
 __device__ inline void quant_group256_gs32(float v, uint32_t tid, float* lds_sum, int8_t* q_out, float* sx_out8,
                                            float* xsum_out) {
   const uint32_t wave = tid >> 5, lane = tid & 31u;
-  const float amax = wave_max32(fabsf(v));
-  const float sx = amax > 0.0f ? amax / 127.0f : 0.0f;
-  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-  int qi = (int) rintf(v * inv);
-  if (qi > 127) qi = 127;
-  if (qi < -127) qi = -127;
-  q_out[tid] = (int8_t) qi;
+  float sx;
+  int8_t qi;
+  quant_wave_i8(v, sx, qi);
+  q_out[tid] = qi;
   const float wsum = wave_sum32(v);
   if (lane == 0u) {
     sx_out8[wave] = sx;
@@ -166,13 +182,10 @@ static_assert(kMaxRegs * kSubPerBlk <= 256u, "lds_sum holds all sub-group wave s
 
 __device__ inline void quant_val_to_act(float v, uint32_t b, uint32_t tid, uint32_t wave, uint32_t lane, int8_t* qr,
                                         float* sr, float* lds_sum) {
-  const float amax = wave_max32(fabsf(v));
-  const float sx = amax > 0.0f ? amax / 127.0f : 0.0f;
-  const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-  int qi = (int) rintf(v * inv);
-  if (qi > 127) qi = 127;
-  if (qi < -127) qi = -127;
-  qr[(uint64_t) b * kGroup + tid] = (int8_t) qi;
+  float sx;
+  int8_t qi;
+  quant_wave_i8(v, sx, qi);
+  qr[(uint64_t) b * kGroup + tid] = qi;
   const float wsum = wave_sum32(v);
   if (lane == 0u) {
     sr[(uint64_t) b * kSubPerBlk + wave] = sx;
@@ -1113,24 +1126,31 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_wmma(
 #pragma unroll
   for (int rn = 0; rn < RN; rn++) {
     float am = 0.0f;
+    uint32_t nan_f = 0u;
 #pragma unroll
     for (int j = 0; j < 8; j++) {
+      nan_f |= (uint32_t) (isnan(sw0[rn][j]) || isnan(sw1[rn][j]));
       am = fmaxf(am, fabsf(sw0[rn][j]));
       am = fmaxf(am, fabsf(sw1[rn][j]));
     }
+    const bool has_nan = (nan_f | osmos_shfl_xor_u32(nan_f, 16)) != 0u;
     am = fmaxf(am, osmos_other_half(am));
     const float wsum = exact_tree_sum32_pair(sw0[rn], sw1[rn]);
     if (tok_ok[rn]) {
-      const float sx = am > 0.0f ? am / 127.0f : 0.0f;
-      const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+      float sx = am > 0.0f ? am / 127.0f : 0.0f;
+      const float inv_raw = am > 0.0f ? 127.0f / am : 0.0f;
+      const bool sub_ovf = !isfinite(inv_raw);
+      if (sub_ovf) sx = 0.0f;
+      const float inv = (has_nan || sub_ovf) ? 0.0f : inv_raw;
+      if (has_nan) sx = __builtin_nanf("");
       int8_t* qdst = oaq + (uint64_t) tok_id[rn] * out_cols + (uint64_t) ob * kGroup + wave * 32u;
 #pragma unroll
       for (int j = 0; j < 8; j++) {
-        int q0 = (int) rintf(sw0[rn][j] * inv);
+        int q0 = inv > 0.0f ? (isfinite(sw0[rn][j]) ? (int) rintf(sw0[rn][j] * inv) : (sw0[rn][j] > 0.0f ? 127 : -127)) : 0;
         if (q0 > 127) q0 = 127;
         if (q0 < -127) q0 = -127;
         qdst[2 * j + hf] = (int8_t) q0;
-        int q1 = (int) rintf(sw1[rn][j] * inv);
+        int q1 = inv > 0.0f ? (isfinite(sw1[rn][j]) ? (int) rintf(sw1[rn][j] * inv) : (sw1[rn][j] > 0.0f ? 127 : -127)) : 0;
         if (q1 > 127) q1 = 127;
         if (q1 < -127) q1 = -127;
         qdst[16 + 2 * j + hf] = (int8_t) q1;
@@ -1356,26 +1376,33 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split(
       const uint32_t pair = local_w >> 1;
       float sw1[8];
       float am = 0.0f;
+      uint32_t nan_f = 0u;
 #pragma unroll
       for (int j = 0; j < 8; j++) {
         sw1[j] = sh.e.sw_odd[pair][lane][j];
+        nan_f |= (uint32_t) (isnan(sw[j]) || isnan(sw1[j]));
         am = fmaxf(am, fabsf(sw[j]));
         am = fmaxf(am, fabsf(sw1[j]));
       }
+      const bool has_nan = (nan_f | osmos_shfl_xor_u32(nan_f, 16)) != 0u;
       am = fmaxf(am, osmos_other_half(am));
       const float wsum = exact_tree_sum32_pair(sw, sw1);
       if (full_n || gt < n_tok) {
-        const float sx = am > 0.0f ? am / 127.0f : 0.0f;
-        const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+        float sx = am > 0.0f ? am / 127.0f : 0.0f;
+        const float inv_raw = am > 0.0f ? 127.0f / am : 0.0f;
+        const bool sub_ovf = !isfinite(inv_raw);
+        if (sub_ovf) sx = 0.0f;
+        const float inv = (has_nan || sub_ovf) ? 0.0f : inv_raw;
+        if (has_nan) sx = __builtin_nanf("");
         const uint32_t sub_idx = bx * 2u + pair;
         int8_t* qdst = oaq + (uint64_t) gt * out_cols + (uint64_t) sub_idx * 32u;
 #pragma unroll
         for (int j = 0; j < 8; j++) {
-          int q0 = (int) rintf(sw[j] * inv);
+          int q0 = inv > 0.0f ? (isfinite(sw[j]) ? (int) rintf(sw[j] * inv) : (sw[j] > 0.0f ? 127 : -127)) : 0;
           if (q0 > 127) q0 = 127;
           if (q0 < -127) q0 = -127;
           qdst[2 * j + hf] = (int8_t) q0;
-          int q1 = (int) rintf(sw1[j] * inv);
+          int q1 = inv > 0.0f ? (isfinite(sw1[j]) ? (int) rintf(sw1[j] * inv) : (sw1[j] > 0.0f ? 127 : -127)) : 0;
           if (q1 > 127) q1 = 127;
           if (q1 < -127) q1 = -127;
           qdst[16 + 2 * j + hf] = (int8_t) q1;
@@ -1456,52 +1483,101 @@ __device__ inline uint64_t kv_dst_row(int32_t pos, bool is_swa, uint32_t ring_sl
   return ((uint64_t) (uint32_t) pages[pg] << page_shift) + off;
 }
 
-// Store 128 floats (held across 64 threads: thread d holds elements (2d, 2d+1) in lds_buf[128]) into KV row
-__device__ inline void store_kv_head(const float* src128, void* cache, uint64_t dst_row, uint32_t kv_heads,
-                                     uint32_t kvh, uint32_t kv_fmt, uint32_t d) {
-  if (kv_fmt == ATTN_ROWS_F16) {
-    _Float16* out = (_Float16*) cache + (dst_row * kv_heads + kvh) * kHead;
-    out[2 * d] = (_Float16) src128[2 * d];
-    out[2 * d + 1] = (_Float16) src128[2 * d + 1];
-    return;
-  }
-  // 4 blocks of 32 elements: wave 0 handles blocks 0,1; wave 1 handles blocks 2,3; 16 lanes per half-wave
-  // Simpler & exact: 4 blocks, 1 lane per element using wave 0 (lanes 0..31) twice + wave 1 (lanes 0..31) twice!
-  const uint32_t wave = d >> 5, lane = d & 31u;
-  for (uint32_t sub = 0; sub < 2u; sub++) {
-    const uint32_t blk = wave * 2u + sub;
-    const float v = src128[blk * 32u + lane];
-    if (kv_fmt == ATTN_ROWS_Q8_0) {
-      float am = fabsf(v);
-      for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor(am, o, 32));
-      const float sc = am / 127.0f;
-      const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
-      int qi = (int) rintf(v * inv);
-      if (qi > 127) qi = 127;
-      if (qi < -127) qi = -127;
-      uint8_t* bp = (uint8_t*) cache + ((dst_row * kv_heads + kvh) * 4u + blk) * QTYPE_Q8_0_BYTES;
-      if (lane == 0u) *(_Float16*) bp = (_Float16) sc;
-      bp[2u + lane] = (uint8_t) (int8_t) qi;
-    } else if (kv_fmt == ATTN_ROWS_Q4_1) {
-      float mn = v, mx = v;
-      for (int o = 16; o > 0; o >>= 1) {
-        mn = fminf(mn, __shfl_xor(mn, o, 32));
-        mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+// Shared 32-lane wave quantizer for one 32-element KV block (Q8_0 or Q4_1): NaN-propagating, subnormal/overflow safe.
+__device__ inline void store_kv_blk_wave(float v, void* cache, uint64_t dst_row, uint32_t kv_heads, uint32_t kvh,
+                                         uint32_t kv_fmt, uint32_t blk, uint32_t lane) {
+  const bool any_nan = __ballot(isnan(v)) != 0u;
+  if (kv_fmt == ATTN_ROWS_Q8_0) {
+    uint8_t* bp = (uint8_t*) cache + ((dst_row * kv_heads + kvh) * 4u + blk) * QTYPE_Q8_0_BYTES;
+    if (any_nan) {
+      if (lane == 0u) *(_Float16*) bp = (_Float16) NAN;
+      bp[2u + lane] = 0u;
+      return;
+    }
+    float am = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor(am, o, 32));
+    float sc = am / 127.0f;
+    const float inv_raw = sc > 0.0f ? 1.0f / sc : 0.0f;
+    const bool sub_ovf = !isfinite(inv_raw);
+    if (sub_ovf) sc = 0.0f;
+    const float inv = sub_ovf ? 0.0f : inv_raw;
+    int qi = inv > 0.0f ? (isfinite(v) ? (int) rintf(v * inv) : (v > 0.0f ? 127 : -127)) : 0;
+    if (qi > 127) qi = 127;
+    if (qi < -127) qi = -127;
+    osmos_keep(sc);
+    if (lane == 0u) *(_Float16*) bp = (_Float16) sc;
+    bp[2u + lane] = (uint8_t) (int8_t) qi;
+  } else if (kv_fmt == ATTN_ROWS_Q4_1) {
+    uint8_t* bp = (uint8_t*) cache + ((dst_row * kv_heads + kvh) * 4u + blk) * QTYPE_Q4_1_BYTES;
+    if (any_nan) {
+      if (lane == 0u) {
+        *(_Float16*) (bp + 0u) = (_Float16) NAN;
+        *(_Float16*) (bp + 2u) = (_Float16) NAN;
       }
-      const float sc = (mx - mn) / 15.0f;
-      const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
-      int qi = (int) floorf((v - mn) * inv + 0.5f);
+      if (lane < 16u) bp[4u + lane] = 0u;
+      return;
+    }
+    float mn = v, mx = v;
+    for (int o = 16; o > 0; o >>= 1) {
+      mn = fminf(mn, __shfl_xor(mn, o, 32));
+      mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+    }
+    float sc = (mx - mn) / 15.0f;
+    const float inv_raw = sc > 0.0f ? 1.0f / sc : 0.0f;
+    const bool sub_ovf = !isfinite(inv_raw);
+    if (sub_ovf) sc = 0.0f;
+    const float inv = sub_ovf ? 0.0f : inv_raw;
+    int qi = 0;
+    if (inv > 0.0f && isfinite(sc)) {
+      const float qv = (v - mn) * inv + 0.5f;
+      qi = isfinite(qv) ? (int) floorf(qv) : (v >= mx ? 15 : 0);
       if (qi < 0) qi = 0;
       if (qi > 15) qi = 15;
-      const int hi = __shfl_down(qi, 16, 32);
-      uint8_t* bp = (uint8_t*) cache + ((dst_row * kv_heads + kvh) * 4u + blk) * QTYPE_Q4_1_BYTES;
-      if (lane == 0u) {
-        *(_Float16*) (bp + 0u) = (_Float16) sc;
-        *(_Float16*) (bp + 2u) = (_Float16) mn;
-      }
-      if (lane < 16u) bp[4u + lane] = (uint8_t) ((qi & 0x0F) | ((hi & 0x0F) << 4));
+    } else if (!isfinite(sc)) {
+      qi = v > 0.0f ? 15 : 0;
     }
+    const int hi = __shfl_down(qi, 16, 32);
+    osmos_keep(sc);
+    osmos_keep(mn);
+    if (lane == 0u) {
+      *(_Float16*) (bp + 0u) = (_Float16) sc;
+      *(_Float16*) (bp + 2u) = (_Float16) mn;
+    }
+    if (lane < 16u) bp[4u + lane] = (uint8_t) ((qi & 0x0F) | ((hi & 0x0F) << 4));
   }
+}
+
+// Store 128 floats into KV row: TwoWaves=true for 64-thread CTA (2 waves x 2 blocks), false for 32-lane single wave.
+template <bool TwoWaves>
+__device__ inline void store_kv_head_impl(const float* src128, void* cache, uint64_t dst_row, uint32_t kv_heads,
+                                          uint32_t kvh, uint32_t kv_fmt, uint32_t tid) {
+  if (kv_fmt == ATTN_ROWS_F16) {
+    _Float16* out = (_Float16*) cache + (dst_row * kv_heads + kvh) * kHead;
+    if constexpr (TwoWaves) {
+      out[2 * tid] = (_Float16) src128[2 * tid];
+      out[2 * tid + 1] = (_Float16) src128[2 * tid + 1];
+    } else {
+#pragma unroll
+      for (uint32_t blk = 0; blk < 4u; blk++) out[blk * 32u + tid] = (_Float16) src128[blk * 32u + tid];
+    }
+    return;
+  }
+  const uint32_t lane = tid & 31u;
+  if constexpr (TwoWaves) {
+    const uint32_t wave = tid >> 5;
+    for (uint32_t sub = 0; sub < 2u; sub++) {
+      const uint32_t blk = wave * 2u + sub;
+      store_kv_blk_wave(src128[blk * 32u + lane], cache, dst_row, kv_heads, kvh, kv_fmt, blk, lane);
+    }
+  } else {
+    for (uint32_t blk = 0; blk < 4u; blk++)
+      store_kv_blk_wave(src128[blk * 32u + lane], cache, dst_row, kv_heads, kvh, kv_fmt, blk, lane);
+  }
+}
+
+__device__ inline void store_kv_head(const float* src128, void* cache, uint64_t dst_row, uint32_t kv_heads,
+                                     uint32_t kvh, uint32_t kv_fmt, uint32_t d) {
+  store_kv_head_impl<true>(src128, cache, dst_row, kv_heads, kvh, kv_fmt, d);
 }
 
 __global__ __launch_bounds__(kHalf) void mg_qk_rope_kv_kernel(MgKvRunBatch batch, uint32_t heads, uint32_t kv_heads,
@@ -1555,45 +1631,7 @@ __global__ __launch_bounds__(kHalf) void mg_qk_rope_kv_kernel(MgKvRunBatch batch
 // Single-wave (32-lane, zero-barrier) KV store helper, 0-ULP identical to store_kv_head.
 __device__ inline void store_kv_head_wave(const float* src128, void* cache, uint64_t dst_row, uint32_t kv_heads,
                                           uint32_t kvh, uint32_t kv_fmt, uint32_t lane) {
-  if (kv_fmt == ATTN_ROWS_F16) {
-    _Float16* out = (_Float16*) cache + (dst_row * kv_heads + kvh) * kHead;
-#pragma unroll
-    for (uint32_t blk = 0; blk < 4u; blk++) out[blk * 32u + lane] = (_Float16) src128[blk * 32u + lane];
-    return;
-  }
-  for (uint32_t blk = 0; blk < 4u; blk++) {
-    const float v = src128[blk * 32u + lane];
-    if (kv_fmt == ATTN_ROWS_Q8_0) {
-      float am = fabsf(v);
-      for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor(am, o, 32));
-      const float sc = am / 127.0f;
-      const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
-      int qi = (int) rintf(v * inv);
-      if (qi > 127) qi = 127;
-      if (qi < -127) qi = -127;
-      uint8_t* bp = (uint8_t*) cache + ((dst_row * kv_heads + kvh) * 4u + blk) * QTYPE_Q8_0_BYTES;
-      if (lane == 0u) *(_Float16*) bp = (_Float16) sc;
-      bp[2u + lane] = (uint8_t) (int8_t) qi;
-    } else if (kv_fmt == ATTN_ROWS_Q4_1) {
-      float mn = v, mx = v;
-      for (int o = 16; o > 0; o >>= 1) {
-        mn = fminf(mn, __shfl_xor(mn, o, 32));
-        mx = fmaxf(mx, __shfl_xor(mx, o, 32));
-      }
-      const float sc = (mx - mn) / 15.0f;
-      const float inv = sc > 0.0f ? 1.0f / sc : 0.0f;
-      int qi = (int) floorf((v - mn) * inv + 0.5f);
-      if (qi < 0) qi = 0;
-      if (qi > 15) qi = 15;
-      const int hi = __shfl_down(qi, 16, 32);
-      uint8_t* bp = (uint8_t*) cache + ((dst_row * kv_heads + kvh) * 4u + blk) * QTYPE_Q4_1_BYTES;
-      if (lane == 0u) {
-        *(_Float16*) (bp + 0u) = (_Float16) sc;
-        *(_Float16*) (bp + 2u) = (_Float16) mn;
-      }
-      if (lane < 16u) bp[4u + lane] = (uint8_t) ((qi & 0x0F) | ((hi & 0x0F) << 4));
-    }
-  }
+  store_kv_head_impl<false>(src128, cache, dst_row, kv_heads, kvh, kv_fmt, lane);
 }
 
 // Token-centric QK-RMSNorm + RoPE + KV store (1 CTA of 256 threads / 8 waves per token): computes cosf/sinf ONCE

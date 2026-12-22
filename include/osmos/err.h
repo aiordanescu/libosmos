@@ -21,6 +21,9 @@ bool osmos_fail(char err[OSMOS_ERR], const char *fmt, ...) __attribute__((format
    may be NULL */
 void osmos_context(char err[OSMOS_ERR], const char *who);
 
+/* parse an optional integer environment variable, returning def when unset, malformed, or out of [lo, hi] */
+int osmos_env_int(const char *name, int def, int lo, int hi);
+
 /* the buffer emptied for the next call (NULL allowed) */
 static inline void osmos_clear(char err[OSMOS_ERR])
 {

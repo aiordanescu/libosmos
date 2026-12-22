@@ -65,9 +65,8 @@ void hy4_forward_destroy(Hy4Forward *f)
   gpu_bufs_free(&f->bufs);
   free(f->joints), free(f->in_joint);
   engram_destroy(f->eg);
-  free(f->eg_off), free(f->slot), free(f->h_sidx);
-  free(f->h_rcnt), free(f->rkey);
-  free(f->h_rgidx), free(f->h_rhidx), free(f->moe_build), free(f->h_estart), free(f->h_by), free(f->h_run), free(f->h_ent);
+  free(f->eg_off), free(f->slot);
+  moe_stage_host_free(&f->moe_sc);
   free(f);
 }
 
@@ -189,9 +188,7 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
   f->ring = (uint32_t)g->window + o->max_tokens + HY4_MAX_BACK;
   f->kring = (o->max_tokens + (uint32_t)g->ix_pool + HY4_MAX_BACK + (uint32_t)g->ix_pool - 1) / (uint32_t)g->ix_pool *
              (uint32_t)g->ix_pool;
-  const char *pe = getenv("HY4_PROFILE");
-  const int pv = pe ? atoi(pe) : 0;
-  f->pf.on = pv > 3 ? 3 : pv > 0 ? pv : 0;
+  f->pf.on = osmos_env_int("HY4_PROFILE", 0, 0, 3);
   f->q8 = !o->no_int8;
   f->int4 = o->int4;
   f->int4_dense = o->int4_dense;

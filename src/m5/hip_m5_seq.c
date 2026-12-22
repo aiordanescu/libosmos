@@ -15,10 +15,8 @@ uint64_t m5_seq_vram_bytes(const M5Forward *f)
   for (int l = f->layer_lo; l < f->layer_hi; l++)
     if (g->is_gdp[l])
       ngdp++;
-  const uint64_t conv_each =
-      gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)f->d_conv * (uint64_t)(g->gdp_conv - 1) * M5_F);
-  const uint64_t ssm_each = gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)g->gdp_v_heads *
-                                            (uint64_t)g->gdp_v_dim * (uint64_t)g->gdp_qk_dim * M5_F);
+  uint64_t conv_each = 0, ssm_each = 0;
+  m5_gdp_slab_bytes(f, &conv_each, &ssm_each);
   uint64_t b = (uint64_t)ngdp * (conv_each + ssm_each);
   if (f->has_mtp)
     b += (uint64_t)M5_RING_SLOTS * (uint64_t)g->n_embd * M5_F + GPU_BUFS_PAD;
@@ -38,10 +36,8 @@ M5Seq *m5_seq_create(M5Forward *f, char err[OSMOS_ERR])
     s->mtp_pend_slot[k] = -1;
   const M5Geometry *g = &f->w->geo;
 
-  const uint64_t conv_each =
-      gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)f->d_conv * (uint64_t)(g->gdp_conv - 1) * M5_F);
-  const uint64_t ssm_each = gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)g->gdp_v_heads *
-                                            (uint64_t)g->gdp_v_dim * (uint64_t)g->gdp_qk_dim * M5_F);
+  uint64_t conv_each = 0, ssm_each = 0;
+  m5_gdp_slab_bytes(f, &conv_each, &ssm_each);
   int ngdp = 0;
   for (int l = f->layer_lo; l < f->layer_hi; l++)
     if (g->is_gdp[l])

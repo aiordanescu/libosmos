@@ -58,7 +58,7 @@ AttnCoreDesc hy4_mla_desc(const Hy4Forward *f, int l)
                         .gate = ATTN_GATE_NONE,
                         .block = ATTN_BLOCK_HEADS,
                         .ratio = sw ? 0 : (uint32_t)g->ix_pool,
-                        .unit = 32,
+                        .unit = ATTN_UNIT_MLA,
                         .slots = sw ? f->ring : 0,
                         .apart = true,
                         .max_tokens = f->max_tokens,
@@ -84,7 +84,6 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   const uint64_t x16_t = (f->x16_tokens + MM_TILE - 1) / MM_TILE * MM_TILE;
   const uint64_t x16_h = ((n < MM_MAX_TOKENS ? n : MM_MAX_TOKENS) + MM_TILE - 1) / MM_TILE * MM_TILE;
   const uint64_t nk = n * K;
-  const uint64_t ecap = moe_read_entries(n, (uint32_t)K, (uint32_t)E);
   const uint64_t scap = moe_read_slots(n, (uint32_t)K, (uint32_t)E);
   const uint64_t xe = L > ffe ? L : ffe;
   const uint64_t top = (uint64_t)(g->ix_topk / g->ix_pool);
@@ -114,13 +113,7 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   }
 
   /* MoE staging cap (covers both streamed host-routed and whole GPU-tiled) */
-  f->moe_cap = (3 * nk + 2 * scap + 5 * ecap + 3 * E) * 4 + 3 * ecap * sizeof(void *) + 16 * MOE_STAGE_ALIGN;
-  Q4xExpertBounds bd;
-  q4x_expert_bounds((uint32_t)nk, (uint32_t)E, &bd);
-  const uint64_t whole_moe_cap =
-      (5 * (uint64_t)bd.entries + 2 * (uint64_t)bd.slots + 3 * E) * 4 + 3 * (uint64_t)bd.entries * sizeof(void *) +
-      16 * MOE_STAGE_ALIGN;
-  f->moe_dev_cap = max_u64(f->moe_cap, whole_moe_cap);
+  moe_stage_caps(n, (uint32_t)K, (uint32_t)E, &f->moe_cap, &f->moe_dev_cap);
 
   /* 1. Persistent step buffers (live across sublayers or read after step) */
   const uint64_t w4_d0 = max_u64(max_u64(D, (uint64_t)g->n_ff), max_u64(ql, max_u64(sh, L)));
@@ -273,10 +266,10 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->eg_y, slot0_b},
       {(void **)&f->eg_u, slot1_b},
       {(void **)&f->eg_h, slot2_b},
+      {(void **)&f->moe_dev, has_moe ? f->moe_dev_cap : 0},
   };
   const GpuArenaSlice moe_read[] = {
       {(void **)&f->xe16, has_moe ? scap * xe * 2 : 0},
-      {(void **)&f->moe_dev, has_moe ? f->moe_dev_cap : 0},
   };
   const GpuArenaSlice moe_dec[] = {
       {(void **)&f->xq, has_moe ? n * L : 0},
@@ -303,8 +296,10 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
       {(void **)&f->w4_wptr, w4_moe ? 3 * w4_ent * sizeof(void *) : 0},
   };
   const uint64_t moe_b1 = gpu_arena_bytes(0, moe_base, sizeof moe_base / sizeof *moe_base);
-  const uint64_t moe_end = max_u64(max_u64(gpu_arena_bytes(moe_b1, moe_read, 2), gpu_arena_bytes(moe_b1, moe_dec, 8)),
-                                   gpu_arena_bytes(moe_b1, moe_w4, 6));
+  const uint64_t moe_end =
+      max_u64(max_u64(gpu_arena_bytes(moe_b1, moe_read, sizeof moe_read / sizeof *moe_read),
+                      gpu_arena_bytes(moe_b1, moe_dec, sizeof moe_dec / sizeof *moe_dec)),
+              gpu_arena_bytes(moe_b1, moe_w4, sizeof moe_w4 / sizeof *moe_w4));
 
   uint64_t peak = gpu_arena_bytes(0, ph_engram, 4);
   peak = max_u64(peak, gpu_arena_bytes(0, ph_head, 2));
@@ -337,9 +332,9 @@ bool hy4_bufs_make(Hy4Forward *f, uint32_t kv_tokens, char *err)
   f->attn_part_sp_end =
       f->attn_part_sp ? gpu_arena_align(f->attn_part_sp_off + f->attn_part_sp_bytes) : f->scratch_bytes;
   gpu_arena_carve(f->scratch, 0, moe_base, sizeof moe_base / sizeof *moe_base);
-  gpu_arena_carve(f->scratch, moe_b1, moe_read, 2);
-  gpu_arena_carve(f->scratch, moe_b1, moe_dec, 8);
-  gpu_arena_carve(f->scratch, moe_b1, moe_w4, 6);
+  gpu_arena_carve(f->scratch, moe_b1, moe_read, sizeof moe_read / sizeof *moe_read);
+  gpu_arena_carve(f->scratch, moe_b1, moe_dec, sizeof moe_dec / sizeof *moe_dec);
+  gpu_arena_carve(f->scratch, moe_b1, moe_w4, sizeof moe_w4 / sizeof *moe_w4);
   f->eg_g = f->eg_y; /* disjoint lifetimes: eg_g dies at ops_swiglu before down writes eg_y */
   f->xg = f->eg_h;   /* disjoint lifetimes: xg dies at up before ops_swiglu writes eg_h */
 
@@ -381,15 +376,6 @@ bool hy4_stream_bufs_make(Hy4Forward *f, char *err)
   const Hy4Geometry *g = &f->w->geo;
   if (f->whole || g->n_dense >= g->n_layers)
     return true;
-  const uint64_t n = f->max_tokens, K = (uint64_t)g->n_used, nk = n * K;
-  const uint64_t ecap = moe_read_entries(n, (uint32_t)K, (uint32_t)g->n_experts);
-  const uint64_t scap = moe_read_slots(n, (uint32_t)K, (uint32_t)g->n_experts);
-  const bool ok = (f->h_rcnt = malloc(ecap * 4)) && (f->rkey = malloc(ecap * 8)) &&
-                  (f->h_rgidx = malloc(scap * 4)) && (f->h_rhidx = malloc(scap * 4)) &&
-                  (f->moe_build = malloc(f->moe_cap)) && (f->h_estart = malloc(((size_t)g->n_experts + 1) * 4)) &&
-                  (f->h_run = malloc((size_t)g->n_experts * 16)) && (f->h_ent = malloc(ecap * sizeof *f->h_ent)) &&
-                  (f->h_sidx = malloc(nk * 4)) && (f->h_by = malloc(nk * 4)) &&
-                  hy4_pinned(&f->bufs, &f->moe_pin, f->moe_cap) && hy4_pinned(&f->bufs, &f->pin_idx, nk * 4) &&
-                  hy4_pinned(&f->bufs, &f->pin_w, nk * F);
-  return ok || fail_alloc(f, err, "out of memory (streamed MoE staging)");
+  return moe_stage_host_alloc(&f->moe_sc, &f->bufs, f->ledger, f->max_tokens, (uint32_t)g->n_used,
+                              (uint32_t)g->n_experts, f->moe_cap, err);
 }

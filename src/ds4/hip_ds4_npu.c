@@ -216,6 +216,14 @@ void forward_npu_stats(const Forward *f, uint64_t *calls, uint64_t *parts, doubl
                        uint64_t *gpu_outlasted)
 {
   const NpuStats st = npu_stats(f ? f->npu : NULL);
-  *calls = st.calls, *parts = st.parts, *wait_us = st.wait_us;
-  *gpu_idle_ms = 0, *gpu_outlasted = f ? f->npu_gpu_outlasted : 0;
+  if (calls)
+    *calls = st.calls;
+  if (parts)
+    *parts = st.parts;
+  if (wait_us)
+    *wait_us = st.wait_us;
+  if (gpu_idle_ms)
+    *gpu_idle_ms = 0.0;
+  if (gpu_outlasted)
+    *gpu_outlasted = f ? f->npu_gpu_outlasted : 0;
 }

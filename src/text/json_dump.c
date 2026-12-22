@@ -114,7 +114,8 @@ static void dump_float(JsonBuf *b, double f)
     return json_puts(b, isnan(f) ? "NaN" : f < 0 ? "-Infinity" : "Infinity");
   if (f == 0)
     return json_puts(b, signbit(f) ? "-0.0" : "0.0");
-  /* shortest round-trip precision in [1, 17]: round-trip predicate is monotone in prec for all finite IEEE-754 doubles */
+  /* shortest round-trip %.*e precision in [1, 17] via binary search (probes 9->13->15->16, agreeing with linear scan
+     even on the 8 exact powers of 2 where 15 round-trips and 16 does not) */
   char e[40], best[40], digits[24];
   int lo = 1, hi = 17;
   snprintf(best, sizeof best, "%.16e", f);
@@ -136,7 +137,7 @@ static void dump_float(JsonBuf *b, double f)
     nd--;
   digits[nd] = 0;
   const int exp = atoi(p + 1);
-  char out[400];
+  char out[64]; /* max formatted length: '-' + 16 int digits + '.' + 17 frac digits + NUL = 36 bytes */
   size_t o = 0;
   if (f < 0)
     out[o++] = '-';
@@ -223,6 +224,37 @@ bool json_sort_keys(const Json *j, size_t *order)
   return true;
 }
 
+static void dump_container_ordered(JsonBuf *b, const Json *j, const Json *br, JsonStyle style, const size_t *order)
+{
+  json_puts(b, j->type == JSON_ARRAY ? "[" : "{");
+  for (size_t k = 0; k < j->n && !b->oom; k++)
+  {
+    const size_t i = order ? order[k] : k;
+    if (k)
+      json_puts(b, style.compact ? "," : ", ");
+    if (j->type == JSON_OBJECT)
+      json_dump_string(b, j->key[i], j->klen[i]), json_puts(b, style.compact ? ":" : ": ");
+    json_dump_with_branch(b, j->item[i], br->item[i], style);
+  }
+  json_puts(b, j->type == JSON_ARRAY ? "]" : "}");
+}
+
+/* non-inlined helper keeps the 512 B sort stack buffer off unsorted/array recursion frames (JSON_MAX_DEPTH = 256) */
+static __attribute__((noinline)) void dump_object_sorted(JsonBuf *b, const Json *j, const Json *br, JsonStyle style)
+{
+  size_t stack[64], *order = j->n <= 64 ? stack : malloc(j->n * sizeof *order);
+  if (!order || !json_sort_keys(br, order))
+  {
+    if (order && order != stack)
+      free(order);
+    b->oom = true;
+    return;
+  }
+  dump_container_ordered(b, j, br, style, order);
+  if (order != stack)
+    free(order);
+}
+
 void json_dump_with_branch(JsonBuf *b, const Json *j, const Json *branch, JsonStyle style)
 {
   if (!b || b->oom || !j)
@@ -246,31 +278,10 @@ void json_dump_with_branch(JsonBuf *b, const Json *j, const Json *branch, JsonSt
     break;
   }
   const Json *br = branch && branch->type == j->type && branch->n == j->n ? branch : j;
-  size_t stack[64], *order = NULL;
   if (style.sort_keys && j->type == JSON_OBJECT && j->n > 1)
-  {
-    order = j->n <= 64 ? stack : malloc(j->n * sizeof *order);
-    if (!order || !json_sort_keys(br, order))
-    {
-      if (order && order != stack)
-        free(order);
-      b->oom = true;
-      return;
-    }
-  }
-  json_puts(b, j->type == JSON_ARRAY ? "[" : "{");
-  for (size_t k = 0; k < j->n && !b->oom; k++)
-  {
-    const size_t i = order ? order[k] : k;
-    if (k)
-      json_puts(b, style.compact ? "," : ", ");
-    if (j->type == JSON_OBJECT)
-      json_dump_string(b, j->key[i], j->klen[i]), json_puts(b, style.compact ? ":" : ": ");
-    json_dump_with_branch(b, j->item[i], br->item[i], style);
-  }
-  json_puts(b, j->type == JSON_ARRAY ? "]" : "}");
-  if (order && order != stack)
-    free(order);
+    dump_object_sorted(b, j, br, style);
+  else
+    dump_container_ordered(b, j, br, style, NULL);
 }
 
 void json_dump_with(JsonBuf *b, const Json *j, JsonStyle style) { json_dump_with_branch(b, j, j, style); }

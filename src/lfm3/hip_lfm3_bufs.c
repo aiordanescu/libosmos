@@ -48,7 +48,7 @@ AttnCoreDesc lfm3_attn_desc(const Lfm3Forward *f, bool sliding)
       .term = ATTN_TERM_NONE,
       .gate = ATTN_GATE_HEAD,
       .block = ATTN_BLOCK_HEADS,
-      .unit = 128,
+      .unit = ATTN_UNIT_HEADS,
       .apart = !f->int4 || f->lsa,
       .max_tokens = f->max_tokens,
       .max_keys = sliding && f->ring > f->max_ctx ? f->ring : f->max_ctx,

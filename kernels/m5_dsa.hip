@@ -27,23 +27,43 @@ constexpr uint32_t kFp8RowBytes = 528u;
 constexpr uint32_t kBf16RowBytes = 1024u;
 constexpr uint32_t kQ4RowBytes = 288u;
 constexpr uint32_t kIxRowBytes = 132u;
+// Mistral 5 indexer.py:_ue8m0_scale_from_amax amax floor (avoids 1/0 on zero vectors while keeping small magnitudes)
 constexpr float kIxAmaxFloor = 1e-10f;
 
 constexpr uint32_t kv_fmt_row_bytes(int fmt) {
   return fmt == M5_KV_FP8 ? kFp8RowBytes : (fmt == M5_KV_Q4_0 ? kQ4RowBytes : kBf16RowBytes);
 }
 
+// NaN-preserving 128-thread max(|v|) across 4 waves (returns NaN if any of the 128 values is NaN)
+__device__ inline float block128_amax_nan(float v, float* lds4) {
+  const bool wn = __ballot(isnan(v)) != 0u;
+  const float wm = wn ? __builtin_nanf("") : rnd::wave_amax(fabsf(v));
+  if ((threadIdx.x & 31u) == 0u) lds4[threadIdx.x >> 5] = wm;
+  __syncthreads();
+  const float a0 = lds4[0], a1 = lds4[1], a2 = lds4[2], a3 = lds4[3];
+  if (isnan(a0) || isnan(a1) || isnan(a2) || isnan(a3)) return __builtin_nanf("");
+  return fmaxf(fmaxf(a0, a1), fmaxf(a2, a3));
+}
+
 // Upward power-of-two UE8M0 scale matching indexer.py:_ue8m0_scale_from_amax & sparse_mqa_fp8_cache.py
 __device__ inline void ue8m0_from_amax(float amax, float amax_floor, float* scale_out, float* qscale_out) {
+  if (isnan(amax)) {
+    *scale_out = __builtin_nanf("");
+    *qscale_out = __builtin_nanf("");
+    return;
+  }
   const float a = fmaxf(amax, amax_floor);
   const float raw = a * (1.0f / rnd::kFp8Max);
   const uint32_t sbits = (__float_as_uint(raw) + 0x007FFFFFu) & 0x7F800000u;
   const float sc = __uint_as_float(sbits);
-  *scale_out = sc;
-  *qscale_out = sc == 0.0f ? 0.0f : (1.0f / sc);
+  const float qsc_raw = sc == 0.0f ? 0.0f : (1.0f / sc);
+  const bool sub_ovf = !isfinite(qsc_raw);
+  *scale_out = sub_ovf ? 0.0f : sc;
+  *qscale_out = sub_ovf ? 0.0f : qsc_raw;
 }
 
 __device__ inline uint8_t f32_to_e4m3_byte(float x) {
+  if (isnan(x)) return (uint8_t) rnd::kE4m3Nan;
   const float clamped = fminf(fmaxf(x, -rnd::kFp8Max), rnd::kFp8Max);
   return (uint8_t) rnd::e4m3_code(rnd::e4m3(clamped));
 }
@@ -72,7 +92,6 @@ __global__ __launch_bounds__(128) void dsa_kv_store_fp8_kernel(const uint32_t* s
                                                                const float* v) {
   __shared__ float lds[4];
   const uint32_t t = blockIdx.x, tid = threadIdx.x;
-  const uint32_t wave = tid >> 5, lane = tid & 31u;
   uint8_t* row = kv_base + paged_off(pages, seq_of[t], pos_of[t], page_shift, page_stride, kFp8RowBytes);
   float* scales = (float*) (row + 512u);
 
@@ -80,10 +99,7 @@ __global__ __launch_bounds__(128) void dsa_kv_store_fp8_kernel(const uint32_t* s
   for (uint32_t part = 0; part < 2u; part++) {
     for (uint32_t g = 0; g < 2u; g++) {
       const float val = srcs[part][g * 128u + tid];
-      const float wm = rnd::wave_amax(fabsf(val));
-      if (lane == 0u) lds[wave] = wm;
-      __syncthreads();
-      const float amax = fmaxf(fmaxf(lds[0], lds[1]), fmaxf(lds[2], lds[3]));
+      const float amax = block128_amax_nan(val, lds);
       float sc, qsc;
       ue8m0_from_amax(amax, 0.0f, &sc, &qsc);
       row[part * 256u + g * 128u + tid] = f32_to_e4m3_byte(val * qsc);
@@ -153,11 +169,8 @@ __global__ __launch_bounds__(128) void dsa_ix_k_store_kernel(const uint32_t* seq
   const float var = block_sum<128>(diff * diff, lds) * (1.0f / 128.0f);
   const float normed = rnd::bf16_round(fmaf(diff * rsqrtf(var + eps), kw[tid], kb[tid]));
 
-  // amax over 128 threads
-  const float wm = rnd::wave_amax(fabsf(normed));
-  if ((tid & 31u) == 0u) lds[tid >> 5] = wm;
-  __syncthreads();
-  const float amax = fmaxf(fmaxf(lds[0], lds[1]), fmaxf(lds[2], lds[3]));
+  // amax over 128 threads (NaN-preserving)
+  const float amax = block128_amax_nan(normed, lds);
   float sc, qsc;
   ue8m0_from_amax(amax, kIxAmaxFloor, &sc, &qsc);
 
@@ -174,13 +187,10 @@ __global__ __launch_bounds__(128) void dsa_ix_q_prep_kernel(const float* iq_raw,
   const uint32_t t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
   const uint64_t base = ((uint64_t) t * H + h) * 128u;
   const float v = iq_raw[base + tid];
-  const float wm = rnd::wave_amax(fabsf(v));
-  if ((tid & 31u) == 0u) lds[tid >> 5] = wm;
-  __syncthreads();
-  const float amax = fmaxf(fmaxf(lds[0], lds[1]), fmaxf(lds[2], lds[3]));
+  const float amax = block128_amax_nan(v, lds);
   float sc, qsc;
   ue8m0_from_amax(amax, kIxAmaxFloor, &sc, &qsc);
-  iq_deq[base + tid] = rnd::e4m3_value_finite(f32_to_e4m3_byte(v * qsc)) * sc;
+  iq_deq[base + tid] = isnan(sc) ? __builtin_nanf("") : rnd::e4m3_value_finite(f32_to_e4m3_byte(v * qsc)) * sc;
   if (tid == 0u) iw_scaled[(uint64_t) t * H + h] = iw_raw[(uint64_t) t * H + h] * w_scale;
 }
 
@@ -213,13 +223,13 @@ __global__ __launch_bounds__(128) void dsa_ix_q_pack_f16_kernel(const float* iq_
   const uint32_t t = blockIdx.y, h = blockIdx.x, tid = threadIdx.x;
   const uint64_t base = ((uint64_t) t * H + h) * 128u;
   const float v = iq_deq[base + tid];
-  const float wm = rnd::wave_amax(fabsf(v));
-  if ((tid & 31u) == 0u) lds[tid >> 5] = wm;
-  __syncthreads();
-  const float amax = fmaxf(fmaxf(lds[0], lds[1]), fmaxf(lds[2], lds[3]));
+  const float amax = block128_amax_nan(v, lds);
   float sc = 0.0f, qsc = 0.0f;
-  if (amax > 0.0f) ue8m0_from_amax(amax, 0.0f, &sc, &qsc);
-  q_f16[((uint64_t) h * gridDim.y + t) * 128u + tid] = (_Float16) (v * qsc);
+  if (isnan(amax)) sc = qsc = __builtin_nanf("");
+  else if (amax > 0.0f) ue8m0_from_amax(amax, 0.0f, &sc, &qsc);
+  float qv = v * qsc;
+  osmos_keep(qv);
+  q_f16[((uint64_t) h * gridDim.y + t) * 128u + tid] = (_Float16) qv;
   if (tid == 0u) w_eff[(uint64_t) t * H + h] = iw_scaled[(uint64_t) t * H + h] * sc;
 }
 
@@ -885,337 +895,26 @@ __device__ inline bool dsa_dense2_pair(uint32_t t0, uint32_t n_tokens, const uin
   return t0 + 1u < n_tokens && seq_of[t0] == seq_of[t0 + 1u] && (!npick || (npick[t0] == 0 && npick[t0 + 1u] == 0));
 }
 
-template <int KV_FMT, uint32_t kHQ, bool SKIP_DENSE2 = false>
-__global__ __launch_bounds__(kHQ * 8u, 2) void dsa_attn_wmma_kernel(const uint32_t* __restrict__ seq_of,
-                                                                    const uint32_t* __restrict__ pos_of,
-                                                                    const int32_t* const* __restrict__ pages,
-                                                                    uint32_t page_shift, uint64_t kv_page_stride,
-                                                                    const uint8_t* __restrict__ kv_base,
-                                                                    const float* __restrict__ q,
-                                                                    const int32_t* __restrict__ sel,
-                                                                    const int32_t* __restrict__ npick,
-                                                                    uint32_t n_tokens, uint32_t topk, float scale,
-                                                                    float* __restrict__ out, Q4xX16 side,
-                                                                    int32_t* __restrict__ q_ovf) {
-  static_assert(kHQ == 16u || kHQ == 32u, "dsa_attn_wmma_kernel supports HQ=16 or HQ=32");
-  const uint32_t t = blockIdx.x, tid = threadIdx.x;
-  if constexpr (SKIP_DENSE2 && kHQ == 16u) {
-    if (dsa_dense2_pair(t & ~1u, n_tokens, seq_of, npick)) return;
-  }
-  constexpr uint32_t kHD = 256u;
-  constexpr uint32_t kThreads = kHQ * 8u;  // 128 (4 waves) for HQ=16, 256 (8 waves) for HQ=32
-  constexpr uint32_t kKeysPerStep = (kThreads / 32u) * 4u;  // 16 keys/step (HQ=16) or 32 keys/step (HQ=32)
-
-  __shared__ __attribute__((aligned(32))) _Float16 sh_q[kHQ * kWmAttnQRow];
-  __shared__ __attribute__((aligned(32))) union {
-    _Float16 k[kWmAttnBK * kWmAttnKRow];
-    _Float16 vt[128u * kWmAttnVTRow];
-    float s[kHQ * kWmAttnBK];
-  } sh_kv;
-  __shared__ __attribute__((aligned(32))) _Float16 sh_p[kHQ * kWmAttnPRow];
-  __shared__ float sh_m[kHQ], sh_l[kHQ], sh_alpha[kHQ];
-  __shared__ uint64_t sh_off[kWmAttnBK];
-  __shared__ union {
-    struct {
-      float sc[4u][kWmAttnBK];
-      uint32_t s2[4u][kWmAttnBK];
-    } fp8;
-    _Float16 q4d[16u][kWmAttnBK];
-  } sh_scale;
-
-  const uint32_t wave = tid >> 5, lane = tid & 31u;
-  const uint32_t wm = wave >> 2;  // 0 (HQ=16) or 0..1 (HQ=32)
-  const uint32_t wn = wave & 3u;  // 0..3
-  const uint32_t k_loc = lane >> 3;  // 0..3 (4 keys per wave, 8 lanes x 16 dims each!)
-  const uint32_t d16 = lane & 7u;    // 0..7 (16-dim chunk within 128-dim half)
-
-  // Load Q[t, 0..kHQ-1, 0..255] * scale into sh_q ONCE per token (coalesced float4 loads)
-  const float4* q4 = (const float4*) (q + (uint64_t) t * kHQ * kHD);
-  bool q_over = false;
-  for (uint32_t i = tid; i < kHQ * (kHD / 4u); i += kThreads) {
-    const uint32_t h = i >> 6, d4 = i & 63u;
-    const float4 v = q4[i];
-    const float s0 = v.x * scale, s1 = v.y * scale, s2 = v.z * scale, s3 = v.w * scale;
-    if (q_ovf)
-      q_over |= !(fabsf(s0) <= mm::kF16Max && fabsf(s1) <= mm::kF16Max && fabsf(s2) <= mm::kF16Max &&
-                  fabsf(s3) <= mm::kF16Max);
-    _Float16 h4[4] = {(_Float16) s0, (_Float16) s1, (_Float16) s2, (_Float16) s3};
-    *(uint2*) (sh_q + h * kWmAttnQRow + d4 * 4u) = *(const uint2*) h4;
-  }
-  if (q_over) atomicOr(q_ovf, 1);
-  if (tid < kHQ) sh_m[tid] = -INFINITY, sh_l[tid] = 0.0f;
-
-  const uint32_t np = npick ? (uint32_t) npick[t] : 0u;
-  const uint32_t n_keys = np ? np : (pos_of[t] + 1u);
-  const int32_t* tsel = np ? (sel + (uint64_t) t * topk) : nullptr;
-  const int32_t* pg_tbl = pages[seq_of[t]];
-  const uint32_t pg_mask = (1u << page_shift) - 1u;
-  const uint32_t row_bytes = kv_fmt_row_bytes(KV_FMT);
-
-  osmos_f8 o_acc[4] = {};
-
-  for (uint32_t k0 = 0u; k0 < n_keys; k0 += kWmAttnBK) {
-    const uint32_t cnt = n_keys - k0 < kWmAttnBK ? (n_keys - k0) : kWmAttnBK;
-    if (tid < kWmAttnBK) {
-      if (tid < cnt) {
-        const uint32_t pos = tsel ? (uint32_t) tsel[k0 + tid] : (k0 + tid);
-        const uint64_t off = (uint64_t) (uint32_t) pg_tbl[pos >> page_shift] * kv_page_stride +
-                             (uint64_t) (pos & pg_mask) * row_bytes;
-        sh_off[tid] = off;
-        if constexpr (KV_FMT == M5_KV_FP8) {
-          const float4 sc = *(const float4*) (kv_base + off + 512u);
-          sh_scale.fp8.sc[0][tid] = sc.x, sh_scale.fp8.sc[1][tid] = sc.y;
-          sh_scale.fp8.sc[2][tid] = sc.z, sh_scale.fp8.sc[3][tid] = sc.w;
-          sh_scale.fp8.s2[0][tid] = fp8_kv_scale_s2(sc.x);
-          sh_scale.fp8.s2[1][tid] = fp8_kv_scale_s2(sc.y);
-          sh_scale.fp8.s2[2][tid] = fp8_kv_scale_s2(sc.z);
-          sh_scale.fp8.s2[3][tid] = fp8_kv_scale_s2(sc.w);
-        } else if constexpr (KV_FMT == M5_KV_Q4_0) {
-          const uint4 dk = *(const uint4*) (kv_base + off + 256u);
-          const uint4 dv = *(const uint4*) (kv_base + off + 272u);
-          _Float16 sk[8], sv[8];
-          __builtin_memcpy(sk, &dk, 16);
-          __builtin_memcpy(sv, &dv, 16);
-#pragma unroll
-          for (uint32_t b = 0u; b < 8u; b++) {
-            sh_scale.q4d[b][tid] = sk[b];
-            sh_scale.q4d[8u + b][tid] = sv[b];
-          }
-        }
-      } else {
-        sh_off[tid] = ~0ull;
-      }
-    }
-    __syncthreads();
-
-    // 1. S[kHQ, 64] = Q[kHQ, 256] @ K[64, 256]^T in two 128-dim K-halves (16-byte global_load_b128, 4 keys/wave!)
-    osmos_f8 s_acc = {};
-    for (uint32_t kh = 0u; kh < 2u; kh++) {
-      if (kh > 0u) __syncthreads();
-#pragma unroll 1
-      for (uint32_t kb = 0u; kb < kWmAttnBK; kb += kKeysPerStep) {
-        const uint32_t ki = kb + wave * 4u + k_loc;
-        const uint64_t off = sh_off[ki];
-        uint4 lo8 = make_uint4(0u, 0u, 0u, 0u), hi8 = make_uint4(0u, 0u, 0u, 0u);
-        if (off != ~0ull) {
-          if constexpr (KV_FMT == M5_KV_FP8) {
-            const uint4 k16 = *(const uint4*) (kv_base + off + kh * 128u + d16 * 16u);
-            const uint32_t s2 = sh_scale.fp8.s2[kh][ki];
-            if (__builtin_expect(s2 != 0xFFFFFFFFu, 1)) {
-              const uint2 a0 = decode_fp8_x4_f16_fast(k16.x, s2);
-              const uint2 a1 = decode_fp8_x4_f16_fast(k16.y, s2);
-              const uint2 a2 = decode_fp8_x4_f16_fast(k16.z, s2);
-              const uint2 a3 = decode_fp8_x4_f16_fast(k16.w, s2);
-              lo8 = make_uint4(a0.x, a0.y, a1.x, a1.y);
-              hi8 = make_uint4(a2.x, a2.y, a3.x, a3.y);
-            } else {
-              const float sk = sh_scale.fp8.sc[kh][ki];
-              const uint2 a0 = decode_fp8_x4_f16_slow(k16.x, sk);
-              const uint2 a1 = decode_fp8_x4_f16_slow(k16.y, sk);
-              const uint2 a2 = decode_fp8_x4_f16_slow(k16.z, sk);
-              const uint2 a3 = decode_fp8_x4_f16_slow(k16.w, sk);
-              lo8 = make_uint4(a0.x, a0.y, a1.x, a1.y);
-              hi8 = make_uint4(a2.x, a2.y, a3.x, a3.y);
-            }
-          } else if constexpr (KV_FMT == M5_KV_Q4_0) {
-            const uint2 k8 = *(const uint2*) (kv_base + off + kh * 64u + d16 * 8u);
-            const float dk = (float) sh_scale.q4d[kh * 4u + (d16 >> 1)][ki];
-            lo8 = decode_q4_x8_f16(k8.x, dk);
-            hi8 = decode_q4_x8_f16(k8.y, dk);
-          } else {
-            const uint4 b0 = *(const uint4*) (kv_base + off + kh * 256u + d16 * 32u);
-            const uint4 b1 = *(const uint4*) (kv_base + off + kh * 256u + d16 * 32u + 16u);
-            lo8 = make_uint4(bf16_x2_to_f16_x2(b0.x), bf16_x2_to_f16_x2(b0.y), bf16_x2_to_f16_x2(b0.z),
-                             bf16_x2_to_f16_x2(b0.w));
-            hi8 = make_uint4(bf16_x2_to_f16_x2(b1.x), bf16_x2_to_f16_x2(b1.y), bf16_x2_to_f16_x2(b1.z),
-                             bf16_x2_to_f16_x2(b1.w));
-          }
-        }
-        _Float16* dst = sh_kv.k + ki * kWmAttnKRow + d16 * 16u;
-        *(uint4*) dst = lo8;
-        *(uint4*) (dst + 8u) = hi8;
-      }
-      __syncthreads();
-
-#pragma unroll 1
-      for (uint32_t kc = 0u; kc < 8u; kc++) {
-        const osmos_fa qa = osmos_load_a(sh_q + (wm * 16u) * kWmAttnQRow + kh * 128u + kc * 16u, kWmAttnQRow);
-        const osmos_fb kb = osmos_load_b_s(sh_kv.k + (wn * 16u) * kWmAttnKRow + kc * 16u, kWmAttnKRow);
-        s_acc = osmos_mma(qa, kb, s_acc);
-      }
-    }
-    __syncthreads();
-
-    // 2. Write S tile to sh_kv.s & run exact FP32 online softmax (8 lanes/head inside wave)
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      const uint32_t hr = wm * 16u + (uint32_t) osmos_acc_row(j);
-      const uint32_t kc = wn * 16u + (uint32_t) osmos_acc_col(j);
-      sh_kv.s[hr * kWmAttnBK + kc] = s_acc[j];
-    }
-    __syncthreads();
-
-    {
-      const uint32_t h = tid >> 3;
-      const uint32_t l8 = tid & 7u;
-      const uint32_t c0 = l8 * 8u;
-      float sv[8];
-      float tm = -INFINITY;
-#pragma unroll
-      for (uint32_t j = 0u; j < 8u; j++) {
-        const float v = (c0 + j < cnt) ? sh_kv.s[h * kWmAttnBK + c0 + j] : -INFINITY;
-        sv[j] = v;
-        tm = fmaxf(tm, v);
-      }
-      tm = fmaxf(tm, osmos_shfl_xor_f(tm, 1));
-      tm = fmaxf(tm, osmos_shfl_xor_f(tm, 2));
-      tm = fmaxf(tm, osmos_shfl_xor_f(tm, 4));
-
-      const float m_old = sh_m[h];
-      const float m_new = fmaxf(m_old, tm);
-      const float alpha = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
-      float tl = 0.0f;
-      __attribute__((aligned(16))) _Float16 ph[8];
-#pragma unroll
-      for (uint32_t j = 0u; j < 8u; j++) {
-        const float p = (c0 + j < cnt) ? expf(sv[j] - m_new) : 0.0f;
-        tl += p;
-        ph[j] = (_Float16) p;
-      }
-      *(uint4*) (sh_p + h * kWmAttnPRow + c0) = *(const uint4*) ph;
-      tl += osmos_shfl_xor_f(tl, 1);
-      tl += osmos_shfl_xor_f(tl, 2);
-      tl += osmos_shfl_xor_f(tl, 4);
-      if (l8 == 0u) {
-        sh_m[h] = m_new;
-        sh_l[h] = fmaf(sh_l[h], alpha, tl);
-        sh_alpha[h] = alpha;
-      }
-    }
-    __syncthreads();
-
-    // Rescale running O accumulators by alpha
-    if (k0 > 0u) {
-#pragma unroll
-      for (int j = 0; j < 8; j++) {
-        const float a = sh_alpha[wm * 16u + (uint32_t) osmos_acc_row(j)];
-        o_acc[0][j] *= a;
-        o_acc[1][j] *= a;
-        o_acc[2][j] *= a;
-        o_acc[3][j] *= a;
-      }
-    }
-
-    // 3. O[kHQ, 256] += P[kHQ, 64] @ V[64, 256] in two 128-dim V-halves:
-    //    16-byte global_load_b128 + 2-key in-register transpose + rotated ds_store_b32 (eliminates 16-way conflicts!)
-    const uint32_t k_odd = k_loc & 1u;
-    for (uint32_t vh = 0u; vh < 2u; vh++) {
-      if (vh > 0u) __syncthreads();
-#pragma unroll 1
-      for (uint32_t kb = 0u; kb < kWmAttnBK; kb += kKeysPerStep) {
-        const uint32_t ki = kb + wave * 4u + k_loc;
-        const uint32_t ki_even = ki & ~1u;
-        const uint64_t off = sh_off[ki];
-        uint32_t w[8] = {};
-        if (off != ~0ull) {
-          if constexpr (KV_FMT == M5_KV_FP8) {
-            const uint4 v16 = *(const uint4*) (kv_base + off + 256u + vh * 128u + d16 * 16u);
-            const uint32_t s2 = sh_scale.fp8.s2[2u + vh][ki];
-            if (__builtin_expect(s2 != 0xFFFFFFFFu, 1)) {
-              const uint2 a0 = decode_fp8_x4_f16_fast(v16.x, s2);
-              const uint2 a1 = decode_fp8_x4_f16_fast(v16.y, s2);
-              const uint2 a2 = decode_fp8_x4_f16_fast(v16.z, s2);
-              const uint2 a3 = decode_fp8_x4_f16_fast(v16.w, s2);
-              w[0] = a0.x, w[1] = a0.y, w[2] = a1.x, w[3] = a1.y;
-              w[4] = a2.x, w[5] = a2.y, w[6] = a3.x, w[7] = a3.y;
-            } else {
-              const float sv = sh_scale.fp8.sc[2u + vh][ki];
-              const uint2 a0 = decode_fp8_x4_f16_slow(v16.x, sv);
-              const uint2 a1 = decode_fp8_x4_f16_slow(v16.y, sv);
-              const uint2 a2 = decode_fp8_x4_f16_slow(v16.z, sv);
-              const uint2 a3 = decode_fp8_x4_f16_slow(v16.w, sv);
-              w[0] = a0.x, w[1] = a0.y, w[2] = a1.x, w[3] = a1.y;
-              w[4] = a2.x, w[5] = a2.y, w[6] = a3.x, w[7] = a3.y;
-            }
-          } else if constexpr (KV_FMT == M5_KV_Q4_0) {
-            const uint2 v8 = *(const uint2*) (kv_base + off + 128u + vh * 64u + d16 * 8u);
-            const float dv = (float) sh_scale.q4d[8u + vh * 4u + (d16 >> 1)][ki];
-            const uint4 lo = decode_q4_x8_f16(v8.x, dv), hi = decode_q4_x8_f16(v8.y, dv);
-            w[0] = lo.x, w[1] = lo.y, w[2] = lo.z, w[3] = lo.w;
-            w[4] = hi.x, w[5] = hi.y, w[6] = hi.z, w[7] = hi.w;
-          } else {
-            const uint4 b0 = *(const uint4*) (kv_base + off + 512u + vh * 256u + d16 * 32u);
-            const uint4 b1 = *(const uint4*) (kv_base + off + 512u + vh * 256u + d16 * 32u + 16u);
-            w[0] = bf16_x2_to_f16_x2(b0.x), w[1] = bf16_x2_to_f16_x2(b0.y);
-            w[2] = bf16_x2_to_f16_x2(b0.z), w[3] = bf16_x2_to_f16_x2(b0.w);
-            w[4] = bf16_x2_to_f16_x2(b1.x), w[5] = bf16_x2_to_f16_x2(b1.y);
-            w[6] = bf16_x2_to_f16_x2(b1.z), w[7] = bf16_x2_to_f16_x2(b1.w);
-          }
-        }
-#pragma unroll
-        for (uint32_t j = 0u; j < 8u; j++) {
-          const uint32_t jr = (j + d16) & 7u;
-          const uint32_t mine = w[jr];
-          const uint32_t other = osmos_shfl_xor_u32(mine, 8);
-          const uint32_t packed = k_odd ? osmos_perm(mine, other, 0x07060302u) : osmos_perm(other, mine, 0x05040100u);
-          *(uint32_t*) (sh_kv.vt + (d16 * 16u + jr * 2u + k_odd) * kWmAttnVTRow + ki_even) = packed;
-        }
-      }
-      __syncthreads();
-
-#pragma unroll 1
-      for (uint32_t kt = 0u; kt < 4u; kt++) {
-        const osmos_fa pa = osmos_load_a(sh_p + (wm * 16u) * kWmAttnPRow + kt * 16u, kWmAttnPRow);
-        const osmos_fb vb0 = osmos_load_b_s(sh_kv.vt + (wn * 32u + 0u) * kWmAttnVTRow + kt * 16u, kWmAttnVTRow);
-        const osmos_fb vb1 = osmos_load_b_s(sh_kv.vt + (wn * 32u + 16u) * kWmAttnVTRow + kt * 16u, kWmAttnVTRow);
-        if (vh == 0u) {
-          o_acc[0] = osmos_mma(pa, vb0, o_acc[0]);
-          o_acc[1] = osmos_mma(pa, vb1, o_acc[1]);
-        } else {
-          o_acc[2] = osmos_mma(pa, vb0, o_acc[2]);
-          o_acc[3] = osmos_mma(pa, vb1, o_acc[3]);
-        }
-      }
-    }
-    if (k0 + kWmAttnBK < n_keys) __syncthreads();
-  }
-
-  // Final normalize by l and write F32 out + tiled f16 side output (single overflow atomicOr per thread!)
-  bool over = false;
-  _Float16* const sx16 = (_Float16*) side.x16;
-  const uint32_t srow = side.row0 + t;
-#pragma unroll
-  for (int j = 0; j < 8; j++) {
-    const uint32_t h = wm * 16u + (uint32_t) osmos_acc_row(j);
-    const uint32_t col_in = (uint32_t) osmos_acc_col(j);
-    const float lv = sh_l[h];
-    const float inv_l = lv > 0.0f ? (1.0f / lv) : 0.0f;
-    const uint32_t cols[4] = {wn * 32u + col_in, wn * 32u + 16u + col_in, 128u + wn * 32u + col_in,
-                              128u + wn * 32u + 16u + col_in};
-#pragma unroll
-    for (uint32_t u = 0u; u < 4u; u++) {
-      const float y = o_acc[u][j] * inv_l;
-      if (out) out[((uint64_t) t * kHQ + h) * kHD + cols[u]] = y;
-      if (sx16) {
-        over |= !(fabsf(y) <= mm::kF16Max);
-        sx16[mm::x16_at(srow, h * kHD + cols[u], side.cols)] = (_Float16) y;
-      }
-    }
-  }
-  if (over) atomicOr(side.overflow, 1);
-}
-
-// 2-token dense Flash-Attention for HQ=16 (2 x 16 = 32 Q-rows sharing K/V tiles, 8 waves / 256 threads):
-// 2x fewer KV loads, FP8 decodes, and LDS writes on dense tokens (pos < topk), 0-ULP identical to BT=1!
-template <int KV_FMT>
-__global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
+// Unified WMMA Flash-Attention for DSA: kTokPair=1 (HQ=16 or HQ=32, dense or sparse) and kTokPair=2 (HQ=16 dense
+// 2-token pair sharing K/V tiles, 2x fewer KV loads/decodes, 0-ULP identical to kTokPair=1).
+template <int KV_FMT, uint32_t kHQ, uint32_t kTokPair, bool SKIP_DENSE2 = false>
+__global__ __launch_bounds__(kHQ * kTokPair * 8u, 2) void dsa_attn_wmma_kernel(
     const uint32_t* __restrict__ seq_of, const uint32_t* __restrict__ pos_of, const int32_t* const* __restrict__ pages,
     uint32_t page_shift, uint64_t kv_page_stride, const uint8_t* __restrict__ kv_base, const float* __restrict__ q,
-    const int32_t* __restrict__ npick, uint32_t n_tokens, float scale, float* __restrict__ out, Q4xX16 side,
-    int32_t* __restrict__ q_ovf) {
-  const uint32_t t0 = blockIdx.x * 2u, tid = threadIdx.x;
-  if (!dsa_dense2_pair(t0, n_tokens, seq_of, npick)) return;
-  constexpr uint32_t kHQ = 16u, kQRows = 32u, kHD = 256u, kThreads = 256u, kKeysPerStep = 32u;
+    const int32_t* __restrict__ sel, const int32_t* __restrict__ npick, uint32_t n_tokens, uint32_t topk, float scale,
+    float* __restrict__ out, Q4xX16 side, int32_t* __restrict__ q_ovf) {
+  static_assert((kTokPair == 1u && (kHQ == 16u || kHQ == 32u)) || (kTokPair == 2u && kHQ == 16u && !SKIP_DENSE2),
+                "dsa_attn_wmma_kernel supports (HQ=16|32, TokPair=1) or (HQ=16, TokPair=2)");
+  const uint32_t t0 = blockIdx.x * kTokPair, tid = threadIdx.x;
+  if constexpr (kTokPair == 2u) {
+    if (!dsa_dense2_pair(t0, n_tokens, seq_of, npick)) return;
+  } else if constexpr (SKIP_DENSE2 && kHQ == 16u) {
+    if (dsa_dense2_pair(t0 & ~1u, n_tokens, seq_of, npick)) return;
+  }
+  constexpr uint32_t kQRows = kHQ * kTokPair;
+  constexpr uint32_t kHD = 256u;
+  constexpr uint32_t kThreads = kQRows * 8u;  // 128 (4 waves) for 16 Q-rows, 256 (8 waves) for 32 Q-rows
+  constexpr uint32_t kKeysPerStep = (kThreads / 32u) * 4u;
 
   __shared__ __attribute__((aligned(32))) _Float16 sh_q[kQRows * kWmAttnQRow];
   __shared__ __attribute__((aligned(32))) union {
@@ -1235,30 +934,42 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
   } sh_scale;
 
   const uint32_t wave = tid >> 5, lane = tid & 31u;
-  const uint32_t wm = wave >> 2;  // 0 = token t0, 1 = token t0 + 1
-  const uint32_t wn = wave & 3u;  // 0..3
+  const uint32_t wm = wave >> 2;  // TokPair=1: head-tile 0..1; TokPair=2: 0 = token t0, 1 = token t0+1
+  const uint32_t wn = wave & 3u;
   const uint32_t k_loc = lane >> 3, d16 = lane & 7u;
 
-  // Load Q[t0..t0+1, 0..15, 0..255] * scale into sh_q[0..31] (contiguous across the 2 tokens!)
+  // Load Q[t0..t0+kTokPair-1, 0..kHQ-1, 0..255] * scale into sh_q ONCE (coalesced float4 loads)
   const float4* q4 = (const float4*) (q + (uint64_t) t0 * kHQ * kHD);
   bool q_over = false;
   for (uint32_t i = tid; i < kQRows * (kHD / 4u); i += kThreads) {
     const uint32_t h = i >> 6, d4 = i & 63u;
     const float4 v = q4[i];
-    const float s0 = v.x * scale, s1 = v.y * scale, s2 = v.z * scale, s3 = v.w * scale;
+    float s0 = v.x * scale, s1 = v.y * scale, s2 = v.z * scale, s3 = v.w * scale;
     if (q_ovf)
       q_over |= !(fabsf(s0) <= mm::kF16Max && fabsf(s1) <= mm::kF16Max && fabsf(s2) <= mm::kF16Max &&
                   fabsf(s3) <= mm::kF16Max);
-    _Float16 h4[4] = {(_Float16) s0, (_Float16) s1, (_Float16) s2, (_Float16) s3};
-    *(uint2*) (sh_q + h * kWmAttnQRow + d4 * 4u) = *(const uint2*) h4;
+    osmos_keep(s0);
+    osmos_keep(s1);
+    osmos_keep(s2);
+    osmos_keep(s3);
+    __attribute__((aligned(16))) _Float16 h4[4] = {(_Float16) s0, (_Float16) s1, (_Float16) s2, (_Float16) s3};
+    __builtin_memcpy(sh_q + h * kWmAttnQRow + d4 * 4u, h4, sizeof h4);
   }
   if (q_over) atomicOr(q_ovf, 1);
   if (tid < kQRows) sh_m[tid] = -INFINITY, sh_l[tid] = 0.0f;
 
-  const uint32_t n_keys0 = pos_of[t0] + 1u;
-  const uint32_t n_keys1 = pos_of[t0 + 1u] + 1u;
-  const uint32_t n_keys_max = n_keys0 > n_keys1 ? n_keys0 : n_keys1;
-  const uint32_t my_nkeys = wm ? n_keys1 : n_keys0;
+  uint32_t n_keys0, n_keys1, n_keys_max, my_nkeys;
+  const int32_t* tsel = nullptr;
+  if constexpr (kTokPair == 2u) {
+    n_keys0 = pos_of[t0] + 1u;
+    n_keys1 = pos_of[t0 + 1u] + 1u;
+    n_keys_max = n_keys0 > n_keys1 ? n_keys0 : n_keys1;
+    my_nkeys = wm ? n_keys1 : n_keys0;
+  } else {
+    const uint32_t np = npick ? (uint32_t) npick[t0] : 0u;
+    n_keys0 = n_keys1 = n_keys_max = my_nkeys = np ? np : (pos_of[t0] + 1u);
+    tsel = np ? (sel + (uint64_t) t0 * topk) : nullptr;
+  }
   const int32_t* pg_tbl = pages[seq_of[t0]];
   const uint32_t pg_mask = (1u << page_shift) - 1u;
   const uint32_t row_bytes = kv_fmt_row_bytes(KV_FMT);
@@ -1269,7 +980,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
     const uint32_t cnt_max = n_keys_max - k0 < kWmAttnBK ? (n_keys_max - k0) : kWmAttnBK;
     if (tid < kWmAttnBK) {
       if (tid < cnt_max) {
-        const uint32_t pos = k0 + tid;
+        const uint32_t pos = (kTokPair == 1u && tsel) ? (uint32_t) tsel[k0 + tid] : (k0 + tid);
         const uint64_t off = (uint64_t) (uint32_t) pg_tbl[pos >> page_shift] * kv_page_stride +
                              (uint64_t) (pos & pg_mask) * row_bytes;
         sh_off[tid] = off;
@@ -1299,6 +1010,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
     }
     __syncthreads();
 
+    // 1. S[kQRows, 64] = Q[kQRows, 256] @ K[64, 256]^T in two 128-dim K-halves
     osmos_f8 s_acc = {};
     for (uint32_t kh = 0u; kh < 2u; kh++) {
       if (kh > 0u) __syncthreads();
@@ -1347,7 +1059,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
       }
       __syncthreads();
 
-      if (k0 < my_nkeys) {
+      if (kTokPair == 1u || k0 < my_nkeys) {
 #pragma unroll 1
         for (uint32_t kc = 0u; kc < 8u; kc++) {
           const osmos_fa qa = osmos_load_a(sh_q + (wm * 16u) * kWmAttnQRow + kh * 128u + kc * 16u, kWmAttnQRow);
@@ -1358,6 +1070,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
     }
     __syncthreads();
 
+    // 2. Write S tile to sh_kv.s & run exact FP32 online softmax (8 lanes/head inside wave)
 #pragma unroll
     for (int j = 0; j < 8; j++) {
       const uint32_t hr = wm * 16u + (uint32_t) osmos_acc_row(j);
@@ -1370,9 +1083,13 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
       const uint32_t h = tid >> 3;
       const uint32_t l8 = tid & 7u;
       const uint32_t c0 = l8 * 8u;
-      const uint32_t tok_nk = (h >= kHQ) ? n_keys1 : n_keys0;
-      const uint32_t cnt = k0 < tok_nk ? (tok_nk - k0 < kWmAttnBK ? (tok_nk - k0) : kWmAttnBK) : 0u;
-      if (cnt > 0u) {
+      const uint32_t cnt = (kTokPair == 1u)
+                               ? cnt_max
+                               : ([&]() {
+                                   const uint32_t tok_nk = (h >= kHQ) ? n_keys1 : n_keys0;
+                                   return k0 < tok_nk ? (tok_nk - k0 < kWmAttnBK ? (tok_nk - k0) : kWmAttnBK) : 0u;
+                                 }());
+      if (kTokPair == 1u || cnt > 0u) {
         float sv[8];
         float tm = -INFINITY;
 #pragma unroll
@@ -1409,7 +1126,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
     }
     __syncthreads();
 
-    if (k0 > 0u && k0 < my_nkeys) {
+    if (k0 > 0u && (kTokPair == 1u || k0 < my_nkeys)) {
 #pragma unroll
       for (int j = 0; j < 8; j++) {
         const float a = sh_alpha[wm * 16u + (uint32_t) osmos_acc_row(j)];
@@ -1420,12 +1137,11 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
       }
     }
 
-    // WMMA does not treat a P = 0 x real-V product as exactly neutral, so the shorter token's last tile (the one
-    // holding its partner's extra keys) runs the V phase twice: pass 0 with V masked to the shorter token's own keys
-    // (as the BT=1 kernel zeroes them) for its waves, pass 1 unmasked for the partner's -- 0-ULP == BT=1 either way.
-    const uint32_t short_nk = n_keys0 < n_keys1 ? n_keys0 : n_keys1;
-    const bool split_v = n_keys0 != n_keys1 && k0 < short_nk && short_nk < k0 + kWmAttnBK;
-    const uint32_t short_wm = n_keys0 < n_keys1 ? 0u : 1u;
+    // 3. O += P @ V in two 128-dim V-halves. For kTokPair==2 when the two tokens end in the same tile, run the V
+    //    phase twice (masked for the shorter token, unmasked for its partner) so WMMA matches kTokPair==1 0-ULP.
+    const uint32_t short_nk = (kTokPair == 2u) ? (n_keys0 < n_keys1 ? n_keys0 : n_keys1) : n_keys_max;
+    const bool split_v = (kTokPair == 2u) && n_keys0 != n_keys1 && k0 < short_nk && short_nk < k0 + kWmAttnBK;
+    const uint32_t short_wm = (kTokPair == 2u && n_keys0 < n_keys1) ? 0u : 1u;
     const uint32_t k_odd = k_loc & 1u;
     for (uint32_t pv = 0u; pv < (split_v ? 4u : 2u); pv++) {
       const uint32_t vh = pv & 1u;
@@ -1436,7 +1152,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
       for (uint32_t kb = 0u; kb < kWmAttnBK; kb += kKeysPerStep) {
         const uint32_t ki = kb + wave * 4u + k_loc;
         const uint32_t ki_even = ki & ~1u;
-        const uint64_t off = ki < vlim ? sh_off[ki] : ~0ull;
+        const uint64_t off = (kTokPair == 1u || ki < vlim) ? sh_off[ki] : ~0ull;
         uint32_t w[8] = {};
         if (off != ~0ull) {
           if constexpr (KV_FMT == M5_KV_FP8) {
@@ -1484,7 +1200,7 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
       }
       __syncthreads();
 
-      if (my_pass && k0 < my_nkeys) {
+      if (kTokPair == 1u || (my_pass && k0 < my_nkeys)) {
 #pragma unroll 1
         for (uint32_t kt = 0u; kt < 4u; kt++) {
           const osmos_fa pa = osmos_load_a(sh_p + (wm * 16u) * kWmAttnPRow + kt * 16u, kWmAttnPRow);
@@ -1503,24 +1219,27 @@ __global__ __launch_bounds__(256, 2) void dsa_attn_wmma_dense2_kernel(
     if (k0 + kWmAttnBK < n_keys_max) __syncthreads();
   }
 
-  const uint32_t my_t = t0 + wm;
+  // Final normalize by l and write F32 out + tiled f16 side output (single overflow atomicOr per thread!)
+  const uint32_t my_t = (kTokPair == 2u) ? (t0 + wm) : t0;
   bool over = false;
   _Float16* const sx16 = (_Float16*) side.x16;
   const uint32_t srow = side.row0 + my_t;
 #pragma unroll
   for (int j = 0; j < 8; j++) {
-    const uint32_t h = (uint32_t) osmos_acc_row(j);
+    const uint32_t acc_r = (uint32_t) osmos_acc_row(j);
+    const uint32_t h = (kTokPair == 2u) ? acc_r : (wm * 16u + acc_r);
     const uint32_t col_in = (uint32_t) osmos_acc_col(j);
-    const float lv = sh_l[wm * kHQ + h];
+    const float lv = sh_l[(kTokPair == 2u) ? (wm * kHQ + acc_r) : h];
     const float inv_l = lv > 0.0f ? (1.0f / lv) : 0.0f;
     const uint32_t cols[4] = {wn * 32u + col_in, wn * 32u + 16u + col_in, 128u + wn * 32u + col_in,
                               128u + wn * 32u + 16u + col_in};
 #pragma unroll
     for (uint32_t u = 0u; u < 4u; u++) {
-      const float y = o_acc[u][j] * inv_l;
+      float y = o_acc[u][j] * inv_l;
       if (out) out[((uint64_t) my_t * kHQ + h) * kHD + cols[u]] = y;
       if (sx16) {
         over |= !(fabsf(y) <= mm::kF16Max);
+        osmos_keep(y);
         sx16[mm::x16_at(srow, h * kHD + cols[u], side.cols)] = (_Float16) y;
       }
     }
@@ -1551,7 +1270,7 @@ extern "C" bool m5_dsa_kv_store(const M5DsaBatch* b, const float* k, const float
 extern "C" bool m5_dsa_ix_k_store(const M5DsaBatch* b, const float* ik_raw, const float* kn_w, const float* kn_b,
                                   float ix_eps, uint32_t ix_dim, void* stream) {
   if (!b || !b->n_tokens || !b->ix_base || !b->seq_of || !b->pos_of || !b->pages || !ik_raw || !kn_w || !kn_b ||
-      ix_dim != 128u)
+      !launches::eps_ok(ix_eps) || ix_dim != 128u)
     return false;
   dsa_ix_k_store_kernel<<<b->n_tokens, 128, 0, st(stream)>>>(b->seq_of, b->pos_of, b->pages, b->page_shift,
                                                              b->ix_page_stride, b->ix_base, ik_raw, kn_w, kn_b, ix_eps);
@@ -1560,7 +1279,8 @@ extern "C" bool m5_dsa_ix_k_store(const M5DsaBatch* b, const float* ik_raw, cons
 
 extern "C" bool m5_dsa_ix_q_prep(const float* iq_raw, const float* iw_raw, uint32_t n_tokens, uint32_t ix_heads,
                                  uint32_t ix_dim, float* iq_deq, float* iw_scaled, void* stream) {
-  if (!iq_raw || !iw_raw || !iq_deq || !iw_scaled || !n_tokens || !ix_heads || ix_heads > 8u || ix_dim != 128u)
+  if (!iq_raw || !iw_raw || !iq_deq || !iw_scaled || !n_tokens || n_tokens > launches::kMaxGridY || !ix_heads ||
+      ix_heads > 8u || ix_dim != 128u)
     return false;
   const float w_scale = 1.0f / sqrtf((float) (ix_heads * ix_dim));
   dsa_ix_q_prep_kernel<<<dim3(ix_heads, n_tokens), 128, 0, st(stream)>>>(iq_raw, iw_raw, ix_heads, w_scale, iq_deq,
@@ -1575,8 +1295,9 @@ extern "C" uint64_t m5_dsa_ix_scratch(uint32_t max_tokens, uint32_t max_ctx) {
 extern "C" bool m5_dsa_ix_select(const M5DsaBatch* b, const float* iq_deq, const float* iw_scaled, uint32_t ix_heads,
                                  uint32_t ix_dim, uint32_t topk, uint32_t max_ctx, bool read, int32_t* sel,
                                  int32_t* npick, void* scratch, void* stream) {
-  if (!b || !b->n_tokens || !b->ix_base || !b->seq_of || !b->pos_of || !b->pages || !iq_deq || !iw_scaled || !sel ||
-      !npick || !scratch || !ix_heads || ix_heads > 8u || ix_dim != 128u || !topk || !max_ctx)
+  if (!b || !b->n_tokens || b->n_tokens > launches::kMaxGridY || !b->ix_base || !b->seq_of || !b->pos_of || !b->pages ||
+      !iq_deq || !iw_scaled || !sel || !npick || !scratch || !ix_heads || ix_heads > 8u || ix_dim != 128u || !topk ||
+      !max_ctx)
     return false;
   const hipStream_t s = st(stream);
   const uint64_t meta_b = dsa_ix_meta_bytes(b->n_tokens, max_ctx);
@@ -1659,21 +1380,21 @@ static bool launch_dsa_attn(const M5DsaBatch* b, const float* q, const int32_t* 
     if (n_heads == 16u) {
       const bool all_sparse = sel != nullptr && b->min_pos >= topk;
       if (b->n_tokens >= 2u && !all_sparse) {
-        dsa_attn_wmma_dense2_kernel<KV_FMT><<<b->n_tokens / 2u, 256, 0, s>>>(
-            b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, npick, b->n_tokens,
-            scale, out, side_of(side), q_ovf);
+        dsa_attn_wmma_kernel<KV_FMT, 16u, 2u, false><<<b->n_tokens / 2u, 256, 0, s>>>(
+            b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, nullptr, npick,
+            b->n_tokens, topk, scale, out, side_of(side), q_ovf);
         if (!ok()) return false;
         if (!sel && b->n_seqs == 1u && (b->n_tokens & 1u) == 0u) return true;
-        dsa_attn_wmma_kernel<KV_FMT, 16u, true><<<b->n_tokens, 128, 0, s>>>(
+        dsa_attn_wmma_kernel<KV_FMT, 16u, 1u, true><<<b->n_tokens, 128, 0, s>>>(
             b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
             topk, scale, out, side_of(side), q_ovf);
       } else {
-        dsa_attn_wmma_kernel<KV_FMT, 16u, false><<<b->n_tokens, 128, 0, s>>>(
+        dsa_attn_wmma_kernel<KV_FMT, 16u, 1u, false><<<b->n_tokens, 128, 0, s>>>(
             b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
             topk, scale, out, side_of(side), q_ovf);
       }
     } else {
-      dsa_attn_wmma_kernel<KV_FMT, 32u, false><<<b->n_tokens, 256, 0, s>>>(
+      dsa_attn_wmma_kernel<KV_FMT, 32u, 1u, false><<<b->n_tokens, 256, 0, s>>>(
           b->seq_of, b->pos_of, b->pages, b->page_shift, b->kv_page_stride, b->kv_base, q, sel, npick, b->n_tokens,
           topk, scale, out, side_of(side), q_ovf);
     }
@@ -1699,9 +1420,10 @@ static bool launch_dsa_attn(const M5DsaBatch* b, const float* q, const int32_t* 
 extern "C" bool m5_dsa_attn(const M5DsaBatch* b, const float* q, const int32_t* sel, const int32_t* npick,
                             uint32_t n_heads, uint32_t head_dim, uint32_t topk, M5KvFmt kv_fmt, bool read, float* out,
                             const Q4xX16* side, void* scratch, void* stream) {
-  if (!b || !b->n_tokens || !b->kv_base || !b->seq_of || !b->pos_of || !b->pages || !q || (!read && !scratch) ||
-      (sel && !npick) || (!out && (!side || !side->x16)) || !side_ok(side) || (n_heads != 16u && n_heads != 32u) ||
-      head_dim != 256u || !topk || topk > kAttnMaxChunks * kAttnChunk)
+  if (!b || !b->n_tokens || (!read && b->n_tokens > launches::kMaxGridY) || !b->kv_base || !b->seq_of || !b->pos_of ||
+      !b->pages || !q || !launches::a16(q) || (!read && !scratch) || (sel && !npick) ||
+      (!out && (!side || !side->x16)) || !side_ok(side) || (n_heads != 16u && n_heads != 32u) || head_dim != 256u ||
+      !topk || topk > kAttnMaxChunks * kAttnChunk)
     return false;
   const float scale = 1.0f / sqrtf((float) head_dim);
   const hipStream_t s = st(stream);

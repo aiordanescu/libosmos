@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "gguf_meta.h"
+#include "osmos/gpu/vit_ops.h"
 #include "osmos/model/qtype.h"
 #include "osmos/vision/mmproj.h"
 
@@ -59,17 +60,14 @@ static bool shape(GgufMeta *m, MmprojShape *s)
   if (s->kind == MMPROJ_KIND_PIXTRAL)
   {
     if (!meta_uint_in(m, "clip.vision.image_size", p * mg, 16384, &isz) ||
-        !meta_real(m, "clip.vision.rope.freq_base", &s->rope_theta) || !isfinite(s->rope_theta) ||
-        !(s->rope_theta > 0.0f))
+        !meta_real(m, "clip.vision.rope.freq_base", &s->rope_theta))
       return meta_fail(m, "clip.vision.rope.freq_base", "missing or invalid for pixtral");
     s->image_size = (uint32_t)isz;
   }
   else if (s->kind == MMPROJ_KIND_MUSE)
   {
     s->rope_theta = MMPROJ_ROPE_THETA;
-    if (meta_present(m, "clip.vision.rope.freq_base") &&
-        (!meta_real(m, "clip.vision.rope.freq_base", &s->rope_theta) || !isfinite(s->rope_theta) ||
-         !(s->rope_theta > 0.0f)))
+    if (meta_present(m, "clip.vision.rope.freq_base") && !meta_real(m, "clip.vision.rope.freq_base", &s->rope_theta))
       return meta_fail(m, "clip.vision.rope.freq_base", "invalid for muse-glimmer-1.5");
     if (meta_present(m, "clip.vision.image_size"))
     {
@@ -90,13 +88,13 @@ static bool shape(GgufMeta *m, MmprojShape *s)
           return meta_fail(m, "clip.vision.is_deepstack_layers", "a deepstack layer: not supported");
     }
   }
-  if (!isfinite(s->eps) || s->eps < 0.0f)
-    return meta_fail(m, "clip.vision.attention.layer_norm_epsilon", "not finite or negative");
   for (int c = 0; c < 3; c++)
     if (!(s->std[c] > 0))
       return meta_fail(m, "clip.vision.image_std", "not positive");
   if (e % h || (e / h) % 4)
     return meta_fail(m, "clip.vision.attention.head_count", "a head's dims not a multiple of 4");
+  if (e / h > VIT_HEAD_MAX)
+    return meta_fail(m, "clip.vision.attention.head_count", "head_dim past VIT_HEAD_MAX");
   s->n_embd = (uint32_t)e, s->n_ff = (uint32_t)ff, s->n_head = (uint32_t)h, s->head_dim = (uint32_t)(e / h);
   s->n_layer = (uint32_t)l, s->patch = (uint32_t)p, s->merge = (uint32_t)mg, s->proj_dim = (uint32_t)pd;
   return true;

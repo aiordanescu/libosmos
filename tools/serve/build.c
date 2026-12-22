@@ -7,6 +7,8 @@
 #include "osmos/run/fit.h"
 #include "serve.h"
 
+#define SERVE_AUTO_KV_SPARE_DIV 2u /* split surplus room 50/50 between shared KV pool and OS/Slots/scratch headroom */
+
 uint32_t serve_auto_kv_tokens(uint32_t max_ctx, int lanes, uint64_t start_room, uint64_t model_bytes,
                               uint64_t kv_page_bytes, uint64_t budget_cap, bool streams)
 {
@@ -30,7 +32,7 @@ uint32_t serve_auto_kv_tokens(uint32_t max_ctx, int lanes, uint64_t start_room, 
   const uint64_t need = est_model + base_kv + FIT_HEADROOM;
   if (start_room <= need)
     return base;
-  const uint64_t extra_pages = ((start_room - need) / 2u) / kv_page_bytes;
+  const uint64_t extra_pages = ((start_room - need) / SERVE_AUTO_KV_SPARE_DIV) / kv_page_bytes;
   if (!extra_pages)
     return base;
   const uint64_t target_pages = base_pages + extra_pages < want_pages ? base_pages + extra_pages : want_pages;
@@ -77,7 +79,7 @@ static bool build_once(Server *sv, Conv *conv, int lanes, const OsmosModel *m, c
         osmos_fail(err,
                    "--int4: the routed experts as W4H32 left %.2f GiB, not enough for %d lane%s (%s); --int4-dense "
                    "keeps the routed experts in source precision",
-                   (double)room / (1ull << 30), lanes, lanes == 1 ? "" : "s", conv[i].err);
+                   (double)room / SERVE_GIB, lanes, lanes == 1 ? "" : "s", conv[i].err);
       else
         osmos_fail(err, "%s", conv[i].err);
       serve_unbuild(sv, conv, lanes);
@@ -117,8 +119,8 @@ static bool sized_build(void *ctx, uint64_t budget, uint64_t *built, uint64_t *r
   OsmosStats st;
   osmos_stats(z->sv->e, &st);
   *built = st.budget;
-  out("NOTE sizing: a build at %.2f GiB took %.2f, left %.2f GiB\n", (double)budget / (1ull << 30),
-      (double)*built / (1ull << 30), (double)*room / (1ull << 30));
+  out("NOTE sizing: a build at %.2f GiB took %.2f, left %.2f GiB\n", (double)budget / SERVE_GIB,
+      (double)*built / SERVE_GIB, (double)*room / SERVE_GIB);
   return true;
 }
 
@@ -149,7 +151,7 @@ bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOp
     start_room = 0;
   (void)serve_fit_hint_read(sv->fit_hint, &hint);
   if (hint.budget)
-    out("NOTE sizing: the last start's budget first (%.2f GiB, %s)\n", (double)hint.budget / (1ull << 30),
+    out("NOTE sizing: the last start's budget first (%.2f GiB, %s)\n", (double)hint.budget / SERVE_GIB,
         sv->fit_hint);
   if (!fit_sized_hint(sized_build, sized_unbuild, &z, FIT_HEADROOM, start_room, &hint, &budget, ferr))
   {
@@ -162,6 +164,6 @@ bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOp
     out("NOTE sizing: the hint not kept (%s)\n", sv->fit_hint);
   osmos_room(sv->e, &room);
   out("NOTE the budget sized to this GPU: %.2f GiB (%.2f GiB left free; %.2f GiB of RAM kept free, --fill)\n",
-      (double)budget / (1ull << 30), (double)room / (1ull << 30), (double)sv->ram_kept / (1ull << 30));
+      (double)budget / SERVE_GIB, (double)room / SERVE_GIB, (double)sv->ram_kept / SERVE_GIB);
   return true;
 }

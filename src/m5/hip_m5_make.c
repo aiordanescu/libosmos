@@ -11,6 +11,7 @@
 #include "osmos/cpu/q8.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/mgpu.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
@@ -70,24 +71,14 @@ void m5_stage_init_fields(M5Forward *f, const M5Weights *w, const M5Options *o, 
         base = (uint32_t)g->moe_idx[l];
       n_moe_local++;
       const GgufTensor *up = w->layer[l].moe.exp_up, *dn = w->layer[l].moe.exp_down;
-      moe_b += (w4_exp && up->n_dims >= 3 && w4a4_takes(up->type, (uint32_t)up->dims[1], (uint32_t)up->dims[0]))
-                   ? (uint64_t)up->dims[2] * w4a4_mat_bytes((uint32_t)up->dims[1], (uint32_t)up->dims[0])
-                   : up->bytes;
-      moe_b += (w4_exp && dn->n_dims >= 3 && w4a4_takes(dn->type, (uint32_t)dn->dims[1], (uint32_t)dn->dims[0]))
-                   ? (uint64_t)dn->dims[2] * w4a4_mat_bytes((uint32_t)dn->dims[1], (uint32_t)dn->dims[0])
-                   : dn->bytes;
+      moe_b += m5_w4_tensor_bytes(up, w4_exp) + m5_w4_tensor_bytes(dn, w4_exp);
     }
   f->moe_slot_base = base == UINT32_MAX ? 0u : base;
   f->mtp_moe_slot = n_moe_local;
   if (f->has_mtp)
   {
     const GgufTensor *up = w->mtp.moe.exp_up, *dn = w->mtp.moe.exp_down;
-    moe_b += (w4_exp && up->n_dims >= 3 && w4a4_takes(up->type, (uint32_t)up->dims[1], (uint32_t)up->dims[0]))
-                 ? (uint64_t)up->dims[2] * w4a4_mat_bytes((uint32_t)up->dims[1], (uint32_t)up->dims[0])
-                 : up->bytes;
-    moe_b += (w4_exp && dn->n_dims >= 3 && w4a4_takes(dn->type, (uint32_t)dn->dims[1], (uint32_t)dn->dims[0]))
-                 ? (uint64_t)dn->dims[2] * w4a4_mat_bytes((uint32_t)dn->dims[1], (uint32_t)dn->dims[0])
-                 : dn->bytes;
+    moe_b += m5_w4_tensor_bytes(up, w4_exp) + m5_w4_tensor_bytes(dn, w4_exp);
   }
   f->stage_moe_bytes = moe_b;
 }
@@ -107,7 +98,17 @@ bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks
   const uint32_t ml = k;
   f->n_moe_slots = ml;
   if (!ml)
-    return f->whole = true, true;
+  {
+    f->whole = true;
+    /* Primary still aggregates secondary-stage MoE pick counts even when stage 0 holds only dense/mixer layers */
+    if (f->is_primary && (g->n_moe > 0 || f->has_mtp))
+    {
+      const size_t np_host = (size_t)((uint32_t)g->n_moe + (f->has_mtp ? 1u : 0u)) * E;
+      if (!(f->picks_all = calloc(np_host ? np_host : 1u, sizeof *f->picks_all)))
+        return osmos_fail(err, "out of memory (expert pick counters)");
+    }
+    return true;
+  }
 
   uint64_t *stage_picks_own = NULL;
   const uint64_t *stage_picks = picks;
@@ -140,7 +141,7 @@ bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks
   {
     const uint32_t nl = f->lanes ? f->lanes : 1u;
     const uint64_t vres = (uint64_t)nl * m5_seq_vram_bytes(f) + (128ull << 20);
-    const ExpertsSetup s = {w->model, t, ml, E, budget, f->fixed_bytes, M5_EXPERT_READERS, f->ledger, &f->bufs,
+    const ExpertsSetup s = {w->model, t, ml, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                             &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex,
                             stage_picks, false, vres};
     ok = experts_setup_tensors(&s, err);
@@ -284,9 +285,8 @@ void m5_stage_destroy_body(M5Forward *f)
   free(f->in_joint), free(f->in_joint_ov), free(f->w4_m), free(f->w4_ov);
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
-  free(f->slot), free(f->last_tok), free(f->last_spans), free(f->h_sidx), free(f->h_rcnt), free(f->rkey);
-  free(f->h_rgidx), free(f->h_rhidx), free(f->moe_build);
-  free(f->h_estart), free(f->h_by), free(f->h_run), free(f->h_ent);
+  free(f->slot), free(f->last_tok), free(f->last_spans);
+  moe_stage_host_free(&f->moe_sc);
 }
 
 void m5_forward_destroy(M5Forward *f)
@@ -474,40 +474,14 @@ uint64_t m5_identity(const M5Forward *f) { return f ? f->identity : 0; }
 void m5_forward_extra_mem(const M5Forward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
                           size_t note_cap)
 {
-  uint64_t ev = 0, er = 0, eh = 0;
-  if (f && f->n_stages > 1u)
+  MgpuStageMem st[OSMOS_MAX_GPUS];
+  const uint32_t ns = f && f->n_stages > 1u ? f->n_stages : 0u;
+  for (uint32_t d = 0; d < ns; d++)
   {
-    for (uint32_t d = 1; d < f->n_stages; d++)
-    {
-      const M5Forward *st = f->stages[d];
-      if (!st || !st->ledger)
-        continue;
-      eh += ledger_taken(st->ledger);
-      if (ledger_is_discrete(st->ledger))
-        ev += ledger_vram_taken(st->ledger), er += ledger_ram_taken(st->ledger);
-    }
-    if (note && note_cap)
-    {
-      int off = snprintf(note, note_cap, "%u GPUs [", f->n_stages);
-      for (uint32_t d = 0; d < f->n_stages && off > 0 && (size_t)off < note_cap; d++)
-      {
-        const M5Forward *st = f->stages[d];
-        const double gb = st && st->ledger ? (double)ledger_vram_taken(st->ledger) / (double)(1ull << 30) : 0.0;
-        off += snprintf(note + off, note_cap - (size_t)off, "%s%d:L%d..%d (%.1f GiB)", d ? ", " : "",
-                        st->device_id, st->layer_lo, st->layer_hi - 1, gb);
-      }
-      if (off > 0 && (size_t)off + 1u < note_cap)
-        note[off] = ']', note[off + 1] = '\0';
-    }
+    const M5Forward *s = f->stages[d];
+    st[d] = (MgpuStageMem){s ? s->device_id : 0, s ? s->layer_lo : 0, s ? s->layer_hi : 0, s ? s->ledger : NULL};
   }
-  else if (note && note_cap)
-    note[0] = '\0';
-  if (vram)
-    *vram = ev;
-  if (ram)
-    *ram = er;
-  if (held)
-    *held = eh;
+  mgpu_extra_mem(st, ns, vram, ram, held, note, note_cap);
 }
 
 const uint64_t *m5_forward_picks(const M5Forward *f)

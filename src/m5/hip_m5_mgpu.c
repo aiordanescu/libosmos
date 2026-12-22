@@ -7,41 +7,31 @@
 #include "m5_impl.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/mgpu.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
 
 static uint64_t t_bytes(const GgufTensor *t) { return t ? t->bytes : 0; }
-
-/* Effective resident VRAM bytes for a tensor, accounting for in-place W4H32 repacking under --int4
-   (e.g. MXFP4 4.25 bpw -> W4H32 4.50 bpw grows +5.9%, while Q8_0/BF16 shrinks). */
 static uint64_t t_bytes_w4(const M5Forward *f, const GgufTensor *t, bool eligible)
 {
-  if (!t)
-    return 0;
-  if (eligible && f->int4 && t->n_dims >= 2 &&
-      w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
-  {
-    const uint64_t slices = t->n_dims >= 3 ? (uint64_t)t->dims[2] : 1u;
-    return slices * w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
-  }
-  return t->bytes;
+  return m5_w4_tensor_bytes(t, eligible && f->int4);
 }
 
-static uint64_t dsa_bytes(const M5Forward *f, const M5DsaTensors *d)
+static uint64_t dsa_bytes(const M5Forward *f, const M5DsaTensors *d, bool w4_dense)
 {
-  return t_bytes_w4(f, d->q, true) + t_bytes(d->k) + t_bytes(d->v) + t_bytes(d->out) + t_bytes(d->ix_q_norm_w) +
+  return t_bytes_w4(f, d->q, w4_dense) + t_bytes(d->k) + t_bytes(d->v) + t_bytes(d->out) + t_bytes(d->ix_q_norm_w) +
          t_bytes(d->ix_q_norm_b) + t_bytes(d->ix_q) + t_bytes(d->ix_k) + t_bytes(d->ix_k_norm_w) +
          t_bytes(d->ix_k_norm_b) + t_bytes(d->ix_w);
 }
 
-static uint64_t moe_bytes(const M5Forward *f, const M5MoeTensors *m)
+static uint64_t moe_bytes(const M5Forward *f, const M5MoeTensors *m, bool w4_dense)
 {
   const bool w4_exp = f->int4 && !f->int4_dense;
-  return t_bytes(m->sc_norm) + t_bytes(m->router) + t_bytes(m->router_bias) + t_bytes_w4(f, m->lat_down, true) +
-         t_bytes(m->lat_norm) + t_bytes_w4(f, m->lat_up, true) + t_bytes_w4(f, m->exp_up, w4_exp) +
-         t_bytes_w4(f, m->exp_down, w4_exp) + t_bytes_w4(f, m->sh_up, true) + t_bytes_w4(f, m->sh_down, true);
+  return t_bytes(m->sc_norm) + t_bytes(m->router) + t_bytes(m->router_bias) + t_bytes_w4(f, m->lat_down, w4_dense) +
+         t_bytes(m->lat_norm) + t_bytes_w4(f, m->lat_up, w4_dense) + t_bytes_w4(f, m->exp_up, w4_exp) +
+         t_bytes_w4(f, m->exp_down, w4_exp) + t_bytes_w4(f, m->sh_up, w4_dense) + t_bytes_w4(f, m->sh_down, w4_dense);
 }
 
 static uint64_t layer_weight_bytes(const M5Forward *f, int l, uint32_t kv_pages, uint32_t lanes)
@@ -52,26 +42,23 @@ static uint64_t layer_weight_bytes(const M5Forward *f, int l, uint32_t kv_pages,
   uint64_t b = t_bytes(L->attn_norm) + t_bytes(L->attn_res_read) + t_bytes(L->attn_res_write) + t_bytes(L->attn_res_ret);
   if (g->is_gdp[l])
   {
+    uint64_t conv_e = 0, ssm_e = 0;
+    m5_gdp_slab_bytes(f, &conv_e, &ssm_e);
     b += t_bytes_w4(f, L->gdp_qkv, true) + t_bytes(L->gdp_qkv_conv) + t_bytes_w4(f, L->gdp_o_gate, true) +
          t_bytes(L->gdp_decay) + t_bytes(L->gdp_beta) + t_bytes(L->gdp_a_log) + t_bytes(L->gdp_dt_bias) +
-         t_bytes(L->gdp_o_norm) + t_bytes(L->gdp_out);
-    const uint64_t conv_e =
-        gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)f->d_conv * (uint64_t)(g->gdp_conv - 1) * M5_F);
-    const uint64_t ssm_e = gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)g->gdp_v_heads *
-                                           (uint64_t)g->gdp_v_dim * (uint64_t)g->gdp_qk_dim * M5_F);
-    b += (uint64_t)lanes * (conv_e + ssm_e);
+         t_bytes(L->gdp_o_norm) + t_bytes(L->gdp_out) + (uint64_t)lanes * (conv_e + ssm_e);
   }
   else
   {
     const uint64_t kv_row = (uint64_t)m5_kv_row_bytes(f->kv_fmt, (uint32_t)g->head_dim);
-    b += dsa_bytes(f, &L->dsa) + (uint64_t)kv_pages * KV_PAGE_TOKENS * (kv_row + M5_IX_FP8_BYTES);
+    b += dsa_bytes(f, &L->dsa, true) + (uint64_t)kv_pages * KV_PAGE_TOKENS * (kv_row + M5_IX_FP8_BYTES);
   }
   if (g->ffn_kind[l] != M5_FFN_NONE)
     b += t_bytes(L->ffn_norm) + t_bytes(L->ffn_res_read) + t_bytes(L->ffn_res_write) + t_bytes(L->ffn_res_ret);
   if (g->ffn_kind[l] == M5_FFN_DENSE)
     b += t_bytes_w4(f, L->ffn_up, true) + t_bytes_w4(f, L->ffn_down, true);
   else if (g->ffn_kind[l] == M5_FFN_MOE)
-    b += t_bytes(L->sc_res_read) + moe_bytes(f, &L->moe);
+    b += t_bytes(L->sc_res_read) + moe_bytes(f, &L->moe, true);
   return b;
 }
 
@@ -84,8 +71,9 @@ static uint64_t primary_fixed_bytes(const M5Forward *f, uint32_t kv_pages)
   {
     const M5MtpLayer *m = &w->mtp;
     const uint64_t mtp_kv = (uint64_t)m5_kv_row_bytes(f->mtp_kv_fmt, (uint32_t)g->head_dim);
+    /* MTP dense projections stay in source precision (repack_w4a4_dense covers trunk layers only) */
     b += t_bytes(m->norm_e) + t_bytes(m->norm_h) + t_bytes(m->linear) + t_bytes(m->output_norm) +
-         t_bytes(m->attn_norm) + t_bytes(m->ffn_norm) + dsa_bytes(f, &m->dsa) + moe_bytes(f, &m->moe) +
+         t_bytes(m->attn_norm) + t_bytes(m->ffn_norm) + dsa_bytes(f, &m->dsa, false) + moe_bytes(f, &m->moe, false) +
          (uint64_t)kv_pages * KV_PAGE_TOKENS * (mtp_kv + M5_IX_FP8_BYTES) + (128ull << 20);
   }
   return b;
@@ -164,7 +152,8 @@ bool m5_mgpu_create_stages(M5Forward *f, const M5Options *o, uint32_t kvt, const
 {
   const M5Geometry *g = &f->w->geo;
   const uint64_t n = f->max_tokens, S = (uint64_t)g->n_streams, D = (uint64_t)g->n_embd;
-  if (!m5_pinned(&f->bufs, &f->h_bounce_R, n * S * D * M5_F) || !m5_pinned(&f->bufs, &f->h_bounce_h, n * D * M5_F))
+  if (!gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_R, n * S * D * M5_F) ||
+      !gpu_bufs_host_portable(&f->bufs, f->ledger, &f->h_bounce_h, n * D * M5_F))
     return gpu_fail_alloc(f->ledger, err, "m5: pinned host memory refused (multi-GPU bounce buffers)");
 
   f->stages[0] = f;
@@ -220,18 +209,22 @@ bool m5_mgpu_drain_all(const M5Forward *f)
 {
   if (!f)
     return true;
-  bool ok = !f->st || gpu_stream_drain(f->st);
-  if (f->n_stages <= 1u)
-    return ok;
-  for (uint32_t d = 1; d < f->n_stages; d++)
+  const uint32_t ns = f->n_stages ? f->n_stages : 1u;
+  MgpuStageStream st[OSMOS_MAX_GPUS];
+  uint32_t cnt = 0;
+  for (uint32_t d = 0; d < ns; d++)
   {
-    const M5Forward *s = f->stages[d];
-    if (!s || !s->st)
-      continue;
-    if (hipSetDevice(s->device_id) != hipSuccess || !gpu_stream_drain(s->st))
+    const M5Forward *s = f->stages[d] ? f->stages[d] : (d == 0u ? f : NULL);
+    if (s && s->st)
+      st[cnt++] = (MgpuStageStream){s->device_id, s->st, NULL};
+  }
+  bool ok = mgpu_drain_all(st, cnt);
+  for (uint32_t d = 0; d < ns; d++)
+  {
+    const M5Forward *s = f->stages[d] ? f->stages[d] : (d == 0u ? f : NULL);
+    if (s && s->cpu && !cpu_lane_wait(s->cpu))
       ok = false;
   }
-  (void)hipSetDevice(f->device_id);
   return ok;
 }
 
@@ -265,10 +258,8 @@ bool m5_mgpu_seq_create(M5Forward *f, M5Seq *s, char err[OSMOS_ERR])
     return true;
   const M5Geometry *g = &f->w->geo;
   const uint32_t max_pg = kv_pages_for(f->max_ctx, KV_PAGE_TOKENS);
-  const uint64_t conv_each =
-      gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)f->d_conv * (uint64_t)(g->gdp_conv - 1) * M5_F);
-  const uint64_t ssm_each = gpu_arena_align((uint64_t)M5_RING_SLOTS * (uint64_t)g->gdp_v_heads *
-                                            (uint64_t)g->gdp_v_dim * (uint64_t)g->gdp_qk_dim * M5_F);
+  uint64_t conv_each = 0, ssm_each = 0;
+  m5_gdp_slab_bytes(f, &conv_each, &ssm_each);
   for (uint32_t d = 1; d < f->n_stages; d++)
   {
     M5Forward *st = f->stages[d];
@@ -323,6 +314,24 @@ void m5_mgpu_seq_destroy(M5Seq *s)
   (void)hipSetDevice(s->f->device_id);
 }
 
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+typedef struct M5StageCapCtx
+{
+  M5Forward *cur;
+  uint32_t n_seqs, n, graph_pos, graph_max_len;
+  bool *on_x;
+} M5StageCapCtx;
+
+static bool m5_stage_capture(void *arg)
+{
+  M5StageCapCtx *c = arg;
+  bool ok = m5_layer_prep_at(c->cur, c->cur->layer_lo, c->n, false, c->on_x);
+  for (int l = c->cur->layer_lo; ok && l < c->cur->layer_hi; l++)
+    ok = m5_layer(c->cur, c->n_seqs, c->n, 0u, c->graph_pos, c->graph_max_len, l, false, c->on_x);
+  return ok;
+}
+#endif
+
 bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint32_t max_pos,
                   uint32_t max_len, bool read, bool *on_x, char err[OSMOS_ERR])
 {
@@ -338,6 +347,8 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
     M5Forward *cur = f->stages[d];
     ok = hipMemcpyAsync(f->h_bounce_R, prev->R, r_bytes, hipMemcpyDeviceToHost, (hipStream_t)prev->st) == hipSuccess &&
          gpu_stream_wait(prev->wait_ev, prev->st, !read);
+    if (prev->cpu && !cpu_lane_wait(prev->cpu))
+      ok = false;
     if (prev->ex.mem && ok)
       membrane_end(prev->ex.mem);
     if (ok && (prev->pin_flags[0] || prev->pin_flags[1]))
@@ -402,49 +413,11 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
     const bool on_x0 = *on_x;
     if (stage_graph)
     {
-      void *exec = NULL;
-      for (uint32_t i = 0; i < cur->n_graphs; i++)
-        if (cur->graphs[i].n_seqs == n_seqs && cur->graphs[i].n == n && cur->graphs[i].ix_bucket == ix_bucket)
-        {
-          exec = cur->graphs[i].exec;
-          break;
-        }
-      if (exec)
-      {
-        graphed = true;
-        ok = hipGraphLaunch((hipGraphExec_t)exec, (hipStream_t)cur->st) == hipSuccess;
-      }
-      else if (hipStreamBeginCapture((hipStream_t)cur->st, hipStreamCaptureModeThreadLocal) == hipSuccess)
-      {
-        ok = m5_layer_prep_at(cur, cur->layer_lo, n, false, on_x);
-        for (int l = cur->layer_lo; ok && l < cur->layer_hi; l++)
-          ok = m5_layer(cur, n_seqs, n, 0u, graph_pos, graph_max_len, l, false, on_x);
-        hipGraph_t gr = NULL;
-        const hipError_t eend = hipStreamEndCapture((hipStream_t)cur->st, &gr);
-        hipGraphExec_t ge = NULL;
-        if (ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
-        {
-          if (cur->n_graphs == M5_GRAPH_CAP)
-          {
-            (void)hipGraphExecDestroy((hipGraphExec_t)cur->graphs[0].exec);
-            memmove(&cur->graphs[0], &cur->graphs[1], (M5_GRAPH_CAP - 1u) * sizeof cur->graphs[0]);
-            cur->n_graphs--;
-          }
-          cur->graphs[cur->n_graphs++] = (struct M5GraphEntry){n_seqs, n, 0, ix_bucket, false, (void *)ge};
-          graphed = true;
-          ok = hipGraphLaunch(ge, (hipStream_t)cur->st) == hipSuccess;
-        }
-        if (gr)
-          (void)hipGraphDestroy(gr);
-      }
-      /* a capture refused (nothing ran) - this stage eager from now on, this step's layers too */
+      M5StageCapCtx cap = {cur, n_seqs, n, graph_pos, graph_max_len, on_x};
+      ok = m5_graph_exec(cur->graphs, &cur->n_graphs, &cur->graphs_off, cur->st,
+                         (struct M5GraphEntry){n_seqs, n, 0, ix_bucket, false, NULL}, m5_stage_capture, &cap, &graphed);
       if (!graphed)
-      {
-        cur->graphs_off = true;
-        (void)hipGetLastError();
-        ok = true;
         *on_x = on_x0;
-      }
     }
     if (!graphed)
 #endif
@@ -461,6 +434,8 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
     ok = hipMemcpyAsync(f->h_bounce_h, last->h_out, h_bytes, hipMemcpyDeviceToHost, (hipStream_t)last->st) ==
              hipSuccess &&
          gpu_stream_wait(last->wait_ev, last->st, !read);
+    if (last->cpu && !cpu_lane_wait(last->cpu))
+      ok = false;
     if (last->ex.mem && ok)
       membrane_end(last->ex.mem);
     if (ok)

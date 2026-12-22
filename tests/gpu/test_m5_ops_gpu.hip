@@ -947,6 +947,68 @@ static void test_copy_rows() {
   printf("PASS m5_copy_rows (float4 + scalar 0-ULP)\n");
 }
 
+static void test_hardening_guards() {
+  // P1.1: route_sigmoid with all-NaN or < K finite logits must still return K distinct valid expert IDs
+  {
+    const uint32_t rn = 2, E = 64, K = 8;
+    std::vector<float> rlog(rn * E, NAN), rbias(E, 0.0f);
+    // Row 0: all NaN; Row 1: only 3 finite logits, rest NaN
+    rlog[1 * E + 10] = 1.0f;
+    rlog[1 * E + 20] = 2.0f;
+    rlog[1 * E + 30] = -1.0f;
+    float *drlog = d_up(rlog), *drbias = d_up(rbias), *drw = d_alloc<float>(rn * K);
+    int32_t* drid = d_alloc<int32_t>(rn * K);
+    CHECK(m5_route_sigmoid(drlog, drbias, rn, E, K, 1.0f, drid, drw, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+    auto rids = d_dn(drid, rn * K);
+    for (uint32_t r = 0; r < rn; r++) {
+      for (uint32_t k = 0; k < K; k++) {
+        const int32_t id = rids[r * K + k];
+        CHECK(id >= 0 && id < (int32_t) E);
+        for (uint32_t j = 0; j < k; j++) CHECK(rids[r * K + j] != id);
+      }
+    }
+    d_free(drlog); d_free(drbias); d_free(drw); d_free(drid);
+  }
+  // P1.2 / P1.4: NaN input in clamped_relu2 / clamped_relu2_x16_rows / clamped_relu2_q8 must propagate NaN & set overflow
+  {
+    const uint32_t cols = 32;
+    std::vector<float> hx(cols, 1.0f);
+    hx[3] = NAN;
+    float *dx = d_up(hx), *dy = d_alloc<float>(cols), *dd = d_alloc<float>(1);
+    int8_t* dq = d_alloc<int8_t>(cols);
+    int32_t *didx = d_up(std::vector<int32_t>{0}), *dov = d_alloc<int32_t>(1);
+    _Float16* dx16 = d_alloc<_Float16>(16u * cols);
+    HIP_CHECK(hipMemset(dov, 0, 4));
+    const Q4xX16 side = {dx16, dov, cols, 0};
+    CHECK(m5_clamped_relu2(dx, 1, cols, 16.0f, nullptr, dy, &side, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+    auto hy = d_dn(dy, cols);
+    CHECK(std::isnan(hy[3]));
+    CHECK(d_dn(dov, 1)[0] != 0);
+
+    HIP_CHECK(hipMemset(dov, 0, 4));
+    CHECK(m5_clamped_relu2_x16_rows(dx, cols, 16.0f, nullptr, didx, 1, dx16, dov, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+    CHECK(d_dn(dov, 1)[0] != 0);
+
+    CHECK(m5_clamped_relu2_q8(dx, 1, cols, cols, 16.0f, nullptr, dq, dd, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+    CHECK(std::isnan(d_dn(dd, 1)[0]));
+
+    // P1.8: non-finite clamp_scale (+INF) and negative/NaN eps must be refused
+    CHECK(!m5_clamped_relu2(dx, 1, cols, INFINITY, nullptr, dy, nullptr, nullptr));
+    CHECK(!m5_clamped_relu2_q8(dx, 1, cols, cols, INFINITY, nullptr, dq, dd, nullptr));
+    CHECK(!m5_clamped_relu2_x16_rows(dx, cols, INFINITY, nullptr, didx, 1, dx16, dov, nullptr));
+    CHECK(!m5_layernorm(dx, dx, dx, -1.0f, 1, cols, false, dy, nullptr, nullptr));
+    CHECK(!m5_layernorm(dx, dx, dx, NAN, 1, cols, false, dy, nullptr, nullptr));
+    CHECK(!m5_wide_read_norm(dx, dx, dx, -1.0f, 1, 1, cols, dy, nullptr, nullptr));
+    CHECK(!m5_gdp_o_gate_norm(dx, dx, dx, -1.0f, 1, 1, cols, dy, nullptr, nullptr));
+    d_free(dx); d_free(dy); d_free(dd); d_free(dq); d_free(didx); d_free(dov); d_free(dx16);
+  }
+  printf("PASS m5_ops hardening (route NaN distinctness, clamped_relu2 NaN/overflow/q8, clamp_scale/eps guards)\n");
+}
+
 int main() {
   int count = 0;
   if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return 77;
@@ -956,6 +1018,7 @@ int main() {
   test_o_gate_norm_vdim();
   test_fused_crelu2_mm();
   test_copy_rows();
+  test_hardening_guards();
   printf("ALL m5_ops & m5_gdp GPU TESTS PASSED\n");
   return 0;
 }

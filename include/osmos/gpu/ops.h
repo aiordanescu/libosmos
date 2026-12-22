@@ -258,8 +258,6 @@ bool ops_draft_cat(float *cat, const float *xc, uint32_t xc_stride, uint32_t d, 
 uint64_t ops_argmax_scratch(uint32_t rows);
 uint64_t ops_argmax_margin_scratch(uint32_t rows);
 bool ops_argmax(const float *x, uint32_t n, uint32_t rows, uint32_t stride, int32_t *out, void *scratch, void *stream);
-bool ops_argmax_add(const float *x, uint32_t x_stride, const float *a, uint32_t a_stride, uint32_t n, uint32_t rows,
-                    int32_t *out, void *scratch, void *stream);
 bool ops_argmax_add_margin(const float *x, uint32_t x_stride, const float *a, uint32_t a_stride, uint32_t n,
                            uint32_t rows, int32_t *out, float *margin, void *scratch, void *stream);
 float ops_draw_uniform(uint64_t seed, uint64_t position);

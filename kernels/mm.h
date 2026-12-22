@@ -898,8 +898,7 @@ __global__ __launch_bounds__(256) void gemm_swiglu_kernel(const uint8_t* __restr
         if (t < n) {
           const float gv = slabs < (uint32_t) W ? run_g[i][j][e] + 0.0f : run_g[i][j][e];
           const float uv = slabs < (uint32_t) W ? run_u[i][j][e] + 0.0f : run_u[i][j][e];
-          const float g1 = fminf(gv, lim), u1 = fminf(fmaxf(uv, -lim), lim);
-          val = silu(g1) * u1;
+          val = swiglu_clamped(gv, uv, lim);
           over |= !(fabsf(val) <= kF16Max);
           osmos_keep(val);
         }

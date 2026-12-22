@@ -93,7 +93,8 @@ constexpr bool bf16_nine(uint32_t cols) { return cols >= kShortCols && cols % (1
 // tile its rows again for every 128 tokens: 2,048-token step's matrices 393 -> 269 ms (DESIGN.md, "0.17.1"). by its
 // columns alone (Mini's BF16 has none of them: its shapes, its bits as they were)
 struct Bf16Four { using S = mm::Shape<128, 4, 8>; };
-constexpr bool bf16_four(uint32_t cols) { return cols == 2048 || cols == 7680; }
+constexpr uint32_t kBf16FourColsA = 2048u, kBf16FourColsB = 7680u;  // osmos1.7b v-r15 BF16 matmul column sizes
+constexpr bool bf16_four(uint32_t cols) { return cols == kBf16FourColsA || cols == kBf16FourColsB; }
 // Qwen4-FP8's narrow BF16 matrices (hc_up: 256 cols, sh_down: 512 cols): multi-wave 64-slab shapes (leaving Mini's
 // 64-col Short<kBF16> and osmos1.7b's Bf16Four untouched)
 struct Bf16256 { using S = mm::Shape<64, 4, 4>; };

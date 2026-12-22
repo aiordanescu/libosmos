@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "fd_io.h"
 #include "osmos/model/qtype.h"
 #include "osmos/cpu/par.h"
 
@@ -15,16 +16,7 @@ bool tensor_read_fd(int fd, const GgufTensor *t, void *out)
 {
   if (fd < 0 || !t || (t->bytes && !out))
     return false;
-  for (uint64_t at = 0; at < t->bytes;)
-  {
-    const ssize_t n = pread(fd, (uint8_t *)out + at, t->bytes - at, (off_t)(t->offset + at));
-    if (n < 0 && errno == EINTR)
-      continue;
-    if (n <= 0)
-      return false;
-    at += (uint64_t)n;
-  }
-  return true;
+  return fd_pread_full(fd, out, t->bytes, t->offset);
 }
 
 bool tensor_read(const Gguf *g, const GgufTensor *t, void *out)

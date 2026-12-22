@@ -51,21 +51,12 @@ bool recur_r5a_targets(const Json *x, const char *file, const char *key, char *e
   return true;
 }
 
-/* non-negative decimal integer up to max (digits only, followed by sep): no whitespace or sign accepted */
+/* non-negative decimal integer up to max (no sign or leading zero, followed by sep) */
 static bool uint_prefix(const char *s, char sep, int max, int *out, const char **after)
 {
-  if (*s < '0' || *s > '9')
+  if (!recur_index(&s, max, out) || *s != sep)
     return false;
-  int v = 0;
-  while (*s >= '0' && *s <= '9')
-  {
-    v = v * 10 + (*s++ - '0');
-    if (v > max)
-      return false;
-  }
-  if (*s != sep)
-    return false;
-  *out = v, *after = s + 1;
+  *after = s + 1;
   return true;
 }
 

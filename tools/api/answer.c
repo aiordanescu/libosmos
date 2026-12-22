@@ -82,13 +82,31 @@ void answer_free(Answer *s)
   s->tok_lens = NULL, s->tok_n = s->tok_cap = 0;
 }
 
-static bool build_chunk(Answer *s, const char *delta, const char *finish, const char *extra)
+static bool prepare_chunk(Answer *s)
 {
   if (!ensure_chunk_head(s))
     return s->gone = s->oom = true, false;
   s->scratch.n = 0;
   s->scratch.oom = false;
   json_put(&s->scratch, s->chunk_head.p, s->chunk_head.n);
+  return true;
+}
+
+static bool emit_scratch(Answer *s)
+{
+  if (s->scratch.oom)
+    return s->gone = s->oom = true, false;
+  if (http_stream_raw(s->fd, s->scratch.p, s->scratch.n))
+    s->wrote_any = true;
+  else
+    s->gone = true;
+  return !s->gone;
+}
+
+static bool build_chunk(Answer *s, const char *delta, const char *finish, const char *extra)
+{
+  if (!prepare_chunk(s))
+    return false;
   json_puts(&s->scratch, delta);
   json_puts(&s->scratch, ", \"finish_reason\": ");
   if (finish)
@@ -118,13 +136,7 @@ bool answer_chunk(Answer *s, const char *delta, const char *finish, const char *
 {
   if (s->gone || !s->stream)
     return !s->gone;
-  if (!build_chunk(s, delta, finish, extra))
-    return false;
-  if (http_stream_raw(s->fd, s->scratch.p, s->scratch.n))
-    s->wrote_any = true;
-  else
-    s->gone = true;
-  return !s->gone;
+  return build_chunk(s, delta, finish, extra) && emit_scratch(s);
 }
 
 static void delta(Answer *s, const char *p, size_t n)
@@ -132,25 +144,12 @@ static void delta(Answer *s, const char *p, size_t n)
   if (!n)
     return;
   s->begun = true;
-  if (s->gone || !s->stream)
+  if (s->gone || !s->stream || !prepare_chunk(s))
     return;
-  if (!ensure_chunk_head(s))
-  {
-    s->gone = s->oom = true;
-    return;
-  }
-  s->scratch.n = 0;
-  s->scratch.oom = false;
-  json_put(&s->scratch, s->chunk_head.p, s->chunk_head.n);
   json_puts(&s->scratch, s->phase == PHASE_REASONING ? "{\"reasoning_content\": " : "{\"content\": ");
   json_dump_string(&s->scratch, p, n);
   json_puts(&s->scratch, "}, \"finish_reason\": null}]}\n\n");
-  if (s->scratch.oom)
-    s->gone = s->oom = true;
-  else if (http_stream_raw(s->fd, s->scratch.p, s->scratch.n))
-    s->wrote_any = true;
-  else
-    s->gone = true;
+  (void)emit_scratch(s);
 }
 
 static void ensure_marks(Answer *s)

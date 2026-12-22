@@ -399,7 +399,7 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
     f->kv_full = false; /* (this step's refusal alone: a check failing first leaves no earlier one's) */
   if (!f || !seqs || !lens || !tokens || !runs || runs > Q4X_MAX_RUNS)
     return osmos_fail(err, "no forward, sequences or tokens, or runs not 1 .. Q4X_MAX_RUNS");
-  if (!overflow_settle(&f->ovf, err)) /* (a reset the last step owes: refused with its cause while it fails) */
+  if (!q4x_overflow_settle_all(f, err)) /* (a reset the last step owes: refused with its cause while it fails) */
     return false;
   for (uint32_t i = 0; i < runs; i++)
     if (seqs[i] && seqs[i]->broken)
@@ -449,7 +449,7 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
     if (n_spans)
     {
       memcpy(f->vtok, tokens, n * sizeof *tokens), fed = f->vtok;
-      const int32_t image = g->ple_image ? g->ple_image : g->ple_eos;
+      const int32_t image = g->ple_image;
       uint32_t row = 0;
       for (uint32_t k = 0; k < n_spans; k++, f->n_vspan++)
       {
@@ -541,15 +541,15 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   }
   if (ok)
     stage = "the logits";
-  const bool x16_head = ns == 1 && sp_k[0] <= MM_MAX_TOKENS && (narrow_mix || (sp_t[0] == 0 && sp_k[0] == n));
+  const bool x16_head =
+      !f->probe && ns == 1 && sp_k[0] <= MM_MAX_TOKENS && (narrow_mix || (sp_t[0] == 0 && sp_k[0] == n));
   const bool done = ok && head(f, sp_t, sp_k, ns, kept, row0, x16_head) &&
                     gpu_stream_wait(f->wait_ev, NULL, n <= Q4X_SIDE_STEP);
   if (done)
     f->st_busy = false;
   if (!done)
   {
-    if (hipDeviceSynchronize() == hipSuccess) /* drain any side-stream work before releasing membrane holds */
-      f->st_busy = false;
+    (void)q4x_drain_streams(f); /* drain all stages and side streams before releasing membrane holds */
     f->inj_side = false;
     f->moe_side = false;
     f->st = NULL;
@@ -561,12 +561,9 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
     for (uint32_t i = 0; i < runs; i++)
     {
       kv_pool_trim(f->kv_pool, &r[i].s->kv, (uint64_t)r[i].s->pos);
-      for (uint32_t d = 1; d < f->n_stages; d++)
-        if (r[i].s->stage_seq[d] && r[i].s->stage_seq[d]->kv_synced > r[i].s->kv.n_pages)
-          r[i].s->stage_seq[d]->kv_synced = r[i].s->kv.n_pages;
+      q4x_clamp_kv_synced(r[i].s);
     }
-    char rerr[OSMOS_ERR] = "";
-    overflow_reset(&f->ovf, rerr);
+    q4x_overflow_reset_all(f);
     return (err && err[0]) ? false : osmos_fail(err, "a GPU call failed (%s)", stage);
   }
   if (!q4x_overflow_ok(f, err))
@@ -574,9 +571,7 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
     for (uint32_t i = 0; i < runs; i++)
     {
       kv_pool_trim(f->kv_pool, &r[i].s->kv, (uint64_t)r[i].s->pos);
-      for (uint32_t d = 1; d < f->n_stages; d++)
-        if (r[i].s->stage_seq[d] && r[i].s->stage_seq[d]->kv_synced > r[i].s->kv.n_pages)
-          r[i].s->stage_seq[d]->kv_synced = r[i].s->kv.n_pages;
+      q4x_clamp_kv_synced(r[i].s);
     }
     return false;
   }

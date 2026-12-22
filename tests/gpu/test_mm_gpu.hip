@@ -999,6 +999,107 @@ static void q5kr_case() {
   std::printf("  Q5_KR gemm + mm_tokens_swiglu_x16 (256/768/1280/2048 cols): bit-exact vs Q5_K at 1..257 tokens\n");
 }
 
+static void swiglu_nan_case() {
+  // P1.2: NaN inputs with finite lim <= 65504 must propagate NaN and set overflow across vectorized & fused SwiGLU
+  constexpr uint32_t N = 64u, cols = 256u, rows = 128u;
+  constexpr float lim = 7.0f;
+  std::vector<float> hg(N * cols, 1.0f), hu(N * cols, 1.0f);
+  hg[3] = NAN;
+  hu[cols + 7] = NAN;
+  float *dg = nullptr, *du = nullptr, *dh = nullptr;
+  int32_t *didx = nullptr, *dov = nullptr;
+  void* dx16 = nullptr;
+  CHECK(hipMalloc(&dg, hg.size() * 4) == hipSuccess && hipMalloc(&du, hu.size() * 4) == hipSuccess);
+  CHECK(hipMalloc(&dh, hg.size() * 4) == hipSuccess && hipMalloc(&didx, N * 4) == hipSuccess);
+  CHECK(hipMalloc(&dov, 4) == hipSuccess && hipMalloc(&dx16, (size_t) N * cols * 2) == hipSuccess);
+  CHECK(hipMemcpy(dg, hg.data(), hg.size() * 4, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(du, hu.data(), hu.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  std::vector<int32_t> hidx(N);
+  for (uint32_t i = 0; i < N; i++) hidx[i] = (int32_t) i;
+  CHECK(hipMemcpy(didx, hidx.data(), N * 4, hipMemcpyHostToDevice) == hipSuccess);
+
+  // 1. ops_swiglu (vectorized swiglu4_kernel)
+  CHECK(ops_swiglu(dg, du, cols, lim, nullptr, N, dh, nullptr));
+  auto hh = host_of(dh, N * cols);
+  CHECK(std::isnan(hh[3]) && std::isnan(hh[cols + 7]));
+
+  // 2. ops_swiglu_x16_rows (swiglu_x16_rows_kernel)
+  CHECK(hipMemset(dov, 0, 4) == hipSuccess);
+  CHECK(ops_swiglu_x16_rows(dg, du, cols, lim, nullptr, didx, N, dx16, dov, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  int32_t ov = 0;
+  CHECK(hipMemcpy(&ov, dov, 4, hipMemcpyDeviceToHost) == hipSuccess && ov != 0);
+
+  // 3. mm_tokens_swiglu_x16 (gemm_swiglu_kernel) & mm_group_swiglu (group_swiglu_kernel + group_gemm_swiglu_kernel)
+  const uint32_t max_nt = 80u, max_nt16 = (max_nt + MM_TILE - 1u) / MM_TILE * MM_TILE;
+  std::vector<uint16_t> wbf((size_t) rows * cols, 0x3C00u);  // BF16 ~2^-7 -> small finite dot
+  std::vector<uint16_t> wbf_nan = wbf;
+  wbf_nan[0] = 0x7FC0u;  // BF16 quiet NaN
+  std::vector<float> hx((size_t) max_nt * cols, 1.0f);
+  uint16_t *dw_ok = nullptr, *dw_nan = nullptr;
+  float* dx = nullptr;
+  void *x16_in = nullptr, *xe16 = nullptr;
+  CHECK(hipMalloc(&dw_ok, wbf.size() * 2) == hipSuccess && hipMalloc(&dw_nan, wbf_nan.size() * 2) == hipSuccess);
+  CHECK(hipMalloc(&dx, hx.size() * 4) == hipSuccess && hipMalloc(&x16_in, (size_t) max_nt16 * cols * 2) == hipSuccess);
+  CHECK(hipMalloc(&xe16, (size_t) max_nt16 * rows * 2) == hipSuccess);
+  CHECK(hipMemcpy(dw_ok, wbf.data(), wbf.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dw_nan, wbf_nan.data(), wbf_nan.size() * 2, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemset(dov, 0, 4) == hipSuccess && mm_x16_whole(dx, cols, max_nt, cols, x16_in, dov, nullptr));
+  // mm_tokens_swiglu_x16 (BF16, nt=80 -> gemm_swiglu_kernel)
+  CHECK(hipMemset(dov, 0, 4) == hipSuccess);
+  CHECK(mm_tokens_swiglu_x16(30u, dw_nan, dw_ok, rows, cols, x16_in, max_nt, lim, xe16, dov, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess && hipMemcpy(&ov, dov, 4, hipMemcpyDeviceToHost) == hipSuccess && ov != 0);
+
+  // mm_group_swiglu (Q8_0, nt=4 -> group_swiglu_kernel, nt=80 -> group_gemm_swiglu_kernel)
+  const uint64_t bpr = (uint64_t) (cols / 32u) * 34u, mat_b = (uint64_t) rows * bpr;
+  std::vector<uint8_t> wq8(mat_b, 0u);
+  for (uint64_t r = 0; r < rows; r++)
+    for (uint64_t b = 0; b < cols / 32u; b++) {
+      uint16_t sc = 0x2000u;  // small positive f16
+      std::memcpy(&wq8[r * bpr + b * 34u], &sc, 2);
+      wq8[r * bpr + b * 34u + 2] = 1u;
+    }
+  std::vector<uint8_t> wq8_nan = wq8;
+  uint16_t hnan = 0x7E00u;  // f16 quiet NaN scale
+  std::memcpy(&wq8_nan[0], &hnan, 2);
+  uint8_t *dq_ok = nullptr, *dq_nan = nullptr;
+  const void **dwg = nullptr, **dwu = nullptr;
+  int32_t *dcnt = nullptr, *dgidx = nullptr;
+  uint32_t *dxo = nullptr, *dyo = nullptr;
+  CHECK(hipMalloc(&dq_ok, mat_b) == hipSuccess && hipMalloc(&dq_nan, mat_b) == hipSuccess);
+  CHECK(hipMemcpy(dq_ok, wq8.data(), mat_b, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dq_nan, wq8_nan.data(), mat_b, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&dwg, sizeof(void*)) == hipSuccess && hipMalloc(&dwu, sizeof(void*)) == hipSuccess);
+  const void *pg = dq_nan, *pu = dq_ok;
+  CHECK(hipMemcpy(dwg, &pg, sizeof(void*), hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dwu, &pu, sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMalloc(&dcnt, 4) == hipSuccess && hipMalloc(&dxo, 4) == hipSuccess && hipMalloc(&dyo, 4) == hipSuccess &&
+        hipMalloc(&dgidx, max_nt16 * 4) == hipSuccess);
+  std::vector<int32_t> hgi(max_nt16, 0);
+  const uint32_t zero = 0u;
+  CHECK(hipMemcpy(dxo, &zero, 4, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dyo, &zero, 4, hipMemcpyHostToDevice) == hipSuccess &&
+        hipMemcpy(dgidx, hgi.data(), max_nt16 * 4, hipMemcpyHostToDevice) == hipSuccess);
+  for (uint32_t nt : {4u, 80u}) {
+    const int32_t hc = (int32_t) nt;
+    CHECK(hipMemcpy(dcnt, &hc, 4, hipMemcpyHostToDevice) == hipSuccess && hipMemset(dov, 0, 4) == hipSuccess);
+    CHECK(mm_group_swiglu(8u, dwg, dwu, dcnt, 1u, nt, rows, cols, x16_in, dxo, dgidx, nullptr, dyo, lim, xe16, dov,
+                          nullptr));
+    CHECK(hipDeviceSynchronize() == hipSuccess && hipMemcpy(&ov, dov, 4, hipMemcpyDeviceToHost) == hipSuccess &&
+          ov != 0);
+  }
+  // P1.8: negative / NaN eps refused in ops_rms
+  CHECK(!ops_rms(dg, cols, cols, nullptr, -1.0f, 1, dh, cols, nullptr));
+  CHECK(!ops_rms(dg, cols, cols, nullptr, NAN, 1, dh, cols, nullptr));
+
+  for (void* p : {(void*) dg, (void*) du, (void*) dh, (void*) didx, (void*) dov, dx16, (void*) dw_ok, (void*) dw_nan,
+                  (void*) dx, x16_in, xe16, (void*) dq_ok, (void*) dq_nan, (void*) dwg, (void*) dwu, (void*) dcnt,
+                  (void*) dxo, (void*) dyo, (void*) dgidx})
+    CHECK(hipFree(p) == hipSuccess);
+  std::printf("  swiglu NaN propagation (ops_swiglu, x16_rows, mm_tokens_swiglu_x16, mm_group_swiglu) & ops_rms eps guards: ok\n");
+}
+
 int main() {
   std::printf("[test_mm_gpu] start\n");
   char path[512];
@@ -1278,6 +1379,7 @@ int main() {
   bf16_case();
   batch_case();
   group_swiglu_case();
+  swiglu_nan_case();
   q5kr_case();
   char err[OSMOS_ERR] = "";
   if (which != TestModel::kNone) {

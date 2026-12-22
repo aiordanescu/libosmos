@@ -38,9 +38,10 @@ typedef struct GpuBufs
 /* each wanted buffer allocated on the device through l (osmos/mem/ledger.h; NULL counts nothing) and recorded; false
    at the first refused (those before it recorded: gpu_bufs_free frees them) */
 bool gpu_bufs_alloc(GpuBufs *b, OsmosLedger *l, const GpuWant *want, size_t n);
-/* one device buffer, or one of pinned host memory, recorded alike */
+/* one device buffer, or one of pinned host memory (portable: hipHostMallocPortable for multi-GPU), recorded alike */
 bool gpu_bufs_one(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes);
 bool gpu_bufs_host(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes);
+bool gpu_bufs_host_portable(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes);
 /* pinned host memory mapped and coherent (the GPU reads what the CPU wrote, uncached: hipHostMallocMapped |
    hipHostMallocCoherent), recorded alike */
 bool gpu_bufs_mapped(GpuBufs *b, OsmosLedger *l, void *p, uint64_t bytes);

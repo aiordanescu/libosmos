@@ -16,8 +16,10 @@
 extern "C" {
 #endif
 
-#define ATTN_UNIT 256 /* a unit's keys (Inkling's, every family's) */
-#define ATTN_TILE 16  /* a tile's keys (WMMA's) */
+#define ATTN_UNIT 256       /* a unit's keys (Inkling's, every family's default) */
+#define ATTN_UNIT_HEADS 128u /* split-unit keys for GQA head-block families (Q4x, LFM3, MC5, MG) */
+#define ATTN_UNIT_MLA 32u    /* split-unit keys for MLA latent attention (Hy4) */
+#define ATTN_TILE 16         /* a tile's keys (WMMA's) */
 #define ATTN_HEAD 128 /* Inkling's head (its records' rows); C1: 256 too (Qwen's) */
 #define ATTN_HEAD_MAX 256
 #define ATTN_GROUP_MAX 8 /* query heads a KV head at most (a prompt block's waves) */

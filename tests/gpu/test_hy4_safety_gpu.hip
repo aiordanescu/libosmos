@@ -18,6 +18,7 @@ extern "C" {
 #include "osmos/gpu/route.h"
 #include "osmos/hy4/forward.h"
 #include "osmos/run/draft.h"
+#include "../../src/hy4/hy4_impl.h"
 }
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
@@ -1066,9 +1067,69 @@ static void test_commit5_hardening() {
   printf("  commit 5 hardening (draft_accept, dfly_pick NaN/Inf, hc LDS=9984, mla_kv NaN/Inf) ok\n");
 }
 
+// 13. P0-3: f->moe_dev must NOT alias moe_dec (xq/xqd/hq/hqd/gidx/cnt/xrow/wptr) in streamed Q8 decode
+static void test_hy4_moe_dev_disjoint() {
+  Hy4Weights w = {};
+  Hy4Geometry *g = &w.geo;
+  g->n_layers = 1;
+  g->n_embd = 64;
+  g->n_vocab = 64;
+  g->hc = 4;
+  g->q_lora = 32;
+  g->kv_lora = 512;
+  g->nope_dim = 128;
+  g->rope_dim = 64;
+  g->v_dim = 128;
+  g->n_heads[0] = 4;
+  g->sliding[0] = true;
+  g->window = 64;
+  g->ix_heads = 2;
+  g->ix_dim = 32;
+  g->ix_pool = 4;
+  g->ix_topk = 8;
+  g->n_dense = 0;
+  g->n_experts = 1;
+  g->n_used = 1;
+  g->n_shexp = 1;
+  g->ff_exp = 32;
+  g->latent = 32;
+  g->n_engram = 0;
+  g->engram_ngram = 2;
+  g->native_ctx = 64;
+
+  Hy4Forward f = {};
+  f.w = &w;
+  f.max_ctx = 64;
+  f.max_tokens = 1;
+  f.x16_tokens = 1;
+  f.logit_rows = 1;
+  f.ring = 64 + 1;
+  f.kring = 1;
+  f.kv8 = true;
+  f.whole = false;
+  char err[OSMOS_ERR] = "";
+  if (!hy4_bufs_make(&f, 64, err)) {
+    fprintf(stderr, "  hy4_bufs_make failed: %s\n", err);
+    CHECK(false);
+  }
+  const uintptr_t md0 = (uintptr_t)f.moe_dev;
+  const uintptr_t md1 = md0 + f.moe_dev_cap;
+  const uintptr_t hqd0 = (uintptr_t)f.hqd;
+  const uintptr_t hqd1 = hqd0 + (1u + MV_MAX_TOKENS) * (32u / 32u) * 4u;
+  const uintptr_t xq0 = (uintptr_t)f.xq;
+  const uintptr_t wptr1 = (uintptr_t)f.wptr + 3u * 1u * sizeof(void *);
+  CHECK(md1 <= xq0 || md0 >= wptr1);
+  CHECK(md1 <= hqd0 || md0 >= hqd1);
+  if (f.mla[0]) attn_core_destroy(f.mla[0]);
+  kv_pool_destroy(f.kv_pool);
+  gpu_bufs_free(&f.bufs);
+  printf("  hy4 moe_dev disjoint from moe_dec (xq..wptr) ok\n");
+}
+
 int main() {
   printf("test_hy4_safety_gpu:\n");
   test_forward_null_guards();
+  test_hy4_moe_dev_disjoint();
   test_ix_select_runs_score_bounds();
   test_mla_kv_safety();
   test_engram_update_nan();

@@ -4,7 +4,7 @@
 #include "ink2_impl.h"
 #include "osmos/err.h"
 #include "osmos/gpu/ink2_ops.h"
-#include "osmos/gpu/state_parts.h"
+#include "osmos/gpu/state_seq.h"
 #include "osmos/model/fnv.h"
 #include "osmos/run/gpu.h"
 
@@ -46,137 +46,147 @@ typedef struct Head
   int32_t pos;
 } Head;
 
-#define MAX_PARTS (INK2_MAX_LAYERS * (INK2_CONVS + 2))
+static bool ink2_s_broken(const void *seq) { return ((const Ink2Seq *)seq)->failed; }
+static void ink2_s_mark_broken(void *seq) { ((Ink2Seq *)seq)->failed = true; }
+static void ink2_s_reset(void *seq) { (void)ink2_seq_reset((Ink2Seq *)seq, NULL); }
+static KvSeqPages *ink2_s_kv(void *seq) { return &((Ink2Seq *)seq)->kv; }
 
-static int parts(const Ink2Seq *s, int32_t pos, bool mark, bool load, StatePart *p)
+static bool ink2_s_drain(const void *seq)
 {
+  Ink2Forward *f = ((const Ink2Seq *)seq)->f;
+  if (!f->st_busy)
+    return true;
+  if (!gpu_stream_drain((void *)f->st))
+    return false;
+  f->st_busy = false;
+  return true;
+}
+
+static void ink2_s_post_save(const void *seq, bool is_mark)
+{
+  (void)is_mark;
+  ((Ink2Forward *)((const Ink2Seq *)seq)->f)->st_busy = false;
+}
+
+static int32_t ink2_s_pos(const void *head, bool is_mark)
+{
+  (void)is_mark;
+  return ((const Head *)head)->pos;
+}
+
+static void ink2_s_fill(const void *seq, void *head, bool is_mark)
+{
+  const Ink2Seq *s = seq;
+  *(Head *)head = (Head){is_mark ? MARK_MAGIC : STATE_MAGIC, ink2_identity(s->f), STATE_VERSION, s->pos};
+}
+
+static const char *ink2_s_check(const void *seq, const void *head, bool is_mark)
+{
+  const Ink2Seq *s = seq;
+  const Head *h = head;
+  const char *bad = state_head_check(h->magic, is_mark ? MARK_MAGIC : STATE_MAGIC, h->version, STATE_VERSION,
+                                     h->identity, ink2_identity(s->f));
+  return bad ? bad : state_pos_check(h->pos, is_mark ? (uint32_t)s->pos : s->f->max_ctx);
+}
+
+static int ink2_s_parts(const void *seq, const void *head, bool is_mark, bool for_load, StatePart *p, int cap)
+{
+  const Ink2Seq *s = seq;
+  const Head *h = head;
   const Ink2Forward *f = s->f;
   const Ink2Geometry *g = &f->w->geo;
   int n = 0;
-  const uint32_t cn = ink2_conv_need(f), wn = ink2_win_need(f, pos);
+  const uint32_t cn = ink2_conv_need(f), wn = ink2_win_need(f, h->pos);
   for (int l = 0; l < g->n_slots; l++)
   {
+    if (n + INK2_CONVS + 2 > cap)
+      return -1;
     for (int c = 0; c < INK2_CONVS; c++)
     {
       const Ink2Tail *t = &s->conv[l][c];
-      p[n++] = state_part(load ? t->d : (void *)ink2_tail_last(t, cn), (uint64_t)cn * t->row * t->esize);
+      p[n++] = state_part(for_load ? t->d : (void *)ink2_tail_last(t, cn), (uint64_t)cn * t->row * t->esize);
     }
     const Ink2Tail *k = &s->kw[l], *v = &s->vw[l];
     if (ink2_slot_sliding(g, l))
     {
-      p[n++] = state_part(load ? k->d : (void *)ink2_tail_last(k, wn), (uint64_t)wn * k->row * k->esize);
-      p[n++] = state_part(load ? v->d : (void *)ink2_tail_last(v, wn), (uint64_t)wn * v->row * v->esize);
+      p[n++] = state_part(for_load ? k->d : (void *)ink2_tail_last(k, wn), (uint64_t)wn * k->row * k->esize);
+      p[n++] = state_part(for_load ? v->d : (void *)ink2_tail_last(v, wn), (uint64_t)wn * v->row * v->esize);
     }
-    else if (!mark)
+    else if (!is_mark)
     {
       const uint64_t kr = (uint64_t)g->n_kv_heads * INK2_KV8_RECORD;
       const uint64_t vr = (uint64_t)g->n_kv_heads * (f->v8 ? INK2_KV8_RECORD : INK2_KV5_RECORD);
-      p[n++] = state_part_paged(f->k_pool[l], (uint64_t)pos * kr, s->kv.h_pages, KV_PAGE_TOKENS * kr);
-      p[n++] = state_part_paged(f->v_pool[l], (uint64_t)pos * vr, s->kv.h_pages, KV_PAGE_TOKENS * vr);
+      p[n++] = state_part_paged(f->k_pool[l], (uint64_t)h->pos * kr, s->kv.h_pages, KV_PAGE_TOKENS * kr);
+      p[n++] = state_part_paged(f->v_pool[l], (uint64_t)h->pos * vr, s->kv.h_pages, KV_PAGE_TOKENS * vr);
     }
   }
   return n;
 }
 
-static uint64_t bytes_at(const Ink2Seq *s, int32_t pos, bool mark)
+static void ink2_s_commit(void *seq, const void *head, bool is_mark)
 {
-  StatePart p[MAX_PARTS];
-  return state_parts_bytes(sizeof(Head), p, parts(s, pos, mark, true, p));
+  (void)is_mark;
+  Ink2Seq *s = seq;
+  const Head *h = head;
+  s->f->st_busy = false;
+  ink2_seq_settle(s, h->pos);
 }
 
-uint64_t ink2_seq_state_bytes(const Ink2Seq *s) { return s ? bytes_at(s, s->pos, false) : 0; }
-uint64_t ink2_seq_mark_bytes(const Ink2Seq *s) { return s ? bytes_at(s, s->pos, true) : 0; }
+static StateSeqOps ink2_s_ops(const Ink2Seq *s)
+{
+  Ink2Forward *f = s ? s->f : NULL;
+  return (StateSeqOps){.state_head_bytes = sizeof(Head),
+                       .mark_head_bytes = sizeof(Head),
+                       .stream = f ? (void *)f->st : NULL,
+                       .ledger = f ? f->ledger : NULL,
+                       .kv_pool = f ? f->kv_pool : NULL,
+                       .kv_full = f ? &f->kv_full : NULL,
+                       .is_broken = ink2_s_broken,
+                       .mark_broken = ink2_s_mark_broken,
+                       .drain = ink2_s_drain,
+                       .reset = ink2_s_reset,
+                       .on_partial_mark = ink2_s_mark_broken,
+                       .post_save = ink2_s_post_save,
+                       .fill_head = ink2_s_fill,
+                       .check_head = ink2_s_check,
+                       .head_pos = ink2_s_pos,
+                       .parts = ink2_s_parts,
+                       .seq_kv = ink2_s_kv,
+                       .commit = ink2_s_commit};
+}
+
+uint64_t ink2_seq_state_bytes(const Ink2Seq *s)
+{
+  const StateSeqOps ops = ink2_s_ops(s);
+  return state_seq_bytes(&ops, s, false);
+}
+
+uint64_t ink2_seq_mark_bytes(const Ink2Seq *s)
+{
+  const StateSeqOps ops = ink2_s_ops(s);
+  return state_seq_bytes(&ops, s, true);
+}
 
 bool ink2_seq_save_to(const Ink2Seq *s, StateSink sink, void *ctx, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || s->failed || !sink)
-    return osmos_fail(err, "no sequence, no sink, or a failed sequence");
-  const Head h = {STATE_MAGIC, ink2_identity(s->f), STATE_VERSION, s->pos};
-  StatePart p[MAX_PARTS];
-  const char *why = state_parts_save(&h, sizeof h, p, parts(s, s->pos, false, false, p), sink, ctx, (void *)s->f->st,
-                                     s->f->ledger);
-  if (!why)
-    ((Ink2Forward *)s->f)->st_busy = false;
-  return why ? osmos_fail(err, "%s (the save)", why) : true;
+  const StateSeqOps ops = ink2_s_ops(s);
+  return state_seq_save(&ops, s, sink, ctx, err);
 }
 
 bool ink2_seq_load_from(Ink2Seq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s)
-    return osmos_fail(err, "no sequence");
-  s->f->kv_full = false;
-  if (!src)
-    return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "no source");
-  Head h;
-  if (bytes < sizeof h || !src(ctx, &h, sizeof h))
-    return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "a state too short, or its source failed");
-  const char *bad = state_head_check(h.magic, STATE_MAGIC, h.version, STATE_VERSION, h.identity, ink2_identity(s->f));
-  if ((bad = bad ? bad : state_pos_check(h.pos, s->f->max_ctx)))
-    return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "%s", bad);
-  if (bytes != bytes_at(s, h.pos, false))
-    return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "a state not its position's size");
-  if (s->f->st_busy)
-  {
-    if (!gpu_stream_drain((void *)s->f->st))
-      return (void)ink2_seq_reset(s, NULL), osmos_fail(err, "a GPU call failed (the load)");
-    s->f->st_busy = false;
-  }
-  kv_pool_trim(s->f->kv_pool, &s->kv, (uint32_t)h.pos);
-  if (!kv_pool_reserve_one_gpu(s->f->kv_pool, &s->kv, (uint64_t)h.pos, s->f->st, &s->f->kv_full, err))
-    return (void)ink2_seq_reset(s, NULL), false;
-  s->f->st_busy = true;
-  StatePart p[MAX_PARTS];
-  const char *why = state_parts_load(&h, sizeof h, p, parts(s, h.pos, false, true, p), src, ctx, (void *)s->f->st,
-                                     s->f->ledger);
-  if (!why)
-  {
-    s->f->st_busy = false;
-    ink2_seq_settle(s, h.pos);
-    return true;
-  }
-  (void)ink2_seq_reset(s, NULL);
-  return osmos_fail(err, "%s (the load)", why);
+  const StateSeqOps ops = ink2_s_ops(s);
+  return state_seq_load(&ops, s, bytes, src, ctx, err);
 }
 
 bool ink2_seq_mark_save(const Ink2Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || s->failed || !out || bytes != ink2_seq_mark_bytes(s))
-    return osmos_fail(err, "no sequence, no output, a failed one, or not its mark's size");
-  const Head h = {MARK_MAGIC, ink2_identity(s->f), STATE_VERSION, s->pos};
-  StatePart p[MAX_PARTS];
-  const char *why =
-      state_parts_mark_save(&h, sizeof h, p, parts(s, s->pos, true, false, p), out, bytes, (void *)s->f->st);
-  if (!why)
-    ((Ink2Forward *)s->f)->st_busy = false;
-  return why ? osmos_fail(err, "%s (the mark)", why) : true;
+  const StateSeqOps ops = ink2_s_ops(s);
+  return state_seq_mark_save(&ops, s, out, bytes, err);
 }
 
 bool ink2_seq_mark_load(Ink2Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
 {
-  osmos_clear(err);
-  if (!s || s->failed || !in)
-    return osmos_fail(err, "no sequence, no input, or a failed sequence");
-  Head h;
-  if (bytes < sizeof h + sizeof(uint64_t))
-    return osmos_fail(err, "a mark too short");
-  memcpy(&h, in, sizeof h);
-  const char *bad = state_head_check(h.magic, MARK_MAGIC, h.version, STATE_VERSION, h.identity, ink2_identity(s->f));
-  if ((bad = bad ? bad : state_pos_check(h.pos, (uint32_t)s->pos)))
-    return osmos_fail(err, "%s", bad);
-  StatePart p[MAX_PARTS];
-  const int n = parts(s, h.pos, true, true, p);
-  const char *why = state_parts_mark_load(&h, sizeof h, p, n, in, bytes, (void *)s->f->st);
-  if (why)
-  {
-    if (strstr(why, "copy") || strstr(why, "GPU"))
-      s->failed = true;
-    return osmos_fail(err, "%s (the mark's load)", why);
-  }
-  s->f->st_busy = false;
-  kv_pool_trim(s->f->kv_pool, &s->kv, (uint32_t)h.pos);
-  ink2_seq_settle(s, h.pos);
-  return true;
+  const StateSeqOps ops = ink2_s_ops(s);
+  return state_seq_mark_load(&ops, s, in, bytes, err);
 }

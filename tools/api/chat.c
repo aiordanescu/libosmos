@@ -15,15 +15,18 @@
 #include "osmos/err.h"
 #include "prompt.h"
 #include "reply.h"
+#include "server.h"
 
 typedef enum ImgErr
 {
   IMG_OK = 0,
   IMG_REFUSED,
   IMG_LOADING,
+  IMG_BUSY,
   IMG_OVER,
   IMG_SERVER_ERR,
   IMG_OOM,
+  IMG_GONE,
 } ImgErr;
 
 typedef enum LimitStatus
@@ -62,8 +65,8 @@ static LimitStatus check_prompt_limit(Engine *e, size_t n, uint64_t *lim_out, un
   return LIM_OK;
 }
 
-static int32_t *with_images(Api *a, int32_t *ids, size_t *n, unsigned *mark, ApiImages *im, Run **run, GenImg **at,
-                            ImgErr *err_kind, char err[OSMOS_ERR])
+static int32_t *with_images(Api *a, int client_fd, int32_t *ids, size_t *n, unsigned *mark, ApiImages *im, Run **run,
+                            GenImg **at, ImgErr *err_kind, char err[OSMOS_ERR])
 {
   *err_kind = IMG_OK;
   size_t pads = 0, rows = 0;
@@ -81,6 +84,8 @@ static int32_t *with_images(Api *a, int32_t *ids, size_t *n, unsigned *mark, Api
   }
   for (size_t k = 0; k < im->n; k++)
   {
+    if (k > 0 && api_fd_closed(client_fd))
+      return *err_kind = IMG_GONE, free(ids), NULL;
     size_t dup = k;
     for (size_t j = 0; j < k; j++)
       if (im->v[j].hash == im->v[k].hash && im->v[j].n == im->v[k].n &&
@@ -102,7 +107,9 @@ static int32_t *with_images(Api *a, int32_t *ids, size_t *n, unsigned *mark, Api
       unlink(path);
       if (!ok)
       {
-        *err_kind = srv_err ? IMG_SERVER_ERR : IMG_REFUSED;
+        *err_kind = srv_err ? IMG_SERVER_ERR
+                    : (strstr(err, "more images waiting") || strstr(err, "staged image limit")) ? IMG_BUSY
+                                                                                                 : IMG_REFUSED;
         return free(ids), NULL;
       }
     }
@@ -148,25 +155,26 @@ static int32_t *with_images(Api *a, int32_t *ids, size_t *n, unsigned *mark, Api
 }
 
 /* compute reasoning token count using lengths recorded during answer_take (zero tokenizer_piece re-decodes) */
-static size_t compute_reasoning_tokens(const Answer *s, const Request *rq)
+size_t reply_reasoning_tokens(const Answer *s, const Request *rq)
 {
   if (!s->tok_n || !s->text.p || !s->text.n)
     return 0;
   const char *shp = answer_shape_ptr(s);
   const size_t n = s->text.n;
+  const size_t lim = api_strip_eos(shp, n, s->d->eos);
   if (s->d->header && s->d->block_end)
   {
     size_t rtoks = 0, tok_i = 0, tok_off = 0, pos = 0;
     const size_t end_n = strlen(s->d->block_end);
-    while (pos < n && tok_i < s->tok_n)
+    while (pos < lim && tok_i < s->tok_n)
     {
       DialectField field;
-      const long h = s->d->header(shp + pos, n - pos, &field);
+      const long h = s->d->header(shp + pos, lim - pos, &field);
       if (h <= 0 || field == DIALECT_DONE)
         break;
       const size_t body_start = pos + (size_t)h;
-      const char *be = memmem(shp + body_start, n - body_start, s->d->block_end, end_n);
-      const size_t body_end = be ? (size_t)(be - shp) : n;
+      const char *be = memmem(shp + body_start, lim - body_start, s->d->block_end, end_n);
+      const size_t body_end = be ? (size_t)(be - shp) : lim;
       while (tok_i < s->tok_n && tok_off < body_end)
       {
         const size_t next = tok_off + s->tok_lens[tok_i];
@@ -174,17 +182,16 @@ static size_t compute_reasoning_tokens(const Answer *s, const Request *rq)
           rtoks++;
         tok_off = next, tok_i++;
       }
-      pos = be ? body_end + end_n : n;
+      pos = be ? body_end + end_n : lim;
     }
     return rtoks;
   }
   if (s->d->header)
   {
     DialectField field;
-    const long h = s->d->header(shp, n, &field);
+    const long h = s->d->header(shp, lim, &field);
     if (h <= 0 || field != DIALECT_REASONING)
       return 0;
-    const size_t lim = api_strip_eos(shp, n, s->d->eos);
     const size_t body_start = (size_t)h;
     const char *te = memmem(shp + body_start, lim > body_start ? lim - body_start : 0, s->d->think_end,
                             strlen(s->d->think_end));
@@ -201,7 +208,6 @@ static size_t compute_reasoning_tokens(const Answer *s, const Request *rq)
   }
   if (rq->mode != CHAT_THINKING)
     return 0;
-  const size_t lim = api_strip_eos(shp, n, s->d->eos);
   const char *te = memmem(shp, lim, s->d->think_end, strlen(s->d->think_end));
   const size_t r_end = te ? (size_t)(te - shp) : lim;
   size_t rtoks = 0, off = 0;
@@ -253,8 +259,19 @@ void api_chat(Api *a, Http *h)
   GenImg *spans = NULL;
   ImgErr img_err = IMG_OK;
   if (ids && im.n)
-    ids = with_images(a, ids, &n, &mark, &im, &pre, &spans, &img_err, err);
+    ids = with_images(a, h->fd, ids, &n, &mark, &im, &pre, &spans, &img_err, err);
+  else if (ids && a->vision.pad >= 0)
+  {
+    for (size_t i = 0; i < n; i++)
+      if (ids[i] == a->vision.pad)
+      {
+        free(ids), ids = NULL, img_err = IMG_REFUSED;
+        osmos_fail(err, "the prompt has an image placeholder without an image");
+        break;
+      }
+  }
   bool loading = img_err == IMG_LOADING, over = img_err == IMG_OVER;
+  const bool busy = img_err == IMG_BUSY, img_gone = img_err == IMG_GONE;
   bool server_err = img_err == IMG_SERVER_ERR || img_err == IMG_OOM || prompt_oom;
   const bool refused = img_err == IMG_REFUSED;
   if (ids)
@@ -290,18 +307,22 @@ void api_chat(Api *a, Http *h)
       server_err = true;
   }
   if (pre && !r)
-    engine_stop(&a->engine, pre), engine_release(&a->engine, pre);
+    (void)engine_stop(&a->engine, pre), engine_release(&a->engine, pre);
   free(ids), free(spans), api_images_free(&im);
   if (!r)
   {
-    if (refused)
+    if (img_gone)
+      ; /* client disconnected during image staging */
+    else if (refused)
       http_error_code(h, 400, err, "messages", "invalid_image");
     else if (over)
       http_error_code(h, 400, err, "messages", "context_length_exceeded");
     else if (server_err)
       http_error(h, 500, err);
+    else if (busy)
+      http_error_head(h, 503, err, NULL, NULL, API_RETRY_AFTER_BUSY_POOL);
     else
-      http_error_head(h, loading ? 503 : 400, err, NULL, NULL, loading ? "Retry-After: 10\r\n" : NULL);
+      http_error_head(h, loading ? 503 : 400, err, NULL, NULL, loading ? API_RETRY_AFTER_CHAT_LOAD : NULL);
     request_free(&rq);
     return;
   }
@@ -334,7 +355,7 @@ void api_chat(Api *a, Http *h)
   }
   Answer s = {.fd = h->fd,
               .http = h,
-              .keepalive_ms = a->keepalive_ms ? a->keepalive_ms : KEEPALIVE_MS,
+              .keepalive_ms = a->keepalive_ms ? a->keepalive_ms : REPLY_KEEPALIVE_MS,
               .stream = rq.stream,
               .model = a->model,
               .d = a->d,
@@ -355,9 +376,12 @@ void api_chat(Api *a, Http *h)
       answer_advance(&s);
   if (s.gone)
   {
-    engine_stop(&a->engine, r);
-    while (reply_more(a, r, &seen, &s))
-      ;
+    if (engine_stop(&a->engine, r))
+    {
+      const int64_t drain_dl = api_now_ms() + REPLY_STOP_DRAIN_MS;
+      while (reply_more(a, r, &seen, &s) && api_now_ms() < drain_dl)
+        ;
+    }
     if (s.oom)
     {
       engine_mark_error(&a->engine, r);
@@ -369,12 +393,12 @@ void api_chat(Api *a, Http *h)
   }
   else if (!strcmp(r->finish, "error"))
   {
-    if (strstr(r->err, "KV cache pool full"))
+    if (strstr(r->err, "KV cache pool full") || strstr(r->err, "wait queue full"))
     {
       if (rq.stream)
         reply_fail_at(h, 503, true, r->err, NULL, NULL, NULL, NULL);
       else
-        http_error_head(h, 503, r->err, NULL, NULL, "Retry-After: 5\r\n");
+        http_error_head(h, 503, r->err, NULL, NULL, API_RETRY_AFTER_BUSY_POOL);
     }
     else if (strstr(r->err, "past the KV cache pool"))
     {
@@ -411,7 +435,7 @@ void api_chat(Api *a, Http *h)
     }
     else
     {
-      s.reasoning_tokens = compute_reasoning_tokens(&s, &rq);
+      s.reasoning_tokens = reply_reasoning_tokens(&s, &rq);
       if (rq.stream)
       {
         if (!parsed)

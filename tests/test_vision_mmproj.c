@@ -44,6 +44,7 @@ typedef struct Variant
   uint8_t gelu, deep_last;
   uint32_t heads, pos_rows;
   float eps;
+  uint32_t embd;
 } Variant;
 
 static Spec spec(const char *name, uint32_t type, uint32_t nd, uint64_t d0, uint64_t d1, uint64_t d2, uint64_t d3)
@@ -61,11 +62,12 @@ static const char *write_mmproj(const Variant *v)
   Buf kv = {0};
   const float mean[3] = {0.5f, 0.5f, 0.5f};
   uint8_t deep[LAYERS] = {0, v->deep_last};
+  const uint32_t e = v->embd ? v->embd : E;
   kv_str(&kv, "general.architecture", v->arch);
   kv_bool(&kv, "clip.has_vision_encoder", 1);
   kv_str(&kv, "clip.projector_type", v->projector);
   kv_bool(&kv, "clip.use_gelu", v->gelu);
-  kv_u32(&kv, "clip.vision.embedding_length", E);
+  kv_u32(&kv, "clip.vision.embedding_length", e);
   kv_u32(&kv, "clip.vision.feed_forward_length", FF);
   kv_u32(&kv, "clip.vision.block_count", LAYERS);
   kv_u32(&kv, "clip.vision.attention.head_count", v->heads);
@@ -78,32 +80,32 @@ static const char *write_mmproj(const Variant *v)
   kv_bools(&kv, "clip.vision.is_deepstack_layers", deep, LAYERS);
   Spec t[64];
   int n = 0;
-  t[n++] = spec("v.patch_embd.weight", QTYPE_F32, 4, PATCH, PATCH, 3, E);
-  t[n++] = spec("v.patch_embd.weight.1", QTYPE_F32, 4, PATCH, PATCH, 3, E);
-  t[n++] = spec("v.patch_embd.bias", QTYPE_F32, 1, E, 0, 0, 0);
-  t[n++] = spec("v.position_embd.weight", QTYPE_F32, 2, E, v->pos_rows, 0, 0);
+  t[n++] = spec("v.patch_embd.weight", QTYPE_F32, 4, PATCH, PATCH, 3, e);
+  t[n++] = spec("v.patch_embd.weight.1", QTYPE_F32, 4, PATCH, PATCH, 3, e);
+  t[n++] = spec("v.patch_embd.bias", QTYPE_F32, 1, e, 0, 0, 0);
+  t[n++] = spec("v.position_embd.weight", QTYPE_F32, 2, e, v->pos_rows, 0, 0);
   for (int l = 0; l < LAYERS; l++)
   {
     char b[64];
 #define T(part, type, nd, a, c)                          \
   snprintf(b, sizeof b, "v.blk.%d.%s", l, part);         \
   t[n++] = spec(b, strcmp(b, v->f16 ? v->f16 : "") ? type : QTYPE_F16, nd, a, c, 0, 0);
-    T("ln1.weight", QTYPE_F32, 1, E, 0) T("ln1.bias", QTYPE_F32, 1, E, 0)
-    T("attn_qkv.weight", QTYPE_BF16, 2, E, 3 * E) T("attn_qkv.bias", QTYPE_F32, 1, 3 * E, 0)
-    T("attn_out.weight", QTYPE_BF16, 2, E, E) T("attn_out.bias", QTYPE_F32, 1, E, 0)
-    T("ln2.weight", QTYPE_F32, 1, E, 0) T("ln2.bias", QTYPE_F32, 1, E, 0)
-    T("ffn_up.weight", QTYPE_BF16, 2, E, FF) T("ffn_up.bias", QTYPE_F32, 1, FF, 0)
-    T("ffn_down.weight", QTYPE_BF16, 2, FF, E) T("ffn_down.bias", QTYPE_F32, 1, E, 0)
+    T("ln1.weight", QTYPE_F32, 1, e, 0) T("ln1.bias", QTYPE_F32, 1, e, 0)
+    T("attn_qkv.weight", QTYPE_BF16, 2, e, 3 * e) T("attn_qkv.bias", QTYPE_F32, 1, 3 * e, 0)
+    T("attn_out.weight", QTYPE_BF16, 2, e, e) T("attn_out.bias", QTYPE_F32, 1, e, 0)
+    T("ln2.weight", QTYPE_F32, 1, e, 0) T("ln2.bias", QTYPE_F32, 1, e, 0)
+    T("ffn_up.weight", QTYPE_BF16, 2, e, FF) T("ffn_up.bias", QTYPE_F32, 1, FF, 0)
+    T("ffn_down.weight", QTYPE_BF16, 2, FF, e) T("ffn_down.bias", QTYPE_F32, 1, e, 0)
 #undef T
   }
-  t[n++] = spec("v.post_ln.weight", QTYPE_F32, 1, E, 0, 0, 0);
-  t[n++] = spec("v.post_ln.bias", QTYPE_F32, 1, E, 0, 0, 0);
-  t[n++] = spec("mm.0.weight", QTYPE_BF16, 2, 4 * E, 4 * E, 0, 0);
-  t[n++] = spec("mm.0.bias", QTYPE_F32, 1, 4 * E, 0, 0, 0);
-  t[n++] = spec("mm.2.weight", QTYPE_BF16, 2, 4 * E, PROJ, 0, 0);
+  t[n++] = spec("v.post_ln.weight", QTYPE_F32, 1, e, 0, 0, 0);
+  t[n++] = spec("v.post_ln.bias", QTYPE_F32, 1, e, 0, 0, 0);
+  t[n++] = spec("mm.0.weight", QTYPE_BF16, 2, 4 * e, 4 * e, 0, 0);
+  t[n++] = spec("mm.0.bias", QTYPE_F32, 1, 4 * e, 0, 0, 0);
+  t[n++] = spec("mm.2.weight", QTYPE_BF16, 2, 4 * e, PROJ, 0, 0);
   t[n++] = spec("mm.2.bias", QTYPE_F32, 1, PROJ, 0, 0, 0);
   if (v->extra)
-    t[n++] = spec(v->extra, QTYPE_F32, 1, E, 0, 0, 0);
+    t[n++] = spec(v->extra, QTYPE_F32, 1, e, 0, 0, 0);
   int m = 0;
   for (int i = 0; i < n; i++)
     if (!v->drop || strcmp(t[i].name, v->drop))
@@ -118,7 +120,7 @@ static const char *write_mmproj(const Variant *v)
   return path;
 }
 
-static const Variant kGood = {"clip", "qwen3vl_merger", NULL, NULL, NULL, 1, 0, HEADS, SIDE * SIDE, 1e-6f};
+static const Variant kGood = {"clip", "qwen3vl_merger", NULL, NULL, NULL, 1, 0, HEADS, SIDE * SIDE, 1e-6f, 0};
 
 static void refused(Variant v, const char *want, const char *what)
 {
@@ -153,6 +155,7 @@ int main(void)
   v = kGood, v.pos_rows = 15, refused(v, "not a square grid", "a position table of 15 rows");
   v = kGood, v.arch = "llama", refused(v, "not a projector", "another architecture");
   v = kGood, v.eps = -1e-6f, refused(v, "layer_norm_epsilon", "negative layer_norm_epsilon");
+  v = kGood, v.embd = 144, v.heads = 1, refused(v, "head_dim", "head_dim > VIT_HEAD_MAX");
   printf("  refused by name: another projector, a deepstack layer, another GELU, a tensor missing, one extra, an F16 "
          "matrix, a head not a multiple of 4, a non-square position table, another architecture\n");
   char path[512];

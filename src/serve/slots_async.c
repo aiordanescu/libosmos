@@ -1,5 +1,7 @@
 /* Background writer thread for non-blocking RAM -> folder Slots spills (slots_impl.h) */
+#define _DEFAULT_SOURCE
 #include <pthread.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,9 +21,30 @@ struct SlotWriter
   pthread_t th;
 };
 
+static void unlink_queued_locked(SlotWriter *w, SlotSpill *j)
+{
+  if (j->prev)
+    j->prev->next = j->next;
+  else
+    w->q_head = j->next;
+  if (j->next)
+    j->next->prev = j->prev;
+  else
+    w->q_tail = j->prev;
+  j->prev = j->next = NULL;
+  j->queued = false;
+}
+
 static void *writer_main(void *arg)
 {
   SlotWriter *w = arg;
+  /* Keep SIGTERM/SIGINT off the writer thread so server signal handlers never race with shutdown/fd close */
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, SIGTERM);
+  sigaddset(&mask, SIGINT);
+  (void)pthread_sigmask(SIG_BLOCK, &mask, NULL);
+
   for (;;)
   {
     pthread_mutex_lock(&w->mu);
@@ -33,10 +56,7 @@ static void *writer_main(void *arg)
       break;
     }
     SlotSpill *j = w->q_head;
-    w->q_head = j->next;
-    if (!w->q_head)
-      w->q_tail = NULL;
-    j->next = NULL;
+    unlink_queued_locked(w, j);
     const bool cancelled = j->cancel;
     pthread_mutex_unlock(&w->mu);
 
@@ -109,7 +129,16 @@ bool slots_async_wait_entry(Slots *s, uint32_t i, bool cancel, bool unlink_if_ok
   SlotSpill *j = s->e[i].spill;
   pthread_mutex_lock(&w->mu);
   if (cancel)
+  {
     j->cancel = true;
+    /* O(1) cancel of unstarted queued spill without waiting for unrelated SSD writes ahead of it */
+    if (j->queued)
+    {
+      unlink_queued_locked(w, j);
+      j->ok = false;
+      j->done = true;
+    }
+  }
   while (!j->done)
     pthread_cond_wait(&w->done_cv, &w->mu);
   const bool ok = j->ok;
@@ -165,9 +194,39 @@ void slots_async_cancel_name(Slots *s, const char *name)
 {
   if (!s || !s->writer || !s->inflight_n || !name)
     return;
-  for (uint32_t i = 0; i < s->n; i++)
+  for (uint32_t i = 0; i < s->n;)
+  {
     if (s->e[i].spill && strcmp(s->e[i].name, name) == 0)
-      (void)slots_async_wait_entry(s, i, true, false);
+    {
+      if (!slots_async_wait_entry(s, i, true, false))
+      {
+        /* Spill was cancelled before writing or failed: drop entry so no ghost remains if overwrite fails */
+        slots_drop(s, i);
+        continue;
+      }
+    }
+    i++;
+  }
+}
+
+bool slots_async_wait_oldest(Slots *s)
+{
+  if (!s || !s->writer || !s->inflight_n)
+    return false;
+  int64_t oldest = -1;
+  for (uint32_t k = 0; k < s->n; k++)
+    if (s->e[k].spill && (oldest < 0 || s->e[k].spill->seq_bin < s->e[oldest].spill->seq_bin))
+      oldest = (int64_t)k;
+  if (oldest < 0)
+    return false;
+  if (!slots_async_wait_entry(s, (uint32_t)oldest, false, false))
+  {
+    s->async_err = true;
+    slots_drop(s, (uint32_t)oldest);
+    s->evictions++;
+  }
+  slots_async_reap(s);
+  return true;
 }
 
 void slots_async_drain(Slots *s)
@@ -192,26 +251,13 @@ void slots_async_drain(Slots *s)
   }
 }
 
-static void enforce_backpressure(Slots *s, uint64_t next_bytes)
+static void enforce_backpressure(Slots *s)
 {
   slots_async_reap(s);
-  const uint64_t floor_cap = (uint64_t)STATE_CHUNK * SLOTS_ASYNC_MIN_CAP_CHUNKS;
-  const uint64_t cap = s->o.ram_bytes > floor_cap ? s->o.ram_bytes : floor_cap;
-  while (s->inflight_n >= SLOTS_ASYNC_MAX_JOBS || (s->inflight_n > 0 && s->inflight_bytes > cap - (next_bytes < cap ? next_bytes : cap)))
+  while (s->inflight_n >= SLOTS_ASYNC_MAX_JOBS || (s->inflight_n > 0 && slots_live_ram_bytes(s) > s->o.ram_bytes))
   {
-    int64_t oldest = -1;
-    for (uint32_t k = 0; k < s->n; k++)
-      if (s->e[k].spill && (oldest < 0 || s->e[k].spill->seq_bin < s->e[oldest].spill->seq_bin))
-        oldest = (int64_t)k;
-    if (oldest < 0)
+    if (!slots_async_wait_oldest(s))
       break;
-    if (!slots_async_wait_entry(s, (uint32_t)oldest, false, false))
-    {
-      s->async_err = true;
-      slots_drop(s, (uint32_t)oldest);
-      s->evictions++;
-    }
-    slots_async_reap(s);
   }
 }
 
@@ -222,13 +268,12 @@ bool slots_async_enqueue(Slots *s, uint32_t *idx)
   uint32_t i = *idx;
   /* Hold entry name/identity across backpressure reap (reap can drop failed entries and shift indices) */
   Entry *e = &s->e[i];
-  const uint64_t need_bytes = e->bytes;
   if (s->inflight_n > 0)
   {
     char target_name[SLOTS_NAME_CAP];
     memcpy(target_name, e->name, sizeof target_name);
     const uint8_t *target_state = e->state;
-    enforce_backpressure(s, need_bytes);
+    enforce_backpressure(s);
     /* Re-locate entry in case a failed spill was dropped and shifted indices */
     bool found = false;
     for (uint32_t k = 0; k < s->n; k++)
@@ -265,6 +310,9 @@ bool slots_async_enqueue(Slots *s, uint32_t *idx)
 
   SlotWriter *w = s->writer;
   pthread_mutex_lock(&w->mu);
+  j->queued = true;
+  j->prev = w->q_tail;
+  j->next = NULL;
   if (w->q_tail)
     w->q_tail->next = j;
   else
@@ -281,6 +329,14 @@ void slots_async_stop(Slots *s)
     return;
   SlotWriter *w = s->writer;
   pthread_mutex_lock(&w->mu);
+  while (w->q_head)
+  {
+    SlotSpill *j = w->q_head;
+    unlink_queued_locked(w, j);
+    j->cancel = true;
+    j->ok = false;
+    j->done = true;
+  }
   for (uint32_t i = 0; i < s->n; i++)
     if (s->e[i].spill)
       s->e[i].spill->cancel = true;

@@ -800,6 +800,74 @@ static void test_dsa_1m_and_guards() {
   d_free(dsel); d_free(dnp); d_free(dscr);
 }
 
+static void test_dsa_nan_and_guards() {
+  const uint32_t HD = 256u, IX_D = 128u, HQ = 16u, IX_H = 4u, PAGE_SHIFT = 4u, PAGE_TOKS = 1u << PAGE_SHIFT;
+  const uint32_t KV_ROW = m5_kv_row_bytes(M5_KV_FP8, HD), IX_ROW = 132u;
+  const uint64_t KV_STRIDE = (uint64_t) PAGE_TOKS * KV_ROW, IX_STRIDE = (uint64_t) PAGE_TOKS * IX_ROW;
+
+  std::vector<float> hk(HD, 1.0f), hv(HD, 1.0f), hik(IX_D, 1.0f), hkw(IX_D, 1.0f), hkb(IX_D, 0.0f);
+  std::vector<float> hiq(IX_H * IX_D, 1.0f), hiw(IX_H, 1.0f), hq(HQ * HD, 1.0f);
+  hk[5] = NAN;
+  hik[7] = NAN;
+  hiq[3] = NAN;
+
+  uint8_t *dkv = d_alloc<uint8_t>(KV_STRIDE), *dix = d_alloc<uint8_t>(IX_STRIDE);
+  int32_t* dpg = d_up(std::vector<int32_t>{0});
+  const int32_t** dptrs = d_up(std::vector<const int32_t*>{dpg});
+  uint32_t *dseq = d_up(std::vector<uint32_t>{0}), *dpos = d_up(std::vector<uint32_t>{0});
+  float *dK = d_up(hk), *dV = d_up(hv), *dik = d_up(hik), *dkw = d_up(hkw), *dkb = d_up(hkb);
+  float *diq = d_up(hiq), *diw = d_up(hiw), *diq_deq = d_alloc<float>(IX_H * IX_D), *diw_sc = d_alloc<float>(IX_H);
+  float *dQ = d_up(hq), *dout = d_alloc<float>(HQ * HD);
+  int32_t *dsel = d_alloc<int32_t>(16), *dnp = d_alloc<int32_t>(1);
+  void* dscr = d_alloc<uint8_t>(m5_dsa_ix_scratch(1, 16));
+  void* datt_scr = d_alloc<uint8_t>(m5_dsa_attn_scratch(1, HQ, HD));
+
+  M5DsaBatch b = {1, 1, PAGE_SHIFT, KV_STRIDE, IX_STRIDE, dkv, dix, dseq, dpos, dptrs};
+  // P1.4: FP8 KV store must propagate NaN into scale (never clamp NaN to finite -448*sc)
+  CHECK(m5_dsa_kv_store(&b, dK, dV, HD, M5_KV_FP8, nullptr));
+  // P1.4: indexer K store must propagate NaN into scale at row+128
+  CHECK(m5_dsa_ix_k_store(&b, dik, dkw, dkb, 1e-6f, IX_D, nullptr));
+  // P1.4: indexer Q prep must propagate NaN into iq_deq
+  CHECK(m5_dsa_ix_q_prep(diq, diw, 1, IX_H, IX_D, diq_deq, diw_sc, nullptr));
+  HIP_CHECK(hipDeviceSynchronize());
+
+  auto kv_row = d_dn(dkv, KV_ROW);
+  float k_sc0 = 0.0f, k_sc1 = 0.0f;
+  memcpy(&k_sc0, kv_row.data() + 512, 4);
+  memcpy(&k_sc1, kv_row.data() + 516, 4);
+  CHECK(std::isnan(k_sc0) && std::isfinite(k_sc1));
+
+  auto ix_row = d_dn(dix, IX_ROW);
+  float ix_sc = 0.0f;
+  memcpy(&ix_sc, ix_row.data() + 128, 4);
+  CHECK(std::isnan(ix_sc));
+
+  auto q_deq = d_dn(diq_deq, IX_H * IX_D);
+  CHECK(std::isnan(q_deq[3]));
+
+  // P1.4: dsa_ix_q_pack_f16_kernel (via m5_dsa_ix_select read=true) with all-zero + 1 NaN must propagate NaN to w_eff
+  std::vector<float> hiq_zero_nan(IX_H * IX_D, 0.0f);
+  hiq_zero_nan[11] = NAN;
+  HIP_CHECK(hipMemcpy(diq_deq, hiq_zero_nan.data(), hiq_zero_nan.size() * 4, hipMemcpyHostToDevice));
+  CHECK(m5_dsa_ix_select(&b, diq_deq, diw_sc, IX_H, IX_D, 16, 16, true, dsel, dnp, dscr, nullptr));
+  HIP_CHECK(hipDeviceSynchronize());
+  const uint64_t q_bytes = ((uint64_t) 1u * IX_H * 128u * sizeof(_Float16) + 255ull) & ~255ull;
+  auto weff = d_dn((const float*) ((const uint8_t*) dscr + q_bytes), IX_H);
+  CHECK(std::isnan(weff[0]));
+
+  // P1.5 / P1.8: ix_eps < 0 or NaN, unaligned q in m5_dsa_attn, and grid.y > 65535 refused
+  CHECK(!m5_dsa_ix_k_store(&b, dik, dkw, dkb, -1.0f, IX_D, nullptr));
+  CHECK(!m5_dsa_ix_k_store(&b, dik, dkw, dkb, NAN, IX_D, nullptr));
+  CHECK(!m5_dsa_attn(&b, dQ + 1, nullptr, nullptr, HQ, HD, 16, M5_KV_FP8, true, dout, nullptr, datt_scr, nullptr));
+  CHECK(!m5_dsa_ix_q_prep(diq, diw, 65536u, IX_H, IX_D, diq_deq, diw_sc, nullptr));
+
+  d_free(dkv); d_free(dix); d_free(dpg); d_free(dptrs); d_free(dseq); d_free(dpos);
+  d_free(dK); d_free(dV); d_free(dik); d_free(dkw); d_free(dkb);
+  d_free(diq); d_free(diw); d_free(diq_deq); d_free(diw_sc); d_free(dQ); d_free(dout);
+  d_free(dsel); d_free(dnp); d_free(dscr); d_free(datt_scr);
+  printf("PASS m5_dsa NaN propagation & parameter guards\n");
+}
+
 int main() {
   int count = 0;
   if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) return 77;
@@ -811,6 +879,7 @@ int main() {
   test_dsa_dense_and_sparse(M5_KV_Q4_0, 32, 8);  // Flash-422B Q4_0 KV
   test_dsa_wmma_multiseq_and_512k();
   test_dsa_1m_and_guards();
+  test_dsa_nan_and_guards();
   printf("ALL m5_dsa GPU TESTS PASSED\n");
   return 0;
 }

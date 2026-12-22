@@ -71,7 +71,15 @@ constexpr int pick_wide_opt(uint32_t n_tok) {
   return p20 <= p24 ? 20 : 24;
 }
 
-constexpr uint64_t kQ8Wide = 4u << 20;  // a Q8_0 matrix's values from which a token's matvec takes 4 chunks in flight
+constexpr uint64_t kQ8Wide = 4u << 20;      // Q8_0 / BF16 matrix size threshold for wider in-flight loads
+constexpr uint64_t kQ8Nt8Elems = 8u << 20;  // Q8_0 NT=8 tall matrix threshold
+constexpr uint64_t kBf16LargeElems = 16u << 20;  // BF16 NT=3..4 large matrix threshold
+constexpr uint32_t kWideCols = 2048u;       // column threshold for U=8 / wider loads (BF16/Q8_0/CUDA)
+constexpr uint32_t kMidCols = 4096u;        // column threshold separating mid vs wide matrices (BF16/Q8_0/Q4_0)
+constexpr uint32_t kQ8Nt8MaxRows = 16384u;  // Q8_0 NT=8 tall row cap
+constexpr uint32_t kCudaRowsSmall = 512u, kCudaRowsMed = 1536u, kCudaRowsTall = 2048u;
+constexpr uint32_t kCudaRowsWide = 3072u, kCudaRowsFp8 = 4096u, kCudaRowsHuge = 32768u;
+constexpr uint32_t kCudaColAlignMask = 1023u;  // 1024-column multiple check for packed IQ/Q2 CUDA fast path
 
 // the device's CUs (0: not read)
 static uint32_t cus() {
@@ -125,10 +133,10 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   // narrow projections (hc_inject 4x2048, router, ssm gates) across SMs instead of clamping to 1 CTA (0-ULP exact).
   if constexpr (osmos_cuda && T == quant::kBF16) {
     if constexpr (NT == 1) {
-      if (rows <= 512u) return call_nt<T, NT, 1, 4, 1>(w, rows, cols, x, xs, out, s);
-      if (rows <= 2048u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsSmall) return call_nt<T, NT, 1, 4, 1>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsTall) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
-    } else if (rows <= 512u) {
+    } else if (rows <= kCudaRowsSmall) {
       return call_nt<T, NT, k.r, k.u, 1>(w, rows, cols, x, xs, out, s);
     }
   }
@@ -136,11 +144,11 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   // NT=3..4 large tall matrices: U=4 for cols <= 4096 (-20.8% on 19616x3072 NT=4), R=2 U=1 for cols > 4096 (-3.5% on 36864x5632).
   if constexpr (T == quant::kBF16) {
     if constexpr (NT == 1) {
-      if (cols == 2048 || (cols >= 2048 && (uint64_t) rows * cols >= kQ8Wide))
+      if (cols == kWideCols || (cols >= kWideCols && (uint64_t) rows * cols >= kQ8Wide))
         return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT == 3 || NT == 4) {
-      if ((uint64_t) rows * cols >= (16u << 20)) {
-        if (cols <= 4096) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
+      if ((uint64_t) rows * cols >= kBf16LargeElems) {
+        if (cols <= kMidCols) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
         if (rows >= cols) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
       }
     }
@@ -149,7 +157,7 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   // 232-235 GB/s on gfx1151), else 4 chunks in flight. same bits
   if constexpr (T == quant::kQ8_0 && NT == 1)
     if ((uint64_t) rows * cols >= kQ8Wide) {
-      if (cols >= 2048) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+      if (cols >= kWideCols) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
     }
   // a verify's few tokens on a large Q8_0 matrix: tall 1 row 2 in flight to 4 tokens (cols > 4096 at NT=4 uses {2,1},
@@ -158,10 +166,10 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
     if ((uint64_t) rows * cols >= kQ8Wide) {
       if (rows >= cols) {
         if constexpr (NT == 4)
-          if (cols > 4096) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
+          if (cols > kMidCols) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
         if constexpr (NT <= 4) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
         if constexpr (NT == 8)
-          if ((uint64_t) rows * cols >= (8u << 20) && rows <= 16384) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
+          if ((uint64_t) rows * cols >= kQ8Nt8Elems && rows <= kQ8Nt8MaxRows) return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
       } else if constexpr (NT <= 4) return call_nt<T, NT, 4, 1>(w, rows, cols, x, xs, out, s);
       else if constexpr (NT == 5) return call_nt<T, NT, 1, 1>(w, rows, cols, x, xs, out, s);
       else if constexpr (NT == 6) return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
@@ -172,7 +180,7 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   // NT=7..8 tall -> LDS wide {4, NT} (avoids {2, 2} register cliff: -42% at NT=7, -10% at NT=8), else {2, 1}.
   if constexpr (T == quant::kQ4_0) {
     if constexpr (NT == 1) {
-      if (cols >= 4096 && rows < cols) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
+      if (cols >= kMidCols && rows < cols) return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 1, 2>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT == 2) {
       if (rows < cols) return call_nt<T, NT, 2, 1>(w, rows, cols, x, xs, out, s);
@@ -188,23 +196,23 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   // CUDA (170-SM sm_120): saturate SMs on short-row matrices and hide GDDR7 latency with compact load-then-decode (0-ULP).
   if constexpr (osmos_cuda && T == quant::kQ5_KR) {
     if constexpr (NT == 1) {
-      if (rows <= 1536u) return call_nt<T, NT, 1, 6, 4>(w, rows, cols, x, xs, out, s);
-      if (rows <= 3072u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
-      if (cols >= 2048u) return call_nt<T, NT, 2, 4>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsMed) return call_nt<T, NT, 1, 6, 4>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsWide) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+      if (cols >= kWideCols) return call_nt<T, NT, 2, 4>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT <= 4) {
-      if (rows <= 3072u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
-      if (cols >= 2048u) return call_nt<T, NT, 2, 4>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsWide) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+      if (cols >= kWideCols) return call_nt<T, NT, 2, 4>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 2, 2>(w, rows, cols, x, xs, out, s);
     }
   }
   if constexpr (osmos_cuda && (T == quant::kQ5_K || T == quant::kQ4_K)) {
     if constexpr (NT == 1) {
-      if (rows <= 1536u) return call_nt<T, NT, 1, 4, 2>(w, rows, cols, x, xs, out, s);
-      if (rows <= 3072u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsMed) return call_nt<T, NT, 1, 4, 2>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsWide) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT <= 4) {
-      if (rows <= 2048u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsTall) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
       return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
     }
   }
@@ -214,36 +222,36 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
                                T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kMXFP4)) {
     if constexpr (NT == 1) {
       if constexpr (T == quant::kQ2_0 || T == quant::kIQ4_NL || T == quant::kIQ1_S) {
-        if (rows <= 32768u && (cols & 1023u) == 0u) return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
+        if (rows <= kCudaRowsHuge && (cols & kCudaColAlignMask) == 0u) return call_nt<T, NT, 1, 4, 8>(w, rows, cols, x, xs, out, s);
       }
       if constexpr (T == quant::kIQ2_S || T == quant::kIQ1_M) {
-        if (rows <= 2048u) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
+        if (rows <= kCudaRowsTall) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
         return call_nt<T, NT, 2, 2, 8>(w, rows, cols, x, xs, out, s);
       } else {
-        if (rows <= 32768u) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
+        if (rows <= kCudaRowsHuge) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
         return call_nt<T, NT, 2, 2, 8>(w, rows, cols, x, xs, out, s);
       }
     } else if constexpr (NT <= 4) {
       if constexpr (T == quant::kIQ2_S) {
-        if (rows <= 2048u) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
+        if (rows <= kCudaRowsTall) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
         return call_nt<T, NT, 2, 2, 8>(w, rows, cols, x, xs, out, s);
       } else {
-        if (rows <= 32768u) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
+        if (rows <= kCudaRowsHuge) return call_nt<T, NT, 2, 2, 4>(w, rows, cols, x, xs, out, s);
         return call_nt<T, NT, 2, 2, 8>(w, rows, cols, x, xs, out, s);
       }
     }
   }
   if constexpr (osmos_cuda && T == quant::kMXFP8 && NT == 1) {
-    if (rows <= 4096u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
-    if (cols >= 2048u) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
+    if (rows <= kCudaRowsFp8) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+    if (cols >= kWideCols) return call_nt<T, NT, 1, 4>(w, rows, cols, x, xs, out, s);
   }
   if constexpr (osmos_cuda && T == quant::kQ8_0) {
     if constexpr (NT == 1) {
-      if (rows <= 512u) return call_nt<T, NT, 1, 4, 1>(w, rows, cols, x, xs, out, s);
-      if (rows <= 2048u) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsSmall) return call_nt<T, NT, 1, 4, 1>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsTall) return call_nt<T, NT, 1, 4, 4>(w, rows, cols, x, xs, out, s);
     } else if constexpr (NT == 2) {
-      if (rows <= 512u) return call_nt<T, NT, 1, 2, 1>(w, rows, cols, x, xs, out, s);
-      if (rows <= 2048u) return call_nt<T, NT, 1, 2, 4>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsSmall) return call_nt<T, NT, 1, 2, 1>(w, rows, cols, x, xs, out, s);
+      if (rows <= kCudaRowsTall) return call_nt<T, NT, 1, 2, 4>(w, rows, cols, x, xs, out, s);
     }
   }
   // MXFP8 matrices on gfx1151 (cold-DRAM sweep, 0-ULP exact): NT=1 U=2 (+22%), NT=2 U=4 (+12%), NT=3 U=2 (+8%),

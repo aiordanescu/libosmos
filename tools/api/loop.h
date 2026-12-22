@@ -37,10 +37,9 @@ typedef struct Loop
 
 /* signals of messages (has_tools: request passed a non-empty tools list; turns_without_call only triggers stuck when
    has_tools || had_call so ordinary multi-turn chats without tools are never falsely marked stuck) */
+void loop_read_with(const Json *messages, bool has_tools, size_t tree_budget, Loop *l);
 void loop_read_for(const Json *messages, bool has_tools, Loop *l);
 void loop_read(const Json *messages, Loop *l);
-/* body with each orphaned call's result put after its call: a new body's JSON into out */
-bool loop_fill(const Json *body, JsonBuf *out);
 /* shallow overlay of body with synthetic orphan tool-result messages (avoids serializing/reparsing whole body);
    strict single-ownership: loop_fill_view_destroy frees only synthetic nodes and pointer arrays, never body's children */
 typedef struct LoopFillView

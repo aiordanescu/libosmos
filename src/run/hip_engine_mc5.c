@@ -47,7 +47,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   /* seed_window: the drafter's context the prompt's last Q4X_DFLASH_WINDOW_MAX positions (its window at most) */
   *facts = (OsmosFacts){"minicpm5_moe", (uint32_t)geo->n_vocab, geo->native_ctx, MC5_LOGIT_ROWS,
                         Q4X_DFLASH_WINDOW_MAX, true, (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0,
-                        0, 0, 0, 0};
+                        0, 0, 0, 0, 0, 0};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes =
       2ull * (uint64_t)geo->n_layers * KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(geo->n_kv_heads * geo->head_dim));
@@ -84,7 +84,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   uint32_t kv_tokens = o->kv_tokens;
   const uint64_t page_b =
       2ull * (uint64_t)g->n_layers * KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(g->n_kv_heads * g->head_dim));
-  if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+  if (!kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
     return e_destroy(e), NULL;
   if (o->drafter)
   {
@@ -101,13 +101,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                                                                  acceptance the same: test_mc5_dspark_gpu) */
   if (!(e->f = mc5_forward_create(m->w, &mo, err)))
     return e_destroy(e), NULL;
-  if (mc5_forward_whole(e->f) || !g->n_used)
-    e->round_tokens = MC5_LOGIT_ROWS;
-  else
-  {
-    const uint32_t cap = osmos_stream_round_tokens(g->n_experts, g->n_used);
-    e->round_tokens = cap < MC5_LOGIT_ROWS ? cap : MC5_LOGIT_ROWS;
-  }
+  e->round_tokens = osmos_round_tokens_for(mc5_forward_whole(e->f), g->n_experts, g->n_used, MC5_LOGIT_ROWS, 0);
   return e;
 }
 
@@ -140,6 +134,7 @@ static uint32_t e_block(const void *p)
 }
 static bool e_whole(const void *p) { return mc5_forward_whole(fwd(p)); }
 static uint32_t e_round_tokens(const void *p) { return ((const Eng *)p)->round_tokens; }
+static uint32_t e_seed_window(const void *p) { const Eng *e = p; return e->df ? (uint32_t)e->df->geo.window : 0u; }
 static bool e_kv_full(const void *p) { return mc5_forward_kv_full(fwd(p)); }
 
 static bool s_draft_ready(const void *s) { return mc5_seq_draft_ready((const Mc5Seq *)s); }
@@ -148,15 +143,13 @@ OSMOS_SEQ_WRAPPERS(mc5_seq_, mc5_seq_reset)
 
 static bool s_seed(void *p, void *s, int32_t from, int32_t to, char err[OSMOS_ERR])
 {
-  return !((const Eng *)p)->df || mc5_dspark_seed(fwd(p), s, from, to, err); /* no drafter: nothing to seed */
+  return mc5_dspark_seed(fwd(p), s, from, to, err);
 }
 
 static bool s_seed_all(void *p, OsmosSeq *const *seqs, const int32_t *from, const int32_t *to, uint32_t n,
                        char err[OSMOS_ERR])
 {
   Eng *e = p;
-  if (!e->df)
-    return true;
   OSMOS_SEED_BATCH(Mc5Seq, MC5_MAX_RUNS, mc5_dspark_seed_all, e->f, seqs, from, to, n, err);
   return true;
 }
@@ -168,12 +161,6 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
                         char err[OSMOS_ERR])
 {
   Eng *e = p;
-  if (!e->df)
-  {
-    for (uint32_t i = 0; i < n; i++)
-      counts[i] = 0;
-    return true;
-  }
   OSMOS_DRAFT_BATCH(Mc5Seq, MC5_DRAFT_LANES, mc5_dspark_draft_all, e->f, e_block(p), seqs, y, n, conf_min, cum_min,
                     drafts, conf, counts, &e->draft_passes, err);
   return true;
@@ -192,5 +179,5 @@ const OsmosFamily osmos_mc5 = {
     NULL,         e_whole,     e_round_tokens, e_kv_full, s_pages,
     s_seed_all,   s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
-    NULL, /* seed_window: facts.seed_window */
+    e_seed_window,
 };

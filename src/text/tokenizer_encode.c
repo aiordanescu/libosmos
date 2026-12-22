@@ -45,72 +45,74 @@ static bool scratch_grow(RawScratch *sc, size_t len)
   return true;
 }
 
-/* match special tokens starting with lead byte at p[0..rem); if present != NULL mark all eligible matches,
-   otherwise return true on the first eligible match */
-static inline bool match_lead(const Tokenizer *t, const char *p, size_t rem, uint32_t lo, uint32_t hi,
-                              bool parse_special, uint8_t *present)
+/* O(1) lookup in t->spec_hash for exact text p[0..xl) with precomputed FNV-1a hash h; returns special index k or -1 */
+static inline int32_t spec_hash_get(const Tokenizer *t, const char *p, size_t xl, uint64_t h)
 {
-  bool hit = false;
+  for (size_t s = h & t->spec_hash_mask;; s = (s + 1) & t->spec_hash_mask)
+  {
+    const int32_t k = t->spec_hash[s].k;
+    if (k < 0)
+      return -1;
+    if (t->spec_hash[s].hash == h && t->special_len[k] == xl && memcmp(t->text[t->special[k]], p, xl) == 0)
+      return k;
+  }
+}
+
+/* longest eligible special token matching at p[0..rem) with length >= min_len, or -1 */
+static inline int32_t match_longest_at(const Tokenizer *t, const char *p, size_t rem, bool parse_special, size_t min_len)
+{
+  const unsigned char b = (unsigned char)p[0];
+  if (!t->lead_mask[b] || t->lead_max[b] < min_len)
+    return -1;
+  const uint32_t lo = t->spec_off[b], hi = t->spec_off[b + 1];
+  if (parse_special && t->spec_hash && (hi - lo) >= TOK_HASH_BUCKET_MIN && t->lead_max[b] <= 64)
+  {
+    const size_t lim = rem < t->lead_max[b] ? rem : t->lead_max[b];
+    const uint64_t mask = t->lead_len_mask[b];
+    uint64_t h = 1469598103934665603ull;
+    int32_t best = -1;
+    for (size_t L = 1; L <= lim; L++)
+    {
+      h = (h ^ (unsigned char)p[L - 1]) * 1099511628211ull;
+      if (L >= min_len && (mask & (1ull << (L - 1))))
+      {
+        const int32_t k = spec_hash_get(t, p, L, h);
+        if (k >= 0)
+          best = k; /* strictly increasing L -> overwrites with longest match */
+      }
+    }
+    return best;
+  }
   for (uint32_t j = lo; j < hi; j++)
   {
     const int32_t k = t->spec_by_lead[j];
-    if (present && present[k])
-      continue;
+    const size_t xl = t->special_len[k];
+    if (xl < min_len)
+      break; /* spec_by_lead is sorted longest-first within each lead bucket */
     const int32_t id = t->special[k];
     if (!parse_special && t->type[id] != TOK_TYPE_USER)
       continue;
-    const size_t xl = t->special_len[k];
     const char *x = t->text[id];
     if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
-    {
-      if (!present)
-        return true;
-      present[k] = 1, hit = true;
-    }
+      return k;
   }
-  return hit;
+  return -1;
 }
 
-/* single lead-byte scan over s[0..len): marks present[] when non-NULL, else returns whether any special token appears */
-static bool scan_specials(const Tokenizer *t, const char *s, size_t len, bool parse_special, uint8_t *present)
+typedef struct Hit
 {
-  if (!t->n_special || !len)
-    return false;
-  bool hit = false;
-  if (t->has_single_lead)
-  {
-    const uint32_t lo = t->spec_off[t->single_lead], hi = t->spec_off[t->single_lead + 1];
-    const char *end = s + len;
-    for (const char *p = memchr(s, t->single_lead, len); p; p = memchr(p + 1, t->single_lead, (size_t)(end - (p + 1))))
-      if (match_lead(t, p, (size_t)(end - p), lo, hi, parse_special, present))
-      {
-        if (!present)
-          return true;
-        hit = true;
-      }
-    return hit;
-  }
-  for (size_t i = 0; i < len; i++)
-  {
-    const unsigned char b = (unsigned char)s[i];
-    if (!t->lead_mask[b])
-      continue;
-    if (match_lead(t, s + i, len - i, t->spec_off[b], t->spec_off[b + 1], parse_special, present))
-    {
-      if (!present)
-        return true;
-      hit = true;
-    }
-  }
-  return hit;
-}
+  size_t off;
+  int32_t k;
+} Hit;
 
-static bool frag_push(Frag **buf, size_t *n, size_t *cap, Frag v)
+static bool hit_push(Hit **buf, size_t *n, size_t *cap, Hit v)
 {
   if (*n == *cap)
   {
-    const size_t nc = *cap ? *cap * 2 : 16;
-    Frag *g = realloc(*buf, nc * sizeof *g);
+    const size_t nc = *cap ? *cap * 2 : 32;
+    if (nc > SIZE_MAX / sizeof *buf)
+      return false;
+    Hit *g = realloc(*buf, nc * sizeof *g);
     if (!g)
       return false;
     *buf = g, *cap = nc;
@@ -119,72 +121,208 @@ static bool frag_push(Frag **buf, size_t *n, size_t *cap, Frag v)
   return true;
 }
 
-/* the text's fragments: each eligible special token, the longest first, cut out of the raw ones left to right */
-static Frag *partition(const Tokenizer *t, const char *s, size_t len, bool parse_special, size_t *n_out)
+/* collect every eligible special-token match starting at s + off */
+static bool collect_at(const Tokenizer *t, const char *s, size_t off, size_t rem, bool parse_special, Hit **hits,
+                       size_t *nh, size_t *cap, int32_t *first_k, bool *multi_k)
 {
-  size_t n = 1, cap = 16, ncap = 0;
-  Frag *cur = malloc(cap * sizeof *cur), *nxt = NULL;
-  if (!cur)
-    return NULL;
-  cur[0] = (Frag){0, len, -1};
-  uint8_t stk[1024];
-  uint8_t *present = (size_t)t->n_special <= sizeof stk ? stk : calloc((size_t)t->n_special, 1);
-  if (!present)
-    return free(cur), NULL;
-  if (present == stk && t->n_special)
-    memset(stk, 0, (size_t)t->n_special);
-  if (scan_specials(t, s, len, parse_special, present))
+  const char *p = s + off;
+  const unsigned char b = (unsigned char)p[0];
+  const uint32_t lo = t->spec_off[b], hi = t->spec_off[b + 1];
+  if (parse_special && t->spec_hash && (hi - lo) >= TOK_HASH_BUCKET_MIN && t->lead_max[b] <= 64)
   {
-    for (int32_t k = 0; k < t->n_special; k++)
+    const size_t lim = rem < t->lead_max[b] ? rem : t->lead_max[b];
+    const uint64_t mask = t->lead_len_mask[b];
+    uint64_t h = 1469598103934665603ull;
+    for (size_t L = 1; L <= lim; L++)
     {
-      if (!present[k])
-        continue;
-      const int32_t id = t->special[k];
-      const char *x = t->text[id];
-      const size_t xl = t->special_len[k];
-      size_t out_n = 0;
-      for (size_t i = 0; i < n; i++)
+      h = (h ^ (unsigned char)p[L - 1]) * 1099511628211ull;
+      if (mask & (1ull << (L - 1)))
       {
-        if (cur[i].id >= 0 || cur[i].len < xl)
+        const int32_t k = spec_hash_get(t, p, L, h);
+        if (k >= 0)
         {
-          if (!frag_push(&nxt, &out_n, &ncap, cur[i]))
-            goto oom;
-          continue;
+          if (*first_k < 0)
+            *first_k = k;
+          else if (*first_k != k)
+            *multi_k = true;
+          if (!hit_push(hits, nh, cap, (Hit){off, k}))
+            return false;
         }
-        size_t off = cur[i].off, rem = cur[i].len;
-        while (rem >= xl)
-        {
-          const char *hit = memmem(s + off, rem, x, xl);
-          if (!hit)
-            break;
-          const size_t at = (size_t)(hit - s), left = at - off;
-          if (left && !frag_push(&nxt, &out_n, &ncap, (Frag){off, left, -1}))
-            goto oom;
-          if (!frag_push(&nxt, &out_n, &ncap, (Frag){at, xl, id}))
-            goto oom;
-          rem -= left + xl;
-          off = at + xl;
-        }
-        if (rem && !frag_push(&nxt, &out_n, &ncap, (Frag){off, rem, -1}))
-          goto oom;
       }
-      Frag *sw = cur;
-      cur = nxt, nxt = sw;
-      const size_t sc = cap;
-      cap = ncap, ncap = sc;
-      n = out_n;
+    }
+    return true;
+  }
+  for (uint32_t j = lo; j < hi; j++)
+  {
+    const int32_t k = t->spec_by_lead[j];
+    const int32_t id = t->special[k];
+    if (!parse_special && t->type[id] != TOK_TYPE_USER)
+      continue;
+    const size_t xl = t->special_len[k];
+    const char *x = t->text[id];
+    if (xl <= rem && (xl < 2 || p[1] == x[1]) && memcmp(p, x, xl) == 0)
+    {
+      if (*first_k < 0)
+        *first_k = k;
+      else if (*first_k != k)
+        *multi_k = true;
+      if (!hit_push(hits, nh, cap, (Hit){off, k}))
+        return false;
     }
   }
-  free(nxt);
-  if (present != stk)
-    free(present);
-  *n_out = n;
-  return cur;
-oom:
-  free(nxt), free(cur);
-  if (present != stk)
-    free(present);
-  return NULL;
+  return true;
+}
+
+static bool bits_free(const uint64_t *b, size_t off, size_t len)
+{
+  const size_t w0 = off >> 6, w1 = (off + len - 1) >> 6;
+  const uint64_t m0 = ~0ull << (off & 63u);
+  const uint64_t m1 = ~0ull >> (63u - ((off + len - 1) & 63u));
+  if (w0 == w1)
+    return (b[w0] & (m0 & m1)) == 0;
+  if ((b[w0] & m0) || (b[w1] & m1))
+    return false;
+  for (size_t w = w0 + 1; w < w1; w++)
+    if (b[w])
+      return false;
+  return true;
+}
+
+static void bits_set(uint64_t *b, size_t off, size_t len)
+{
+  const size_t w0 = off >> 6, w1 = (off + len - 1) >> 6;
+  const uint64_t m0 = ~0ull << (off & 63u);
+  const uint64_t m1 = ~0ull >> (63u - ((off + len - 1) & 63u));
+  if (w0 == w1)
+  {
+    b[w0] |= (m0 & m1);
+    return;
+  }
+  b[w0] |= m0;
+  for (size_t w = w0 + 1; w < w1; w++)
+    b[w] = ~0ull;
+  b[w1] |= m1;
+}
+
+static int cmp_frag_off(const void *a, const void *b)
+{
+  const Frag *x = a, *y = b;
+  return (x->off > y->off) - (x->off < y->off);
+}
+
+/* the text's fragments: each eligible special token, the longest first (ties: lower id), cut left-to-right in one
+   O(N) lead-byte scan + O(M + n_special) counting sort + bitset claim */
+static Frag *partition(const Tokenizer *t, const char *s, size_t len, bool parse_special, size_t *n_out)
+{
+  Hit *hits = NULL;
+  size_t nh = 0, hcap = 0;
+  int32_t first_k = -1;
+  bool multi_k = false;
+  if (t->n_special && len)
+  {
+    if (t->has_single_lead)
+    {
+      const char *end = s + len;
+      for (const char *p = memchr(s, t->single_lead, len); p; p = memchr(p + 1, t->single_lead, (size_t)(end - (p + 1))))
+        if (!collect_at(t, s, (size_t)(p - s), (size_t)(end - p), parse_special, &hits, &nh, &hcap, &first_k, &multi_k))
+          return free(hits), NULL;
+    }
+    else
+      for (size_t i = 0; i < len; i++)
+        if (t->lead_mask[(unsigned char)s[i]] &&
+            !collect_at(t, s, i, len - i, parse_special, &hits, &nh, &hcap, &first_k, &multi_k))
+          return free(hits), NULL;
+  }
+  if (!nh)
+  {
+    free(hits);
+    Frag *one = malloc(sizeof *one);
+    if (!one)
+      return NULL;
+    one[0] = (Frag){0, len, -1}, *n_out = 1;
+    return one;
+  }
+  Frag *chosen = NULL;
+  size_t nc = 0;
+  if (!multi_k)
+  {
+    const size_t xl = t->special_len[first_k];
+    const int32_t id = t->special[first_k];
+    chosen = malloc(nh * sizeof *chosen);
+    if (!chosen)
+      return free(hits), NULL;
+    size_t pos = 0;
+    for (size_t h = 0; h < nh; h++)
+      if (hits[h].off >= pos)
+        chosen[nc++] = (Frag){hits[h].off, xl, id}, pos = hits[h].off + xl;
+    free(hits);
+  }
+  else
+  {
+    size_t stk_cnt[TOK_STACK_SPECIAL];
+    size_t *cnt = (size_t)t->n_special <= TOK_STACK_SPECIAL ? stk_cnt : calloc((size_t)t->n_special, sizeof *cnt);
+    if (!cnt)
+      return free(hits), NULL;
+    if (cnt == stk_cnt)
+      memset(stk_cnt, 0, (size_t)t->n_special * sizeof *stk_cnt);
+    for (size_t h = 0; h < nh; h++)
+      cnt[hits[h].k]++;
+    size_t sum = 0;
+    for (int32_t k = 0; k < t->n_special; k++)
+    {
+      const size_t c = cnt[k];
+      cnt[k] = sum, sum += c;
+    }
+    Hit *sorted = malloc(nh * sizeof *sorted);
+    uint64_t stk_bits[128];
+    const size_t nwords = (len + 63u) / 64u;
+    uint64_t *claimed = nwords <= 128 ? stk_bits : calloc(nwords, sizeof *claimed);
+    chosen = malloc(nh * sizeof *chosen);
+    if (!sorted || !claimed || !chosen)
+    {
+      free(hits), free(sorted), free(chosen);
+      if (cnt != stk_cnt)
+        free(cnt);
+      if (claimed && claimed != stk_bits)
+        free(claimed);
+      return NULL;
+    }
+    if (claimed == stk_bits)
+      memset(stk_bits, 0, nwords * sizeof *stk_bits);
+    for (size_t h = 0; h < nh; h++)
+      sorted[cnt[hits[h].k]++] = hits[h];
+    free(hits);
+    if (cnt != stk_cnt)
+      free(cnt);
+    for (size_t h = 0; h < nh; h++)
+    {
+      const int32_t k = sorted[h].k;
+      const size_t off = sorted[h].off, xl = t->special_len[k];
+      if (bits_free(claimed, off, xl))
+        bits_set(claimed, off, xl), chosen[nc++] = (Frag){off, xl, t->special[k]};
+    }
+    free(sorted);
+    if (claimed != stk_bits)
+      free(claimed);
+    if (nc > 1)
+      qsort(chosen, nc, sizeof *chosen, cmp_frag_off);
+  }
+  Frag *out = malloc((2 * nc + 1) * sizeof *out);
+  if (!out)
+    return free(chosen), NULL;
+  size_t out_n = 0, pos = 0;
+  for (size_t i = 0; i < nc; i++)
+  {
+    if (chosen[i].off > pos)
+      out[out_n++] = (Frag){pos, chosen[i].off - pos, -1};
+    out[out_n++] = chosen[i];
+    pos = chosen[i].off + chosen[i].len;
+  }
+  if (pos < len)
+    out[out_n++] = (Frag){pos, len - pos, -1};
+  free(chosen);
+  *n_out = out_n;
+  return out;
 }
 
 /* a raw fragment's ids: code points (an invalid byte U+FFFD), its pre-tokens, each merged; -1 on OOM */
@@ -248,6 +386,8 @@ static int64_t raw(const Tokenizer *t, RawScratch *sc, const unsigned char *s, s
       wp = sc->word;
     }
     const int32_t whole = t->ignore_merges ? bpe_whole(t->bpe, wp, w) : -1;
+    if (whole < -1)
+      return -1;
     if (whole >= 0)
     {
       if (n < cap)
@@ -256,7 +396,7 @@ static int64_t raw(const Tokenizer *t, RawScratch *sc, const unsigned char *s, s
     }
     else
     {
-      const int64_t added = bpe_word(t->bpe, wp, w, ids + (n < cap ? n : cap), n < cap ? cap - n : 0);
+      const int64_t added = bpe_word(t->bpe, wp, w, ids ? ids + (n < cap ? n : cap) : NULL, n < cap ? cap - n : 0);
       if (added < 0)
         return -1;
       n += (size_t)added;
@@ -300,8 +440,8 @@ int64_t tokenizer_encode_mark(const Tokenizer *t, const char *text, const char *
     }
     else
     {
-      const int64_t added =
-          raw(t, &sc, (const unsigned char *)text + f[i].off, f[i].len, ids + (n < cap ? n : cap), n < cap ? cap - n : 0);
+      const int64_t added = raw(t, &sc, (const unsigned char *)text + f[i].off, f[i].len,
+                                ids ? ids + (n < cap ? n : cap) : NULL, n < cap ? cap - n : 0);
       if (added < 0)
         return scratch_free(&sc), free(f), -1;
       n += (size_t)added;
@@ -319,48 +459,103 @@ int64_t tokenizer_encode(const Tokenizer *t, const char *text, size_t len, bool 
 
 bool tokenizer_has_special(const Tokenizer *t, const char *s, size_t len)
 {
-  return t && s && scan_specials(t, s, len, true, NULL);
+  if (!t || !s || !len || !t->n_special)
+    return false;
+  if (t->has_single_lead)
+  {
+    const char *end = s + len;
+    for (const char *p = memchr(s, t->single_lead, len); p; p = memchr(p + 1, t->single_lead, (size_t)(end - (p + 1))))
+      if (match_longest_at(t, p, (size_t)(end - p), true, 1) >= 0)
+        return true;
+    return false;
+  }
+  for (size_t i = 0; i < len; i++)
+    if (match_longest_at(t, s + i, len - i, true, 1) >= 0)
+      return true;
+  return false;
 }
 
+/* true iff any special token starts at j <= p and spans byte p (i.e. j + xl > p).
+   uses last_lead (largest visited index < i with lead_max >= 2) to skip empty back-windows in O(1) */
+static bool overlaps_special(const Tokenizer *t, const char *s, size_t len, size_t p, size_t i, size_t last_lead)
+{
+  const size_t back = p + 1 > t->max_special_len ? p + 1 - t->max_special_len : 0;
+  if (i > back && last_lead != SIZE_MAX && last_lead >= back)
+  {
+    const size_t hi = last_lead < i ? last_lead : i - 1;
+    for (size_t j = back; j <= hi; j++)
+      if (match_longest_at(t, s + j, len - j, true, p - j + 1) >= 0)
+        return true;
+  }
+  const size_t lo = i > back ? i : back;
+  for (size_t j = lo; j <= p; j++)
+    if (match_longest_at(t, s + j, len - j, true, p - j + 1) >= 0)
+      return true;
+  return false;
+}
+
+/* single-pass O(N) defusal using lead_mask/spec_by_lead/spec_hash: flips canonical first-char byte (or an alternate
+   byte in the match if canonical causes a cascade into another special token), never flipping a byte back into an
+   oscillating original special token so tokenizer_encode_shaped always fails closed when no bit-flip can clear a pair */
 size_t tokenizer_defuse(const Tokenizer *t, char *s, size_t len)
 {
   if (!t || !s || !len || !t->n_special)
     return 0;
-  uint8_t stk[1024];
-  uint8_t *present = (size_t)t->n_special <= sizeof stk ? stk : calloc((size_t)t->n_special, 1);
-  if (!present && !scan_specials(t, s, len, true, NULL))
-    return 0;
-  size_t changed = 0;
-  for (int pass = 0; pass < 4; pass++)
+  size_t changed = 0, last_lead = SIZE_MAX;
+  for (size_t i = 0; i < len;)
   {
-    if (present)
+    if (t->has_single_lead)
     {
-      memset(present, 0, (size_t)t->n_special);
-      if (!scan_specials(t, s, len, true, present))
+      const char *p = memchr(s + i, t->single_lead, len - i);
+      if (!p)
         break;
+      i = (size_t)(p - s);
     }
-    else if (pass && !scan_specials(t, s, len, true, NULL))
-      break;
-    const size_t before = changed;
-    for (int32_t k = 0; k < t->n_special; k++)
+    const int32_t k = match_longest_at(t, s + i, len - i, true, 1);
+    if (k < 0)
     {
-      if (present && !present[k])
-        continue;
-      const char *x = t->text[t->special[k]];
-      const size_t xl = t->special_len[k];
-      for (char *at = xl ? memmem(s, len, x, xl) : NULL; at; at = memmem(at, len - (size_t)(at - s), x, xl))
-      {
-        const unsigned char lead = (unsigned char)at[0];
-        const size_t w = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1; /* its first character */
-        at[w <= xl ? w - 1 : 0] ^= 1;
-        changed++;
-      }
+      if (t->lead_max[(unsigned char)s[i]] >= 2)
+        last_lead = i;
+      i++;
+      continue;
     }
-    if (changed == before)
-      break;
+    const size_t xl = t->special_len[k];
+    const unsigned char lead = (unsigned char)s[i];
+    const size_t w = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1; /* first UTF-8 character */
+    const size_t c0 = w <= xl ? w - 1 : 0;
+    s[i + c0] ^= 1;
+    size_t picked = c0;
+    bool clean = !overlaps_special(t, s, len, i + c0, i, last_lead);
+    if (!clean)
+    {
+      s[i + c0] ^= 1;
+      for (size_t c = 0; c < xl; c++)
+      {
+        if (c == c0)
+          continue;
+        s[i + c] ^= 1;
+        if (!overlaps_special(t, s, len, i + c, i, last_lead))
+        {
+          picked = c, clean = true;
+          break;
+        }
+        s[i + c] ^= 1;
+      }
+      if (!clean) /* every single-byte flip collides (e.g. 1-byte "<" <-> "="): keep canonical flip so shape != text */
+        s[i + c0] ^= 1;
+    }
+    changed++;
+    if (picked > 0 && clean)
+    {
+      /* a strictly shorter prefix special token (len <= picked) may still start at i; re-check i without advancing */
+      const int32_t shorter = match_longest_at(t, s + i, len - i, true, 1);
+      if (shorter >= 0 && t->special_len[shorter] < xl)
+        continue;
+    }
+    if (t->lead_max[(unsigned char)s[i]] >= 2)
+      last_lead = i;
+    i++;
   }
-  if (present && present != stk)
-    free(present);
   return changed;
 }
 

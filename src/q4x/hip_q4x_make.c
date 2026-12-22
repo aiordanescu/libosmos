@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "osmos/gpu/mgpu.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/q8.h"
@@ -20,6 +21,13 @@
 #include "osmos/err.h"
 
 #define F sizeof(float)
+
+static bool df_takes_q4x(void *ctx, uint32_t type, uint32_t rows, uint32_t cols)
+{
+  const Q4xForward *f = ctx;
+  const bool ok_t = mm_known(type) || (f->bf16_mm && type == QTYPE_BF16);
+  return ok_t && mm_fits(type, rows, cols);
+}
 
 void q4x_stage_destroy_body(Q4xForward *f)
 {
@@ -313,7 +321,8 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
         !q4x_room_left(st, "the forward", err))
       return (void)(n_stages > 1u && hipSetDevice(f->device_id)), q4x_forward_destroy(f), NULL;
     st->fixed_bytes += (st->bufs.bytes - bufs_pre_exp) + st->w4_ex.bytes + st->npu_bytes;
-    const bool q8_dims = !st->no_int8 && st->b.q_gidx && w->geo.n_embd % 32 == 0 && w->geo.ff_exp % 32 == 0;
+    const bool q8_dims =
+        !st->no_int8 && st->b.q_gidx && w->geo.n_embd % QTYPE_Q8_0_VALUES == 0 && w->geo.ff_exp % QTYPE_Q8_0_VALUES == 0;
     if (q8_dims && !st->w4a4_experts && (st->exp_tab || st->ex.mem))
       for (int l = st->layer_lo; l < st->layer_hi; l++)
       {
@@ -325,28 +334,15 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   }
   if (n_stages > 1u)
     (void)hipSetDevice(f->device_id);
-  const bool q8_dims = !f->no_int8 && f->b.q_gidx && w->geo.n_embd % 32 == 0 && w->geo.ff_exp % 32 == 0;
+  const bool q8_dims =
+      !f->no_int8 && f->b.q_gidx && w->geo.n_embd % QTYPE_Q8_0_VALUES == 0 && w->geo.ff_exp % QTYPE_Q8_0_VALUES == 0;
   if (q8_dims && f->mtp && f->mtp_exp_tab)
   {
     const Q4xLayer *L = &f->mtp->layer;
     f->mtp_q8_ok = L->exp_gate->type == L->exp_up->type && q8_takes(L->exp_gate->type) && q8_takes(L->exp_down->type);
   }
   if (f->df)
-  {
-    const Q4xDflashGeometry *dg = &f->df->geo;
-    const uint32_t D = (uint32_t)dg->n_embd, q = (uint32_t)(dg->n_heads * dg->head_dim), ff = (uint32_t)dg->ff;
-    const uint32_t kv = (uint32_t)(dg->n_kv_heads * dg->head_dim);
-    bool all_mm = dg->n_layers > 0;
-    for (int l = 0; all_mm && l < dg->n_layers; l++)
-    {
-      const Q4xDflashLayer *L = &f->df->layer[l];
-      all_mm = q4x_mm_takes(f, L->q, q, D, D, q) && q4x_mm_takes(f, L->k, kv, D, D, kv) &&
-               q4x_mm_takes(f, L->v, kv, D, D, kv) && q4x_mm_takes(f, L->out, D, q, q, D) &&
-               q4x_mm_takes(f, L->gate, ff, D, D, ff) && q4x_mm_takes(f, L->up, ff, D, D, ff) &&
-               q4x_mm_takes(f, L->down, D, ff, ff, D);
-    }
-    f->df_all_mm = all_mm;
-  }
+    f->df_all_mm = df_all_mm_ok(f->df, NULL, df_takes_q4x, f);
   f->identity = q4x_compute_identity(f);
   return f;
 }
@@ -418,40 +414,15 @@ float q4x_forward_resident_frac(const Q4xForward *f)
 void q4x_forward_extra_mem(const Q4xForward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
                            size_t note_cap)
 {
-  uint64_t ev = 0, er = 0, eh = 0;
+  MgpuStageMem st[OSMOS_MAX_GPUS];
+  uint32_t n = 0;
   if (f && f->n_stages > 1u)
-  {
-    for (uint32_t d = 1; d < f->n_stages; d++)
+    for (uint32_t d = 0; d < f->n_stages && d < OSMOS_MAX_GPUS; d++)
     {
-      const Q4xForward *st = f->stages[d];
-      if (!st || !st->ledger)
-        continue;
-      eh += ledger_taken(st->ledger);
-      if (ledger_is_discrete(st->ledger))
-        ev += ledger_vram_taken(st->ledger), er += ledger_ram_taken(st->ledger);
+      const Q4xForward *s = f->stages[d];
+      st[n++] = s ? (MgpuStageMem){s->device_id, s->layer_lo, s->layer_hi, s->ledger} : (MgpuStageMem){0};
     }
-    if (note && note_cap)
-    {
-      int off = snprintf(note, note_cap, "%u GPUs [", f->n_stages);
-      for (uint32_t d = 0; d < f->n_stages && off > 0 && (size_t)off < note_cap; d++)
-      {
-        const Q4xForward *st = f->stages[d];
-        const double gb = st && st->ledger ? (double)ledger_vram_taken(st->ledger) / (double)(1ull << 30) : 0.0;
-        off += snprintf(note + off, note_cap - (size_t)off, "%s%d:L%d..%d (%.1f GiB)", d ? ", " : "",
-                        st->device_id, st->layer_lo, st->layer_hi - 1, gb);
-      }
-      if (off > 0 && (size_t)off + 1u < note_cap)
-        note[off] = ']', note[off + 1] = '\0';
-    }
-  }
-  else if (note && note_cap)
-    note[0] = '\0';
-  if (vram)
-    *vram = ev;
-  if (ram)
-    *ram = er;
-  if (held)
-    *held = eh;
+  mgpu_extra_mem(st, n, vram, ram, held, note, note_cap);
 }
 
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us)

@@ -12,7 +12,6 @@
    before </think>, the content before the first <function, each call's params - CDATA verbatim, else unescaped -
    typed by its tool's schema */
 
-#define MAX_PARAMS 64 /* a call's parameters read at most - more refused, not cut (a tool schema's are a handful) */
 #define CALL_OPEN "<function name=\""
 #define PARAM_OPEN "<param name=\""
 
@@ -36,63 +35,34 @@ static bool attr(Span *rest, Span *name)
 
 static bool mc5_name_ok(Span s) { return qchat_name_ok(s.p, s.n) && !memchr(s.p, '"', s.n); }
 
-/* &lt; &gt; &quot; &apos; &amp; unescaped (vLLM's minicpm5xml parser's), zero-copy when no '&', bulk-copied between hits */
-static Span unescape(Span s, JsonBuf *u)
-{
-  const char *amp = memchr(s.p, '&', s.n);
-  if (!amp)
-    return s;
-  static const struct
-  {
-    const char *ent;
-    size_t len;
-    char ch;
-  } map[5] = {{"&lt;", 4, '<'}, {"&gt;", 4, '>'}, {"&quot;", 6, '"'}, {"&apos;", 6, '\''}, {"&amp;", 5, '&'}};
-  size_t i = 0;
-  while (i < s.n)
-  {
-    const char *hit = memchr(s.p + i, '&', s.n - i);
-    if (!hit)
-    {
-      json_put(u, s.p + i, s.n - i);
-      break;
-    }
-    const size_t at = (size_t)(hit - s.p);
-    if (at > i)
-      json_put(u, s.p + i, at - i);
-    size_t e = 0;
-    for (; e < 5; e++)
-      if (s.n - at >= map[e].len && !memcmp(s.p + at, map[e].ent, map[e].len))
-        break;
-    if (e < 5)
-      json_put(u, &map[e].ch, 1), i = at + map[e].len;
-    else
-      json_put(u, "&", 1), i = at + 1;
-  }
-  return (Span){u->p ? u->p : "", u->n};
-}
-
 static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *shape, const char *text, char *err)
 {
-  Span fn, names[MAX_PARAMS];
+  Span fn;
   if (!cspan_take(rest, CALL_OPEN) || !attr(rest, &fn))
     return osmos_fail(err, "a tool call's <function name=\"..\"> malformed (a call with no name)");
   fn = cspan_on(fn, shape, text);
   if (!mc5_name_ok(fn))
     return osmos_fail(err, "a tool call's <function name=\"..\"> malformed (a call with no name)");
   JsonBuf args = {0};
-  size_t n = 0;
-  bool ok = true;
+  ChatParams seen;
+  chat_params_init(&seen, false);
+  bool ok = true, oom = false;
   json_puts(&args, "{");
   while (ok && cspan_take(rest, PARAM_OPEN))
   {
     Span key, raw;
     JsonBuf u = {0};
-    ok = attr(rest, &key) && n < MAX_PARAMS;
+    ok = attr(rest, &key);
     if (ok)
       key = cspan_on(key, shape, text), ok = mc5_name_ok(key);
-    for (size_t i = 0; ok && i < n; i++)
-      ok = !(names[i].n == key.n && !memcmp(names[i].p, key.p, key.n));
+    if (ok)
+    {
+      const int dup = chat_params_add(&seen, key.p, key.n);
+      if (dup < 0)
+        oom = true, ok = false;
+      else if (dup == 0)
+        ok = false;
+    }
     if (ok && cspan_take(rest, "<![CDATA["))
     {
       Span inner;
@@ -105,20 +75,22 @@ static bool call(Span *rest, const Json *tools, JsonBuf *calls, const char *shap
       Span inner;
       ok = cspan_upto(rest, "</param>", &inner);
       if (ok)
-        raw = unescape(cspan_on(inner, shape, text), &u);
+        raw = cspan_unescape_xml(cspan_on(inner, shape, text), &u, false);
     }
     if (ok && u.oom)
-      return free(u.p), free(args.p), osmos_fail(err, "out of memory");
+      oom = true, ok = false;
     if (ok)
     {
-      json_puts(&args, n ? ", " : ""), json_dump_string(&args, key.p, key.n), json_puts(&args, ": ");
+      json_puts(&args, seen.n > 1 ? ", " : ""), json_dump_string(&args, key.p, key.n), json_puts(&args, ": ");
       chat_arg_value(&args, raw.p, raw.n, chat_arg_schema(tools, fn.p, fn.n, key.p, key.n));
-      names[n++] = key;
     }
     free(u.p);
   }
+  chat_params_free(&seen);
   if (!ok)
-    return free(args.p), osmos_fail(err, "a tool call's param malformed, unclosed (a param or a CDATA), or repeated");
+    return free(args.p), osmos_fail(err, "%s",
+                                    oom ? "out of memory"
+                                        : "a tool call's param malformed, unclosed (a param or a CDATA), or repeated");
   json_puts(&args, "}");
   if (!cspan_take(rest, "</function>"))
     return free(args.p), osmos_fail(err, "a tool call not closed by </function>");

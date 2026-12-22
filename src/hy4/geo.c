@@ -7,13 +7,11 @@
 #include "osmos/hy4/weights.h"
 
 #define ARCH "hy_v4_flash"
-#define DIM_MAX (1 << 24)
 #define CTX_MAX (1 << 30)
 #define SIGMOID_GATING 2 /* llama.cpp's expert_gating_func: 1 softmax, 2 sigmoid */
 #define HY4_GEO_MAX_EMBD 9984      /* hc_dot_kernel LDS: 2*4*(4*D/32)*4 + 9*256*4 <= 48 KiB (multiple of 32) */
 #define HY4_GEO_MAX_HEADS 128      /* HY4_MAX_HEADS */
 #define HY4_GEO_MAX_LATENT 512     /* HY4_MLA_MAX_LATENT */
-#define HY4_GEO_MAX_ROPE 128       /* mla_row.h kMaxRope */
 #define HY4_GEO_MAX_KEYS 4096      /* HY4_MLA_MAX_KEYS */
 #define HY4_GEO_MAX_IX_HEADS 16    /* hy4.hip ix_score* */
 #define HY4_GEO_MAX_IX_DIM 128     /* hy4.hip kIxDim */
@@ -69,8 +67,8 @@ static bool layer_kinds(GgufMeta *m, Hy4Geometry *g, int blocks)
   {
     indexed[l] = ((const uint8_t *)ix->v.items)[l] != 0;
     if (heads[l] < 1 || heads[l] > HY4_GEO_MAX_HEADS ||
-        (uint64_t)heads[l] * (uint64_t)g->v_dim > (uint64_t)DIM_MAX ||
-        (uint64_t)heads[l] * (uint64_t)(g->nope_dim + g->rope_dim) > (uint64_t)DIM_MAX)
+        (uint64_t)heads[l] * (uint64_t)g->v_dim > (uint64_t)GGUF_DIM_MAX ||
+        (uint64_t)heads[l] * (uint64_t)(g->nope_dim + g->rope_dim) > (uint64_t)GGUF_DIM_MAX)
       return meta_fail(m, ARCH ".attention.head_count", "a layer's heads out of range");
     if (indexed[l] == sliding[l])
       return meta_fail(m, ARCH ".attention.indexer.types", "a layer both sliding and indexed, or neither");
@@ -85,10 +83,12 @@ static bool engram(GgufMeta *m, Hy4Geometry *g)
   int pad = 0;
   if (!meta_layers(m, ARCH ".ple.layers", g->n_layers, g->engram, &g->n_engram) ||
       !meta_uint_in(m, ARCH ".ple.ngram_size", 2, HY4_GEO_MAX_NGRAM, &g->engram_ngram) ||
-      !meta_uint_in(m, ARCH ".ple.heads_per_ngram", 1, DIM_MAX, &g->engram_heads) ||
+      !meta_uint_in(m, ARCH ".ple.heads_per_ngram", 1, HY4_MAX_ENGRAM_COLS, &g->engram_heads) ||
       !meta_uint_in(m, ARCH ".embedding_length_per_layer_input", 1, HY4_GEO_MAX_ENGRAM_DIM, &g->engram_dim) ||
       !meta_uint_in(m, ARCH ".engram.pad_token_id", 0, g->n_vocab - 1, &pad))
     return false;
+  if ((uint64_t)(g->engram_ngram - 1) * (uint64_t)g->engram_heads > HY4_MAX_ENGRAM_COLS)
+    return meta_fail(m, ARCH ".ple.heads_per_ngram", "engram columns exceed HY4_MAX_ENGRAM_COLS");
   if (g->n_engram < 1 || g->n_engram > HY4_MAX_ENGRAM)
     return meta_fail(m, ARCH ".ple.layers", "no Engram layer, or more than this build keeps");
   g->engram_pad = pad;
@@ -111,8 +111,8 @@ bool hy4_geometry(const Gguf *model, Hy4Geometry *g, char err[OSMOS_ERR])
   g->n_layers = blocks - g->n_nextn;
   const bool ok =
       meta_uint_in(&m, ARCH ".embedding_length", 1, HY4_GEO_MAX_EMBD, &g->n_embd) &&
-      meta_uint_in(&m, ARCH ".vocab_size", 1, DIM_MAX, &g->n_vocab) &&
-      meta_uint_in(&m, ARCH ".feed_forward_length", 1, DIM_MAX, &g->n_ff) &&
+      meta_uint_in(&m, ARCH ".vocab_size", 1, GGUF_DIM_MAX, &g->n_vocab) &&
+      meta_uint_in(&m, ARCH ".feed_forward_length", 1, GGUF_DIM_MAX, &g->n_ff) &&
       meta_uint_in(&m, ARCH ".context_length", 1, CTX_MAX, &ctx) &&
       meta_real(&m, ARCH ".attention.layer_norm_rms_epsilon", &g->rms_eps) &&
       meta_uint_in(&m, ARCH ".hyper_connection.count", HY4_MAX_HC, HY4_MAX_HC, &g->hc) &&
@@ -122,16 +122,16 @@ bool hy4_geometry(const Gguf *model, Hy4Geometry *g, char err[OSMOS_ERR])
       meta_real(&m, ARCH ".hyper_connection.magnitude", &g->hc_magnitude) &&
       /* MLA: one latent geometry, the cache's row the latent and its rope (MQA: one KV head) */
       meta_uint_is(&m, ARCH ".attention.head_count_kv", 1) &&
-      meta_uint_in(&m, ARCH ".attention.q_lora_rank", 1, DIM_MAX, &g->q_lora) &&
+      meta_uint_in(&m, ARCH ".attention.q_lora_rank", 1, GGUF_DIM_MAX, &g->q_lora) &&
       meta_uint_in(&m, ARCH ".attention.kv_lora_rank", 64, HY4_GEO_MAX_LATENT, &g->kv_lora) &&
       (g->kv_lora % 64 == 0 || meta_fail(&m, ARCH ".attention.kv_lora_rank", "not a multiple of 64")) &&
       meta_uint_in(&m, ARCH ".rope.dimension_count", 4, HY4_GEO_MAX_ROPE, &g->rope_dim) &&
       (g->rope_dim % 4 == 0 || meta_fail(&m, ARCH ".rope.dimension_count", "not a multiple of 4")) &&
-      meta_uint_in(&m, ARCH ".attention.key_length", 1, DIM_MAX, &key) &&
+      meta_uint_in(&m, ARCH ".attention.key_length", 1, GGUF_DIM_MAX, &key) &&
       (key == g->kv_lora + g->rope_dim || meta_fail(&m, ARCH ".attention.key_length", "not the latent and its rope")) &&
       meta_uint_is(&m, ARCH ".attention.value_length", (uint64_t)g->kv_lora) &&
-      meta_uint_in(&m, ARCH ".attention.key_length_mla", g->rope_dim + 1, DIM_MAX, &key_mla) &&
-      meta_uint_in(&m, ARCH ".attention.value_length_mla", 8, DIM_MAX, &g->v_dim) &&
+      meta_uint_in(&m, ARCH ".attention.key_length_mla", g->rope_dim + 1, GGUF_DIM_MAX, &key_mla) &&
+      meta_uint_in(&m, ARCH ".attention.value_length_mla", 8, GGUF_DIM_MAX, &g->v_dim) &&
       (g->v_dim % 8 == 0 || meta_fail(&m, ARCH ".attention.value_length_mla", "not a multiple of 8")) &&
       (g->nope_dim = key_mla - g->rope_dim) > 0 &&
       (g->nope_dim % 32 == 0 || meta_fail(&m, ARCH ".attention.key_length_mla", "nope_dim not a multiple of 32")) &&
@@ -163,12 +163,12 @@ bool hy4_geometry(const Gguf *model, Hy4Geometry *g, char err[OSMOS_ERR])
       meta_uint_in(&m, ARCH ".expert_count", 1, HY4_GEO_MAX_EXPERTS, &g->n_experts) &&
       meta_uint_in(&m, ARCH ".expert_used_count", 1,
                    g->n_experts < HY4_GEO_MAX_USED ? g->n_experts : HY4_GEO_MAX_USED, &g->n_used) &&
-      meta_uint_in(&m, ARCH ".expert_feed_forward_length", 1, DIM_MAX, &g->ff_exp) &&
-      meta_uint_in(&m, ARCH ".expert_latent_length", 1, DIM_MAX, &g->latent) &&
-      meta_uint_in(&m, ARCH ".expert_shared_count", 1, DIM_MAX, &g->n_shexp) &&
-      ((uint64_t)g->ff_exp * (uint64_t)g->n_shexp <= (uint64_t)DIM_MAX ||
+      meta_uint_in(&m, ARCH ".expert_feed_forward_length", 1, GGUF_DIM_MAX, &g->ff_exp) &&
+      meta_uint_in(&m, ARCH ".expert_latent_length", 1, GGUF_DIM_MAX, &g->latent) &&
+      meta_uint_in(&m, ARCH ".expert_shared_count", 1, GGUF_DIM_MAX, &g->n_shexp) &&
+      ((uint64_t)g->ff_exp * (uint64_t)g->n_shexp <= (uint64_t)GGUF_DIM_MAX ||
        meta_fail(&m, ARCH ".expert_shared_count", "shared expert width overflows")) &&
-      meta_uint_in(&m, ARCH ".expert_gating_func", 0, DIM_MAX, &gating) &&
+      meta_uint_in(&m, ARCH ".expert_gating_func", 0, GGUF_DIM_MAX, &gating) &&
       (gating == SIGMOID_GATING || meta_fail(&m, ARCH ".expert_gating_func", "not the sigmoid router")) &&
       (meta_flag_set(&m, ARCH ".expert_weights_norm") ||
        meta_fail(&m, ARCH ".expert_weights_norm", "the picked experts' weights not normalized")) &&

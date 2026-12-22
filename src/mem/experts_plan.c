@@ -15,9 +15,9 @@ static int rank_cmp_u32(const void *a, const void *b, void *ctx)
 
 uint32_t *experts_order(uint32_t layers, uint32_t experts, const uint64_t *picks, bool per_layer)
 {
-  const size_t n = (size_t)layers * experts;
-  if (!n)
+  if (!layers || !experts || (uint64_t)layers > UINT32_MAX / experts)
     return NULL;
+  const size_t n = (size_t)layers * experts;
   uint32_t *order = malloc(n * sizeof *order);
   if (!order)
     return NULL;
@@ -61,8 +61,10 @@ bool experts_host_copy(void *dst, const void *src, uint64_t bytes, void *ctx)
 
 const void **experts_ready_tab(const Membrane *mem, uint32_t layers, uint32_t experts, uint32_t parts)
 {
+  if (!mem || !layers || !experts || (uint64_t)layers > UINT32_MAX / experts || !parts || parts > POOL_PARTS)
+    return NULL;
   const size_t n = (size_t)layers * experts;
-  if (!mem || !n || !parts || parts > POOL_PARTS)
+  if (n > SIZE_MAX / parts / sizeof(void *))
     return NULL;
   const void **tab = malloc(n * parts * sizeof *tab);
   if (!tab)

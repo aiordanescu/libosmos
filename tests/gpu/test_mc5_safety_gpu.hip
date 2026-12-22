@@ -1506,6 +1506,35 @@ static void test_mc5_model_invariants() {
     q4x_dflash_destroy(df);
     gguf_destroy(dg);
   }
+  // 17c. --int4 --int4-dense decode at n = 65 (> MC5_W4_SIDE_TOKENS = 64) MUST match 64 + 1 bit-for-bit (0-ULP)
+  {
+    constexpr uint32_t kN65 = 65u, kN64 = 64u, kOne = 1u;
+    int32_t tok65[kN65];
+    for (uint32_t i = 0; i < kN65; i++) tok65[i] = (int32_t)(100 + i * 7);
+    Mc5Options o = {};
+    o.max_ctx = 128, o.max_tokens = 80, o.logit_rows = 80, o.kv_tokens = 1024, o.budget = FIT_BUDGET_NOW;
+    o.int4 = true, o.int4_dense = true;
+    Mc5Forward *f = mc5_forward_create(w, &o, err);
+    CHECK(f && mc5_forward_whole(f));
+    Mc5Seq *sa = mc5_seq_create(f, err), *sb = mc5_seq_create(f, err);
+    CHECK(sa && sb);
+    CHECK(mc5_step_runs(f, &sa, &kN65, 1, tok65, err));
+    std::vector<float> log65(V), log64_1(V);
+    const float *la = mc5_row_logits(f, kN65 - 1);
+    CHECK(la != nullptr);
+    HIP_OK(hipMemcpy(log65.data(), la, (size_t)V * 4, hipMemcpyDeviceToHost));
+    CHECK(mc5_step_runs(f, &sb, &kN64, 1, tok65, err));
+    CHECK(mc5_step_runs(f, &sb, &kOne, 1, tok65 + kN64, err));
+    const float *lb = mc5_row_logits(f, 0);
+    CHECK(lb != nullptr);
+    HIP_OK(hipMemcpy(log64_1.data(), lb, (size_t)V * 4, hipMemcpyDeviceToHost));
+    CHECK(memcmp(log65.data(), log64_1.data(), (size_t)V * 4) == 0);
+    mc5_seq_destroy(sb);
+    mc5_seq_destroy(sa);
+    mc5_forward_destroy(f);
+    printf("  mc5 --int4 --int4-dense decode n=65 == 64+1 (0-ULP) ok\n");
+  }
+
   mc5_weights_destroy(w);
   gguf_destroy(g);
   printf("  mc5 model-backed invariants (streamed==resident 0-ULP, fused output_norm 0-ULP, small max_tokens cap) ok\n");

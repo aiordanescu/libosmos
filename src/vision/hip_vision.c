@@ -236,12 +236,17 @@ static void scratch_plan(OsmosVision *v, GpuWant want[SCRATCH_BUFS], uint64_t *t
   const uint64_t n = v->max_n, n_pad = whole(v->max_n, VIT_QUERIES), e = s->n_embd, k = 3ull * s->patch * s->patch;
   const uint64_t ff_t = is_pixtral ? 2ull * s->n_ff : (uint64_t)s->n_ff;
   const uint64_t mid_t = is_muse ? ((uint64_t)s->mm_mid + 3u) / 4u : 0;
+  const uint64_t proj_t = is_pixtral ? ((uint64_t)s->proj_dim + 3u) / 4u : 0;
   uint64_t wide_t = 3 * e > ff_t ? 3 * e : ff_t;
   if (mid_t > wide_t)
     wide_t = mid_t;
+  if (proj_t > wide_t)
+    wide_t = proj_t;
   uint64_t x16_cols = v->ffp > 4 * e ? v->ffp : 4 * e; /* (the merger's x16: n / 4 rows of 4 e) */
   if (s->mm_mid > x16_cols)
     x16_cols = s->mm_mid;
+  if (is_pixtral && s->proj_dim > x16_cols)
+    x16_cols = s->proj_dim;
   const uint64_t head = vit_head_bytes((uint32_t)n_pad, s->n_head, s->head_dim);
   const uint64_t rt_rows = is_muse ? (uint64_t)v->max_pos + 1u : (uint64_t)v->max_pos;
   const uint64_t tables = rt_rows * (s->head_dim / 4) * F;
@@ -462,6 +467,16 @@ bool vision_tap(OsmosVision *v, float *host, const float *dev, uint64_t bytes, c
   return !host || osmos_hip(hipMemcpyAsync(host, dev, bytes, hipMemcpyDeviceToHost, v->stream), err, "a tap's copy");
 }
 
+bool vision_layer_taps(OsmosVision *v, const OsmosVisionTaps *taps, uint32_t i, uint32_t n, char *err)
+{
+  if (!taps)
+    return true;
+  const uint64_t bytes = (uint64_t)n * v->s.n_embd * F;
+  return vision_tap(v, i == 0 ? taps->block_first : NULL, v->h, bytes, err) &&
+         vision_tap(v, i + 1u == v->s.n_layer ? taps->block_last : NULL, v->h, bytes, err) &&
+         vision_tap(v, taps->blocks ? taps->blocks + (uint64_t)i * n * v->s.n_embd : NULL, v->h, bytes, err);
+}
+
 #define RUN(call, what) (ok = ok && ((call) || osmos_fail(err, "%s: not launched", what)))
 
 static bool block_pixtral(OsmosVision *v, const VitLayer *L, uint32_t n, uint32_t gw, char *err)
@@ -578,13 +593,7 @@ bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t 
     RUN(vit_rmsnorm(v->a, n, e, v->pre_w, s->eps, v->h, NULL, 1, v->overflow, v->stream), "pre_ln");
     ok = ok && vision_tap(v, taps ? taps->embed : NULL, v->h, (uint64_t)n * e * F, err);
     for (uint32_t i = 0; ok && i < s->n_layer; i++)
-    {
-      ok = block_pixtral(v, &v->layer[i], n, gw, err);
-      ok = ok && vision_tap(v, taps && i == 0 ? taps->block_first : NULL, v->h, (uint64_t)n * e * F, err) &&
-           vision_tap(v, taps && i + 1 == s->n_layer ? taps->block_last : NULL, v->h, (uint64_t)n * e * F, err) &&
-           vision_tap(v, taps && taps->blocks ? taps->blocks + (uint64_t)i * n * e : NULL, v->h, (uint64_t)n * e * F,
-                      err);
-    }
+      ok = block_pixtral(v, &v->layer[i], n, gw, err) && vision_layer_taps(v, taps, i, n, err);
     RUN(vit_rmsnorm(v->h, n, e, v->post_w, s->eps, taps && taps->post_ln ? v->a : NULL, v->x16, mg * mg, v->overflow,
                     v->stream),
         "post_ln");
@@ -617,13 +626,7 @@ bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t 
         "patch embedding");
     ok = ok && vision_tap(v, taps ? taps->embed : NULL, v->h, (uint64_t)n * e * F, err);
     for (uint32_t i = 0; ok && i < s->n_layer; i++)
-    {
-      ok = block(v, &v->layer[i], n, gw, err);
-      ok = ok && vision_tap(v, taps && i == 0 ? taps->block_first : NULL, v->h, (uint64_t)n * e * F, err) &&
-           vision_tap(v, taps && i + 1 == s->n_layer ? taps->block_last : NULL, v->h, (uint64_t)n * e * F, err) &&
-           vision_tap(v, taps && taps->blocks ? taps->blocks + (uint64_t)i * n * e : NULL, v->h, (uint64_t)n * e * F,
-                      err);
-    }
+      ok = block(v, &v->layer[i], n, gw, err) && vision_layer_taps(v, taps, i, n, err);
     RUN(vit_layernorm(v->h, n, e, v->post_w, v->post_b, s->eps, taps && taps->post_ln ? v->a : NULL, v->x16, mg * mg,
                       v->overflow, v->stream),
         "the merger's norm");

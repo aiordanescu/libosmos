@@ -29,16 +29,6 @@ void reply_make_boot_tag(char out[16])
   out[n] = '-', out[n + 1] = 0;
 }
 
-static bool closed(int fd)
-{
-  char c;
-  ssize_t k;
-  do
-    k = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-  while (k < 0 && errno == EINTR);
-  return k == 0 || (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
-}
-
 /* fetch tokens since *seen; keepalive timer advances ONLY on actual bytes flushed to s->fd */
 bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
 {
@@ -66,7 +56,7 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
         break;
       }
     }
-    int64_t wait_ms = WAIT_MS;
+    int64_t wait_ms = REPLY_WAIT_MS;
     if (s->stream && !s->gone)
     {
       const int64_t elapsed = api_now_ms() - s->last_emit_ms;
@@ -85,7 +75,7 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
     t.tv_nsec += (wait_ms % 1000) * 1000000L;
     t.tv_sec += t.tv_nsec / 1000000000L, t.tv_nsec %= 1000000000L;
     pthread_cond_timedwait(&r->cv, &r->mu, &t);
-    if (*seen == r->n && !r->done && !s->gone && closed(s->fd))
+    if (*seen == r->n && !r->done && !s->gone && api_fd_closed(s->fd))
     {
       s->gone = true;
       break;
@@ -130,10 +120,11 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
     free(tok);
   *seen = to;
   /* check client disconnect periodically when nothing has been written recently (both non-stream and quiet stream) */
-  if (!done && !s->gone && now - s->last_closed_ms >= 100 && (!s->stream || now - s->last_emit_ms >= 100))
+  if (!done && !s->gone && now - s->last_closed_ms >= REPLY_CLOSE_PROBE_MS &&
+      (!s->stream || now - s->last_emit_ms >= REPLY_CLOSE_PROBE_MS))
   {
     s->last_closed_ms = now;
-    if (closed(s->fd))
+    if (api_fd_closed(s->fd))
       s->gone = true;
   }
   return !done;

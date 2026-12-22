@@ -6,8 +6,10 @@
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/overflow.h"
+#include "osmos/gpu/step_common.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/ink2/forward.h"
 #include "osmos/ink2/mtp.h"
@@ -211,7 +213,6 @@ struct Ink2Forward
   /* streamed-only MoE host/pinned/device staging (NULL when f->whole) */
   uint32_t *m_at, *m_by, *m_run;
   int32_t *m_gidx, *m_hidx;
-  uint64_t *m_key;
   MoeEntry *m_ent;
   const void *(*m_ex)[POOL_PARTS];
   bool *m_cold;
@@ -252,6 +253,8 @@ static inline uint64_t ink2_table_bytes(uint64_t P, uint64_t E)
 double ink2_pf_now(void);
 void ink2_pf(Ink2Forward *f, int b);
 
+#define INK2_SPIN_TOKENS 64u /* max tokens per step for busy-spin stream wait (else sleep-backoff) */
+
 /* hip_ink2_bufs.c */
 bool ink2_dalloc(Ink2Forward *f, void **p, uint64_t bytes);
 bool ink2_room_left_past(Ink2Forward *f, uint64_t more, const char *after, char *err);
@@ -259,6 +262,7 @@ bool ink2_room_left(Ink2Forward *f, const char *after, char *err);
 bool ink2_buffers(Ink2Forward *f, char *err);
 bool ink2_kv_pool_make(Ink2Forward *f, uint32_t kv_tokens, char *err);
 bool ink2_stream_bufs_make(Ink2Forward *f, char *err);
+uint64_t ink2_mtp_attn_scratch_one(const Ink2Forward *f, uint32_t B);
 uint64_t ink2_mtp_scratch_bytes(const Ink2Forward *f);
 void ink2_mtp_bind_scratch(Ink2Forward *f);
 

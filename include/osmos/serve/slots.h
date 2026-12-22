@@ -22,7 +22,7 @@ typedef struct SlotsOptions
   double gb;           /* the folder's .bin bytes at most, in GiB (<= 0: no cap) */
   uint32_t min_tokens; /* a conversation shorter is not kept */
   double days;         /* a folder's conversation unused longer is removed at start (<= 0: never) */
-  uint64_t identity;   /* the model and build a state is for (forward_identity): another's is removed at start */
+  uint64_t identity;   /* the model and build a state is for (forward_identity): another's is ignored at start */
   bool async_spill;    /* offload RAM -> folder spills to a background writer thread (RAM stays readable until done) */
 } SlotsOptions;
 
@@ -45,6 +45,10 @@ typedef bool (*SlotsLoad)(void *ctx, uint64_t bytes, StateSource src, void *src_
 bool slots_put_stream(Slots *s, const int32_t *tokens, uint32_t n, uint64_t bytes, SlotsSave save, void *ctx,
                       bool *kept, char err[OSMOS_ERR]);
 int64_t slots_find(const Slots *s, const int32_t *prompt, uint32_t n, uint32_t beyond, uint32_t *len);
+/* if exact (tokens, n) is already kept (RAM, spilling, or folder), bump its LRU recency and return true */
+bool slots_touch(Slots *s, const int32_t *tokens, uint32_t n);
+/* reap any completed background spills so finished spill buffers are freed promptly during read/idle periods */
+void slots_poll(Slots *s);
 uint32_t slots_shared(const Slots *s, const int32_t *prompt, uint32_t n);
 /* protect entry id from LRU eviction (and bump its recency) during a swap; id < 0 clears the pin */
 void slots_pin(Slots *s, int64_t id);
@@ -73,12 +77,13 @@ Slots
   kept under `gb` (its least recently used removed - never the one just written, so one larger than the cap stays).
   a kept conversation is two files, slot-<hash>.bin (the state) and slot-<hash>.meta (SLOTS_META_MAGIC, the identity,
   the state's bytes, when it was last used, the tokens, a checksum), each written under a temporary name and renamed.
-  one thread (the server's loop): no locks.
+  API calls are single-threaded (the server's loop); async_spill offloads RAM -> folder writes to a mutex-guarded worker.
 
 slots_create
-  the store, the folder (if any) created and indexed: a .meta that is damaged, of another identity or magic, older
-  than `days`, or whose .bin is missing or not its size is removed with its .bin; a .bin without a .meta too. NULL,
-  the reason in err, for no options, cap 0 or a folder that cannot be made or read.
+  the store, the folder (if any) created and indexed: a .meta that is damaged or of another magic, older than `days`,
+  or whose .bin is missing or not its size is removed with its .bin (another identity's valid .meta/.bin is preserved so
+  servers for different models can share a folder); a stale .bin without a .meta too. NULL, the reason in err, for no
+  options, cap 0 or a folder that cannot be made or read.
 
 slots_destroy
   RAM's conversations freed - not written (slots_flush first to keep them); the folder's stay. NULL is nothing.
@@ -101,6 +106,7 @@ slots_flush
   every conversation in RAM to the folder (the end of a run), then the folder under gb. false without a folder or for
   a write that failed.
 
-slots_in_ram / slots_in_dir / slots_dir_bytes
-  the conversations in RAM, in the folder, and the folder's .bin bytes.
+slots_in_ram / slots_ram_bytes / slots_in_dir / slots_dir_bytes
+  the conversations in RAM, live RAM bytes held (RAM entries plus in-flight async spill buffers), conversations in the
+  folder, and the folder's .bin bytes.
 */

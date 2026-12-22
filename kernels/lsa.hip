@@ -236,10 +236,11 @@ __device__ inline void index_run_body(const LsaIndexRun& run, uint32_t psh, uint
   y[d] = s;
   __syncthreads();
   if (d == 0) {
+    constexpr double kNormFloor = 1e-12;  // F64 L2-norm clamp floor (prevents div-by-zero on zero index vectors)
     double n = 0.0;
     for (int k = 0; k < LSA_DIM; k++) n = __dadd_rn(n, __dmul_rn(y[k], y[k]));
     n = sqrt(n);
-    *norm = n < 1e-12 ? 1e-12 : n;
+    *norm = n < kNormFloor ? kNormFloor : n;
   }
   __syncthreads();
   const float v = (float) (y[d] / *norm);

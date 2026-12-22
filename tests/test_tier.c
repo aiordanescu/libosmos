@@ -1,5 +1,6 @@
 /* Pure-host unit tests for bandwidth-ranked memory tiering, multi-GPU layer split, and --devices parsing */
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -35,6 +36,17 @@ static void test_tier_sort(void)
   assert(eq[0].kind == MEM_TIER_VRAM);
   assert(eq[1].kind == MEM_TIER_RAM);
   assert(eq[2].kind == MEM_TIER_NVME);
+
+  /* NaN bandwidths must sort deterministically after finite tiers and preserve strict weak ordering */
+  MemTier nan_t[3] = {
+      {MEM_TIER_VRAM, 1, NAN, 10 * GIB},
+      {MEM_TIER_VRAM, 0, NAN, 10 * GIB},
+      {MEM_TIER_RAM, -1, 100.0, 10 * GIB},
+  };
+  mem_tier_sort(nan_t, 3);
+  assert(nan_t[0].kind == MEM_TIER_RAM);
+  assert(nan_t[1].kind == MEM_TIER_VRAM && nan_t[1].device == 0);
+  assert(nan_t[2].kind == MEM_TIER_VRAM && nan_t[2].device == 1);
   printf("  tier_sort: ok\n");
 }
 
@@ -160,6 +172,20 @@ static void test_gpu_layer_split(void)
   assert(!mem_gpu_layer_split(40, lb, 0, (uint64_t[]){10 * GIB}, (uint64_t[]){0}, (double[]){100.0}, lo, hi));
   assert(!mem_gpu_layer_split(40, lb, OSMOS_MAX_GPUS + 1, (uint64_t[]){10 * GIB}, (uint64_t[]){0}, (double[]){100.0},
                               lo, hi));
+  /* Non-finite bandwidths must fail closed */
+  assert(!mem_gpu_layer_split(4, lb, 2, (uint64_t[]){10 * GIB, 10 * GIB}, (uint64_t[]){0, 0},
+                              (double[]){INFINITY, 100.0}, lo, hi));
+  assert(!mem_gpu_layer_split(4, lb, 2, (uint64_t[]){10 * GIB, 10 * GIB}, (uint64_t[]){0, 0},
+                              (double[]){NAN, 100.0}, lo, hi));
+  /* Near-UINT64_MAX VRAM must saturate suffix_avail without wrapping to 0 */
+  {
+    const uint64_t lb3[3] = {1 * GIB, 1 * GIB, 1 * GIB};
+    const uint64_t vram3[3] = {2 * GIB, 1ull << 63, 1ull << 63};
+    const uint64_t fixed3[3] = {0, 0, 0};
+    const double bw3[3] = {100.0, 100.0, 100.0};
+    assert(mem_gpu_layer_split(3, lb3, 3, vram3, fixed3, bw3, lo, hi));
+    assert(lo[0] == 0 && hi[2] == 3);
+  }
   printf("  gpu_layer_split: ok\n");
 }
 
@@ -184,6 +210,9 @@ static void test_parse_devices(void)
   assert(!mem_parse_devices("0,2", 2, devs, &n, &is_auto, err) && err[0]);
   assert(!mem_parse_devices("0,abc", 4, devs, &n, &is_auto, err) && err[0]);
   assert(!mem_parse_devices("0,1,2,3,4,5,6,7,8", 16, devs, &n, &is_auto, err) && err[0]);
+  /* Duplicate detection must still work when out_devs == NULL, and explicit IDs must fail when max_devs == 0 */
+  assert(!mem_parse_devices("0,0", 2, NULL, &n, &is_auto, err) && err[0]);
+  assert(!mem_parse_devices("0", 0, devs, &n, &is_auto, err) && err[0]);
   printf("  parse_devices: ok\n");
 }
 

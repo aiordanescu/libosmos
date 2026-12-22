@@ -32,7 +32,7 @@ static bool layer_in(Forward *f, int l, const float *pre, int *nth, char *err)
       memcpy(f->tap_bs + at, f->bs + j0, m * sizeof *f->tap_bs);
     }
   }
-  double pt = f->pf.on ? fwd_now() : 0;
+  double pt = f->pf.on ? osmos_now_s() : 0;
   if (g->engram[l] && !fwd_engram(f, l, (*nth)++, err))
     return false;
   (void)fwd_part(f, 1, &pt);
@@ -101,7 +101,7 @@ static bool layer_out_(Forward *f, int l, char *err)
 
 static bool layer_out(Forward *f, int l, char *err)
 {
-  double pt = f->pf.on ? fwd_now() : 0;
+  double pt = f->pf.on ? osmos_now_s() : 0;
   const bool ok = layer_out_(f, l, err);
   (void)fwd_part(f, 6, &pt);
   return ok;
@@ -112,7 +112,7 @@ static bool layer_experts(Forward *f, int l, uint32_t rows, char *err)
   if (!rows)
     return true;
   f->n = rows, f->at = f->sub[0].at, f->b.xf = f->xf0, f->b.moe = f->moe0;
-  double pt = f->pf.on ? fwd_now() : 0;
+  double pt = f->pf.on ? osmos_now_s() : 0;
   const bool ok = fwd_moe(f, l, err);
   (void)fwd_part(f, 5, &pt);
   return ok;
@@ -343,9 +343,7 @@ bool forward_batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t
       if (synced)
       {
         kv_pool_trim(f->kv_pool, &seqs[i]->kv, (uint64_t)seqs[i]->pos);
-        for (uint32_t d = 1; d < f->n_stages; d++)
-          if (seqs[i]->stage_seq[d] && seqs[i]->stage_seq[d]->kv_synced > seqs[i]->kv.n_pages)
-            seqs[i]->stage_seq[d]->kv_synced = seqs[i]->kv.n_pages;
+        ds4_clamp_kv_synced(seqs[i]);
       }
       seqs[i]->broken = true;
     }
@@ -362,7 +360,7 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
   {
     if (ns > 1u)
       (void)hipSetDevice(f->stages[d]->device_id);
-    fwd_whole_init(f->stages[d]);
+    (void)fwd_whole_init(f->stages[d], NULL);
   }
   if (ns > 1u)
     (void)hipSetDevice(f->device_id);
@@ -372,7 +370,7 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
   f->use_q8 = !f->no_int8 && q8_enabled();
   f->step_n = n;
   f->pf.kind = n > MV_MAX_TOKENS;
-  const double pf0 = f->pf.on ? fwd_now() : 0;
+  const double pf0 = f->pf.on ? osmos_now_s() : 0;
   double pt = pf0;
   memset(f->slot, 0xff, n * sizeof *f->slot);
   if (!place(f, seqs, tokens, n, placed, err) || !fwd_engram_issue(f, err))
@@ -427,7 +425,7 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
     ok = fwd_head(f, compact_head, err);
     leave(f, k);
   }
-  pt = f->pf.on ? fwd_now() : 0;
+  pt = f->pf.on ? osmos_now_s() : 0;
   if (!ok)
     return fail_held(f);
   if (!fwd_settle(f))
@@ -436,8 +434,8 @@ static bool batch(Forward *f, Seq *const *seqs, const int32_t *tokens, uint32_t 
   if (f->cpu && !cpu_lane_wait(f->cpu))
     return osmos_fail(err, "the CPU lane's experts failed"), fail_held(f);
   if (f->pf.on)
-    f->pf.s[f->pf.kind][7] += fwd_now() - pt, f->pf.steps[f->pf.kind]++, f->pf.tokens[f->pf.kind] += n,
-        f->pf.step_s[f->pf.kind] += fwd_now() - pf0;
+    f->pf.s[f->pf.kind][7] += osmos_now_s() - pt, f->pf.steps[f->pf.kind]++, f->pf.tokens[f->pf.kind] += n,
+        f->pf.step_s[f->pf.kind] += osmos_now_s() - pf0;
   if (f->mem)
     membrane_end(f->mem);
   if (f->ovf_host[1])

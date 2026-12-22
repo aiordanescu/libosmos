@@ -143,6 +143,17 @@ static inline const char *ta_fmt(const char *fmt, ...)
   return s;
 }
 
+/* replace one exact substring in src (asserting it appears), for test sidecars without duplicate JSON keys */
+static inline const char *ta_replace(const char *src, const char *from, const char *to)
+{
+  static char s[8192];
+  const char *p = strstr(src, from);
+  assert(p);
+  const int n = snprintf(s, sizeof s, "%.*s%s%s", (int)(p - src), src, to, p + strlen(from));
+  assert(n >= 0 && (size_t)n < sizeof s);
+  return s;
+}
+
 #define TA_CHECK(x)                                                                                                    \
   do                                                                                                                   \
   {                                                                                                                    \

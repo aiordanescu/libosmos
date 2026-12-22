@@ -151,6 +151,19 @@ static void refusals(const Case *c)
   mrope_keep(&ring, 0, out, 3);                                /* text 0, 1, 2 */
   sp[0] = (MropeSpan){0, 1, 2, {1, 2, 2}};                     /* row 2 (0, 1, 0) after (2, 2, 2): not its row 1 */
   assert(mrope_run(&ring, 3, 0, 1, sp, 1, out));
+  { /* int32 overflow guards: pos + n > INT32_MAX, after(INT32_MAX), and origin + g[a] > INT32_MAX */
+    MropeRing ro = {0};
+    const MropePos z0 = {0, 0, 0};
+    mrope_keep(&ro, INT32_MAX - 2, &z0, 1);
+    assert(mrope_run(&ro, INT32_MAX - 1, 0, 3, NULL, 0, out));
+    const MropePos hi = {INT32_MAX, 0, 0};
+    mrope_keep(&ro, 0, &hi, 1);
+    assert(mrope_run(&ro, 1, 0, 1, NULL, 0, out));
+    const MropePos near = {INT32_MAX - 1, 0, 0};
+    mrope_keep(&ro, 0, &near, 1);
+    const MropeSpan big = {0, 4, 0, {1, 2, 2}};
+    assert(mrope_run(&ro, 1, 0, 4, &big, 1, out));
+  }
   printf("  refusals: back past the sequence or ring, spans out of order or past the run or grid, a continuation at "
          "cell 0 or after a cell not its image's\n");
 }

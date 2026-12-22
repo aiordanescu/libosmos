@@ -26,7 +26,7 @@ Lfm3Seq *lfm3_seq_create(Lfm3Forward *f, char err[OSMOS_ERR])
   for (int l = 0; ok && l < g->n_layers; l++)
   {
     if (g->kind[l] == LFM3_CONV)
-      ok = lfm3_alloc(&s->bufs, &s->conv[l], conv) && hipMemset(s->conv[l], 0, conv) == hipSuccess;
+      ok = lfm3_alloc(&s->bufs, &s->conv[l], conv); /* gpu_bufs_one zeroes the allocation */
     else if (g->kind[l] == LFM3_SLIDING)
       ok = lfm3_alloc(&s->bufs, &s->kc[l], (uint64_t)f->ring * row) &&
            lfm3_alloc(&s->bufs, &s->vc[l], (uint64_t)f->ring * row);

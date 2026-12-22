@@ -82,24 +82,13 @@ static void write_model_obj(Api *a, JsonBuf *b)
   json_puts(b, t);
 }
 
-static void finish_json(const Http *h, JsonBuf *b, bool head_only)
-{
-  if (b->oom)
-    http_error(h, 500, "out of memory");
-  else if (head_only)
-    http_send_head(h, 200, "application/json", b->n, NULL);
-  else
-    http_send(h, 200, "application/json", b->p, b->n);
-  free(b->p);
-}
-
 void api_models(Api *a, Http *h, bool head_only)
 {
   JsonBuf b = {0};
   json_puts(&b, "{\"object\": \"list\", \"data\": [");
   write_model_obj(a, &b);
   json_puts(&b, "]}");
-  finish_json(h, &b, head_only);
+  http_send_buf(h, "application/json", &b, head_only);
 }
 
 /* a path segment percent-decoded (%2F a '/', as a client encodes org/model); false: a malformed escape or a NUL */
@@ -144,5 +133,5 @@ void api_model_one(Api *a, Http *h, const char *raw_id, bool head_only)
   }
   JsonBuf b = {0};
   write_model_obj(a, &b);
-  finish_json(h, &b, head_only);
+  http_send_buf(h, "application/json", &b, head_only);
 }

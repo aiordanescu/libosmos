@@ -10,43 +10,63 @@
 
 #define DEFUSE_OVERLAP (TOKENIZER_PIECE_MAX - 1)
 
-static void collect_leaves(Json *item, bool output, JsonBuf *all, Json ***leaves, size_t *n, size_t *cap, bool *oom)
+typedef void (*LeafFn)(Json *leaf, void *ctx);
+
+/* a thinking part's leaf: its "thinking" in the thinking view (Mistral 5 renders that), its "text" in the text view
+   (Qwen renders a part's text whatever its type) - each view a renderer's join, scanned on its own */
+static void visit_leaves(Json *item, bool output, bool join_str, bool thk_text, LeafFn fn, void *ctx)
 {
-  if (!item || *oom)
+  if (!item)
     return;
   if (item->type == JSON_STRING)
   {
-    if (*n == *cap)
-    {
-      const size_t nc = *cap ? *cap * 2 : 16;
-      Json **p = realloc(*leaves, nc * sizeof *p);
-      if (!p)
-      {
-        *oom = true;
-        return;
-      }
-      *leaves = p, *cap = nc;
-    }
-    (*leaves)[(*n)++] = item;
-    json_put(all, item->s, item->len);
+    if (join_str)
+      fn(item, ctx);
     return;
   }
-  if (item->type == JSON_OBJECT)
+  if (item->type != JSON_OBJECT)
+    return;
+  Json *out = output ? (Json *)json_get(item, "output") : NULL;
+  if (out)
   {
-    Json *out = output ? (Json *)json_get(item, "output") : NULL;
-    if (out)
-    {
-      if (out->type == JSON_STRING)
-        collect_leaves(out, false, all, leaves, n, cap, oom);
-      else if (out->type == JSON_ARRAY)
-        for (size_t i = 0; i < out->n; i++)
-          collect_leaves(out->item[i], false, all, leaves, n, cap, oom);
-      return;
-    }
-    Json *txt = (Json *)json_get(item, "text");
-    if (txt && txt->type == JSON_STRING)
-      collect_leaves(txt, false, all, leaves, n, cap, oom);
+    if (out->type == JSON_STRING)
+      fn(out, ctx);
+    else if (out->type == JSON_ARRAY)
+      for (size_t i = 0; i < out->n; i++)
+        visit_leaves(out->item[i], false, true, thk_text, fn, ctx);
+    return;
   }
+  const char *ty = json_str(item, "type");
+  Json *txt = (Json *)json_get(item, "text");
+  Json *thk = (Json *)json_get(item, "thinking");
+  const bool thk_s = thk && thk->type == JSON_STRING, txt_s = txt && txt->type == JSON_STRING;
+  if (thk_text)
+  {
+    if (txt_s)
+      fn(txt, ctx);
+  }
+  else if (ty && !strcmp(ty, "thinking") && thk_s)
+    fn(thk, ctx);
+  else if (txt_s)
+    fn(txt, ctx);
+  else if (thk_s)
+    fn(thk, ctx);
+}
+
+/* any part carrying a "thinking" string (with or without "text"): text-only renderers either emit its "text" or skip
+   the part, so the text view must be scanned independently of the thinking view */
+static bool has_thinking_part(const Json *arr)
+{
+  for (size_t i = 0; i < arr->n; i++)
+  {
+    const Json *it = arr->item[i];
+    if (it->type != JSON_OBJECT)
+      continue;
+    const Json *thk = json_get(it, "thinking");
+    if (thk && thk->type == JSON_STRING)
+      return true;
+  }
+  return false;
 }
 
 static bool has_output(const Json *arr)
@@ -57,16 +77,50 @@ static bool has_output(const Json *arr)
   return false;
 }
 
+typedef struct CollectCtx
+{
+  JsonBuf *all;
+  Json ***leaves;
+  size_t *n;
+  size_t *cap;
+  bool *oom;
+} CollectCtx;
+
+static void collect_leaf(Json *leaf, void *vctx)
+{
+  CollectCtx *c = vctx;
+  if (*c->oom)
+    return;
+  if (*c->n == *c->cap)
+  {
+    const size_t nc = *c->cap ? *c->cap * 2 : 16;
+    Json **p = realloc(*c->leaves, nc * sizeof *p);
+    if (!p)
+    {
+      *c->oom = true;
+      return;
+    }
+    *c->leaves = p, *c->cap = nc;
+  }
+  (*c->leaves)[(*c->n)++] = leaf;
+  json_put(c->all, leaf->s, leaf->len);
+}
+
 typedef struct SeamWin
 {
+  const Tokenizer *t;
   char buf[2 * TOKENIZER_PIECE_MAX];
   size_t len;
   size_t leaves;
   bool hit;
 } SeamWin;
 
-static void seam_feed(SeamWin *w, const Tokenizer *t, const char *s, size_t n)
+static void seam_feed(Json *leaf, void *vctx)
 {
+  SeamWin *w = vctx;
+  const char *s = leaf->s;
+  const size_t n = leaf->len;
+  const Tokenizer *t = w->t;
   if (w->hit || !n)
     return;
   w->leaves++;
@@ -103,40 +157,12 @@ static void seam_feed(SeamWin *w, const Tokenizer *t, const char *s, size_t n)
   w->len = DEFUSE_OVERLAP;
 }
 
-static void scan_leaves_seam(const Json *item, bool output, bool join_str, const Tokenizer *t, SeamWin *w)
-{
-  if (!item || w->hit)
-    return;
-  if (item->type == JSON_STRING)
-  {
-    if (join_str)
-      seam_feed(w, t, item->s, item->len);
-    return;
-  }
-  if (item->type == JSON_OBJECT)
-  {
-    const Json *out = output ? json_get(item, "output") : NULL;
-    if (out)
-    {
-      if (out->type == JSON_STRING)
-        seam_feed(w, t, out->s, out->len);
-      else if (out->type == JSON_ARRAY)
-        for (size_t i = 0; i < out->n; i++)
-          scan_leaves_seam(out->item[i], false, true, t, w);
-      return;
-    }
-    const Json *txt = json_get(item, "text");
-    if (txt && txt->type == JSON_STRING)
-      seam_feed(w, t, txt->s, txt->len);
-  }
-}
-
-static bool parts_need_defuse(const Json *arr, bool output, bool join_str, const Tokenizer *t)
+static bool parts_need_defuse(const Json *arr, bool output, bool join_str, bool thk_text, const Tokenizer *t)
 {
   SeamWin w;
-  w.len = 0, w.leaves = 0, w.hit = false;
+  w.t = t, w.len = 0, w.leaves = 0, w.hit = false;
   for (size_t i = 0; i < arr->n && !w.hit; i++)
-    scan_leaves_seam(arr->item[i], output, join_str, t, &w);
+    visit_leaves(arr->item[i], output, join_str, thk_text, seam_feed, &w);
   if (w.hit)
     return true;
   return w.leaves > 1 && w.len > 0 && tokenizer_has_special(t, w.buf, w.len);
@@ -158,13 +184,14 @@ static bool arg_may_hide_special(const char *s, size_t n)
   return false;
 }
 
-static size_t defuse_parts_as(Json *arr, bool output, const Tokenizer *t, bool *oom)
+static size_t defuse_parts_as(Json *arr, bool output, bool thk_text, const Tokenizer *t, bool *oom)
 {
   JsonBuf all = {0};
   Json **leaves = NULL;
   size_t parts = 0, cap = 0, changed = 0;
+  CollectCtx ctx = {&all, &leaves, &parts, &cap, oom};
   for (size_t i = 0; i < arr->n; i++)
-    collect_leaves(arr->item[i], output, &all, &leaves, &parts, &cap, oom);
+    visit_leaves(arr->item[i], output, true, thk_text, collect_leaf, &ctx);
   if (all.oom || *oom)
     return free(all.p), free(leaves), *oom = true, (size_t)0;
   if (parts > 1)
@@ -180,8 +207,10 @@ static size_t defuse_parts_as(Json *arr, bool output, const Tokenizer *t, bool *
 
 static size_t defuse_parts(Json *arr, const Tokenizer *t, bool *oom)
 {
-  const size_t changed = defuse_parts_as(arr, false, t, oom);
-  return changed + (!*oom && has_output(arr) ? defuse_parts_as(arr, true, t, oom) : 0);
+  size_t changed = defuse_parts_as(arr, false, false, t, oom);
+  if (!*oom && has_thinking_part(arr))
+    changed += defuse_parts_as(arr, false, true, t, oom);
+  return changed + (!*oom && has_output(arr) ? defuse_parts_as(arr, true, false, t, oom) : 0);
 }
 
 size_t prompt_defuse_json(Json *j, const Tokenizer *t, size_t *rem, bool in_call, bool *oom, bool *budget_fail)
@@ -241,7 +270,9 @@ bool prompt_needs_defuse(const Json *j, const Tokenizer *t, bool in_call, bool j
     return tokenizer_has_special(t, j->s, j->len);
   if (j->type == JSON_ARRAY)
   {
-    if (parts_need_defuse(j, false, join_str, t) || (has_output(j) && parts_need_defuse(j, true, join_str, t)))
+    if (parts_need_defuse(j, false, join_str, false, t) ||
+        (has_thinking_part(j) && parts_need_defuse(j, false, join_str, true, t)) ||
+        (has_output(j) && parts_need_defuse(j, true, join_str, false, t)))
       return true;
   }
   for (size_t i = 0; i < j->n; i++)

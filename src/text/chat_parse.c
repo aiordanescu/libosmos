@@ -8,7 +8,8 @@
 
 /* encoding.py's parse_message_from_completion_text and parse_tool_calls, step for step */
 
-#define MAX_PARAMS 64 /* a call's parameters read at most - more refused, not cut (a tool schema's are a handful) */
+/* (NULL-terminated) encoding.py's check of the reasoning, content, and DSML calls */
+const char *const chat_refused[] = {CHAT_BOS, CHAT_EOS, CHAT_THINK, CHAT_THINK_END, CHAT_DSML, NULL};
 
 /* _read_until_stop: from i, the text before the earliest of the stops; *i past it; the stop's index or -1 (to the
    end) */
@@ -28,8 +29,6 @@ static int until(const char *t, size_t len, size_t *i, const char *const *stops,
 }
 
 static bool is(Span s, const char *lit) { return s.n == strlen(lit) && memcmp(s.p, lit, s.n) == 0; }
-
-static bool has(Span s, const char *lit) { return memmem(s.p, s.n, lit, strlen(lit)) != NULL; }
 
 /* a regex's `lit$` as Python matches it (no MULTILINE: `$` is the end, or before a newline that ends the text): where
    lit starts in s - at its end, or one '\n' before it - or -1 */
@@ -71,11 +70,15 @@ static bool param(Span s, Param *p)
 }
 
 /* one DSML call into out (OpenAI's form): {"type": "function", "function": {"name", "arguments"}[, "namespace"]} */
-static bool call(JsonBuf *out, Span name, const Param *ps, size_t np, const char *shape, const char *text, char *err)
+static bool call(JsonBuf *out, Span name_sh, const Param *ps, size_t np, const char *shape, const char *text, char *err)
 {
-  name = cspan_on(name, shape, text);
+  if (!cspan_clean(name_sh, chat_refused))
+    return chat_fail(err, "a tool call", "a special token in its name");
+  const Span name = cspan_on(name_sh, shape, text);
+  if (cspan_has(name, CHAT_IMAGE))
+    return chat_fail(err, "a tool call", "the image placeholder in its name");
   JsonBuf q = {0};
-  const bool ok = chat_tool_name(name.p, name.n, NULL, 0, &q, err); /* validates: non-empty, no NUL, one '::' at most */
+  const bool ok = chat_tool_name(name.p, name.n, NULL, 0, &q, err); /* validates: non-empty, no markup/NUL, <=1 '::' */
   const bool qoom = q.oom;
   free(q.p);
   if (!ok)
@@ -87,8 +90,12 @@ static bool call(JsonBuf *out, Span name, const Param *ps, size_t np, const char
   json_puts(&args, "{");
   for (size_t i = 0; i < np; i++)
   {
-    json_puts(&args, i ? ", " : "");
+    if (!cspan_clean(ps[i].name, chat_refused) || !cspan_clean(ps[i].value, chat_refused))
+      return free(args.p), chat_fail(err, "a tool call", "a special token in its parameters");
     const Span pn = cspan_on(ps[i].name, shape, text), pv = cspan_on(ps[i].value, shape, text);
+    if (cspan_has(pn, CHAT_IMAGE) || cspan_has(pv, CHAT_IMAGE))
+      return free(args.p), chat_fail(err, "a tool call", "the image placeholder in its parameters");
+    json_puts(&args, i ? ", " : "");
     json_dump_string(&args, pn.p, pn.n), json_puts(&args, ": ");
     if (ps[i].string)
       json_dump_string(&args, pv.p, pv.n);
@@ -144,36 +151,58 @@ static bool calls(const char *shape, const char *text, size_t len, size_t *i, in
     if (s.n - w < 6 || memcmp(s.p + w, "name=\"", 6) || nend < (long)(w + 6))
       return chat_fail(err, "a tool call", "its name not name=\"..\"");
     const Span name = {s.p + w + 6, (size_t)nend - w - 6};
-    Param ps[MAX_PARAMS];
-    size_t np = 0;
-    while (at == 0)
+    Param ps_stk[64], *ps = ps_stk;
+    size_t np = 0, pcap = 64;
+    ChatParams seen;
+    chat_params_init(&seen, false);
+    bool ok = true;
+    while (ok && at == 0)
     {
-      if (until(shape, len, i, pend, 1, &s) != 0 || np == MAX_PARAMS || !param(s, &ps[np]))
-        return chat_fail(err, "a tool call",
-                         np == MAX_PARAMS ? "more parameters than this reads" : "a malformed parameter");
-      const Span rn = cspan_on(ps[np].name, shape, text);
-      for (size_t d = 0; d < np; d++)
+      if (np == pcap)
       {
-        const Span rd = cspan_on(ps[d].name, shape, text);
-        if (rd.n == rn.n && memcmp(rd.p, rn.p, rd.n) == 0)
-          return chat_fail(err, "a tool call", "a parameter twice");
+        const size_t nc = pcap * 2;
+        Param *nv = ps == ps_stk ? malloc(nc * sizeof *nv) : realloc(ps, nc * sizeof *nv);
+        if (!nv)
+        {
+          ok = chat_fail(err, "a tool call", "out of memory");
+          break;
+        }
+        if (ps == ps_stk)
+          memcpy(nv, ps_stk, np * sizeof *nv);
+        ps = nv, pcap = nc;
+      }
+      if (until(shape, len, i, pend, 1, &s) != 0 || !param(s, &ps[np]))
+      {
+        ok = chat_fail(err, "a tool call", "a malformed parameter");
+        break;
+      }
+      const Span rn = cspan_on(ps[np].name, shape, text);
+      const int dup = chat_params_add(&seen, rn.p, rn.n);
+      if (dup <= 0)
+      {
+        ok = chat_fail(err, "a tool call", dup < 0 ? "out of memory" : "a parameter twice");
+        break;
       }
       np++;
       at = until(shape, len, i, inner, 2, &s);
       if (!is(s, ">\n"))
-        return chat_fail(err, "a tool call", "not '>\\n' after a parameter");
+        ok = chat_fail(err, "a tool call", "not '>\\n' after a parameter");
     }
-    json_puts(out, k ? ", " : "");
-    if (!call(out, name, ps, np, shape, text, err))
+    chat_params_free(&seen);
+    if (ok)
+    {
+      json_puts(out, k ? ", " : "");
+      ok = call(out, name, ps, np, shape, text, err);
+    }
+    if (ps != ps_stk)
+      free(ps);
+    if (!ok)
       return false;
     *last = at < 0 ? -1 : 2;
   }
   json_puts(out, "]");
   return true;
 }
-
-/* (NULL-terminated) encoding.py's check of the reasoning and the content */
-const char *const chat_refused[] = {CHAT_BOS, CHAT_EOS, CHAT_THINK, CHAT_THINK_END, CHAT_DSML, NULL};
 
 bool chat_parse(const char *text, size_t len, ChatMode mode, JsonBuf *out, char err[OSMOS_ERR])
 {
@@ -215,7 +244,7 @@ bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode
   /* the image placeholder's text (its token, or its text in plain pieces): encoding.py refuses it in a message's
      content and reasoning (chat_read's check, as its), so an answer holding it could never be sent back - refused
      here, the completion with the error */
-  if (has(content, CHAT_IMAGE) || has(reasoning, CHAT_IMAGE))
+  if (cspan_has(content, CHAT_IMAGE) || cspan_has(reasoning, CHAT_IMAGE))
     return free(tc.p), chat_fail(err, "the completion", "the image placeholder in its text");
   chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, tc.p, tc.n);
   const bool oom = tc.oom || out->oom;

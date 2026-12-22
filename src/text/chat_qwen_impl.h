@@ -21,7 +21,7 @@ static inline bool qchat_name_ok(const char *p, size_t n)
          !memchr(p, '>', n);
 }
 
-/* render a JSON object's keys/values as <parameter=key>\nvalue\n</parameter>\n (shared by Qwen3.8 and Qwen4) */
+/* render a JSON object's keys/values as <parameter=key>\nvalue\n</parameter>\n (shared by Qwen3.8, Qwen4, LFM3) */
 static inline bool qchat_emit_params(JsonBuf *b, const Json *obj, char *err)
 {
   for (size_t i = 0; i < obj->n; i++)
@@ -38,3 +38,32 @@ static inline bool qchat_emit_params(JsonBuf *b, const Json *obj, char *err)
   }
   return true;
 }
+
+/* shared <tool_call><function=...> loop across Qwen3.8, Qwen4, and LFM3 */
+static inline bool qchat_emit_calls(JsonBuf *b, const Json *list, const char *first_sep, const char *next_sep,
+                                    bool unwrap_obj_only,
+                                    bool (*emit_args)(JsonBuf *, const Json *, const char *, char *), char *err)
+{
+  for (size_t k = 0; k < list->n; k++)
+  {
+    const Json *tc = list->item[k];
+    if (!tc || tc->type != JSON_OBJECT)
+      return osmos_fail(err, "Tool call must be an object.");
+    tc = unwrap_obj_only ? chat_fn_obj(tc) : chat_fn_of(tc);
+    const Json *name = json_get(tc, "name");
+    if (!name || name->type != JSON_STRING)
+      return osmos_fail(err, "Tool call is missing a function name.");
+    if (!qchat_name_ok(name->s, name->len))
+      return osmos_fail(err, "a tool call's function name holds a newline or '<' (the format's own markup)");
+    json_puts(b, k ? next_sep : first_sep);
+    json_puts(b, "<tool_call>\n<function="), json_put(b, name->s, name->len), json_puts(b, ">\n");
+    if (!emit_args(b, json_get(tc, "arguments"), name->s, err))
+      return false;
+    json_puts(b, "</function>\n</tool_call>");
+  }
+  return true;
+}
+
+/* single-pass Qwen/LFM3 completion parser parameterized by dialect refused-token table */
+bool qchat_parse_with_refused(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
+                              const char *const *refused, JsonBuf *out, char err[OSMOS_ERR]);

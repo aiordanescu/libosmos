@@ -3,6 +3,7 @@
 
 #include "osmos/cpu/par.h"
 #include "osmos/vision/muse.h"
+#include "vision_host.h"
 
 bool muse_resize(uint32_t height, uint32_t width, uint32_t factor, uint64_t max_pixels, uint32_t *h, uint32_t *w,
                  char err[OSMOS_ERR])
@@ -89,30 +90,16 @@ static void muse_patches_rows(void *p, uint64_t r0, uint64_t r1)
   {
     const uint32_t orig = (uint32_t)c->sp_perm[i];
     const uint32_t row = orig / c->gw, col = orig % c->gw;
-    float *o0 = c->out + i * c->k;
-    float *o1 = o0 + c->p2;
-    float *o2 = o1 + c->p2;
-    const uint8_t *base = c->im->rgb + (uint64_t)row * c->patch * c->row_stride + (uint64_t)col * c->patch * 3;
-    for (uint32_t py = 0; py < c->patch; py++, base += c->row_stride)
-    {
-      const uint8_t *sp = base;
-      float *r0p = o0 + (size_t)py * c->patch, *r1p = o1 + (size_t)py * c->patch, *r2p = o2 + (size_t)py * c->patch;
-      for (uint32_t px = 0; px < c->patch; px++, sp += 3)
-      {
-        r0p[px] = c->lut[0][sp[0]];
-        r1p[px] = c->lut[1][sp[1]];
-        r2p[px] = c->lut[2][sp[2]];
-      }
-    }
+    vision_extract_patch(c->im, c->row_stride, c->patch, c->p2, row, col, c->lut, c->out + i * c->k);
   }
 }
 
 bool muse_patches(const VisionImage *im, uint32_t patch, const int32_t *sp_perm, const float mean[3],
                   const float std[3], float *out, char err[OSMOS_ERR])
 {
-  if (!im || !im->rgb || !patch || !sp_perm || !out || im->width % patch || im->height % patch)
-    return osmos_fail(err, "muse_patches: image %ux%u not whole %u-pixel patches", im ? im->width : 0,
-                      im ? im->height : 0, patch);
+  if (!im || !im->rgb || !patch || !sp_perm || !mean || !std || !out || im->width % patch || im->height % patch)
+    return osmos_fail(err, "muse_patches: image %ux%u not whole %u-pixel patches, or missing buffers",
+                      im ? im->width : 0, im ? im->height : 0, patch);
   MusePatchesCtx ctx = {.im = im,
                         .sp_perm = sp_perm,
                         .patch = patch,
@@ -121,12 +108,7 @@ bool muse_patches(const VisionImage *im, uint32_t patch, const int32_t *sp_perm,
                         .k = 3u * patch * patch,
                         .row_stride = (uint64_t)im->width * 3,
                         .out = out};
-  for (int c = 0; c < 3; c++)
-  {
-    const float m = mean[c] * 255.0f, s = std[c] * 255.0f;
-    for (int v = 0; v < 256; v++)
-      ctx.lut[c][v] = ((float)v - m) / s;
-  }
+  vision_norm_lut(mean, std, ctx.lut);
   const uint64_t n = (uint64_t)(im->height / patch) * ctx.gw;
   cpu_par_rows(n, n >= 2048 ? 512 : n, muse_patches_rows, &ctx);
   return true;
@@ -157,11 +139,6 @@ void muse_pos_taps(uint32_t gh, uint32_t gw, uint32_t side, const int32_t *sp_pe
     float hw[2], ww[2];
     axis_half_pixel(row, gh, side, ht, hw);
     axis_half_pixel(col, gw, side, wt_, ww);
-    for (int a = 0; a < 2; a++)
-      for (int b = 0; b < 2; b++)
-      {
-        idx[4 * t + 2 * a + b] = ht[a] * (int32_t)side + wt_[b];
-        wt[4 * t + 2 * a + b] = hw[a] * ww[b];
-      }
+    vision_pos_taps_2x2(ht, hw, wt_, ww, side, idx + 4 * t, wt + 4 * t);
   }
 }

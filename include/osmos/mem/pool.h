@@ -88,6 +88,7 @@ void pool_pass(Pool *p, uint32_t unit);
 void pool_now(Pool *p, uint64_t now);
 
 uint64_t pool_unit_bytes(const PoolUnit *u, uint64_t read_align);
+int pool_unit_disk_cmp(const void *a, const void *b, void *ctx); /* qsort_r comparator for uint32_t unit ids by (fd, offset, id) */
 PoolState pool_state(const Pool *p, uint32_t unit);
 uint64_t pool_bytes(const Pool *p);
 size_t pool_reading(const Pool *p);

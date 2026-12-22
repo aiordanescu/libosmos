@@ -402,6 +402,8 @@ __device__ inline void attn_plain_body(const float* q, uint32_t n_q, int32_t pos
 // preserving exact sequential d=0..127 dot, block_sum<256> softmax, lds[j]/sum division, and j=0..nk-1 V sum (0-ULP).
 constexpr uint32_t kDfTile = 32;
 constexpr uint32_t kDfStride = Q4X_DF_HEAD + 1;  // 129: gcd(129, 32) == 1 -> zero bank conflicts across keys & dims
+constexpr size_t kPlainStaticLds = (Q4X_DF_HEAD + kThreads) * sizeof(float);  // attn_plain_body's qv + red
+constexpr size_t kPlainMaxLds = 65536u;  // 64 KiB workgroup LDS cap for plain DFlash scores fallback
 
 template <uint32_t GB>
 __device__ inline void attn_tiled_body(const float* __restrict__ q, uint32_t n_q, int32_t pos0,

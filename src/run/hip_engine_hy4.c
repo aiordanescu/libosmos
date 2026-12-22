@@ -35,7 +35,7 @@ static void m_close(void *p)
   Model *m = p;
   if (!m)
     return;
-  for (int i = 0; i < m->n_fds; i++)
+  for (int i = 0; m->fds && i < m->n_fds; i++)
     if (m->fds[i] >= 0)
       close(m->fds[i]);
   free(m->fds);
@@ -51,9 +51,10 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
     return osmos_fail(err, "out of memory"), NULL;
   if (!(m->g = gguf_create(files->model, err)) || !(m->w = hy4_weights_create(m->g, err)))
     return m_close(m), NULL;
-  m->n_fds = m->g->n_files;
-  if (!(m->fds = malloc((size_t)(m->n_fds ? m->n_fds : 1) * sizeof *m->fds)))
+  const int n_fds = m->g->n_files;
+  if (!(m->fds = malloc((size_t)(n_fds > 0 ? n_fds : 1) * sizeof *m->fds)))
     return osmos_fail(err, "out of memory"), m_close(m), NULL;
+  m->n_fds = n_fds;
   for (int i = 0; i < m->n_fds; i++)
     m->fds[i] = -1;
   for (int i = 0; i < m->n_fds; i++)
@@ -61,7 +62,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
       return osmos_fail(err, "a model file not opened (its Engram rows' reads)"), m_close(m), NULL;
   const Hy4Geometry *geo = &m->w->geo;
   *facts = (OsmosFacts){"hy_v4_flash", (uint32_t)geo->n_vocab, geo->native_ctx, HY4_LOGIT_ROWS, 0, true,
-                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0};
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = hy4_kv_page_bytes(geo, false);
   return m;
@@ -86,7 +87,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   if (o->kv_bytes)
   {
     const uint64_t page_b = hy4_kv_page_bytes(&m->w->geo, false);
-    if (!osmos_kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
+    if (!kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }
   const uint32_t steps = osmos_step_tokens(o, HY4_STEP_TOKENS);
@@ -107,13 +108,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     return e_destroy(e), NULL;
   e->drafts = o->drafter ? HY4_DFLY_DRAFTS : 0;
   const Hy4Geometry *g = &m->w->geo;
-  if (hy4_forward_whole(e->f) || !g->n_used)
-    e->round_tokens = HY4_LOGIT_ROWS;
-  else
-  {
-    const uint32_t cap = osmos_stream_round_tokens(g->n_experts, g->n_used);
-    e->round_tokens = cap < HY4_LOGIT_ROWS ? cap : HY4_LOGIT_ROWS;
-  }
+  e->round_tokens = osmos_round_tokens_for(hy4_forward_whole(e->f), g->n_experts, g->n_used, HY4_LOGIT_ROWS, 0);
   return e;
 }
 

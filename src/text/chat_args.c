@@ -9,7 +9,7 @@ const Json *chat_arg_schema(const Json *tools, const char *fn, size_t fn_n, cons
   const Json *props = NULL;
   for (size_t i = 0; tools && tools->type == JSON_ARRAY && i < tools->n; i++)
   {
-    const Json *f = json_get(tools->item[i], "function") ? json_get(tools->item[i], "function") : tools->item[i];
+    const Json *f = chat_fn_of(tools->item[i]);
     const Json *name = json_get(f, "name");
     if (name && name->type == JSON_STRING && name->len == fn_n && !memcmp(name->s, fn, fn_n))
       props = json_get(json_get(f, "parameters"), "properties");

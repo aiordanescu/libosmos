@@ -69,31 +69,33 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
                       iqn_side ? &s_iqn : NULL, f->st) &&
          m5_mat_on(f, dt->ix_q, IH * ID, f->dsa_iq, f->dsa_iqn, D, n, read, &iqn_ready) &&
          m5_dsa_ix_q_prep(f->dsa_iq, f->dsa_iw, n, IH, ID, f->dsa_iq_deq, f->dsa_iw_sc, f->st);
-    const uint32_t max_ctx_step = max_pos + 1u;
-    const uint64_t row_b = (uint64_t)max_ctx_step * M5_F + 2304u;
-    uint64_t dyn_c = f->dsa_ix_scr_bytes / (row_b ? row_b : 1u);
-    if (dyn_c > n)
-      dyn_c = n;
-    if (read && dyn_c > 64u && dyn_c < n)
-      dyn_c &= ~63ull;
-    if (dyn_c < 1u)
-      dyn_c = 1u;
-    uint32_t chunk = (uint32_t)dyn_c;
-    while (chunk > 1u && m5_dsa_ix_scratch(chunk, max_ctx_step) > f->dsa_ix_scr_bytes)
-      chunk = chunk > 64u ? (chunk - 64u) : (chunk >> 1);
-    for (uint32_t a = 0; ok && a < n; a += chunk)
-    {
-      const uint32_t c = n - a < chunk ? n - a : chunk;
-      const bool whole_b = (a == 0u && c == n);
-      const M5DsaBatch sub = {.n_seqs = n_seqs, .n_tokens = c, .page_shift = KV_PAGE_SHIFT,
-                              .kv_page_stride = kv_page_stride, .ix_page_stride = f->ix_page_stride,
-                              .kv_base = kv_base, .ix_base = ix_base, .seq_of = f->seq_of + a,
-                              .pos_of = f->pos_of + a, .pages = f->d_pages, .min_pos = min_pos, .max_pos = max_pos,
-                              .tok_off = whole_b ? f->tok_off : NULL, .tok_len = whole_b ? f->tok_len : NULL,
-                              .max_len = whole_b ? max_len : 0u, .overflow = f->overflow};
-      ok = m5_dsa_ix_select(&sub, f->dsa_iq_deq + (uint64_t)a * IH * ID, f->dsa_iw_sc + (uint64_t)a * IH, IH, ID, TOPK,
-                            max_ctx_step, read, f->dsa_sel + (uint64_t)a * TOPK, f->dsa_npick + a, f->dsa_ix_scr, f->st);
-    }
+  /* DSA indexer score scratch overhead per token row: align256(8*128*2) + align256(8*4) (m5_dsa.hip) */
+  enum { M5_DSA_IX_ROW_META_BYTES = 2304u, M5_DSA_IX_CHUNK_ALIGN = 64u };
+  const uint32_t max_ctx_step = max_pos + 1u;
+  const uint64_t row_b = (uint64_t)max_ctx_step * M5_F + M5_DSA_IX_ROW_META_BYTES;
+  uint64_t dyn_c = f->dsa_ix_scr_bytes / (row_b ? row_b : 1u);
+  if (dyn_c > n)
+    dyn_c = n;
+  if (read && dyn_c > M5_DSA_IX_CHUNK_ALIGN && dyn_c < n)
+    dyn_c &= ~(uint64_t)(M5_DSA_IX_CHUNK_ALIGN - 1u);
+  if (dyn_c < 1u)
+    dyn_c = 1u;
+  uint32_t chunk = (uint32_t)dyn_c;
+  while (chunk > 1u && m5_dsa_ix_scratch(chunk, max_ctx_step) > f->dsa_ix_scr_bytes)
+    chunk = chunk > M5_DSA_IX_CHUNK_ALIGN ? (chunk - M5_DSA_IX_CHUNK_ALIGN) : (chunk >> 1);
+  for (uint32_t a = 0; ok && a < n; a += chunk)
+  {
+    const uint32_t c = n - a < chunk ? n - a : chunk;
+    const bool whole_b = (a == 0u && c == n);
+    const M5DsaBatch sub = {.n_seqs = n_seqs, .n_tokens = c, .page_shift = KV_PAGE_SHIFT,
+                            .kv_page_stride = kv_page_stride, .ix_page_stride = f->ix_page_stride,
+                            .kv_base = kv_base, .ix_base = ix_base, .seq_of = f->seq_of + a,
+                            .pos_of = f->pos_of + a, .pages = f->d_pages, .min_pos = min_pos, .max_pos = max_pos,
+                            .tok_off = whole_b ? f->tok_off : NULL, .tok_len = whole_b ? f->tok_len : NULL,
+                            .max_len = whole_b ? max_len : 0u, .overflow = f->overflow};
+    ok = m5_dsa_ix_select(&sub, f->dsa_iq_deq + (uint64_t)a * IH * ID, f->dsa_iw_sc + (uint64_t)a * IH, IH, ID, TOPK,
+                          max_ctx_step, read, f->dsa_sel + (uint64_t)a * TOPK, f->dsa_npick + a, f->dsa_ix_scr, f->st);
+  }
   }
 
   /* 3. Sparse MQA attention (read=true single-pass WMMA Flash-Attention; decode split-K FP32) + output projection */
@@ -117,15 +119,21 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
                               .kv_base = kv_base, .ix_base = ix_base, .seq_of = f->seq_of + a,
                               .pos_of = f->pos_of + a, .pages = f->d_pages, .min_pos = min_pos, .max_pos = max_pos,
                               .overflow = f->overflow};
-      const Q4xX16 s_ao = {f->x16_dsa, f->overflow, HQ * HD, a};
       ok = m5_dsa_attn(&sub, f->dsa_q + (uint64_t)a * HQ * HD, sparse ? f->dsa_sel + (uint64_t)a * TOPK : NULL,
                        sparse ? f->dsa_npick + a : NULL, HQ, HD, TOPK, kv_fmt, false, f->dsa_ao + (uint64_t)a * HQ * HD,
-                       ao_side ? &s_ao : NULL, f->dsa_attn_scr, f->st);
+                       NULL, f->dsa_attn_scr, f->st);
     }
   }
   ok = ok && m5_seen(f, "dsa_ao", layer_id, f->dsa_ao, (uint64_t)n * HQ * HD, false) &&
        m5_mat_on(f, dt->out, D, out, f->dsa_ao, HQ * HD, n, read, &ao_ready);
   return ok;
+}
+
+static bool gdp_prenorm_ok(const M5Forward *f)
+{
+  const M5Geometry *g = &f->w->geo;
+  return g->gdp_conv == 4 && g->gdp_qk_dim == M5_KERNEL_GDP_K && g->gdp_v_dim == M5_KERNEL_GDP_V &&
+         g->gdp_householder == 3 && (f->d_conv & 127u) == 0u;
 }
 
 static bool gdp_db_mm(const M5Forward *f, int l, uint32_t n, bool read)
@@ -136,8 +144,7 @@ static bool gdp_db_mm(const M5Forward *f, int l, uint32_t n, bool read)
     return false;
   const uint32_t D = (uint32_t)g->n_embd, H = (uint32_t)g->gdp_v_heads, P = (uint32_t)g->gdp_householder;
   const uint32_t dbt = m5_type(f, L->gdp_decay);
-  return g->gdp_conv == 4 && g->gdp_qk_dim == 128 && g->gdp_v_dim == 64 && P == 3u && (f->d_conv & 127u) == 0u &&
-         m5_mm_known(dbt) && mm_fits(dbt, H + H * P, D);
+  return gdp_prenorm_ok(f) && m5_mm_known(dbt) && mm_fits(dbt, H + H * P, D);
 }
 
 static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t max_len, bool on_x, bool read)
@@ -187,7 +194,7 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
   const bool og_side = read && n <= f->x16_tokens && m5_mm_known(ogt) && mm_fits(ogt, D, HV);
   const Q4xX16 s_og = {f->x16_gdp, f->overflow, HV, 0};
   bool og_ready = og_side;
-  const bool prenorm = (g->gdp_conv == 4 && K == 128u && V == 64u && P == 3u && (f->d_conv & 127u) == 0u);
+  const bool prenorm = gdp_prenorm_ok(f);
   ok = ok &&
        (prenorm ? m5_gdp_conv_norm_gates(&gb, f->gdp_qkv_in, F->gdp_qkv_conv, f->d_conv, (uint32_t)g->gdp_conv,
                                          f->gdp_qkv_out, db_packed ? f->gdp_og : NULL, f->gdp_decay, f->gdp_beta,

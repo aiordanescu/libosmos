@@ -114,23 +114,23 @@ static int read_chunked_body(Http *h, HttpHead *rd, char err[OSMOS_ERR])
     }
     if (sz > body_max - out_n)
       return free(out), http_head_free(rd), osmos_fail(err, "a body past %zu bytes", body_max), 413;
-    const size_t need = out_n + sz + 1;
-    if (need > out_cap)
-    {
-      size_t nc = out_cap ? out_cap : HTTP_BODY_INIT_CAP;
-      while (nc < need)
-        nc = nc > (body_max + 1) / 2 ? body_max + 1 : nc * 2;
-      char *no = realloc(out, nc);
-      if (!no)
-        return free(out), http_head_free(rd), osmos_fail(err, "out of memory"), 500;
-      out = no, out_cap = nc;
-    }
     size_t got = 0;
     while (got < sz)
     {
       if (at < len)
       {
         const size_t take = (len - at) < (sz - got) ? (len - at) : (sz - got);
+        const size_t need = out_n + take + 1;
+        if (need > out_cap)
+        {
+          size_t nc = out_cap ? out_cap : HTTP_BODY_INIT_CAP;
+          while (nc < need)
+            nc = nc > (body_max + 1) / 2 ? body_max + 1 : nc * 2;
+          char *no = realloc(out, nc);
+          if (!no)
+            return free(out), http_head_free(rd), osmos_fail(err, "out of memory"), 500;
+          out = no, out_cap = nc;
+        }
         memcpy(out + out_n, buf + at, take);
         out_n += take, got += take, at += take;
       }

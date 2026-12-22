@@ -331,8 +331,8 @@ extern "C" bool q4x_join(const float* e, const float* h, uint32_t n_tok, uint32_
 extern "C" bool q4x_mtp_head_in(const float* emb, const float* enorm, const float* hin, const float* hnorm,
                                 const int32_t* h_idx, uint32_t n_tok, uint32_t hc, uint32_t dim, float eps,
                                 float* join, const Q4xX16* side, void* stream) {
-  if (!emb || !enorm || !hin || !hnorm || !n_tok || !hc || hc > 8 || !dim || (!join && (!side || !side->x16)) ||
-      !side_ok(side))
+  if (!emb || !enorm || !hin || !hnorm || !n_tok || !hc || hc > 8 || !dim || !launches::eps_ok(eps) ||
+      (!join && (!side || !side->x16)) || !side_ok(side))
     return false;
   const uint64_t rows = (uint64_t) n_tok * hc;
   if (rows > UINT32_MAX) return false;

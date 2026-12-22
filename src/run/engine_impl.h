@@ -4,6 +4,7 @@
 
 #include "osmos/mem/kv_pool.h"
 #include "osmos/mem/ledger.h"
+#include "osmos/mem/tier.h"
 #include "osmos/model/gguf.h"
 #include "osmos/gpu/kept.h"
 #include "osmos/run/engine.h"
@@ -24,10 +25,13 @@ static inline uint32_t osmos_stream_round_tokens(int64_t n_experts, int64_t n_us
   return cap < 1u ? 1u : (cap > UINT32_MAX ? UINT32_MAX : (uint32_t)cap);
 }
 
-/* convert an optional kv_bytes cap to kv_tokens (0 leaves *out unchanged); refuses caps smaller than one page */
-static inline bool osmos_kv_tokens_from_bytes(uint64_t kv_bytes, uint64_t page_bytes, uint32_t *out, char err[OSMOS_ERR])
+/* decode round token cap: whole builds use min(max_rows, step); streamed MoE caps below reading every expert */
+static inline uint32_t osmos_round_tokens_for(bool whole, int64_t n_experts, int64_t n_used, uint32_t max_rows,
+                                              uint32_t step)
 {
-  return kv_tokens_from_bytes(kv_bytes, page_bytes, out, err);
+  const uint32_t cap = whole || n_experts <= 1 || n_used <= 0 ? max_rows : osmos_stream_round_tokens(n_experts, n_used);
+  const uint32_t r = cap < max_rows ? cap : max_rows;
+  return step && r > step ? step : r;
 }
 
 /* optional sidecar files a family accepts at osmos_open (OsmosFamily's files; refused centrally otherwise) */
@@ -125,21 +129,6 @@ typedef struct OsmosFamily
 /* a sequence's family half (a family's batch reads its sequences' through it) */
 void *oseq_impl(const OsmosSeq *s);
 
-/* a drafter not yet batched (the contract's draft_all one sequence after another, each a pass): its one-sequence draft
-   on each, *passes counting them - a family's until its drafter takes them all at once */
-typedef int (*EngineDraftOne)(void *eng, void *seq, int32_t y, float conf_min, float cum_min, int32_t *drafts,
-                              float *conf, char err[OSMOS_ERR]);
-static inline bool engine_draft_each(void *eng, EngineDraftOne one, OsmosSeq *const *seqs, const int32_t *y,
-                                     uint32_t n, float conf_min, float cum_min, int32_t (*drafts)[OSMOS_MAX_BLOCK],
-                                     float (*conf)[OSMOS_MAX_BLOCK], int *counts, uint64_t *passes,
-                                     char err[OSMOS_ERR])
-{
-  for (uint32_t i = 0; i < n; i++, (*passes)++)
-    if ((counts[i] = one(eng, oseq_impl(seqs[i]), y[i], conf_min, cum_min, drafts[i], conf[i], err)) < 0)
-      return false;
-  return true;
-}
-
 /* the families' shared glue (hip_engine_runs.c). a batch's runs: osmos_runs_consecutive - every sequence's tokens
    together (false with why: "a sequence's tokens not consecutive in the batch"); osmos_runs - from token at, the
    next OSMOS_FAMILY_RUNS runs at most (each a sequence's consecutive tokens: first[r] its first, len[r] its count),
@@ -215,6 +204,9 @@ uint32_t osmos_runs(OsmosSeq *const *seqs, uint32_t n, uint32_t at, uint32_t fir
 bool osmos_gpu_room(uint64_t *bytes);
 uint64_t *osmos_read_picks(const char *path, size_t n, char err[OSMOS_ERR]);
 void osmos_gguf_bytes(const Gguf *g, const Gguf *extra, uint64_t *raw_out, uint64_t *int4_out);
+uint64_t osmos_file_bytes(const char *path);
+bool osmos_resolve_devices(const char *spec, uint64_t need, int out_devs[OSMOS_MAX_GPUS], uint32_t *out_n,
+                           char err[OSMOS_ERR]);
 
 extern const OsmosFamily osmos_ds4, osmos_q4x, osmos_ink2, osmos_lfm3, osmos_hy4, osmos_mc5, osmos_m5, osmos_mg;
 

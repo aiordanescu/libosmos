@@ -14,6 +14,7 @@
 #include "ds4_impl.h"
 #include "osmos/err.h"
 #include "osmos/gpu/kvfmt.h"
+#include "osmos/gpu/mgpu.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/model/rope.h"
@@ -203,7 +204,7 @@ static bool scratch(Forward *f, bool has_npu)
          (f->m_gidx = malloc(FWD_MAX_SLOTS(P, E) * 4)) &&
          (f->m_hidx = malloc(FWD_MAX_SLOTS(P, E) * 4)) &&
          (!f->is_primary || !f->eg_layers ||
-          fwd_pinned(&f->bufs, &f->stage, NS * B * (uint64_t)f->eg_layers * cols * row)) &&
+          gpu_bufs_host_portable(&f->bufs, f->ledger, &f->stage, NS * B * (uint64_t)f->eg_layers * cols * row)) &&
          fwd_pinned(&f->bufs, &f->pin, sizeof *f->pin) && subs(f) &&
          (!f->is_primary ||
           ((f->slot = malloc(f->max_tokens * sizeof *f->slot)) &&
@@ -397,9 +398,10 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
                                               (uint64_t)geo->cand_block
                                         : 0;
     uint64_t need = 0;
-    if (topk && (uint64_t)f->score_stride >= 4ull * 32ull * topk)
+    if (ops_select_chunked(1u, f->score_stride, topk))
       need = ops_select_scratch(f->score_rows, topk);
-    if (f->cand_words && cb && nb >= 4ull * 32ull * cb)
+    const uint32_t nb32 = nb > UINT32_MAX ? UINT32_MAX : (uint32_t)nb;
+    if (f->cand_words && ops_select_chunked(1u, nb32, cb))
     {
       const uint64_t cneed = ops_select_scratch(f->score_rows, cb);
       if (cneed > need)
@@ -673,40 +675,15 @@ const uint64_t *forward_picks(const Forward *f)
 }
 void forward_extra_mem(const Forward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note, size_t note_cap)
 {
-  uint64_t ev = 0, er = 0, eh = 0;
+  MgpuStageMem st[OSMOS_MAX_GPUS];
+  uint32_t n = 0;
   if (f && f->n_stages > 1u)
-  {
-    for (uint32_t d = 1; d < f->n_stages; d++)
+    for (uint32_t d = 0; d < f->n_stages && d < OSMOS_MAX_GPUS; d++)
     {
-      const Forward *st = f->stages[d];
-      if (!st || !st->ledger)
-        continue;
-      eh += ledger_taken(st->ledger);
-      if (ledger_is_discrete(st->ledger))
-        ev += ledger_vram_taken(st->ledger), er += ledger_ram_taken(st->ledger);
+      const Forward *s = f->stages[d];
+      st[n++] = s ? (MgpuStageMem){s->device_id, s->layer_lo, s->layer_hi, s->ledger} : (MgpuStageMem){0};
     }
-    if (note && note_cap)
-    {
-      int off = snprintf(note, note_cap, "%u GPUs [", f->n_stages);
-      for (uint32_t d = 0; d < f->n_stages && off > 0 && (size_t)off < note_cap; d++)
-      {
-        const Forward *st = f->stages[d];
-        const double gb = st && st->ledger ? (double)ledger_vram_taken(st->ledger) / (double)(1ull << 30) : 0.0;
-        off += snprintf(note + off, note_cap - (size_t)off, "%s%d:L%d..%d (%.1f GiB)", d ? ", " : "",
-                        st->device_id, st->layer_lo, st->layer_hi - 1, gb);
-      }
-      if (off > 0 && (size_t)off + 1u < note_cap)
-        note[off] = ']', note[off + 1] = '\0';
-    }
-  }
-  else if (note && note_cap)
-    note[0] = '\0';
-  if (vram)
-    *vram = ev;
-  if (ram)
-    *ram = er;
-  if (held)
-    *held = eh;
+  mgpu_extra_mem(st, n, vram, ram, held, note, note_cap);
 }
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read)
 {

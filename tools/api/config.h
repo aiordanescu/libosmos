@@ -44,6 +44,7 @@ typedef struct Config
   unsigned kv_tokens;
   double kv_gb;
   bool slots_off;
+  bool slot_shared;
   bool slot_ram_gb_set, slot_days_set;
   char slot_dir[PATH_MAX];
   double slot_cap, slot_gb, slot_ram_gb, slot_min, slot_days;

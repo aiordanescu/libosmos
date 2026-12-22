@@ -1,6 +1,5 @@
 /* LFM3 per-layer execution: ShortConv, Full/Sliding Attention, paged KV put, FFN, and fused DFlash2 taps */
 #include <math.h>
-#include <time.h>
 
 #include <hip/hip_runtime_api.h>
 
@@ -12,19 +11,12 @@
 #include "osmos/model/qtype.h"
 #include "osmos/run/gpu.h"
 
-static double now_us(void)
-{
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
-}
-
 static void prof_mark(Lfm3Forward *f, double *acc, double *t0)
 {
   if (f->prof.level >= 2)
   {
     (void)gpu_stream_drain((void *)f->st);
-    const double t1 = now_us();
+    const double t1 = osmos_now_s() * 1e6;
     *acc += t1 - *t0;
     *t0 = t1;
   }
@@ -65,7 +57,7 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
   float *qf = joint1 ? f->jo : f->qf, *kf = joint1 ? f->jo + q : f->kf, *vf = joint1 ? f->jo + q + kv : f->vf;
   float *gt = joint1 ? f->jo + q + 2 * kv : f->g;
   const MvOut aout[4] = {{f->qf, q, q}, {f->kf, kv, kv}, {f->vf, kv, kv}, {f->g, H, H}};
-  double t0 = f->prof.level >= 2 ? now_us() : 0.0;
+  double t0 = f->prof.level >= 2 ? osmos_now_s() * 1e6 : 0.0;
   bool ok = true;
   if (any_w4)
   {
@@ -256,16 +248,18 @@ bool lfm3_layer(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, uint32
   const bool fused_ffn = !ffn_any_w4 && !wd && !f->npu && read && ffn16 && dn16 &&
                          L->ffn_gate->type == L->ffn_up->type && mm_swiglu_x16_ok(L->ffn_gate->type, ff, D) &&
                          n16 * ff * 2u <= (uint64_t)f->max_tokens * ff * F;
+  /* For Q8_0 decode/verify, mv_joint is faster at n = 1..4 while fused mv_gate_up_swiglu wins at n >= 5 */
+  enum { LFM3_Q8_SWIGLU_MIN_TOK = 5u };
   const bool fused_mv = !ffn_any_w4 && !wd && !f->npu && !read && L->ffn_gate->type == L->ffn_up->type &&
                         mv_gate_up_swiglu_ok(L->ffn_gate->type) &&
-                        (L->ffn_gate->type != QTYPE_Q8_0 || n >= 5u);
-  double t0 = f->prof.level >= 2 ? now_us() : 0.0;
+                        (L->ffn_gate->type != QTYPE_Q8_0 || n >= LFM3_Q8_SWIGLU_MIN_TOK);
+  double t0 = f->prof.level >= 2 ? osmos_now_s() * 1e6 : 0.0;
   bool ok = g->kind[l] == LFM3_CONV ? conv(f, run, runs, l, n, read, *xn16)
                                     : attention(f, run, runs, l, n, read, *xn16);
   if (g->kind[l] == LFM3_CONV)
     prof_mark(f, &f->prof.t_conv, &t0);
   else if (f->prof.level >= 2)
-    t0 = now_us();
+    t0 = osmos_now_s() * 1e6;
   ok = ok && (ffn_any_w4 ? w4a4_post_add_pre(f->h, f->y, lfm3_fv(f, L->post_attn_norm), g->rms_eps,
                                              lfm3_fv(f, L->ffn_norm), g->rms_eps, n, D, ffn_all_w4 ? NULL : f->xn,
                                              &f->w4_d, NULL, NULL, NULL, 0, f->st)

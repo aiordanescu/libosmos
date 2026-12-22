@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "cli.h"
+#include "osmos/cpu/lane.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/recur/spec.h"
@@ -177,7 +178,7 @@ void serve_cli_print_help(FILE *out)
         "Drafting, decoding & vision:\n"
         "  --eos id[,id...]           Stop token IDs (default 1, up to 16)\n"
         "  --answer-after <text|#id>  Suppress EOS until non-whitespace after token\n"
-        "  --draft-max N              Max drafts per lane per round (0..8; 0=drafter block)\n"
+        "  --draft-max N              Max drafts per lane per round (0..16; 0=drafter block)\n"
         "  --draft-cum F              Cumulative draft confidence floor in [0, 1] (0=default)\n"
         "  --no-draft-depth           Disable adaptive draft depth gating\n"
         "  --drafter-feature <feat>   DFlash2 tap feature when absent in GGUF (mean|hc_mixed)\n"
@@ -195,6 +196,7 @@ void serve_cli_print_help(FILE *out)
         "  --npu-share F              NPU share of layer pairs in (0, 1)\n\n"
         "Conversation slots & diagnostics:\n"
         "  --no-slots                 Disable RAM/disk conversation prefix cache\n"
+        "  --slot-shared              Checkpoint shared prefixes across chats/compactions (opt-in)\n"
         "  --slot-dir <dir>           Slot directory (default <model dir>/slots)\n"
         "  --slot-cap N               Max conversations in RAM (default 4)\n"
         "  --slot-gb GB               Max folder size in GiB (default 16)\n"
@@ -234,6 +236,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--profile", &a->profile},
       {"--stats", &a->stats},
       {"--no-slots", &a->no_slots},
+      {"--slot-shared", &a->sf.shared},
       {"--no-fit-hint", &a->no_fit_hint},
       {"--recur-prompt-split", &a->recur_prompt_split},
       {"--serve", &dummy_serve},
@@ -368,8 +371,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
   a->lanes = (int)lanes_u;
   a->framed = par_s != NULL;
   uint32_t cpu_u = 0;
-  if (!serve_parse_u32(cpu_threads_s, 0, 0, 64, &cpu_u))
-    return osmos_fail(err, "--cpu-threads '%s': integer in 0..64", cpu_threads_s);
+  if (!serve_parse_u32(cpu_threads_s, 0, 0, CPU_LANE_THREADS_MAX, &cpu_u))
+    return osmos_fail(err, "--cpu-threads '%s': integer in 0..%u", cpu_threads_s, (unsigned)CPU_LANE_THREADS_MAX);
   a->cpu_threads = (int)cpu_u;
   if (kv_tok_s && !kv_tokens_parse(kv_tok_s, &a->kv_tokens))
     return osmos_fail(err, "--kv-tokens '%s': 'auto' or N/Nk/Nm in %u..4294967295", kv_tok_s, (unsigned)KV_PAGE_TOKENS);

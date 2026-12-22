@@ -89,7 +89,7 @@ static bool run_batch(Multi *m, Entry *in, int *nin_p, int32_t *toks, OsmosSeq *
   }
 }
 
-static bool same_samp_params(const OsmosSampling *a, const OsmosSampling *b)
+bool multi_same_samp_params(const OsmosSampling *a, const OsmosSampling *b)
 {
   return a->temperature == b->temperature && a->top_p == b->top_p && a->top_k == b->top_k && a->min_p == b->min_p;
 }
@@ -199,10 +199,27 @@ void round_all(Multi *m)
     cap[j] = go[j]->g.spec ? round_lane_cap(m, go[j], kd[j]) : 0;
   const uint32_t slack = (int)sv->round_tokens > n ? sv->round_tokens - (uint32_t)n : 0;
   draft_rank_alloc((uint32_t)n, kd, cap, cf[0], OSMOS_MAX_BLOCK, slack, take);
-  round_trim_draft_pages(m, go, n, need1, take);
+  round_trim_draft_pages(m, go, n, need1, cf, take);
 
+  /* Stable-group lanes by sampling params (greedy first, then identical sampled groups, preserving relative lane
+     order) so alternating greedy/sampled batches coalesce to the minimum number of GPU sampling launches */
+  int order[MAX_LANES], n_ord = 0;
+  bool placed[MAX_LANES] = {false};
+  for (int j = 0; j < n; j++)
+    if (!osmos_sampled(&go[j]->g.samp))
+      order[n_ord++] = j, placed[j] = true;
   for (int j = 0; j < n; j++)
   {
+    if (placed[j])
+      continue;
+    order[n_ord++] = j, placed[j] = true;
+    for (int q = j + 1; q < n; q++)
+      if (!placed[q] && multi_same_samp_params(&go[j]->g.samp, &go[q]->g.samp))
+        order[n_ord++] = q, placed[q] = true;
+  }
+  for (int o = 0; o < n_ord; o++)
+  {
+    const int j = order[o];
     Lane *ln = go[j];
     const int k = take[j];
     in[nin++] = (Entry){ln, total, k, oseq_position(ln->c->s)};
@@ -236,7 +253,7 @@ void round_all(Multi *m)
     else
     {
       while (end < nin && osmos_sampled(&in[end].ln->g.samp) &&
-             same_samp_params(&in[j].ln->g.samp, &in[end].ln->g.samp))
+             multi_same_samp_params(&in[j].ln->g.samp, &in[end].ln->g.samp))
         end++;
       if (end - j > 1)
       {

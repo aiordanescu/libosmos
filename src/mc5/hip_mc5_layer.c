@@ -18,7 +18,7 @@ static bool attention(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t 
   const Mc5Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, H = (uint32_t)g->n_heads, KV = (uint32_t)g->n_kv_heads;
   const uint32_t hd = (uint32_t)g->head_dim, q = H * hd, kv = KV * hd;
-  double t = f->pf.on > 1 ? mc5_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   bool ready = !f->probe && n <= f->x16_rows && mc5_attn_x16(f, l);
   const bool batch4 = ready && n <= MM_BATCH_TOKENS && L->gate->type == L->q->type && L->k->type == L->q->type &&
                       L->v->type == L->q->type && mc5_mm_takes(f, L->q, q, D) && mc5_mm_takes(f, L->gate, q, D) &&
@@ -84,7 +84,7 @@ static bool dense(Mc5Forward *f, uint32_t n, int l)
   const Mc5Geometry *g = &f->w->geo;
   const Mc5Layer *L = &f->w->layer[l];
   const uint32_t D = (uint32_t)g->n_embd, ff = (uint32_t)g->n_ff;
-  double t = f->pf.on > 1 ? mc5_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   bool ready = !f->probe && n <= f->x16_rows && mc5_ffn_x16(f, l);
   const bool sw_x16 = !f->probe && n <= f->x16_rows && mc5_mm_takes(f, L->ffn_down, D, ff);
   if (f->int4 && !f->probe && mc5_is_w4a4(f, L->ffn_gate) && mc5_is_w4a4(f, L->ffn_up) && mc5_is_w4a4(f, L->ffn_down))
@@ -119,7 +119,7 @@ static bool residual(Mc5Forward *f, uint32_t n, const GgufTensor *w, bool read, 
 {
   const Mc5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd;
-  double t = f->pf.on > 1 ? mc5_now() : 0;
+  double t = f->pf.on > 1 ? osmos_now_s() : 0;
   const bool use_q8 = !f->probe && !read && w && make_q8;
   const bool use_x16 = !f->probe && w && make_x16 && n <= f->x16_rows;
   float *xn_dst = (use_x16 && !use_q8 && skip_xn) ? NULL : f->xn;
@@ -147,8 +147,9 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
   const bool next_x16 = !f->probe && next != NULL && n <= f->x16_rows && (last ? head_x16 : mc5_attn_x16(f, l + 1));
   const bool next_all_mm = next != NULL && (last ? !head_rem : mc5_attn_all_mm(f, l + 1));
   const bool moe_q8 = !f->w4a4_experts && l >= g->n_dense && mc5_moe_q8(f, l);
-  /* on resident non-probe/non-profile decodes, route_tok_scored_q8 rounds xn -> xq/xqd in parallel with routing */
-  const bool defer_q8 = moe_q8 && !read && !f->probe && f->pf.on < 2 && f->whole;
+  /* on overlapped resident decodes, route_tok_scored_q8 rounds xn -> xq/xqd in parallel with routing */
+  const bool defer_q8 = moe_q8 && f->whole && mc5_moe_side(f, n, read);
+  const bool xq_prepared = !f->probe && !read && moe_q8 && !defer_q8;
   if (tap_done)
     *tap_done = false;
   if (!attention(f, run, runs, n, l, read) ||
@@ -162,7 +163,7 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
   /* next_xn uses persistent f->xn (never f->xf, which aliases f->sh in Phase C!) */
   float *next_xn = (!next || (next_x16 && next_all_mm)) ? NULL : f->xn;
   bool post_done = false;
-  if (!mc5_moe(f, n, l, read, next, next_xn, next_x16, tap_dst, tap_stride, &post_done))
+  if (!mc5_moe(f, n, l, read, xq_prepared, next, next_xn, next_x16, tap_dst, tap_stride, &post_done))
     return false;
   if (post_done)
   {

@@ -10,6 +10,7 @@
 
 #include "api.h"
 #include "api_util.h"
+#include "server.h"
 
 static bool send_all(int fd, const char *p, size_t n)
 {
@@ -69,7 +70,6 @@ static const char *reason(int status)
   case 417: return "Expectation Failed";
   case 431: return "Request Header Fields Too Large";
   case 500: return "Internal Server Error";
-  case 501: return "Not Implemented";
   case 503: return "Service Unavailable";
   default: return "Error";
   }
@@ -91,6 +91,8 @@ bool http_send(const Http *h, int status, const char *type, const char *body, si
 
 bool http_send_h(const Http *h, int status, const char *type, const char *body, size_t n, const char *head)
 {
+  if (!strcmp(h->method, "HEAD"))
+    return http_send_head(h, status, type, n, head);
   char t[1536];
   const int k = format_http_head(t, sizeof t, h, status, type, n, head);
   if (k < 0)
@@ -106,15 +108,27 @@ bool http_send_head(const Http *h, int status, const char *type, size_t n, const
   return k > 0 && send_all(h->fd, t, (size_t)k);
 }
 
+void http_send_buf(const Http *h, const char *type, JsonBuf *b, bool head_only)
+{
+  if (b->oom)
+    http_error(h, 500, "out of memory");
+  else if (head_only)
+    http_send_head(h, 200, type, b->n, NULL);
+  else
+    http_send(h, 200, type, b->p, b->n);
+  free(b->p);
+  b->p = NULL, b->n = b->cap = 0;
+}
+
 bool http_preflight(const Http *h)
 {
   char t[1536];
   const char *hdrs = h->req_headers[0] ? h->req_headers : "Content-Type, Authorization";
   const int k = snprintf(t, sizeof t,
                          "HTTP/1.1 204 No Content\r\n%sAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
-                         "Access-Control-Allow-Headers: %s\r\nAccess-Control-Max-Age: 600\r\n"
+                         "Access-Control-Allow-Headers: %s\r\nAccess-Control-Max-Age: %d\r\n"
                          "Content-Length: 0\r\nConnection: close\r\n\r\n",
-                         h->cors, hdrs);
+                         h->cors, hdrs, API_CORS_MAX_AGE_S);
   return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k);
 }
 
@@ -127,11 +141,6 @@ bool http_stream_open_raw_h(const Http *h, const char *head, const char *first, 
     return false;
   struct iovec iov[2] = {{t, (size_t)k}, {(void *)first, n}};
   return send_iov(h->fd, iov, n ? 2 : 1);
-}
-
-bool http_stream_open_h(const Http *h, const char *head)
-{
-  return http_stream_open_raw_h(h, head, NULL, 0);
 }
 
 bool http_stream_raw(int fd, const char *data, size_t n) { return send_all(fd, data, n); }
