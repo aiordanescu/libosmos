@@ -479,7 +479,7 @@ __global__ __launch_bounds__(128) void fq4_sudot4_kernel(MultiSpec ms, uint32_t 
 }
 
 // --- M >= 2 verify & prefill kernels: native v_wmma_i32_16x16x16_iu8 ---
-// M = 2..16: 4-wave double-buffered B-in-LDS + VMEM-FIFO 4-subblock weight burst (2.6 KB LDS, 0 spills, +32% on down/out).
+// M = 2..16: 4-wave double-buffered B-in-LDS + VMEM-FIFO 4-subblock weight burst (5.0 KB LDS, 0 spills, +32% on down/out).
 // M > 16: 8-wave double-buffered B-in-LDS (RN=2 or RN=4, <= 19 KB union LDS, L2-swizzled, <= 192 VGPRs).
 // All paths use identical fq4_sub_accum / fq4_blk_finish order -> 0-ULP bit-exact with fq4_sudot4_kernel<1>.
 template <uint32_t NW, int GSTEP>

@@ -1122,8 +1122,8 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
   store_partial16(ml, po, kv_heads, kvh, hrow, hf, my_chunk_base, nc, chunk - c0, sm, o);
 }
 
-// On HIP, constraining 16-wave F16 SWA CTAs to 8 waves/SIMD drops VGPRs 216 -> 191 (0 spills, 2 CTAs/WGP = 2x occupancy);
-// Q4_1 stays unconstrained for higher dequant ILP. CUDA ignores amdgpu_waves_per_eu.
+// On HIP, constraining 16-wave CTAs to 8 waves/SIMD drops VGPRs (F16 SWA 216 -> 191, Global Q4_1 215 -> 183; 0 spills,
+// 2 CTAs/WGP = 2x occupancy). CUDA ignores amdgpu_waves_per_eu.
 template <uint32_t NW, uint32_t N, Fmt FMT, bool SWA, int WPE = 0>
 __global__ __launch_bounds__(NW * 32)
 #if !defined(__CUDACC__)

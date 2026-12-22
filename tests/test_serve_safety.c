@@ -168,6 +168,8 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
 
 void osmos_destroy(Osmos *e) { free(e); }
 
+static uint32_t g_seq_reach = OSMOS_MAX_BLOCK; /* a sequence's rollback reach (Muse's: its ring slack, thousands) */
+
 OsmosSeq *oseq_create(Osmos *e, char err[OSMOS_ERR])
 {
   if (g_build_mock.refuse_lanes)
@@ -175,7 +177,7 @@ OsmosSeq *oseq_create(Osmos *e, char err[OSMOS_ERR])
   g_build_mock.lanes_made++;
   OsmosSeq *s = calloc(1, sizeof *s);
   if (s)
-    s->e = e, s->reach = OSMOS_MAX_BLOCK;
+    s->e = e, s->reach = g_seq_reach;
   return s;
 }
 
@@ -1832,6 +1834,53 @@ static void test_serve_build_int4(void)
          "refused as --int4's) ok\n");
 }
 
+static uint32_t reused_of(const char *out, int rid)
+{
+  char pfx[32];
+  snprintf(pfx, sizeof pfx, "DONE %d ", rid);
+  const char *d = strstr(out, pfx);
+  uint32_t reused = UINT32_MAX;
+  assert(d && sscanf(d, "DONE %*d %*d %*u %*f %*f %*s %*d %*d %u", &reused) == 1);
+  return reused;
+}
+
+/* two conversations with the same 300 tokens at their start, on two lanes, a rollback's reach past the rest of either:
+   the second must not cost the first what it holds - its next turn reads its new tokens alone, with Slots or without */
+static void test_deep_reach_lanes(void)
+{
+  char err[OSMOS_ERR] = "";
+  for (int kept = 0; kept < 2; kept++)
+  {
+    SlotsOptions so = {NULL, 4, 1 << 20, 0, 16, 0, 42, false};
+    g_session_slots = kept ? slots_create(&so, err) : NULL;
+    assert(!kept || g_session_slots);
+    g_seq_reach = 2048;
+    Osmos eng = {.kv_pages = 16, .kv_page_tokens = 512, .next_tok = 7};
+    char first[4096], rest[8192];
+    size_t nf = 0, nr = 0;
+    nf += (size_t)snprintf(first, sizeof first, "GEN 1 rid=1 ");
+    for (int t = 0; t < 400; t++)
+      nf += (size_t)snprintf(first + nf, sizeof first - nf, "%s%d", t ? "," : "", t < 300 ? 5 + t : 1000 + t);
+    nf += (size_t)snprintf(first + nf, sizeof first - nf, "\n");
+    for (int rid = 2; rid <= 3; rid++) /* the second conversation, then the first's next turn */
+    {
+      nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "GEN 1 rid=%d ", rid);
+      for (int t = 0; t < (rid == 2 ? 400 : 410); t++)
+        nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "%s%d", t ? "," : "",
+                               t < 300 ? 5 + t : (rid == 2 ? 2000 : 1000) + t);
+      nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "\n");
+    }
+    int rc = -1;
+    char *o = run_session_after(&eng, 2, true, NULL, first, nf, "DONE 1 ", rest, 3, 0, &rc, NULL);
+    assert(rc == 0 && reused_of(o, 1) == 0);
+    assert(reused_of(o, 2) == (kept ? 300u : 0u)); /* kept first: the start is reused; not kept: the empty lane */
+    assert(reused_of(o, 3) == 400);
+    free(o);
+    slots_destroy(g_session_slots);
+    g_session_slots = NULL, g_seq_reach = OSMOS_MAX_BLOCK;
+  }
+}
+
 int main(void)
 {
   printf("[test_serve_safety] start\n");
@@ -1842,6 +1891,7 @@ int main(void)
   test_images_rows();
   test_multi_and_round();
   test_shared_start_lanes();
+  test_deep_reach_lanes();
   test_signals_and_setup();
   printf("[test_serve_safety] ok\n");
   return 0;

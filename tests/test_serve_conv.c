@@ -984,6 +984,53 @@ int main(void)
     slots_destroy(s19);
   }
 
+  /* 20) a rollback deeper than a drafted round's (Muse's ring slack) that cuts into the prompt keeps the conversation
+         first, as any other replaced one is:
+         (a) another conversation with the same start: the first in Slots whole, its next turn takes it back
+         (b) the same prompt again (only its reply dropped) and (c) a cut within a round's drafts: nothing saved */
+  {
+    Slots *s20 = slots_create(&so, err);
+    assert(s20);
+    Server v20 = sv;
+    v20.slots = s20;
+    eng.apart = false, g_reach = 100;
+    int32_t a[80], b[80];
+    for (int t = 0; t < 80; t++)
+      a[t] = 60000 + t, b[t] = t < 40 ? a[t] : 61000 + t;
+    Conv r;
+    assert(conv_create(&r, &v20));
+    assert(conv_continue(&r, &v20, a, 80) && conv_read(&r, &v20, G(a), 80, 80, 0, false, &row));
+    for (int t = 0; t < 20; t++)
+      append_decoded(&r, 62000 + t);
+    uint32_t len = 0;
+
+    /* (b) */
+    assert(!conv_drops_prompt(&r, 79));
+    assert(conv_continue(&r, &v20, a, 80) && r.held.n == 79 && !strcmp(r.via, "rollback"));
+    assert(!slots_in_ram(s20));
+    assert(conv_read(&r, &v20, G(a), 1, 80, 0, false, &row));
+
+    /* (c) */
+    int32_t c20[80];
+    memcpy(c20, a, sizeof c20);
+    c20[80 - OSMOS_MAX_BLOCK] = 63000;
+    assert(conv_continue(&r, &v20, c20, 80) && r.held.n == 80 - OSMOS_MAX_BLOCK && !strcmp(r.via, "rollback"));
+    assert(!slots_in_ram(s20));
+    assert(conv_read(&r, &v20, G(a), OSMOS_MAX_BLOCK, 80, 0, false, &row) && r.held.n == 80);
+
+    /* (a) */
+    assert(conv_drops_prompt(&r, 40));
+    assert(conv_continue(&r, &v20, b, 80) && r.held.n == 40 && r.s->pos == 40 && !strcmp(r.via, "rollback"));
+    assert(slots_find(s20, a, 80, 40, &len) >= 0 && len == 80);
+
+    /* a cut past the reach is no rollback */
+    g_reach = 20;
+    assert(!conv_drops_prompt(&r, 10));
+    conv_destroy(&r);
+    g_reach = 0, eng.apart = true;
+    slots_destroy(s20);
+  }
+
   conv_destroy(&c);
   slots_destroy(sl);
   printf("[test_serve_conv] ok\n");

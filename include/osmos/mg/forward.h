@@ -14,7 +14,7 @@
 #include "osmos/model/state_io.h"
 #include "osmos/run/probe.h"
 
-#define MG_MAX_BACK 16   /* rollback reach in tokens (covers DFlash-2 B=16: 15 drafts + 1 anchor) */
+#define MG_MAX_BACK 16   /* rollback reach at least (DFlash-2 B=16: 15 drafts + 1 anchor); mg_seq_reach: the SWA ring's slack */
 #define MG_MAX_RUNS 64   /* concurrent sequences per step at most */
 #define MG_DRAFT_LANES 8 /* concurrent sequences drafted in one DFlash-2 pass at most */
 

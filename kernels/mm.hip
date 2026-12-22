@@ -418,7 +418,7 @@ struct Mats {
 };
 
 // a prompt's matrix on mm.h's gemm_kernel: Q6_K, Q8_0 and Q5_K (the models' dense), on its rows' own shape (tile's: Short
-// below kShortCols; every partition a slab) and more than 64 tokens (CT 8's: below, tile's own); the same bits as tile
+// below kShortCols; every partition a slab) and more than 64 tokens (CT 8's: below, tile's own; on HIP past 128, CT 4's to there); the same bits as tile
 // at every count. 64 rows x 256 tokens a block, a wave 32 x 64 (128 x 128: past the LDS)
 template <quant::Type T>
 constexpr bool kGemm =
