@@ -733,6 +733,49 @@ __global__ __launch_bounds__(1024) void w4a4_route_softmax_kernel(
                   nullptr, nullptr, cnt, xrow, wptr, fault, nullptr);
 }
 
+#if defined(__CUDACC__)
+// Multi-CTA parallel softmax+top-K (8 tokens/CTA) + activation quantization for prefill (0-ULP with single-CTA path).
+__global__ __launch_bounds__(256) void w4a4_softmax_quant_cuda(const float* __restrict__ logits, uint32_t n, uint32_t k,
+                                                               uint32_t E, int32_t* __restrict__ idx_out,
+                                                               float* __restrict__ wtok_out,
+                                                               const float* __restrict__ x, uint32_t cols,
+                                                               uint8_t* __restrict__ xq, float* __restrict__ xsx,
+                                                               uint32_t s_ctas) {
+  if (blockIdx.x >= s_ctas) {
+    w4a4_quant_block(x, n, cols, xq, xsx, blockIdx.x - s_ctas, 8u);
+    return;
+  }
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  const uint32_t t = blockIdx.x * 8u + wave;
+  if (t >= n) return;
+  int32_t my_e = 0;
+  float my_w = 0.0f;
+  w4a4_wave_softmax_256(logits + (uint64_t) t * E, E, k, my_e, my_w);
+  if (lane < k) {
+    const uint32_t m = t * k + lane;
+    idx_out[m] = my_e;
+    wtok_out[m] = my_w;
+  }
+}
+
+template <int Score, int R>
+__global__ __launch_bounds__(256) void w4a4_scored_quant_cuda(const float* __restrict__ logits,
+                                                              const float* __restrict__ bias, uint32_t n, uint32_t k,
+                                                              uint32_t E, float scale, int32_t* __restrict__ idx_out,
+                                                              float* __restrict__ wtok_out, const float* __restrict__ x,
+                                                              uint32_t cols, uint8_t* __restrict__ xq,
+                                                              float* __restrict__ xsx, uint32_t s_ctas) {
+  if (blockIdx.x >= s_ctas) {
+    w4a4_quant_block(x, n, cols, xq, xsx, blockIdx.x - s_ctas, 8u);
+    return;
+  }
+  const uint32_t wave = threadIdx.x >> 5;
+  const uint32_t t = blockIdx.x * 8u + wave;
+  if (t >= n) return;
+  router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx_out, wtok_out, nullptr, nullptr);
+}
+#endif
+
 /* the widest token_wave covers W4A4_ROUTE_SCORED_MAX_EXPERTS (32 lanes x kScoredR); w4a4_route_scored_quant refuses more */
 constexpr int kScoredR = (int) (W4A4_ROUTE_SCORED_MAX_EXPERTS / 32u);
 
@@ -826,6 +869,29 @@ bool launch_w4a4_route_scored(const float* logits, const float* bias, uint32_t n
           cols, xq, xsx);
     return ok();
   }
+#if defined(__CUDACC__)
+  if (idx_out && wtok_out && n_tok >= 64u) {
+    const uint32_t s_ctas = (n_tok + 7u) / 8u;
+    const uint64_t total_g = x ? (uint64_t) n_tok * (cols / kGroup) : 0ull;
+    const uint64_t q_ctas = (total_g + 7ull) / 8ull;
+    if ((uint64_t) s_ctas + q_ctas <= 0xffffffffull) {
+      const uint32_t gx_p = (uint32_t) ((uint64_t) s_ctas + q_ctas);
+      if (n_exp <= 128u)
+        w4a4_scored_quant_cuda<Score, 4><<<gx_p, 256, 0, s>>>(logits, bias, n_tok, k, n_exp, scale, idx_out, wtok_out,
+                                                              x, cols, xq, xsx, s_ctas);
+      else if (n_exp <= 256u)
+        w4a4_scored_quant_cuda<Score, 8><<<gx_p, 256, 0, s>>>(logits, bias, n_tok, k, n_exp, scale, idx_out, wtok_out,
+                                                              x, cols, xq, xsx, s_ctas);
+      else
+        w4a4_scored_quant_cuda<Score, kScoredR><<<gx_p, 256, 0, s>>>(logits, bias, n_tok, k, n_exp, scale, idx_out,
+                                                                     wtok_out, x, cols, xq, xsx, s_ctas);
+      if (!ok()) return false;
+      w4a4_route_kernel<<<1, 1024, 0, s>>>(idx_out, wtok_out, n_tok, k, n_exp, chunk, max_ent, tab, nullptr, gidx, sidx,
+                                           wsel, nullptr, nullptr, cnt, xrow, wptr, fault, picks);
+      return ok();
+    }
+  }
+#endif
   if (n_exp <= 128u)
     w4a4_route_scored_kernel<Score, 4><<<gx, 1024, 0, s>>>(
         logits, bias, n_tok, k, n_exp, scale, chunk, max_ent, tab, idx_out, wtok_out, gidx, sidx, wsel, cnt, xrow, wptr,
@@ -2782,6 +2848,21 @@ bool w4a4_route_softmax_quant(const float* logits, uint32_t n_tok, uint32_t k, u
                                                      wptr, fault, x, cols, xq, xsx);
     return ok();
   }
+#if defined(__CUDACC__)
+  if (idx_out && n_tok >= 64u) {
+    const uint32_t s_ctas = (n_tok + 7u) / 8u;
+    const uint64_t total_g = x ? (uint64_t) n_tok * (cols / kGroup) : 0ull;
+    const uint64_t q_ctas = (total_g + 7ull) / 8ull;
+    if ((uint64_t) s_ctas + q_ctas <= 0xffffffffull) {
+      w4a4_softmax_quant_cuda<<<(uint32_t) ((uint64_t) s_ctas + q_ctas), 256, 0, s>>>(
+          logits, n_tok, k, n_exp, idx_out, wtok_out, x, cols, xq, xsx, s_ctas);
+      if (!ok()) return false;
+      w4a4_route_kernel<<<1, 1024, 0, s>>>(idx_out, wtok_out, n_tok, k, n_exp, chunk, max_ent, tab, nullptr, gidx, sidx,
+                                           nullptr, nullptr, nullptr, cnt, xrow, wptr, fault, nullptr);
+      return ok();
+    }
+  }
+#endif
   const uint64_t total_g = x ? (uint64_t) n_tok * (cols / kGroup) : 0ull;
   const uint64_t q_ctas = (total_g + 31ull) / 32ull;
   if (1ull + q_ctas > 0xffffffffull) return false;

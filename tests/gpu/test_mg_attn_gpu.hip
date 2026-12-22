@@ -260,6 +260,79 @@ static void test_mode(bool is_swa, AttnRows fmt, uint32_t total_len, uint32_t wi
   }
   std::printf("    0-ULP prefill/verify == M=1 decode: EXACT\n");
 
+#if defined(__CUDACC__)
+  // Path 3: Device-control-table ctrl path under CUDA Graph capture/replay -> MUST BE 0-ULP == Path 1!
+  if (total_len >= 64) {
+    struct MgCtrlBuf {
+      int32_t pos0[1];
+      uint32_t off[1], len[1], run_of[16];
+      const int32_t* pages[1];
+      uint8_t *swa_k[1], *swa_v[1];
+      uint64_t swa_lb[1];
+    };
+    MgCtrlBuf* dctrl = nullptr;
+    float* dout_c = nullptr;
+    CHECK(hipMalloc(&dctrl, sizeof(MgCtrlBuf)) == hipSuccess);
+    CHECK(hipMalloc(&dout_c, total_len * H * HD * 4) == hipSuccess);
+    CHECK(hipMemcpy(dq, hq.data(), hq.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(hipMemset(dout_c, 0, total_len * H * HD * 4) == hipSuccess);
+    hipStream_t st = nullptr;
+    CHECK(hipStreamCreateWithFlags(&st, 0) == hipSuccess);
+    // Warm KV cache up to pos = total_len - 8 in MAX_STEP chunks (never exceeding ring_slots), then capture/replay final 8 tokens.
+    const uint32_t warm = total_len - 8u;
+    for (uint32_t p = 0; p < warm; p += MAX_STEP) {
+      const uint32_t cn = (warm - p < MAX_STEP) ? (warm - p) : MAX_STEP;
+      MgKvRun wr = {dq + p * H * HD, dk + p * HKV * HD, dv + p * HKV * HD, dkc, dvc, dpages, cn, (int32_t) p};
+      CHECK(mg_qk_rope_kv_runs(&wr, 1, H, HKV, HD, dwq, dwk, eps, is_swa, base, (uint32_t) fmt, ring_slots,
+                               is_swa ? 0u : PAGE, st));
+    }
+    const uint32_t max_ch = is_swa ? ((window + 127u) / 128u + 1u)
+                                   : (total_len <= 4096u ? ((total_len + 127u) / 128u) : (32u + (total_len - 4096u + 511u) / 512u));
+    auto run_ctrl_graph = [&](uint32_t p0, uint32_t step_n) {
+      MgCtrlBuf hc{};
+      hc.pos0[0] = (int32_t) p0;
+      hc.off[0] = 0;
+      hc.len[0] = step_n;
+      for (uint32_t t = 0; t < step_n; t++) hc.run_of[t] = 0;
+      hc.pages[0] = dpages;
+      hc.swa_k[0] = dkc;
+      hc.swa_v[0] = dvc;
+      hc.swa_lb[0] = 0;
+      CHECK(hipMemcpyAsync(dctrl, &hc, sizeof hc, hipMemcpyHostToDevice, st) == hipSuccess);
+      MgKvCtrl kc = {dq + p0 * H * HD, dk + p0 * HKV * HD, dv + p0 * HKV * HD,
+                     is_swa ? nullptr : (void*) dkc, is_swa ? nullptr : (void*) dvc,
+                     dctrl->pos0, dctrl->off, dctrl->len, is_swa ? nullptr : dctrl->pages,
+                     is_swa ? dctrl->swa_k : nullptr, is_swa ? dctrl->swa_v : nullptr,
+                     is_swa ? dctrl->swa_lb : nullptr, 0u, 1u, step_n};
+      AttnMg16Ctrl ac = {dq + p0 * H * HD, dg + p0 * H * HD, dout_c + p0 * H * HD, nullptr, nullptr,
+                         is_swa ? nullptr : (const void*) dkc, is_swa ? nullptr : (const void*) dvc,
+                         dctrl->pos0, dctrl->off, dctrl->len, dctrl->run_of,
+                         is_swa ? nullptr : dctrl->pages,
+                         is_swa ? dctrl->swa_k : nullptr, is_swa ? dctrl->swa_v : nullptr,
+                         is_swa ? dctrl->swa_lb : nullptr, 0u, 1u, step_n, step_n, max_ch};
+      hipGraph_t gr = nullptr;
+      hipGraphExec_t ge = nullptr;
+      CHECK(hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal) == hipSuccess);
+      CHECK(mg_qk_rope_kv_ctrl(&kc, H, HKV, HD, dwq, dwk, eps, is_swa, base, (uint32_t) fmt, ring_slots,
+                               is_swa ? 0u : PAGE, st));
+      CHECK(attn_core_run_mg16_ctrl(core, &ac, st));
+      CHECK(hipStreamEndCapture(st, &gr) == hipSuccess && gr != nullptr);
+      CHECK(hipGraphInstantiate(&ge, gr) == hipSuccess && ge != nullptr);
+      CHECK(hipGraphLaunch(ge, st) == hipSuccess);
+      CHECK(hipStreamSynchronize(st) == hipSuccess);
+      CHECK(hipGraphExecDestroy(ge) == hipSuccess && hipGraphDestroy(gr) == hipSuccess);
+    };
+    run_ctrl_graph(warm, 1u);
+    run_ctrl_graph(warm + 1u, 4u);
+    run_ctrl_graph(warm + 5u, 3u);
+    std::vector<float> got_c(8u * H * HD);
+    CHECK(hipMemcpy(got_c.data(), dout_c + warm * H * HD, got_c.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+    CHECK(std::memcmp(got_c.data(), got1.data() + warm * H * HD, got_c.size() * 4) == 0);
+    std::printf("    0-ULP ctrl + CUDA Graph capture/replay: EXACT\n");
+    CHECK(hipStreamDestroy(st) == hipSuccess && hipFree(dctrl) == hipSuccess && hipFree(dout_c) == hipSuccess);
+  }
+#endif
+
   attn_core_destroy(core);
   CHECK(hipFree(dscr) == hipSuccess && hipFree(dq) == hipSuccess && hipFree(dk) == hipSuccess &&
         hipFree(dv) == hipSuccess && hipFree(dg) == hipSuccess && hipFree(dwq) == hipSuccess &&

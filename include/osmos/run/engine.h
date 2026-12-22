@@ -208,6 +208,7 @@ bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, ui
                       uint32_t n_spans, char err[OSMOS_ERR]);
 bool osmos_reads_apart(const Osmos *e);
 bool osmos_whole(const Osmos *e);
+bool osmos_discrete(const Osmos *e);
 uint32_t osmos_round_tokens(const Osmos *e);
 uint32_t osmos_seed_window(const Osmos *e);
 bool osmos_kv_full(const Osmos *e);
@@ -313,6 +314,9 @@ osmos_read
   osmos_reads_apart: whether the family does (its decoded tokens' state then not a prompt's: osmos-serve keeps each
   conversation's state at its prompt's end and reads a turn's earlier answer again, never continues on it). false:
   one math for both (Qwen's), osmos_read osmos_batch.
+
+osmos_discrete
+  whether the engine's GPU has its own VRAM (ledger_is_discrete); false on a unified APU, or without an engine.
 
 osmos_whole, osmos_round_tokens, osmos_seed_window
   whether every routed expert of this build is resident in GPU memory (false when experts stream from SSD), this

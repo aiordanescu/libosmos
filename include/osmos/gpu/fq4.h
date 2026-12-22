@@ -109,6 +109,26 @@ bool mg_qk_rope_kv_runs(const MgKvRun *runs, uint32_t n_runs, uint32_t heads, ui
                         const float *wq, const float *wk, float eps, bool is_swa, float rope_base, uint32_t kv_fmt,
                         uint32_t ring_slots, uint32_t page_size, void *stream);
 
+/* Device-control-table variant of mg_qk_rope_kv_runs for CUDA Graph capture/replay (0-ULP identical). */
+typedef struct MgKvCtrl
+{
+  float *q;
+  const float *k, *v;
+  void *global_kc, *global_vc;
+  const int32_t *pos0;
+  const uint32_t *off, *len;
+  const int32_t *const *pages;
+  uint8_t *const *swa_k_slab;
+  uint8_t *const *swa_v_slab;
+  const uint64_t *swa_layer_bytes;
+  uint32_t layer_idx;
+  uint32_t n_runs, max_tok;
+} MgKvCtrl;
+
+bool mg_qk_rope_kv_ctrl(const MgKvCtrl *ctrl, uint32_t heads, uint32_t kv_heads, uint32_t head_dim, const float *wq,
+                        const float *wk, float eps, bool is_swa, float rope_base, uint32_t kv_fmt, uint32_t ring_slots,
+                        uint32_t page_size, void *stream);
+
 /* Output scale + tanh softcap in one launch: x[i] = cap > 0 ? cap * tanhf((x[i] * scale) / cap) : x[i] * scale */
 bool mg_scale_softcap(float *x, uint64_t n, float scale, float cap, void *stream);
 

@@ -472,49 +472,86 @@ Drafted decode on `nemochonk-nano` across `4K / 16K / 32K / 64K / 128K` (`calib1
 
 ## Performance (NVIDIA Blackwell — 1× & 2× RTX 5090)
 
-Measured on **2× NVIDIA GeForce RTX 5090** (`sm_120`, 32 GB GDDR7 each, PCIe 5.0 ×16, driver `580.178.04`), **AMD Ryzen Threadripper 7960X** (24C/48T), **96 GB quad-channel DDR5-6400**, **Samsung 990 PRO 4 TB** NVMe, **CUDA 13.0** (`clang 20.1.2`, Linux `7.0`). Built with `make -j12 cuda cuda-serve` (zero cuBLAS / TensorRT-LLM dependency, native `sm_120` IMMA `s4`/`s8` & F16/BF16 WMMA kernels, bandwidth-tiered VRAM → pinned DDR5 → NVMe Membrane, and multi-GPU pipeline split via `--devices 0,1`). Every run below is **0-ULP bit-exact** (0 token diffs across stream counts, plain vs drafted, DFlash2 vs inline MTP, and SSD slot swaps).
+Measured on **1× & 2× NVIDIA GeForce RTX 5090** (`sm_120`, 32 GB GDDR7 each, PCIe 5.0 ×16, driver `580.178.04`), **AMD Ryzen Threadripper 7960X** (24C/48T), **96 GB quad-channel DDR5-6400**, **Samsung 990 PRO 4 TB** NVMe, **CUDA 13.0** (`clang 20.1.2`, Linux `7.0`). Built with `make -j12 cuda cuda-serve` (zero cuBLAS / TensorRT-LLM dependency, zero-spill native `sm_120` IMMA `s4`/`s8` & F16/BF16 Tensor Core kernels with `ldmatrix.x4` and `LOCAL>0: 0`, double-buffered VRAM expert staging ring over bandwidth-tiered VRAM → pinned DDR5 → NVMe Membrane, CUDA-graph-captured decode across Q4X/MG/M5, and multi-GPU pipeline split with P2P / micro-batch overlap via `--devices 0,1`). Every run below is **0-ULP bit-exact** (0 token diffs across stream counts, plain vs drafted, DFlash2 vs inline MTP, 1×GPU vs 2×GPU, piped vs unpiped, and SSD slot swaps).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/blackwell_scaling-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/blackwell_scaling-light.png">
+  <img alt="NVIDIA Blackwell (1x & 2x RTX 5090) Multi-Stream Decode Scaling and v0.35.3 768B Speedup" src="docs/charts/blackwell_scaling-light.png">
+</picture>
 
 ### Multi-stream decode (`tools/serve/decode_bench.py`, 2K prompt / 128 decode)
 
 | Pack · Config | GPUs | Plain: 1 / 2 / 4 / 8 streams | Drafted: 1 / 2 / 4 / 8 streams *(S=max clean)* |
 | --- | --- | ---: | ---: |
-| `qwen4-35b-a3b-fp8 --int4` *(inline MTP)* | 1×5090 | 137.5 / 254.1 / 473.8 / **794.7 tok/s** | 263.1 / 605.9 / 716.3 / **916.1 tok/s** *(801.3 clean)* |
-| `qwen4-35b-a3b-fp8 --int4 --dflash2` *(Q8_0)* | 1×5090 | *(same hashes as MTP)* | 212.4 / 456.5 / 590.9 / **691.3 tok/s** *(639.8 clean)* |
-| `osmos35b` *(inline MTP)* | 1×5090 | 129.0 / 237.7 / 452.9 / **766.5 tok/s** | 223.1 / 497.4 / 673.3 / **779.2 tok/s** *(742.7 clean)* |
-| `muse-glimmer-1.5` *(30B dense W4A8 + DFlash2)* | 1×5090 | 85.3 / 164.8 / 328.5 / **635.4 tok/s** | 178.6 / 286.8 / 492.8 / **654.4 tok/s** *(608.6 clean)* |
-| `nemochonk-nano-liberated-q1 --kv-q4` *(95B `IQ1_M`)* | 1×5090 | 178.3 / 300.3 / 448.8 / **521.7 tok/s** | **216.9** / 293.3 / 416.1 / 391.8 tok/s *(384.8 clean)* |
-| `qwen4-35b-a3b-fp8` *(lossless FP8, inline MTP)* | 2×5090 | 114.9 / 210.8 / 360.9 / **605.4 tok/s** | 250.8 / 533.5 / 578.0 / **732.0 tok/s** *(605.3 clean)* |
-| `nemochonk-nano-liberated --q8-dense --int4` *(95B)* | 2×5090 | 194.4 / 352.9 / **483.8 tok/s** *(S=1/2/4)* | 276.0 / 405.1 / **533.2 tok/s** *(516.7 clean, S=1/2/4)* |
-| `nemochonk-nano-liberated --q8-dense` *(95B MXFP4)* | 2×5090 | 161.2 / 306.5 / 448.1 / **589.5 tok/s** | 212.0 / 360.4 / 453.6 / **540.4 tok/s** *(531.8 clean)* |
-| `nemochonk-nano-liberated --int4` *(95B BF16)* | 2×5090 | 177.3 / **328.0 tok/s** *(S=1/2 · 486.3 S=4)* | 260.4 / **413.0 tok/s** *(377.9 clean, S=1/2)* |
-| `nemochonk-nano-liberated` *(95B BF16 lossless)* | 2×5090 | 131.2 / 258.8 / 416.7 / **574.5 tok/s** | 177.7 / 299.2 / 394.6 / **457.6 tok/s** *(450.5 clean)* |
-| `ud-q2_k_xl-1214 --q5k-dense` *(768B, 24T CPU)* | 2×5090 | 20.7 / 30.8 / **40.0 tok/s** *(S=1/2/4)* | 24.4 / 31.8 / **41.5 tok/s** *(39.5 clean, S=1/2/4)* |
+| `qwen4-35b-a3b-fp8 --int4` *(inline MTP)* | 1×5090 | 146.7 / 277.0 / 489.5 / **886.8 tok/s** | 262.8 / 629.1 / 767.2 / **1,103.0 tok/s** *(890.6 clean)* |
+| `osmos35b` *(inline MTP)* | 1×5090 | 136.9 / 264.2 / 482.7 / **834.5 tok/s** | 225.9 / 588.3 / 764.3 / **1,058.2 tok/s** *(883.5 clean)* |
+| `muse-glimmer-1.5` *(30B dense W4A8 + DFlash2)* | 1×5090 | 87.4 / 170.6 / 332.6 / **655.5 tok/s** | 192.4 / 288.5 / 519.7 / **699.8 tok/s** *(648.1 clean)* |
+| `nemochonk-nano-liberated-q1 --kv-q4` *(95B `IQ1_M`)* | 1×5090 | 179.2 / 340.7 / 446.7 / **572.2 tok/s** | **221.2** / 296.3 / 454.3 / 412.5 tok/s *(408.2 clean)* |
+| `nemochonk-nano-liberated` *(95B BF16 lossless, 24T CPU)* | **1×5090** | 98.3 / 137.5 / 172.0 / **188.7 tok/s** | **114.0** / 140.6 / 166.3 / 181.6 tok/s *(0-ULP == 2×5090)* |
+| `osmos-evo-1214-s --q5k-dense` *(768B official, 24T CPU)* | **1×5090** | 27.3 / 36.6 / **45.0 tok/s** *(S=1/2/4 · 4×2K: 20.7s)* | 28.7 / 39.5 / **48.7 tok/s** *(47.7 clean, 0-ULP == 2×5090)* |
+| `ud-q2_k_xl-1214 --q5k-dense` *(768B 200 GB, 24T CPU)* | **1×5090** | 15.2 / 22.2 / **28.0 tok/s** *(S=1/2/4 · 4×2K: 41.7s)* | 18.1 / 23.4 / **28.8 tok/s** *(27.7 clean, 0-ULP == 2×5090)* |
+| `qwen4-35b-a3b-fp8` *(lossless FP8, inline MTP)* | 2×5090 | 120.5 / 205.1 / 360.8 / **583.7 tok/s** | 238.9 / 507.6 / 599.1 / **855.4 tok/s** *(637.8 clean)* |
+| `nemochonk-nano-liberated --int4-dense` *(95B W4A4 dense)* | 2×5090 | 160.2 / 325.9 / 475.2 / **694.9 tok/s** | 232.4 / 410.5 / 523.9 / **632.2 tok/s** *(602.3 clean)* |
+| `nemochonk-nano-liberated --q8-dense` *(95B MXFP4)* | 2×5090 | 162.7 / 269.3 / 447.1 / **599.7 tok/s** | 211.3 / 314.9 / **456.6** / 502.6 tok/s *(494.5 clean)* |
+| `nemochonk-nano-liberated --q8-dense --int4` *(95B)* | 2×5090 | 194.1 / 352.6 / **483.5 tok/s** *(S=1/2/4)* | 277.8 / 403.8 / **532.9 tok/s** *(515.3 clean, S=1/2/4)* |
+| `nemochonk-nano-liberated` *(95B BF16 lossless, 24T CPU)* | 2×5090 | 131.0 / 258.4 / 411.2 / **529.0 tok/s** | 175.5 / 296.8 / 410.4 / **534.8 tok/s** *(520.2 clean)* |
+| `osmos-evo-1214-s --q5k-dense` *(768B official, 24T CPU)* | 2×5090 | 37.1 / 55.0 / **71.2 tok/s** *(S=1/2/4 · 4×2K: 19.0s)* | 42.2 / 59.5 / **73.8 tok/s** *(70.9 clean)* |
+| `ud-q2_k_xl-1214 --q5k-dense` *(768B 200 GB, 24T CPU)* | 2×5090 | 21.7 / 32.3 / **42.3 tok/s** *(S=1/2/4 · 4×2K: 26.1s)* | 26.3 / 34.1 / **44.2 tok/s** *(42.2 clean, 3.21× prefill)* |
+
+*(Warm 2K / 4K single-stream prompt prefill in `v0.35.3`: `qwen4-35b-a3b-fp8 --int4` `1×5090` **9,225 / 9,034 tok/s** (`+46.7%` @ 2K), `qwen4-35b-a3b-fp8` lossless `2×5090` **9,016 / 10,561 tok/s** (`+23.0%` @ 2K), `osmos35b` `1×5090` **7,072 / 7,593 tok/s** (`+12.3%` @ 2K), `nemochonk --q8-dense` `2×5090` **7,755 / 9,126 tok/s**, `muse-glimmer-1.5` 30B dense `1×5090` **4,250 / 4,105 tok/s** — sub-second 4K at `997.9 ms`.)*
+
+### Single-stream coding session replay (`tools/serve/session_bench.py --fast`, `osmos-api`, 8/8 parsed, 0 loops)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/blackwell_session-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/blackwell_session-light.png">
+  <img alt="NVIDIA Blackwell (1x & 2x RTX 5090) Coding Session Replay Speed" src="docs/charts/blackwell_session-light.png">
+</picture>
+
+| Pack · Config | GPUs | Median Decode (Drafted) | Plain Decode | Wall *(8 turns)* | TTFT `p50 / p95` | Verification |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `nemochonk-nano-liberated-q1 --kv-q4` *(95B)* | 1×5090 | **284.5 tok/s** | 219.6 tok/s | **4.9 s** | `0.16 / 0.51 s` | `8/8` drafted == plain, `8/8` in-place |
+| `nemochonk-nano-liberated --q8-dense` *(95B)* | 2×5090 | **276.0 tok/s** | — | **5.8 s** | `0.14 / 0.42 s` | `8/8` parsed, `8/8` in-place |
+| `osmos35b` *(35B)* | 1×5090 | **251.3 tok/s** | 155.7 tok/s | **5.5 s** | `0.13 / 0.48 s` | `8/8` drafted == plain, `8/8` in-place |
+| `qwen4-35b-a3b-fp8 --int4` *(35B)* | 1×5090 | **247.2 tok/s** | 158.8 tok/s | **7.5 s** | `0.25 / 0.74 s` | `8/8` drafted == plain |
+| `qwen4-35b-a3b-fp8` *(lossless FP8)* | 2×5090 | **219.4 tok/s** | — | **8.5 s** | `0.26 / 0.93 s` | `8/8` parsed |
+| `muse-glimmer-1.5` *(30B dense DFlash2)* | 1×5090 | **213.6 tok/s** | 89.6 tok/s | **11.8 s** | `0.62 / 1.60 s` | `8/8` drafted == plain (`2.38×`) |
+| `nemochonk-nano-liberated` *(95B BF16 lossless, 24T)* | 2×5090 | **210.1 tok/s** | — | **7.2 s** | `0.16 / 0.48 s` | `8/8` parsed, `8/8` in-place |
+| `nemochonk-nano-liberated` *(95B BF16 lossless, 24T)* | **1×5090** | **118.5 tok/s** | — | **17.8 s** | `0.76 / 1.96 s` | **`8/8` 0-ULP == 2×5090**, `8/8` in-place |
+| `osmos-evo-1214-s --q5k-dense` *(768B official, 24T CPU)* | 2×5090 | **51.8 tok/s** | — | **51.8 s** | `1.75 / 11.78 s` | `8/8` parsed, `8/8` in-place |
+| `osmos-evo-1214-s --q5k-dense` *(768B official, 24T CPU)* | **1×5090** | **33.4 tok/s** | — | **66.8 s** | `1.94 / 12.82 s` | **`8/8` 0-ULP == 2×5090**, `8/8` in-place |
+| `ud-q2_k_xl-1214 --q5k-dense` *(768B 200 GB, 24T CPU)* | 2×5090 | **30.4 tok/s** | — | **94.6 s** | `3.51 / 15.61 s` | `8/8` parsed, `8/8` in-place |
+| `ud-q2_k_xl-1214 --q5k-dense` *(768B 200 GB, 24T CPU)* | **1×5090** | **22.6 tok/s** | — | **125.4 s** | `5.56 / 18.02 s` | **`8/8` 0-ULP == 2×5090**, `8/8` in-place |
 
 ### 4 concurrent coding agents × 8 turns (`tools/serve/agent_bench.py`, `ctx=128K`, 32/32 turns, 28/28 in-place)
 
 | Pack · Config | GPUs | VRAM (+ RAM) | Wall (`32 turns`) | TTFT `p50 / p95` | Turn done `p50 / p95` |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `qwen4-35b-a3b-fp8 --int4` | 1×5090 | `28.9 GiB` *(281K KV)* | **42.3 s** | **0.21 / 3.28 s** | **2.03 / 6.01 s** |
-| `osmos35b` | 1×5090 | `20.0 GiB` | **42.6 s** | **0.28 / 4.36 s** | **1.86 / 6.71 s** |
-| `nemochonk-nano-liberated --q8-dense --int4 --kv-q4` | 2×5090 | `57.3 GiB` *(128K KV)* | **42.6 s** | **0.22 / 2.75 s** | **1.99 / 5.22 s** |
-| `qwen4-35b-a3b-fp8` *(lossless FP8)* | 2×5090 | `48.2 GiB` *(512K KV)* | **45.1 s** | **0.25 / 3.74 s** | **2.45 / 6.54 s** |
-| `nemochonk-nano-liberated-q1 --kv-q4` *(95B)* | 1×5090 | `28.4 GiB` *(128K KV)* | **46.9 s** | **0.31 / 3.70 s** | **2.44 / 7.09 s** |
-| `nemochonk-nano-liberated --q8-dense` *(95B)* | 2×5090 | `56.2 GiB` *(128K KV)* | **47.7 s** | **0.26 / 3.40 s** | **2.49 / 6.32 s** |
-| `nemochonk-nano-liberated` *(95B BF16 lossless)* | 2×5090 | `58.1 + 0.7 GiB` *(24T CPU)* | **53.2 s** | **0.35 / 3.96 s** | **3.32 / 7.50 s** |
-| `muse-glimmer-1.5` *(30B dense)* | 1×5090 | `18.8 GiB` *(256K KV)* | **59.5 s** | **0.32 / 6.06 s** | **2.66 / 10.08 s** |
-| `ud-q2_k_xl-1214 --q5k-dense` *(768B, 24T CPU)* | 2×5090 | `58.5 + 79.5 GiB` | **1009.2 s** | 26.86 / 109.14 s | 104.13 / 229.59 s |
+| `qwen4-35b-a3b-fp8 --int4` | 1×5090 | `27.9 GiB` *(207K KV)* | **39.9 s** | **0.18 / 2.83 s** | **1.87 / 5.23 s** |
+| `osmos35b` | 1×5090 | `20.0 GiB` | **41.1 s** | **0.28 / 3.84 s** | **1.82 / 5.95 s** |
+| `qwen4-35b-a3b-fp8` *(lossless FP8)* | 2×5090 | `48.2 GiB` *(512K KV)* | **41.8 s** | **0.22 / 2.92 s** | **2.30 / 5.39 s** |
+| `nemochonk-nano-liberated --q8-dense --int4 --kv-q4` | 2×5090 | `57.3 GiB` *(128K KV)* | **41.8 s** | **0.21 / 2.48 s** | **1.97 / 4.95 s** |
+| `nemochonk-nano-liberated --int4-dense` *(95B)* | 2×5090 | `54.7 GiB` *(128K KV)* | **44.5 s** | **0.22 / 2.85 s** | **2.31 / 5.33 s** |
+| `nemochonk-nano-liberated --q8-dense` *(95B)* | 2×5090 | `56.2 GiB` *(128K KV)* | **46.3 s** | **0.28 / 3.09 s** | **2.46 / 6.03 s** |
+| `nemochonk-nano-liberated-q1 --kv-q4` *(95B)* | 1×5090 | `28.4 GiB` *(128K KV)* | **46.6 s** | **0.32 / 3.69 s** | **2.40 / 7.06 s** |
+| `nemochonk-nano-liberated` *(95B BF16 lossless, 24T)* | 2×5090 | `58.1 + 0.7 GiB` | **52.1 s** | **0.35 / 3.89 s** | **3.20 / 7.12 s** |
+| `muse-glimmer-1.5` *(30B dense, 64K)* | 1×5090 | `18.8 GiB` *(256K KV)* | **59.0 s** | **0.42 / 6.34 s** | **2.50 / 10.71 s** |
+| `nemochonk-nano-liberated` *(95B BF16 lossless, 24T)* | **1×5090** | `29.1 + 28.8 GiB` | **129.4 s** | **1.36 / 12.99 s** | **12.66 / 23.59 s** |
+| `osmos-evo-1214-s --q5k-dense` *(768B official, 24T CPU)* | 2×5090 | `58.5 + 37.9 GiB` | **276.4 s** | **3.31 / 25.55 s** | **29.47 / 61.03 s** |
+| `ud-q2_k_xl-1214 --q5k-dense` *(768B 200 GB, 24T CPU)* | 2×5090 | `58.5 + 79.3 GiB` | **504.8 s** *(2.00×)* | **7.99 / 50.52 s** *(3.36× p50)* | **53.41 / 107.66 s** |
 
-*(The `agent_bench.py` seed-1 workload includes ~20 s of simulated per-agent tool sleep across 7 pauses; 35B–95B models clear all 32 turns on 1–2× RTX 5090 in 42–53 s total wall time with 0.21–0.35 s median TTFT and 28/28 in-place KV hits.)*
+*(The `agent_bench.py` seed-1 workload includes ~20 s of simulated per-agent tool sleep across 7 pauses; 35B–95B models clear all 32 turns on 1–2× RTX 5090 in 39.9–52.1 s total wall time with 0.18–0.35 s median TTFT and 28/28 in-place KV hits; 95B lossless BF16 clears all 32 turns on a single RTX 5090 + 24T CPU in 129.4 s with 32/32 0-ULP hashes matching 2×5090; 768B `osmos-evo-1214-s` finishes in **276.4 s** (`3.31 s` TTFT p50), and 200 GB `ud-q2_k_xl-1214` drops from 1009.2 s → **504.8 s** with 32/32 0-ULP hashes matching `v0.35.0`.)*
 
 ### Multi-conversation throughput with SSD slot swaps (`tools/serve/throughput_bench.py`, `S=1..8`, 0-diff bit-exact)
 
 | Pack · Config | GPUs | Drafted: 1 / 2 / 4 / 8 streams | Plain: 1 / 2 / 4 / 8 streams | `S=8` wall | Prefill · SSD TTFT p50 (`S=8`) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `qwen4-35b-a3b-fp8 --int4` *(64K KV)* | 1×5090 | 288.8 / 411.9 / 606.5 / **796.5 tok/s** | 136.3 / 230.8 / 437.2 / **720.7 tok/s** | **28.9 s** *(30.1 s plain)* | **6,171 tok/s** · **2.97 s** |
-| `osmos35b` | 1×5090 | 302.8 / 410.9 / 637.5 / **772.6 tok/s** | 136.1 / 210.9 / 425.1 / **722.8 tok/s** | **31.1 s** *(32.0 s plain)* | **5,320 tok/s** · **3.21 s** |
-| `qwen4-35b-a3b-fp8` *(lossless FP8)* | 2×5090 | 262.4 / 398.7 / 536.8 / **661.9 tok/s** | 116.6 / 193.1 / 354.3 / **551.7 tok/s** | **33.2 s** *(36.3 s plain)* | **5,448 tok/s** · **3.04 s** |
-| `muse-glimmer-1.5` *(30B dense)* | 1×5090 | 166.4 / 276.8 / 411.1 / **585.2 tok/s** | 81.5 / 158.1 / 312.6 / **602.1 tok/s** | **46.1 s** *(46.8 s drafted)* | **3,566 tok/s** · **4.67 s** |
-| `nemochonk-nano-liberated --q8-dense` *(95B)* | 2×5090 | 262.6 / 376.0 / 450.5 / **515.9 tok/s** | 183.4 / 306.9 / 411.3 / **511.4 tok/s** | **41.4 s** *(42.2 s plain)* | **5,267 tok/s** · **5.54 s** |
+| `osmos35b` | 1×5090 | 312.8 / 425.4 / 670.5 / **935.6 tok/s** | 151.7 / 233.7 / 469.5 / **779.0 tok/s** | **28.2 s** *(30.3 s plain)* | **5,273 tok/s** · **3.51 s** |
+| `qwen4-35b-a3b-fp8 --int4` *(16K/lane)* | 1×5090 | 304.8 / 439.1 / 668.0 / **888.0 tok/s** | 154.6 / 261.4 / 494.6 / **751.3 tok/s** | **24.7 s** *(27.4 s plain)* | **6,415 tok/s** · **2.54 s** |
+| `qwen4-35b-a3b-fp8` *(lossless FP8)* | 2×5090 | 253.2 / 396.0 / 552.6 / **742.1 tok/s** | 123.5 / 192.1 / 350.5 / **538.9 tok/s** | **27.4 s** *(32.9 s plain)* | **6,688 tok/s** · **2.24 s** |
+| `muse-glimmer-1.5` *(30B dense)* | 1×5090 | 180.8 / 294.7 / 438.0 / **620.3 tok/s** | 84.4 / 162.6 / 321.5 / **619.0 tok/s** | **45.0 s** *(45.0 s plain)* | **3,495 tok/s** · **4.88 s** |
+| `nemochonk-nano-liberated --q8-dense` *(95B)* | 2×5090 | 262.1 / 373.5 / 452.4 / **484.5 tok/s** | 183.2 / 306.4 / 409.8 / **511.3 tok/s** | **40.5 s** *(43.2 s drafted)* | **3,726 tok/s** · **5.57 s** |
 | `nemochonk-nano-liberated-q1 --kv-q4` *(95B)* | 1×5090 | 290.4 / 381.0 / **424.6** / 391.3 tok/s | 209.1 / 350.7 / 450.7 / **501.6 tok/s** | **44.3 s** *(54.3 s drafted)* | **5,207 tok/s** · **3.33 s** |
 
 ---

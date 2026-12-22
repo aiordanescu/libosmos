@@ -166,7 +166,7 @@ bool q4x_drain_streams(const Q4xForward *f)
   {
     const Q4xForward *s = f->stages[d] ? f->stages[d] : (d == 0u ? f : NULL);
     if (s)
-      st[n++] = (MgpuStageStream){s->device_id, NULL, s->s2};
+      st[n++] = (MgpuStageStream){s->device_id, s->s0, s->s2};
   }
   const bool ok = mgpu_drain_all(st, n);
   if (ok)
@@ -374,7 +374,7 @@ static StateSeqOps q4x_state_ops(const Q4xSeq *s)
   return (StateSeqOps){
       .state_head_bytes = sizeof(Header),
       .mark_head_bytes = sizeof(MarkHeader),
-      .stream = NULL,
+      .stream = f ? f->s0 : NULL,
       .ledger = f ? f->ledger : NULL,
       .kv_pool = f ? f->kv_pool : NULL,
       .kv_full = f ? &f->kv_full : NULL,

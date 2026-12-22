@@ -61,6 +61,14 @@ void q4x_stage_destroy_body(Q4xForward *f)
     free(f->b.pin_rows), f->b.pin_rows = NULL;
   free(f->b.slot);
   free(f->vspan), free(f->vtok), free(f->mspan);
+#ifdef OSMOS_HAS_CUDA_GRAPHS
+  for (uint32_t i = 0; i < f->n_graphs; i++)
+    if (f->graphs[i].exec)
+      (void)hipGraphExecDestroy((hipGraphExec_t)f->graphs[i].exec);
+  f->n_graphs = 0;
+#endif
+  if (f->s0)
+    (void)hipStreamDestroy(f->s0);
   if (f->s2)
     (void)hipStreamDestroy(f->s2);
   if (f->e_in)
@@ -77,6 +85,9 @@ void q4x_stage_destroy_body(Q4xForward *f)
     (void)hipEventDestroy(f->e_gates);
   if (f->e_ix)
     (void)hipEventDestroy(f->e_ix);
+  for (uint32_t i = 0; i < Q4X_PIPE_MAX_CHUNKS; i++)
+    if (f->pipe_ev[i])
+      (void)hipEventDestroy(f->pipe_ev[i]), f->pipe_ev[i] = NULL;
   if (f->wait_ev)
     gpu_event_destroy(f->wait_ev);
   if (f->ple_read)
@@ -179,7 +190,8 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
      window's oldest) */
   f->df_ring = df ? df_ring_size((uint32_t)df->geo.window, Q4X_SLOTS, max_ctx) : max_ctx;
   f->ple_fd = -1;
-  if (hipStreamCreateWithFlags(&f->s2, hipStreamNonBlocking) != hipSuccess ||
+  if (hipStreamCreateWithFlags(&f->s0, 0) != hipSuccess ||
+      hipStreamCreateWithFlags(&f->s2, hipStreamNonBlocking) != hipSuccess ||
       hipEventCreateWithFlags(&f->e_in, hipEventDisableTiming) != hipSuccess ||
       hipEventCreateWithFlags(&f->e_out, hipEventDisableTiming) != hipSuccess ||
       hipEventCreateWithFlags(&f->pin_free, hipEventDisableTiming) != hipSuccess ||
@@ -189,6 +201,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
       hipEventCreateWithFlags(&f->e_ix, hipEventDisableTiming) != hipSuccess ||
       !(f->wait_ev = gpu_event_create()))
     return osmos_fail(err, "a stream or event refused"), q4x_forward_destroy(f), NULL;
+  f->st = f->s0;
   if (!df_ok)
     return osmos_fail(err, "a drafter not of these weights, its codebooks not Q8_0, or its taps not tap_layers"),
            q4x_forward_destroy(f), NULL;

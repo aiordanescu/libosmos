@@ -327,7 +327,8 @@ bool fwd_moe(Forward *f, int l, char *err)
   const uint32_t D = g->n_embd, FF = g->expert_ff, E = g->n_experts, K = g->n_used, n = f->n, P = n * K;
   if (f->w4a4_experts)
     return fwd_moe_w4a4(f, l, err);
-  if (f->whole && !f->probe)
+  const bool host_staged = ledger_is_discrete(f->ledger) && f->mem && f->stage_ring.slab_bytes > 0;
+  if (f->whole && !f->probe && !host_staged)
   {
     if (!f->cpu && fwd_small(f, P) && fwd_lane_q8(f, l))
       return fwd_moe_whole_small(f, l, err);
@@ -347,7 +348,7 @@ bool fwd_moe(Forward *f, int l, char *err)
   /* a quantized router or guess router running fwd_mat on n > MM_MAX_TOKENS overwrites b->x16 with partial chunks */
   const bool router_clobbers =
       fwd_mm_takes(fwd_type(f, L->router), E, D) ||
-      (f->mem && !membrane_whole(f->mem) && f->next < f->layer_hi &&
+      (f->mem && !membrane_whole(f->mem) && f->next < f->n_layers &&
        fwd_mm_takes(fwd_type(f, f->w->layer[f->next].router), E, D));
   ok = ok && ops_router(b->logits, (const float *)fwd_dev(f, L->router_bias), E, K, g->expert_scale, n,
                         f->probe ? b->ridx : f->r_ids_dev, b->rw, NULL) &&
@@ -384,6 +385,8 @@ bool fwd_moe(Forward *f, int l, char *err)
     f->picks[(uint32_t)l * E + (uint32_t)ids[m]]++;
   const uint32_t nd = rt.runs, slots = rt.slots, *base = rt.start, *slot0 = rt.slot0, *row_of = rt.row;
   uint32_t unit_of[OPS_MAX_EXPERTS];
+  uint32_t ram_cand[OPS_MAX_EXPERTS], n_ram = 0, n_cold = 0;
+  bool gpu_ram[OPS_MAX_EXPERTS] = {false};
   uint64_t cold_bytes = 0;
   for (uint32_t j = 0; j < nd; j++)
   {
@@ -403,6 +406,42 @@ bool fwd_moe(Forward *f, int l, char *err)
         cold_bytes += pool_unit_bytes(&f->units[unit], 0);
     }
     if (fwd_cpu_takes(f, unit, P))
+      ram_cand[n_ram++] = j;
+    else if (f->mem && !membrane_in_memory(f->mem, unit))
+      n_cold++;
+  }
+  /* Discrete Tier-1 RAM CPU+GPU co-scheduling: GPU finishes Tier-0 VRAM experts (~1.5 ms/step) long before the CPU
+     lane finishes all Tier-1 RAM experts (~25-41 ms/step). Handing ~20% of highest-token-reuse Tier-1 RAM experts
+     (minus any cold NVMe experts already keeping GPU busy) to Ds4StageRing overlaps PCIe DMA + GPU compute with CPU
+     AVX-512 at strict 0-ULP (measured on 2x5090 ud-q2_k_xl: 0% -> 20.3, 20% -> 21.0, 33% -> 19.7 tok/s). */
+  enum { DS4_GPU_RAM_PCT = 20u };
+  if (fwd_small(f, P) && f->cpu && host_staged && n_ram >= 2u)
+  {
+    int n_gpu = (int)((n_ram * DS4_GPU_RAM_PCT + 50u) / 100u) - (int)n_cold;
+    if (n_gpu > 0)
+    {
+      if ((uint32_t)n_gpu >= n_ram)
+        n_gpu = (int)n_ram - 1;
+      /* Deterministic descending rt.count[j] sort (tie-break ascending j == ascending expert id) for max PCIe reuse */
+      for (uint32_t a = 1; a < n_ram; a++)
+      {
+        const uint32_t vj = ram_cand[a], vc = rt.count[vj];
+        uint32_t c = a;
+        while (c > 0 && (rt.count[ram_cand[c - 1]] < vc ||
+                         (rt.count[ram_cand[c - 1]] == vc && ram_cand[c - 1] > vj)))
+          ram_cand[c] = ram_cand[c - 1], c--;
+        ram_cand[c] = vj;
+      }
+      for (int k = 0; k < n_gpu; k++)
+        gpu_ram[ram_cand[k]] = true;
+    }
+  }
+  for (uint32_t j = 0; j < nd; j++)
+  {
+    const uint32_t unit = unit_of[j];
+    if (fwd_vram_ready(f, unit, NULL))
+      continue;
+    if (!gpu_ram[j] && fwd_cpu_takes(f, unit, P))
     {
       f->on_cpu[unit] = membrane_clock(f->mem);
       if (membrane_in_memory(f->mem, unit))
@@ -475,6 +514,107 @@ bool fwd_moe(Forward *f, int l, char *err)
   const uint32_t takes = fwd_npu_layer(f, l, P);
   const bool npu_gu = takes & 1, npu_dn = takes & 2;
   uint32_t nq[OPS_MAX_EXPERTS], parts = takes ? fwd_npu_pick(f, rt.expert, cnt_j, nd, nq) : 0;
+  /* Discrete-GPU wave-pipelined VRAM staging ring: Wave 0 (Tier-0 VRAM) -> Wave 1 (Tier-1 pinned RAM staged at
+     ~56 GB/s PCIe DMA overlapped with compute) -> Wave 2 (Tier-2 cold NVMe experts staged as they land).
+     0-ULP identical to direct mm_group_runs; avoids 6.7 GB/s zero-copy PCIe GEMM bottleneck (~8.4x faster!). */
+  if (ok && f->stage_ring.slab_bytes > 0 && !parts && nd > 0)
+  {
+    MoeStage sc = {f->r_up, (uint8_t *)b->up, 0, f->up_cap};
+    int32_t *s_order, *s_pidx, *sd_order, *sd_pidx;
+    s_order = moe_stage_carve(&sc, (uint64_t)P * 4, (void **)&sd_order);
+    s_pidx = moe_stage_carve(&sc, (uint64_t)P * 4, (void **)&sd_pidx);
+    if (!s_order || !s_pidx)
+      return osmos_fail(err, "the experts' staging buffer overflowed");
+    for (uint32_t r = 0; r < P; r++)
+      s_pidx[r] = (int32_t)rt.by[r], s_order[r] = (int32_t)row_of[r];
+    ok = fwd_put_async(b->up, f->r_up, sc.used) && ops_gather_rows(b->rwp, b->rw, sd_pidx, P, 1, NULL);
+
+    const PoolUnit *u0 = &f->units[unit_of[0]];
+    const Ds4StageJob job = {
+        .q_gate = L->exp_gate->type,
+        .q_up = L->exp_up->type,
+        .q_down = L->exp_down->type,
+        .D = D,
+        .FF = FF,
+        .clamp = g->clamp_exp[l],
+        .g_bytes = u0->part[0].bytes,
+        .u_bytes = u0->part[1].bytes,
+        .d_bytes = u0->part[2].bytes,
+        .xf = b->xf,
+        .rwp = b->rwp,
+        .xe16 = b->xe16,
+        .ga = b->ga,
+        .upr = b->upr,
+        .ye = b->ye,
+        .ovf = f->ovf_dev,
+        .gidx = rt.gidx,
+        .hidx = rt.hidx,
+        .base = base,
+        .slot0 = slot0,
+        .cnt = cnt_j,
+    };
+
+    uint32_t w0_idx[OPS_MAX_EXPERTS], w1_idx[OPS_MAX_EXPERTS], w2_idx[OPS_MAX_EXPERTS];
+    const void *w0_g[OPS_MAX_EXPERTS], *w0_u[OPS_MAX_EXPERTS], *w0_d[OPS_MAX_EXPERTS];
+    const void *w1_g[OPS_MAX_EXPERTS], *w1_u[OPS_MAX_EXPERTS], *w1_d[OPS_MAX_EXPERTS];
+    uint32_t n_w0 = 0, n_w1 = 0, n_w2 = 0;
+    for (uint32_t j = 0; ok && j < nd; j++)
+    {
+      const void *ex[POOL_PARTS];
+      if (fwd_vram_ready(f, unit_of[j], ex))
+        w0_idx[n_w0] = j, w0_g[n_w0] = ex[0], w0_u[n_w0] = ex[1], w0_d[n_w0] = ex[2], n_w0++;
+      else if (f->mem && membrane_ready(f->mem, unit_of[j], ex))
+        w1_idx[n_w1] = j, w1_g[n_w1] = ex[0], w1_u[n_w1] = ex[1], w1_d[n_w1] = ex[2], n_w1++;
+      else
+        w2_idx[n_w2++] = j;
+    }
+    if (ok && n_w0)
+      ok = ds4_stage_ring_run(&f->stage_ring, &job, w0_idx, w0_g, w0_u, w0_d, n_w0, false, NULL, err);
+    if (ok && n_w1)
+      ok = ds4_stage_ring_run(&f->stage_ring, &job, w1_idx, w1_g, w1_u, w1_d, n_w1, true, NULL, err);
+
+    while (ok && n_w2 > 0)
+    {
+      if (!membrane_pump(f->mem, err))
+        return false;
+      uint32_t nr = 0, keep_n = 0;
+      for (uint32_t i = 0; i < n_w2; i++)
+      {
+        const uint32_t j = w2_idx[i];
+        const void *ex[POOL_PARTS];
+        if (membrane_ready(f->mem, unit_of[j], ex))
+          w1_idx[nr] = j, w1_g[nr] = ex[0], w1_u[nr] = ex[1], w1_d[nr] = ex[2], nr++;
+        else
+          w2_idx[keep_n++] = j;
+      }
+      n_w2 = keep_n;
+      if (nr > 0)
+      {
+        ok = ds4_stage_ring_run(&f->stage_ring, &job, w1_idx, w1_g, w1_u, w1_d, nr, true, NULL, err);
+        continue;
+      }
+      for (uint32_t i = 0; i < n_w2; i++)
+      {
+        const uint32_t u = unit_of[w2_idx[i]];
+        const void *ex[POOL_PARTS];
+        if (!membrane_ready(f->mem, u, ex) && !membrane_reading(f->mem, u) && !membrane_wait(f->mem, u, ex, err))
+          return false;
+      }
+      if (!membrane_pump_wait(f->mem, unit_of[w2_idx[0]], err))
+        return false;
+    }
+    if (ok && f->mem && P < E)
+    {
+      ok = membrane_commit(f->mem, err);
+      if (ok && !early_guess)
+        fwd_guess_want(f, l);
+    }
+    ok = ok && ops_gather_sum_add_asc(b->moe, b->ye, sd_order, K, n, D, b->sye, NULL);
+    if (!ok)
+      return (err && err[0]) ? false : osmos_fail(err, "a GPU call failed (the staged experts)");
+    fwd_probe(f, "moe_out", l, f->at, b->moe, (uint64_t)n * D, false);
+    return true;
+  }
   /* (moe_entries: in ascending count, then expert, then part - group()'s runs of one column-tile count) */
   MoeEntry ent[OPS_MAX_EXPERTS + FWD_MAX_STEP * OPS_MAX_TOPK / MM_MAX_TOKENS];
   uint32_t ne2 = 0;

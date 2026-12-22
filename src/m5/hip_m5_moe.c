@@ -267,7 +267,7 @@ bool m5_moe_cpu_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *rout
   const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
   const uint32_t lat = (uint32_t)g->latent_dim, nk = n * K;
   pf->cpu_pre = false;
-  if (!f->cpu || !f->whole || f->probe || n > M5_MV_TOKENS || nk > f->cpu_max_rows ||
+  if (!f->cpu || !f->whole || f->probe || n > f->cpu_max_tokens || nk > f->cpu_max_rows ||
       !f->cpu_slot || moe_slot >= f->n_moe_slots || !f->cpu_slot[moe_slot])
     return true;
   const OpsScore rscore = g->router_logit_bias ? OPS_SCORE_SIGMOID_LOGIT_BIAS : OPS_SCORE_SIGMOID;
@@ -289,7 +289,7 @@ bool m5_moe_cpu_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *rout
   return ok;
 }
 
-/* Hybrid Tier-0 VRAM (GPU) + Tier-1 pinned-RAM (AVX-512 VNNI CPU) decode MoE:
+/* Hybrid Tier-0 VRAM (GPU) + Tier-1 pinned-RAM (AVX-512 VNNI CPU) decode/verify MoE:
    When called from m5_layer with pf->cpu_pre, router + lat_down + D2H already ran BEFORE GDP/DSA; otherwise queues
    them inline before shared_run. Waits on wait_ev after queuing shared_run so GPU stays 100% busy while CPU runs. */
 static bool m5_moe_cpu_decode(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot,
@@ -487,7 +487,13 @@ bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, 
   const uint64_t sc_x16_b = (uint64_t)((n + MM_TILE - 1u) & ~(MM_TILE - 1u)) * D * 2u;
   const int32_t *sidx = f->sidx;
   bool ok = true;
-  if (f->whole && fused_up && n > MM_BATCH_TOKENS && !f->probe && (on_sc || sc_x16_b <= (uint64_t)nk * ffe * M5_F))
+  if (!read && f->cpu && f->whole && !f->probe && n <= f->cpu_max_tokens && nk <= f->cpu_max_rows &&
+      f->cpu_slot && moe_slot < f->n_moe_slots && f->cpu_slot[moe_slot])
+  {
+    ok = m5_moe_cpu_decode(f, mt, router_bias, moe_slot, layer_id, n, x_ffn, on_ffn, x_sc, out_sh,
+                           apf && apf->cpu_pre, &sidx);
+  }
+  else if (f->whole && fused_up && n > MM_BATCH_TOKENS && !f->probe && (on_sc || sc_x16_b <= (uint64_t)nk * ffe * M5_F))
   {
     Q4xExpertBounds bd;
     Q4xExpertTiles et;
@@ -508,12 +514,6 @@ bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, 
     for (uint32_t r = 0; ok && r < Q4X_TILE_RUNS; r++)
       live[r] = rl[r] < bd.count[r] ? rl[r] : bd.count[r];
     ok = ok && whole_exp_mm(f, mt, &bd, &et, live, nk, f->rin, true);
-  }
-  else if (!read && f->cpu && f->whole && !f->probe && n <= M5_MV_TOKENS && nk <= f->cpu_max_rows &&
-           f->cpu_slot && moe_slot < f->n_moe_slots && f->cpu_slot[moe_slot])
-  {
-    ok = m5_moe_cpu_decode(f, mt, router_bias, moe_slot, layer_id, n, x_ffn, on_ffn, x_sc, out_sh,
-                           apf && apf->cpu_pre, &sidx);
   }
   else
   {

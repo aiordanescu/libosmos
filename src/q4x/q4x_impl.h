@@ -96,6 +96,61 @@ typedef struct Q4xMtpBuf
 typedef DfBuf Q4xDfBuf; /* the drafter's buffers: the DFlash2 core's (dflash_core.h) */
 
 #define Q4X_SIDE_STEP 64 /* a step this small or smaller: the second stream (decode, multi-lane verify) */
+#define Q4X_GRAPH_MAX_RUNS 16u
+#define Q4X_GRAPH_MAX_TOK Q4X_SIDE_STEP
+#define Q4X_GRAPH_MAX_LEN 8u
+#define Q4X_GRAPH_CAP 64u
+#define Q4X_GRAPH_WARM_CAP 32u
+/* Break-even capture amortization (measured ~4 ms capture vs ~0.4 ms/replay -> ~10 replays):
+   steady 1-tok/lane decode warms lazy per-device rings and skips 3-step dense->sparse transitions;
+   variable-n verify shapes capture only after repeating past break-even. */
+#define Q4X_GRAPH_WARM_DEC 4u
+#define Q4X_GRAPH_WARM_VER 12u
+/* 2-stage multi-GPU causal micro-batch prefill pipeline: activates on whole-resident 2-GPU prefill steps where
+   compute dominates per-stage weight reads (c * n >> 2 * T_weight), keeping both GPUs busy concurrently at 0-ULP. */
+#define Q4X_PIPE_MIN_TOK 1024u
+#define Q4X_PIPE_MAX_CHUNKS 4u
+
+/* Per-step mutable descriptors copied into VRAM before CUDA Graph replay (0-ULP identical to eager *_runs). */
+typedef struct Q4xStepCtrl
+{
+  int32_t pos0[Q4X_GRAPH_MAX_RUNS];
+  uint32_t off[Q4X_GRAPH_MAX_RUNS];
+  uint32_t len[Q4X_GRAPH_MAX_RUNS];
+  uint32_t cur[Q4X_GRAPH_MAX_RUNS];
+  uint32_t nv_last[Q4X_GRAPH_MAX_RUNS];
+  uint32_t run_of[Q4X_GRAPH_MAX_TOK];
+  uint32_t tok_in[Q4X_GRAPH_MAX_TOK];
+  uint64_t score_off[Q4X_GRAPH_MAX_RUNS];
+  const int32_t *pages[Q4X_GRAPH_MAX_RUNS];
+  /* state[l][0]: DeltaNet conv ring or QSA ixr ring; state[l][1]: DeltaNet ssm state ring */
+  float *state[Q4X_MAX_LAYERS][2][Q4X_GRAPH_MAX_RUNS];
+} Q4xStepCtrl;
+
+typedef struct Q4xGraphShape
+{
+  uint32_t runs;
+  uint32_t n;
+  uint32_t max_len;
+  uint32_t attn_chunks;
+  uint32_t ix_nv_cap;
+  uint8_t sparse;
+  uint8_t ix_chunked;
+  uint8_t step_q8;
+  uint8_t pending_in;
+} Q4xGraphShape;
+
+typedef struct Q4xGraphEntry
+{
+  Q4xGraphShape shape;
+  void *exec;
+} Q4xGraphEntry;
+
+typedef struct Q4xGraphWarm
+{
+  Q4xGraphShape shape;
+  uint32_t hits;
+} Q4xGraphWarm;
 /* a step's rotary table's rows: its tokens and each run's members of its first pooled block before its position */
 #define Q4X_POS_ROWS(f) ((uint64_t)(f)->max_tokens + (uint64_t)Q4X_MAX_RUNS * (uint32_t)(f)->w->geo.ix_ratio)
 
@@ -151,11 +206,17 @@ struct Q4xForward
   Q4xMtpBuf m;
   OsmosProbe probe;
   void *probe_arg;
-  /* a small step's second stream (q4x_moe_shared: the shared expert beside the routed ones): the stream the matmuls
-     launch on now (NULL, or s2), s2 itself (non-blocking: the null stream waits on none of it), its events - in, the
-     mixer done; out, the shared expert done */
+  /* primary stream s0 (flags=0: serializes with Stream 0 hipMemset and supports CUDA Graph capture) and second
+     stream s2 (non-blocking: overlaps small inject / gates / QSA / shared expert beside s0); f->st holds the stream
+     currently targeted by q4x_mat* / q4x_lora (s0 or s2) */
   void *st;
-  hipStream_t s2;
+  hipStream_t s0, s2;
+  Q4xStepCtrl *pin_ctrl, *dev_ctrl;
+  const Q4xGraphShape *gs; /* non-NULL only while capturing a CUDA Graph on this stage */
+  Q4xGraphEntry graphs[Q4X_GRAPH_CAP];
+  Q4xGraphWarm graph_warm[Q4X_GRAPH_WARM_CAP];
+  uint32_t n_graphs, n_graph_warm;
+  bool graphs_off;
   hipEvent_t e_in, e_out;
   hipEvent_t e_mix, e_inj; /* a small step's inject on s2: the norm's output ready, the inject's done */
   hipEvent_t e_gates;      /* a small step's DeltaNet gates on s2 (alpha, beta, their gates): done */
@@ -257,6 +318,7 @@ struct Q4xForward
   uint64_t stage_moe_bytes;
   float *h_bounce_h;    /* pinned [max_tokens][hc][D] on stage 0 for inter-stage residual bounce */
   float *h_bounce_taps; /* pinned [n_taps][max_tokens][D] on stage 0 for secondary-stage DFlash2 taps */
+  hipEvent_t pipe_ev[Q4X_PIPE_MAX_CHUNKS]; /* per-chunk completion events for 2-GPU pipelined prefill */
 };
 
 #define Q4X_SLOTS (Q4X_MAX_BACK + 1) /* a ring's states: the latest and those behind it */
@@ -443,8 +505,12 @@ static inline void q4x_clamp_kv_synced(Q4xSeq *s)
 uint64_t q4x_compute_identity(const Q4xForward *f);
 bool q4x_stage_has_taps(const Q4xForward *f);
 void q4x_stage_destroy_body(Q4xForward *f);
+void q4x_sub_rows_begin(Q4xForward *f, uint32_t k0, Q4xBuf *saved);
+void q4x_sub_end(Q4xForward *f, const Q4xBuf *saved);
 bool q4x_layer_run(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVisit *v, uint32_t n, bool *pending,
                    char err[OSMOS_ERR]);
+bool q4x_graph_stage(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, int start_l, int end_l,
+                     bool pending_in, bool with_tail, bool *ran, char err[OSMOS_ERR]);
 bool q4x_mgpu_plan(const Q4xForward *f, const Q4xOptions *o, uint32_t kv_pages, uint32_t layer_lo[OSMOS_MAX_GPUS],
                    uint32_t layer_hi[OSMOS_MAX_GPUS], char err[OSMOS_ERR]);
 bool q4x_mgpu_create_stages(Q4xForward *f, const Q4xOptions *o, uint32_t kv_tokens,
@@ -455,6 +521,8 @@ const Q4xForward *q4x_mgpu_stage_for_layer(const Q4xForward *f, int l, uint32_t 
 bool q4x_mgpu_seq_create(Q4xForward *f, Q4xSeq *s, char err[OSMOS_ERR]);
 void q4x_mgpu_seq_destroy(Q4xSeq *s);
 bool q4x_mgpu_step(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows, char err[OSMOS_ERR]);
+bool q4x_mgpu_step_piped(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, uint64_t pos_rows,
+                         char err[OSMOS_ERR]);
 
 /* hip_q4x_layers.c's, for hip_q4x_moe.c, hip_q4x_attn.c, hip_q4x_step.c, drafters */
 const float *q4x_fv(const Q4xForward *f, const GgufTensor *t);

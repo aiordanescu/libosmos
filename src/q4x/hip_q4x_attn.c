@@ -13,6 +13,14 @@ static bool runs_ix_keys(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
   const uint32_t D = (uint32_t)g->n_embd, ratio = (uint32_t)g->ix_ratio;
+  if (f->gs)
+  {
+    const int l = (int)(L - f->w->layer);
+    const Q4xIxPoolCtrl pc = {b->ikr, c[0].ixk, f->dev_ctrl->state[l][0], f->dev_ctrl->pos0, f->dev_ctrl->off,
+                              f->dev_ctrl->len, f->dev_ctrl->pages, KV_PAGE_TOKENS, runs, f->gs->max_len};
+    return (proj_done || q4x_mat(f, L->ix_k, Q4X_IX_DIM, D, b->mixed, D, n, b->ikr, Q4X_IX_DIM, ready)) &&
+           q4x_ix_pool_ctrl(&pc, ratio, Q4X_IX_RING(ratio), &f->rope, q4x_fv(f, L->ix_k_norm), g->rms_eps, f->st);
+  }
   Q4xIxPoolRun pr[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++)
     pr[i] = (Q4xIxPoolRun){.raw = b->ikr + (uint64_t)c[i].t0 * Q4X_IX_DIM, .ring = c[i].ixr, .pooled = c[i].ixk,
@@ -32,6 +40,16 @@ static bool runs_ix_pick(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, ui
   Q4xBuf *b = &f->b;
   const uint32_t D = (uint32_t)g->n_embd, ratio = (uint32_t)g->ix_ratio, blocks = (uint32_t)g->ix_top_k / ratio;
   const uint32_t heads = (uint32_t)g->ix_heads, ixq = heads * Q4X_IX_DIM;
+  if (f->gs)
+  {
+    const Q4xIxQCtrl qc = {b->iqr, b->iq, f->dev_ctrl->pos0, f->dev_ctrl->off, f->dev_ctrl->len, runs, f->gs->max_len};
+    const Q4xIxPickCtrl pkc = {b->iq, c[0].ixk, b->sel, b->npick, f->dev_ctrl->pos0, f->dev_ctrl->off,
+                               f->dev_ctrl->len, f->dev_ctrl->nv_last, f->dev_ctrl->score_off, f->dev_ctrl->pages,
+                               KV_PAGE_TOKENS, runs, n, f->gs->max_len, f->gs->ix_nv_cap, f->gs->ix_chunked != 0};
+    return (proj_done || q4x_mat(f, L->ix_q, ixq, D, mixed, D, n, b->iqr + (uint64_t)proj_t0 * ixq, ixq, ready)) &&
+           q4x_ix_q_ctrl(&qc, heads, &f->rope, q4x_fv(f, L->ix_q_norm), g->rms_eps, f->st) &&
+           q4x_ix_pick_ctrl(&pkc, heads, ratio, blocks, b->ixs, q4x_ix_scratch(f->max_ctx, ratio), f->st);
+  }
   Q4xIxQRun qr[Q4X_MAX_RUNS];
   Q4xIxPickRun pkr[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++)
@@ -55,6 +73,14 @@ static bool runs_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_
   Q4xBuf *b = &f->b;
   const uint32_t kvh = (uint32_t)g->n_kv_heads, hd = (uint32_t)g->head_dim, q = (uint32_t)g->n_heads * hd;
   const uint32_t kv = kvh * hd;
+  if (f->gs)
+  {
+    const Q4xQkKvCtrl kc = {heads ? b->qf : NULL, b->kr, b->vr, heads ? b->q : NULL, heads ? b->gt : NULL,
+                            c[0].kc, c[0].vc, f->dev_ctrl->pos0, f->dev_ctrl->off, f->dev_ctrl->len,
+                            f->dev_ctrl->pages, KV_PAGE_TOKENS, runs, f->gs->max_len};
+    return q4x_qk_kv_put_ctrl(&kc, heads, kvh, hd, &f->rope, q4x_fv(f, L->q_norm), q4x_fv(f, L->k_norm), g->rms_eps,
+                              f->s0);
+  }
   Q4xQkKvRun kr[Q4X_MAX_RUNS];
   for (uint32_t i = 0; i < runs; i++)
   {
@@ -74,7 +100,7 @@ static bool runs_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_
                          .mpos = c[i].mpos};
   }
   return q4x_qk_kv_put_runs(kr, runs, heads, kvh, hd, &f->rope, q4x_fv(f, L->q_norm), q4x_fv(f, L->k_norm),
-                            g->rms_eps, NULL);
+                            g->rms_eps, f->s0);
 }
 
 bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t runs, uint32_t n)
@@ -92,7 +118,9 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
   const uint64_t dense_lim = (uint64_t)blocks * ratio + ratio - 1;
   uint32_t split_dense = 0;
   bool any_sparse = false;
-  if (runs == 1 && (uint64_t)c[0].pos < dense_lim && (uint64_t)c[0].pos + c[0].n > dense_lim)
+  if (f->gs)
+    any_sparse = f->gs->sparse != 0;
+  else if (runs == 1 && (uint64_t)c[0].pos < dense_lim && (uint64_t)c[0].pos + c[0].n > dense_lim)
     split_dense = (uint32_t)(dense_lim - (uint64_t)c[0].pos), any_sparse = true;
   else
     for (uint32_t i = 0; i < runs; i++)
@@ -103,7 +131,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
   uint32_t pick_runs = runs, pick_n = n, pick_proj_t0 = 0;
   const float *pick_mixed = b->mixed;
   bool pick_full = true;
-  if (split_dense)
+  if (!f->gs && split_dense)
   {
     sp_c[0] = c[0];
     sp_c[0].t0 = 0;
@@ -114,7 +142,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
     pick_mixed = b->mixed + ((uint64_t)c[0].t0 + split_dense) * D;
     pick_full = false;
   }
-  else if (any_sparse && runs > 1)
+  else if (!f->gs && any_sparse && runs > 1)
   {
     uint32_t ns = 0;
     for (uint32_t i = 0; i < runs; i++)
@@ -141,7 +169,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
   bool ok = !side_ix || (q4x_to_side(f) && runs_ix_keys(f, L, c, runs, n, false, false) &&
                          (!any_sparse ||
                           runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed, pick_proj_t0, false, false)));
-  f->st = NULL;
+  f->st = f->s0;
   ok = ok && (!side_ix || hipEventRecord(f->e_ix, f->s2) == hipSuccess);
   bool ixk_batched = false, ixq_batched = false;
   if (ok && ready && n <= MM_BATCH_TOKENS && TY(L->q) == TY(L->k) && TY(L->q) == TY(L->v) &&
@@ -164,7 +192,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
       parts[np++] = (MmPart){q4x_dev(f, L->ix_q), ixq, b->x16, b->iqr, ixq};
       ixq_batched = true;
     }
-    ok = mm_batch(TY(L->q), D, parts, np, n, NULL);
+    ok = mm_batch(TY(L->q), D, parts, np, n, f->s0);
   }
   else if (ok && f->int4 && q4x_is_w4a4(f, L->q) && q4x_is_w4a4(f, L->k) && q4x_is_w4a4(f, L->v))
   {
@@ -180,7 +208,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
       outs[np++] = (W4a4Out){q4x_dev(f, L->ix_k), Q4X_IX_DIM, b->ikr, Q4X_IX_DIM};
       ixk_batched = true;
     }
-    ok = w4a4_quant_x(b->mixed, D, n, D, &act, NULL) && w4a4_mat_multi(outs, np, D, &act, n, NULL);
+    ok = w4a4_quant_x(b->mixed, D, n, D, &act, f->s0) && w4a4_mat_multi(outs, np, D, &act, n, f->s0);
   }
   else
   {
@@ -194,8 +222,30 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
        (side_ix || (runs_ix_keys(f, L, c, runs, n, ready, ixk_batched) &&
                     (!any_sparse || runs_ix_pick(f, L, pick_c, pick_runs, pick_n, pick_mixed, pick_proj_t0,
                                                  ready && pick_full, ixq_batched)))) &&
-       (!side_ix || hipStreamWaitEvent(NULL, f->e_ix, 0) == hipSuccess); /* the picks done */
+       (!side_ix || hipStreamWaitEvent(f->s0, f->e_ix, 0) == hipSuccess); /* the picks done */
   const bool drop_ao = all && (!f->recur || !f->visit) && q4x_mm_takes(f, L->out, D, q, q, D);
+  if (f->gs)
+  {
+    const AttnQ4xCtrl ac = {.q = b->q,
+                            .gate = b->gt,
+                            .out = drop_ao ? NULL : b->ao,
+                            .x16 = all ? all->x16 : NULL,
+                            .overflow = all ? all->overflow : NULL,
+                            .kc = c[0].kc,
+                            .vc = c[0].vc,
+                            .sel = any_sparse ? b->sel : NULL,
+                            .npick = any_sparse ? b->npick : NULL,
+                            .pos0 = f->dev_ctrl->pos0,
+                            .run_of = f->dev_ctrl->run_of,
+                            .tok_in = f->dev_ctrl->tok_in,
+                            .pages = f->dev_ctrl->pages,
+                            .blocks = any_sparse ? blocks : 0u,
+                            .n_tok = n,
+                            .max_chunks = f->gs->attn_chunks};
+    return ok && attn_core_run_q4x_ctrl(f->attn, &ac, f->s0) &&
+           q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready) &&
+           q4x_lora(f, Q4X_SITE_ATTN_O, b->ao, q, n, b->out, D);
+  }
   if (split_dense)
   {
     const uint64_t t0 = c[0].t0, ts = t0 + split_dense;
@@ -220,7 +270,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                            .x16 = all ? all->x16 : NULL,
                            .overflow = all ? all->overflow : NULL,
                            .x16_row0 = (uint32_t)ts};
-    return ok && attn_core_run(f->attn, &st_d, NULL) && attn_core_run(f->attn, &st_s, NULL) &&
+    return ok && attn_core_run(f->attn, &st_d, f->s0) && attn_core_run(f->attn, &st_s, f->s0) &&
            q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready) &&
            q4x_lora(f, Q4X_SITE_ATTN_O, b->ao, q, n, b->out, D);
   }
@@ -243,7 +293,7 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
                        .overflow = all ? all->overflow : NULL,
                        .x16_row0 = (uint32_t)t0};
   }
-  return ok && attn_core_run_many(f->attn, st, runs, NULL) &&
+  return ok && attn_core_run_many(f->attn, st, runs, f->s0) &&
          q4x_mat(f, L->out, D, q, b->ao, q, n, b->out, D, ready) &&
          q4x_lora(f, Q4X_SITE_ATTN_O, b->ao, q, n, b->out, D);
 }
@@ -265,7 +315,7 @@ bool q4x_attention_kv(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint3
         {q4x_dev(f, L->v), kv, b->x16, b->vr, kv},
         {q4x_dev(f, L->ix_k), Q4X_IX_DIM, b->x16, b->ikr, Q4X_IX_DIM},
     };
-    ok = mm_batch(TY(L->k), D, parts, 3, n, NULL);
+    ok = mm_batch(TY(L->k), D, parts, 3, n, f->s0);
     ixk_batched = true;
   }
   else
