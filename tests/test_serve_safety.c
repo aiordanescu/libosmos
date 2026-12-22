@@ -601,7 +601,7 @@ static void test_fit_hint(void)
   f = fopen(r5a_w, "wb");
   assert(f && fwrite("abcd", 1, 4, f) == 4 && fclose(f) == 0);
 
-  OsmosFiles f1 = {model, NULL, NULL, NULL}, f1_dot = {model_dot, NULL, NULL, NULL};
+  OsmosFiles f1 = {.model = model}, f1_dot = {.model = model_dot};
   OsmosOptions o = {.max_ctx = 4096, .max_tokens = 2048, .recur = r5a, .recur_passes = 2};
   char p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX], p4[PATH_MAX];
 

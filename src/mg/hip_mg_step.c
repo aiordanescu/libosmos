@@ -28,7 +28,8 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const MgSpan *spans, uint3
 {
   const MgGeometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd;
-  if (!ops_embed(f->w->embed->type, mg_dev(f, f->w->embed), D, f->tok, n, 1u, f->xn, f->st))
+  if (!ops_embed(f->w->embed->type, mg_dev(f, f->w->embed), D, f->tok, n, 1u, f->xn, f->st) ||
+      !mg_adapt(f, 0u, f->xn, n)) /* (before the image rows: an adapter edits the token embedding alone) */
     return false;
   for (uint32_t i = 0; i < n_spans; i++)
   {

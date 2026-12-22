@@ -233,6 +233,8 @@ bool serve_fit_hint_path(char *out, size_t cap, const char *cache_dir, const cha
   h = hash_path_depth(h, files->overlay, 0, &ok);
   h = mix_canon_str(h, files->lsa);
   h = hash_path_depth(h, files->lsa, 0, &ok);
+  h = mix_canon_str(h, files->adapter);
+  h = hash_path_depth(h, files->adapter, 0, &ok);
   h = mix_canon_str(h, o->picks);
   h = hash_path_depth(h, o->picks, 0, &ok);
   if (o->drafter && strcmp(o->drafter, "inline") != 0)
