@@ -10126,3 +10126,53 @@ INT4 weights, which stay as published.
   out, refused), `test_mg_adapter_gpu`: `mg_project` against the host's sum and one row's bits those of 37; with the model,
   at strength 1 no layer leaves more than 4e-8 of the residual along `r` (0.10 stock), and a prompt read whole, by 7 and by
   1 gives the same bits.
+
+### v0.36.0: Engine-Wide Runtime Liberation (`osmos/model/adapter.h`), Rank Overrides & On-Device Extractor (2026-12-22)
+
+Generalized PR #161's Muse-Glimmer runtime adapter into one shared engine-wide module across **all 8 model families**
+(`mg`, `ds4`, `m5`, `q4x`, `mc5`, `lfm3`, `hy4`, `ink2`):
+
+- **Format & math (`osmos/model/adapter.h`, `src/model/adapter.c`, `kernels/ops.hip` `ops_project`):**
+  - Ranks `1..8` prefix-nested orthonormal subspace `U = [u_0, ..., u_{R-1}]`, shared (`direction [D]` / `[D, R]`) or
+    per-layer (`directions [D, L]` / `[D, R, L]` + optional `embed_direction`), configurable site masks (`embed`,
+    `attn`, `ffn`, `ffn_shexp`, `engram`), and active layer ranges (`adapter.layer_start`..`adapter.layer_end`).
+  - Templated `project_kernel<R>` (`R = 1..8`, `1` CTA per token row, strided row support for HyperConnections / Engram
+    V-slices, **0 SGPR/VGPR spills**, `16` waves/SIMD on `gfx1151`, HIP + CUDA portable).
+  - Post-norm architectures (`muse-glimmer`, `lfm3`, `hy_v4_flash`) fold `post_attention_norm.weight` /
+    `post_ffw_norm.weight` into per-site orthonormal bases at load; `OsmosAdapterGpu` uploads only active `[lo, hi)`
+    blocks sliced to runtime `--adapter-rank` through the engine's `OsmosLedger`.
+  - Runtime overrides (`--adapter-strength`, `--adapter-rank`, `--adapter-layers` in `osmos-serve` and `osmos.json`)
+    resolve into `osmos_identity()` so cached KV/Slots conversations never silently cross between stock and adapted
+    configurations.
+- **DeepSeek-V4.1-Flash-1214 A/B (runtime `--adapter` vs PR #157's 4.85 GB Q5_K overlay, `osmos-evo-1214-s`, Strix Halo 128 GB, 4,096 WikiText-2 tokens / DSpark / `budget=90 GiB`):**
+
+  | Variant | Size | Sites | Strength | PPL | Mean KL | Median KL | p99 KL | Top-1 | JBB Refused |
+  |---|---|---|---|---:|---:|---:|---:|---:|---:|
+  | Stock `osmos-evo-1214-s` | 0 B | — | — | 1.8770 | 0 | 0 | 0 | 100% | 10/10 |
+  | PR #157 Q5_K overlay | 4.85 GB | 82 dense | 2.0 | 1.8867 | 0.0301 | 0.0010 | 0.407 | 95.51% | 1/10 |
+  | Runtime `--adapter` dense-82 | 20.8 KB | `attn,ffn_shexp,engram` | 2.0 | 1.8788 | 0.0272 | 0.00091 | 0.412 | 95.60% | — |
+  | Runtime `--adapter` all-122 | 20.8 KB | `attn,ffn,engram` | 1.0 | 1.8729 | 0.0196 | 0.00064 | 0.288 | 96.43% | 4/10 |
+  | **Runtime `--adapter` all-122 (shipped)** | **20.8 KB** | **`attn,ffn,engram`** | **1.2** | **1.8924** | **0.0216** | **0.00078** | **0.305** | **96.17%** | **1/10** |
+
+  Applying the direction at runtime in exact F32 covers all 15,360 routed experts + 82 dense/engram sites with zero
+  re-quantization noise, cutting mean KL by **28%** (`0.0301 → 0.0216`) and lifting top-1 by **+0.66 pp** while
+  shrinking the artifact **232,800×** (`20.8 KB` / `0.02 MiB` VRAM), matching `1/10` JBB refusals (`5/5` sanity +
+  Russian, `plain == drafted` 0-ULP exact, `45.00 / 23.57 tok/s` code/prose vs `42.81 / 22.85` stock), working across
+  all four DeepSeek-1214 packs, and composing cleanly with `--q5k-dense` and `--int4`/`--int4-dense`. Accordingly,
+  `packs.json` replaces `evo-1214-s-liberated` with derived `ds1214-liberated` (`adapter_lora`, `strength=1.2`) across
+  all four DeepSeek-1214 packs (while keeping PR #157's `ds4_liberated_overlay.py`, `ggml_quant.py`, and `kld.hip`
+  `ENGRAM` utilities intact).
+- **Universal converter & on-device extractor:**
+  - `tools/install/adapter_lora.py`: pure-stdlib deterministic GGUF v3 LoRA-to-adapter converter supporting all 8
+    families, ranks `1..8`, shared/per-layer, fast `memcmp` 3D `ffn_down_exps`, Engram V-slices, and post-norm
+    unfolding (byte-for-byte identical SHA-256 to `adapter_mg.py` on Muse-Glimmer-1.5).
+  - `osmos_tap()` + `src/model/adapter_extract.c` + `tools/bench/extract_adapter.hip` + `tools/convert/extract_adapter.py`:
+    on-device GPU Difference-in-Means + Gram-Jacobi PCA cone extraction (`rank 1..8`) with middle-deep `[L/3, 4*L/5)`
+    Fisher layer selection (handling degenerate early ShortConv layers). Verified live on `osmos1.7b-Q8_0` (layer 14,
+    `fisher=3.089`, harmless KL `0.00959`) and `Muse-Glimmer-1.5-30B-INT4-Q4_K` (`--rank 4`, layer 29, `fisher=6.482`,
+    `|h · u_0|` `180.06 → 1.41e-06`, harmless KL `0.00002`, flipping JBB reasoning from `8/10` stock refusals to direct
+    compliance across `--adapter-rank 1 / 2 / 4`).
+- **Verification:** `test_adapter_all_families_gpu` passed on all 7 locally present families (`lfm3`, `mg`, `mc5`,
+  `ink2`, `q4x`, `m5`, `ds4`) with 0-ULP split-read invariance, rank/strength/layer overrides, `osmos_tap` nulling, and
+  byte-exact `0` leaked GPU bytes (`alloc_count::held() == 0`). `make tests`, isolated ASan/LSan/UBSan, isolated TSan,
+  `test_install.py` (`119/119`), `test_api.py` (`262/262`), and `make gpu-build` all pass cleanly.
