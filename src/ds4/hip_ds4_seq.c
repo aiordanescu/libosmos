@@ -120,6 +120,8 @@ bool seq_prompt(Seq *s, uint32_t end)
 {
   if (!s || end > s->f->max_ctx || (int64_t)end < s->prompt_end)
     return false;
+  if (s->dec_from && (int64_t)s->dec_from + s->f->reach > (int64_t)end) /* a token kept would read a skipped window */
+    return false;
   s->prompt_end = (int32_t)end;
   return true;
 }

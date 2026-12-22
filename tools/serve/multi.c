@@ -227,7 +227,6 @@ static void admit(Multi *m, const LaneMatch *lm, Gen *g, double saved_t0)
     lane_fail(m, ln);
     return;
   }
-  ln->reused = ln->c->held.n;
   for (int k = 0; k < m->n; k++)
   {
     const Lane *o = &m->lane[k];
@@ -236,11 +235,12 @@ static void admit(Multi *m, const LaneMatch *lm, Gen *g, double saved_t0)
     else if (k != lm->lane)
       conv_share_with(ln->c, m->sv, o->c->held.v, o->c->held.n, g->ids, g->n);
   }
-  if (!oseq_prompt(ln->c->s, conv_prompt_end(ln->c, g->n, g->mark)))
+  if (!conv_prompt(ln->c, m->sv, g->n, g->mark))
   {
-    osmos_fail(ln->c->err, "the prompt's end not past the conversation's");
     lane_fail(m, ln);
+    return;
   }
+  ln->reused = ln->c->held.n;
 }
 
 /* admit waiting requests into IDLE lanes; pace to at most `max_admit` when actively decoding (0: unlimited) */

@@ -9879,6 +9879,31 @@ Multi-pack serving snappiness, memory-management, and cleanup release targeting 
   - `slots` (`6×6`, `2 lanes`, `--slot-ram-gb 0.5`): `mc5` `20.5 → 19.0 s` (`−7.3%`, TTFT p95 `2.98 → 2.72 s`), `mg` `64.7 → 50.5 s` (`−21.9%`, TTFT p95 `11.55 → 10.08 s`, done p95 `14.97 → 13.19 s`).
   - `throughput_bench` (`S=8`, drafted, SSD slots): `mc5` wall `94.7 → 84.1 s` (`−11.2%`), decode alone `181.9 → 207.9 tok/s` (`+14.3%`), prompts `1,669 → 3,139 tok/s` (`+88.1%`), in-place TTFT `7.56 → 0.97 s`; `mg` wall `277.4 → 242.8 s` (`−12.5%`), decode alone `119.2 → 156.2 tok/s` (`+31.1%`), in-place TTFT `20.52 → 6.04 s`, SSD TTFT `45.45 → 27.50 s`.
 
+### A long read cancelled part-way goes on from its last point (design + measured, 2026-12-22)
+
+A family that reads apart lost a cancelled first read whole: `conv_cancel_read` goes back to the last prompt's point or
+the user turn's, and a prompt read from token 0 has neither yet. Seen on DeepSeek-V4.1-Flash-1214 (Strix Halo, 128k):
+three requests of 104k tokens in a row, cancelled at 16k, 90k and 78k, each started from nothing.
+
+- **Decision.** Once a read is `SERVE_READ_POINT` (16,384) tokens past its last point it takes another where the step
+  ended (`Conv.read`, `conv_read_point`). A cancel goes back to the furthest of the three points. The point is its own,
+  not the last prompt's: a prompt edited before it is sent again needs that one still there.
+- **No stop for it.** A stop declared as a prompt's end (the user mark's, the shared start's) runs DeepSeek's decoder for
+  the tokens before it: about 3 s each on the Halo, 47.8 to 54.2 s for a 36,000-token read. So the point is the state as
+  the read left it, the decoder skipped up to it. That is what an uninterrupted read has there, and nothing it reads later
+  is missing, as long as the prompt ends beyond the skip's reach.
+- **An end within the reach.** `seq_prompt` refuses an end whose kept tokens would read a skipped window (`dec_from` +
+  `reach` past it). The state carries `dec_from`, so this holds for a point, a slot and a restart. `conv_prompt` then
+  reads the prompt from its start, as before this change.
+- **Set aside.** `conv_set_aside` keeps a cancelled read's point whole, so another chat in between does not lose it. A
+  lane preempted while it reads (`multi_preempt_reading`) goes back to its point the same way.
+- **Measured** (`osmos-evo-1214-s`, DSpark, `--int4-dense`, 90 GiB budget, one lane, v0.35.2 beside this): 36,000 tokens
+  read in 47.8 s on both. 52,000 tokens (69.0 s whole), cancelled past 20,000 and again past 40,000: the second try goes on
+  from 16,384, the third, after another chat, from its slot's 32,768 in 29.0 s. The answers, greedy and drafted, are the
+  tokens of v0.35.2's uninterrupted reads; so is that of a prompt ending 100 tokens past the slot's point, read whole.
+- **Not kept.** Families that do not read apart keep their position and take no points.
+- **Tests.** `test_serve_conv` 19.
+
 ### The start two conversations share, kept as one of its own (design + measured, 2026-12-21)
 
 A coding client sends the same system prompt and tools at the start of every chat, and again after it compacts one. A

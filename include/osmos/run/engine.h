@@ -342,7 +342,7 @@ oseq_reset
 
 oseq_create .. oseq_load
   a sequence: its position (tokens it holds), oseq_prompt (its prompt ends at end: the family may skip work no later
-  logit reads), oseq_rollback (its last n tokens dropped: n at most oseq_reach), oseq_reach (how far back a rollback
+  logit reads; false for an end that would read what it skipped, told a farther one), oseq_rollback (its last n tokens dropped: n at most oseq_reach), oseq_reach (how far back a rollback
   can go now: a cache a position indexes reaches SEQ_MAX_BACK; a recurrent state, the snapshots it holds), its saved
   state's bytes, save and load (load refuses another identity, size or a damaged state - the sequence then empty,
   position 0, never part one conversation and part another). oseq_save_to / oseq_load_from: the same bytes in
