@@ -169,19 +169,20 @@ static int cmp_row(const void *a, const void *b)
   return x[0] != y[0] ? (x[0] > y[0]) - (x[0] < y[0]) : (x[1] > y[1]) - (x[1] < y[1]);
 }
 
-/* an entry's place: ready entries first (by ascending count), then reading entries in stream (promoted guesses that
-   already lead the queue), then reading entries in pool (by ascending unit_of, matching membrane_hold issue order) */
-static uint64_t entry_key(const Membrane *mem, const LaneTabs *t, const uint32_t *unit_of, uint32_t k, bool wave)
+/* an entry's place: ready VRAM entries first (ascending count), then ready host entries (ascending count), then
+   reading entries in stream (promoted guesses leading the queue), then reading entries in pool (hold-issue order) */
+static uint64_t entry_key(const Membrane *mem, const LaneTabs *t, const uint32_t *unit_of, const bool *is_host,
+                          uint32_t k, bool wave)
 {
   if (unit_of[k] == UINT32_MAX)
-    return (uint32_t)t->cnt[k];
+    return ((uint64_t)(is_host[k] ? 1u : 0u) << 32) | (uint32_t)t->cnt[k];
   if (!wave)
-    return (1ull << 32) | (uint32_t)t->cnt[k];
-  const uint64_t tier = membrane_in_stream(mem, unit_of[k]) ? 1ull : 2ull;
+    return (2ull << 32) | (uint32_t)t->cnt[k];
+  const uint64_t tier = membrane_in_stream(mem, unit_of[k]) ? 2ull : 3ull;
   return (tier << 32) | unit_of[k];
 }
 
-static void swap_entry(LaneTabs *t, uint32_t *unit_of, uint32_t a, uint32_t b)
+static void swap_entry(LaneTabs *t, uint32_t *unit_of, bool *is_host, uint32_t a, uint32_t b)
 {
   for (int r = 0; r < 3; r++)
   {
@@ -192,6 +193,11 @@ static void swap_entry(LaneTabs *t, uint32_t *unit_of, uint32_t a, uint32_t b)
   const uint32_t uu = unit_of[a];
   t->cnt[a] = t->cnt[b], t->xrow[a] = t->xrow[b], unit_of[a] = unit_of[b];
   t->cnt[b] = cc, t->xrow[b] = xr, unit_of[b] = uu;
+  if (is_host)
+  {
+    const bool ih = is_host[a];
+    is_host[a] = is_host[b], is_host[b] = ih;
+  }
 }
 
 static void swap_gu(LaneTabs *t, uint32_t a, uint32_t b)
@@ -302,6 +308,7 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
   /* an expert's rows: the CPU's (fwd_moe marked it this visit) one entry of them all, the GPU's entries of at most
      MV_MAX_TOKENS */
   uint32_t ne = 0, nc = 0, n_cpu = 0, row_of[LANE_PAIRS], unit_of[LANE_PAIRS]; /* unit_of: a reading entry's */
+  bool is_host[LANE_PAIRS] = {false};
   bool on_cpu = false;
   for (uint32_t r = 0; r < picks; r++)
   {
@@ -330,9 +337,11 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
     }
     /* in GPU memory now (Tier-0 VRAM or Tier-1 pinned RAM): its pointers; else still reading */
     const void *ex[POOL_PARTS] = {NULL, NULL, NULL};
-    const bool ready = fwd_vram_ready(f, u, ex) || (f->mem && membrane_ready(f->mem, u, ex));
+    const bool in_vram = fwd_vram_ready(f, u, ex);
+    const bool ready = in_vram || (f->mem && membrane_ready(f->mem, u, ex));
     t->w[0][ne] = ex[0], t->w[1][ne] = ex[1], t->w[2][ne] = ex[2];
     unit_of[ne] = ready ? UINT32_MAX : u;
+    is_host[ne] = !in_vram;
     t->cnt[ne] = 1, t->xrow[ne] = (int32_t)r, ne++;
   }
   for (uint32_t i = 0; i < n; i++) /* a token's rows: its pairs' in ascending expert id (rows ascend by expert) */
@@ -355,34 +364,82 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
   const bool q8 = fwd_lane_q8(f, l);
   const bool fused = q8 && L->exp_gate->type == L->exp_up->type;
   const bool wave = fused;
-  /* the entries in GPU memory first, then the reading ones; ready entries in ascending count, reading entries either
-     in completion order (stream guesses first, then hold-issue order for wave-as-ready launches) or ascending count */
+  /* the entries in GPU memory first (VRAM, then ready host), then the reading ones; ready entries in ascending count,
+     reading entries either in completion order (stream guesses first, then hold-issue order) or ascending count */
   for (uint32_t a = 1; a < ne; a++)
-    for (uint32_t c = a; c > 0 && entry_key(f->mem, t, unit_of, c, wave) < entry_key(f->mem, t, unit_of, c - 1, wave); c--)
-      swap_entry(t, unit_of, c, c - 1);
-  uint32_t nr = 0; /* the entries ready: 0 .. nr */
+    for (uint32_t c = a; c > 0 && entry_key(f->mem, t, unit_of, is_host, c, wave) <
+                                      entry_key(f->mem, t, unit_of, is_host, c - 1, wave);
+         c--)
+      swap_entry(t, unit_of, is_host, c, c - 1);
+  uint32_t nv = 0, nr = 0; /* ready VRAM: 0 .. nv; ready host: nv .. nr; reading: nr .. ne */
+  while (nv < ne && unit_of[nv] == UINT32_MAX && !is_host[nv])
+    nv++;
+  nr = nv;
   while (nr < ne && unit_of[nr] == UINT32_MAX)
     nr++;
   /* the CPU's experts given first: its threads run while the GPU runs the others */
   if (nc && !fwd_cpu_submit(f, l, picks, nc, t->tok, t->pair, err))
     return false;
   const LaneTabs *d = (const LaneTabs *)f->lane_dev;
+  const bool use_stage = ledger_is_discrete(f->ledger) && f->stage_ring.slab_bytes > 0;
+  const Ds4StageLaneJob sjob = {
+      .gate_type = L->exp_gate->type,
+      .up_type = L->exp_up->type,
+      .down_type = L->exp_down->type,
+      .D = D,
+      .FF = g->expert_ff,
+      .picks = picks,
+      .g_bytes = L->exp_gate->bytes / E,
+      .u_bytes = L->exp_up->bytes / E,
+      .d_bytes = L->exp_down->bytes / E,
+      .clamp = g->clamp_exp[l],
+      .q8 = q8,
+      .fused = fused,
+      .fuse_h = q8 && q8_experts_round_fused(L->exp_gate->type, L->exp_up->type, D, g->expert_ff, Q8_ACT_LANE),
+      .xin = d->tok,
+      .win = fused ? d->pair : NULL,
+      .scale = fused ? b->rw : f->lane_w,
+      .lane_x = f->lane_x,
+      .lane_w = f->lane_w,
+      .xq = f->lane_xq,
+      .hq = f->lane_q,
+      .xqd = f->lane_xqd,
+      .hqd = f->lane_qd,
+      .ga = b->ga,
+      .upr = b->upr,
+      .hh = b->hh,
+      .ye = b->ye,
+  };
   /* the experts over int8 inputs (q8.h: the IQ types), else the F32 matvec; either way a token's rows its own. over
      int8, each token's input rounded once and read by token (no copy a pair); the weights gathered for the unfused
      activation alone. the F32 matvec reads its rows gathered */
-  bool ok = lane_sync_init(f, nr, ne) &&
+  bool ok = lane_sync_init(f, use_stage ? nv : nr, ne) &&
             (q8 ? f->xf_q8 || q8_round(b->xf, n, D, D, f->lane_xq, f->lane_xqd, NULL)
                 : ops_gather_rows(f->lane_x, b->xf, d->tok, picks, D, NULL)) &&
             (fused || ops_gather_rows(f->lane_w, b->rw, d->pair, picks, 1, NULL));
-  ok = ok && entries(f, l, picks, 0, nr, q8); /* the ready ones, then the reading ones as their reads end */
+  if (use_stage)
+    ok = ok && entries(f, l, picks, 0, nv, q8) &&
+         ds4_stage_ring_lane(&f->stage_ring, &sjob, DS4_STAGE_LANE_FULL, t->w[0] + nv, t->w[1] + nv, t->w[2] + nv,
+                             t->cnt + nv, t->xrow + nv, nr - nv, err);
+  else
+    ok = ok && entries(f, l, picks, 0, nr, q8); /* the ready ones, then the reading ones as their reads end */
+  const Forward *root = f->root ? f->root : f;
+  bool cpu_copied = false;
   if (wave)
   {
-    /* stall-time GPU lookahead: runs while GPU would otherwise sit idle waiting 5-12 ms on >= 2 cold NVMe reads. its
-       layer l+1 guesses issued at one fixed point - after it, before the wave loop - never at a time the GPU's pace
-       picks; free: the waves' kernels would queue behind it on the one stream anyway */
+    /* stall-time GPU lookahead: runs while GPU would otherwise sit idle waiting 5-12 ms on >= 2 cold NVMe reads. on
+       discrete GPUs, pull Tier-1 pinned-RAM CPU rows (~0.4 ms) into b->ye first so lookahead sees both Tier-0 VRAM and
+       Tier-1 RAM experts (~65% completeness) with zero timing dependence; its layer l+1 guesses issue at one fixed
+       point - after it, before the wave loop - never at a time the GPU's pace picks */
     if (ok && lookahead)
     {
-      ok = fwd_lookahead_queue(f, l, picks, d->look_order) && fwd_wait(f, f->look_ev);
+      if (nc)
+      {
+        ok = ops_wait(f->cpu_seq_dev, root->cpu_value, NULL) &&
+             ops_copy_rows(b->ye, f->cpu_y_dev, d->cpu_row, n_cpu, D, NULL);
+        cpu_copied = true;
+      }
+      ok = ok && fwd_lookahead_queue(f, l, picks, d->look_order) && fwd_wait(f, f->look_ev);
       if (ok)
         fwd_guess_want_from(f, l, f->r_guess_look, DS4_LOOKAHEAD_K);
     }
@@ -403,7 +460,7 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
           t->w[0][j] = jx[0], t->w[1][j] = jx[1], t->w[2][j] = jx[2];
           if (j != z)
           {
-            swap_entry(t, unit_of, z, j);
+            swap_entry(t, unit_of, NULL, z, j);
             const bool gtmp = gu_done[z];
             gu_done[z] = gu_done[j], gu_done[j] = gtmp;
           }
@@ -418,7 +475,7 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
           {
             if (j != mid)
             {
-              swap_entry(t, unit_of, mid, j);
+              swap_entry(t, unit_of, NULL, mid, j);
               const bool gtmp = gu_done[mid];
               gu_done[mid] = gu_done[j], gu_done[j] = gtmp;
             }
@@ -426,11 +483,17 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
           }
         for (uint32_t a = k + 1; a < mid; a++)
           for (uint32_t c = a; c > k && t->cnt[c] < t->cnt[c - 1]; c--)
-            swap_entry(t, unit_of, c, c - 1);
+            swap_entry(t, unit_of, NULL, c, c - 1);
         for (uint32_t a = mid + 1; a < z; a++)
           for (uint32_t c = a; c > mid && t->cnt[c] < t->cnt[c - 1]; c--)
-            swap_entry(t, unit_of, c, c - 1);
-        ok = lane_sync_entries(f, k, z) && entries_dn(f, l, k, mid) && entries(f, l, picks, mid, z, q8);
+            swap_entry(t, unit_of, NULL, c, c - 1);
+        if (use_stage)
+          ok = ds4_stage_ring_lane(&f->stage_ring, &sjob, DS4_STAGE_LANE_DN, NULL, NULL, t->w[2] + k, t->cnt + k,
+                                   t->xrow + k, mid - k, err) &&
+               ds4_stage_ring_lane(&f->stage_ring, &sjob, DS4_STAGE_LANE_FULL, t->w[0] + mid, t->w[1] + mid,
+                                   t->w[2] + mid, t->cnt + mid, t->xrow + mid, z - mid, err);
+        else
+          ok = lane_sync_entries(f, k, z) && entries_dn(f, l, k, mid) && entries(f, l, picks, mid, z, q8);
         k = z;
         continue;
       }
@@ -450,7 +513,11 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
         for (uint32_t a = gu0 + 1; a < gu_pos; a++)
           for (uint32_t c = a; c > gu0 && t->gu_cnt[c] < t->gu_cnt[c - 1]; c--)
             swap_gu(t, c, c - 1);
-        ok = lane_sync_gu(f, gu0, gu_pos) && entries_gu(f, l, picks, gu0, gu_pos);
+        if (use_stage)
+          ok = ds4_stage_ring_lane(&f->stage_ring, &sjob, DS4_STAGE_LANE_GU, t->gu_w[0] + gu0, t->gu_w[1] + gu0, NULL,
+                                   t->gu_cnt + gu0, t->gu_xrow + gu0, gu_pos - gu0, err);
+        else
+          ok = lane_sync_gu(f, gu0, gu_pos) && entries_gu(f, l, picks, gu0, gu_pos);
         continue;
       }
       /* a unit neither in memory nor reading (its read failed): refused with the cause before any blocking wait -
@@ -475,12 +542,16 @@ bool fwd_lane_experts(Forward *f, int l, const int32_t *ids, uint32_t picks, boo
         return false;
       t->w[0][k] = ex[0], t->w[1][k] = ex[1], t->w[2][k] = ex[2];
     }
-    ok = ok && lane_sync_entries(f, nr, ne) && entries(f, l, picks, nr, ne, q8);
+    if (use_stage)
+      ok = ok && ds4_stage_ring_lane(&f->stage_ring, &sjob, DS4_STAGE_LANE_FULL, t->w[0] + nr, t->w[1] + nr,
+                                     t->w[2] + nr, t->cnt + nr, t->xrow + nr, ne - nr, err);
+    else
+      ok = ok && lane_sync_entries(f, nr, ne) && entries(f, l, picks, nr, ne, q8);
   }
-  /* the CPU's rows: the stream waits for their post, then takes them into ye beside the GPU's */
-  const Forward *root = f->root ? f->root : f;
-  ok = ok && (!nc || (ops_wait(f->cpu_seq_dev, root->cpu_value, NULL) &&
-                      ops_copy_rows(b->ye, f->cpu_y_dev, d->cpu_row, n_cpu, D, NULL)));
+  /* the CPU's rows: the stream waits for their post, then takes them into ye beside the GPU's (already done if
+     discrete stall-time lookahead pulled them before the cold NVMe wave loop) */
+  ok = ok && (!nc || cpu_copied || (ops_wait(f->cpu_seq_dev, root->cpu_value, NULL) &&
+                                    ops_copy_rows(b->ye, f->cpu_y_dev, d->cpu_row, n_cpu, D, NULL)));
   ok = ok && ops_gather_sum_add(b->moe, b->ye, d->order, K, n, D, b->sye, NULL);
-  return ok || osmos_fail(err, "a GPU call failed (the lane's experts)");
+  return ok || ((err && *err) ? false : osmos_fail(err, "a GPU call failed (the lane's experts)"));
 }

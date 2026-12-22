@@ -62,6 +62,64 @@
 #define FWD_MAX_SLOTS(pairs, experts) \
   ((uint64_t)(pairs) + ((uint64_t)(pairs) < (uint64_t)(experts) ? (uint64_t)(pairs) : (uint64_t)(experts)) * (MM_TILE - 1))
 
+#define DS4_STAGE_SLAB_MAX (64ull << 20)   /* 64 MiB/slab x 2 = 128 MiB (6-7 DS4 experts/slab, saturates PCIe DMA) */
+#define DS4_STAGE_VRAM_KEEP (320ull << 20) /* preserve >= 320 MiB VRAM headroom for multi-lane Seq window rings */
+#define DS4_STAGE_RAM_KEEP (16ull << 20)   /* keep at least 16 MiB free host RAM headroom for stage descriptors */
+
+/* Double-buffered VRAM expert staging ring for discrete-GPU large-step MoE prefill (hip_ds4_stage.c):
+   copies pinned-RAM experts (Tier-1 / cold Tier-2) on copy_st at ~56 GB/s PCIe DMA overlapped with compute on NULL. */
+typedef struct Ds4StageRing
+{
+  OsmosLedger *ledger;
+  uint8_t *slab[2];
+  uint64_t slab_bytes;
+  uint64_t max_expert_bytes;
+  uint8_t *tab_h[2];
+  uint8_t *tab_d[2];
+  uint64_t tab_cap;
+  hipStream_t copy_st;
+  hipEvent_t copied[2];
+  hipEvent_t used[2];
+  bool armed[2];
+  uint32_t cur_slot;
+} Ds4StageRing;
+
+typedef struct Ds4StageJob
+{
+  uint32_t q_gate, q_up, q_down;
+  uint32_t D, FF;
+  float clamp;
+  uint64_t g_bytes, u_bytes, d_bytes;
+  const float *xf, *rwp;
+  void *xe16;
+  float *ga, *upr, *ye;
+  int32_t *ovf;
+  const int32_t *gidx, *hidx;
+  const uint32_t *base, *slot0;
+  const int32_t *cnt;
+} Ds4StageJob;
+
+typedef enum Ds4StageLaneMode
+{
+  DS4_STAGE_LANE_GU = 1,
+  DS4_STAGE_LANE_DN = 2,
+  DS4_STAGE_LANE_FULL = 3,
+} Ds4StageLaneMode;
+
+typedef struct Ds4StageLaneJob
+{
+  uint32_t gate_type, up_type, down_type;
+  uint32_t D, FF, picks;
+  uint64_t g_bytes, u_bytes, d_bytes;
+  float clamp;
+  bool q8, fused, fuse_h;
+  const int32_t *xin, *win;
+  const float *scale, *lane_x, *lane_w;
+  int8_t *xq, *hq;
+  float *xqd, *hqd;
+  float *ga, *upr, *hh, *ye;
+} Ds4StageLaneJob;
+
 /* exact staging capacity for MoeStage across host-routed, whole_large (Q4xExpertTiles), and whole_small */
 static inline uint64_t fwd_up_bytes(uint64_t pairs, uint32_t experts, bool has_npu)
 {
@@ -180,6 +238,7 @@ struct Forward
   HostSlots *hs_stream;    /* the stream's */
   Membrane *mem; /* every expert's cache and a prompt's stream (membrane.h) */
   DevExperts dev_ex;       /* Tier-0 resident VRAM slabs for hottest routed experts on discrete GPUs */
+  Ds4StageRing stage_ring; /* Double-buffered VRAM staging ring for discrete-GPU prefill experts */
   const void **vram_tab;   /* [n_layers][3][n_experts] host table of Tier-0 VRAM part pointers (NULL if non-VRAM) */
   Resident *res;            /* the layers' tensors and a share of the experts, in GPU memory (resident.h) */
   HipSlots *gpu_slots;      /* res's memory (hip_slots.h): made before it, destroyed after */
@@ -366,6 +425,7 @@ struct Forward
   OsmosLedger *stage_ledger; /* owned by secondary stages; NULL on primary */
   float *h_bounce_h, *h_bounce_fpre, *h_bounce_taps;
   uint32_t bounce_rows;
+  hipEvent_t bounce_ev[2];
 };
 
 struct Seq
@@ -516,13 +576,22 @@ void fwd_plan(Forward *f);
 bool fwd_compact(Forward *f, char *err);
 bool fwd_head(Forward *f, bool compact_head, char *err);
 bool fwd_moe(Forward *f, int l, char *err);
+bool ds4_stage_ring_create(Ds4StageRing *r, OsmosLedger *ledger, const PoolUnit *units, uint32_t layer_lo,
+                           uint32_t layer_hi, uint32_t E, uint32_t max_entries_hint, char err[OSMOS_ERR]);
+void ds4_stage_ring_destroy(Ds4StageRing *r);
+bool ds4_stage_ring_run(Ds4StageRing *r, const Ds4StageJob *job, const uint32_t *exp_idx, const void *const *wg,
+                        const void *const *wu, const void *const *wd, uint32_t n_exp, bool stage_h2d,
+                        uint32_t *cur_slot, char err[OSMOS_ERR]);
+bool ds4_stage_ring_lane(Ds4StageRing *r, const Ds4StageLaneJob *job, Ds4StageLaneMode mode, const void *const *wg,
+                         const void *const *wu, const void *const *wd, const int32_t *cnt, const int32_t *xrow,
+                         uint32_t n_ent, char err[OSMOS_ERR]);
 /* hip_ds4_guess.c: a small step's next-layer experts guessed from this layer's FFN input - the guess queued before the
    routing event (its copy beside the picks'), its streamed experts wanted after it, the picks scored against it */
 bool fwd_guess_queue(Forward *f, int l);
 bool fwd_prompt_ahead(const Forward *f, int l); /* a prompt's step: its read ahead the guess's union */
 void fwd_guess_want(Forward *f, int l);
 void fwd_guess_want_from(Forward *f, int l, const int32_t *r_guess, uint32_t k_max);
-void fwd_lookahead_make(Forward *f);
+void fwd_lookahead_make(Forward *f, bool streamed);
 bool fwd_lookahead_ready(const Forward *f, int l, uint32_t picks, uint64_t cold_bytes);
 bool fwd_lookahead_queue(Forward *f, int l, uint32_t picks, const int32_t *look_order_dev);
 /* hip_ds4_lane.c: a small step's routed experts in the matvec's order (the lane's), into b->moe (the shared one added) */

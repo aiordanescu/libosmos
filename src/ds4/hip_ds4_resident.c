@@ -184,7 +184,11 @@ bool fwd_dense(Forward *f, char *err)
   const Weights *w = f->w;
   const uint32_t E = (uint32_t)f->g->n_experts;
   const int span = f->layer_hi - f->layer_lo;
-  const size_t n_res_max = (f->is_primary ? 3u : 0u) + (size_t)(span > 0 ? span : 0) * TENSORS_A_LAYER;
+  /* Cross-stage boundary guess: non-last stages also keep next stage's first router/bias/ffn_norm (~11 MiB) so
+     layer (layer_hi - 1) guesses layer_hi's cold NVMe experts ahead of the inter-GPU handoff. */
+  const bool xstage_guess = !f->is_last && f->layer_hi < f->n_layers;
+  const size_t n_res_max =
+      (f->is_primary ? 3u : 0u) + (size_t)(span > 0 ? span : 0) * TENSORS_A_LAYER + (xstage_guess ? 3u : 0u);
   f->n_expert_units = (uint32_t)f->n_layers * E;
   PoolUnit *all = f->is_primary ? calloc((size_t)w->geo.n_layers * E, sizeof *all) : NULL;
   PoolUnit *res = calloc(n_res_max ? n_res_max : 1u, sizeof *res);
@@ -210,6 +214,16 @@ bool fwd_dense(Forward *f, char *err)
       if (t[i] && t[i] != L->eg_embd && t[i] != L->exp_gate && t[i] != L->exp_up && t[i] != L->exp_down &&
           t[i] != L->eg_q && t[i] != L->eg_k && t[i] != L->eg_gate)
         t_res[n_t++] = t[i];
+  }
+  if (xstage_guess)
+  {
+    const LayerWeights *Ln = &w->layer[f->layer_hi];
+    if (Ln->router)
+      t_res[n_t++] = Ln->router;
+    if (Ln->router_bias)
+      t_res[n_t++] = Ln->router_bias;
+    if (Ln->ffn_norm)
+      t_res[n_t++] = Ln->ffn_norm;
   }
   for (size_t i = 0; i < n_t; i++)
   {
@@ -267,7 +281,8 @@ uint64_t fwd_guess_router_bytes(const Forward *f)
     return 0;
   uint64_t total = 0;
   const int l0 = f->layer_lo > 0 ? f->layer_lo + 1 : 1;
-  for (int l = l0; l < f->layer_hi; l++)
+  const int l_hi = (!f->is_last && f->layer_hi < f->n_layers) ? f->layer_hi + 1 : f->layer_hi;
+  for (int l = l0; l < l_hi; l++)
   {
     const GgufTensor *t = f->w->layer[l].router;
     if (t->type == QTYPE_F32)
@@ -284,7 +299,8 @@ bool fwd_guess_routers(Forward *f, const Weights *w, char *err)
   bool ok = true;
   uint64_t max_bytes = 0;
   const int l0 = f->layer_lo > 0 ? f->layer_lo + 1 : 1;
-  for (int l = l0; !f->no_guess && l < f->layer_hi; l++)
+  const int l_hi = (!f->is_last && f->layer_hi < f->n_layers) ? f->layer_hi + 1 : f->layer_hi;
+  for (int l = l0; !f->no_guess && l < l_hi; l++)
     if (w->layer[l].router->type == QTYPE_F32 && w->layer[l].router->bytes > max_bytes)
       max_bytes = w->layer[l].router->bytes;
   if (!max_bytes)
@@ -295,7 +311,7 @@ bool fwd_guess_routers(Forward *f, const Weights *w, char *err)
   float *x = malloc(max_bytes);
   uint16_t *h = malloc((max_bytes / sizeof(float)) * sizeof(uint16_t));
   ok = na && nb && x && h;
-  for (int l = l0; ok && l < f->layer_hi; l++)
+  for (int l = l0; ok && l < l_hi; l++)
   {
     const GgufTensor *t = w->layer[l].router;
     if (t->type != QTYPE_F32)
@@ -393,7 +409,12 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
         ok = osmos_fail(err, "ds4: hipSetDevice(%d) failed", st->device_id);
         break;
       }
-      vres[d] = fwd_guess_router_bytes(st) + DS4_DISCRETE_VRAM_SLACK;
+      /* Reserve VRAM for guess routers, double-buffered expert staging slabs, and multi-lane Seq window rings
+         (scaled with this stage's layer count: 20L -> 512 MiB on 2xGPU, 40L -> 960 MiB on 1xGPU for S=4). */
+      const uint64_t stage_layers = st->layer_hi > st->layer_lo ? (uint64_t)(st->layer_hi - st->layer_lo) : 1ull;
+      const uint64_t seq_res = stage_layers * (24ull << 20);
+      vres[d] = fwd_guess_router_bytes(st) + 2ull * DS4_STAGE_SLAB_MAX +
+                (seq_res > DS4_DISCRETE_VRAM_SLACK ? seq_res : DS4_DISCRETE_VRAM_SLACK);
       const uint64_t vl = ledger_vram_left_settled(st->ledger);
       vavail[d] = vl > vres[d] ? vl - vres[d] : 0;
       sum_vavail += vavail[d];
@@ -536,6 +557,28 @@ bool fwd_experts(Forward *f, uint64_t budget, const uint64_t *picks, uint32_t ke
     }
   }
   ok = ok && (direct_units(f, f->units) || osmos_fail(err, "out of memory (the pools' units)"));
+  /* On discrete GPUs, allocate small host-pinned lookahead + staging ring descriptors BEFORE experts_create() runs
+     hipHostRegister() over tens of GiB (whose ~24.5 MiB/GiB kernel scatter-gather metadata otherwise drops settled
+     MemAvailable to 0) so we reclaim 100% of host RAM for Tier-1 experts with zero NVMe eviction penalty. */
+  if (ok && ledger_is_discrete(f->ledger))
+  {
+    const bool streamed = plan.n_warm < plan.n_live;
+    const uint32_t max_ent = E + (f->max_tokens * (uint32_t)f->g->n_used) / MM_MAX_TOKENS + 1u;
+    for (uint32_t d = 0; ok && d < ns; d++)
+    {
+      Forward *st = f->stages[d];
+      if (ns > 1u && hipSetDevice(st->device_id) != hipSuccess)
+      {
+        ok = osmos_fail(err, "ds4: hipSetDevice(%d) failed", st->device_id);
+        break;
+      }
+      fwd_lookahead_make(st, streamed);
+      ok = ds4_stage_ring_create(&st->stage_ring, st->ledger, f->units, (uint32_t)st->layer_lo, (uint32_t)st->layer_hi,
+                                 E, max_ent, err);
+    }
+    if (ns > 1u)
+      (void)hipSetDevice(f->device_id);
+  }
   if (ok)
   {
     Experts ex;
@@ -560,6 +603,10 @@ bool fwd_whole_init(Forward *f, char *err)
     return true;
   f->whole_checked = true;
   if (f->mem && !membrane_whole(f->mem))
+    return true;
+  /* Discrete GPUs with Tier-1 pinned-RAM experts behind f->mem must stay on the wave-staged Ds4StageRing / hybrid
+     CPU+GPU path (~56 GB/s PCIe DMA + AVX-512) rather than GPU-routed zero-copy PCIe GEMMs (~6.7 GB/s). */
+  if (ledger_is_discrete(f->ledger) && f->mem && f->stage_ring.slab_bytes > 0)
     return true;
   const uint32_t L = (uint32_t)f->n_layers, E = (uint32_t)f->g->n_experts;
   const size_t n = (size_t)L * E;
