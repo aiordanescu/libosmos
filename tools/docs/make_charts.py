@@ -185,9 +185,9 @@ def make_multi_stream(mode):
         "Nemo-Flash Q5\n422B Q5_KR*",
     ]
     is_int4_f = ["--int4" in lb for lb in labels_f]
-    s1_f = [131.5, 145.5, 100.2, 87.1, 100.5, 97.6, 63.9, 57.8, 26.0, 54.9, 49.3, 39.3, 35.2, 30.3, 27.6, 20.8, 16.0, 13.6, 8.3, 9.6]
-    s4_f = [322.0, 272.8, 246.0, 226.1, 219.6, 193.8, 159.9, 132.4, 97.9, 115.5, 106.9, 91.6, 73.9, 53.7, 48.8, 41.6, 30.9, 28.9, 12.4, 11.6]
-    s8_f = [410.5, 355.3, 328.9, 324.3, 295.3, 252.2, 213.0, 174.4, 159.8, 154.0, 140.0, 123.3, 99.4, 70.7, 65.4, 55.4, 31.2, 24.7, 8.2, 0.0]
+    s1_f = [131.5, 145.5, 100.2, 87.1, 100.5, 97.6, 63.9, 57.8, 26.0, 54.9, 46.0, 39.3, 35.2, 30.3, 27.6, 20.8, 16.0, 13.6, 8.3, 9.6]
+    s4_f = [322.0, 272.8, 246.0, 226.1, 219.6, 193.8, 159.9, 132.4, 97.9, 115.5, 117.2, 91.6, 73.9, 53.7, 48.8, 41.6, 30.9, 28.9, 12.4, 11.6]
+    s8_f = [410.5, 355.3, 328.9, 324.3, 295.3, 252.2, 213.0, 174.4, 159.8, 154.0, 151.1, 123.3, 99.4, 70.7, 65.4, 55.4, 31.2, 24.7, 8.2, 0.0]
 
     x = np.arange(len(labels_f))
     w = 0.26
@@ -258,8 +258,8 @@ def make_multi_stream(mode):
     )
     fig.text(
         0.5, 0.015,
-        "AMD Strix Halo 128 GB (performance) · osmos v0.35.4 · decode_bench.py (2K prompt / 128 decode, shipped defaults + opt-in --int4 W4A4, 0 hash diffs)  ·  "
-        "*Muse-Glimmer (W4A8 / --int4): 142.3 / 133.8 clean S=8; NemoChonk --int4 reaches 198.8 @ S=16 (Q8: 169.6 @ S=16); Ink2-Small & DS-1214 Lossless peak at S=4; Nemo-Flash Q5 measured S=1/2/4",
+        "AMD Strix Halo 128 GB (performance) · osmos v0.35.5 · decode_bench.py (2K prompt / 128 decode, shipped defaults + opt-in --int4 W4A4, 0 hash diffs)  ·  "
+        "*Muse-Glimmer (W4A8 / --int4): 142.3 / 133.8 clean S=8; NemoChonk --int4 reaches 198.8 @ S=16 (Q8: 141.5 clean S=8); Ink2-Small & DS-1214 Lossless peak at S=4; Nemo-Flash Q5 measured S=1/2/4",
         ha="center", va="bottom", fontsize=7.2, color=t["muted"],
     )
 
@@ -585,7 +585,7 @@ def make_session_speed(mode):
         ("Muse --int4 (30B)",    "Muse-int4",       76.6, None, True,  "76.6 tok/s   ·  1M · W4A4+FQ4 · FQ4 DFlash2 (92.8 greedy · 35.4 s · 23.9 GiB)"),
         ("MiniCPM5 (15B)",       "MiniCPM5",        76.3, None, False, "76.3 tok/s   ·  512K · T=1.0 · Q8_0 · 14.0 s · 12.0 GiB · DSpark"),
         ("NemoChonk --int4",     "NemoChonk-int4",  63.8, None, True,  "63.8 tok/s   ·  1M · 95B W4A4 (61.4 greedy · 19.5 s · 53.8 GiB) · MTP"),
-        ("NemoChonk Q8 (95B)",   "NemoChonk-Q8",    63.2, None, False, "63.2 tok/s   ·  1M · --q8-dense · 35.5 plain · 20.7 s · 59.8 GiB · MTP"),
+        ("NemoChonk Q8 (95B)",   "NemoChonk-Q8",    59.6, None, False, "59.6 tok/s   ·  1M · --q8-dense · 33.6 plain (59.1 sampled · 19.9 s) · 20.6 s · 60.1 GiB · MTP"),
         ("NemoChonk (95B)",      "NemoChonk",       48.9, None, False, "48.9 tok/s   ·  1M · lossless MXFP4+MXFP8 · 25.3 plain · 25.3 s · 62.4 GiB · MTP"),
         ("DS-1214-s Q5 (768B)",  "DS-1214-s",       48.1, None, False, "48.1 tok/s   ·  1M · --q5k-dense · greedy (39.2 sampled · 63.2 s) · 17.3 GiB · DSpark"),
         ("DS-1214-UD (768B)",    "DS-1214-UD",      43.0, None, False, "43.0 tok/s   ·  1M · Unsloth UD-IQ1_M · greedy (39.1 sampled · 44.4 Q5) · DSpark"),
@@ -672,7 +672,7 @@ def make_session_speed(mode):
     )
     fig.text(
         0.5, 0.012,
-        "osmos v0.35.4 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
+        "osmos v0.35.5 · tools/serve/session_bench.py --fast · real multi-turn rig coding session · 100% drafted == plain == --dflash2 bit-exact, 0 loops",
         ha="center", va="bottom", fontsize=7.6, color=t["muted"],
     )
 
@@ -692,10 +692,10 @@ def make_quality_eval(mode):
     style_ax(ax, t, "y")
 
     packs = [
-        "NemoChonk Q8\n(P=8 · high)",
         "DS-1214-UD\n(P=4 · max)",
         "NemoChonk\n(P=8 · high)",
         "NemoChonk\n--int4 (P=8)",
+        "NemoChonk Q8\n(P=8 · high)",
         "DS-1214-s Q5\n(P=8 · max)",
         "Ink2-Small\n(P=4 · high)",
         "Qwen4-Q4\n(P=8 · high)",
@@ -711,8 +711,8 @@ def make_quality_eval(mode):
         "osmos1.7b*\n(v-r15 · high)",
     ]
     is_int4 = ["--int4" in p for p in packs]
-    he   = [97.6, 97.0, 96.3, 95.1, 95.1, 93.9, 93.9, 93.3, 92.1, 92.1, 92.1, 92.1, 92.1, 90.2, 86.6, 78.7, 67.1]
-    gsm  = [97.0, 97.0, 97.0, 99.0, 98.0, 97.0, 99.0, 99.0, 99.0, 98.0, 98.0, 97.0, 96.0, 98.0, 96.0, 97.0, 94.0]
+    he   = [97.0, 96.3, 95.1, 95.1, 95.1, 93.9, 93.9, 93.3, 92.1, 92.1, 92.1, 92.1, 92.1, 90.2, 86.6, 78.7, 67.1]
+    gsm  = [97.0, 97.0, 99.0, 98.0, 98.0, 97.0, 99.0, 99.0, 99.0, 98.0, 98.0, 97.0, 96.0, 98.0, 96.0, 97.0, 94.0]
     tool = [None, None, None, None, None, 95.0, None, None, None, None, None, None, 80.0, None, None, None, 70.0]
 
     x = np.arange(len(packs))
@@ -759,7 +759,7 @@ def make_quality_eval(mode):
     )
     fig.text(
         0.5, 0.015,
-        "End-to-end through osmos-api (ctx=16384, max_tokens=4096) · 0 HTTP/engine/tool-parse errors · 0-ULP identical across plain, inline MTP & DFlash2 (Muse HE: 151/151 W4A8, 148/150 --int4; MiniCPM5 --int4: 129/133 finished)",
+        "End-to-end through osmos-api (ctx=16384, max_tokens=4096) · 0 HTTP/engine/tool-parse errors · 0-ULP identical across plain, inline MTP & DFlash2 (Nemo Q8 HE: 156/158; Muse: 151/151 W4A8, 148/150 --int4; MiniCPM5 --int4: 129/133)",
         ha="center", va="bottom", fontsize=7.5, color=t["muted"],
     )
 
