@@ -694,6 +694,53 @@ int main(void)
         assert(k16.user.n == mark && k16.prompt.n == (apart ? 79u : 0u));
       }
       assert(slots_shared(s16, q[1], 80) >= 40 && slots_shared(s16, q[1] + 1, 79) == 0);
+
+      /* a longer start past one taken back: kept too */
+      int32_t r[2][90];
+      for (int i = 0; i < 2; i++)
+        for (int t = 0; t < 90; t++)
+          r[i][t] = t < 40 ? 20000 + t : t < 70 ? 22000 + t : 23000 + 100 * i + t;
+      assert(conv_restart(&k16, &v16));
+      for (int i = 0; i < 2; i++)
+      {
+        assert(conv_continue(&k16, &v16, r[i], 90));
+        assert(k16.held.n == 40 && !strcmp(k16.via, "slot") && k16.share == (i ? 70u : 0u));
+        assert(oseq_prompt(k16.s, conv_prompt_end(&k16, 90, 0)));
+        assert(conv_read(&k16, &v16, G(r[i]), 50, 90, 0, true, &row));
+      }
+      uint32_t len = 0;
+      assert(slots_find(s16, r[1], 89, 40, &len) >= 0 && len == 70);
+
+      /* a prompt that ends one token past the start has nothing to keep there: its last token is read alone anyway */
+      Conv o16;
+      assert(conv_create(&o16, &v16) && conv_restart(&k16, &v16));
+      int32_t w[2][60];
+      for (int i = 0; i < 2; i++)
+        for (int t = 0; t < 60; t++)
+          w[i][t] = t < 40 ? 24000 + t : 25000 + 100 * i + t;
+      assert(conv_continue(&k16, &v16, w[0], 41));
+      conv_share_with(&k16, &v16, w[1], 60, w[0], 41);
+      assert(k16.held.n == 0 && k16.share == 0);
+
+      /* two lanes that share a start with each other, not with the store: both stop there, one keeps it */
+      Conv *two[2] = {&k16, &o16};
+      for (int i = 0; i < 2; i++)
+      {
+        assert(conv_continue(two[i], &v16, w[i], 60) && two[i]->held.n == 0 && two[i]->share == 0);
+        conv_share_with(two[i], &v16, w[!i], 60, w[i], 60);
+        assert(two[i]->share == 40 && oseq_prompt(two[i]->s, conv_prompt_end(two[i], 60, 0)));
+      }
+      uint32_t ram = slots_in_ram(s16);
+      uint64_t gone = slots_evictions(s16);
+      for (int i = 0; i < 2; i++)
+      {
+        assert(conv_read(two[i], &v16, G(w[i]), 60, 60, 0, true, &row) && two[i]->held.n == 60);
+        if (!i)
+          ram = slots_in_ram(s16), gone = slots_evictions(s16);
+      }
+      assert(slots_in_ram(s16) == ram && slots_evictions(s16) == gone);
+      assert(slots_find(s16, w[1], 59, 39, &len) >= 0 && len == 40);
+      conv_destroy(&o16);
       conv_destroy(&k16);
       slots_destroy(s16);
     }

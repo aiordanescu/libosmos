@@ -116,11 +116,11 @@ static bool conv_load(void *ctx, uint64_t bytes, StateSource src, void *src_ctx)
   return oseq_load_from(c->s, bytes, src, src_ctx, c->err);
 }
 
-/* the sequence as it stands, its held tokens all of prompt math, to the store */
-static void put_aside(Conv *c, const Server *sv)
+/* the sequence as it stands, its held tokens all of prompt math, to the store: whether it is kept there */
+static bool put_aside(Conv *c, const Server *sv)
 {
   if (!c->held.n || !slots_keeps(sv->slots, c->held.n) || slots_touch(sv->slots, c->held.v, c->held.n))
-    return;
+    return false;
   const uint64_t ev0 = slots_evictions(sv->slots), bytes = oseq_state_bytes(c->s);
   char serr[OSMOS_ERR] = "";
   bool kept = false, ok;
@@ -143,13 +143,16 @@ static void put_aside(Conv *c, const Server *sv)
   else if (slots_evictions(sv->slots) > ev0)
     out("NOTE slots: evicted %llu conversation(s) to make room (ram=%u dir=%u)\n",
         (unsigned long long)(slots_evictions(sv->slots) - ev0), slots_in_ram(sv->slots), slots_in_dir(sv->slots));
+  return ok && kept;
 }
 
-/* the read at c->share: the start kept (or not: noted, the prompt reads on either way) */
+/* the read at c->share: the start kept, unless another lane kept it first. one not kept is noted and the prompt reads
+   on either way */
 void conv_keep_start(Conv *c, const Server *sv)
 {
-  out("NOTE conv: %u tokens shared with a kept conversation, kept as a start\n", c->held.n);
-  put_aside(c, sv);
+  uint32_t len = 0;
+  if (slots_find(sv->slots, c->held.v, c->held.n, c->held.n - 1, &len) < 0 && put_aside(c, sv))
+    out("NOTE conv: %u tokens shared with another conversation, kept as a start\n", c->held.n);
   c->share = 0, c->err[0] = '\0';
 }
 
@@ -213,14 +216,24 @@ uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t 
 
 /* no conversation continues here past held.n: where this prompt leaves one that starts as it does (a client's system
    prompt and tools, again after its history is compacted or in its next chat), when that start is worth its own slot */
+static void share_at(Conv *c, const Server *sv, uint32_t k, uint32_t n)
+{
+  if (sv->slots && k > c->held.n && k > c->share && k < n - 1 && slots_keeps(sv->slots, k - c->held.n))
+    c->share = k;
+}
+
 static void share_from(Conv *c, const Server *sv, const int32_t *p, uint32_t n, uint32_t with_held)
 {
   c->share = 0;
-  if (!sv->slots)
-    return;
-  const uint32_t kept = slots_shared(sv->slots, p, n - 1), k = kept > with_held ? kept : with_held;
-  if (k > c->held.n && k < n - 1 && slots_keeps(sv->slots, k - c->held.n))
-    c->share = k;
+  share_at(c, sv, with_held, n);
+  share_at(c, sv, slots_shared(sv->slots, p, n - 1), n);
+}
+
+/* the same against a conversation another lane holds or reads (its m tokens q), which the store has not seen */
+void conv_share_with(Conv *c, const Server *sv, const int32_t *q, uint32_t m, const int32_t *p, uint32_t n)
+{
+  const Ids other = {.v = (int32_t *)q, .n = m};
+  share_at(c, sv, common(&other, p, n - 1), n);
 }
 
 bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n, bool have_slot, int64_t slot_id,

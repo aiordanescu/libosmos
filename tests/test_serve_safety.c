@@ -877,6 +877,8 @@ static void *pipe_driver_thread(void *arg)
   return NULL;
 }
 
+static Slots *g_session_slots; /* the store run_session's lanes share (NULL: none) */
+
 static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *rows_dir, const char *in_bytes,
                                size_t in_len, const char *after_marker, const char *after_bytes, int want_dones,
                                int want_errs, int *rc_out, uint32_t *leftover_imgs)
@@ -884,7 +886,7 @@ static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *r
   Server sv = {0};
   sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64;
   sv.whole = true, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
-  sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4;
+  sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots;
   if (rows_dir)
   {
     char ierr[OSMOS_ERR] = "";
@@ -952,6 +954,41 @@ static char *run_session(Osmos *eng, int lanes, bool framed, const char *in_byte
                          int want_errs, int *rc_out)
 {
   return run_session_ex(eng, lanes, framed, NULL, in_bytes, in_len, want_dones, want_errs, rc_out, NULL);
+}
+
+/* two lanes admitted together, their prompts alike for the first 300 tokens: the second stops there beside the first's
+   read (never in one batch past it), the start is kept once, and a third prompt takes it back */
+static void test_shared_start_lanes(void)
+{
+  char err[OSMOS_ERR] = "";
+  SlotsOptions so = {NULL, 4, 1 << 20, 0, 16, 0, 42, false};
+  g_session_slots = slots_create(&so, err);
+  assert(g_session_slots);
+  Osmos eng = {.apart = true, .block = 0, .kv_pages = 16, .kv_page_tokens = 512, .next_tok = 1};
+  char buf[8192];
+  size_t n = 0;
+  int32_t start[300];
+  for (int rid = 1; rid <= 2; rid++)
+  {
+    n += (size_t)snprintf(buf + n, sizeof buf - n, "GEN 1 rid=%d ", rid);
+    for (int t = 0; t < 400; t++)
+    {
+      const int32_t id = t < 300 ? 5 + t : 1000 * rid + t;
+      if (t < 300)
+        start[t] = id;
+      n += (size_t)snprintf(buf + n, sizeof buf - n, "%s%d", t ? "," : "", id);
+    }
+    n += (size_t)snprintf(buf + n, sizeof buf - n, "\n");
+  }
+  int rc = -1;
+  char *out_s = run_session(&eng, 2, true, buf, n, 2, 0, &rc);
+  assert(rc == 0 && strstr(out_s, "DONE 1 ") && strstr(out_s, "DONE 2 "));
+  assert(count_line_prefix(out_s, strlen(out_s), "NOTE conv: 300 tokens shared with another conversation") == 1);
+  uint32_t len = 0;
+  assert(slots_find(g_session_slots, start, 300, 299, &len) >= 0 && len == 300);
+  free(out_s);
+  slots_destroy(g_session_slots);
+  g_session_slots = NULL;
 }
 
 static void test_multi_and_round(void)
@@ -1697,6 +1734,7 @@ int main(void)
   test_fit_hint();
   test_images_rows();
   test_multi_and_round();
+  test_shared_start_lanes();
   test_signals_and_setup();
   printf("[test_serve_safety] ok\n");
   return 0;
