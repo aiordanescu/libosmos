@@ -91,7 +91,8 @@ struct M5Forward
   void **dev, **ov_dev; /* per-GgufTensor device pointers (model + optional overlay) */
   bool *in_joint, *in_joint_ov;
   void *j_gdp[M5_MAX_LAYERS];    /* concatenated [gdp_qkv, gdp_o_gate, gdp_decay, gdp_beta] (indexed by gdp_idx) */
-  void *j_gdp_db[M5_MAX_LAYERS]; /* contiguous [gdp_decay, gdp_beta] (H + H*P rows) for prefill WMMA */
+  void *j_gdp_qo[M5_MAX_LAYERS]; /* concatenated [gdp_qkv, gdp_o_gate] when 4-way join splits on precision */
+  void *j_gdp_db[M5_MAX_LAYERS]; /* contiguous [gdp_decay, gdp_beta] (H + H*P rows) for prefill WMMA & decode */
   void *j_dsa[M5_MAX_LAYERS]; /* concatenated [q, k, v] (indexed by dsa_idx) */
   void *j_moe[M5_MAX_LAYERS]; /* concatenated [router, lat_down] when same qtype (indexed by moe_idx) */
   void *j_mtp_dsa, *j_mtp_moe;

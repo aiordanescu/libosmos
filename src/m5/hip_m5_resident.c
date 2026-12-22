@@ -76,8 +76,6 @@ bool m5_stage_owns_tensor(const M5Forward *f, const GgufTensor *t)
   const M5Weights *w = f->w;
   if (is_routed_expert(f, t))
     return false;
-  if (f->is_primary && f->is_last)
-    return f->has_mtp || !is_mtp_tensor(w, t);
   if (t == w->embed || t == w->output)
     return f->is_primary;
   if (t == w->output_norm || t == w->output_res_read)
@@ -93,8 +91,6 @@ bool m5_stage_owns_tensor(const M5Forward *f, const GgufTensor *t)
 static bool not_resident_model(const GgufTensor *t, void *arg)
 {
   const M5Forward *f = (const M5Forward *)arg;
-  if (f->w->overlay && gguf_tensor(f->w->overlay, t->name))
-    return true; /* shadowed by overlay: never waste VRAM uploading replaced base weight */
   return !m5_stage_owns_tensor(f, t);
 }
 
@@ -218,8 +214,9 @@ static bool build_joints(M5Forward *f, char *err)
           f->j_gdp_db[gi] = (uint8_t *)f->j_gdp[gi] + L->gdp_qkv->bytes + L->gdp_o_gate->bytes;
         else
         {
+          const GgufTensor *qo[2] = {L->gdp_qkv, L->gdp_o_gate};
           const GgufTensor *db[2] = {L->gdp_decay, L->gdp_beta};
-          ok = try_join(f, db, 2, &f->j_gdp_db[gi]);
+          ok = try_join(f, qo, 2, &f->j_gdp_qo[gi]) && try_join(f, db, 2, &f->j_gdp_db[gi]);
         }
       }
     }

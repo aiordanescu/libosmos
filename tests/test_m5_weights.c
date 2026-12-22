@@ -146,28 +146,35 @@ static void check_synthetic_and_overlay(void)
   add_t(ts, &nt, "blk.1.ffn_down_shexp.weight", QTYPE_MXFP8, 2, FFE, D, 0);
 
   Buf bm = gw_model(ts, nt, 0, 0, 0, &kvs, nk);
-  const Spec ok_specs[3] = {
+  const Spec ok_specs[4] = {
       {"output.weight", QTYPE_Q8_0, 2, {D, V, 0, 0}, gguf_bytes(QTYPE_Q8_0, D * V)},
+      {"blk.0.gdp_qkv.weight", QTYPE_Q8_0, 2, {D, DCONV, 0, 0}, gguf_bytes(QTYPE_Q8_0, D * DCONV)},
       {"blk.0.gdp_out.weight", QTYPE_Q8_0, 2, {GH * GV, D, 0, 0}, gguf_bytes(QTYPE_Q8_0, GH * GV * D)},
       {"blk.1.ffn_lat_down.weight", QTYPE_Q8_0, 2, {D, LAT, 0, 0}, gguf_bytes(QTYPE_Q8_0, D * LAT)},
+  };
+  const Spec bf16_patch[2] = {
+      {"blk.0.gdp_out.weight", QTYPE_BF16, 2, {GH * GV, D, 0, 0}, gguf_bytes(QTYPE_BF16, GH * GV * D)},
+      {"blk.1.ffn_lat_down.weight", QTYPE_BF16, 2, {D, LAT, 0, 0}, gguf_bytes(QTYPE_BF16, D * LAT)},
   };
   const Spec bad_dim = {"blk.0.gdp_out.weight", QTYPE_Q8_0, 2, {GH * GV, D + 1, 0, 0},
                         gguf_bytes(QTYPE_Q8_0, GH * GV * (D + 1))};
   const Spec unk = {"stranger.weight", QTYPE_Q8_0, 2, {32, 32, 0, 0}, gguf_bytes(QTYPE_Q8_0, 32 * 32)};
   const Spec exp_ov = {"blk.1.ffn_up_exps.weight", QTYPE_MXFP4, 3, {LAT, FFE, E, 0},
                        gguf_bytes(QTYPE_MXFP4, LAT * FFE * E)};
-  Buf b_ok = gw_model(ok_specs, 3, 0, 0, 0, NULL, 0);
+  Buf b_ok = gw_model(ok_specs, 4, 0, 0, 0, NULL, 0);
+  Buf b_bf = gw_model(bf16_patch, 2, 0, 0, 0, NULL, 0);
   Buf b_bd = gw_model(&bad_dim, 1, 0, 0, 0, NULL, 0);
   Buf b_uk = gw_model(&unk, 1, 0, 0, 0, NULL, 0);
   Buf b_ex = gw_model(&exp_ov, 1, 0, 0, 0, NULL, 0);
 
-  char pm[512], p_ok[512], p_bd[512], p_uk[512], p_ex[512], err[OSMOS_ERR] = "";
+  char pm[512], p_ok[512], p_bf[512], p_bd[512], p_uk[512], p_ex[512], err[OSMOS_ERR] = "";
   snprintf(pm, sizeof pm, "%s", write_file("m5.gguf", &bm));
   snprintf(p_ok, sizeof p_ok, "%s", write_file("ok.gguf", &b_ok));
+  snprintf(p_bf, sizeof p_bf, "%s", write_file("bf.gguf", &b_bf));
   snprintf(p_bd, sizeof p_bd, "%s", write_file("bad_dim.gguf", &b_bd));
   snprintf(p_uk, sizeof p_uk, "%s", write_file("unk.gguf", &b_uk));
   snprintf(p_ex, sizeof p_ex, "%s", write_file("exp.gguf", &b_ex));
-  free(kvs.b), free(bm.b), free(b_ok.b), free(b_bd.b), free(b_uk.b), free(b_ex.b);
+  free(kvs.b), free(bm.b), free(b_ok.b), free(b_bf.b), free(b_bd.b), free(b_uk.b), free(b_ex.b);
 
   Gguf *g = gguf_create(pm, err);
   assert(g != NULL);
@@ -206,16 +213,30 @@ static void check_synthetic_and_overlay(void)
   }
   m5_weights_destroy(w);
 
-  /* Valid Q8_0 overlay */
+  /* Valid Q8_0 overlay: bulk projections resolve to Q8_0; state-boundary (gdp_out) & MoE latent (ffn_lat_down)
+     stay in base BF16 even when present in an older quantized overlay */
   Gguf *ov = gguf_create(p_ok, err);
   assert(ov != NULL);
   w = m5_weights_create_with(g, ov, err);
   if (!w)
     fprintf(stderr, "m5_weights_create_with(valid overlay) failed: %s\n", err);
   assert(w && w->overlay == ov);
-  assert(w->output->type == QTYPE_Q8_0 && w->layer[0].gdp_out->type == QTYPE_Q8_0 &&
-         w->layer[1].moe.lat_down->type == QTYPE_Q8_0);
-  assert(w->layer[0].gdp_qkv->type == QTYPE_BF16 && w->layer[1].moe.router->type == QTYPE_BF16);
+  assert(w->output->type == QTYPE_Q8_0 && w->layer[0].gdp_qkv->type == QTYPE_Q8_0);
+  assert(w->layer[0].gdp_out == gguf_tensor(g, "blk.0.gdp_out.weight") && w->layer[0].gdp_out->type == QTYPE_BF16);
+  assert(w->layer[1].moe.lat_down == gguf_tensor(g, "blk.1.ffn_lat_down.weight") &&
+         w->layer[1].moe.lat_down->type == QTYPE_BF16);
+  assert(w->ov_kept_base == 2 && w->ov_kept_delta > 0);
+  assert(w->layer[0].gdp_o_gate->type == QTYPE_BF16 && w->layer[1].moe.router->type == QTYPE_BF16);
+  m5_weights_destroy(w);
+  gguf_destroy(ov);
+
+  /* Full-precision (BF16) patch overlay (e.g. abliteration) still overrides state-boundary & MoE latent tensors */
+  ov = gguf_create(p_bf, err);
+  assert(ov != NULL);
+  w = m5_weights_create_with(g, ov, err);
+  assert(w && w->ov_kept_base == 0 && w->ov_kept_delta == 0 &&
+         w->layer[0].gdp_out == gguf_tensor(ov, "blk.0.gdp_out.weight") &&
+         w->layer[1].moe.lat_down == gguf_tensor(ov, "blk.1.ffn_lat_down.weight"));
   m5_weights_destroy(w);
   gguf_destroy(ov);
 

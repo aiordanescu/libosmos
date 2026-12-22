@@ -384,7 +384,7 @@ void loop_read_with(const Json *ms, bool has_tools, size_t tree_budget, Loop *l)
         {
           const char *rid = NULL;
           size_t rlen = 0;
-          (void)loop_str_field(ms->item[t], "tool_call_id", &rid, &rlen);
+          (void)loop_tool_id(ms->item[t], &rid, &rlen);
           loop_keep_bytes(l->orphan_results, &l->n_orphan_results, rid, rlen);
         }
     }

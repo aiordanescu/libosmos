@@ -136,7 +136,7 @@ bool loop_match_calls(const Json *ms, size_t i, size_t end, const Json *c, size_
   {
     const char *rid = NULL;
     size_t rlen = 0;
-    const bool has_rid = loop_str_field(ms->item[t], "tool_call_id", &rid, &rlen);
+    const bool has_rid = loop_tool_id(ms->item[t], &rid, &rlen);
     bool found = false;
     if (has_rid && n_grp)
     {
