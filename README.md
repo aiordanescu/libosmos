@@ -17,6 +17,7 @@ Run 1.7B–768B models at 256K–1M context — including multiple concurrent co
 > | Feature | What it does | Measured (Strix Halo) | Upstream |
 > |---|---|---|---|
 > | `--liberated` for `osmos-evo-1214-s` | Uncensored DeepSeek-V4.1-Flash-1214 as a 4.85 GB overlay on the stock pack, from [AtomicChat's adapter](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF). [The file](https://huggingface.co/aiordanescu/DeepSeek-V4.1-Flash-1214-osmos-evo-s-liberated-overlay), its converter, and `kld` for packs with an external Engram | KL to stock 0.030, top-1 95.5%; 1 of 10 JailbreakBench prompts refused; code 32.5, prose 22.1 tok/s (stock on v0.34.0: 33.9, 22.5) | [#157](https://github.com/mrsirg97-rgb/libosmos/pull/157), open |
+> | A shared start kept | Chats that begin with the same system prompt and tools, and a chat after it is compacted, reuse that start from the third one on. On by default, off with `--no-slots` | 9,000-token prompt with a 6,000-token shared start, drafted: 11.6 s, was 19.8; same bits as read whole | [#159](https://github.com/mrsirg97-rgb/libosmos/pull/159), open |
 >
 > Upstream now (were this fork's rows): Qwen4's DFlash2 drafter (#123) and a DFlash2 drafter beside a looped core
 > (#124) in v0.29.1; IQ3_S and the `qwen4-35b-a3b-gsq-iq3xxs` pack (#119) in v0.28.1; Qwen's 2026-12-07 MTP head
