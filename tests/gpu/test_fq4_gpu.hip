@@ -684,6 +684,120 @@ static void test_nan_subnormal_and_guards() {
         hipFree(dwq) == hipSuccess && hipFree(dwk) == hipSuccess);
 }
 
+static void test_fq4_tma_ws_large_prefill() {
+  std::printf("  testing FQ4 large prefill (TMA-WS mat + MultiSpec straddling + Gate+Up + poisoned tail)...\n");
+  // R=4096 (gx8=32), M=641 (nt128=6 -> 192 CTAs >= 170 SMs on RTX 5090), non-multiple of 128 + poisoned tail!
+  constexpr uint32_t R = 4096, C = 512, NB = C / 256, NS = C / 32, M = 641, CAP = 656;
+  constexpr uint32_t NBF = R / 256, NSF = R / 32;
+  std::vector<uint8_t> hwg(R * NB * 144), hwu(R * NB * 144);
+  for (uint32_t r = 0; r < R; r++)
+    for (uint32_t b = 0; b < NB; b++) {
+      make_q4k_block(&hwg[(r * NB + b) * 144], f32_to_f16_bits(0.01f), f32_to_f16_bits(0.007f), 1, 2 + (r + b) % 7,
+                     false);
+      make_q4k_block(&hwu[(r * NB + b) * 144], f32_to_f16_bits(0.011f), f32_to_f16_bits(0.006f), 1, 3 + (r + b) % 5,
+                     false);
+    }
+  uint8_t *dqg = nullptr, *dqu = nullptr, *dfg = nullptr, *dfu = nullptr;
+  float *dx = nullptr, *dy_ref = nullptr, *dy_big = nullptr, *du_ref = nullptr;
+  float *dasx = nullptr, *daxsum = nullptr, *dosx1 = nullptr, *doxs1 = nullptr, *dosx2 = nullptr, *doxs2 = nullptr,
+        *dpart = nullptr;
+  int8_t *daq = nullptr, *doq1 = nullptr, *doq2 = nullptr;
+  CHECK(hipMalloc(&dqg, hwg.size()) == hipSuccess && hipMalloc(&dqu, hwu.size()) == hipSuccess);
+  CHECK(hipMalloc(&dfg, FQ4_MAT_BYTES(R, C)) == hipSuccess && hipMalloc(&dfu, FQ4_MAT_BYTES(R, C)) == hipSuccess);
+  CHECK(hipMalloc(&dx, (size_t) M * C * 4) == hipSuccess);
+  CHECK(hipMalloc(&daq, (size_t) CAP * C) == hipSuccess && hipMalloc(&dasx, (size_t) CAP * NS * 4) == hipSuccess &&
+        hipMalloc(&daxsum, (size_t) CAP * NB * 4) == hipSuccess);
+  CHECK(hipMalloc(&dy_ref, (size_t) CAP * R * 4) == hipSuccess &&
+        hipMalloc(&dy_big, (size_t) CAP * R * 4) == hipSuccess && hipMalloc(&du_ref, (size_t) M * R * 4) == hipSuccess);
+  CHECK(hipMalloc(&doq1, (size_t) M * R) == hipSuccess && hipMalloc(&dosx1, (size_t) M * NSF * 4) == hipSuccess &&
+        hipMalloc(&doxs1, (size_t) M * NBF * 4) == hipSuccess);
+  CHECK(hipMalloc(&doq2, (size_t) CAP * R) == hipSuccess && hipMalloc(&dosx2, (size_t) CAP * NSF * 4) == hipSuccess &&
+        hipMalloc(&doxs2, (size_t) CAP * NBF * 4) == hipSuccess && hipMalloc(&dpart, (size_t) CAP * NSF * 4) == hipSuccess);
+  CHECK(hipMemcpy(dqg, hwg.data(), hwg.size(), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemcpy(dqu, hwu.data(), hwu.size(), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(fq4_repack_q4k(dqg, R, C, dfg, nullptr) && fq4_repack_q4k(dqu, R, C, dfu, nullptr));
+
+  std::vector<float> hx((size_t) M * C);
+  for (float& v : hx) v = randf();
+  CHECK(hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  Fq4Act act_m = {daq, dasx, daxsum, C, CAP, nullptr};
+  CHECK(fq4_quant_x(dx, C, M, C, &act_m, nullptr));
+  // Poison rows [M, CAP) with 127 / NaN so any leaked inactive token taints outputs!
+  std::vector<int8_t> pq((size_t) (CAP - M) * C, (int8_t) 127);
+  std::vector<float> psx((size_t) (CAP - M) * NS, NAN), pxs((size_t) (CAP - M) * NB, NAN);
+  CHECK(hipMemcpy(daq + (size_t) M * C, pq.data(), pq.size(), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemcpy(dasx + (size_t) M * NS, psx.data(), psx.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemcpy(daxsum + (size_t) M * NB, pxs.data(), pxs.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+
+  // Reference via M=16 batches (uses non-TMA m16 kernel)
+  for (uint32_t t = 0; t < M; t += 16u) {
+    const uint32_t n = (M - t < 16u) ? (M - t) : 16u;
+    Fq4Act asub = {daq + (size_t) t * C, dasx + (size_t) t * NS, daxsum + (size_t) t * NB, C, n, nullptr};
+    CHECK(fq4_mat(dfg, R, C, &asub, n, dy_ref + (size_t) t * R, R, nullptr));
+    CHECK(fq4_mat(dfu, R, C, &asub, n, du_ref + (size_t) t * R, R, nullptr));
+  }
+  Fq4Act out1 = {doq1, dosx1, doxs1, R, M, nullptr};
+  CHECK(fq4_swiglu_quant(dy_ref, du_ref, M, R, nullptr, &out1, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  std::vector<float> yref((size_t) M * R);
+  std::vector<int8_t> qref((size_t) M * R);
+  std::vector<float> sxref((size_t) M * NSF), xsref((size_t) M * NBF);
+  CHECK(hipMemcpy(yref.data(), dy_ref, yref.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(hipMemcpy(qref.data(), doq1, qref.size(), hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(hipMemcpy(sxref.data(), dosx1, sxref.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(hipMemcpy(xsref.data(), doxs1, xsref.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+
+  const uint32_t canary_u32 = 0x5AA53CC3u;
+  float canary_f = 0.0f;
+  std::memcpy(&canary_f, &canary_u32, 4);
+
+  // 1) Single-slice large prefill + canary check
+  std::vector<float> ygot((size_t) CAP * R, canary_f);
+  CHECK(hipMemcpy(dy_big, ygot.data(), ygot.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(fq4_mat(dfg, R, C, &act_m, M, dy_big, R, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  CHECK(hipMemcpy(ygot.data(), dy_big, ygot.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(std::memcmp(ygot.data(), yref.data(), (size_t) M * R * 4) == 0);
+  for (size_t i = (size_t) M * R; i < ygot.size(); i++) CHECK(std::memcmp(&ygot[i], &canary_f, 4) == 0);
+
+  // 2) MultiSpec straddling non-128-aligned slice boundary (48 + 4048 = 4096 -> straddles tile 3 inside CTA 0!)
+  constexpr uint32_t R0 = 48, R1 = R - R0;
+  Fq4Out outs_str[2] = {{dfg, R0, dy_big, R}, {dfg + FQ4_MAT_BYTES(R0, C), R1, dy_big + R0, R}};
+  std::fill(ygot.begin(), ygot.end(), canary_f);
+  CHECK(hipMemcpy(dy_big, ygot.data(), ygot.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(fq4_mat_multi(outs_str, 2, C, &act_m, M, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  CHECK(hipMemcpy(ygot.data(), dy_big, ygot.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(std::memcmp(ygot.data(), yref.data(), (size_t) M * R * 4) == 0);
+  for (size_t i = (size_t) M * R; i < ygot.size(); i++) CHECK(std::memcmp(&ygot[i], &canary_f, 4) == 0);
+
+  // 3) Fused Gate+Up+SwiGLU TMA-WS (part != NULL) + canary check
+  std::vector<int8_t> qgot((size_t) CAP * R, (int8_t) 0x5A);
+  std::vector<float> sxgot((size_t) CAP * NSF, canary_f), xsgot((size_t) CAP * NBF, canary_f);
+  CHECK(hipMemcpy(doq2, qgot.data(), qgot.size(), hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemcpy(dosx2, sxgot.data(), sxgot.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  CHECK(hipMemcpy(doxs2, xsgot.data(), xsgot.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+  Fq4Act out2 = {doq2, dosx2, doxs2, R, CAP, dpart};
+  CHECK(fq4_gate_up_swiglu(dfg, dfu, R, C, &act_m, M, &out2, nullptr));
+  CHECK(hipDeviceSynchronize() == hipSuccess);
+  CHECK(hipMemcpy(qgot.data(), doq2, qgot.size(), hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(hipMemcpy(sxgot.data(), dosx2, sxgot.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(hipMemcpy(xsgot.data(), doxs2, xsgot.size() * 4, hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(std::memcmp(qgot.data(), qref.data(), qref.size()) == 0);
+  CHECK(std::memcmp(sxgot.data(), sxref.data(), sxref.size() * 4) == 0);
+  CHECK(std::memcmp(xsgot.data(), xsref.data(), xsref.size() * 4) == 0);
+  for (size_t i = (size_t) M * R; i < qgot.size(); i++) CHECK(qgot[i] == (int8_t) 0x5A);
+  for (size_t i = (size_t) M * NSF; i < sxgot.size(); i++) CHECK(std::memcmp(&sxgot[i], &canary_f, 4) == 0);
+  for (size_t i = (size_t) M * NBF; i < xsgot.size(); i++) CHECK(std::memcmp(&xsgot[i], &canary_f, 4) == 0);
+
+  CHECK(hipFree(dqg) == hipSuccess && hipFree(dqu) == hipSuccess && hipFree(dfg) == hipSuccess &&
+        hipFree(dfu) == hipSuccess && hipFree(dx) == hipSuccess && hipFree(daq) == hipSuccess &&
+        hipFree(dasx) == hipSuccess && hipFree(daxsum) == hipSuccess && hipFree(dy_ref) == hipSuccess &&
+        hipFree(dy_big) == hipSuccess && hipFree(du_ref) == hipSuccess && hipFree(doq1) == hipSuccess &&
+        hipFree(dosx1) == hipSuccess && hipFree(doxs1) == hipSuccess && hipFree(doq2) == hipSuccess &&
+        hipFree(dosx2) == hipSuccess && hipFree(doxs2) == hipSuccess && hipFree(dpart) == hipSuccess);
+}
+
 int main() {
   std::printf("[test_fq4_gpu] start\n");
   int devices = 0;
@@ -693,6 +807,7 @@ int main() {
   }
   test_q4_1();
   test_fq4_w4a8_invariance();
+  test_fq4_tma_ws_large_prefill();
   test_mg_qk_rope_kv_fast();
   test_scale_softcap();
   test_nan_subnormal_and_guards();

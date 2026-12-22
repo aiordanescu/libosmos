@@ -81,8 +81,9 @@ cuda-tests: $(CUDA_TEST_BINS)
 
 .PHONY: cuda cuda-serve cuda-tests cuda-tests-build
 
-# the FP4 matrix cores' instructions are sm_120a's (the arch-specific target), not sm_120's: that file alone
+# the FP4 matrix cores' and TMA warp-specialized FQ4 instructions are sm_120a's (the arch-specific target), not sm_120's
 $(CUDA_OBJ)/kernels/mm_fp4.o: CUDA_ARCH = sm_120a
+$(CUDA_OBJ)/kernels/fq4.o: CUDA_ARCH = sm_120a
 
 # the FP4 matmul alone as a shared library, for Python (incarnate's train/fp4.py, ctypes): `make fp4-so`
 FP4_SO := $(LIB_DIR)/libosmos_fp4.so
