@@ -139,6 +139,7 @@ int main() {
   check<quant::kBF16>("BF16", {});        // random BF16 words (subnormals, extremes, Inf, NaN)
   check<quant::kNVFP4>("NVFP4", {});
   check<quant::kQ6_K>("Q6_K", {208});      // d
+  check<quant::kQ3_K>("Q3_K", {108});      // d
   check<quant::kQ2_K>("Q2_K", {80, 82});   // d, dmin
   check<quant::kIQ1_S>("IQ1_S", {0});      // d
   check<quant::kIQ1_M>("IQ1_M", {});       // d split across the scale words (kept finite above)

@@ -91,8 +91,8 @@ int main() {
     Osmos* e = osmos_create(om, &o, err);
     if (!e) std::fprintf(stderr, "osmos_create failed: %s\n", err), std::exit(1);
 
-    const uint32_t N = 2240, CUT = 2224, TAIL = N - CUT;
-    const std::vector<int32_t> ids = make_tokens(N, facts.vocab);
+    const uint32_t N = 2240, CUT = 2224, TAIL = N - CUT, EXTRA = 240;
+    const std::vector<int32_t> ids = make_tokens(N + EXTRA, facts.vocab);
 
     // A: Chunked prefill (1000 + 1240 = 2240)
     OsmosSeq* sa = oseq_create(e, err);
@@ -111,6 +111,20 @@ int main() {
     CHECK(std::memcmp(osmos_logits(e, 0), logits_a.data(), facts.vocab * 4) == 0);
     std::printf("  chunked prefill (2240) == rollback + 16x M=1 decode across SWA-2048 wrap: 0-ULP EXACT! (top=%d)\n",
                 top_a);
+
+    // Deep rollback past MG_MAX_BACK (2480 -> 2224 = 256 tokens across SWA-2048 wrap), then M=1 decode 16 -> 0-ULP!
+    CHECK(oseq_prompt(sa, N + EXTRA));
+    CHECK(read_chunked(e, sa, ids.data() + N, EXTRA, EXTRA, err));
+    CHECK(oseq_position(sa) == (int32_t) (N + EXTRA));
+    CHECK(oseq_reach(sa) == o.max_tokens);
+    CHECK(oseq_rollback(sa, TAIL + EXTRA));
+    CHECK(oseq_position(sa) == (int32_t) CUT);
+    CHECK(oseq_prompt(sa, N));
+    for (uint32_t i = 0; i < TAIL; i++) CHECK(osmos_batch(e, &sa, &ids[CUT + i], 1, err));
+    CHECK(osmos_logits(e, 0) != nullptr);
+    CHECK(std::memcmp(osmos_logits(e, 0), logits_a.data(), facts.vocab * 4) == 0);
+    std::printf("  deep rollback (2480 -> 2224, -%u tok across SWA-2048 wrap) + 16x M=1 decode: 0-ULP EXACT!\n",
+                TAIL + EXTRA);
     oseq_destroy(sa);
 
     // B: Prefill to CUT (2224), save mark + full state, decode 16, mark_load -> decode 16, state_load -> decode 16

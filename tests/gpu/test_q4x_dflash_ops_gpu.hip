@@ -19,6 +19,7 @@ extern "C" {
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/quant.h"
 #include "osmos/model/qtype.h"
 }
 
@@ -501,6 +502,67 @@ static void select() {
                           dmref + (size_t) l * rows, nullptr));
     CHECK(q4x_df_select_lanes(dmv, dmi, lanes, rows, k, dmh, rank, dpd, dsc, vocab, dma, 30.0f, dmgot, nullptr));
     CHECK(host_of(dmref, lanes * rows) == host_of(dmgot, lanes * rows));
+    // Q4_K selector codebooks (rank = 256 and 512): 0-ULP exact against quant_dequant reference
+    for (uint32_t qrank : {256u, 512u}) {
+      const uint32_t qv = 64u, qrb = (qrank / QTYPE_Q4_K_VALUES) * QTYPE_Q4_K_BYTES;
+      std::vector<uint8_t> qp((size_t) qv * qrb), qs((size_t) qv * qrb);
+      auto fill_q4k = [&](std::vector<uint8_t>& buf) {
+        for (size_t off = 0; off < buf.size(); off += QTYPE_Q4_K_BYTES) {
+          const _Float16 d = (_Float16) (0.05f + 0.05f * std::fabs(rnd()));
+          const _Float16 dmin = (_Float16) (0.03f + 0.04f * std::fabs(rnd()));
+          std::memcpy(&buf[off], &d, 2);
+          std::memcpy(&buf[off + 2], &dmin, 2);
+          for (size_t i = 4; i < QTYPE_Q4_K_BYTES; i++) {
+            seed = seed * 1664525u + 1013904223u;
+            buf[off + i] = (uint8_t) ((seed >> 16) & 0xFFu);
+          }
+        }
+      };
+      fill_q4k(qp), fill_q4k(qs);
+      uint8_t *dqp = dev_of(qp), *dqs = dev_of(qs);
+      float *dfp, *dfs;
+      CHECK(hipMalloc(&dfp, (size_t) qv * qrank * 4) == hipSuccess &&
+            hipMalloc(&dfs, (size_t) qv * qrank * 4) == hipSuccess);
+      CHECK(quant_dequant(QTYPE_Q4_K, dqp, (uint64_t) qv * qrank, dfp, nullptr) &&
+            quant_dequant(QTYPE_Q4_K, dqs, (uint64_t) qv * qrank, dfs, nullptr));
+      const std::vector<float> hfp = host_of(dfp, (size_t) qv * qrank), hfs = host_of(dfs, (size_t) qv * qrank);
+      std::vector<float> qhp = rand_vec((size_t) lanes * rows * qrank);
+      std::vector<int32_t> qidx((size_t) lanes * rows * k), qanch(lanes);
+      for (uint32_t l = 0; l < lanes; l++) {
+        qanch[l] = (int32_t) ((7 + l * 13) % qv);
+        for (uint32_t j = 0; j < rows; j++)
+          for (uint32_t c = 0; c < k; c++) qidx[(l * rows + j) * k + c] = (int32_t) ((l * 11 + j * 7 + c * 3) % qv);
+      }
+      float* dqhp = dev_of(qhp);
+      int32_t *dqi = dev_of(qidx), *dqa = dev_of(qanch);
+      for (float cap : {0.0f, 30.0f}) {
+        std::vector<int32_t> qwant((size_t) lanes * rows);
+        for (uint32_t l = 0; l < lanes; l++) {
+          int32_t prev = qanch[l];
+          for (uint32_t j = 0; j < rows; j++) {
+            float best = -INFINITY;
+            int32_t pick = -1;
+            for (uint32_t c = 0; c < k; c++) {
+              float s = 0.0f;
+              const int32_t cand = qidx[(l * rows + j) * k + c];
+              for (uint32_t r = 0; r < qrank; r++)
+                s = s + (hfp[(size_t) prev * qrank + r] * qhp[(size_t) (l * rows + j) * qrank + r]) *
+                            hfs[(size_t) cand * qrank + r];
+              s = mval[(l * rows + j) * k + c] + s;
+              if (cap > 0.0f) s = cap * std::tanh(s / cap);
+              if (s > best) best = s, pick = cand;
+            }
+            qwant[(size_t) l * rows + j] = prev = pick;
+          }
+        }
+        CHECK(q4x_df_select_lanes_typed(dmv, dqi, lanes, rows, k, dqhp, qrank, QTYPE_Q4_K, dqp, dqs, qv, dqa, cap,
+                                        dmgot, nullptr));
+        CHECK(host_of(dmgot, lanes * rows) == qwant);
+      }
+      CHECK(!q4x_df_select_lanes_typed(dmv, dqi, lanes, rows, k, dqhp, 128u, QTYPE_Q4_K, dqp, dqs, qv, dqa, 0.0f,
+                                       dmgot, nullptr));
+      hipFree(dqp), hipFree(dqs), hipFree(dfp), hipFree(dfs), hipFree(dqhp), hipFree(dqi), hipFree(dqa);
+    }
     hipFree(dmv), hipFree(dmh), hipFree(dmi), hipFree(dma), hipFree(dmref), hipFree(dmgot);
   }
   // the score's val counted: candidate 5 lifted past every rank sum, its token each row's pick

@@ -22,12 +22,15 @@ static void attn_needs(const MgForward *f, int l, uint32_t n, bool *all_w4, bool
   const bool p_q = w4_q || fq_q, p_k = w4_k || fq_k, p_v = w4_v || fq_v, p_g = w4_g || fq_g;
   *all_w4 = w4_q && w4_k && w4_v && w4_g;
   *all_fq = fq_q && fq_k && fq_v && fq_g;
-  const bool any_mm = (!p_q && mg_mm_takes(L->q, q, D)) || (!p_k && mg_mm_takes(L->k, kv, D)) ||
-                      (!p_v && mg_mm_takes(L->v, kv, D)) || (!p_g && mg_mm_takes(L->gate, q, D));
+  const bool mm_q = !p_q && mg_mm_takes(L->q, q, D), mm_k = !p_k && mg_mm_takes(L->k, kv, D);
+  const bool mm_v = !p_v && mg_mm_takes(L->v, kv, D), mm_g = !p_g && mg_mm_takes(L->gate, q, D);
+  const bool any_mm = mm_q || mm_k || mm_v || mm_g;
   *need_act = fq_q || fq_k || fq_v || fq_g;
   *need_w4 = w4_q || w4_k || w4_v || w4_g;
   *need_x16 = !f->probe && n <= f->x16_rows && any_mm;
-  *need_xn = !(p_q && p_k && p_v && p_g) || (*need_w4 && *need_act) || f->probe != NULL;
+  const bool all_cov = (p_q || (*need_x16 && mm_q)) && (p_k || (*need_x16 && mm_k)) &&
+                       (p_v || (*need_x16 && mm_v)) && (p_g || (*need_x16 && mm_g));
+  *need_xn = !all_cov || (*need_w4 && *need_act) || f->probe != NULL;
 }
 
 static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, const MgGraphShape *gs)
@@ -80,10 +83,8 @@ static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n,
   }
   else if (ok)
   {
-    ok = mg_mat_fq4_or_fb(f, L->q, qdim, D, f->xn, &f->act_d, &f->w4_d, n, f->q, &x16_ready) &&
-         mg_mat_fq4_or_fb(f, L->k, kvdim, D, f->xn, &f->act_d, &f->w4_d, n, f->k, &x16_ready) &&
-         mg_mat_fq4_or_fb(f, L->v, kvdim, D, f->xn, &f->act_d, &f->w4_d, n, f->v, &x16_ready) &&
-         mg_mat_fq4_or_fb(f, L->gate, qdim, D, f->xn, &f->act_d, &f->w4_d, n, f->gate, &x16_ready);
+    ok = mg_mat_pair_or_fb(f, L->q, qdim, f->q, L->gate, qdim, f->gate, D, f->xn, &f->act_d, &f->w4_d, n, &x16_ready) &&
+         mg_mat_pair_or_fb(f, L->k, kvdim, f->k, L->v, kvdim, f->v, D, f->xn, &f->act_d, &f->w4_d, n, &x16_ready);
   }
   ok = ok && mg_part(f, 1, &t);
 
@@ -210,8 +211,8 @@ static bool ffn(MgForward *f, uint32_t n, int l)
   bool x16_ready = !f->probe && n <= f->x16_rows &&
                    ((!(wg || fg) && mg_mm_takes(L->ffn_gate, ff, D)) || (!(wu || fu) && mg_mm_takes(L->ffn_up, ff, D)));
   bool ok = mg_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
-            mg_mat_fq4_or_fb(f, L->ffn_gate, ff, D, f->xn, &f->act_d, &f->w4_d, n, f->ga, &x16_ready) &&
-            mg_mat_fq4_or_fb(f, L->ffn_up, ff, D, f->xn, &f->act_d, &f->w4_d, n, f->up, &x16_ready);
+            mg_mat_pair_or_fb(f, L->ffn_gate, ff, f->ga, L->ffn_up, ff, f->up, D, f->xn, &f->act_d, &f->w4_d, n,
+                              &x16_ready);
   if (ok && wd && f->w4_ff.q)
     ok = w4a4_swiglu_quant(f->ga, f->up, n, ff, f->probe ? f->act : NULL, &f->w4_ff, f->st) &&
          mg_seen(f, "ffn_down_x", l, f->act, (uint64_t)n * ff, false) &&
@@ -249,10 +250,11 @@ bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, 
   const bool fg = mg_fq4(f, L->ffn_gate) != NULL, fu = mg_fq4(f, L->ffn_up) != NULL;
   const bool ffn_w4 = wg || wu;
   const bool ffn_act = fg || fu;
-  const bool ffn_x16 = !f->probe && n <= f->x16_rows &&
-                       ((!(wg || fg) && mg_mm_takes(L->ffn_gate, ff, D)) ||
-                        (!(wu || fu) && mg_mm_takes(L->ffn_up, ff, D)));
-  const bool ffn_xn = !((wg || fg) && (wu || fu)) || f->probe != NULL;
+  const bool mm_g = !(wg || fg) && mg_mm_takes(L->ffn_gate, ff, D);
+  const bool mm_u = !(wu || fu) && mg_mm_takes(L->ffn_up, ff, D);
+  const bool ffn_x16 = !f->probe && n <= f->x16_rows && (mm_g || mm_u);
+  const bool ffn_cov = ((wg || fg) || (ffn_x16 && mm_g)) && ((wu || fu) || (ffn_x16 && mm_u));
+  const bool ffn_xn = !ffn_cov || (ffn_w4 && ffn_act) || f->probe != NULL;
   const bool pre_ok =
       ffn_w4 ? w4a4_post_add_pre(f->h, f->y, mg_fv(f, L->attn_post_norm), g->post_norm_eps, mg_fv(f, L->ffn_norm),
                                  g->rms_eps, n, D, ffn_xn ? f->xn : NULL, &f->w4_d, ffn_x16 ? f->x16 : NULL,

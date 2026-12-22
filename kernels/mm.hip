@@ -28,6 +28,7 @@ template <quant::Type T> struct Tuned { using S = mm::Shape<128, 8, 8>; static c
 constexpr uint32_t kShortCols = 2048;
 template <quant::Type T> struct Short { using S = typename Tuned<T>::S; };
 template <> struct Short<quant::kQ6_K> { using S = mm::Shape<64, 8, 4>; };
+template <> struct Short<quant::kQ3_K> { using S = mm::Shape<64, 8, 4>; };
 // BF16's short rows (Mini's loop gains and forgets: 64 columns, one slab - its one wave the row's sum)
 #ifndef MM_BF16_SHORT
 #define MM_BF16_SHORT 64, 1, 4
@@ -63,7 +64,13 @@ template <> struct Tuned<quant::kQ4_0> { using S = mm::Shape<128, 4, 8>; static 
 template <> struct Tuned<quant::kQ4_1> { using S = mm::Shape<64, 4, 4>; static constexpr int kMaxCt = 8; };
 template <> struct Tuned<quant::kQ2_0> { using S = mm::Shape<64, 8, 4>; static constexpr int kMaxCt = 8; };
 template <> struct Tuned<quant::kQ2_K> : Tuned<quant::kQ2_0> {};
-template <> struct Tuned<quant::kQ3_K> : Tuned<quant::kQ2_0> {};  // not measured: Q2_K's (a 256-value K block)
+// Q3_K tuned on gfx1151 (Muse-Glimmer GSQ-RCO): 128 x 8 x 8 (+41% on 6656x19968 decode, +13-20% prefill vs 64 x 8 x 4;
+// Short<kQ3_K> keeps 64 x 8 x 4 below 2048 cols)
+template <> struct Tuned<quant::kQ3_K> { using S = mm::Shape<128, 8, 8>; static constexpr int kMaxCt = 8; };
+// Wide dense IQ4_XS (cols >= 4096, e.g. Muse-Glimmer output.weight 202048x6656 & FFN): 128 x 4 x 8 (+12% decode,
+// +8-13% prefill); leaves Qwen3.8/Qwen4 (cols <= 2560) on Tuned<kIQ4_XS> (64 x 4 x 4) bit-identical.
+struct Iq4xsWide { using S = mm::Shape<128, 4, 8>; };
+constexpr bool iq4xs_wide(uint32_t cols) { return cols >= 4096u && cols % 128u == 0u; }
 // NVFP4 (Inkling-2's experts: 4,608 and 2,304 columns, whole 64-value slabs) not measured: Q2_0's, a 64-value block too.
 // its values exact in f16 (6 significant bits, 2^-10 .. 2,688: decode_h rounds none); a tensor's own scale its role's
 template <> struct Tuned<quant::kNVFP4> : Tuned<quant::kQ2_0> {};
@@ -396,7 +403,7 @@ bool group_launch(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint
       }
     }
   }
-  if constexpr (T == quant::kFP8_128)
+  if constexpr (T == quant::kFP8_128 || T == quant::kQ3_K)
     if (cols < kShortCols)
       return group_launch_shape<T, typename Short<T>::S>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
   return group_launch_shape<T, typename Tuned<T>::S>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
@@ -417,10 +424,9 @@ template <quant::Type T>
 constexpr bool kGemm =
     T == quant::kQ6_K || T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kQ4_1 || T == quant::kNVFP4 ||
     T == quant::kBF16 || T == quant::kBF16R || T == quant::kMXFP8 || T == quant::kFP8_128 || T == quant::kQ5_K ||
-    T == quant::kQ5_KR || T == quant::kQ4_K || T == quant::kIQ4_XS ||
-    (osmos_cuda && (T == quant::kIQ1_M || T == quant::kIQ1_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS ||
-                    T == quant::kIQ2_S || T == quant::kQ2_0 || T == quant::kQ2_K || T == quant::kIQ3_XXS ||
-                    T == quant::kIQ3_S || T == quant::kQ3_K || T == quant::kIQ4_NL || T == quant::kMXFP4));
+    T == quant::kQ5_KR || T == quant::kQ4_K || T == quant::kIQ4_XS || T == quant::kIQ1_M || T == quant::kIQ1_S ||
+    T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ2_S || T == quant::kQ2_0 || T == quant::kQ2_K ||
+    T == quant::kIQ3_XXS || T == quant::kIQ3_S || T == quant::kQ3_K || T == quant::kIQ4_NL || T == quant::kMXFP4;
 #if defined(__CUDACC__)
 // On sm_120 (170 SMs, 65536 regs/SM): RM=2, RN=2 (BM=64, BN=128) halves acc+run regs (128->64), fits 2 CTAs/SM with
 // 0 stack spills, and doubles grid.z blocks to saturate all 170 SMs on 512..2048-token prefills (0-ULP identical).
@@ -447,6 +453,9 @@ bool with_shape(uint32_t cols, Fn&& fn) {
     if (bf16_nine(cols)) return fn(Bf16Nine{}, std::true_type{});
     if (bf16_256(cols)) return fn(Bf16256{}, std::true_type{});
     if (bf16_512(cols)) return fn(Bf16512{}, std::true_type{});
+  }
+  if constexpr (T == quant::kIQ4_XS) {
+    if (iq4xs_wide(cols)) return fn(Iq4xsWide{}, std::bool_constant<kGemm<T>>{});
   }
   if constexpr (Odd<T>::S::kSlab < Tuned<T>::S::kSlab) {
     if (odd<T>(cols)) return fn(Odd<T>{}, std::false_type{});
@@ -583,6 +592,8 @@ bool launch(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream
         const uint32_t rows = m.rows[0] > m.rows[1] ? m.rows[0] : m.rows[1];
         const uint32_t gblks = ((rows + BM - 1u) / BM) * (m.w[1] ? 2u : 1u) * ((n + BN - 1u) / BN);
         if (gblks < 96u && n <= 256u) return launch_shape<T, 4, S>(m, cols, x16, n, s);
+#else
+        if (n <= 128u) return launch_shape<T, 4, S>(m, cols, x16, n, s);
 #endif
         return launch_gemm<T, S>(m, cols, x16, n, s);
       }
@@ -753,7 +764,7 @@ extern "C" bool mm_gemm(uint32_t type, uint32_t rows, uint32_t cols, uint32_t n)
   switch (type) {
 #define GEMM(t) \
   case quant::t: return gemm_runs<quant::t>(rows, cols, n);
-    GEMM(kQ8_0) GEMM(kQ4_0) GEMM(kQ4_1) GEMM(kQ4_K) GEMM(kIQ4_XS) GEMM(kQ5_K) GEMM(kQ5_KR) GEMM(kQ6_K) GEMM(kNVFP4) GEMM(kMXFP8) GEMM(kFP8_128) GEMM(kBF16) GEMM(kBF16R)
+    MM_TYPES(GEMM)
 #undef GEMM
     default: return false;
   }
@@ -1107,7 +1118,7 @@ template <quant::Type T>
 bool group_swiglu_type_ok(uint32_t rows, uint32_t cols) {
   if constexpr (Odd<T>::S::kSlab < Tuned<T>::S::kSlab)
     if (odd<T>(cols)) return false;
-  if constexpr (T == quant::kFP8_128)
+  if constexpr (T == quant::kFP8_128 || T == quant::kQ3_K)
     if (cols < kShortCols) return group_swiglu_shape_ok<T, typename Short<T>::S>(rows, cols);
   return group_swiglu_shape_ok<T, typename Tuned<T>::S>(rows, cols);
 }
@@ -1172,7 +1183,7 @@ bool group_swiglu_launch(const void* const* wg, const void* const* wu, const int
                          uint32_t max_cnt, uint32_t rows, uint32_t cols, const void* x16, const uint32_t* xoff,
                          const int32_t* gidx, const float* scale, const float* su_scale, const uint32_t* yoff,
                          float lim, float ucap, void* xe16, int32_t* overflow, hipStream_t s) {
-  if constexpr (T == quant::kFP8_128)
+  if constexpr (T == quant::kFP8_128 || T == quant::kQ3_K)
     if (cols < kShortCols)
       return group_swiglu_launch_shape<T, typename Short<T>::S, INK2>(wg, wu, cnt, n_mat, max_cnt, rows, cols, x16,
                                                                       xoff, gidx, scale, su_scale, yoff, lim, ucap,

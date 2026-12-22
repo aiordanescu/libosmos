@@ -53,10 +53,13 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const int32_t *tok_dev, co
   const bool any_w4 = w4_q || w4_k || w4_v || w4_g;
   const bool any_fq = fq_q || fq_k || fq_v || fq_g;
   const bool p_q = w4_q || fq_q, p_k = w4_k || fq_k, p_v = w4_v || fq_v, p_g = w4_g || fq_g;
-  const bool any_mm = (!p_q && mg_mm_takes(L0->q, q, D)) || (!p_k && mg_mm_takes(L0->k, kv, D)) ||
-                      (!p_v && mg_mm_takes(L0->v, kv, D)) || (!p_g && mg_mm_takes(L0->gate, q, D));
+  const bool mm_q = !p_q && mg_mm_takes(L0->q, q, D), mm_k = !p_k && mg_mm_takes(L0->k, kv, D);
+  const bool mm_v = !p_v && mg_mm_takes(L0->v, kv, D), mm_g = !p_g && mg_mm_takes(L0->gate, q, D);
+  const bool any_mm = mm_q || mm_k || mm_v || mm_g;
   const bool l0_x16 = !f->probe && n <= f->x16_rows && any_mm;
-  const bool l0_xn = !(p_q && p_k && p_v && p_g) || (any_w4 && any_fq) || f->probe != NULL;
+  const bool l0_cov = (p_q || (l0_x16 && mm_q)) && (p_k || (l0_x16 && mm_k)) &&
+                      (p_v || (l0_x16 && mm_v)) && (p_g || (l0_x16 && mm_g));
+  const bool l0_xn = !l0_cov || ((any_w4 || any_fq) && l0_x16) || (any_w4 && any_fq) || f->probe != NULL;
   if (any_w4)
   {
     if (!w4a4_rms_quant(f->h, D, mg_fv(f, L0->attn_norm), g->rms_eps, n, D, l0_xn ? f->xn : NULL, D, &f->w4_d, f->st))
@@ -69,8 +72,10 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const int32_t *tok_dev, co
       return false;
     return !l0_x16 || mm_x16_whole(f->xn, D, n, D, f->x16, f->overflow, f->st);
   }
-  return l0_x16 ? ops_rms_x16(f->h, D, D, mg_fv(f, L0->attn_norm), g->rms_eps, n, f->xn, D, f->x16, f->overflow, f->st)
-                : ops_rms(f->h, D, D, mg_fv(f, L0->attn_norm), g->rms_eps, n, f->xn, D, f->st);
+  return l0_x16
+             ? ops_rms_x16(f->h, D, D, mg_fv(f, L0->attn_norm), g->rms_eps, n, l0_xn ? f->xn : NULL, D, f->x16,
+                           f->overflow, f->st)
+             : ops_rms(f->h, D, D, mg_fv(f, L0->attn_norm), g->rms_eps, n, f->xn, D, f->st);
 }
 
 static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, uint32_t kept, const MgSpan *spans,
@@ -358,12 +363,13 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
       f->pf.dec_steps++, f->pf.dec_wall_s += dt;
   }
   f->steps++;
+  const uint32_t max_back = f->swa_ring - (uint32_t)f->w->geo.window;
   for (uint32_t r = 0; r < runs; r++)
   {
     MgSeq *s = run[r].s;
     s->step_pos0 = s->pos, s->step_t0 = run[r].off, s->step_n = run[r].len, s->step_id = f->steps;
     s->pos += (int32_t)run[r].len;
-    s->back = s->back + run[r].len < MG_MAX_BACK ? s->back + run[r].len : MG_MAX_BACK;
+    s->back = run[r].len >= max_back || s->back >= max_back - run[r].len ? max_back : s->back + run[r].len;
   }
   return true;
 }

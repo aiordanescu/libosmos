@@ -156,21 +156,29 @@ bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scra
   const GpuWant persist[] = {
       {&f->h, n * D * MG_F},
       {&f->xn, n * D * MG_F},
-      {&f->act_d.q, f->w4a8 ? n * D : 0},
-      {&f->act_d.sx, f->w4a8 ? n * ns_d * MG_F : 0},
-      {&f->act_d.xsum, f->w4a8 ? n * nb_d * MG_F : 0},
-      {&f->w4_d.q, f->int4 ? w4a4_act_q_bytes((uint32_t)n, (uint32_t)D) : 0},
-      {&f->w4_d.sx, f->int4 ? w4a4_act_sx_bytes((uint32_t)n, (uint32_t)D) : 0},
       {&f->x16, x16_rows * wide * 2u},
       {&f->logits, lr * V * MG_F},
       {&f->ids, lr * 4u},
       {&f->argmax, ops_argmax_scratch((uint32_t)lr)},
   };
+  const GpuWant fq4_d[] = {
+      {&f->act_d.q, n * D},
+      {&f->act_d.sx, n * ns_d * MG_F},
+      {&f->act_d.xsum, n * nb_d * MG_F},
+  };
+  const GpuWant w4_d[] = {
+      {&f->w4_d.q, w4a4_act_q_bytes((uint32_t)n, (uint32_t)D)},
+      {&f->w4_d.sx, w4a4_act_sx_bytes((uint32_t)n, (uint32_t)D)},
+  };
   if (!gpu_bufs_alloc(&f->bufs, f->ledger, persist, sizeof persist / sizeof *persist) ||
+      (f->w4a8 && !gpu_bufs_alloc(&f->bufs, f->ledger, fq4_d, sizeof fq4_d / sizeof *fq4_d)) ||
+      (f->int4 && !gpu_bufs_alloc(&f->bufs, f->ledger, w4_d, sizeof w4_d / sizeof *w4_d)) ||
       !mg_pinned(&f->bufs, &f->pin_ids, lr * 4u))
     return gpu_fail_alloc(f->ledger, err, "GPU memory refused (step persistent buffers)");
-  f->act_d.cols = (uint32_t)D, f->act_d.cap_rows = (uint32_t)n;
-  f->w4_d.cols = (uint32_t)D, f->w4_d.cap_rows = (uint32_t)n;
+  if (f->w4a8)
+    f->act_d.cols = (uint32_t)D, f->act_d.cap_rows = (uint32_t)n;
+  if (f->int4)
+    f->w4_d.cols = (uint32_t)D, f->w4_d.cap_rows = (uint32_t)n;
 
   /* 2. Coherent mapped controls: tok, overflow+reserved; graph step control block */
   if (!mg_mapped(&f->bufs, &f->pin_tok, &f->tok, n * 4u) ||
