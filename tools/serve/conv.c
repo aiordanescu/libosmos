@@ -248,7 +248,10 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   /* Resolve effective local prefix without mutating GPU state (avoids wasted oseq_mark_load on --no-slots switches
      and double oseq_mark_load when branching to c->user) */
   const bool apart = osmos_reads_apart(sv->e);
-  const uint32_t k_share = n > 1 ? common(&c->held, p, n - 1) : 0;
+  /* a prompt that agrees past the lane's own prompt goes on into its reply: its next turn, no start two share */
+  uint32_t k_share = n > 1 ? common(&c->held, p, n - 1) : 0;
+  if (k_share > c->prompt_len)
+    k_share = 0;
   const bool need_back = apart && c->held.n > c->prompt_len;
   uint32_t held_n = c->held.n;
   Point *back_pt = NULL;

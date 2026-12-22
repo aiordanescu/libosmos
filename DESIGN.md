@@ -9894,7 +9894,8 @@ its 105 s read, every time, for tokens the engine had read before.
   takes it back like any other. `admit` asks the other lanes too (`conv_share_with`: what they hold, or the prompt they
   are reading), so chats that arrive together keep the start they share; the first lane to reach it keeps it, the rest
   read on. A start is kept only after two prompts were seen to share it, and only when it is at least `--slot-min` tokens
-  past what was reused.
+  past what was reused. A prompt that agrees past the lane's own prompt goes on into its reply: that is the
+  chat's next turn, and no start is kept for it.
 - **Opt-in switch (`--slot-shared` / `osmos.json` `slots.shared`).** Off by default in `v0.35.2` (matching vLLM's
   `--enable-mamba-shared-prefix-checkpoint`). Checkpointing a branching prefix pays a mid-prefill GPU→host state copy
   (or synchronous SSD stream under tight RAM), uses a slot entry that can displace active full conversations under small
@@ -9916,7 +9917,7 @@ its 105 s read, every time, for tokens the engine had read before.
   and goes by least recent use like the rest.
 - **Not done.** Saving every N tokens would find the same place without a second prompt, at a state's bytes each time.
   Asking the client to mark its system prompt's end works only for clients that do.
-- **Tests.** `test_serve_conv` 16: the start read whole, kept once, taken back, with the read in one piece and split
+- **Tests.** `test_serve_conv` 17: the start read whole, kept once, taken back, with the read in one piece and split
   before it, with the user mark past it and on it, reading apart and not; a longer start past one taken back; two lanes
   that share one keep it once and evict nothing for the second. `test_serve_safety`: two lanes admitted together, the
   second never batched past its stop. `slot_test.py` "shared" (GPU): the third

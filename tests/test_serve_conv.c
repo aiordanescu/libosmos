@@ -849,6 +849,20 @@ int main(void)
     assert(conv_continue(&c1, &v18, m2, 80));
     assert(c1.held.n == 0 && !strcmp(c1.via, "none") && c1.share == 60);
 
+    /* (b5) the conversation's own next turn: the prompt goes on past the lane's prompt into its reply, which is no start
+       two conversations share, however long the reply is. nothing to keep */
+    int32_t t1[80], t2[160];
+    for (int t = 0; t < 160; t++)
+      t2[t] = 42000 + t;
+    memcpy(t1, t2, sizeof t1);
+    assert(conv_restart(&c1, &v18));
+    assert(conv_continue(&c1, &v18, t1, 80) && oseq_prompt(c1.s, 80));
+    assert(conv_read(&c1, &v18, G(t1), 80, 80, 0, false, &row) && c1.prompt.n == 79);
+    for (int t = 80; t < 140; t++)
+      append_decoded(&c1, t2[t]);
+    assert(conv_continue(&c1, &v18, t2, 160));
+    assert(c1.held.n == 79 && !strcmp(c1.via, "prompt-point") && c1.share == 0);
+
     /* (c) conv_cancel_read clears c->share; n <= 1 guards never underflow; default slot_shared == false stays off */
     assert(conv_cancel_read(&c1, &v18) && c1.share == 0);
     conv_share_with(&c1, &v18, m1, 80, m2, 0);
