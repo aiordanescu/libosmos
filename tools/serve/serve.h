@@ -16,6 +16,7 @@
 #define SERVE_MAX_EOS 16
 #define SERVE_PATH_CAP PATH_MAX
 #define SERVE_GIB ((double)(1ull << 30))
+#define SERVE_READ_POINT 16384u /* tokens between a long read's points: what a cancel reads again, and a step at most */
 #define SERVE_IMG_BYTES_MAX (512ull << 20) /* default staged IMG float-row byte cap across all clients */
 
 static inline uint64_t serve_gib_to_bytes(double gib)
@@ -123,6 +124,8 @@ typedef struct Conv
   const char *via;     /* held, rollback, prompt-point, user-point, slot, none */
   Point prompt;        /* last prompt's point, one token short of its end */
   Point user;          /* last user turn's point (GEN mark=, osmos-api's) */
+  Point read;          /* the furthest point on the way through a long prompt: where a cancelled read goes on from */
+  uint32_t read_every; /* tokens between those (0: none - a family that does not read apart keeps its position) */
   OsmosSeq **read_seqs;
   uint32_t read_seqs_cap;
   int32_t *read_toks;
@@ -159,6 +162,9 @@ bool conv_continue(Conv *c, const Server *sv, const int32_t *p, uint32_t n);
 bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n, bool have_slot, int64_t slot_id,
                          uint32_t slot_len);
 uint32_t conv_prompt_end(const Conv *c, uint32_t n, uint32_t mark);
+/* the sequence told where its prompt of n ends, after conv_continue: from the start again where what it holds cannot
+   take that end */
+bool conv_prompt(Conv *c, const Server *sv, uint32_t n, uint32_t mark);
 bool conv_piece_has_images(const Gen *g, uint32_t at, uint32_t k);
 bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, uint32_t mark, bool seed,
                uint32_t *row);
