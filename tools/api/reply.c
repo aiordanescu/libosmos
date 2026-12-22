@@ -269,10 +269,12 @@ static void usage(JsonBuf *b, const Run *r, size_t prompt_n, size_t reasoning_to
 
 static const char *finish_of(const Run *r, const Json *m)
 {
+  if (!strcmp(r->finish, "length"))
+    return "length";
   const Json *calls = json_get(m, "tool_calls");
   if (calls && calls->n)
     return "tool_calls";
-  return !strcmp(r->finish, "length") ? "length" : "stop";
+  return "stop";
 }
 
 void reply_stream_end(Answer *s, const Request *rq, const Run *r, const Json *m, size_t prompt_n)

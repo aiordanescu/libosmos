@@ -4832,7 +4832,7 @@ class Mistral5Api(Served, unittest.TestCase):
         m = ch["message"]
         self.assertEqual(m.get("reasoning_content", ""), "plan")
         self.assertEqual(m.get("content", ""), "Running...")
-        self.assertEqual(ch["finish_reason"], "tool_calls")
+        self.assertEqual(ch["finish_reason"], "length")
         self.assertEqual(len(m["tool_calls"]), 1)
         self.assertTrue(m["tool_calls"][0]["id"].startswith("call_"))
         self.assertEqual(m["tool_calls"][0]["function"]["name"], "get_weather")

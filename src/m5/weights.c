@@ -20,6 +20,7 @@
 
 typedef struct Claim
 {
+  M5Weights *w;
   const Gguf *g;
   const Gguf *ov;
   const M5Geometry *geo;
@@ -43,9 +44,16 @@ static const GgufTensor *claim_one(Claim *c, const char *name, const uint64_t *d
     return NULL;
   /* Keep GDP state-boundary and MoE latent-bottleneck projections in base floating precision when a quantized dense
      overlay (Q8_0/Q5_K) is loaded, while still honoring full-precision overlays (e.g. BF16 abliteration patches). */
-  const GgufTensor *t = (ot && !(keep_fp_base && is_fp_qtype(mt->type) && !is_fp_qtype(ot->type))) ? ot : mt;
+  const bool keep_base = ot && keep_fp_base && is_fp_qtype(mt->type) && !is_fp_qtype(ot->type);
+  const GgufTensor *t = (ot && !keep_base) ? ot : mt;
   if (t == mt && !gguf_check_tensor(mt, name, dims, nd, -1, NULL, path, types, c->err))
     return NULL;
+  if (keep_base)
+  {
+    c->w->ov_kept_base++;
+    if (mt->bytes > ot->bytes)
+      c->w->ov_kept_delta += mt->bytes - ot->bytes;
+  }
   c->taken[mt - c->g->tensors] = true;
   if (ot)
     c->taken_ov[ot - c->ov->tensors] = true;
@@ -213,7 +221,7 @@ M5Weights *m5_weights_create_with(const Gguf *model, const Gguf *overlay, char e
   bool ok = m5_geo_read(model, &w->geo, err);
   if (ok)
   {
-    Claim c = {model, overlay, &w->geo, taken, taken_ov, err};
+    Claim c = {w, model, overlay, &w->geo, taken, taken_ov, err};
     const uint64_t D = (uint64_t)w->geo.n_embd;
     const uint64_t V = (uint64_t)w->geo.n_vocab;
     const uint64_t S = (uint64_t)w->geo.n_streams;

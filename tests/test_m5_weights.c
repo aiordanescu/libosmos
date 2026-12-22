@@ -225,6 +225,7 @@ static void check_synthetic_and_overlay(void)
   assert(w->layer[0].gdp_out == gguf_tensor(g, "blk.0.gdp_out.weight") && w->layer[0].gdp_out->type == QTYPE_BF16);
   assert(w->layer[1].moe.lat_down == gguf_tensor(g, "blk.1.ffn_lat_down.weight") &&
          w->layer[1].moe.lat_down->type == QTYPE_BF16);
+  assert(w->ov_kept_base == 2 && w->ov_kept_delta > 0);
   assert(w->layer[0].gdp_o_gate->type == QTYPE_BF16 && w->layer[1].moe.router->type == QTYPE_BF16);
   m5_weights_destroy(w);
   gguf_destroy(ov);
@@ -233,7 +234,8 @@ static void check_synthetic_and_overlay(void)
   ov = gguf_create(p_bf, err);
   assert(ov != NULL);
   w = m5_weights_create_with(g, ov, err);
-  assert(w && w->layer[0].gdp_out == gguf_tensor(ov, "blk.0.gdp_out.weight") &&
+  assert(w && w->ov_kept_base == 0 && w->ov_kept_delta == 0 &&
+         w->layer[0].gdp_out == gguf_tensor(ov, "blk.0.gdp_out.weight") &&
          w->layer[1].moe.lat_down == gguf_tensor(ov, "blk.1.ffn_lat_down.weight"));
   m5_weights_destroy(w);
   gguf_destroy(ov);

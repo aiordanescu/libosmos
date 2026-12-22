@@ -1,4 +1,5 @@
 /* Mistral 5 (general.architecture = "mistral5", NemoChonk-Nano-95B) behind the Osmos engine interface */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -53,6 +54,10 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
       (files->overlay && !(m->ov = gguf_create(files->overlay, err))) ||
       !(m->w = m5_weights_create_with(m->g, m->ov, err)))
     return m_close(m), NULL;
+  if (m->w->ov_kept_base)
+    fprintf(stderr,
+            "osmos-serve: m5 overlay: kept %u quantized state-boundary/latent tensors in base precision (+%.2f GiB)\n",
+            m->w->ov_kept_base, (double)m->w->ov_kept_delta / (1024.0 * 1024.0 * 1024.0));
   const M5Geometry *geo = &m->w->geo;
   const uint32_t ctx = geo->native_ctx > 0 && geo->native_ctx <= INT32_MAX ? (uint32_t)geo->native_ctx : 0u;
   if (!ctx)
@@ -96,6 +101,7 @@ static uint64_t m5_total_need_est(const M5Weights *w, const OsmosOptions *o, boo
       else if (mt && mt->bytes > ot->bytes && b > mt->bytes - ot->bytes)
         b -= mt->bytes - ot->bytes;
     }
+    b += w->ov_kept_delta;
   }
   const uint32_t kvt = o->kv_tokens ? o->kv_tokens : o->max_ctx;
   const uint32_t kv_pages = kv_pages_for(kvt, KV_PAGE_TOKENS);

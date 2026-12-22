@@ -128,7 +128,9 @@ typedef struct M5Weights
 {
   M5Geometry geo;
   const Gguf *model;
-  const Gguf *overlay; /* optional tensor overlay (--overlay, e.g. Q8_0 dense + lm_head) */
+  const Gguf *overlay;    /* optional tensor overlay (--overlay, e.g. Q8_0 dense + lm_head) */
+  uint32_t ov_kept_base;  /* count of quantized overlay tensors kept in base floating precision */
+  uint64_t ov_kept_delta; /* extra bytes retained in base vs those skipped quantized overlay tensors */
   const GgufTensor *embed, *output_norm, *output_res_read, *output;
   M5Layer layer[M5_MAX_LAYERS];
   M5MtpLayer mtp;
