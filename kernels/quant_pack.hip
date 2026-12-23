@@ -45,9 +45,30 @@ __device__ inline float warp_min32(float v) {
   return v;
 }
 
-__device__ inline uint16_t f32_to_f16_bits(float v) {
-  const _Float16 h = (_Float16) v;
-  return __builtin_bit_cast(uint16_t, h);
+// Pure 32-bit IEEE-754 RTNE float32 -> float16 bit conversion (0-ULP identical to (_Float16)v, avoids ROCm 7.2 True16
+// lo16/hi16 subregister packing bugs in LLVM codegen).
+__device__ inline uint32_t f32_to_f16_bits(float v) {
+  const uint32_t u = __builtin_bit_cast(uint32_t, v);
+  const uint32_t sign = (u >> 16) & 0x8000u;
+  const uint32_t exp = (u >> 23) & 0xFFu;
+  const uint32_t mant = u & 0x7FFFFFu;
+  if (exp == 0xFFu) return sign | 0x7C00u | (mant ? 0x0200u : 0u);
+  const int e = (int) exp - 127 + 15;
+  if (e >= 31) return sign | 0x7C00u;
+  if (e <= 0) {
+    if (e < -10) return sign;
+    const uint32_t m = mant | 0x800000u;
+    const uint32_t shift = (uint32_t) (14 - e);
+    const uint32_t half = 1u << (shift - 1u);
+    const uint32_t rem = m & ((1u << shift) - 1u);
+    uint32_t q = m >> shift;
+    if (rem > half || (rem == half && (q & 1u))) q++;
+    return sign | q;
+  }
+  const uint32_t round_bit = mant & 0x1FFFu;
+  uint32_t res = ((uint32_t) e << 10) | (mant >> 13);
+  if (round_bit > 0x1000u || (round_bit == 0x1000u && (res & 1u))) res++;
+  return sign | res;
 }
 
 // Warp-parallel Q8_0 packer: 8 warps/block, 1 warp per 32-value Q8_0 block (matches ggml quantize_row_q8_0_ref).
@@ -88,9 +109,9 @@ __global__ void pack_q8_0_kernel(const uint8_t* __restrict__ src, uint32_t rows,
 
     uint8_t* out = dst + blk * quant::Block<quant::kQ8_0>::bytes;
     if (lane == 0u) {
-      const uint16_t db = f32_to_f16_bits(id != 0.0f ? d : 0.0f);
+      const uint32_t db = f32_to_f16_bits(id != 0.0f ? d : 0.0f);
       out[0] = (uint8_t) (db & 0xFFu);
-      out[1] = (uint8_t) (db >> 8);
+      out[1] = (uint8_t) ((db >> 8) & 0xFFu);
     }
     out[2 + lane] = (uint8_t) (int8_t) q;
     osmos_wave_barrier();
@@ -278,10 +299,10 @@ __global__ void pack_q5k_kernel(const uint8_t* __restrict__ src, uint32_t rows, 
     __syncthreads();
 
     // 6. Final 5-bit quantization using the actual f16-rounded block scales (matching decoder exactly).
-    const uint16_t d_bits = f32_to_f16_bits(fminf(fmaxf(s_d_blk, 0.0f), 65504.0f));
-    const uint16_t m_bits = f32_to_f16_bits(fminf(fmaxf(s_m_blk, 0.0f), 65504.0f));
-    const float df = quant::f16(d_bits);
-    const float mf = quant::f16(m_bits);
+    const uint32_t d_bits = f32_to_f16_bits(fminf(fmaxf(s_d_blk, 0.0f), 65504.0f));
+    const uint32_t m_bits = f32_to_f16_bits(fminf(fmaxf(s_m_blk, 0.0f), 65504.0f));
+    const float df = quant::f16((uint16_t) d_bits);
+    const float mf = quant::f16((uint16_t) m_bits);
     const uint8_t sc = s_ls[g] > 63u ? 63u : s_ls[g];
     const uint8_t mn = s_lm[g] > 63u ? 63u : s_lm[g];
     const float dg = df * (float) sc;
