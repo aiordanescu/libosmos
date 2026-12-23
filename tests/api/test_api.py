@@ -2612,6 +2612,23 @@ class InklingApi(Served, unittest.TestCase):
         self.assertEqual(fin[0]["choices"][0]["finish_reason"], "tool_calls")
         self.assertEqual(self.last_gen()[-1], self.prompt(msgs, TOOLS))
 
+    def test_2b_text_past_call_dropped(self):  # 0.36.0: the stream stops at the first call; the text after it is
+        # dropped from both answers and the calls stay (it was a 500)
+        self.ready()
+        text = (I_TEXT + "go" + I_END + i_call("get_weather", {"city": "Paris"}) + I_TEXT + "after" + I_END + I_EOS)
+        body = {"messages": [{"role": "user", "content": "weather in Paris?"}], "tools": TOOLS}
+        self.reply(text)
+        r = self.post(body)
+        self.assertEqual(r.status, 200)
+        c = json.loads(r.read())["choices"][0]
+        self.assertEqual((c["message"]["content"], c["finish_reason"]), ("go", "tool_calls"))
+        self.assertEqual([x["function"]["name"] for x in c["message"]["tool_calls"]], ["get_weather"])
+        self.reply(text)
+        ev = self.stream(body)
+        deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
+        self.assertEqual("".join(d.get("content") or "" for d in deltas), "go")
+        self.assertEqual([x["function"]["name"] for d in deltas for x in d.get("tool_calls", [])], ["get_weather"])
+
     def test_3_no_thinking(self):  # effort none: the model writes no thinking block - its text the content
         self.ready()
         self.reply(I_TEXT + "Red, blue, yellow." + I_END + I_EOS)

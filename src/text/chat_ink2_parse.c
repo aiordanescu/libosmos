@@ -142,7 +142,7 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
     else if ((kind == 2) != (name_n > 0))
       ok = osmos_fail(err, "a call's header names it; no other block's does");
     else if (called && kind != 2)
-      ok = osmos_fail(err, "a block past a tool call other than another call");
+      continue; /* the stream stops at the first call: text past it reaches neither reply, the calls reach both */
     else if (kind == 0)
       json_put(&reasoning, text + body0, body_n);
     else if (kind == 1)
@@ -196,7 +196,17 @@ void ichat_loose(const char *text, const char *shape, size_t len, JsonBuf *out)
   while (at < len)
   {
     IchatBlock kind;
-    if (ichat_header(shape + at, len - at, &kind) != 0 || kind != ICHAT_BLOCK_CALL)
+    const long h = ichat_header(shape + at, len - at, &kind);
+    if (h > 0 && (kind == ICHAT_BLOCK_THINKING || kind == ICHAT_BLOCK_TEXT))
+    {
+      /* a block past a call: dropped, as in ichat_parse_shaped */
+      const char *e = memmem(shape + at + h, len - at - (size_t)h, ICHAT_END, nend);
+      if (!e || special_in(shape + at + h, (size_t)(e - (shape + at + h))))
+        break;
+      at = (size_t)(e - shape) + nend;
+      continue;
+    }
+    if (h != 0 || kind != ICHAT_BLOCK_CALL)
       break;
     if (!cspan_starts_at(shape + at, len - at, ICHAT_MODEL))
       break;

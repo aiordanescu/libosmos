@@ -149,18 +149,39 @@ int main(void)
     free(nb.p), json_free(u1);
     printf("  0.31.3: injection guards, ichat_header/loose, distinct shaped parse, branch sort ok\n");
 
-    /* 0.36.0: post-call text/thinking refused (stream parity), ichat_loose keeps completed parallel calls, call_id alias */
+    /* 0.36.0: post-call text/thinking dropped, its calls kept (stream parity), ichat_loose keeps completed parallel calls, call_id alias */
     const char *post_text =
         ICHAT_MODEL "fn" ICHAT_CALL "{\"name\":\"fn\",\"args\":{}}" ICHAT_END ICHAT_MODEL ICHAT_TEXT "after" ICHAT_END
             ICHAT_EOS;
     const char *post_think =
         ICHAT_MODEL "fn" ICHAT_CALL "{\"name\":\"fn\",\"args\":{}}" ICHAT_END ICHAT_MODEL ICHAT_THINKING "t" ICHAT_END
             ICHAT_EOS;
+    const char *post_mid =
+        ICHAT_MODEL ICHAT_TEXT "go" ICHAT_END ICHAT_MODEL "fn" ICHAT_CALL "{\"name\":\"fn\",\"args\":{}}" ICHAT_END
+            ICHAT_MODEL ICHAT_TEXT "between" ICHAT_END ICHAT_MODEL "fn" ICHAT_CALL
+        "{\"name\":\"fn\",\"args\":{}}" ICHAT_END ICHAT_EOS;
+    const struct { const char *s, *content; size_t calls; } posts[] = {{post_text, "", 1}, {post_think, "", 1}, {post_mid, "go", 2}};
     JsonBuf b = {0};
-    assert(!ichat_parse(post_text, strlen(post_text), &b, cerr) && strstr(cerr, "past a tool call"));
-    free(b.p);
+    for (size_t i = 0; i < sizeof posts / sizeof *posts; i++)
+      for (int loose = 0; loose < 2; loose++)
+      {
+        const char *s = posts[i].s;
+        b = (JsonBuf){0};
+        if (loose)
+          ichat_loose(s, s, strlen(s) - strlen(ICHAT_EOS), &b); /* cut before the end of turn */
+        else
+          assert(ichat_parse(s, strlen(s), &b, cerr));
+        Json *pj = json_parse(b.p, b.n, err);
+        assert(pj && !strcmp(json_str(pj, "content"), posts[i].content) && !strcmp(json_str(pj, "reasoning_content"), ""));
+        const Json *pc = json_get(pj, "tool_calls");
+        assert(pc && pc->n == posts[i].calls);
+        json_free(pj), free(b.p);
+      }
+    /* a dropped block is still checked: a control token inside it refuses the reply */
+    const char *post_bad = ICHAT_MODEL "fn" ICHAT_CALL "{\"name\":\"fn\",\"args\":{}}" ICHAT_END ICHAT_MODEL ICHAT_TEXT
+        "x" ICHAT_CALL ICHAT_END ICHAT_EOS;
     b = (JsonBuf){0};
-    assert(!ichat_parse(post_think, strlen(post_think), &b, cerr) && strstr(cerr, "past a tool call"));
+    assert(!ichat_parse(post_bad, strlen(post_bad), &b, cerr) && strstr(cerr, "special token"));
     free(b.p);
 
     const char *trunc_tc =
