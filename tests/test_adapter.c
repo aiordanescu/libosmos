@@ -412,6 +412,25 @@ static void test_extract_and_write_roundtrip(void)
   assert(ap && ap->rank == R && ap->embed_block == 0 && ap->attn_block[2] != ap->attn_block[3]);
   osmos_adapter_destroy(ap);
 
+  /* Header-only check with model geometry & runtime overrides (osmos-api --check) */
+  const OsmosAdapterOverride ok_ov = {.strength = 1.5f, .rank = 2u, .layers = "1:4"};
+  assert(osmos_adapter_check_file_with(p_per, "qwen4exp", DIM, NL, &ok_ov, err));
+  const OsmosAdapterOverride bad_rank = {.rank = R + 1u};
+  assert(!osmos_adapter_check_file_with(p_per, "qwen4exp", DIM, NL, &bad_rank, err));
+  const OsmosAdapterOverride bad_layers = {.layers = "2:7"};
+  assert(!osmos_adapter_check_file_with(p_per, "qwen4exp", DIM, NL, &bad_layers, err));
+  assert(!osmos_adapter_check_file_with(p_per, "qwen4exp", DIM + 1, NL, &ok_ov, err));
+  assert(!osmos_adapter_check_file_with(p_per, "qwen4exp", DIM, NL + 1, &ok_ov, err));
+  /* Shared file with explicit layer_start/layer_end (1..5): --check rejects overrides outside [lo, hi) */
+  const OsmosAdapterOverride out_lo = {.layers = "0:4"};
+  const OsmosAdapterOverride out_hi = {.layers = "2:6"};
+  const OsmosAdapterOverride in_range = {.rank = 1u, .layers = "2:5"};
+  assert(osmos_adapter_check_file_with(p_shared, "deepseek41", DIM, NL, &in_range, err));
+  assert(!osmos_adapter_check_file_with(p_shared, "deepseek41", DIM, NL, &out_lo, err));
+  assert(!osmos_adapter_check_file_with(p_shared, "deepseek41", DIM, NL, &out_hi, err));
+  const OsmosAdapterOverride bad_sh_rank = {.rank = R + 1u};
+  assert(!osmos_adapter_check_file_with(p_shared, "deepseek41", DIM, NL, &bad_sh_rank, err));
+
   /* Refusals: too few prompts or rank > n_harm */
   assert(!osmos_adapter_extract(harm, 1, safe, N, NL, DIM, 1, basis, stats, err));
   assert(!osmos_adapter_extract(harm, 3, safe, N, NL, DIM, 4, basis, stats, err));

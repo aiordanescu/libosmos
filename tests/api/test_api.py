@@ -5479,7 +5479,17 @@ class AdapterCheck(unittest.TestCase):
     """osmos-api --check validates runtime residual-direction adapters and override flags fail-closed."""
 
     @staticmethod
-    def _write_adapter(path, arch="deepseek41", adapter_type="residual-direction", strength=1.0, width=16, rank=2):
+    def _write_model(path, arch="deepseek41", embd=16, layers=40):
+        synth_gguf.write_synth_gguf(
+            path, arch=arch, pre="deepseek-v3",
+            specials=[EOS, "<｜begin▁of▁sentence｜>", "<think>", "</think>"],
+            extra_kvs=[(f"{arch}.embedding_length", synth_gguf.GGUF_UINT32, embd),
+                       (f"{arch}.block_count", synth_gguf.GGUF_UINT32, layers)],
+        )
+
+    @staticmethod
+    def _write_adapter(path, arch="deepseek41", adapter_type="residual-direction", strength=1.0, width=16, rank=2,
+                       layer_start=None, layer_end=None):
         def s(t):
             b = t.encode("utf-8")
             return struct.pack("<Q", len(b)) + b
@@ -5490,6 +5500,10 @@ class AdapterCheck(unittest.TestCase):
             s("adapter.type") + struct.pack("<I", 8) + s(adapter_type),
             s("adapter.strength") + struct.pack("<If", 6, strength),
         ]
+        if layer_start is not None:
+            kv.append(s("adapter.layer_start") + struct.pack("<II", 4, layer_start))
+        if layer_end is not None:
+            kv.append(s("adapter.layer_end") + struct.pack("<II", 4, layer_end))
         dims = [width] if rank == 1 else [width, rank]
         vals = [0.0] * (width * rank)
         for r in range(rank):
@@ -5511,36 +5525,50 @@ class AdapterCheck(unittest.TestCase):
 
     def test_valid_and_overrides(self):
         with tempfile.TemporaryDirectory(prefix="osmos_ad_") as d:
+            mdl = os.path.join(d, "ds4.gguf")
+            self._write_model(mdl, arch="deepseek41", embd=16, layers=40)
             ad = os.path.join(d, "ok.gguf")
-            self._write_adapter(ad, arch="deepseek41", rank=3)
-            r = self._run_check({"pack": "p", "model": MODEL, "max_context": 4096,
+            self._write_adapter(ad, arch="deepseek41", width=16, rank=3)
+            r = self._run_check({"pack": "p", "model": mdl, "max_context": 4096,
                                  "adapter": ad, "adapter_strength": 1.25, "adapter_rank": 2,
                                  "adapter_layers": "2:30"})
             self.assertEqual(r.returncode, 0, r.stderr)
             ad1 = os.path.join(d, "ok1.gguf")
-            self._write_adapter(ad1, arch="deepseek41", rank=1)
-            r2 = self._run_check({"pack": "p", "model": MODEL, "max_context": 4096, "adapter": ad1})
+            self._write_adapter(ad1, arch="deepseek41", width=16, rank=1)
+            r2 = self._run_check({"pack": "p", "model": mdl, "max_context": 4096, "adapter": ad1})
             self.assertEqual(r2.returncode, 0, r2.stderr)
 
     def test_refusals(self):
         with tempfile.TemporaryDirectory(prefix="osmos_ad_bad_") as d:
+            mdl = os.path.join(d, "ds4.gguf")
+            self._write_model(mdl, arch="deepseek41", embd=16, layers=40)
             lora = os.path.join(d, "lora.gguf")
             wrong = os.path.join(d, "wrong.gguf")
+            wrong_w = os.path.join(d, "wrong_w.gguf")
+            r1 = os.path.join(d, "r1.gguf")
+            sub = os.path.join(d, "sub.gguf")
             ok = os.path.join(d, "ok.gguf")
             self._write_adapter(lora, arch="deepseek41", adapter_type="lora")
             self._write_adapter(wrong, arch="muse-glimmer")
-            self._write_adapter(ok, arch="deepseek41")
+            self._write_adapter(wrong_w, arch="deepseek41", width=32)
+            self._write_adapter(r1, arch="deepseek41", width=16, rank=1)
+            self._write_adapter(sub, arch="deepseek41", width=16, rank=2, layer_start=10, layer_end=30)
+            self._write_adapter(ok, arch="deepseek41", width=16, rank=2)
             cases = [
-                {"pack": "p", "model": MODEL, "max_context": 4096, "adapter": os.path.join(d, "missing.gguf")},
-                {"pack": "p", "model": MODEL, "max_context": 4096, "adapter": lora},
-                {"pack": "p", "model": MODEL, "max_context": 4096, "adapter": wrong},
-                {"pack": "p", "model": MODEL, "max_context": 4096, "adapter_strength": 1.2},
-                {"pack": "p", "model": MODEL, "max_context": 4096, "adapter_rank": 2},
-                {"pack": "p", "model": MODEL, "max_context": 4096, "adapter_layers": "1:5"},
-                {"pack": "p", "model": MODEL, "max_context": 4096, "adapter": ok, "adapter_strength": 3.0},
-                {"pack": "p", "model": MODEL, "max_context": 4096, "adapter": ok, "adapter_rank": 9},
-                {"pack": "p", "model": MODEL, "max_context": 4096, "adapter": ok, "adapter_layers": "8:4"},
-                {"pack": "p", "model": MODEL, "max_context": 4096, "adapter": ok, "adapter_layers": "bad"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": os.path.join(d, "missing.gguf")},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": lora},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": wrong},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": wrong_w},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter_strength": 1.2},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter_rank": 2},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter_layers": "1:5"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_strength": 3.0},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_rank": 9},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": r1, "adapter_rank": 2},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_layers": "8:4"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_layers": "10:50"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": sub, "adapter_layers": "5:25"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_layers": "bad"},
             ]
             for cfg_dict in cases:
                 r = self._run_check(cfg_dict)

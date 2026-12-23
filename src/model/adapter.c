@@ -263,7 +263,8 @@ static bool check_header_common(const Gguf *g, const char *arch, int n_embd, int
   return inspect_tensors(g, n_embd, n_layers, *sites, per_layer, rank, t_main, t_emb, err);
 }
 
-bool osmos_adapter_check_file(const char *path, const char *arch, char err[OSMOS_ERR])
+bool osmos_adapter_check_file_with(const char *path, const char *arch, int n_embd, int n_layers,
+                                   const OsmosAdapterOverride *ov, char err[OSMOS_ERR])
 {
   osmos_clear(err);
   if (!path || !path[0])
@@ -276,9 +277,33 @@ bool osmos_adapter_check_file(const char *path, const char *arch, char err[OSMOS
   int lo = 0, hi = 0;
   bool per_layer = false;
   const GgufTensor *tm = NULL, *te = NULL;
-  const bool ok = check_header_common(g, arch, 0, 0, &s, &sites, &lo, &hi, &per_layer, &rank, &tm, &te, err);
+  bool ok = check_header_common(g, arch, n_embd, n_layers, &s, &sites, &lo, &hi, &per_layer, &rank, &tm, &te, err);
+  if (ok && ov)
+  {
+    const int eff_layers =
+        n_layers > 0 ? n_layers : (per_layer ? (int)(tm->n_dims == 3 ? tm->dims[2] : tm->dims[1]) : 0);
+    if (ov->strength != 0.0f &&
+        (!isfinite(ov->strength) || !(ov->strength > 0.0f) || ov->strength > OSMOS_ADAPTER_STRENGTH_MAX))
+      ok = osmos_fail(err, "adapter_strength: %g outside (0, %g]", (double)ov->strength,
+                      (double)OSMOS_ADAPTER_STRENGTH_MAX);
+    else if (ov->rank != 0u && ov->rank > rank)
+      ok = osmos_fail(err, "adapter_rank: %u exceeds adapter file rank %u", ov->rank, rank);
+    else if (ov->layers && ov->layers[0])
+    {
+      int olo = 0, ohi = 0;
+      ok = osmos_adapter_parse_layers(ov->layers, eff_layers > 0 ? eff_layers : INT_MAX, &olo, &ohi, err);
+      if (ok && (sites & ~OSMOS_ADAPTER_EMBED) != 0 && (olo < lo || (hi > 0 && ohi > hi)))
+        ok = osmos_fail(err, "adapter_layers %d:%d: outside file's populated range %d:%d", olo, ohi, lo,
+                        hi > 0 ? hi : eff_layers);
+    }
+  }
   gguf_destroy(g);
   return ok;
+}
+
+bool osmos_adapter_check_file(const char *path, const char *arch, char err[OSMOS_ERR])
+{
+  return osmos_adapter_check_file_with(path, arch, 0, 0, NULL, err);
 }
 
 static uint64_t hash_effective(const OsmosAdapter *ad, float strength, uint32_t rank, int lo, int hi)
