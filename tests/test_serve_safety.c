@@ -760,6 +760,9 @@ static void test_images_rows(void)
   gen_free(&g);
 
   /* P1-5: staged image byte cap + orphan eviction (other rids evicted oldest-first; single rid past cap fails closed) */
+  /* a request's images at the default token cap: as many at Muse's 4096 as 0.36.0 staged at 1024 (19 of 6656 wide) */
+  _Static_assert(SERVE_IMG_BYTES_MAX / (4096ull * 6656 * sizeof(float)) >= (512ull << 20) / (1024ull * 6656 * sizeof(float)),
+                 "Muse's default images staged");
   imgs.bytes_max = 64; /* 2 images of 2*4*4 = 32 bytes each */
   assert(images_give(&imgs, 10, 2ull, "/unused", 4, &im, err) && imgs.n == 1 && imgs.bytes == 32);
   assert(images_give(&imgs, 11, 2ull, "/unused", 4, &im, err) && imgs.n == 2 && imgs.bytes == 64);

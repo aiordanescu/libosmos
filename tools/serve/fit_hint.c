@@ -15,6 +15,7 @@
 #include "fit_hint.h"
 #include "osmos/model/fnv.h"
 #include "osmos/version.h"
+#include "osmos/vision/vision.h"
 #include "serve.h"
 
 #define FIT_HINT_VERSION 2u
@@ -131,7 +132,7 @@ bool serve_vision_id(const char *mmproj, uint32_t tokens, const char *rows, uint
   h = hash_path_depth(h, path, 1, &ok);
   if (!ok)
     return false;
-  *id_out = mmproj ? fnv(&tokens, sizeof tokens, h) : h;
+  *id_out = mmproj ? fnv_u64(OSMOS_VISION_PIXELS_VERSION, fnv(&tokens, sizeof tokens, h)) : h;
   return true;
 }
 
