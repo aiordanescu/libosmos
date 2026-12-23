@@ -13,6 +13,8 @@
 #include "q4x_ref.h"
 
 extern "C" {
+#include "../../src/q4x/q4x_geo.h"
+#include "osmos/q4x/forward.h"
 #include "osmos/run/engine.h"
 #include "osmos/text/tokenizer.h"
 }
@@ -182,48 +184,65 @@ static void window_seeded(Osmos* e, const std::vector<int32_t>& ids) {
               "another conversation left on its page or mixr\n", k[0]);
 }
 
-// 0.36.2: drafting up to Q4X_MAX_BACK tokens at a block boundary and rolling back 1 token must NOT overwrite
-// committed raw keys in s->mixr needed by the subsequent block pool (regression for Q4X_IX_RING wraparound)
-static void draft_rollback_mixr(Osmos* e, const std::vector<int32_t>& ids) {
+// 0.36.2: a draft writes its rows' raw keys past the committed ones in s->mixr: after a rollback behind the draft's
+// start, the block still open is pooled from committed raw keys, none of them a draft's (Q4X_IX_RING). its context past
+// the indexer's top_k: below it every block is picked, whatever its key. drafts from a block's first position, then back
+// kRoll: all but the last of a block's raw keys read from the ring
+static void draft_rollback_mixr(OsmosModel* m, const std::vector<int32_t>& ids, const std::string& path,
+                                const std::string& gguf_path) {
+  constexpr uint32_t kTurns = 32;
   char err[OSMOS_ERR] = "";
-  OsmosSeq* ref = oseq_create(e, err);
-  OsmosSeq* got = oseq_create(e, err);
-  CHECK(ref && got);
-  // Advance both sequences to pos=80, then 16 single steps to pos=96 so back=16 (at block boundary 96 = 3 * 32)
-  int32_t y_ref = prompt(e, ref, ids, true, 0, 80);
-  int32_t y_got = prompt(e, got, ids, true, 0, 80);
-  CHECK(y_ref == y_got);
-  for (int step = 0; step < 16; step++) {
-    int32_t tok = ids[80 + step];
-    OsmosSeq* s2[2] = {ref, got};
-    int32_t t2[2] = {tok, tok}, p2[2];
-    CHECK(osmos_batch(e, s2, t2, 2, err) && osmos_greedy(e, 0, 2, p2, err));
-    CHECK(oseq_seed(ref, 80 + step, 81 + step, err) && oseq_seed(got, 80 + step, 81 + step, err));
-    y_ref = p2[0], y_got = p2[1];
+  Gguf* g = gguf_header(gguf_path.c_str(), err);
+  Q4xGeometry geo = {};
+  CHECK(g && q4x_geometry(g, &geo, err));
+  gguf_destroy(g);
+  const uint32_t ratio = (uint32_t) geo.ix_ratio, top_k = (uint32_t) geo.ix_top_k;
+  const uint32_t kRoll = ratio + 1, kBack = Q4X_MAX_BACK;
+  const uint32_t start = top_k + top_k / 4 / kBack * kBack, ctx = 2 * top_k;  // (a fifth of the blocks not picked)
+  CHECK(kRoll <= kBack && kBack % ratio == 0 && start + kTurns * kBack + 2 * kBack < ctx);
+  OsmosOptions o = {ctx, kStep, 0, nullptr, false, path.c_str(), false, 0, false};
+  o.kv_tokens = 2 * ctx;
+  o.no_draft_depth = true;
+  Osmos* e = osmos_create(m, &o, err);
+  if (!e) std::fprintf(stderr, "  %s\n", err);
+  CHECK(e);
+  OsmosSeq* s[2] = {oseq_create(e, err), oseq_create(e, err)};  // the first never drafts before its rollback
+  CHECK(s[0] && s[1]);
+  const auto tok = [&](uint32_t at) { return ids[(at + at / kPrompt * 7) % kPrompt]; };
+  const auto feed = [&](uint32_t at, uint32_t n) {
+    int32_t y[2];
+    std::vector<int32_t> t(n);
+    for (uint32_t i = 0; i < n; i++) t[i] = tok(at + i);
+    for (int k = 0; k < 2; k++) {
+      std::vector<OsmosSeq*> ss(n, s[k]);
+      CHECK((uint32_t) oseq_position(s[k]) == at && osmos_batch(e, ss.data(), t.data(), n, err));
+      CHECK(osmos_greedy(e, n - 1, 1, &y[k], err) && oseq_seed(s[k], (int32_t) at, (int32_t) (at + n), err));
+    }
+    CHECK(y[0] == y[1]);
+    return y[0];
+  };
+  int32_t y = -1, d[2][OSMOS_MAX_BLOCK];
+  float c[2][OSMOS_MAX_BLOCK];
+  uint32_t at = 0;
+  for (; at < start; at += kStep) y = feed(at, start - at < kStep ? start - at : kStep);
+  at = start;
+  for (uint32_t turn = 0; turn < kTurns; turn++) {
+    CHECK(at % ratio == 0 && oseq_draft(s[1], y, 0.0f, 0.0f, d[1], c[1], err) == (int) kBack);
+    CHECK(oseq_rollback(s[0], kRoll) && oseq_rollback(s[1], kRoll));
+    y = feed(at - kRoll, 1);  // the open block's last row: pooled with the ring's
+    int k[2];
+    for (int i = 0; i < 2; i++) k[i] = oseq_draft(s[i], y, 0.0f, 0.0f, d[i], c[i], err);
+    if (k[0] <= 0 || k[0] != k[1] || std::memcmp(d[0], d[1], (size_t) k[0] * 4) ||
+        std::memcmp(c[0], c[1], (size_t) k[0] * 4))
+      std::printf("  turn %u at %u: a draft's raw keys pooled in the rolled back sequence's block\n", turn, at),
+          std::exit(1);
+    at = at - kRoll + 1;
+    y = feed(at, kBack + ratio), at += kBack + ratio;
   }
-  CHECK(oseq_position(ref) == 96 && oseq_position(got) == 96 && y_ref == y_got);
-  // Draft speculatively on `got` only (fills mixr[96..96+k-1]), then roll BOTH back by 1 to pos=95
-  int32_t dd[OSMOS_MAX_BLOCK];
-  float dc[OSMOS_MAX_BLOCK];
-  const int kd = oseq_draft(got, y_got, 0.0f, 0.0f, dd, dc, err);
-  CHECK(kd > 0);
-  CHECK(oseq_rollback(ref, 1) && oseq_rollback(got, 1));
-  CHECK(oseq_position(ref) == 95 && oseq_position(got) == 95);
-  // Feed a new token at pos=95 -> pools block 2 (rows 64..95) from mixr, then compare MTP drafts bit-for-bit!
-  int32_t alt = ids[99];
-  OsmosSeq* s2[2] = {ref, got};
-  int32_t t2[2] = {alt, alt}, p2[2];
-  CHECK(osmos_batch(e, s2, t2, 2, err) && osmos_greedy(e, 0, 2, p2, err));
-  CHECK(oseq_seed(ref, 95, 96, err) && oseq_seed(got, 95, 96, err));
-  CHECK(p2[0] == p2[1]);
-  int32_t dr[OSMOS_MAX_BLOCK], dg[OSMOS_MAX_BLOCK];
-  float cr[OSMOS_MAX_BLOCK], cg[OSMOS_MAX_BLOCK];
-  const int kr = oseq_draft(ref, p2[0], 0.0f, 0.0f, dr, cr, err);
-  const int kg = oseq_draft(got, p2[1], 0.0f, 0.0f, dg, cg, err);
-  CHECK(kr > 0 && kr == kg && !std::memcmp(dr, dg, (size_t) kr * 4) && !std::memcmp(cr, cg, (size_t) kr * 4));
-  oseq_destroy(ref);
-  oseq_destroy(got);
-  std::printf("  0.36.2 MTP draft (%d) + rollback(1) preserves committed mixr raw keys bit-for-bit (%d drafts)\n", kd, kg);
+  oseq_destroy(s[0]), oseq_destroy(s[1]);
+  osmos_destroy(e);
+  std::printf("  %u drafts of %u, each rolled back %u behind its start: the open block pooled from committed raw keys\n",
+              kTurns, kBack, kRoll);
 }
 
 // greedy decode plain, then drafted the server's way, on an engine with the drafter at path: the same tokens
@@ -302,7 +321,7 @@ static void drafted(OsmosModel* m, const std::vector<int32_t>& ids, const std::s
   CHECK(accepted > 0);
   oseq_destroy(s);
   if (f) firsts(e, ids, f);
-  if (no_depth) restored(e, ids), window_seeded(e, ids), draft_rollback_mixr(e, ids);
+  if (no_depth) restored(e, ids), window_seeded(e, ids);
   drafted_together(e, ids, OSMOS_DRAFT_CONF_MIN, OSMOS_DRAFT_CUM_MIN, false);
   drafted_together(e, ids, 0.0f, 0.0f, true);  // the first's drafts cut at the context's end, the others' whole
   osmos_destroy(e);
@@ -364,6 +383,7 @@ int main() {
     CHECK(m4);
     std::printf("  Qwen4-35B-A3B:\n");
     by_cost_and_floors(m4, ids, "inline");
+    draft_rollback_mixr(m4, ids, "inline", q4);
     const std::string q4_mtp = home_path(kQwen4Mtp);
     if (!access(q4_mtp.c_str(), R_OK)) drafted(m4, ids, q4_mtp, "Qwen4 standalone MTP", false, nullptr);
     const std::string q4_df = home_path(kQwen4Dflash);
