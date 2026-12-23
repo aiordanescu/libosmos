@@ -87,8 +87,8 @@ static uint8_t jpeg_exif_orientation(const uint8_t *b, size_t len)
   size_t pos = 2;
   while (pos + 2 <= len)
   {
-    if (b[pos] != 0xff)
-      break;
+    while (pos < len && b[pos] != 0xff) /* padding between segments: skipped, as Pillow and stb_image do */
+      pos++;
     while (pos < len && b[pos] == 0xff)
       pos++;
     if (pos >= len)
