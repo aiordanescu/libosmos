@@ -16,7 +16,7 @@
 #define REQ_TEMP_MAX 100.0
 #define REQ_MAX_TOKENS_CAP 999999999u
 
-const Json *request_effort(const Json *body)
+const Json *request_effort(const Json *body, const Request *r)
 {
   const Json *eff = json_get(body, "reasoning_effort");
   if (eff && eff->type != JSON_NULL)
@@ -24,7 +24,7 @@ const Json *request_effort(const Json *body)
   const Json *kw = json_get(json_get(body, "chat_template_kwargs"), "reasoning_effort");
   if (kw && kw->type != JSON_NULL)
     return kw;
-  return json_get(json_get(body, "reasoning"), "effort");
+  return r->reasoning_ignored ? NULL : json_get(json_get(body, "reasoning"), "effort");
 }
 
 static bool keys_allowed(const Json *obj, const char *parent, const char *const *allowed, size_t n_allowed, char *err)
@@ -170,7 +170,8 @@ bool request_field_passive(const char *name)
   if (!name)
     return false;
   return !strcmp(name, "user") || !strcmp(name, "metadata") || !strcmp(name, "safety_identifier") ||
-         !strcmp(name, "prompt_cache_key");
+         !strcmp(name, "prompt_cache_key") || !strcmp(name, "service_tier") || !strcmp(name, "modalities") ||
+         !strcmp(name, "reasoning");
 }
 
 static void sanitize_key(const char *key, size_t klen, char out[API_IGNORE_NAME])
@@ -208,6 +209,13 @@ static bool ignored(const ApiIgnore *ig, ApiIgnoreLog *ig_log, const char *key, 
   return true;
 }
 
+/* a field known since 0.36.2, NULL when ignore_fields drops it: an osmos.json written when it was unknown keeps working */
+static const Json *unless_ignored(const Json *body, const char *key, const ApiIgnore *ig, ApiIgnoreLog *ig_log)
+{
+  const Json *v = json_get(body, key);
+  return v && ignored(ig, ig_log, key, strlen(key)) ? NULL : v;
+}
+
 static bool fields_known(const Json *body, const ApiIgnore *ig, ApiIgnoreLog *ig_log, char *err)
 {
   for (size_t i = 0; i < body->n; i++)
@@ -230,8 +238,10 @@ static bool fields_known(const Json *body, const ApiIgnore *ig, ApiIgnoreLog *ig
   if (store && store->type != JSON_NULL && store->type != JSON_FALSE)
     return osmos_fail(err, "store: osmos keeps no completions (false or absent)");
   const Json *model = json_get(body, "model"), *user = json_get(body, "user");
-  const Json *sid = json_get(body, "safety_identifier"), *pck = json_get(body, "prompt_cache_key");
-  const Json *tier = json_get(body, "service_tier"), *mod = json_get(body, "modalities");
+  const Json *sid = unless_ignored(body, "safety_identifier", ig, ig_log);
+  const Json *pck = unless_ignored(body, "prompt_cache_key", ig, ig_log);
+  const Json *tier = unless_ignored(body, "service_tier", ig, ig_log);
+  const Json *mod = unless_ignored(body, "modalities", ig, ig_log);
   const Json *meta = json_get(body, "metadata"), *ptc = json_get(body, "parallel_tool_calls");
   if (model && model->type != JSON_NULL && (model->type != JSON_STRING || json_has_nul(model)))
     return osmos_fail(err, "model: a string");
@@ -293,7 +303,7 @@ static bool effort_is_off(const Dialect *d, const Json *eff)
 }
 
 /* centralized thinking / preserve_thinking validation across all dialects (fail closed) */
-static bool validate_thinking(const Json *body, const Dialect *d, Request *r, char *err)
+static bool validate_thinking(const Json *body, const Dialect *d, const ApiIgnore *ig, Request *r, char *err)
 {
   const Json *th = json_get(body, "thinking"), *kw = json_get(body, "chat_template_kwargs");
   if (th && th->type != JSON_NULL && th->type != JSON_OBJECT)
@@ -318,11 +328,11 @@ static bool validate_thinking(const Json *body, const Dialect *d, Request *r, ch
                                         "preserved_thinking"};
   if (!keys_allowed(kw, "chat_template_kwargs", kKwKeys, 4, err))
     return false;
-  const Json *rs = json_get(body, "reasoning");
+  const Json *rs = r->reasoning_ignored ? NULL : json_get(body, "reasoning");
   if (rs && rs->type != JSON_NULL && rs->type != JSON_OBJECT)
     return osmos_fail(err, "reasoning: an object (e.g. {\"effort\": \"high\"})");
   static const char *const kReasoningKeys[] = {"effort"};
-  if (!keys_allowed(rs, "reasoning", kReasoningKeys, 1, err))
+  if (!(ig && ig->any) && !keys_allowed(rs, "reasoning", kReasoningKeys, 1, err))
     return false;
   const Json *re_top = json_get(body, "reasoning_effort");
   const Json *re_kw = json_get(kw, "reasoning_effort");
@@ -330,7 +340,7 @@ static bool validate_thinking(const Json *body, const Dialect *d, Request *r, ch
   if (((re_top && re_top->type != JSON_NULL) || (re_kw && re_kw->type != JSON_NULL)) && re_obj &&
       re_obj->type != JSON_NULL)
     return osmos_fail(err, "conflict thinking settings: set reasoning_effort or reasoning.effort, not both");
-  const Json *eff = request_effort(body);
+  const Json *eff = request_effort(body, r);
   if (json_has_nul(eff))
     return osmos_fail(err, "reasoning_effort holds a NUL byte");
   const Json *et = json_get(kw, "enable_thinking");
@@ -387,6 +397,8 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
     return osmos_fail(err, "the body: a JSON object");
   if (!fields_known(body, ignore, ig_log, err))
     return false;
+  for (unsigned i = 0; ignore && i < ignore->n; i++) /* by name alone: under "*" its effort is read, as a known field's */
+    r->reasoning_ignored = r->reasoning_ignored || !strcmp(ignore->name[i], "reasoning");
   r->preserve = true, r->preserve_default = preserve_default, r->preserve_set = preserve_set;
   r->tree_budget = tree_budget ? tree_budget : API_TREE_MAX;
   const Json *msgs = json_get(body, "messages");
@@ -449,7 +461,7 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
       choice->type != JSON_NULL &&
       !(no_tools && choice->type == JSON_STRING && json_eq(choice->s, choice->len, "none")))
     return osmos_fail(err, "tool_choice: auto only (a forced or a disabled call is not built)");
-  if (!validate_thinking(body, d, r, err))
+  if (!validate_thinking(body, d, ignore, r, err))
     return false;
   if (!d->has_format)
   {

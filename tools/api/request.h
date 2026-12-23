@@ -57,6 +57,7 @@ typedef struct Request
   const Json *branch_tools; /* the tools the template's choices read (NULL: tools) - the text's, for shape render */
   const Json *branch_response_format; /* un-defused response_format guide for shape render (NULL: response_format) */
   ChatMode mode;
+  bool reasoning_ignored; /* osmos.json's ignore_fields names reasoning: its effort is not read */
   bool effort_given;      /* true when the request itself passed a non-null reasoning_effort */
   int effort;             /* DeepSeek's reasoning budget */
   char level[16];         /* Qwen/Hy4's reasoning effort as asked ("": the template's default) */
@@ -87,11 +88,11 @@ bool request_read(const Json *body, const struct Dialect *d, bool fill_orphans, 
                   char err[OSMOS_ERR]);
 void request_free(Request *r);
 bool request_field_known(const char *name);
-bool request_field_passive(const char *name);
+bool request_field_passive(const char *name); /* known, yet ignore_fields may name it */
 
-/* shared by the readers: the effort asked (reasoning_effort, else chat_template_kwargs'), the tools as OpenAI
+/* shared by the readers: the effort asked (reasoning_effort, else chat_template_kwargs', else reasoning's), the tools as OpenAI
    function tools (each in its {"type": "function", "function"} wrapper; NULL: none), and response_format schema */
-const Json *request_effort(const Json *body);
+const Json *request_effort(const Json *body, const Request *r);
 bool request_tools(const Json *body, size_t budget, Json **out, char err[OSMOS_ERR]);
 bool request_format(const Json *body, JsonBuf *out, char err[OSMOS_ERR]);
 

@@ -2194,9 +2194,9 @@ static void test_0362_openai_compat_and_http(void)
   /* 3. Passive vs enforced field classification for ignore_fields upgrade safety */
   CHECK(request_field_known("prompt_cache_key") && request_field_passive("prompt_cache_key"));
   CHECK(request_field_known("safety_identifier") && request_field_passive("safety_identifier"));
-  CHECK(request_field_known("service_tier") && !request_field_passive("service_tier"));
-  CHECK(request_field_known("modalities") && !request_field_passive("modalities"));
-  CHECK(request_field_known("reasoning") && !request_field_passive("reasoning"));
+  CHECK(request_field_known("service_tier") && request_field_passive("service_tier"));
+  CHECK(request_field_known("modalities") && request_field_passive("modalities"));
+  CHECK(request_field_known("reasoning") && request_field_passive("reasoning"));
 
   /* 4. OpenAI 4-key error JSON envelope (always emits param and code, null when absent) */
   {

@@ -3774,6 +3774,45 @@ class IgnoreFieldsAny(Served, unittest.TestCase):
             r.read()
 
 
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class IgnoreFieldsUpgrade(Served, unittest.TestCase):
+    """0.36.2: service_tier, modalities and reasoning became known fields; an osmos.json that named them in
+    ignore_fields before (as the refusal said to) still starts, and the values it dropped are still dropped unread"""
+    model = QWEN4
+    settings = {"ignore_fields": ["service_tier", "modalities", "reasoning", "safety_identifier"]}
+    ask = [{"role": "user", "content": "2+2?"}]
+
+    def prompt_of(self, **extra):
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "max_tokens": 50, **extra})
+        self.assertEqual(r.status, 200, (extra, r.read()))
+        r.read()
+        return self.last_gen()[1], self.last_gen()[-1]
+
+    def test_named_ones_dropped_unread(self):
+        self.ready()
+        plain = self.prompt_of()
+        for extra in ({"service_tier": "flex"}, {"modalities": ["text", "audio"]}, {"safety_identifier": 7},
+                      {"reasoning": {"enabled": False}}, {"reasoning": {"effort": "none"}}, {"reasoning": "high"}):
+            self.assertEqual(self.prompt_of(**extra), plain, extra)
+        self.assertNotEqual(self.prompt_of(reasoning_effort="none", reasoning={"effort": "high"}), plain)
+
+
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class IgnoreFieldsAnyUpgrade(IgnoreFieldsUpgrade):
+    """the same under ["*"]: values and keys osmos-api does not take dropped, reasoning.effort (which it does) read"""
+    settings = {"ignore_fields": ["*"]}
+
+    def test_named_ones_dropped_unread(self):
+        self.ready()
+        plain, off = self.prompt_of(), self.prompt_of(reasoning_effort="none")
+        self.assertNotEqual(plain, off)
+        for extra in ({"service_tier": "flex"}, {"modalities": ["text", "audio"]}, {"safety_identifier": 7},
+                      {"reasoning": {"enabled": True, "summary": "auto"}}):
+            self.assertEqual(self.prompt_of(**extra), plain, extra)
+        self.assertEqual(self.prompt_of(reasoning={"effort": "none", "summary": "auto"}), off)
+
+
 HY4 = _first_existing([
     os.environ.get("OSMOS_TEST_HY4"),
     os.path.expanduser("~/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf"),
