@@ -373,8 +373,8 @@ typedef struct Q4xSeqBytes
   uint64_t ssm, conv, kv_row, ple;
   uint64_t ix_block, ix_ring; /* QSA's: a pooled key's (a block's), the raw keys' ring (q4x_ix_ring rows) */
 } Q4xSeqBytes;
-/* the raw keys' ring: a partial block's members after a rollback's reach (q4x_ix_pool) */
-#define Q4X_IX_RING(ratio) ((uint32_t)(ratio) - 1u + Q4X_MAX_BACK)
+/* the raw keys' ring: a partial block's members plus rollback reach and MTP speculative draft headroom (q4x_ix_pool) */
+#define Q4X_IX_RING(ratio) ((uint32_t)(ratio) - 1u + 2u * Q4X_MAX_BACK)
 
 Q4xSeqBytes q4x_seq_bytes(const Q4xGeometry *g);
 /* the physical layer of state slot s (its weights' and kind's): s itself below n_layers, else its core layer */

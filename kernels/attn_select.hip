@@ -24,6 +24,7 @@ using sel::chunk_slot, sel::chunk_words, sel::chunked, sel::kChunks, sel::kSelec
 // a float's order as an unsigned's
 __device__ inline uint32_t order(float f) {
   if (isnan(f)) return 0u;
+  if (f == 0.0f) f = 0.0f;
   const uint32_t u = __float_as_uint(f);
   return (u & 0x80000000u) ? ~u : u | 0x80000000u;
 }

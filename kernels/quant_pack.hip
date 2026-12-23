@@ -101,7 +101,7 @@ __global__ void pack_q8_0_kernel(const uint8_t* __restrict__ src, uint32_t rows,
     const float raw = s_x[warp * 32u + lane];
     const float ax = isfinite(raw) ? fabsf(raw) : 0.0f;
     const float amax = warp_max32(ax);
-    const float d = amax / 127.0f;
+    const float d = fminf(amax / 127.0f, 65504.0f);
     const float id = (d != 0.0f && isfinite(1.0f / d)) ? (1.0f / d) : 0.0f;
     const float s = raw * id;
     int q = isfinite(s) ? (int) roundf(s) : 0;

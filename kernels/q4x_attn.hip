@@ -627,7 +627,8 @@ extern "C" bool q4x_kv_put(const float* k, const float* v, uint32_t n_tok, uint3
 extern "C" bool q4x_qk_kv_put_ctrl(const Q4xQkKvCtrl* ctrl, uint32_t heads, uint32_t kv_heads, uint32_t dim,
                                    const Q4xRope* rope, const float* q_norm, const float* k_norm, float eps,
                                    void* stream) {
-  if (!ctrl || !ctrl->n_runs || !ctrl->max_len || (heads && (!ctrl->qfull || !ctrl->q)) || !ctrl->k || !ctrl->kc ||
+  if (!ctrl || !ctrl->n_runs || ctrl->n_runs > launches::kMaxGridY || !ctrl->max_len ||
+      (heads && (!ctrl->qfull || !ctrl->q)) || !ctrl->k || !ctrl->kc ||
       (ctrl->v != nullptr) != (ctrl->vc != nullptr) || !ctrl->pos0 || !ctrl->off || !ctrl->len || !ctrl->pages ||
       !paged::is_pow2(ctrl->page_size) || (heads && (q_norm == nullptr) != (k_norm == nullptr)) || !kv_heads ||
       (uint64_t) heads + 2ull * kv_heads > 0xffffffffull || !std::isfinite(eps) || eps < 0.0f || dim != kHead ||

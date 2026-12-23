@@ -27,6 +27,7 @@ __device__ inline uint32_t select_core(uint32_t n, uint32_t k, const Key& key, c
   __shared__ uint32_t hist[kBins];
   __shared__ uint32_t prefix, mask, need;
   const uint32_t tid = threadIdx.x;
+  if (!k) return 0u;
   if (n <= k) {  // every one
     for (uint32_t c = tid; c < n; c += kSelectThreads) emit(c, c);
     return n;

@@ -208,12 +208,13 @@ template <int N> __device__ inline float q8_0_block(const float* v, uint64_t str
     for (int j = 0; j < N; j++) q[j] = 0u;
     return NAN;
   }
-  const float d = amax / 127.0f;
-  const float inv = d != 0.0f ? 1.0f / d : 0.0f;
+  const float d_raw = amax / 127.0f;
+  const float d = isfinite(amax) ? fminf(d_raw, 65504.0f) : d_raw;
+  const float inv = (d != 0.0f && isfinite(d)) ? 1.0f / d : 0.0f;
   const float id = isfinite(inv) ? inv : 0.0f;
   for (int j = 0; j < N; j++) {
     const float x = v[j * stride];
-    const float qv = isfinite(x) ? x * id : (x > 0.0f ? 127.0f : -127.0f);
+    const float qv = isfinite(x) ? fminf(fmaxf(x * id, -127.0f), 127.0f) : (x > 0.0f ? 127.0f : -127.0f);
     q[j] = (uint8_t) (int8_t) roundf(qv);
   }
   float dk = d;
@@ -230,10 +231,11 @@ __device__ inline void q8_0_wave_store(float v, uint8_t* blk, uint32_t lane) {
     if (lane == 0) *(_Float16*) blk = (_Float16) NAN;
     return;
   }
-  const float d = amax / 127.0f;
-  const float inv = d != 0.0f ? 1.0f / d : 0.0f;
+  const float d_raw = amax / 127.0f;
+  const float d = isfinite(amax) ? fminf(d_raw, 65504.0f) : d_raw;
+  const float inv = (d != 0.0f && isfinite(d)) ? 1.0f / d : 0.0f;
   const float id = isfinite(inv) ? inv : 0.0f;
-  const float q = isfinite(v) ? v * id : (v > 0.0f ? 127.0f : -127.0f);
+  const float q = isfinite(v) ? fminf(fmaxf(v * id, -127.0f), 127.0f) : (v > 0.0f ? 127.0f : -127.0f);
   blk[2 + lane] = (uint8_t) (int8_t) roundf(q);
   float dk = d;
   osmos_keep(dk);

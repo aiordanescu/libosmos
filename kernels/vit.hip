@@ -1247,6 +1247,12 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
   const uint32_t n16 = whole(n, kTile);
   if (qt * kTile >= n16) return;
   bool bad = false;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const uint32_t row = qt * kTile + osmos_acc_row(j);
+    const float ls = l[osmos_slot(j)];
+    bad |= (row < n) && !(ls >= 0.0f && isfinite(ls));
+  }
   if ((hd & 7u) == 0 && ((uintptr_t) x16 & 15u) == 0) {
     // stage each 16x16 output tile through free wave-private LDS (lds.kp.ps[wave]) for coalesced uint4 stores
     _Float16* pw = lds.kp.ps[wave];
@@ -1259,7 +1265,7 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
         const uint32_t row = qt * kTile + r16, d = (uint32_t) dt * kTile + c16;
         const float ls = l[osmos_slot(j)];
         float v = (row < n && d < hd && ls > 0.0f) ? o[dt][j] / ls : 0.0f;
-        bad |= (row < n && d < hd) && (!(ls >= 0.0f && isfinite(ls)) || !(fabsf(v) <= mm::kF16Max));
+        bad |= (d < hd) && !(fabsf(v) <= mm::kF16Max);
         osmos_keep(v);
         pw[r16 * kTile + c16] = (_Float16) v;
       }
@@ -1278,7 +1284,7 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
         if (row >= n16 || d >= hd) continue;
         const float ls = l[osmos_slot(j)];
         float v = (row < n && ls > 0.0f) ? o[dt][j] / ls : 0.0f;
-        bad |= (row < n) && (!(ls >= 0.0f && isfinite(ls)) || !(fabsf(v) <= mm::kF16Max));
+        bad |= !(fabsf(v) <= mm::kF16Max);
         osmos_keep(v);
         x16[mm::x16_at(row, head * hd + d, xts)] = (_Float16) v;
       }

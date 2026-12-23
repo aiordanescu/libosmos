@@ -47,11 +47,14 @@ __global__ __launch_bounds__(kTopThreads) void top_kernel(const float* logits, u
     return;
   }
   float sum = 0;
-  for (uint32_t i = threadIdx.x; i < n; i += kTopThreads) sum += expf(l[i] - bv);
+  for (uint32_t i = threadIdx.x; i < n; i += kTopThreads) {
+    const float li = l[i];
+    sum += li == -INFINITY ? 0.0f : expf(li - bv);
+  }
   sum = block_sum<kTopThreads>(sum, lds);
   if (!threadIdx.x) {
     if (id) id[blockIdx.x] = out_id;
-    p[blockIdx.x] = 1.0f / sum;
+    p[blockIdx.x] = (out_id < 0 && sum == 0.0f) ? 0.0f : 1.0f / sum;
   }
 }
 
@@ -112,12 +115,15 @@ __global__ __launch_bounds__(kTopWave) void top_sum_part_kernel(const float* __r
     const float a1 = l[i + kTopThreads];
     const float a2 = l[i + 2u * kTopThreads];
     const float a3 = l[i + 3u * kTopThreads];
-    sum += expf(a0 - bv);
-    sum += expf(a1 - bv);
-    sum += expf(a2 - bv);
-    sum += expf(a3 - bv);
+    sum += a0 == -INFINITY ? 0.0f : expf(a0 - bv);
+    sum += a1 == -INFINITY ? 0.0f : expf(a1 - bv);
+    sum += a2 == -INFINITY ? 0.0f : expf(a2 - bv);
+    sum += a3 == -INFINITY ? 0.0f : expf(a3 - bv);
   }
-  for (; i < n; i += kTopThreads) sum += expf(l[i] - bv);
+  for (; i < n; i += kTopThreads) {
+    const float li = l[i];
+    sum += li == -INFINITY ? 0.0f : expf(li - bv);
+  }
   sc[r].tsum[g] = sum;
 }
 
@@ -128,7 +134,7 @@ __global__ __launch_bounds__(kTopThreads / 2) void top_sum_merge_kernel(const To
   const float sum = block_sum<kTopThreads / 2>(s, lds);
   if (!t) {
     if (id) id[r] = sc[r].bi;
-    p[r] = 1.0f / sum;
+    p[r] = (sc[r].bi < 0 && sum == 0.0f) ? 0.0f : 1.0f / sum;
   }
 }
 
@@ -150,15 +156,15 @@ __device__ inline float top_sum_stripe(const float* __restrict__ l, uint32_t n, 
       a2 = softcap * tanhf(a2 / softcap);
       a3 = softcap * tanhf(a3 / softcap);
     }
-    sum += expf(a0 - bv);
-    sum += expf(a1 - bv);
-    sum += expf(a2 - bv);
-    sum += expf(a3 - bv);
+    sum += a0 == -INFINITY ? 0.0f : expf(a0 - bv);
+    sum += a1 == -INFINITY ? 0.0f : expf(a1 - bv);
+    sum += a2 == -INFINITY ? 0.0f : expf(a2 - bv);
+    sum += a3 == -INFINITY ? 0.0f : expf(a3 - bv);
   }
   for (; i < n; i += kTopThreads) {
     float a = l[i];
     if constexpr (Softcap) a = softcap * tanhf(a / softcap);
-    sum += expf(a - bv);
+    sum += a == -INFINITY ? 0.0f : expf(a - bv);
   }
   return sum;
 }

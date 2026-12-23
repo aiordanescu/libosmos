@@ -16,11 +16,12 @@
    position's blocks and its raw keys' ring - then a checksum */
 
 #define STATE_MAGIC 0x53583451u /* "Q4XS" */
-#define STATE_VERSION 5u /* 2: the attention cache in Q8_0; 3: QSA's pooled keys and ring; 4: the MTP head's
+#define STATE_VERSION 6u /* 2: the attention cache in Q8_0; 3: QSA's pooled keys and ring; 4: the MTP head's
                             cache, indexer and pending h (a forward with a head: its identity says so); 5: the last
-                            cells' rotary positions (images: osmos/model/mrope.h) */
+                            cells' rotary positions (images: osmos/model/mrope.h); 6: widened Q4X_IX_RING for MTP
+                            draft+rollback safety */
 #define MARK_MAGIC 0x4b4d3451u /* "Q4MK" */
-#define MARK_VERSION 6u        /* 6: trailing 8-byte StatePartsHash checksum verified before GPU write */
+#define MARK_VERSION 7u        /* 6: trailing 8-byte StatePartsHash checksum; 7: widened Q4X_IX_RING */
 
 typedef struct Header
 {

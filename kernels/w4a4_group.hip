@@ -2875,7 +2875,8 @@ bool w4a4_route_softmax_quant(const float* logits, uint32_t n_tok, uint32_t k, u
 bool w4a4_group(const void* const* w, const int32_t* cnt, const int32_t* xrow, const int32_t* xin, uint32_t n_mat,
                 uint32_t max_cnt, uint32_t rows, uint32_t cols, const W4a4Act* act, float* y, uint32_t ys,
                 void* stream) {
-  if (!w || !cnt || !xrow || !n_mat || n_mat > 65535u || !max_cnt || !rows || (rows % kTile) || !cols ||
+  if (!w || !cnt || !xrow || !n_mat || n_mat > launches::kMaxGridY || !max_cnt ||
+      (max_cnt > (uint32_t) kCntMid && (max_cnt + 63u) / 64u > launches::kMaxGridY) || !rows || (rows % kTile) || !cols ||
       (cols % kGroup) || !act || !act->q || !act->sx || !a16(act->q) || !act->cap_rows || cols != act->cols || !y ||
       ys < rows)
     return false;

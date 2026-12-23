@@ -75,7 +75,7 @@ __device__ inline void quant_pack_wave_i4(float v, uint32_t lane, bool f16_scale
   const bool sub_ovf = !isfinite(inv_raw);
   if (sub_ovf) sc = 0.0f;
   const float inv = sub_ovf ? 0.0f : inv_raw;
-  int qi = inv > 0.0f ? (isfinite(v) ? (int) rintf(__fmul_rn(v, inv)) : (v > 0.0f ? 7 : -7)) : 0;
+  int qi = !isfinite(v) ? (v > 0.0f ? 7 : -7) : (inv > 0.0f ? (int) rintf(__fmul_rn(v, inv)) : 0);
   if (qi < -7) qi = -7;
   if (qi > 7) qi = 7;
   const uint32_t n0 = (uint32_t) (qi & 0x0F);

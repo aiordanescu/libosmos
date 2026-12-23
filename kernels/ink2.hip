@@ -391,7 +391,7 @@ __global__ __launch_bounds__(kThreads) void attn_res_kernel(const float* query, 
     float* r = p[threadIdx.x];
     float m = r[0], z = 0;
     for (uint32_t s = 1; s < ns; s++) m = fmaxf(m, r[s]);
-    for (uint32_t s = 0; s < ns; s++) z += (r[s] = expf(r[s] - m));
+    for (uint32_t s = 0; s < ns; s++) z += (r[s] = r[s] == -INFINITY ? 0.0f : expf(r[s] - m));
     for (uint32_t s = 0; s < ns; s++) r[s] = r[s] / z * inv[s];  // (the state's own normalization folded in)
   }
   __syncthreads();
@@ -472,7 +472,7 @@ __global__ __launch_bounds__(kThreads) void attn_res_mix_kernel(uint32_t queries
     float* r = p[threadIdx.x];
     float m = r[0], z = 0;
     for (uint32_t s = 1; s < ns; s++) m = fmaxf(m, r[s]);
-    for (uint32_t s = 0; s < ns; s++) z += (r[s] = expf(r[s] - m));
+    for (uint32_t s = 0; s < ns; s++) z += (r[s] = r[s] == -INFINITY ? 0.0f : expf(r[s] - m));
     for (uint32_t s = 0; s < ns; s++) r[s] = r[s] / z * inv[s];
   }
   __syncthreads();
@@ -571,10 +571,11 @@ __device__ inline void kv5_wave(float v, uint32_t lane, uint32_t b, uint8_t* rec
   int q = 16;
   float d = NAN;
   if (!any_nan) {
-    d = amax / 15.0f;
-    const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+    const float d_raw = amax / 15.0f;
+    d = isfinite(amax) ? fminf(d_raw, 65504.0f) : d_raw;
+    const float inv = (d > 0.0f && isfinite(d)) ? 1.0f / d : 0.0f;
     const float id = isfinite(inv) ? inv : 0.0f;
-    const float qv = isfinite(v) ? v * id : (v > 0.0f ? 15.0f : -15.0f);
+    const float qv = isfinite(v) ? fminf(fmaxf(v * id, -15.0f), 15.0f) : (v > 0.0f ? 15.0f : -15.0f);
     q = (int) roundf(qv) + 16;
   }
   const int q_other = __shfl_xor(q, 1, 32);
@@ -623,10 +624,11 @@ __device__ inline void kv8_wave(float v, uint32_t lane, uint32_t b, uint8_t* rec
     }
     return;
   }
-  const float d = amax / 127.0f;
-  const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+  const float d_raw = amax / 127.0f;
+  const float d = isfinite(amax) ? fminf(d_raw, 65504.0f) : d_raw;
+  const float inv = (d > 0.0f && isfinite(d)) ? 1.0f / d : 0.0f;
   const float id = isfinite(inv) ? inv : 0.0f;
-  const float qv = isfinite(v) ? v * id : (v > 0.0f ? 127.0f : -127.0f);
+  const float qv = isfinite(v) ? fminf(fmaxf(v * id, -127.0f), 127.0f) : (v > 0.0f ? 127.0f : -127.0f);
   rec[b * INK2_KV8_BLOCK + lane] = (uint8_t) (int8_t) roundf(qv);
   if (lane == 0) {
     const _Float16 dh = (_Float16) d;

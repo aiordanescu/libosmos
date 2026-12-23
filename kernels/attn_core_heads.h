@@ -485,7 +485,8 @@ __device__ inline float fa_merge_val(const float* ml, const float* po, const flo
   float sum = 0.0f, acc = 0.0f;
   for (uint32_t c = 0; c <= last; c++) {
     const uint64_t at = ((uint64_t) c * kv_heads + kvh) * rows + R;
-    const float w = expf(ml[at * 2] - mx);
+    const float mc = ml[at * 2];
+    const float w = mc == -INFINITY ? 0.0f : expf(mc - mx);
     sum += ml[at * 2 + 1] * w, acc += po[at * HD + d] * w;
   }
   return acc / sum * sigmoid(gate_tok[gi / gate_span]);
@@ -1143,7 +1144,8 @@ __global__ __launch_bounds__(HD) void span_merge_kernel(const float* ml, const f
   float sum = 0.0f, acc = 0.0f;
   for (uint32_t c = 0; c <= last; c++) {
     const uint64_t at = ((uint64_t) c * kv_heads + kvh) * rows + R;
-    const float w = expf(ml[at * 2] - mx);
+    const float mc = ml[at * 2];
+    const float w = mc == -INFINITY ? 0.0f : expf(mc - mx);
     sum += ml[at * 2 + 1] * w, acc += po[at * HD + d] * w;
   }
   const uint64_t i = ((uint64_t) t * heads + h) * HD + d;
@@ -1180,7 +1182,8 @@ __global__ __launch_bounds__(W * 32) void span_merge_wide_kernel(
     float my_w = 0.0f, my_l = 0.0f;
     if (lane < cnt) {
       const uint64_t at = base + (uint64_t) (c0 + lane) * stride;
-      my_w = expf(ml[at * 2] - mx);
+      const float mc = ml[at * 2];
+      my_w = mc == -INFINITY ? 0.0f : expf(mc - mx);
       my_l = ml[at * 2 + 1];
     }
     uint32_t k = 0;
@@ -1317,7 +1320,7 @@ __global__ __launch_bounds__(32) void fa_list_kernel(const float* q, const uint8
 #endif
   const uint32_t t = blockIdx.x, kvh = blockIdx.y, G = heads / kv_heads, lane = threadIdx.x % 32;
   const int32_t cnt_i = counts[t];
-  const uint32_t len = cnt_i > 0 ? (uint32_t) cnt_i : 0u;
+  const uint32_t len = cnt_i > 0 ? ((uint32_t) cnt_i < stride ? (uint32_t) cnt_i : stride) : 0u;
   const uint32_t* list = lists + (uint64_t) t * stride;
   const uint64_t row = (uint64_t) kv_heads * HD / Q4X_KV_BLOCK * Q4X_KV_BLOCK_BYTES;
   for (uint32_t i = lane; i < kTile * HD; i += 32) {  // the KV head's query rows, f16 (past G zero)
@@ -2254,8 +2257,8 @@ __global__ __launch_bounds__(32) void fa128_win_single_kernel(
     const uint32_t row_id = 2u * (uint32_t) r + hf;
     if (row_id >= G) continue;
     const float mx = two_chunks ? fmaxf(m0[r], m[r]) : m[r];
-    const float w0 = two_chunks ? expf(m0[r] - mx) : 0.0f;
-    const float w1 = expf(m[r] - mx);
+    const float w0 = (two_chunks && m0[r] != -INFINITY) ? expf(m0[r] - mx) : 0.0f;
+    const float w1 = m[r] == -INFINITY ? 0.0f : expf(m[r] - mx);
     float sum = 0.0f;
     if (two_chunks) sum += l0[r] * w0;
     sum += l[r] * w1;
