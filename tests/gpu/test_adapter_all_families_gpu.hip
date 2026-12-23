@@ -19,7 +19,9 @@
 #include <string>
 #include <vector>
 
+#ifdef OSMOS_ALLOC_COUNT_WRAP
 #include "alloc_count.h"
+#endif
 
 extern "C" {
 #include "osmos/model/adapter.h"
@@ -235,9 +237,11 @@ int main(int argc, char** argv) {
     osmos_close(ma);
     ::unlink(ad_path.c_str());
 
+#ifdef OSMOS_ALLOC_COUNT_WRAP
     const uint64_t leaked = alloc_count::held();
     if (leaked != 0) alloc_count::say(0);
     CHECK(leaked == 0);
+#endif
 
     CHECK(whole.logits == split.logits);
     CHECK(whole.logits != stock.logits && whole.identity != stock.identity);

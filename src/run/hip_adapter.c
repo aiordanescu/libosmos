@@ -95,12 +95,26 @@ bool osmos_adapter_gpu_apply(const OsmosAdapterGpu *g, OsmosAdapterSite site, in
   if (!g || !g->dev_rows || !n)
     return true;
   int32_t blk = -1;
-  if (site == OSMOS_SITE_EMBED)
+  switch (site)
+  {
+  case OSMOS_SITE_EMBED:
     blk = g->embed_block;
-  else if (layer >= g->layer_start && layer < g->layer_end && layer >= 0 && (uint32_t)layer < g->n_layers)
-    blk = site == OSMOS_SITE_ATTN ? g->attn_block[layer]
-          : site == OSMOS_SITE_FFN ? g->ffn_block[layer]
-                                   : g->engram_block[layer];
+    break;
+  case OSMOS_SITE_ATTN:
+    if (layer >= g->layer_start && layer < g->layer_end && layer >= 0 && (uint32_t)layer < g->n_layers)
+      blk = g->attn_block[layer];
+    break;
+  case OSMOS_SITE_FFN:
+    if (layer >= g->layer_start && layer < g->layer_end && layer >= 0 && (uint32_t)layer < g->n_layers)
+      blk = g->ffn_block[layer];
+    break;
+  case OSMOS_SITE_ENGRAM:
+    if (layer >= g->layer_start && layer < g->layer_end && layer >= 0 && (uint32_t)layer < g->n_layers)
+      blk = g->engram_block[layer];
+    break;
+  default:
+    return false;
+  }
   if (blk < 0)
     return true;
   const float *u = g->dev_rows + (uint64_t)blk * (uint64_t)g->rank * (uint64_t)g->n_embd;

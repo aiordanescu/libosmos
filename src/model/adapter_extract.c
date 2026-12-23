@@ -1,5 +1,7 @@
 /* Difference-in-Means + Gram-Jacobi PCA refusal-direction extraction and GGUF v3 adapter writer */
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -178,6 +180,7 @@ static bool extract_layer(const float *harm, uint32_t n_harm, const float *safe,
       for (int d = 0; d < D; d++)
         xi[d] -= proj * basis[d];
     }
+    double max_diag = 0.0;
     for (uint32_t a = 0; a < n_harm; a++)
     {
       const double *xa = X + (size_t)a * (size_t)D;
@@ -185,9 +188,27 @@ static bool extract_layer(const float *harm, uint32_t n_harm, const float *safe,
       {
         const double g = dot_f64(xa, X + (size_t)b * (size_t)D, D);
         G[(size_t)a * n_harm + b] = G[(size_t)b * n_harm + a] = g;
+        if (a == b && g > max_diag)
+          max_diag = g;
       }
     }
-    jacobi_sym(G, V, evals, n_harm);
+    if (!isfinite(max_diag))
+      return osmos_fail(err, "extract: layer %d has non-finite activations", l);
+    if (max_diag > 0.0)
+    {
+      const double inv_scale = 1.0 / max_diag;
+      for (size_t i = 0; i < (size_t)n_harm * n_harm; i++)
+        G[i] *= inv_scale;
+      jacobi_sym(G, V, evals, n_harm);
+      for (uint32_t i = 0; i < n_harm; i++)
+        evals[i] *= max_diag;
+    }
+    else
+    {
+      memset(V, 0, (size_t)n_harm * n_harm * sizeof(double));
+      for (uint32_t i = 0; i < n_harm; i++)
+        evals[i] = 0.0, V[(size_t)i * n_harm + i] = 1.0;
+    }
 
     uint32_t *order = malloc(n_harm * sizeof *order);
     if (!order)
@@ -204,11 +225,13 @@ static bool extract_layer(const float *harm, uint32_t n_harm, const float *safe,
       order[i] = order[best], order[best] = tmp;
     }
 
+    const double eval_min = fmax(1e-24, 1e-12 * max_diag);
+    const double nrm_min = fmax(1e-12, 1e-10 * sqrt(max_diag));
     uint32_t got = 1;
     for (uint32_t idx = 0; idx < n_harm && got < rank; idx++)
     {
       const uint32_t ev_i = order[idx];
-      if (!(evals[ev_i] > 1e-12))
+      if (!(evals[ev_i] > eval_min))
         break;
       double *uk = basis + (size_t)got * (size_t)D;
       memset(uk, 0, (size_t)D * sizeof(double));
@@ -230,11 +253,21 @@ static bool extract_layer(const float *harm, uint32_t n_harm, const float *safe,
             uk[d] -= c * uj[d];
         }
       const double nrm = sqrt(dot_f64(uk, uk, D));
-      if (!(nrm > 1e-10))
+      if (!(nrm > nrm_min))
         continue;
       const double inv = 1.0 / nrm;
+      int max_d = 0;
+      double max_abs = 0.0;
       for (int d = 0; d < D; d++)
+      {
         uk[d] *= inv;
+        const double a = fabs(uk[d]);
+        if (a > max_abs)
+          max_abs = a, max_d = d;
+      }
+      if (uk[max_d] < 0.0)
+        for (int d = 0; d < D; d++)
+          uk[d] = -uk[d];
       ls.sv[got] = sqrt(evals[ev_i] / (double)n_harm);
       got++;
     }
@@ -244,6 +277,8 @@ static bool extract_layer(const float *harm, uint32_t n_harm, const float *safe,
     for (uint32_t k = got; k < rank; k++)
     {
       double *uk = basis + (size_t)k * (size_t)D;
+      int best_e = -1;
+      double best_nrm = 0.0;
       for (int e = 0; e < D; e++)
       {
         memset(uk, 0, (size_t)D * sizeof(double));
@@ -257,13 +292,29 @@ static bool extract_layer(const float *harm, uint32_t n_harm, const float *safe,
               uk[d] -= c * uj[d];
           }
         const double nrm = sqrt(dot_f64(uk, uk, D));
+        if (nrm > best_nrm)
+          best_nrm = nrm, best_e = e;
         if (nrm > 0.5)
-        {
-          for (int d = 0; d < D; d++)
-            uk[d] /= nrm;
           break;
-        }
       }
+      if (best_e < 0 || !(best_nrm > 0.0))
+        return osmos_fail(err, "extract: layer %d cannot complete orthonormal complement", l);
+      if (best_nrm <= 0.5)
+      {
+        memset(uk, 0, (size_t)D * sizeof(double));
+        uk[best_e] = 1.0;
+        for (int pass = 0; pass < 2; pass++)
+          for (uint32_t j = 0; j < k; j++)
+          {
+            const double *uj = basis + (size_t)j * (size_t)D;
+            const double c = dot_f64(uk, uj, D);
+            for (int d = 0; d < D; d++)
+              uk[d] -= c * uj[d];
+          }
+        best_nrm = sqrt(dot_f64(uk, uk, D));
+      }
+      for (int d = 0; d < D; d++)
+        uk[d] /= best_nrm;
     }
   }
 
@@ -288,10 +339,16 @@ bool osmos_adapter_extract(const float *harm, uint32_t n_harm, const float *safe
     return osmos_fail(err, "extract: invalid buffers or dimensions");
   if (!rank || rank > OSMOS_ADAPTER_MAX_RANK)
     return osmos_fail(err, "extract: rank %u outside 1..%u", rank, OSMOS_ADAPTER_MAX_RANK);
+  if (rank > (uint32_t)n_embd)
+    return osmos_fail(err, "extract: rank %u exceeds embedding width %d", rank, n_embd);
   if (n_harm < 2 || n_safe < 2)
     return osmos_fail(err, "extract: need at least 2 harmful and 2 harmless prompts");
   if (rank > n_harm)
     return osmos_fail(err, "extract: rank %u exceeds harmful prompt count %u", rank, n_harm);
+  if ((size_t)n_embd > SIZE_MAX / (size_t)rank / sizeof(double) ||
+      (rank > 1 && ((size_t)n_harm > SIZE_MAX / (size_t)n_embd / sizeof(double) ||
+                    (size_t)n_harm > SIZE_MAX / (size_t)n_harm / sizeof(double))))
+    return osmos_fail(err, "extract: allocation size overflow");
 
   double *mu_h = malloc((size_t)n_embd * sizeof(double));
   double *mu_s = malloc((size_t)n_embd * sizeof(double));
@@ -346,11 +403,17 @@ static void wb_put(WBuf *b, const void *src, size_t len)
 {
   if (b->oom || !len)
     return;
-  if (b->n + len > b->cap)
+  if (len > SIZE_MAX - b->n)
   {
-    size_t nc = b->cap ? b->cap * 2 : 4096;
-    while (nc < b->n + len)
-      nc *= 2;
+    b->oom = true;
+    return;
+  }
+  const size_t need = b->n + len;
+  if (need > b->cap)
+  {
+    size_t nc = b->cap ? b->cap : 4096;
+    while (nc < need)
+      nc = nc > SIZE_MAX / 2 ? need : nc * 2;
     uint8_t *np = realloc(b->p, nc);
     if (!np)
     {
@@ -416,15 +479,25 @@ bool osmos_adapter_write(const char *path, const OsmosAdapterWriteSpec *s, char 
     return osmos_fail(err, "adapter_write: missing path or architecture");
   if (!isfinite(s->strength) || s->strength <= 0.0f || s->strength > OSMOS_ADAPTER_STRENGTH_MAX)
     return osmos_fail(err, "adapter_write: strength %.6g outside (0, %.1f]", s->strength, OSMOS_ADAPTER_STRENGTH_MAX);
-  if (s->n_embd < 1 || s->n_layers < 1 || !s->rank || s->rank > OSMOS_ADAPTER_MAX_RANK)
+  if (s->n_embd < 1 || s->n_layers < 1 || !s->rank || s->rank > OSMOS_ADAPTER_MAX_RANK || s->rank > (uint32_t)s->n_embd)
     return osmos_fail(err, "adapter_write: invalid dimensions or rank");
+  const uint32_t valid_sites =
+      OSMOS_ADAPTER_EMBED | OSMOS_ADAPTER_ATTN | OSMOS_ADAPTER_FFN | OSMOS_ADAPTER_FFN_SHEXP | OSMOS_ADAPTER_ENGRAM;
   const uint32_t sites = s->sites ? s->sites : OSMOS_ADAPTER_SITES_DEFAULT;
+  if (sites & ~valid_sites)
+    return osmos_fail(err, "adapter_write: unknown site bits 0x%x", sites & ~valid_sites);
   if ((sites & OSMOS_ADAPTER_FFN) && (sites & OSMOS_ADAPTER_FFN_SHEXP))
     return osmos_fail(err, "adapter_write: cannot combine ffn and ffn_shexp");
-  const int lo = s->layer_end ? s->layer_start : 0;
+  const int lo = s->layer_start;
   const int hi = s->layer_end ? s->layer_end : s->n_layers;
   if (lo < 0 || lo >= hi || hi > s->n_layers)
     return osmos_fail(err, "adapter_write: invalid layer range %d:%d (n_layers=%d)", lo, hi, s->n_layers);
+  const uint64_t layer_mul = (uint64_t)(s->per_layer ? s->n_layers : 1);
+  if ((uint64_t)s->n_embd > UINT64_MAX / (uint64_t)s->rank ||
+      (uint64_t)s->n_embd * (uint64_t)s->rank > UINT64_MAX / layer_mul ||
+      (uint64_t)s->n_embd * (uint64_t)s->rank * layer_mul > (uint64_t)SIZE_MAX / sizeof(float) ||
+      (uint64_t)s->n_embd * (uint64_t)s->rank * layer_mul > (UINT64_MAX - EXTRACT_ALIGN) / sizeof(float))
+    return osmos_fail(err, "adapter_write: tensor size overflow");
   if (!s->per_layer && !s->direction)
     return osmos_fail(err, "adapter_write: missing direction data");
   if (s->per_layer && (!s->directions || ((sites & OSMOS_ADAPTER_EMBED) && !s->embed_dir)))

@@ -1792,9 +1792,10 @@ __global__ __launch_bounds__(kThreads) void project_kernel(float* __restrict__ y
 
 extern "C" bool ops_project(float* y, const float* u, float strength, uint32_t n, uint32_t cols, uint32_t stride,
                             uint32_t rank, void* stream) {
-  if (!y || !u || !std::isfinite(strength) || !cols || stride < cols || !rank || rank > OPS_PROJECT_MAX_RANK)
+  if (!y || !u || !std::isfinite(strength) || !cols || cols > 0x7fffffffu || stride < cols || !rank ||
+      rank > OPS_PROJECT_MAX_RANK)
     return false;
-  if (!n) return true;
+  if (!n || strength == 0.0f) return true;
   if (n > 0x7fffffffu) return false;
   switch (rank) {
     case 1: project_kernel<1><<<n, kThreads, 0, st(stream)>>>(y, u, strength, cols, stride); break;

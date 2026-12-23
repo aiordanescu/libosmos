@@ -63,14 +63,41 @@ class AdapterError(Exception):
 
 
 class _Gguf:
-    """GGUF v3 header reader (strings, uint32s, and tensor directory)."""
+    """GGUF v3 header reader (strings, uint32s, and tensor directory; optionally merges sibling shards)."""
 
-    def __init__(self, path):
+    _SHARD_RE = re.compile(r"^(.*-)(\d{5})-of-(\d{5})(\.gguf)$")
+
+    def __init__(self, path, multi_shard=False):
         self.path, self.texts, self.ints = path, {}, {}
+        self.tensors = {}  # name -> (dims, ty, off)
+        self._loc = {}     # name -> (shard_path, shard_start, off)
         try:
-            _, self.start, self.tensors = scan_header(path, max_head=_HEAD, need_tensors=True, on_kv=self._kv)
+            _, start, tensors = scan_header(path, max_head=_HEAD, need_tensors=True, on_kv=self._kv)
         except GgufScanError as e:
             raise AdapterError(str(e)) from None
+        self.start = start
+        for name, entry in tensors.items():
+            self.tensors[name] = entry
+            self._loc[name] = (path, start, entry[2])
+        if multi_shard:
+            m = self._SHARD_RE.match(path)
+            if m:
+                prefix, cur_idx, total_s, suffix = m.groups()
+                total = int(total_s)
+                for idx in range(1, total + 1):
+                    if idx == int(cur_idx):
+                        continue
+                    sp = f"{prefix}{idx:05d}-of-{total:05d}{suffix}"
+                    if not os.path.isfile(sp):
+                        continue
+                    try:
+                        _, s_start, s_tensors = scan_header(sp, max_head=_HEAD, need_tensors=True)
+                    except GgufScanError as e:
+                        raise AdapterError(str(e)) from None
+                    for name, entry in s_tensors.items():
+                        if name not in self.tensors:
+                            self.tensors[name] = entry
+                            self._loc[name] = (sp, s_start, entry[2])
 
     def _kv(self, k, ty, off, b):
         if ty == STRING and off + 8 <= len(b):
@@ -81,16 +108,19 @@ class _Gguf:
             self.ints[k] = struct.unpack_from("<I", b, off)[0]
 
     def raw_slice(self, name, byte_off, byte_len):
-        if name not in self.tensors:
+        if name not in self._loc:
             raise AdapterError(f"{self.path}: missing tensor {name}")
-        with open(self.path, "rb") as f:
-            f.seek(self.start + self.tensors[name][2] + byte_off)
+        sp, s_start, t_off = self._loc[name]
+        with open(sp, "rb") as f:
+            f.seek(s_start + t_off + byte_off)
             b = f.read(byte_len)
         if len(b) != byte_len:
-            raise AdapterError(f"{self.path}: {name} truncated past EOF")
+            raise AdapterError(f"{sp}: {name} truncated past EOF")
         return b
 
     def floats(self, name, count=None, byte_off=0):
+        if name not in self.tensors:
+            raise AdapterError(f"{self.path}: missing tensor {name}")
         dims, ty, _ = self.tensors[name]
         if ty != F32:
             raise AdapterError(f"{self.path}: {name} has type {ty}, expected F32")
@@ -290,7 +320,7 @@ def extract(lora_path, model_path=None):
     if not arch or lora.texts.get("general.type") != "adapter" or lora.texts.get("adapter.type") != "lora":
         raise AdapterError(f"{lora_path}: not a GGUF LoRA adapter")
 
-    model = _Gguf(model_path) if model_path else None
+    model = _Gguf(model_path, multi_shard=True) if model_path else None
     if model and model.texts.get("general.architecture") != arch:
         raise AdapterError(f"{model_path}: architecture {model.texts.get('general.architecture')!r} != LoRA {arch!r}")
 
@@ -325,9 +355,12 @@ def extract(lora_path, model_path=None):
         adims, aty, _ = lora.tensors[ta]
         if aty != F32 or len(adims) not in (2, 3):
             raise AdapterError(f"{lora.path}: {ta} has unsupported shape {list(adims)} or type {aty}")
-        arank = adims[0] if site == "embed" else adims[1]
-        if arank != rank:
-            raise AdapterError(f"{lora.path}: {ta} rank {arank} != lora_b rank {rank}")
+        if site == "embed":
+            # llama.cpp writes token_embd.weight.lora_a as [rank, vocab]; adapter_mg / older tools write [vocab, rank].
+            if len(adims) != 2 or (adims[0] != rank and adims[1] != rank):
+                raise AdapterError(f"{lora.path}: {ta} shape {list(adims)} does not match lora_b rank {rank}")
+        elif adims[1] != rank:
+            raise AdapterError(f"{lora.path}: {ta} rank {adims[1]} != lora_b rank {rank}")
         sample_n = min(1024, math.prod(adims))
         lora.floats(ta, count=sample_n)
     if model and "token_embd.weight" in model.tensors:
@@ -338,7 +371,20 @@ def extract(lora_path, model_path=None):
     max_lora_layer = max((ly for _, ly in pairs.values() if ly >= 0), default=-1)
     if model:
         n_layers = model.ints.get(f"{arch}.block_count", 0)
-        if not n_layers:
+        if n_layers:
+            if arch in ("qwen4exp", "hy_v4_flash"):
+                nextn = model.ints.get(f"{arch}.nextn_predict_layers", 0)
+                if 0 < nextn < n_layers:
+                    n_layers -= nextn
+            elif arch == "inkling2":
+                passes = model.ints.get("inkling2.num_loops", 0)
+                ls = model.ints.get("inkling2.loop.core_start", 0)
+                le = model.ints.get("inkling2.loop.core_end", 0)
+                if passes >= 2 and le > ls:
+                    more = (passes - 1) * (le - ls)
+                    if 0 < more < n_layers:
+                        n_layers -= more
+        else:
             n_layers = 1 + max((int(m[1]) for m in (_BLK_RE.match(n) for n in model.tensors) if m), default=-1)
     else:
         n_layers = lora.ints.get(f"{arch}.block_count", max_lora_layer + 1)
@@ -346,12 +392,14 @@ def extract(lora_path, model_path=None):
         raise AdapterError(f"{lora_path}: layer {max_lora_layer} past model layer count {n_layers}")
 
     # Extract residual-space orthonormal basis for every site (unfolding post-norms where applicable).
+    # Process token_embd.weight first so post-norm sites verify directly against embed_basis without division.
     post_attn_name, post_ffn_name = POST_NORMS.get(arch, (None, None))
     embed_basis = None
     per_layer_sites = {}  # layer -> list of (base, site, basis)
     seen_sites = set()
 
-    for base, (site, layer) in pairs.items():
+    ordered_pairs = sorted(pairs.items(), key=lambda kv: (0 if kv[1][0] == "embed" else 1, kv[0]))
+    for base, (site, layer) in ordered_pairs:
         basis = _extract_site_basis(lora, base + ".lora_b", site, width, rank)
         seen_sites.add(site)
         if site == "embed":
@@ -391,6 +439,9 @@ def extract(lora_path, model_path=None):
         lo, hi = non_engram_layers[0], non_engram_layers[-1] + 1
         if len(non_engram_layers) != hi - lo:
             raise AdapterError(f"{lora_path}: non-contiguous active layers ({non_engram_layers[0]}..{hi - 1})")
+        outside = [ly for ly in sorted(layer_bases) if ly < lo or ly >= hi]
+        if outside:
+            raise AdapterError(f"{lora_path}: engram layer {outside[0]} falls outside active range {lo}:{hi}")
     elif layer_bases:
         lo, hi = min(layer_bases), max(layer_bases) + 1
     else:

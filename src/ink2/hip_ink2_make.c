@@ -107,6 +107,10 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
     return ink2_forward_destroy(f), NULL;
   if (f->df && !ink2_df_make(f, err))
     return ink2_forward_destroy(f), NULL;
+  if (o->adapter && (o->adapter->n_embd != g->n_embd || o->adapter->n_layers != g->n_layers))
+    return osmos_fail(err, "adapter dimensions (%d x %d) mismatch model (%d x %d)", o->adapter->n_embd,
+                      o->adapter->n_layers, g->n_embd, g->n_layers),
+           ink2_forward_destroy(f), NULL;
   if (!osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, f->ledger, &f->ad, err))
     return ink2_forward_destroy(f), NULL;
 

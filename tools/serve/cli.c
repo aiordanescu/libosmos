@@ -351,7 +351,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
   if ((ad_str_s || ad_rank_s || a->adapter_layers) && !a->adapter)
     return osmos_fail(err, "--adapter-strength, --adapter-rank and --adapter-layers require --adapter");
   double ad_str = 0.0;
-  if (ad_str_s && (!serve_parse_num(ad_str_s, 0.0, 0.0, OSMOS_ADAPTER_STRENGTH_MAX, &ad_str) || !((float)ad_str > 0.0f)))
+  if (ad_str_s && (!serve_parse_num(ad_str_s, 0.0, 0.0, OSMOS_ADAPTER_STRENGTH_MAX, &ad_str) || !(ad_str >= (double)FLT_MIN)))
     return osmos_fail(err, "--adapter-strength '%s': number strictly in (0, %g]", ad_str_s,
                       (double)OSMOS_ADAPTER_STRENGTH_MAX);
   a->adapter_strength = (float)ad_str;

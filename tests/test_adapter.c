@@ -456,9 +456,75 @@ static void test_extract_and_write_roundtrip(void)
   const OsmosAdapterOverride bad_sh_rank = {.rank = R + 1u};
   assert(!osmos_adapter_check_file_with(p_shared, "deepseek41", DIM, NL, &bad_sh_rank, err));
 
-  /* Refusals: too few prompts or rank > n_harm */
+  /* Refusals: too few prompts, rank > n_harm, rank > n_embd, unknown site bits */
   assert(!osmos_adapter_extract(harm, 1, safe, N, NL, DIM, 1, basis, stats, err));
   assert(!osmos_adapter_extract(harm, 3, safe, N, NL, DIM, 4, basis, stats, err));
+  assert(!osmos_adapter_extract(harm, N, safe, N, 1, 2, 3, basis, stats, err));
+  {
+    OsmosAdapterWriteSpec bad_bits = ws;
+    bad_bits.sites = 1u << 20;
+    assert(!osmos_adapter_write(p_site, &bad_bits, err));
+    /* layer_start without explicit layer_end must preserve layer_start (lo:n_layers), not reset to 0 */
+    OsmosAdapterWriteSpec start_only = ws;
+    start_only.layer_start = 2;
+    start_only.layer_end = 0;
+    assert(osmos_adapter_write(p_site, &start_only, err));
+    OsmosAdapter *as = osmos_adapter_open(p_site, "deepseek41", DIM, NL, NULL, err);
+    assert(as && as->layer_start == 2 && as->layer_end == NL);
+    osmos_adapter_destroy(as);
+  }
+
+  /* Complement padding at k/D >= 3/4 (D=4, rank=4, got=1) + scale invariance (1e4 & 1e-5) + canonical sign */
+  {
+    float h4[4 * 4], s4[4 * 4], b4[4 * 4];
+    OsmosExtractLayer st4[1];
+    for (int i = 0; i < 4; i++)
+    {
+      for (int d = 0; d < 4; d++)
+      {
+        h4[i * 4 + d] = (d == 0) ? 1.0f : 0.0f;
+        s4[i * 4 + d] = 0.0f;
+      }
+    }
+    assert(osmos_adapter_extract(h4, 4, s4, 4, 1, 4, 4, b4, st4, err));
+    assert(st4[0].valid_rank == 1);
+    OsmosAdapterWriteSpec w4 = {.arch = "deepseek41",
+                                .name = "d4-pad",
+                                .strength = 1.0f,
+                                .sites = OSMOS_ADAPTER_ATTN,
+                                .n_embd = 4,
+                                .n_layers = 1,
+                                .rank = 4,
+                                .direction = b4};
+    assert(osmos_adapter_write(p_site, &w4, err));
+    OsmosAdapter *a4 = osmos_adapter_open(p_site, "deepseek41", 4, 1, NULL, err);
+    assert(a4 && a4->rank == 4);
+    osmos_adapter_destroy(a4);
+
+    /* Large (1e4) & tiny (1e-5) residual scales must extract full rank-2 basis with canonical positive max-abs sign */
+    const float scales[2] = {1e4f, 1e-5f};
+    for (int si = 0; si < 2; si++)
+    {
+      const float sc = scales[si];
+      float hs[4 * 8], ss[4 * 8], bs[2 * 8];
+      OsmosExtractLayer sts[1];
+      memset(ss, 0, sizeof ss);
+      for (int i = 0; i < 4; i++)
+      {
+        memset(hs + i * 8, 0, 8 * sizeof(float));
+        hs[i * 8 + 0] = 2.0f * sc;
+        hs[i * 8 + 1] = ((i & 1) ? 1.5f : -1.5f) * sc;
+      }
+      assert(osmos_adapter_extract(hs, 4, ss, 4, 1, 8, 2, bs, sts, err));
+      assert(sts[0].valid_rank == 2);
+      int max_d = 0;
+      float max_a = 0.0f;
+      for (int d = 0; d < 8; d++)
+        if (fabsf(bs[8 + d]) > max_a)
+          max_a = fabsf(bs[8 + d]), max_d = d;
+      assert(bs[8 + max_d] > 0.0f);
+    }
+  }
 
   free(basis), free(harm), free(safe);
 }

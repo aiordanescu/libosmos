@@ -516,6 +516,9 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   f->dq_calib = NULL;
   ok = ok && lfm3_bufs_make(f, o->dflash ? &df_gw : NULL, df_scratch, o->npu != NULL, err);
   ok = ok && lfm3_df_make(f, o->dflash, &df_gw, err);
+  ok = ok && (!o->adapter || (o->adapter->n_embd == g->n_embd && o->adapter->n_layers == g->n_layers) ||
+              osmos_fail(err, "adapter dimensions (%d x %d) mismatch model (%d x %d)", o->adapter->n_embd,
+                         o->adapter->n_layers, g->n_embd, g->n_layers));
   ok = ok && osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, f->ledger, &f->ad, err);
   ok = ok && (!o->npu || npu_make(f, o, err));
   ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "GPU sync failed during forward create"));

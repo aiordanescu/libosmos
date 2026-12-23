@@ -10175,4 +10175,4 @@ Generalized PR #161's Muse-Glimmer runtime adapter into one shared engine-wide m
 - **Verification:** `test_adapter_all_families_gpu` passed on all 7 locally present families (`lfm3`, `mg`, `mc5`,
   `ink2`, `q4x`, `m5`, `ds4`) with 0-ULP split-read invariance, rank/strength/layer overrides, `osmos_tap` nulling, and
   byte-exact `0` leaked GPU bytes (`alloc_count::held() == 0`). `make tests`, isolated ASan/LSan/UBSan, isolated TSan,
-  `test_install.py` (`119/119`), `test_api.py` (`262/262`), and `make gpu-build` all pass cleanly.
+  `test_install.py` (`122/122`), `test_api.py` (`277` tests), `make gpu-build`, and `make cuda-tests` all pass cleanly.

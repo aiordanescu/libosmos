@@ -278,6 +278,9 @@ Mc5Forward *mc5_forward_create(const Mc5Weights *w, const Mc5Options *o, char er
   ok = ok && mc5_kv_make(f, o->kv_tokens, err);
   ok = ok && mc5_bufs_make(f, o->dspark ? &df_gw : NULL, df_scratch, err);
   ok = ok && mc5_df_make(f, o->dspark, &df_gw, o->dspark_q8, err);
+  ok = ok && (!o->adapter || (o->adapter->n_embd == g->n_embd && o->adapter->n_layers == g->n_layers) ||
+              osmos_fail(err, "adapter dimensions (%d x %d) mismatch model (%d x %d)", o->adapter->n_embd,
+                         o->adapter->n_layers, g->n_embd, g->n_layers));
   ok = ok && osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, f->ledger, &f->ad, err);
   ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "GPU sync failed at create"));
   if (ok)

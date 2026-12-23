@@ -86,9 +86,9 @@ static bool read_layer_range(const Gguf *g, int n_layers, uint32_t sites, int *l
   const GgufKv *ks = gguf_kv(g, "adapter.layer_start");
   const GgufKv *ke = gguf_kv(g, "adapter.layer_end");
   int64_t a = 0, b = n_layers;
-  if (ks && (!gguf_int(ks, 0, &a) || a < 0 || (n_layers > 0 && a > n_layers)))
+  if (ks && (ks->type == GGUF_ARRAY || !gguf_int(ks, 0, &a) || a < 0 || a > INT_MAX || (n_layers > 0 && a > n_layers)))
     return osmos_fail(err, "adapter.layer_start: invalid or out of range");
-  if (ke && (!gguf_int(ke, 0, &b) || b < 0 || (n_layers > 0 && b > n_layers)))
+  if (ke && (ke->type == GGUF_ARRAY || !gguf_int(ke, 0, &b) || b < 0 || b > INT_MAX || (n_layers > 0 && b > n_layers)))
     return osmos_fail(err, "adapter.layer_end: invalid or out of range");
   const bool any_layer_site = (sites & ~OSMOS_ADAPTER_EMBED) != 0;
   if ((n_layers > 0 || ke) && (any_layer_site ? (a >= b) : (a > b)))
@@ -168,15 +168,17 @@ static bool fold_post_norm(const Gguf *model, const GgufTensor *norm, const floa
     const float *rk = r + (size_t)k * (size_t)D;
     for (int i = 0; i < D; i++)
       qk[i] = (double)rk[i] * (double)p[i];
-    for (uint32_t j = 0; j < k; j++)
-    {
-      const double *qj = tmp + (size_t)j * (size_t)D;
-      double d = 0.0;
-      for (int i = 0; i < D; i++)
-        d += qj[i] * qk[i];
-      for (int i = 0; i < D; i++)
-        qk[i] -= d * qj[i];
-    }
+    /* Two-pass Modified Gram-Schmidt (DGKS) for < 1e-14 orthogonality even under ill-conditioned post-norms */
+    for (int pass = 0; pass < 2; pass++)
+      for (uint32_t j = 0; j < k; j++)
+      {
+        const double *qj = tmp + (size_t)j * (size_t)D;
+        double d = 0.0;
+        for (int i = 0; i < D; i++)
+          d += qj[i] * qk[i];
+        for (int i = 0; i < D; i++)
+          qk[i] -= d * qj[i];
+      }
     double ss = 0.0;
     for (int i = 0; i < D; i++)
       ss += qk[i] * qk[i];
@@ -195,6 +197,8 @@ static bool fold_post_norm(const Gguf *model, const GgufTensor *norm, const floa
   }
   free(tmp);
   free(p);
+  if (ok)
+    ok = check_basis(dst, rank, D, norm->name, err);
   return ok;
 }
 
@@ -212,22 +216,30 @@ static bool inspect_tensors(const Gguf *g, int n_embd, int n_layers, uint32_t si
   {
     if (g->n_tensors != 1 || td->type != QTYPE_F32 || (td->n_dims != 1 && td->n_dims != 2))
       return osmos_fail(err, "an adapter's one tensor is \"direction\", F32 [n_embd] or [n_embd, rank]");
+    if (!td->dims[0] || td->dims[0] > (uint64_t)INT_MAX)
+      return osmos_fail(err, "direction: invalid width %llu", (unsigned long long)td->dims[0]);
     if (n_embd > 0 && td->dims[0] != (uint64_t)n_embd)
       return osmos_fail(err, "direction: width %llu, expected %d", (unsigned long long)td->dims[0], n_embd);
     const uint64_t r = td->n_dims == 2 ? td->dims[1] : 1u;
-    if (!r || r > OSMOS_ADAPTER_MAX_RANK)
-      return osmos_fail(err, "direction: rank %llu outside 1..%u", (unsigned long long)r, OSMOS_ADAPTER_MAX_RANK);
+    if (!r || r > OSMOS_ADAPTER_MAX_RANK || r > td->dims[0])
+      return osmos_fail(err, "direction: rank %llu outside 1..%u (or exceeds width)", (unsigned long long)r,
+                        OSMOS_ADAPTER_MAX_RANK);
     *per_layer = false, *rank = (uint32_t)r, *t_main = td, *t_emb = NULL;
     return true;
   }
   if (tds->type != QTYPE_F32 || (tds->n_dims != 2 && tds->n_dims != 3))
     return osmos_fail(err, "directions: must be F32 [n_embd, n_layers] or [n_embd, rank, n_layers]");
+  if (!tds->dims[0] || tds->dims[0] > (uint64_t)INT_MAX)
+    return osmos_fail(err, "directions: invalid width %llu", (unsigned long long)tds->dims[0]);
   if (n_embd > 0 && tds->dims[0] != (uint64_t)n_embd)
     return osmos_fail(err, "directions: width %llu, expected %d", (unsigned long long)tds->dims[0], n_embd);
   const uint64_t r = tds->n_dims == 3 ? tds->dims[1] : 1u;
   const uint64_t nl = tds->n_dims == 3 ? tds->dims[2] : tds->dims[1];
-  if (!r || r > OSMOS_ADAPTER_MAX_RANK)
-    return osmos_fail(err, "directions: rank %llu outside 1..%u", (unsigned long long)r, OSMOS_ADAPTER_MAX_RANK);
+  if (!r || r > OSMOS_ADAPTER_MAX_RANK || r > tds->dims[0])
+    return osmos_fail(err, "directions: rank %llu outside 1..%u (or exceeds width)", (unsigned long long)r,
+                      OSMOS_ADAPTER_MAX_RANK);
+  if (!nl || nl > (uint64_t)INT_MAX)
+    return osmos_fail(err, "directions: invalid layer count %llu", (unsigned long long)nl);
   if (n_layers > 0 && nl != (uint64_t)n_layers)
     return osmos_fail(err, "directions: %llu layers, expected %d", (unsigned long long)nl, n_layers);
   const size_t want_n = te ? 2u : 1u;
@@ -238,9 +250,8 @@ static bool inspect_tensors(const Gguf *g, int n_embd, int n_layers, uint32_t si
   if (te)
   {
     const uint64_t er = te->n_dims == 2 ? te->dims[1] : 1u;
-    if (te->type != QTYPE_F32 || (te->n_dims != 1 && te->n_dims != 2) ||
-        (n_embd > 0 && te->dims[0] != (uint64_t)n_embd) || er != r)
-      return osmos_fail(err, "embed_direction: must be F32 [%d, %u]", n_embd, (unsigned)r);
+    if (te->type != QTYPE_F32 || (te->n_dims != 1 && te->n_dims != 2) || te->dims[0] != tds->dims[0] || er != r)
+      return osmos_fail(err, "embed_direction: must be F32 [%llu, %u]", (unsigned long long)tds->dims[0], (unsigned)r);
   }
   *per_layer = true, *rank = (uint32_t)r, *t_main = tds, *t_emb = te;
   return true;
@@ -283,17 +294,32 @@ static bool check_header_common(const Gguf *g, const char *arch, int n_embd, int
 {
   if (!text_is(g, "general.type", "adapter"))
     return osmos_fail(err, "not an adapter file (general.type != \"adapter\")");
-  if (arch && !text_is(g, "general.architecture", arch))
-    return osmos_fail(err, "not a %s adapter (file is %s)", arch, gguf_arch(g) ? gguf_arch(g) : "(none)");
+  const char *farch = gguf_arch(g);
+  if (!farch || !farch[0])
+    return osmos_fail(err, "adapter: missing general.architecture");
+  if (arch && strcmp(farch, arch) != 0)
+    return osmos_fail(err, "not a %s adapter (file is %s)", arch, farch);
   if (text_is(g, "adapter.type", "lora"))
     return osmos_fail(err, "a LoRA file: convert it to a \"" KIND "\" adapter first");
   if (!text_is(g, "adapter.type", KIND))
     return osmos_fail(err, "adapter.type: not \"" KIND "\"");
   if (!read_strength(g, strength, err) || !parse_sites(g, sites, err) || !read_layer_range(g, n_layers, *sites, lo, hi, err))
     return false;
-  if (!check_sites(gguf_arch(g), *sites, err))
+  if (!check_sites(farch, *sites, err))
     return false;
-  return inspect_tensors(g, n_embd, n_layers, *sites, per_layer, rank, t_main, t_emb, err);
+  if (!inspect_tensors(g, n_embd, n_layers, *sites, per_layer, rank, t_main, t_emb, err))
+    return false;
+  if (*per_layer && n_layers <= 0)
+  {
+    const int nl = (int)((*t_main)->n_dims == 3 ? (*t_main)->dims[2] : (*t_main)->dims[1]);
+    if (!gguf_kv(g, "adapter.layer_end"))
+      *hi = nl;
+    const bool any_layer_site = (*sites & ~OSMOS_ADAPTER_EMBED) != 0;
+    if (*lo > nl || *hi > nl || (any_layer_site ? (*lo >= *hi) : (*lo > *hi)))
+      return osmos_fail(err, "adapter.layer_start (%d) / layer_end (%d): outside directions layer count %d", *lo, *hi,
+                        nl);
+  }
+  return true;
 }
 
 bool osmos_adapter_check_file_with(const char *path, const char *arch, int n_embd, int n_layers,
@@ -433,7 +459,7 @@ OsmosAdapter *osmos_adapter_create(const Gguf *file, const char *arch, int n_emb
                                    const OsmosAdapterPostNorms *norms, char err[OSMOS_ERR])
 {
   osmos_clear(err);
-  if (!file || !arch || n_embd <= 0 || n_layers <= 0)
+  if (!file || !arch || n_embd <= 0 || n_layers <= 0 || n_layers > INT_MAX / 4)
     return osmos_fail(err, "osmos_adapter_create: invalid arguments"), NULL;
   float strength = 0.0f;
   uint32_t sites = 0, rank = 0;
@@ -471,6 +497,8 @@ OsmosAdapter *osmos_adapter_create(const Gguf *file, const char *arch, int n_emb
   const bool want_ffn = (sites & (OSMOS_ADAPTER_FFN | OSMOS_ADAPTER_FFN_SHEXP)) != 0;
   const bool want_eng = (sites & OSMOS_ADAPTER_ENGRAM) != 0;
   const uint32_t max_blocks = 1u + 3u * (uint32_t)n_layers;
+  if (blk_elems > SIZE_MAX / (size_t)max_blocks / sizeof(float))
+    return free(raw_main), free(raw_emb), osmos_fail(err, "adapter: allocation size overflow"), NULL;
 
   OsmosAdapter *a = calloc(1, sizeof *a);
   if (!a || !(a->attn_block = malloc((size_t)n_layers * sizeof *a->attn_block)) ||

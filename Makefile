@@ -82,6 +82,8 @@ $(OBJ_DIR)/npu/npu_xrt.o: $(SRC_DIR)/npu/npu_xrt.cpp
 # the CPU lane (src/cpu) and LSA reference (src/lsa/lsa.c): no contraction but the fmaf they write (as the kernels')
 $(OBJ_DIR)/cpu/%.o: override CFLAGS += -ffp-contract=off -mavx2 -mfma -mf16c -I$(KERNEL_DIR)
 $(OBJ_DIR)/lsa/lsa.o: override CFLAGS += -ffp-contract=off
+$(OBJ_DIR)/model/adapter.o: override CFLAGS += -ffp-contract=off
+$(OBJ_DIR)/model/adapter_extract.o: override CFLAGS += -ffp-contract=off
 # test_cpu_q8's and test_cpu_lane's replays of lane.h's contract: their products each rounded, as the kernels'
 $(BIN_DIR)/test_cpu_q8: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
 $(BIN_DIR)/test_cpu_lane: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
@@ -116,6 +118,7 @@ $(BIN_DIR)/gpu/test_engine_ledger_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 $(BIN_DIR)/gpu/test_vision_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 $(BIN_DIR)/gpu/test_dq_all_families_gpu: GPU_TEST_INC := -DOSMOS_ALLOC_COUNT_WRAP
 $(BIN_DIR)/gpu/test_dq_all_families_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
+$(BIN_DIR)/gpu/test_adapter_all_families_gpu: GPU_TEST_INC := -DOSMOS_ALLOC_COUNT_WRAP
 $(BIN_DIR)/gpu/test_adapter_all_families_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 
 $(BIN_DIR)/gpu/test_ds4_stage_ring_gpu: GPU_TEST_INC := -Isrc/ds4

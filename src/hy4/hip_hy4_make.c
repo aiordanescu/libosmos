@@ -263,6 +263,9 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
               osmos_fail(err, "the ropes' tables not made")) &&
        hy4_engram_reader(f, fds, err) && hy4_bufs_make(f, o->kv_tokens, err);
   ok = ok && (!o->dfly || hy4_dfly_load(f, o->dfly, o->dfly_q8, err));
+  ok = ok && (!o->adapter || (o->adapter->n_embd == g->n_embd && o->adapter->n_layers == g->n_layers) ||
+              osmos_fail(err, "adapter dimensions (%d x %d) mismatch model (%d x %d)", o->adapter->n_embd,
+                         o->adapter->n_layers, g->n_embd, g->n_layers));
   ok = ok && osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, f->ledger, &f->ad, err);
   if (ok)
     f->fixed_bytes = (uint64_t)((int64_t)gpu_table_bytes_dq(w->model, f->dev, f->in_joint, f->dq_m) +

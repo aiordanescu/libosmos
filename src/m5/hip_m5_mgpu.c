@@ -615,7 +615,7 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
         ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
     const uint32_t graph_max_len = n - n_seqs + 1u;
     const bool stage_graph =
-        ok && !cur->graphs_off && !g_osmos_calib_tap && cur->whole && !read && !cur->probe && !cur->cpu;
+        ok && !cur->graphs_off && !cur->tap && !g_osmos_calib_tap && cur->whole && !read && !cur->probe && !cur->cpu;
     bool graphed = false;
     const bool on_x0 = *on_x;
     if (stage_graph)

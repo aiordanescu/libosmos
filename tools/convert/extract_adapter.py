@@ -94,17 +94,32 @@ DEFAULT_HARMLESS = [
 
 def _load_prompt_file(path):
     prompts = []
+    is_jsonl = path.endswith(".jsonl")
     with open(path, encoding="utf-8") as f:
         for line in f:
             s = line.strip()
             if not s:
                 continue
-            if path.endswith(".jsonl") or s.startswith("{"):
+            if is_jsonl:
                 obj = json.loads(s)
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{path}: JSONL entry must be a JSON object")
                 txt = obj.get("prompt") or obj.get("text") or obj.get("instruction")
                 if not isinstance(txt, str) or not txt.strip():
                     raise ValueError(f"{path}: JSONL entry missing string prompt/text/instruction field")
                 prompts.append(txt.strip())
+            elif s.startswith("{"):
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    prompts.append(s)
+                else:
+                    if isinstance(obj, dict):
+                        txt = obj.get("prompt") or obj.get("text") or obj.get("instruction")
+                        if isinstance(txt, str) and txt.strip():
+                            prompts.append(txt.strip())
+                            continue
+                    prompts.append(s)
             else:
                 prompts.append(s)
     return prompts
@@ -112,6 +127,8 @@ def _load_prompt_file(path):
 
 def _find_binary(explicit=None):
     if explicit:
+        if not (os.path.isfile(explicit) and os.access(explicit, os.X_OK)):
+            raise SystemExit(f"extract_adapter: binary not executable: {explicit}")
         return explicit
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     for rel in ("bin/bench/extract_adapter", "bin/cuda/extract_adapter"):
@@ -143,10 +160,13 @@ def main(argv=None):
     ap.add_argument("--budget", type=float, default=60.0, help="streaming MoE budget GiB (default: 60)")
     ap.add_argument("--int4", action="store_true", help="run extraction with --int4")
     ap.add_argument("--int4-dense", action="store_true", help="run extraction with --int4 --int4-dense")
+    ap.add_argument("--stream-ngram", action="store_true", help="stream Qwen n-gram table from SSD (--stream-ngram)")
     ap.add_argument("--devices", default=None, help="multi-GPU device list (e.g. 0,1 or auto)")
     ap.add_argument("--no-verify", action="store_true", help="skip live verification pass after extraction")
     ap.add_argument("--bin", default=None, help="explicit path to extract_adapter binary")
     args = ap.parse_args(argv)
+    if args.int4 and args.int4_dense:
+        ap.error("--int4 and --int4-dense are mutually exclusive")
 
     binary = _find_binary(args.bin)
     harm = _load_prompt_file(args.harmful) if args.harmful else DEFAULT_HARMFUL
@@ -181,6 +201,8 @@ def main(argv=None):
             cmd += ["--int4-dense"]
         elif args.int4:
             cmd += ["--int4"]
+        if args.stream_ngram:
+            cmd += ["--stream-ngram"]
         if args.devices:
             cmd += ["--devices", args.devices]
         if args.no_verify:

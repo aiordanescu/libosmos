@@ -1280,7 +1280,8 @@ def gguf_tensors(path, texts, tensors, align=32):
     if isinstance(texts, str):
         texts = {"general.architecture": texts}
     texts = texts or {}
-    kv = b"".join(s(k) + struct.pack("<I", 8) + s(v) for k, v in texts.items())
+    kv = b"".join(s(k) + (struct.pack("<II", 4, v) if isinstance(v, int) else struct.pack("<I", 8) + s(v))
+                  for k, v in texts.items())
     head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(texts)) + kv
     info, blob = b"", b""
     for name, dims, ty, data in tensors:
@@ -1854,11 +1855,60 @@ class AdapterLora(unittest.TestCase):
             self.assertEqual(sha(cfg["adapter"]), sha(made))
             self.assertEqual(sha(cfg["overlay"]), sha(q5k))
             # Bad sites / layers refused by manifest.check
-            for key, bad in (("sites", "bogus"), ("sites", "ffn,ffn_shexp"), ("layers", "5:2"), ("layers", "bad")):
+            for key, bad in (("sites", ""), ("sites", "bogus"), ("sites", "ffn,ffn_shexp"), ("layers", "5:2"), ("layers", "bad")):
                 m2 = json.loads(json.dumps(m))
                 m2["files"]["a"]["derive"][key] = bad
                 with self.assertRaises(manifest.ManifestError):
                     manifest.check(m2)
+
+    def test_postnorm_embed_forward_multishard_and_layer_counts(self):
+        with tempfile.TemporaryDirectory() as d:
+            rnd = random.Random(31)
+            u = self._unit([rnd.gauss(0, 1) for _ in range(self.WIDTH)])
+            # Multi-shard hy_v4_flash model (2 shards, 2 trunk layers + 1 MTP nextn layer = block_count 3)
+            # Include a 0.0 post-norm weight on layer 0 to verify embed_basis forward-check runs BEFORE blk.* (no invert)
+            pa0 = [0.0] + [rnd.uniform(0.4, 2.0) for _ in range(self.WIDTH - 1)]
+            pa1 = [rnd.uniform(0.4, 2.0) for _ in range(self.WIDTH)]
+            s1 = os.path.join(d, "hy4-00001-of-00002.gguf")
+            s2 = os.path.join(d, "hy4-00002-of-00002.gguf")
+            gguf_tensors(s1, {"general.architecture": "hy_v4_flash", "hy_v4_flash.block_count": 3,
+                              "hy_v4_flash.nextn_predict_layers": 1}, [
+                ("token_embd.weight", [self.WIDTH, 40], 0, self._f32([0.0] * self.WIDTH * 40)),
+                ("blk.0.post_attention_norm.weight", [self.WIDTH], 0, self._f32(pa0)),
+            ])
+            gguf_tensors(s2, {"general.architecture": "hy_v4_flash"}, [
+                ("blk.1.post_attention_norm.weight", [self.WIDTH], 0, self._f32(pa1)),
+            ])
+            lora = os.path.join(d, "hy4_lora.gguf")
+            # token_embd.weight.lora_a uses [vocab, rank] matching adapter_mg / test_install
+            gguf_tensors(lora, {"general.architecture": "hy_v4_flash", "general.type": "adapter",
+                                "adapter.type": "lora"}, [
+                ("token_embd.weight.lora_a", [40, 1], 0, self._f32([0.1] * 40)),
+                ("token_embd.weight.lora_b", [1, self.WIDTH], 0, self._f32(u)),
+                ("blk.0.attn_output.weight.lora_a", [8, 1], 0, self._f32([0.1] * 8)),
+                ("blk.0.attn_output.weight.lora_b", [1, self.WIDTH], 0,
+                 self._f32(self._unit([x * w for x, w in zip(u, pa0)]))),
+                ("blk.1.attn_output.weight.lora_a", [8, 1], 0, self._f32([0.1] * 8)),
+                ("blk.1.attn_output.weight.lora_b", [1, self.WIDTH], 0,
+                 self._f32(self._unit([x * w for x, w in zip(u, pa1)]))),
+            ])
+            out = os.path.join(d, "hy4_ad.gguf")
+            info = adapter_lora.convert(lora, out, strength=1.0, model_path=s1)
+            self.assertEqual((info["n_layers"], info["layer_start"], info["layer_end"], info["per_layer"]),
+                             (2, 0, 2, False))
+            vals = struct.unpack(f"<{self.WIDTH}f", read_tensors(out)["direction"][2][:4 * self.WIDTH])
+            self.assertAlmostEqual(abs(sum(a * b for a, b in zip(vals, u))), 1.0, places=5)
+            # Engram layer outside non-engram active range refused fail-closed
+            bad_eg = os.path.join(d, "bad_eg.gguf")
+            gguf_tensors(bad_eg, {"general.architecture": "deepseek41", "general.type": "adapter",
+                                  "adapter.type": "lora"}, [
+                ("blk.2.attn_output.weight.lora_a", [8, 1], 0, self._f32([0.1] * 8)),
+                ("blk.2.attn_output.weight.lora_b", [1, self.WIDTH], 0, self._f32(u)),
+                ("blk.0.engram_kv.weight.lora_a", [8, 1], 0, self._f32([0.1] * 8)),
+                ("blk.0.engram_kv.weight.lora_b", [1, 5 * self.WIDTH], 0, self._f32([0.0] * (4 * self.WIDTH) + u)),
+            ])
+            with self.assertRaisesRegex(adapter_lora.AdapterError, "outside active range"):
+                adapter_lora.convert(bad_eg, os.path.join(d, "bad_eg_out.gguf"), strength=1.0)
 
 
 class Overlay(unittest.TestCase):

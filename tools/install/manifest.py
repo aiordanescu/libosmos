@@ -130,8 +130,8 @@ def _derived(m, fid, f):
         if isinstance(st, bool) or not isinstance(st, (int, float)) or not 0 < st <= adapter_lora.STRENGTH_MAX:
             raise ManifestError(f"file {fid}: strength {st!r} is not above 0 and at most {adapter_lora.STRENGTH_MAX:g}")
         if d.get("sites") is not None:
-            if not isinstance(d["sites"], str):
-                raise ManifestError(f"file {fid}: sites {d['sites']!r} is not a string")
+            if not isinstance(d["sites"], str) or not d["sites"].strip():
+                raise ManifestError(f"file {fid}: sites {d['sites']!r} must be a non-empty string")
             try:
                 adapter_lora._parse_sites(d["sites"])
             except adapter_lora.AdapterError as x:
