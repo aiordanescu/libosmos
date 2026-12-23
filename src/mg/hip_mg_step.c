@@ -29,7 +29,7 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const int32_t *tok_dev, co
   const MgGeometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd;
   if (!ops_embed(f->w->embed->type, mg_dev(f, f->w->embed), D, tok_dev, n, 1u, f->xn, f->st) ||
-      !mg_adapt(f, 0u, f->xn, n)) /* (before the image rows: an adapter edits the token embedding alone) */
+      !mg_adapt(f, OSMOS_SITE_EMBED, -1, f->xn, n)) /* (before image rows: edits token embeddings alone) */
     return false;
   for (uint32_t i = 0; i < n_spans; i++)
   {
@@ -54,8 +54,8 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const int32_t *tok_dev, co
   const bool any_w4 = w4_q || w4_k || w4_v || w4_g;
   const bool any_fq = fq_q || fq_k || fq_v || fq_g;
   const bool p_q = w4_q || fq_q, p_k = w4_k || fq_k, p_v = w4_v || fq_v, p_g = w4_g || fq_g;
-  const bool mm_q = !p_q && mg_mm_takes(L0->q, q, D), mm_k = !p_k && mg_mm_takes(L0->k, kv, D);
-  const bool mm_v = !p_v && mg_mm_takes(L0->v, kv, D), mm_g = !p_g && mg_mm_takes(L0->gate, q, D);
+  const bool mm_q = !p_q && mg_mm_takes(f, L0->q, q, D), mm_k = !p_k && mg_mm_takes(f, L0->k, kv, D);
+  const bool mm_v = !p_v && mg_mm_takes(f, L0->v, kv, D), mm_g = !p_g && mg_mm_takes(f, L0->gate, q, D);
   const bool any_mm = mm_q || mm_k || mm_v || mm_g;
   const bool l0_x16 = !f->probe && n <= f->x16_rows && any_mm;
   const bool l0_cov = (p_q || (l0_x16 && mm_q)) && (p_k || (l0_x16 && mm_k)) &&
@@ -88,9 +88,10 @@ static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, 
   bool ok = embed_and_norm0(f, n, gs ? f->dev_ctrl->tok : f->tok, spans, n_spans) && mg_part(f, 0, &t);
 
   const GgufTensor *ot = f->w->output;
+  const uint32_t out_type = mg_type(f, ot);
   const void *out_fq = mg_fq4(f, ot);
   const uint32_t v16 = V & ~15u, rem = V - v16;
-  const bool head_mm = !out_fq && v16 && (!rem || !(V % 8)) && mm_known(ot->type) && mm_fits(ot->type, v16, D);
+  const bool head_mm = !out_fq && v16 && (!rem || !(V % 8)) && mm_known(out_type) && mm_fits(out_type, v16, D);
   const bool head_x16 = !f->probe && head_mm && kept <= f->x16_rows;
   const bool fuse_out = kept == n && !f->probe && !f->tap && g->n_layers > 0;
   const uint64_t T = f->df ? (uint64_t)f->df->geo.n_taps * D : 0;
@@ -133,14 +134,14 @@ static bool launches(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, 
     else if (ok && head_mm)
     {
       const uint8_t *ow = mg_dev(f, ot);
-      ok = (head_x16 ? mm_tokens_x16(ot->type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, f->x16, kept, f->st)
-                     : mm_tokens(ot->type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, head_in, D, kept, f->x16,
+      ok = (head_x16 ? mm_tokens_x16(out_type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, f->x16, kept, f->st)
+                     : mm_tokens(out_type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, head_in, D, kept, f->x16,
                                  f->overflow, false, f->st)) &&
-           (!rem || mv_strided(ot->type, ow + (uint64_t)v16 * (ot->bytes / V), rem, D, head_in, D, kept,
-                               f->logits + v16, V, f->st));
+           (!rem || mv_strided(out_type, ow + (uint64_t)v16 * (gpu_tensor_bytes_dq(ot, out_type) / V), rem, D, head_in,
+                               D, kept, f->logits + v16, V, f->st));
     }
     else if (ok)
-      ok = mv_strided(ot->type, mg_dev(f, ot), V, D, head_in, D, kept, f->logits, V, f->st);
+      ok = mv_strided(out_type, mg_dev(f, ot), V, D, head_in, D, kept, f->logits, V, f->st);
     if (ok)
       ok = mg_scale_softcap(f->logits, (uint64_t)kept * V, g->logit_scale, g->softcap, f->st);
   }
@@ -248,7 +249,7 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
   const uint32_t swa_ch = !g->n_swa ? 0u : (swa_need <= 8u ? 8u : (swa_need <= 18u ? 18u : ((swa_need + 3u) & ~3u)));
   const uint32_t glob_ch = !g->n_global ? 0u : ((glob_need + 7u) & ~7u);
   const uint64_t cap_ch = (f->attn_scratch_bytes / sizeof(float)) / ((uint64_t)g->n_heads * 130ull);
-  const bool use_graph = !f->graphs_off && !n_spans && !f->probe && !f->tap && f->pf.on < 2 &&
+  const bool use_graph = !f->graphs_off && !g_osmos_calib_tap && !n_spans && !f->probe && !f->tap && f->pf.on < 2 &&
                          n <= MG_GRAPH_MAX_TOK && max_len >= 1u && max_len <= 16u && kept == n &&
                          (!g->n_global || f->kv_type != MG_KV_Q8_0) &&
                          (!g->n_swa || (uint64_t)n * swa_ch <= cap_ch) &&

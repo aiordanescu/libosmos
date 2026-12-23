@@ -194,7 +194,7 @@ bool ink2_buffers(Ink2Forward *f, char *err)
   }
   f->x16_rows = (uint32_t)x16_rows;
 
-  const uint32_t head = ink2_type(f->w->output);
+  const uint32_t head = ink2_mat_type(f, f->w->output);
   f->head_rows =
       ink2_mm_takes(f, head, (uint32_t)VR, (uint32_t)C) ? MM_TILE * mm_col_tiles(head, MM_MAX_TOKENS) : MV_MAX_TOKENS;
   if (f->head_rows > f->logit_rows && !f->df)

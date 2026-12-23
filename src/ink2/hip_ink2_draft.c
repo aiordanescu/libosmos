@@ -397,7 +397,7 @@ bool ink2_seq_draft_all(Ink2Forward *f, Ink2Seq *const *s, const int32_t *y, uin
        ink2_mtp_mix_ptrs(mlasts, lanes, K, d->alpha + (size_t)m->n_layers * K, C, d->f_rnn, f->st) &&
        ops_rms(d->f_rnn, C, C, d->m_dflare, m->eps, lanes, d->f_rnn, C, f->st);
 
-  const uint32_t out_type = ink2_type(f->w->output);
+  const uint32_t out_type = ink2_mat_type(f, f->w->output);
   const bool head_mm = ink2_mm_takes(f, out_type, VR, C);
   const uint32_t base_row = head_mm ? (V + MM_TILE - 1u) / MM_TILE * MM_TILE : V;
   const uint32_t ns = lanes * steps;

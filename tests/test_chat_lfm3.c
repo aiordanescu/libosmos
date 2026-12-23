@@ -217,6 +217,32 @@ int main(void)
       assert(lchat_parse(ok_v, strlen(ok_v), CHAT_PLAIN, NULL, &b, cerr) && strstr(b.p, "<|image_pad|>"));
       free(b.p);
     }
+    /* 0.36.2: text part with image_url:null and input_text accepted; input_image refused; real LFM3 control tokens refused */
+    {
+      char jerr[OSMOS_ERR], cerr[OSMOS_ERR] = "";
+      const char *ok_s =
+          "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"image_url\":null},"
+          "{\"type\":\"input_text\",\"text\":\"!\"}]}]";
+      Json *m = json_parse(ok_s, strlen(ok_s), jerr);
+      JsonBuf b = {0};
+      assert(m && lchat_render(m, NULL, CHAT_PLAIN, false, &b, cerr) && strstr(b.p, "hi!") != NULL);
+      free(b.p), json_free(m);
+
+      const char *bad_i = "[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":{\"url\":\"x\"}}]}]";
+      m = json_parse(bad_i, strlen(bad_i), jerr);
+      b = (JsonBuf){0};
+      assert(m && !lchat_render(m, NULL, CHAT_PLAIN, false, &b, cerr) && cerr[0]);
+      free(b.p), json_free(m);
+
+      const char *lfm_bad[] = {"hi<|pad|>x" LCHAT_EOS, "hi<|fim_pre|>x" LCHAT_EOS, "hi<|tool_call_start|>x" LCHAT_EOS,
+                               "hi<image>x" LCHAT_EOS};
+      for (size_t i = 0; i < 4; i++)
+      {
+        b = (JsonBuf){0};
+        assert(!lchat_parse(lfm_bad[i], strlen(lfm_bad[i]), CHAT_PLAIN, NULL, &b, cerr) && cerr[0]);
+        free(b.p);
+      }
+    }
   }
   printf("  a call's name or argument key holding '<' or a newline refused; a value holding it rendered\n");
   printf("[test_chat_lfm3] ok\n");

@@ -93,9 +93,61 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
   return experts_setup_tensors(&s, err);
 }
 
-static void mark_w4(const Gguf *m, bool *want, const GgufTensor *t)
+static bool hy4_w4_will_take(const Hy4Forward *f, const GgufTensor *t)
 {
-  if (t && t >= m->tensors && t < m->tensors + m->n_tensors)
+  if (!f->int4 || !t || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX ||
+      !w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return false;
+  const Hy4Weights *w = f->w;
+  const Hy4Geometry *g = &w->geo;
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const Hy4Layer *L = &w->layer[l];
+    if (t == L->q_a || t == L->gate || t == L->q_b)
+      return true;
+    if (l < g->n_dense && (t == L->ffn_gate || t == L->ffn_up || t == L->ffn_down))
+      return true;
+    if (l >= g->n_dense &&
+        (t == L->routed_down || t == L->routed_up || t == L->sh_gate || t == L->sh_up || t == L->sh_down))
+      return true;
+  }
+  return false;
+}
+
+/* Keep MLA KV/absorption/indexer weights (kv_a, k_b, v_b, ix_*), HC/Engram, routers, routed_down, embed, and norms
+   in source precision; quantize q_a, q_b, gate, out, dense/shared FFN, routed_up, and output. */
+static bool hy4_dq_eligible(const Hy4Forward *f, const GgufTensor *t)
+{
+  const Hy4Weights *w = f->w;
+  const Hy4Geometry *g = &w->geo;
+  if (!t || t->n_dims != 2 || t == w->embed)
+    return false;
+  if (!f->skip_output && t == w->output)
+    return true;
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const Hy4Layer *L = &w->layer[l];
+    if (t == L->q_a || t == L->q_b || t == L->gate || t == L->out)
+      return true;
+    if (l < g->n_dense && (t == L->ffn_gate || t == L->ffn_up || t == L->ffn_down))
+      return true;
+    if (l >= g->n_dense && (t == L->routed_up || t == L->sh_gate || t == L->sh_up || t == L->sh_down))
+      return true;
+  }
+  return false;
+}
+
+static uint32_t hy4_dq_policy(const GgufTensor *t, void *arg)
+{
+  const Hy4Forward *f = (const Hy4Forward *)arg;
+  if (f->dq_mode == OSMOS_DQ_NONE || !hy4_dq_eligible(f, t) || hy4_w4_will_take(f, t))
+    return 0u;
+  return osmos_dq_target_type(f->dq_mode, t->type, t->dims[1], t->dims[0]);
+}
+
+static void mark_w4(const Hy4Forward *f, const Gguf *m, bool *want, const GgufTensor *t)
+{
+  if (t && t >= m->tensors && t < m->tensors + m->n_tensors && !hy4_dq_type(f, t))
     want[t - m->tensors] = true;
 }
 
@@ -115,13 +167,13 @@ static bool repack_dense_w4a4(Hy4Forward *f, char *err)
     const Hy4Layer *L = &w->layer[l];
     /* Keep state-boundary projections (MLA KV writer kv_a, post-attention out, and sparse indexer ix_k/ix_q_b)
        in source precision; run q_a/q_b/gate and dense/MoE FFN in W4A4 */
-    mark_w4(m, want, L->q_a), mark_w4(m, want, L->gate), mark_w4(m, want, L->q_b);
+    mark_w4(f, m, want, L->q_a), mark_w4(f, m, want, L->gate), mark_w4(f, m, want, L->q_b);
     if (l < g->n_dense)
-      mark_w4(m, want, L->ffn_gate), mark_w4(m, want, L->ffn_up), mark_w4(m, want, L->ffn_down);
+      mark_w4(f, m, want, L->ffn_gate), mark_w4(f, m, want, L->ffn_up), mark_w4(f, m, want, L->ffn_down);
     else
     {
-      mark_w4(m, want, L->routed_down), mark_w4(m, want, L->routed_up);
-      mark_w4(m, want, L->sh_gate), mark_w4(m, want, L->sh_up), mark_w4(m, want, L->sh_down);
+      mark_w4(f, m, want, L->routed_down), mark_w4(f, m, want, L->routed_up);
+      mark_w4(f, m, want, L->sh_gate), mark_w4(f, m, want, L->sh_up), mark_w4(f, m, want, L->sh_down);
     }
   }
   const bool ok = gpu_repack_w4a4_table(f->ledger, m, f->dev, want, NULL, f->w4_m, &f->w4_dense_delta, f->st, err);
@@ -131,8 +183,11 @@ static bool repack_dense_w4a4(Hy4Forward *f, char *err)
 
 bool hy4_upload(Hy4Forward *f, char *err)
 {
-  return gpu_upload_table(f->ledger, f->w->model, GPU_READ_PIECE, not_resident, f, &f->dev, err) &&
-         repack_dense_w4a4(f, err);
+  const bool ok = gpu_upload_table_dq(f->ledger, f->w->model, GPU_READ_PIECE, not_resident, f,
+                                      f->dq_mode != OSMOS_DQ_NONE ? hy4_dq_policy : NULL, f, f->dq_calib, f->st,
+                                      &f->dev, &f->dq_m, &f->dq_stats, err);
+  f->dq_calib = NULL;
+  return ok && repack_dense_w4a4(f, err);
 }
 
 bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
@@ -158,14 +213,15 @@ bool hy4_joints_make(Hy4Forward *f, uint32_t *most)
     const uint32_t dr[4] = {E, lat, sh, sh};
     const GgufTensor *dd[2] = {L->ffn_gate, L->ffn_up};
     const uint32_t ddr[2] = {ff, ff};
-    if (!gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, a, ar, 5, &f->j_attn[l],
-                         f->joints, &n_joints) ||
-        (!sw && !gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, qb, qbr, 2,
-                                 &f->j_qb[l], f->joints, &n_joints)) ||
-        !(l < g->n_dense ? gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, dd, ddr, 2,
-                                           &f->j_ffn[l], f->joints, &n_joints)
-                         : gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, d, dr, 4,
-                                           &f->j_ffn[l], f->joints, &n_joints)))
+    if (!gpu_joint_build_dq(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, f->dq_m, a, ar, 5,
+                            &f->j_attn[l], f->joints, &n_joints) ||
+        (!sw && !gpu_joint_build_dq(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, f->dq_m, qb, qbr, 2,
+                                    &f->j_qb[l], f->joints, &n_joints)) ||
+        !(l < g->n_dense
+              ? gpu_joint_build_dq(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, f->dq_m, dd, ddr, 2,
+                                   &f->j_ffn[l], f->joints, &n_joints)
+              : gpu_joint_build_dq(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->w4_m, f->dq_m, d, dr, 4,
+                                   &f->j_ffn[l], f->joints, &n_joints)))
       return false;
     *most = f->j_attn[l].total > *most ? f->j_attn[l].total : *most;
     *most = f->j_ffn[l].total > *most ? f->j_ffn[l].total : *most;

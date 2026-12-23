@@ -13,6 +13,7 @@
 #include "config_impl.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
+#include "osmos/model/adapter.h"
 #include "osmos/run/engine.h"
 #include "request.h"
 
@@ -132,6 +133,27 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return config_path_val(v, cfg_dir, c->overlay, sizeof c->overlay, false, k, err);
   if (!strcmp(k, "adapter"))
     return config_path_val(v, cfg_dir, c->adapter, sizeof c->adapter, false, k, err);
+  if (!strcmp(k, "adapter_strength"))
+    return json_num_f64(v, &c->adapter_strength) && c->adapter_strength >= (double)FLT_MIN &&
+                   c->adapter_strength <= (double)OSMOS_ADAPTER_STRENGTH_MAX
+               ? true
+               : config_fail(err, "a float strictly above 0, 2 at most", k);
+  if (!strcmp(k, "adapter_rank"))
+  {
+    long long ar = 0;
+    return json_num_i64(v, 1, OSMOS_ADAPTER_MAX_RANK, &ar)
+               ? (c->adapter_rank = (unsigned)ar, true)
+               : config_fail(err, "an integer from 1 to 8", k);
+  }
+  if (!strcmp(k, "adapter_layers"))
+  {
+    if (!config_str_val(v, c->adapter_layers, sizeof c->adapter_layers, k, err))
+      return false;
+    int alo = 0, ahi = 0;
+    char lerr[OSMOS_ERR] = "";
+    return osmos_adapter_parse_layers(c->adapter_layers, INT_MAX, &alo, &ahi, lerr) ||
+           config_fail(err, lerr, k);
+  }
   if (!strcmp(k, "lsa"))
     return config_path_val(v, cfg_dir, c->lsa, sizeof c->lsa, false, k, err);
   if (!strcmp(k, "npu"))
@@ -179,6 +201,15 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
       return c->int4 = true, true;
     return v->type == JSON_STRING ? config_fail(err, "true, false or \"dense\"", k) : bool_field(v, &c->int4, false, k, err);
   }
+  if (!strcmp(k, "dense_quant"))
+  {
+    char s[16] = "";
+    if (!config_str_val(v, s, sizeof s, k, err) || !osmos_dq_parse(s, &c->dense_quant))
+      return config_fail(err, "\"q8\" or \"q5k\"", k);
+    return true;
+  }
+  if (!strcmp(k, "calib"))
+    return config_path_val(v, cfg_dir, c->calib, sizeof c->calib, false, k, err);
   if (!strcmp(k, "draft_depth"))
     return bool_field(v, &c->no_draft_depth, true, k, err);
   if (!strcmp(k, "stats"))
@@ -224,6 +255,8 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return config_vision(c, cfg_dir, v, err);
   if (!strcmp(k, "rope_stages"))
     return config_str_val(v, c->rope_stages, sizeof c->rope_stages, k, err);
+  if (!strcmp(k, "reasoning_effort"))
+    return config_str_val(v, c->reasoning_effort, sizeof c->reasoning_effort, k, err);
   if (!strcmp(k, "kv_gb"))
     return config_num_val(v, &c->kv_gb, k, err) &&
            (c->kv_gb <= CONFIG_GIB_MAX || config_fail(err, "a positive number of GiB", k));
@@ -316,5 +349,9 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return config_fail(err, "cannot be true when int8 is false", "int4");
   if (ok && c->int4 && c->npu[0])
     return config_fail(err, "cannot be combined with npu (W4A4 runs on the GPU alone)", "int4");
+  if (ok && c->calib[0] && c->dense_quant == OSMOS_DQ_NONE)
+    return config_fail(err, "requires dense_quant (\"q8\" or \"q5k\")", "calib");
+  if (ok && (c->adapter_strength > 0 || c->adapter_rank > 0 || c->adapter_layers[0]) && !c->adapter[0])
+    return config_fail(err, "adapter_strength, adapter_rank and adapter_layers require adapter", NULL);
   return ok;
 }

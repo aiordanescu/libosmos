@@ -10,6 +10,8 @@
 
 #define MCHAT_BOS "<s>"
 #define MCHAT_EOS "<|im_end|>"
+#define MCHAT_EOS2 "</s>"
+#define MCHAT_CALL_OPEN "<function name=\""
 
 bool mchat_render(const Json *messages, const Json *tools, ChatMode mode, JsonBuf *out, char err[OSMOS_ERR]);
 bool mchat_render_with(const Json *messages, const Json *branch, const Json *tools, ChatMode mode, JsonBuf *out,
@@ -17,6 +19,7 @@ bool mchat_render_with(const Json *messages, const Json *branch, const Json *too
 bool mchat_parse(const char *text, size_t len, ChatMode mode, const Json *tools, JsonBuf *out, char err[OSMOS_ERR]);
 bool mchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
                         JsonBuf *out, char err[OSMOS_ERR]);
+void mchat_loose(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools, JsonBuf *out);
 extern const char *const mchat_refused[]; /* special tokens' text a completion can't hold (NULL-terminated) */
 
 #endif

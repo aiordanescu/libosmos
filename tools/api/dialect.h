@@ -6,8 +6,7 @@
 #include "osmos/text/chat_hy4.h"
 #include "request.h"
 
-#define DIALECT_REFUSED_MAX 20 /* the most refused texts a dialect names (Mistral-5's twenty, MiniCPM5's seventeen,
-                                  Hy4-flash's sixteen, Inkling's ten, DeepSeek's five, Qwen's three) */
+#define DIALECT_REFUSED_MAX 36 /* the most refused texts a dialect names (headroom above Mistral-5's 26 / MC5's 23) */
 
 /* the field a block-shaped dialect's next block streams into (its header hook's) */
 typedef enum DialectField
@@ -21,6 +20,7 @@ typedef struct Dialect
 {
   const char *arch;       /* general.architecture */
   const char *eos;        /* the end of turn's token text (osmos-serve's --eos) */
+  const char *eos2;       /* optional alternate end-of-turn token text (Muse's <|end_of_text|>), or NULL */
   const char *think_end;  /* the reasoning's end */
   const char *calls_open; /* a tool calls block's start, as the parse cuts the content there */
   bool trims;             /* its parse trims the reasoning and the content: their streams start past whitespace */
@@ -38,7 +38,8 @@ typedef struct Dialect
      to calls_open */
   long (*header)(const char *p, size_t n, DialectField *field);
   const char *block_end;
-  void (*loose)(const char *text, const char *shape, size_t n, JsonBuf *out);
+  void (*loose)(const struct Dialect *d, const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out);
+  bool (*msg_order)(const Json *messages, size_t *order, char err[OSMOS_ERR]); /* NULL: original message order */
   bool preserves;    /* its template's preserve_thinking default: osmos.json's preserve_thinking unset, this */
   bool has_preserve; /* true when the template supports chat_template_kwargs.preserve_thinking */
   bool has_format;   /* true when the template supports response_format (DeepSeek only; others refuse non-text once) */

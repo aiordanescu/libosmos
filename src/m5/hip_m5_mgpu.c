@@ -8,6 +8,7 @@
 #include "m5_impl.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mgpu.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
@@ -196,6 +197,17 @@ static void m5_pipe_worker_destroy(struct M5PipeWorker *w)
 }
 
 static uint64_t t_bytes(const GgufTensor *t) { return t ? t->bytes : 0; }
+static uint64_t t_bytes_dq(const M5Forward *f, const GgufTensor *t, bool dq_elig, bool w4_elig)
+{
+  if (!t)
+    return 0;
+  if (w4_elig && f->int4 && t->n_dims == 2 && t->dims[0] <= UINT32_MAX && t->dims[1] <= UINT32_MAX &&
+      w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+  if (dq_elig && f->dq_mode != OSMOS_DQ_NONE && t->n_dims == 2)
+    return gpu_tensor_bytes_dq(t, osmos_dq_target_type(f->dq_mode, t->type, t->dims[1], t->dims[0]));
+  return t->bytes;
+}
 static uint64_t t_bytes_w4(const M5Forward *f, const GgufTensor *t, bool eligible)
 {
   return m5_w4_tensor_bytes(t, eligible && f->int4);
@@ -203,17 +215,20 @@ static uint64_t t_bytes_w4(const M5Forward *f, const GgufTensor *t, bool eligibl
 
 static uint64_t dsa_bytes(const M5Forward *f, const M5DsaTensors *d, bool w4_dense)
 {
-  return t_bytes_w4(f, d->q, w4_dense) + t_bytes(d->k) + t_bytes(d->v) + t_bytes(d->out) + t_bytes(d->ix_q_norm_w) +
-         t_bytes(d->ix_q_norm_b) + t_bytes(d->ix_q) + t_bytes(d->ix_k) + t_bytes(d->ix_k_norm_w) +
-         t_bytes(d->ix_k_norm_b) + t_bytes(d->ix_w);
+  const bool sens = osmos_dq_takes_sensitive(f->dq_mode);
+  return t_bytes_dq(f, d->q, true, w4_dense) + t_bytes_dq(f, d->k, sens, false) + t_bytes_dq(f, d->v, sens, false) +
+         t_bytes_dq(f, d->out, sens, false) + t_bytes(d->ix_q_norm_w) + t_bytes(d->ix_q_norm_b) + t_bytes(d->ix_q) +
+         t_bytes(d->ix_k) + t_bytes(d->ix_k_norm_w) + t_bytes(d->ix_k_norm_b) + t_bytes(d->ix_w);
 }
 
 static uint64_t moe_bytes(const M5Forward *f, const M5MoeTensors *m, bool w4_dense)
 {
   const bool w4_exp = f->int4 && !f->int4_dense;
+  const bool sens = osmos_dq_takes_sensitive(f->dq_mode);
   return t_bytes(m->sc_norm) + t_bytes(m->router) + t_bytes(m->router_bias) + t_bytes_w4(f, m->lat_down, w4_dense) +
          t_bytes(m->lat_norm) + t_bytes_w4(f, m->lat_up, w4_dense) + t_bytes_w4(f, m->exp_up, w4_exp) +
-         t_bytes_w4(f, m->exp_down, w4_exp) + t_bytes_w4(f, m->sh_up, w4_dense) + t_bytes_w4(f, m->sh_down, w4_dense);
+         t_bytes_w4(f, m->exp_down, w4_exp) + t_bytes_dq(f, m->sh_up, sens, w4_dense) +
+         t_bytes_dq(f, m->sh_down, sens, w4_dense);
 }
 
 static uint64_t layer_weight_bytes(const M5Forward *f, int l, uint32_t kv_pages, uint32_t lanes)
@@ -226,7 +241,7 @@ static uint64_t layer_weight_bytes(const M5Forward *f, int l, uint32_t kv_pages,
   {
     uint64_t conv_e = 0, ssm_e = 0;
     m5_gdp_slab_bytes(f, &conv_e, &ssm_e);
-    b += t_bytes_w4(f, L->gdp_qkv, true) + t_bytes(L->gdp_qkv_conv) + t_bytes_w4(f, L->gdp_o_gate, true) +
+    b += t_bytes_dq(f, L->gdp_qkv, true, true) + t_bytes(L->gdp_qkv_conv) + t_bytes_dq(f, L->gdp_o_gate, true, true) +
          t_bytes(L->gdp_decay) + t_bytes(L->gdp_beta) + t_bytes(L->gdp_a_log) + t_bytes(L->gdp_dt_bias) +
          t_bytes(L->gdp_o_norm) + t_bytes(L->gdp_out) + (uint64_t)lanes * (conv_e + ssm_e);
   }
@@ -238,7 +253,7 @@ static uint64_t layer_weight_bytes(const M5Forward *f, int l, uint32_t kv_pages,
   if (g->ffn_kind[l] != M5_FFN_NONE)
     b += t_bytes(L->ffn_norm) + t_bytes(L->ffn_res_read) + t_bytes(L->ffn_res_write) + t_bytes(L->ffn_res_ret);
   if (g->ffn_kind[l] == M5_FFN_DENSE)
-    b += t_bytes_w4(f, L->ffn_up, true) + t_bytes_w4(f, L->ffn_down, true);
+    b += t_bytes_dq(f, L->ffn_up, true, true) + t_bytes_dq(f, L->ffn_down, true, true);
   else if (g->ffn_kind[l] == M5_FFN_MOE)
     b += t_bytes(L->sc_res_read) + moe_bytes(f, &L->moe, true);
   return b;
@@ -248,7 +263,8 @@ static uint64_t primary_fixed_bytes(const M5Forward *f, uint32_t kv_pages)
 {
   const M5Weights *w = f->w;
   const M5Geometry *g = &w->geo;
-  uint64_t b = t_bytes(w->embed) + t_bytes(w->output) + (uint64_t)f->logit_rows * (uint64_t)g->n_vocab * M5_F;
+  uint64_t b = t_bytes(w->embed) + t_bytes_dq(f, w->output, w->output != w->embed, false) +
+               (uint64_t)f->logit_rows * (uint64_t)g->n_vocab * M5_F;
   if (f->has_mtp)
   {
     const M5MtpLayer *m = &w->mtp;
@@ -360,8 +376,8 @@ bool m5_mgpu_create_stages(M5Forward *f, const M5Options *o, uint32_t kvt, const
                     m5_resident_load(s, err) && m5_bufs_make(s, kvt, err);
     if (!ok)
       return (void)hipSetDevice(f->device_id), false;
-    const uint64_t raw_fixed = gpu_table_bytes(f->w->model, s->dev, s->in_joint) +
-                               (f->w->overlay ? gpu_table_bytes(f->w->overlay, s->ov_dev, s->in_joint_ov) : 0) +
+    const uint64_t raw_fixed = gpu_table_bytes_dq(f->w->model, s->dev, s->in_joint, s->dq_m) +
+                               (f->w->overlay ? gpu_table_bytes_dq(f->w->overlay, s->ov_dev, s->in_joint_ov, s->dq_ov) : 0) +
                                s->repack_extra + s->bufs.bytes;
     s->fixed_bytes = (uint64_t)((int64_t)raw_fixed + s->w4_dense_delta);
   }
@@ -598,7 +614,8 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
     const uint32_t graph_pos =
         ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
     const uint32_t graph_max_len = n - n_seqs + 1u;
-    const bool stage_graph = ok && !cur->graphs_off && cur->whole && !read && !cur->probe && !cur->cpu;
+    const bool stage_graph =
+        ok && !cur->graphs_off && !cur->tap && !g_osmos_calib_tap && cur->whole && !read && !cur->probe && !cur->cpu;
     bool graphed = false;
     const bool on_x0 = *on_x;
     if (stage_graph)

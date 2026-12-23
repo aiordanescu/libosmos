@@ -34,8 +34,8 @@ static bool push_fmt(Config *c, char *argv[CONFIG_ARGS_MAX], int *n, const char 
   return push2(argv, n, flag, slot);
 }
 
-bool config_argv(Config *c, const char *engine, int eos, const char *answer_after, char *argv[CONFIG_ARGS_MAX],
-                 char err[OSMOS_ERR])
+bool config_argv(Config *c, const char *engine, int eos, int eos2, const char *answer_after,
+                 char *argv[CONFIG_ARGS_MAX], char err[OSMOS_ERR])
 {
   int n = 0;
   c->n_num = 0;
@@ -54,12 +54,21 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
   if (ok && c->overlay[0])
     ok = push2(argv, &n, "--overlay", c->overlay);
   if (ok && c->adapter[0])
+  {
     ok = push2(argv, &n, "--adapter", c->adapter);
+    if (ok && c->adapter_strength > 0)
+      ok = push_fmt(c, argv, &n, "--adapter-strength", "%.9g", c->adapter_strength);
+    if (ok && c->adapter_rank > 0)
+      ok = push_fmt(c, argv, &n, "--adapter-rank", "%u", c->adapter_rank);
+    if (ok && c->adapter_layers[0])
+      ok = push2(argv, &n, "--adapter-layers", c->adapter_layers);
+  }
   if (ok && c->lsa[0])
     ok = push2(argv, &n, "--lsa", c->lsa);
   ok = ok && push_fmt(c, argv, &n, "--max-context", "%u", c->max_context);
   ok = ok && (budget > 0 ? push_fmt(c, argv, &n, "--budget", "%g", budget) : push2(argv, &n, "--budget", "auto"));
-  ok = ok && push_fmt(c, argv, &n, "--eos", "%d", eos);
+  ok = ok && (eos2 >= 0 && eos2 != eos ? push_fmt(c, argv, &n, "--eos", "%d,%d", eos, eos2)
+                                       : push_fmt(c, argv, &n, "--eos", "%d", eos));
   if (ok && answer_after)
     ok = push2(argv, &n, "--answer-after", (char *)answer_after);
   ok = ok && push_fmt(c, argv, &n, "--parallel", "%u", c->parallel);
@@ -81,6 +90,12 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push(argv, &n, "--no-int8");
   if (ok && c->int4)
     ok = push(argv, &n, c->int4_dense ? "--int4-dense" : "--int4");
+  if (ok && c->dense_quant == OSMOS_DQ_Q8)
+    ok = push(argv, &n, "--q8-dense");
+  else if (ok && c->dense_quant == OSMOS_DQ_Q5K)
+    ok = push(argv, &n, "--q5k-dense");
+  if (ok && c->calib[0])
+    ok = push2(argv, &n, "--calib", c->calib);
   if (ok && c->no_draft_depth)
     ok = push(argv, &n, "--no-draft-depth");
   if (ok && c->drafter_feature[0])

@@ -88,7 +88,9 @@ static bool shared_on(Forward *f, int l, void *stream)
     const bool ok = (f->xf_x16 || mm_x16_whole(b->xf, D, n, D, b->x16, f->ovf_dev, NULL)) &&
                     mm_tokens_swiglu_x16(shg_ty, fwd_dev(f, L->sh_gate), fwd_dev(f, L->sh_up), FF, D, b->x16, n,
                                          g->clamp_shexp[l], b->xe16, f->ovf_dev, NULL) &&
-                    mm_tokens_x16(shd_ty, fwd_dev(f, L->sh_down), D, b->sye, D, NULL, 0, NULL, 0, FF, b->xe16, n, NULL);
+                    mm_tokens_x16(shd_ty, fwd_dev(f, L->sh_down), D, b->sye, D, NULL, 0, NULL, 0, FF, b->xe16, n, NULL) &&
+                    (!(f->ad.sites & OSMOS_ADAPTER_FFN_SHEXP) ||
+                     osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, b->sye, n, D, NULL));
     if (ok)
       f->xf_x16 = true;
     return ok;
@@ -108,7 +110,9 @@ static bool shared_on(Forward *f, int l, void *stream)
                         : ops_swiglu(b->sga, b->sup, FF, g->clamp_shexp[l], NULL, n, b->shh, stream)) &&
                   fwd_mat_ready_on(f, L->sh_down, fwd_dev(f, L->sh_down), D, FF, b->shh, FF, n, b->sye, D, fits,
                                    stream) &&
-                  fwd_lora_at(f, DS4_SITE_SH_DOWN, b->shh, FF, NULL, n, b->sye, D, stream);
+                  fwd_lora_at(f, DS4_SITE_SH_DOWN, b->shh, FF, NULL, n, b->sye, D, stream) &&
+                  (!(f->ad.sites & OSMOS_ADAPTER_FFN_SHEXP) ||
+                   osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, b->sye, n, D, stream));
   f->xf_x16 = false; /* fallback overwrites b->x16 with shh's f16 (or partial chunks of xf) */
   return ok;
 }

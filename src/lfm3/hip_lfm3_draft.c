@@ -42,9 +42,10 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
       return false;
     if (!rem)
       return true;
-    const uint64_t row_b = htype == QTYPE_Q4_0   ? (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES
-                           : htype == QTYPE_Q8_0 ? q4x_kv_row_bytes(D)
-                                                 : (uint64_t)f->w->embd->bytes / V;
+    const uint64_t dq_b = osmos_dq_bytes(htype, V, D);
+    const uint64_t row_b = htype == QTYPE_Q4_0 ? (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES
+                           : dq_b              ? dq_b / V
+                                               : (uint64_t)f->w->embd->bytes / V;
     return mv_strided(htype, w + (uint64_t)v16 * row_b, rem, D, x, xs, n, logits + v16, V, f->st);
   }
   return mv_strided(htype, w, V, D, x, xs, n, logits, V, f->st);

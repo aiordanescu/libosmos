@@ -16,6 +16,8 @@
 #include "dialect.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
+#include "osmos/model/adapter.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
 #include "osmos/version.h"
 #include "osmos/text/cascade_limits.h"
@@ -69,7 +71,11 @@ static bool vision_of(Api *a, const Config *c, bool create_dir, char err[OSMOS_E
     return osmos_fail(err, "osmos.json: vision: this model's chat takes no images (no image placeholder)");
   v->on = true;
   snprintf(v->rows, sizeof v->rows, "%s", c->vision_mmproj[0] ? c->vision_mmproj : c->vision_rows);
-  v->tokens = c->vision_mmproj[0] ? (c->vision_tokens ? c->vision_tokens : API_VISION_TOKENS_DEFAULT) : 0;
+  const MmprojKind vkind = !strcmp(a->d->arch, "muse-glimmer") ? MMPROJ_KIND_MUSE
+                           : !strcmp(a->d->arch, "mistral5")   ? MMPROJ_KIND_PIXTRAL
+                                                               : MMPROJ_KIND_QWEN3VL;
+  const unsigned def_tok = osmos_vision_default_tokens_for_kind(vkind);
+  v->tokens = c->vision_mmproj[0] ? (c->vision_tokens ? c->vision_tokens : def_tok) : 0;
   v->max_images = c->vision_max_images > 0 && c->vision_max_images < GEN_IMAGES_MAX ? (unsigned)c->vision_max_images
                                                                                     : GEN_IMAGES_MAX;
   if (c->vision_max_bytes > (double)a->body_max)
@@ -234,6 +240,42 @@ int main(int argc, char **argv)
   osmos_clear(err);
   Gguf *g = gguf_header(c.model, err);
   const char *arch = gguf_arch(g);
+  char model_arch[64] = "";
+  int model_embd = 0, model_layers = 0;
+  if (arch)
+    snprintf(model_arch, sizeof model_arch, "%s", arch);
+  if (g && arch)
+  {
+    char k[128];
+    int64_t v = 0;
+    snprintf(k, sizeof k, "%s.embedding_length", arch);
+    if (gguf_int(gguf_kv(g, k), 0, &v) && v > 0 && v <= INT_MAX)
+      model_embd = (int)v;
+    snprintf(k, sizeof k, "%s.block_count", arch);
+    if (gguf_int(gguf_kv(g, k), 0, &v) && v > 0 && v <= INT_MAX)
+    {
+      int64_t nl = v, nextn = 0;
+      if (!strcmp(arch, "qwen4exp") || !strcmp(arch, "hy_v4_flash"))
+      {
+        snprintf(k, sizeof k, "%s.nextn_predict_layers", arch);
+        if (gguf_int(gguf_kv(g, k), 0, &nextn) && nextn > 0 && nextn < nl)
+          nl -= nextn;
+      }
+      else if (!strcmp(arch, "inkling2"))
+      {
+        int64_t passes = 0, ls = 0, le = 0;
+        if (gguf_int(gguf_kv(g, "inkling2.num_loops"), 0, &passes) && passes >= 2 &&
+            gguf_int(gguf_kv(g, "inkling2.loop.core_start"), 0, &ls) &&
+            gguf_int(gguf_kv(g, "inkling2.loop.core_end"), 0, &le) && le > ls)
+        {
+          const int64_t more = (passes - 1) * (le - ls);
+          if (more > 0 && more < nl)
+            nl -= more;
+        }
+      }
+      model_layers = (int)nl;
+    }
+  }
   const GgufKv *tmpl = g ? gguf_kv(g, "tokenizer.chat_template") : NULL;
   const GgufKv *pre = g ? gguf_kv(g, "tokenizer.ggml.pre") : NULL;
   api.d = arch ? dialect_resolve(arch, pre && pre->type == GGUF_STRING ? pre->v.s : NULL,
@@ -270,14 +312,55 @@ int main(int argc, char **argv)
     rc = cli_die(err);
     goto cleanup;
   }
+  api.eos2 = api.d->eos2 ? tokenizer_find(api.tok, api.d->eos2) : -1;
+  if (api.eos2 == api.eos)
+    api.eos2 = -1;
+  if (c.reasoning_effort[0])
+  {
+    char probe[256];
+    JsonBuf pj = {0};
+    json_puts(&pj, "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"reasoning_effort\":");
+    json_dump_string(&pj, c.reasoning_effort, strlen(c.reasoning_effort));
+    json_puts(&pj, "}");
+    Json *jb = !pj.oom ? json_parse(pj.p, pj.n, err) : NULL;
+    free(pj.p);
+    Request prq = {0};
+    const bool eok = jb && request_read_with(jb, api.d, false, api.preserve_thinking, api.preserve_set, 0.0, 1.0, 0,
+                                             0.0, API_TREE_MAX, NULL, NULL, &prq, err);
+    const bool valid_eff = eok && prq.mode == CHAT_THINKING &&
+                           (prq.level[0] || prq.effort > 0 || prq.effort_value != NULL);
+    if (valid_eff) /* canonical dialect form across level (Qwen/M5/Muse/Hy4), numeric (DS4), and JSON (Ink2) */
+    {
+      api.has_default_effort = true;
+      if (prq.level[0])
+        snprintf(api.reasoning_effort, sizeof api.reasoning_effort, "%s", prq.level);
+      api.default_effort = prq.effort;
+      api.default_effort_value = prq.effort_value;
+      prq.effort_value = NULL;
+    }
+    request_free(&prq);
+    json_free(jb);
+    if (!valid_eff)
+    {
+      snprintf(probe, sizeof probe, "osmos.json: reasoning_effort: %s",
+               err[0] ? err : "must be a valid thinking reasoning_effort for this model");
+      rc = cli_die(probe);
+      goto cleanup;
+    }
+  }
   if (!vision_of(&api, &c, !cli.want_check, err))
+  {
+    rc = cli_die(err);
+    goto cleanup;
+  }
+  if (c.calib[0] && !osmos_calib_check_file(c.calib, api.d->arch, err))
   {
     rc = cli_die(err);
     goto cleanup;
   }
   osmos_clear(err);
   char *args[CONFIG_ARGS_MAX];
-  if (!config_argv(&c, eng_bin, api.eos, api.d->answer_after, args, err))
+  if (!config_argv(&c, eng_bin, api.eos, api.eos2, api.d->answer_after, args, err))
   {
     rc = cli_die(err);
     goto cleanup;
@@ -296,9 +379,18 @@ int main(int argc, char **argv)
   }
   if (cli.want_check)
   {
-    printf("ok: model=%s pack=%s dialect=%s ctx=%u parallel=%u max_body_mb=%zu vision=%s recur=%s engine=%s\n",
+    const OsmosAdapterOverride aov = {(float)c.adapter_strength, c.adapter_rank,
+                                      c.adapter_layers[0] ? c.adapter_layers : NULL};
+    if (c.adapter[0] &&
+        !osmos_adapter_check_file_with(c.adapter, model_arch[0] ? model_arch : NULL, model_embd, model_layers, &aov,
+                                       err))
+    {
+      rc = cli_die(err);
+      goto cleanup;
+    }
+    printf("ok: model=%s pack=%s dialect=%s ctx=%u parallel=%u max_body_mb=%zu vision=%s recur=%s dense_quant=%s engine=%s\n",
            api.model, api.pack, api.d->arch, c.max_context, c.parallel, api.body_max >> 20,
-           api.vision.on ? "on" : "off", api.recur[0] ? api.recur : "off", eng_bin);
+           api.vision.on ? "on" : "off", api.recur[0] ? api.recur : "off", osmos_dq_name(c.dense_quant), eng_bin);
     rc = 0;
     goto cleanup;
   }
@@ -353,6 +445,7 @@ cleanup:
   if (engine_up)
     engine_destroy(&api.engine);
   api_vision_cleanup(&api.vision);
+  json_free(api.default_effort_value);
   if (api.tok)
     tokenizer_destroy(api.tok);
   if (api.wake_rfd >= 0)

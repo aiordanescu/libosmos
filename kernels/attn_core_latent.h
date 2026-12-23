@@ -346,7 +346,8 @@ inline bool run(const float* q, const void* ring, uint32_t ring_fmt, uint32_t sl
                                 uint32_t ckv_page_shift = 0) {
   if (!q || !ring || !pos || !sink || !o || !std::isfinite(scale) || !(scale > 0.0f) || !window ||
       window > OPS_MAX_WINDOW || slots < window || sel_cap > OPS_MAX_SELECT || max_sel > sel_cap || !heads ||
-      heads % kHeads || !head_dim || head_dim % kHeadDimAlign || head_dim % kStep || !n_tok || !scores ||
+      heads % kHeads || heads / kSmallHeads > launches::kMaxGridY || !head_dim || head_dim % kHeadDimAlign ||
+      head_dim % kStep || !n_tok || n_tok > launches::kMaxGridY || !scores ||
       (ckv && (!sel || !n_sel)) || floor < 0 || ckv_fmt > KV_FP4_POW2 || head_dim % kv_block((KvFmt) ckv_fmt) ||
       (ring_fmt != KV_FP8 && ring_fmt != KV_F32) || head_dim % kv_block((KvFmt) ring_fmt))
     return false;

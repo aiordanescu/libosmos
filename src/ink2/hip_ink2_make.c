@@ -59,6 +59,10 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
   f->no_int8 = o->no_int8;
   f->int4 = o->int4;
   f->int4_dense = o->int4_dense;
+  f->dq_mode = o->dense_quant;
+  f->dq_calib = o->calib;
+  f->has_calib = o->calib != NULL;
+  f->calib_hash = o->calib ? o->calib->identity : 0;
   f->bf16_mm = w->layer[0].q && ink2_type(w->layer[0].q) == QTYPE_BF16;
   f->w = w;
   f->v8 = o->values_q8;
@@ -84,7 +88,8 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
       f->q8_ok[l] = true, f->q8_any = true;
   }
   if (!ink2_upload(f, err))
-    return ink2_forward_destroy(f), NULL;
+    return f->dq_calib = NULL, ink2_forward_destroy(f), NULL;
+  f->dq_calib = NULL;
   f->ctrl_down_all_mm = g->loop.passes > 0;
   for (int l = g->loop.start; f->ctrl_down_all_mm && l < g->loop.end; l++)
     for (int c = 0; f->ctrl_down_all_mm && c < INK2_CTRLS; c++)
@@ -102,9 +107,15 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
     return ink2_forward_destroy(f), NULL;
   if (f->df && !ink2_df_make(f, err))
     return ink2_forward_destroy(f), NULL;
+  if (o->adapter && (o->adapter->n_embd != g->n_embd || o->adapter->n_layers != g->n_layers))
+    return osmos_fail(err, "adapter dimensions (%d x %d) mismatch model (%d x %d)", o->adapter->n_embd,
+                      o->adapter->n_layers, g->n_embd, g->n_layers),
+           ink2_forward_destroy(f), NULL;
+  if (!osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, f->ledger, &f->ad, err))
+    return ink2_forward_destroy(f), NULL;
 
   const uint64_t bufs_pre_exp = f->bufs.bytes;
-  f->fixed_bytes = f->bufs.bytes + f->dense_bytes +
+  f->fixed_bytes = f->bufs.bytes + f->dense_bytes + f->ad.bytes +
                    (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->df_buf.bufs.bytes : 0);
   const uint64_t budget = o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget;
   if (!ink2_experts(f, o->room, budget, o->picks, err) || !ink2_whole_tables(f, err) ||
@@ -170,7 +181,9 @@ void ink2_forward_destroy(Ink2Forward *f)
       free(f->L[l].scale[k]);
   if (f->dense_dev)
     gpu_free_table(f->ledger, f->w->model, f->dense_dev, NULL), f->dense_dev = NULL;
+  free(f->dq_m);
   free(f->w4_m);
+  osmos_adapter_gpu_free(&f->ad, f->ledger);
   gpu_bufs_free(&f->bufs);
   kv_pool_destroy(f->kv_pool);
   free(f->picks), free(f->picks_all), free(f->slot), free(f->m_at), free(f->m_by);
@@ -192,6 +205,10 @@ void ink2_forward_kv_shuffle(Ink2Forward *f, uint32_t seed)
 }
 
 bool ink2_forward_whole(const Ink2Forward *f) { return f && f->whole; }
+void ink2_forward_adapter_note(const Ink2Forward *f, char *out, size_t cap)
+{
+  osmos_adapter_gpu_note(f ? &f->ad : NULL, out, cap);
+}
 float ink2_forward_resident_frac(const Ink2Forward *f)
 {
   return !f ? 0.0f : (f->whole || !f->mem) ? 1.0f : membrane_resident_frac(f->mem);
@@ -215,4 +232,32 @@ const uint64_t *ink2_forward_picks(const Ink2Forward *f)
     f->picks_all[u] = (f->picks ? f->picks[u] : 0) + (uint64_t)d[u];
   free(d);
   return f->picks_all;
+}
+
+void ink2_forward_dq_note(const Ink2Forward *f, char *out, size_t cap)
+{
+  if (!out || !cap)
+    return;
+  out[0] = '\0';
+  if (!f || f->dq_mode == OSMOS_DQ_NONE)
+    return;
+  osmos_dq_note(f->dq_mode, f->dq_stats.n_q5k, f->dq_stats.n_q8, f->dq_stats.delta_bytes, f->dq_stats.calib_hits,
+                f->has_calib, out, cap);
+}
+
+bool ink2_calib_register(const Ink2Forward *f, OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  if (!f || !tap)
+    return osmos_fail(err, "ink2: invalid calibration register arguments");
+  const Gguf *m = f->w->model;
+  for (size_t i = 0; i < m->n_tensors; i++)
+  {
+    const GgufTensor *t = &m->tensors[i];
+    if (!f->dense_dev || !f->dense_dev[i] || t->n_dims != 2 || t == f->w->embed || t->dims[0] > UINT32_MAX ||
+        (f->w4_m && f->w4_m[i]))
+      continue;
+    if (!calib_tap_add_tensor(tap, t->name, f->dense_dev[i], (uint32_t)t->dims[0], err))
+      return false;
+  }
+  return true;
 }

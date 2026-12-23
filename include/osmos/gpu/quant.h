@@ -10,6 +10,13 @@ bool quant_dequant_f16(uint32_t type, const void *src, uint64_t values, void *ds
 bool quant_repack_q5k(const void *src, uint32_t rows, uint32_t cols, void *dst, void *stream);
 bool quant_repack_bf16r(const void *src, uint32_t rows, uint32_t cols, void *dst, void *stream);
 bool quant_pack_q4_0(const float *src, uint64_t values, void *dst, void *stream);
+bool quant_pack_q8_0(uint32_t src_type, const void *src, uint32_t rows, uint32_t cols, void *dst, void *stream);
+bool quant_pack_q5k(uint32_t src_type, const void *src, uint32_t rows, uint32_t cols, const float *imatrix, void *dst,
+                    void *stream);
+bool quant_pack_q5kr(uint32_t src_type, const void *src, uint32_t rows, uint32_t cols, const float *imatrix, void *dst,
+                     void *stream);
+bool quant_calib_accum_f32(const float *x, uint32_t xs, uint32_t n, uint32_t cols, float *sum_x2, void *stream);
+bool quant_calib_accum_x16(const void *x16, uint32_t n, uint32_t cols, float *sum_x2, void *stream);
 
 #include "osmos/model/qtype.h"
 

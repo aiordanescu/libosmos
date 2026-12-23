@@ -179,6 +179,7 @@ bool fwd_engram(Forward *f, int l, int nth, char *err)
                   (t->type == QTYPE_BF16 || ops_round_bf16(b->erow_f, vals, NULL)) &&
                   fwd_mat(f, L->eg_wkv, fwd_dev(f, L->eg_wkv), (hc + 1) * D, cols * hd, b->erow_f, cols * hd, n,
                           b->ekv, (hc + 1) * D) &&
+                  osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ENGRAM, l, b->ekv + (size_t)hc * D, n, (hc + 1) * D, NULL) &&
                   ops_engram_gate(b->h, b->ekv, f->eg_gate[l], hc, D, g->rms_eps, n, NULL);
   return ok || osmos_fail(err, "a GPU call failed (Engram)");
 }

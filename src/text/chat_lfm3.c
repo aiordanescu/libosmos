@@ -5,6 +5,7 @@
 
 #include "chat_qwen_impl.h"
 #include "osmos/text/chat_lfm3.h"
+#include "osmos/text/chat_part.h"
 #include "osmos/err.h"
 
 /* LFM3's template's render (osmos/text/chat_lfm3.h), its branches in its order */
@@ -16,8 +17,9 @@
 static bool media(const Json *it)
 {
   const Json *type = json_get(it, "type");
-  return is_jstr(type, "image") || is_jstr(type, "video") || is_jstr(type, "image_url") || is_jstr(type, "video_url") ||
-         json_get(it, "image") || json_get(it, "image_url") || json_get(it, "video") || json_get(it, "video_url");
+  const bool untyped = !type || type->type == JSON_NULL;
+  return chat_part_is_image(it) || is_jstr(type, "video") || is_jstr(type, "video_url") ||
+         (untyped && (chat_part_has_nonnull(it, "video") || chat_part_has_nonnull(it, "video_url")));
 }
 
 static bool part(JsonBuf *b, const Json *it, char *err)
@@ -31,7 +33,7 @@ static bool part(JsonBuf *b, const Json *it, char *err)
       return osmos_fail(err, "a content part's type holds a NUL byte");
     if (media(it))
       return osmos_fail(err, "an image or a video: osmos reads text only (no vision placeholder rendered)");
-    if (is_jstr(type, "text"))
+    if (chat_part_is_text(it))
     {
       const Json *t = json_get(it, "text");
       if (t && t->type == JSON_STRING)
@@ -227,9 +229,15 @@ static bool tool_items(JsonBuf *b, const Json *c, size_t *count, char *err)
   return true;
 }
 
+static const Json *tool_call_id_of(const Json *m)
+{
+  const Json *id = json_get(m, "tool_call_id");
+  return json_truthy(id) ? id : json_get(m, "call_id");
+}
+
 static bool same_call(const Json *a, const Json *b)
 {
-  const Json *x = json_get(a, "tool_call_id"), *y = json_get(b, "tool_call_id");
+  const Json *x = tool_call_id_of(a), *y = tool_call_id_of(b);
   return json_truthy(x) && json_truthy(y) && x->type == JSON_STRING && y->type == JSON_STRING && x->len == y->len &&
          !memcmp(x->s, y->s, x->len);
 }

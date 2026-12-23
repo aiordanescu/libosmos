@@ -14,19 +14,13 @@
 
 #include "api_util.h"
 #include "osmos/model/fnv.h"
+#include "osmos/text/chat_part.h"
+#include "osmos/vision/image.h"
 
 static bool is(const char *s, const char *lit) { return s && !strcmp(s, lit); }
 
-/* image part test: ignore JSON_NULL values on image / image_url keys (breaks SDKs that serialize null optionals) */
-static bool image_part(const Json *p)
-{
-  if (!p || p->type != JSON_OBJECT)
-    return false;
-  const char *type = json_str(p, "type");
-  const Json *im = json_get(p, "image"), *iu = json_get(p, "image_url");
-  return is(type, "image") || is(type, "image_url") || is(type, "input_image") || (im && im->type != JSON_NULL) ||
-         (iu && iu->type != JSON_NULL);
-}
+/* shared contract with chat renderers (chat_part.h) */
+static bool image_part(const Json *p) { return chat_part_is_image(p); }
 
 static const Json *url_of(const Json *p)
 {
@@ -205,21 +199,24 @@ static bool one(const ApiVision *cfg, const Json *url, ApiImage *im, bool *oom, 
   im->format = format_of(im->bytes, im->n, &im->width, &im->height);
   if (!im->format || strcmp(im->format, mime))
     return osmos_fail(err, "an image's bytes not the %s its URL says (PNG and JPEG are taken)", mime);
-  if (!im->width || !im->height || (uint64_t)im->width * im->height > cfg->max_pixels)
+  if (!im->width || !im->height || im->width > VISION_IMAGE_SIDE_MAX || im->height > VISION_IMAGE_SIDE_MAX ||
+      (uint64_t)im->width * im->height > cfg->max_pixels)
     return osmos_fail(err, "an image of %ux%u: no pixels or past %llu", im->width, im->height,
                       (unsigned long long)cfg->max_pixels);
   im->hash = fnv(im->bytes, im->n, FNV_SEED);
   return true;
 }
 
-bool api_images_read_ex(const ApiVision *cfg, const Json *messages, ApiImages *out, bool *oom, char err[OSMOS_ERR])
+bool api_images_read_ordered(const ApiVision *cfg, const Json *messages, const size_t *order, ApiImages *out, bool *oom,
+                             char err[OSMOS_ERR])
 {
   memset(out, 0, sizeof *out);
   if (oom)
     *oom = false;
   for (size_t i = 0; messages && messages->type == JSON_ARRAY && i < messages->n; i++)
   {
-    const Json *m = messages->item[i], *c = json_get(m, "content");
+    const size_t idx = order ? order[i] : i;
+    const Json *m = idx < messages->n ? messages->item[idx] : NULL, *c = json_get(m, "content");
     for (size_t k = 0; c && c->type == JSON_ARRAY && k < c->n; k++)
     {
       const Json *p = c->item[k];
@@ -256,6 +253,11 @@ bool api_images_read_ex(const ApiVision *cfg, const Json *messages, ApiImages *o
     }
   }
   return true;
+}
+
+bool api_images_read_ex(const ApiVision *cfg, const Json *messages, ApiImages *out, bool *oom, char err[OSMOS_ERR])
+{
+  return api_images_read_ordered(cfg, messages, NULL, out, oom, err);
 }
 
 bool api_images_read(const ApiVision *cfg, const Json *messages, ApiImages *out, char err[OSMOS_ERR])

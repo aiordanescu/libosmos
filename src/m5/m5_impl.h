@@ -23,6 +23,7 @@
 #include "osmos/mem/tier.h"
 #include "osmos/model/moe_route.h"
 #include "osmos/model/qtype.h"
+#include "osmos/run/adapter_gpu.h"
 #include "osmos/run/gpu.h"
 
 /* m5 enables WMMA matrix cores for BF16 as well as QTYPE_MM types (MXFP8, MXFP4, etc.) */
@@ -79,12 +80,19 @@ struct M5Forward
   bool int4, int4_dense, w4a4_experts;
   uint8_t *w4_m, *w4_ov;
   int64_t w4_dense_delta;
+  OsmosDenseQuant dq_mode;
+  const OsmosCalib *dq_calib; /* borrowed only during resident upload */
+  uint64_t calib_id;
+  bool has_calib;
+  uint32_t *dq_m, *dq_ov;
+  GpuDqStats dq_stats;
   uint8_t *w4_q, *w4_hq;
   float *w4_sx, *w4_hsx;
   int32_t *w4_gidx, *w4_cnt, *w4_xrow;
   const void **w4_wptr;
   uint32_t mtp_depth;
   uint64_t identity;
+  OsmosAdapterGpu ad;
 
   void *st;
   void *wait_ev;
@@ -205,6 +213,8 @@ struct M5Forward
   uint32_t rows, kept_rows;
   OsmosProbe probe;
   void *probe_arg;
+  m5_tap_fn tap;
+  void *tap_arg;
   GpuBufs bufs;
 
   /* Per-stage CUDA Graph cache for decode (whole=yes, !read; dense ix_bucket=0 and power-of-2 sparse buckets) */
@@ -343,12 +353,25 @@ static inline bool m5_in_joint(const M5Forward *f, const GgufTensor *t)
   return false;
 }
 
+static inline uint32_t m5_dq_type(const M5Forward *f, const GgufTensor *t)
+{
+  if (!f || !t)
+    return 0u;
+  const Gguf *o = f->w->overlay;
+  if (f->dq_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
+    return f->dq_ov[t - o->tensors];
+  const Gguf *m = f->w->model;
+  if (f->dq_m && m && t >= m->tensors && t < m->tensors + m->n_tensors)
+    return f->dq_m[t - m->tensors];
+  return 0u;
+}
+
 /* Q5_K dense matrices whose rows are whole MM_TILEs (and cols whole Q5_K blocks) are repacked at upload to Q5_KR
    for coalesced tiled decode/prefill; token_embd.weight and joint-concatenated tensors stay row-major */
 static inline bool m5_repacks_q5k(const M5Forward *f, const GgufTensor *t)
 {
-  return t && t != f->w->embed && !m5_is_w4a4(f, t) && !m5_in_joint(f, t) && t->type == QUANT_Q5_K && t->n_dims == 2 &&
-         t->dims[1] % MM_TILE == 0 && t->dims[0] % QUANT_Q5_K_VALUES == 0;
+  return t && t != f->w->embed && !m5_is_w4a4(f, t) && !m5_dq_type(f, t) && !m5_in_joint(f, t) &&
+         t->type == QUANT_Q5_K && t->n_dims == 2 && t->dims[1] % MM_TILE == 0 && t->dims[0] % QUANT_Q5_K_VALUES == 0;
 }
 
 #ifdef OSMOS_HAS_CUDA_GRAPHS
@@ -400,7 +423,12 @@ static inline bool m5_graph_exec(struct M5GraphEntry *cache, uint32_t *n_cache, 
 #endif
 static inline uint32_t m5_type(const M5Forward *f, const GgufTensor *t)
 {
-  return m5_is_w4a4(f, t) ? M5_TYPE_W4A4 : m5_repacks_q5k(f, t) ? QUANT_Q5_KR : t->type;
+  if (m5_is_w4a4(f, t))
+    return M5_TYPE_W4A4;
+  const uint32_t dqt = m5_dq_type(f, t);
+  if (dqt)
+    return dqt;
+  return m5_repacks_q5k(f, t) ? QUANT_Q5_KR : t->type;
 }
 static inline bool m5_side_fits_d(const M5Forward *f, uint32_t n)
 {

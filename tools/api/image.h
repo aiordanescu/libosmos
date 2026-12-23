@@ -10,11 +10,11 @@
 #include "osmos/err.h"
 #include "osmos/serve/gen.h"
 #include "osmos/text/json.h"
+#include "osmos/vision/vision.h"
 
 /* an image's own pixels at most unless osmos.json says fewer: 8192 x 8192 (192 MiB of RGB decoded) */
 #define API_IMAGE_PIXELS 67108864ull
-#define API_VISION_TOKENS_DEFAULT 1024u
-#define API_VISION_TOKENS_MIN 64u
+#define API_VISION_TOKENS_MIN OSMOS_VISION_MIN_TOKENS
 #define API_VISION_TOKENS_MAX 16384u
 
 /* osmos.json's vision: a server that takes images (osmos-serve's --vision or --vision-rows), its caps */
@@ -46,7 +46,10 @@ typedef struct ApiImages
   size_t n;
 } ApiImages;
 
-/* reads and validates all image parts in user and tool messages; sets *oom true on allocation failure (HTTP 500 vs 400) */
+/* reads and validates all image parts in user and tool messages; order (if non-NULL, length messages->n) specifies
+   rendered message order so image indices match reordered tool-result placeholders. Sets *oom true on OOM (500 vs 400) */
+bool api_images_read_ordered(const ApiVision *cfg, const Json *messages, const size_t *order, ApiImages *out, bool *oom,
+                             char err[OSMOS_ERR]);
 bool api_images_read_ex(const ApiVision *cfg, const Json *messages, ApiImages *out, bool *oom, char err[OSMOS_ERR]);
 bool api_images_read(const ApiVision *cfg, const Json *messages, ApiImages *out, char err[OSMOS_ERR]);
 void api_images_free(ApiImages *im);

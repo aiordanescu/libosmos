@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "chat_m5_impl.h"
+#include "osmos/text/chat_part.h"
 
 void m5chat_agg_free(M5AggMsg *a, size_t n)
 {
@@ -132,7 +133,7 @@ static bool append_msg(M5AggMsg *agg, const Json *msg, const Json *bmsg, JsonBuf
       if (blk->type != JSON_OBJECT)
         return free(mt.p), osmos_fail(err, "each content chunk must be an object");
       const Json *ty = json_get(bblk, "type");
-      if (is_jstr(ty, "text"))
+      if (chat_part_is_text(bblk))
       {
         const Json *tx = json_get(blk, "text"), *btx = json_get(bblk, "text");
         if (!tx || tx->type != JSON_STRING)
@@ -153,7 +154,7 @@ static bool append_msg(M5AggMsg *agg, const Json *msg, const Json *bmsg, JsonBuf
         }
         if (!flush_texts(agg, tb, err))
           return free(mt.p), false;
-        if (is_jstr(ty, "image") || is_jstr(ty, "image_url"))
+        if (chat_part_is_image(bblk))
         {
           if (!push_chunk(agg, (M5Chunk){M5_CK_IMG, M5CHAT_IMAGE_PAD, strlen(M5CHAT_IMAGE_PAD), false, true}))
             return free(mt.p), osmos_fail(err, "out of memory");
@@ -363,4 +364,76 @@ M5AggMsg *m5chat_read(const Json *messages, const Json *branch, size_t *na_out, 
     return m5chat_agg_free(agg, na), NULL;
   *na_out = na;
   return agg;
+}
+
+bool m5chat_message_order(const Json *messages, size_t *order, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!messages || messages->type != JSON_ARRAY || (!order && messages->n))
+    return true;
+  for (size_t i = 0; i < messages->n; i++)
+    order[i] = i;
+  const Json **pend_calls = NULL;
+  size_t n_pend = 0;
+  bool ok = true;
+  for (size_t i = 0; ok && i < messages->n;)
+  {
+    const int r = role_of(messages->item[i], NULL);
+    if (!r)
+      break;
+    size_t j = i + 1;
+    if (r != M5_R_SYS)
+      while (j < messages->n && role_of(messages->item[j], NULL) == r)
+        j++;
+    if (r == M5_R_TOOL)
+    {
+      size_t *ord = malloc((j - i) * sizeof *ord);
+      if (!ord)
+        ok = osmos_fail(err, "out of memory");
+      else
+      {
+        char oerr[OSMOS_ERR] = "";
+        if (order_tools(messages, i, j, pend_calls, n_pend, ord, oerr))
+        {
+          for (size_t k = 0; k < j - i; k++)
+            order[i + k] = i + ord[k];
+        }
+        else if (!strcmp(oerr, "out of memory"))
+          ok = osmos_fail(err, "out of memory");
+        free(ord);
+      }
+      free(pend_calls), pend_calls = NULL, n_pend = 0;
+    }
+    else
+    {
+      free(pend_calls), pend_calls = NULL, n_pend = 0;
+      if (r == M5_R_ASST && j < messages->n && role_of(messages->item[j], NULL) == M5_R_TOOL)
+      {
+        size_t cap = 0;
+        for (size_t k = i; ok && k < j; k++)
+        {
+          const Json *tcs = json_get(messages->item[k], "tool_calls");
+          if (tcs && tcs->type == JSON_ARRAY)
+            for (size_t c = 0; c < tcs->n; c++)
+            {
+              if (n_pend == cap)
+              {
+                const size_t nc = cap ? cap * 2 : 4;
+                const Json **p = realloc(pend_calls, nc * sizeof *p);
+                if (!p)
+                {
+                  ok = osmos_fail(err, "out of memory");
+                  break;
+                }
+                pend_calls = p, cap = nc;
+              }
+              pend_calls[n_pend++] = tcs->item[c];
+            }
+        }
+      }
+    }
+    i = j;
+  }
+  free(pend_calls);
+  return ok;
 }

@@ -6,6 +6,8 @@
 #include <stdint.h>
 
 #include "osmos/gpu/kept.h"
+#include "osmos/model/adapter.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/mrope.h"
 #include "osmos/model/state_io.h"
 #include "osmos/run/fit.h"
@@ -72,6 +74,10 @@ typedef struct Q4xOptions
   uint32_t lanes;  /* planned concurrent sequence lanes for discrete-GPU VRAM reserve sizing (0: 1 lane) */
   int devices[8];  /* explicit GPU device IDs for multi-GPU layer split (n_devices <= 1: single current device) */
   uint32_t n_devices;
+  OsmosDenseQuant dense_quant; /* opt-in dynamic GPU dense quantization (--q8-dense / --q5k-dense) */
+  const OsmosCalib *calib;     /* optional borrowed imatrix calibration weights for Q5_K */
+  const OsmosAdapter *adapter; /* engine-wide residual-direction adapter (osmos/model/adapter.h; NULL: none) */
+  OsmosAdapterOverride adapter_ov;
 } Q4xOptions;
 
 /* a step's image rows (osmos/run/engine.h's OsmosSpan): the step's tokens t .. t + n - 1 take rows [n][n_embd] F32
@@ -88,6 +94,8 @@ Q4xForward *q4x_forward_create(const Q4xWeights *w, const Q4xMtp *mtp, uint32_t 
 Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, const Q4xOptions *o, char err[OSMOS_ERR]);
 void q4x_forward_destroy(Q4xForward *f);
 void q4x_forward_probe(Q4xForward *f, OsmosProbe fn, void *arg);
+typedef void (*q4x_tap_fn)(void *arg, int layer, const float *dev_h, uint32_t n, uint32_t hc, uint32_t dim);
+void q4x_forward_tap(Q4xForward *f, q4x_tap_fn fn, void *arg);
 /* the build's bytes (its fixed part and its experts' pinned host slots) */
 uint64_t q4x_kv_page_bytes(const Q4xGeometry *g, bool has_mtp, uint32_t attn_slots);
 uint64_t q4x_forward_bytes(const Q4xForward *f);
@@ -95,12 +103,16 @@ uint64_t q4x_forward_kv_bytes(const Q4xForward *f);
 uint32_t q4x_forward_kv_pages(const Q4xForward *f);
 uint32_t q4x_forward_kv_used(const Q4xForward *f);
 const char *q4x_forward_recur_line(const Q4xForward *f); /* the looped adapter's load line (recur_line), "" none */
+void q4x_forward_adapter_note(const Q4xForward *f, char *out, size_t cap);
 bool q4x_forward_kv_full(const Q4xForward *f);
 void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed);
 bool q4x_forward_whole(const Q4xForward *f);
 float q4x_forward_resident_frac(const Q4xForward *f);
 void q4x_forward_extra_mem(const Q4xForward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
                            size_t note_cap);
+struct OsmosCalibTap;
+void q4x_forward_dq_note(const Q4xForward *f, char *out, size_t cap);
+bool q4x_calib_register(const Q4xForward *f, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us);
 /* npu_run's calls, launches and the host's time in them; the parts wanted, and those the tables' whole entries gave */
 void q4x_forward_npu_stats(const Q4xForward *f, uint64_t *calls, uint64_t *parts, double *wait_us, uint64_t *wanted,

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -233,11 +234,14 @@ static void finish_active_conns(Api *a, ConnSlot slots[API_CONNS_MAX], int wait_
   }
 }
 
-static void reject_fast(int fd, const char *msg)
+static void reject_fast(Api *a, int fd, const char *msg)
 {
   const struct timeval quick = {0, API_REJECT_TIMEO_US};
   (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &quick, sizeof quick);
-  http_error_head(&(Http){.fd = fd}, 503, msg, NULL, NULL, API_RETRY_AFTER_BUSY);
+  Http h = {.fd = fd};
+  const uint64_t seq = atomic_fetch_add_explicit(&a->next_req_id, 1, memory_order_relaxed) + 1;
+  snprintf(h.req_id, sizeof h.req_id, "req-%s%" PRIu64, a->boot_tag, seq);
+  http_error_head(&h, 503, msg, NULL, NULL, API_RETRY_AFTER_BUSY);
   http_linger(fd, false);
   close(fd);
 }
@@ -334,7 +338,7 @@ int server_run(Api *a, int lfd)
       pthread_mutex_unlock(&a->conn_mu);
       if (slot < 0)
       {
-        reject_fast(fd, "too many connections");
+        reject_fast(a, fd, "too many connections");
         continue;
       }
       if (pthread_create(&slots[slot].tid, NULL, conn_worker, &slots[slot]))
@@ -344,7 +348,7 @@ int server_run(Api *a, int lfd)
         if (a->conns == 0)
           pthread_cond_broadcast(&a->conn_cv);
         pthread_mutex_unlock(&a->conn_mu);
-        reject_fast(fd, "no thread for it");
+        reject_fast(a, fd, "no thread for it");
         continue;
       }
     }

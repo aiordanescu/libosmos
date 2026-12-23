@@ -65,6 +65,19 @@ static bool valid_token(const char *s, size_t n)
   return true;
 }
 
+static bool valid_req_id(const char *v, size_t n)
+{
+  if (!n || n > 128)
+    return false;
+  for (size_t i = 0; i < n; i++)
+  {
+    const unsigned char c = (unsigned char)v[i];
+    if (c < 0x21 || c > 0x7e)
+      return false;
+  }
+  return true;
+}
+
 static bool valid_header_list(const char *v, size_t n)
 {
   for (size_t i = 0; i < n; i++)
@@ -157,7 +170,8 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
   memcpy(h->path, sp1 + 1, plen), h->path[plen] = 0;
   rd->http10 = (sp2[8] == '0');
   size_t length = 0;
-  bool has_length = false, has_te = false, has_origin = false, has_host = false, has_auth = false, cont = false;
+  bool has_length = false, has_te = false, has_origin = false, has_host = false, has_auth = false, has_req_id = false,
+       cont = false;
   for (char *l = (char *)rl_end + 2; l < end;)
   {
     char *le = memmem(l, (size_t)(end + 2 - l), "\r\n", 2);
@@ -228,6 +242,14 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
               h->req_headers[cur + 2 + vn] = 0;
       }
     }
+    else if (hdr_is(l, nlen, "X-Request-Id"))
+    {
+      if (!has_req_id && valid_req_id(v, vn) && vn < sizeof h->req_id)
+        memcpy(h->req_id, v, vn), h->req_id[vn] = 0;
+      else
+        h->req_id[0] = 0;
+      has_req_id = true;
+    }
     else if (hdr_is(l, nlen, "Expect"))
     {
       if (vn != 12 || strncasecmp(v, "100-continue", 12))
@@ -239,9 +261,7 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
   }
   if (has_te && has_length)
     return free(head), osmos_fail(err, "both Content-Length and Transfer-Encoding"), 400;
-  if (!strcmp(h->method, "POST") && !has_length && !has_te)
-    return free(head), osmos_fail(err, "a POST without Content-Length"), 411;
   rd->buf = head, rd->len = n, rd->body_off = (size_t)(end + 4 - head);
-  rd->content_len = length, rd->chunked = has_te, rd->cont = cont, rd->deadline = deadline;
+  rd->content_len = length, rd->has_length = has_length, rd->chunked = has_te, rd->cont = cont, rd->deadline = deadline;
   return 0;
 }

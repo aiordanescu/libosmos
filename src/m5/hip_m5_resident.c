@@ -1,6 +1,9 @@
 /* Mistral 5 resident weight upload, overlay resolution, F32 norm conversion, joint concatenation & MTP draft head */
+#include <errno.h>
+#include <fcntl.h>
 #include <hip/hip_runtime_api.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include "m5_impl.h"
 #include "osmos/err.h"
@@ -100,6 +103,76 @@ static bool not_resident_ov(const GgufTensor *t, void *arg)
   return !m5_stage_owns_tensor(f, t);
 }
 
+static bool m5_w4_will_take(const M5Forward *f, const GgufTensor *t)
+{
+  if (!f->int4 || !t || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX ||
+      !w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return false;
+  const M5Weights *w = f->w;
+  const M5Geometry *g = &w->geo;
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+  {
+    const M5Layer *L = &w->layer[l];
+    if (g->is_gdp[l] && (t == L->gdp_qkv || t == L->gdp_o_gate))
+      return true;
+    if (!g->is_gdp[l] && t == L->dsa.q)
+      return true;
+    if (g->ffn_kind[l] == M5_FFN_DENSE && (t == L->ffn_up || t == L->ffn_down))
+      return true;
+    if (g->ffn_kind[l] == M5_FFN_MOE &&
+        (t == L->moe.lat_down || t == L->moe.lat_up || t == L->moe.sh_up || t == L->moe.sh_down))
+      return true;
+  }
+  return false;
+}
+
+/* Eligible for dynamic dense quantization (--q8-dense / --q5k-dense): keep sensitive state-boundary projections
+   (gdp_decay, gdp_beta, gdp_out, moe.lat_down, moe.lat_up, routers, DSA indexers, embed, MTP linear) in source
+   precision. DSA k/v/out and the shared experts go to Q8_0 but never to Q5_K. */
+static bool m5_dq_eligible(const M5Forward *f, const GgufTensor *t)
+{
+  const M5Weights *w = f->w;
+  const M5Geometry *g = &w->geo;
+  if (!t || t->n_dims != 2 || t == w->embed)
+    return false;
+  if (f->is_primary && t == w->output)
+    return true;
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+  {
+    const M5Layer *L = &w->layer[l];
+    if (g->is_gdp[l])
+    {
+      if (t == L->gdp_qkv || t == L->gdp_o_gate)
+        return true;
+    }
+    else if (t == L->dsa.q)
+      return true;
+    else if (t == L->dsa.k || t == L->dsa.v || t == L->dsa.out)
+      return osmos_dq_takes_sensitive(f->dq_mode);
+    if (g->ffn_kind[l] == M5_FFN_DENSE && (t == L->ffn_up || t == L->ffn_down))
+      return true;
+    if (g->ffn_kind[l] == M5_FFN_MOE && (t == L->moe.sh_up || t == L->moe.sh_down))
+      return osmos_dq_takes_sensitive(f->dq_mode);
+  }
+  if (f->is_primary && f->has_mtp)
+  {
+    const M5MtpLayer *m = &w->mtp;
+    if (t == m->dsa.q)
+      return true;
+    if (t == m->dsa.k || t == m->dsa.v || t == m->dsa.out || t == m->moe.sh_up || t == m->moe.sh_down)
+      return osmos_dq_takes_sensitive(f->dq_mode);
+  }
+  return false;
+}
+
+static uint32_t m5_dq_policy(const GgufTensor *t, void *arg)
+{
+  const M5Forward *f = (const M5Forward *)arg;
+  if (f->dq_mode == OSMOS_DQ_NONE || !m5_dq_eligible(f, t) || m5_w4_will_take(f, t))
+    return 0u;
+  return osmos_dq_target_type(f->dq_mode, t->type, t->dims[1], t->dims[0]);
+}
+
 static bool as_f32(M5Forward *f, const GgufTensor *t, const float **out, bool *needs_sync)
 {
   if (!t)
@@ -179,17 +252,18 @@ static bool try_join(M5Forward *f, const GgufTensor *const *t, int k, void **slo
   *slot = NULL;
   if (k < 2)
     return true;
-  const uint32_t ty = t[0]->type;
-  if (m5_repacks_q5k(f, t[0]) || m5_is_w4a4(f, t[0]))
-    return true; /* Q5_K / W4H32 dense matrices repack individually (mv_joint takes row-major types only) */
+  const uint32_t ty = m5_type(f, t[0]);
+  if (ty == QUANT_Q5_KR || ty == M5_TYPE_W4A4 || m5_repacks_q5k(f, t[0]))
+    return true; /* Q5_KR / W4H32 dense matrices stay unconcatenated (mv_joint takes row-major types only) */
   const bool ov0 = in_gguf(f->w->overlay, t[0]);
   for (int i = 1; i < k; i++)
-    if (t[i]->type != ty || m5_repacks_q5k(f, t[i]) || m5_is_w4a4(f, t[i]) || in_gguf(f->w->overlay, t[i]) != ov0)
+    if (m5_type(f, t[i]) != ty || m5_repacks_q5k(f, t[i]) || in_gguf(f->w->overlay, t[i]) != ov0)
       return true;
   const Gguf *g = ov0 ? f->w->overlay : f->w->model;
   void **dev = ov0 ? f->ov_dev : f->dev;
   bool *ij = ov0 ? f->in_joint_ov : f->in_joint;
-  return gpu_joint_concat(&f->bufs, f->ledger, g, dev, ij, t, k, slot) != NULL;
+  const uint32_t *dqt = ov0 ? f->dq_ov : f->dq_m;
+  return gpu_joint_concat_dq(&f->bufs, f->ledger, g, dev, ij, dqt, t, k, slot) != NULL;
 }
 
 static bool build_joints(M5Forward *f, char *err)
@@ -211,7 +285,9 @@ static bool build_joints(M5Forward *f, char *err)
       if (ok)
       {
         if (f->j_gdp[gi])
-          f->j_gdp_db[gi] = (uint8_t *)f->j_gdp[gi] + L->gdp_qkv->bytes + L->gdp_o_gate->bytes;
+          f->j_gdp_db[gi] = (uint8_t *)f->j_gdp[gi] +
+                            gpu_tensor_bytes_dq(L->gdp_qkv, m5_dq_type(f, L->gdp_qkv)) +
+                            gpu_tensor_bytes_dq(L->gdp_o_gate, m5_dq_type(f, L->gdp_o_gate));
         else
         {
           const GgufTensor *qo[2] = {L->gdp_qkv, L->gdp_o_gate};
@@ -240,6 +316,87 @@ static bool build_joints(M5Forward *f, char *err)
   return ok || gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (joint matrices)");
 }
 
+static bool pread_all(int fd, void *buf, size_t n, uint64_t off)
+{
+  uint8_t *p = (uint8_t *)buf;
+  size_t done = 0;
+  while (done < n)
+  {
+    const ssize_t r = pread(fd, p + done, n - done, (off_t)(off + done));
+    if (r < 0)
+    {
+      if (errno == EINTR)
+        continue;
+      return false;
+    }
+    if (r == 0)
+      return false;
+    done += (size_t)r;
+  }
+  return true;
+}
+
+/* Stream-build Q4_0 MTP shortlist head directly from source GGUF when w->output is tiled QUANT_Q5_KR on GPU. */
+static bool build_mtp_head_from_file(M5Forward *f, uint32_t dv, uint32_t D, char *err)
+{
+  const GgufTensor *t = f->w->output;
+  const Gguf *g = in_gguf(f->w->overlay, t) ? f->w->overlay : f->w->model;
+  if (!t || !g || !t->dims[1] || (t->bytes % t->dims[1]) != 0 || (t->type != QTYPE_F32 && !quant_known(t->type)))
+    return true;
+  const bool src_f32 = t->type == QTYPE_F32;
+  const uint64_t src_rb = t->bytes / t->dims[1];
+  const uint64_t dst_rb = (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
+  const uint64_t bytes = (uint64_t)dv * dst_rb;
+  const uint32_t chunk = dv < 4096u ? dv : 4096u;
+  const uint64_t stage_b = (uint64_t)chunk * src_rb;
+  const uint64_t tmp_b = (uint64_t)chunk * D * sizeof(float);
+  int fd = open(g->paths[t->file], O_RDONLY);
+  void *pin = NULL, *stage = NULL, *q = NULL;
+  float *tmp = NULL;
+  const char *io_err = fd < 0 ? "m5: cannot open GGUF for MTP draft head" : NULL;
+  bool ok = !io_err && ledger_host_malloc(f->ledger, &pin, stage_b, 0) == hipSuccess &&
+            ledger_malloc(f->ledger, &stage, stage_b) == hipSuccess &&
+            (src_f32 || ledger_malloc(f->ledger, (void **)&tmp, tmp_b) == hipSuccess) &&
+            ledger_malloc(f->ledger, &q, bytes) == hipSuccess;
+  for (uint32_t r = 0; ok && r < dv; r += chunk)
+  {
+    const uint32_t m = dv - r < chunk ? dv - r : chunk;
+    const size_t nb = (size_t)((uint64_t)m * src_rb);
+    if (!pread_all(fd, pin, nb, t->offset + (uint64_t)r * src_rb))
+    {
+      io_err = "m5: read failed building MTP draft head";
+      ok = false;
+      break;
+    }
+    const float *src_f = src_f32 ? (const float *)stage : tmp;
+    ok = hipMemcpyAsync(stage, pin, nb, hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess &&
+         (src_f32 || quant_dequant(t->type, stage, (uint64_t)m * D, tmp, f->st)) &&
+         quant_pack_q4_0(src_f, (uint64_t)m * D, (uint8_t *)q + (uint64_t)r * dst_rb, f->st) &&
+         gpu_stream_drain(f->st);
+  }
+  if (!ok)
+    (void)gpu_stream_drain(f->st);
+  if (tmp)
+    (void)ledger_free(f->ledger, tmp);
+  if (stage)
+    (void)ledger_free(f->ledger, stage);
+  if (pin)
+    ledger_host_free(f->ledger, pin);
+  if (fd >= 0)
+    close(fd);
+  if (!ok)
+  {
+    if (q)
+      (void)ledger_free(f->ledger, q);
+    return io_err ? osmos_fail(err, "%s", io_err) : gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (MTP draft head)");
+  }
+  f->mtp_head = q;
+  if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->mtp_head, bytes))
+    return ledger_free(f->ledger, f->mtp_head), f->mtp_head = NULL, osmos_fail(err, "out of memory (MTP draft head)");
+  f->mtp_head_type = QTYPE_Q4_0;
+  return true;
+}
+
 /* Optional quantized shortlist draft-only lm_head (Q4_0: 113 MiB, 3.5x faster MTP head, 0-ULP lossless trunk verify) */
 static bool build_mtp_head(M5Forward *f, char *err)
 {
@@ -248,11 +405,17 @@ static bool build_mtp_head(M5Forward *f, char *err)
   const M5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
   const uint32_t dv = M5_MTP_VOCAB < V ? M5_MTP_VOCAB : V;
-  if (D % QTYPE_Q8_0_VALUES != 0 || !quant_known(f->w->output->type))
+  if (D % QTYPE_Q8_0_VALUES != 0)
     return true;
-  const uint64_t rb = f->w->output->bytes / (uint64_t)V;
+  const uint32_t dqt = m5_dq_type(f, f->w->output);
+  if (dqt == QUANT_Q5_KR)
+    return build_mtp_head_from_file(f, dv, D, err);
+  const uint32_t out_ty = dqt ? dqt : f->w->output->type;
+  if (!quant_known(out_ty))
+    return true;
+  const uint64_t rb = gpu_tensor_bytes_dq(f->w->output, dqt) / (uint64_t)V;
   const uint64_t bytes = (uint64_t)dv * (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
-  if (!gpu_q4_rows(f->ledger, f->w->output->type, m5_dev(f, f->w->output), rb, dv, D, &f->mtp_head))
+  if (!gpu_q4_rows(f->ledger, out_ty, m5_dev(f, f->w->output), rb, dv, D, &f->mtp_head))
     return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (MTP draft head)");
   if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->mtp_head, bytes))
     return ledger_free(f->ledger, f->mtp_head), f->mtp_head = NULL, osmos_fail(err, "out of memory (MTP draft head)");
@@ -280,7 +443,7 @@ static bool repack_q5k_table(M5Forward *f, const Gguf *g, void **dev, const bool
 
 static bool repack_one_w4a4(M5Forward *f, const GgufTensor *t, char *err)
 {
-  if (!t)
+  if (!t || m5_dq_type(f, t))
     return true;
   const bool ov = in_gguf(f->w->overlay, t);
   const Gguf *g = ov ? f->w->overlay : f->w->model;
@@ -331,12 +494,24 @@ static bool repack_w4a4_dense(M5Forward *f, char *err)
 bool m5_resident_load(M5Forward *f, char *err)
 {
   const M5Weights *w = f->w;
+  const gpu_dq_policy pol = f->dq_mode != OSMOS_DQ_NONE ? m5_dq_policy : NULL;
+  GpuDqStats ov_stats = {0};
   /* repack_w4a4_dense runs BEFORE build_joints so joints never pack W4H32 tensors; build_mtp_head runs before
      repack_q5k_table because gpu_q4_rows dequants row-major output.weight */
-  return gpu_upload_table(f->ledger, w->model, GPU_READ_PIECE, not_resident_model, f, &f->dev, err) &&
-         (!w->overlay ||
-          gpu_upload_table(f->ledger, w->overlay, GPU_READ_PIECE, not_resident_ov, f, &f->ov_dev, err)) &&
-         convert_f32_params(f, err) && repack_w4a4_dense(f, err) && build_joints(f, err) && build_mtp_head(f, err) &&
-         repack_q5k_table(f, w->model, f->dev, f->in_joint, err) &&
+  bool ok = gpu_upload_table_dq(f->ledger, w->model, GPU_READ_PIECE, not_resident_model, f, pol, f, f->dq_calib, f->st,
+                                &f->dev, &f->dq_m, &f->dq_stats, err) &&
+            (!w->overlay ||
+             gpu_upload_table_dq(f->ledger, w->overlay, GPU_READ_PIECE, not_resident_ov, f, pol, f, f->dq_calib, f->st,
+                                 &f->ov_dev, &f->dq_ov, &ov_stats, err));
+  if (ok)
+  {
+    f->dq_stats.n_q5k += ov_stats.n_q5k;
+    f->dq_stats.n_q8 += ov_stats.n_q8;
+    f->dq_stats.calib_hits += ov_stats.calib_hits;
+    f->dq_stats.delta_bytes += ov_stats.delta_bytes;
+  }
+  f->dq_calib = NULL;
+  return ok && convert_f32_params(f, err) && repack_w4a4_dense(f, err) && build_joints(f, err) &&
+         build_mtp_head(f, err) && repack_q5k_table(f, w->model, f->dev, f->in_joint, err) &&
          repack_q5k_table(f, w->overlay, f->ov_dev, f->in_joint_ov, err);
 }

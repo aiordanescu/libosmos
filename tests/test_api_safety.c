@@ -225,12 +225,31 @@ static void test_a9_config_hardening(void)
   CHECK(config_read(dir, &c, err));
   CHECK(c.max_context == 65536u && c.kv_tokens == 16384u);
   char *argv[CONFIG_ARGS_MAX];
-  CHECK(config_argv(&c, "/bin/true", 1, NULL, argv, err));
+  CHECK(config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
   bool saw_budget_12 = false;
   for (int i = 0; argv[i]; i++)
     if (!strcmp(argv[i], "--budget") && argv[i + 1] && !strcmp(argv[i + 1], "12"))
       saw_budget_12 = true;
   CHECK(saw_budget_12);
+  /* secondary eos2 forwarded as comma-separated --eos id1,id2 (and deduplicated when eos2 == eos) */
+  CHECK(config_argv(&c, "/bin/true", 200008, 200001, NULL, argv, err));
+  bool saw_eos2 = false;
+  for (int i = 0; argv[i]; i++)
+    if (!strcmp(argv[i], "--eos") && argv[i + 1] && !strcmp(argv[i + 1], "200008,200001"))
+      saw_eos2 = true;
+  CHECK(saw_eos2);
+  CHECK(config_argv(&c, "/bin/true", 200008, 200008, NULL, argv, err));
+  bool saw_eos1 = false;
+  for (int i = 0; argv[i]; i++)
+    if (!strcmp(argv[i], "--eos") && argv[i + 1] && !strcmp(argv[i + 1], "200008"))
+      saw_eos1 = true;
+  CHECK(saw_eos1);
+  /* optional osmos.json reasoning_effort default */
+  f = fopen(path, "w");
+  CHECK(f != NULL);
+  fputs("{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"reasoning_effort\":\"high\"}", f);
+  fclose(f);
+  CHECK(config_read(dir, &c, err) && !strcmp(c.reasoning_effort, "high"));
   unlink(path);
   rmdir(dir);
   printf("  A9 config_read NUL, duplicate, dir-resolve, k/m suffixes & drafted budget fallback ok\n");
@@ -330,7 +349,7 @@ static void test_a9_request_hardening(void)
   }
 
   /* Unknown field refusal hints ignore_fields */
-  const char *unk = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"auto\"}";
+  const char *unk = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"bogus_field\":1}";
   j = json_parse(unk, strlen(unk), err);
   CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
   CHECK(strstr(err, "ignore_fields") != NULL);
@@ -524,7 +543,7 @@ static void test_a10_answer_hardening(void)
   s = (Answer){.fd = -1, .stream = false, .d = &over, .phase = PHASE_CONTENT, .begun = true};
   json_puts(&s.text, "hello world");
   answer_advance(&s);
-  CHECK(s.mc.nm <= 2 + DIALECT_REFUSED_MAX);
+  CHECK(s.mc.nm <= 3 + DIALECT_REFUSED_MAX);
   answer_free(&s);
 
   /* 0.32.0: a cut whose last bytes only begin an m5 block header ("[", "[THI") flushes them as text, as m5chat_loose
@@ -1802,6 +1821,498 @@ static void test_0355_m5_api_hardening(void)
   printf("  0.35.5 Mistral 5 loose call_* IDs, whitespace header parity & call_id loop matching ok\n");
 }
 
+static void test_0370_dense_quant_config(void)
+{
+  char dir[] = "/tmp/osmos-dq-api-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char cfgp[PATH_MAX], err[OSMOS_ERR] = "";
+  snprintf(cfgp, sizeof cfgp, "%s/osmos.json", dir);
+  const struct
+  {
+    const char *json;
+    bool ok;
+    OsmosDenseQuant want;
+    const char *want_flag;
+  } cases[] = {
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"dense_quant\":\"q8\"}", true, OSMOS_DQ_Q8,
+       "--q8-dense"},
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"dense_quant\":\"q5k\",\"calib\":\"im.gguf\"}", true,
+       OSMOS_DQ_Q5K, "--q5k-dense"},
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"dense_quant\":\"q4\"}", false, OSMOS_DQ_NONE, NULL},
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"calib\":\"im.gguf\"}", false, OSMOS_DQ_NONE, NULL},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
+  {
+    FILE *fp = fopen(cfgp, "wb");
+    CHECK(fp && fwrite(cases[i].json, 1, strlen(cases[i].json), fp) == strlen(cases[i].json) && fclose(fp) == 0);
+    Config c;
+    const bool r = config_read(cfgp, &c, err);
+    CHECK(r == cases[i].ok);
+    if (r)
+    {
+      CHECK(c.dense_quant == cases[i].want);
+      char *argv[CONFIG_ARGS_MAX];
+      CHECK(config_argv(&c, "/bin/true", 2, -1, NULL, argv, err));
+      bool found_flag = false, found_calib = false;
+      for (int k = 0; argv[k]; k++)
+      {
+        if (!strcmp(argv[k], cases[i].want_flag))
+          found_flag = true;
+        if (!strcmp(argv[k], "--calib") && argv[k + 1] && strstr(argv[k + 1], "im.gguf"))
+          found_calib = true;
+      }
+      CHECK(found_flag);
+      CHECK(found_calib == (c.calib[0] != '\0'));
+    }
+  }
+  unlink(cfgp);
+  rmdir(dir);
+  printf("  0.36.0 dense_quant & calib config/argv validation ok\n");
+}
+
+static void test_0360_parser_and_api_sweep(void)
+{
+  char err[OSMOS_ERR] = "";
+
+  /* 1. Muse <|end_of_text|> (eos2) parity: trailing '<' not dropped before eos2, flush strips eos2, reasoning_tokens
+     excludes eos2 */
+  {
+    const Dialect *dmg = dialect_of("muse-glimmer", NULL, NULL);
+    CHECK(dmg != NULL && dmg->eos2 != NULL && !strcmp(dmg->eos2, "<|end_of_text|>"));
+    const char *txt = " to=user<|message|>hello <<|end_of_text|>";
+    Answer s = {.fd = -1, .stream = false, .d = dmg, .phase = PHASE_REASONING, .boundary = true};
+    json_puts(&s.text, txt);
+    answer_advance(&s);
+    CHECK(s.phase == PHASE_DONE && s.sent == strlen(" to=user<|message|>hello <"));
+    answer_flush(&s);
+    CHECK(s.sent == strlen(" to=user<|message|>hello <")); /* <|end_of_text|> NOT flushed */
+    answer_free(&s);
+
+    const char *rtxt = " to=self<|message|>think<|end_of_text|>";
+    Answer sr = {.fd = -1, .stream = false, .d = dmg, .phase = PHASE_REASONING, .boundary = true};
+    uint16_t lens[3] = {(uint16_t)strlen(" to=self<|message|>"), 5, (uint16_t)strlen("<|end_of_text|>")};
+    sr.tok_lens = malloc(sizeof lens);
+    CHECK(sr.tok_lens != NULL);
+    memcpy(sr.tok_lens, lens, sizeof lens);
+    sr.tok_n = 3, sr.tok_cap = 3;
+    json_puts(&sr.text, rtxt);
+    Request rq = {.mode = CHAT_THINKING};
+    CHECK(reply_reasoning_tokens(&sr, &rq) == 1); /* only "think", NOT <|end_of_text|> */
+    answer_free(&sr);
+  }
+
+  /* 2. Truncated parallel tool calls across Qwen/DeepSeek/MC5/Ink2/Muse: call_* IDs assigned + stream flush cuts
+     cleanly before calls_open without leaking trailing whitespace or raw markup */
+  {
+    const Dialect *dq = dialect_of("qwen4exp", "qwen4", NULL);
+    const Dialect *dds = dialect_of("deepseek41", NULL, NULL);
+    const Dialect *dmc = dialect_of("minicpm5_moe", NULL, NULL);
+    CHECK(dq && dds && dmc);
+    const struct
+    {
+      const Dialect *d;
+      const char *raw;
+      const char *want_c;
+      const char *want_fn;
+      size_t want_sent;
+    } cases[] = {
+        {dq, "plan</think>\nHi  \n<tool_call>\n<function=f>\n</function>\n</tool_call>\n<tool_call>\n<function=cut", "Hi",
+         "f", 15},
+        {dds, "plan</think>Hi\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"cut",
+         "Hi", "f", 14},
+        {dmc, "plan</think>\nHi  \n<function name=\"f\"></function>\n<function name=\"cut", "Hi", "f", 15},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
+    {
+      Answer s = {.fd = -1, .stream = false, .d = cases[i].d, .phase = PHASE_REASONING};
+      json_puts(&s.text, cases[i].raw);
+      answer_advance(&s);
+      answer_flush(&s);
+      CHECK(s.sent == cases[i].want_sent);
+      Request rq = {.mode = CHAT_THINKING};
+      bool parsed = true;
+      Json *m = reply_message(&s, &rq, "t-", 7, &parsed, err);
+      CHECK(!parsed && m != NULL);
+      CHECK(!strcmp(json_str(m, "content"), cases[i].want_c));
+      const Json *tcs = json_get(m, "tool_calls");
+      CHECK(tcs && tcs->n == 1 && !strcmp(json_str(tcs->item[0], "id"), "call_t-7_0") &&
+            !strcmp(json_str(json_get(tcs->item[0], "function"), "name"), cases[i].want_fn));
+      json_free(m), answer_free(&s);
+    }
+  }
+
+  /* 3. fill_orphans on ID-less orphaned tool call synthesizes matching id + name: both Mistral 5 & Muse render 200 */
+  {
+    const char *idless =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"weather\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"type\":\"function\","
+        "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"user\",\"content\":\"next\"}]}";
+    Json *body = json_parse(idless, strlen(idless), err);
+    CHECK(body != NULL);
+    LoopFillView fv;
+    CHECK(loop_fill_view_create(body, API_TREE_MAX, &fv, err));
+    const Json *fms = json_get(&fv.body, "messages");
+    CHECK(fms && fms->n == 4);
+    const char *syn_id = json_str(fms->item[2], "tool_call_id");
+    CHECK(syn_id && syn_id[0] && !strcmp(json_str(fms->item[2], "name"), "get_weather"));
+    CHECK(!strcmp(json_str(json_get(fms->item[1], "tool_calls")->item[0], "id"), syn_id));
+    /* Original body was NOT mutated */
+    CHECK(json_get(json_get(json_get(body, "messages")->item[1], "tool_calls")->item[0], "id") == NULL);
+
+    const Dialect *ds[] = {dialect_of("mistral5", "tekken-num3", NULL), dialect_of("muse-glimmer", NULL, NULL)};
+    for (size_t i = 0; i < 2; i++)
+    {
+      Request rq;
+      CHECK(request_read(&fv.body, ds[i], false, true, 0, 1, 0, NULL, &rq, err));
+      JsonBuf out = {0};
+      CHECK(ds[i]->render(ds[i], &rq, &out, err) && out.n > 0);
+      free(out.p), request_free(&rq);
+    }
+    loop_fill_view_destroy(&fv), json_free(body);
+  }
+
+  /* 4. Out-of-order multimodal tool results preserve image order via Dialect.msg_order on Mistral 5 & Qwen 4 */
+  {
+    /* Minimal 1x1 and 2x1 PNGs with distinct bytes & hashes */
+    static const char png1[] =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    static const char png2[] =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAEElEQVR4nGP4z8DAwMDAwAAABQAB/U5P3QAAAABJRU5ErkJggg==";
+    char req[2048];
+    snprintf(req, sizeof req,
+             "[{\"role\":\"user\",\"content\":\"compare\"},"
+             "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+             "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{}}},"
+             "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":{}}}]},"
+             "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"%s\"}}]},"
+             "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"%s\"}}]}]",
+             png2, png1);
+    Json *ms = json_parse(req, strlen(req), err);
+    CHECK(ms != NULL);
+    ApiVision cfg = {.on = true, .max_images = 8, .max_bytes = 1 << 20, .max_pixels = 65536};
+    const Dialect *ds[] = {dialect_of("mistral5", "tekken-num3", NULL), dialect_of("qwen4exp", "qwen4", NULL)};
+    for (size_t i = 0; i < 2; i++)
+    {
+      CHECK(ds[i] && ds[i]->msg_order);
+      size_t ord[4] = {0};
+      CHECK(ds[i]->msg_order(ms, ord, err));
+      ApiImages im = {0};
+      bool oom = false;
+      CHECK(api_images_read_ordered(&cfg, ms, ord, &im, &oom, err) && im.n == 2);
+      CHECK(im.v[0].width == 1 && im.v[1].width == 2); /* c1 (1x1) first, c2 (2x1) second */
+      api_images_free(&im);
+    }
+    json_free(ms);
+  }
+
+  /* 5. loop_read honors "id" tool-result alias (matching Qwen4/Hy4) & request_messages strips audio/audio_url: null */
+  {
+    const char *id_alias =
+        "[{\"role\":\"user\",\"content\":\"go\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"tool\",\"id\":\"c1\",\"content\":\"ok\"}]";
+    Json *ms = json_parse(id_alias, strlen(id_alias), err);
+    Loop l;
+    loop_read(ms, &l);
+    CHECK(l.n_orphan_calls == 0 && l.n_orphan_results == 0);
+    json_free(ms);
+
+    const char *aud_null =
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"audio\":null,\"audio_url\":null}]}]";
+    ms = json_parse(aud_null, strlen(aud_null), err);
+    Json *canon = NULL;
+    CHECK(request_messages(ms, API_TREE_MAX, &canon, err) && canon != NULL);
+    const Json *part = json_get(canon->item[0], "content")->item[0];
+    CHECK(json_get(part, "audio") == NULL && json_get(part, "audio_url") == NULL);
+    json_free(canon), json_free(ms);
+  }
+
+  printf("  0.36.0 Muse eos2, multi-dialect loose/flush, ID-less fill_orphans, image reorder & audio-null ok\n");
+}
+
+/* 0.36.2: dialect refused-cap headroom, shared content-part contract, eos2 error strip, Q4/MC5 eos2 */
+static void test_0362_dialect_and_part_contracts(void)
+{
+  char err[OSMOS_ERR] = "";
+
+  /* 1. Every static dialect resolves with headroom <= DIALECT_REFUSED_MAX */
+  static const struct
+  {
+    const char *arch, *pre, *want_eos2;
+  } dialects[] = {
+      {"deepseek41", NULL, NULL},
+      {"qwen4exp", NULL, NULL},
+      {"qwen4exp", "qwen4", "<|endoftext|>"},
+      {"lfm3", NULL, NULL},
+      {"minicpm5_moe", NULL, "</s>"},
+      {"inkling2", NULL, NULL},
+      {"inkling2_loop", NULL, NULL},
+      {"mistral5", "tekken-num3", NULL},
+      {"muse-glimmer", "llama-bpe", "<|end_of_text|>"},
+  };
+  for (size_t i = 0; i < sizeof dialects / sizeof *dialects; i++)
+  {
+    const Dialect *d = dialect_of(dialects[i].arch, dialects[i].pre, NULL);
+    CHECK(d != NULL);
+    size_t nref = 0;
+    while (d->refused && d->refused[nref])
+      nref++;
+    CHECK(nref > 0 && nref <= DIALECT_REFUSED_MAX);
+    if (dialects[i].want_eos2)
+      CHECK(d->eos2 && !strcmp(d->eos2, dialects[i].want_eos2));
+    else
+      CHECK(d->eos2 == NULL);
+  }
+
+  /* 2. Shared chat_part_is_image contract: typed text with extra image_url key is NOT an image;
+        input_image and untyped {image_url:...} ARE images */
+  {
+    const char *png1 =
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    char req[1024];
+    snprintf(req, sizeof req,
+             "[{\"role\":\"user\",\"content\":["
+             "{\"type\":\"text\",\"text\":\"hi\",\"image_url\":{\"url\":\"bad\"}},"
+             "{\"type\":\"input_text\",\"text\":\" more\"},"
+             "{\"type\":\"input_image\",\"image_url\":{\"url\":\"%s\"}},"
+             "{\"image_url\":{\"url\":\"%s\"}}]}]",
+             png1, png1);
+    Json *ms = json_parse(req, strlen(req), err);
+    CHECK(ms != NULL);
+    ApiVision cfg = {.on = true, .max_images = 8, .max_bytes = 1 << 20, .max_pixels = 65536};
+    ApiImages im = {0};
+    bool oom = false;
+    CHECK(api_images_read_ex(&cfg, ms, &im, &oom, err) && im.n == 2);
+    api_images_free(&im);
+    json_free(ms);
+  }
+
+  /* 3. api_error_json strips both primary eos and alternate eos2 */
+  {
+    JsonBuf comp = {0}, out = {0};
+    json_puts(&comp, "bad call</s>");
+    api_error_json(&out, 500, "parse failed", NULL, NULL, &comp, "<|im_end|>", "</s>");
+    CHECK(!out.oom && strstr(out.p, "\"completion\": \"bad call\"") != NULL && !strstr(out.p, "</s>"));
+    free(comp.p), free(out.p);
+
+    comp = (JsonBuf){0}, out = (JsonBuf){0};
+    json_puts(&comp, "bad call<|endoftext|>");
+    api_error_json(&out, 500, "parse failed", NULL, NULL, &comp, "<|im_end|>", "<|endoftext|>");
+    CHECK(!out.oom && strstr(out.p, "\"completion\": \"bad call\"") != NULL && !strstr(out.p, "<|endoftext|>"));
+    free(comp.p), free(out.p);
+  }
+
+  /* 4. Request.effort_given tracks explicit vs omitted reasoning_effort for DS4 and Inkling-2 */
+  {
+    const Dialect *dds = dialect_of("deepseek41", NULL, NULL);
+    const Dialect *dink = dialect_of("inkling2", NULL, NULL);
+    CHECK(dds && dink);
+    const char *om = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    const char *ex = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"high\"}";
+    Json *jom = json_parse(om, strlen(om), err), *jex = json_parse(ex, strlen(ex), err);
+    Request r;
+    CHECK(request_read(jom, dds, false, false, 1.0, 1.0, 0, NULL, &r, err) && !r.effort_given && r.effort == 75);
+    request_free(&r);
+    CHECK(request_read(jex, dds, false, false, 1.0, 1.0, 0, NULL, &r, err) && r.effort_given && r.effort == 75);
+    request_free(&r);
+    CHECK(request_read(jom, dink, false, false, 1.0, 1.0, 0, NULL, &r, err) && !r.effort_given && !r.effort_value);
+    request_free(&r);
+    CHECK(request_read(jex, dink, false, false, 1.0, 1.0, 0, NULL, &r, err) && r.effort_given && r.effort_value);
+    request_free(&r);
+    json_free(jom), json_free(jex);
+  }
+
+  printf("  0.36.2 dialect headroom, shared content-part contract, eos2 error strip & effort_given ok\n");
+}
+
+static void test_0362_openai_compat_and_http(void)
+{
+  char err[OSMOS_ERR] = "";
+  const Dialect *dq = dialect_of("qwen4exp", NULL, NULL);
+  const Dialect *dds = dialect_of("deepseek41", NULL, NULL);
+  CHECK(dq && dds);
+  Request r;
+
+  /* 1. Standard OpenAI fields: service_tier, modalities, safety_identifier, prompt_cache_key, include_obfuscation */
+  const char *ok_reqs[] = {
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"auto\",\"modalities\":[\"text\"],"
+      "\"safety_identifier\":\"u_123\",\"prompt_cache_key\":\"k_1\","
+      "\"stream\":true,\"stream_options\":{\"include_usage\":true,\"include_obfuscation\":false}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"default\",\"modalities\":null,"
+      "\"safety_identifier\":null,\"prompt_cache_key\":null,"
+      "\"stream_options\":{\"include_obfuscation\":null}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"effort\":\"low\"}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"effort\":\"none\"}}",
+  };
+  for (size_t i = 0; i < sizeof ok_reqs / sizeof *ok_reqs; i++)
+  {
+    Json *j = json_parse(ok_reqs[i], strlen(ok_reqs[i]), err);
+    CHECK(j != NULL && request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
+    if (i == 2)
+      CHECK(r.mode == CHAT_THINKING && !strcmp(r.level, "low"));
+    if (i == 3)
+      CHECK(r.mode == CHAT_PLAIN);
+    request_free(&r);
+    json_free(j);
+  }
+  /* reasoning.effort maps to DeepSeek numeric effort too */
+  {
+    const char *s = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"effort\":\"low\"}}";
+    Json *j = json_parse(s, strlen(s), err);
+    CHECK(j != NULL && request_read(j, dds, false, false, 1.0, 1.0, 0, NULL, &r, err));
+    CHECK(r.mode == CHAT_THINKING && r.effort_given && r.effort == 50);
+    request_free(&r);
+    json_free(j);
+  }
+
+  /* 2. Fail-closed refusals on unsupported values/keys/conflicts */
+  const char *bad_reqs[] = {
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"flex\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"priority\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":1}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"modalities\":[\"text\",\"audio\"]}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"modalities\":[]}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"modalities\":\"text\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"safety_identifier\":42}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"prompt_cache_key\":true}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream_options\":{\"include_obfuscation\":true}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":\"high\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"effort\":\"high\",\"max_tokens\":100}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"summary\":\"auto\"}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"low\",\"reasoning\":{\"effort\":\"high\"}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\"},\"reasoning\":{\"effort\":\"high\"}}",
+  };
+  for (size_t i = 0; i < sizeof bad_reqs / sizeof *bad_reqs; i++)
+  {
+    Json *j = json_parse(bad_reqs[i], strlen(bad_reqs[i]), err);
+    CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
+    json_free(j);
+  }
+
+  /* 3. Passive vs enforced field classification for ignore_fields upgrade safety */
+  CHECK(request_field_known("prompt_cache_key") && request_field_passive("prompt_cache_key"));
+  CHECK(request_field_known("safety_identifier") && request_field_passive("safety_identifier"));
+  CHECK(request_field_known("service_tier") && request_field_passive("service_tier"));
+  CHECK(request_field_known("modalities") && request_field_passive("modalities"));
+  CHECK(request_field_known("reasoning") && request_field_passive("reasoning"));
+
+  /* 4. OpenAI 4-key error JSON envelope (always emits param and code, null when absent) */
+  {
+    JsonBuf out = {0};
+    api_error_json(&out, 400, "bad input", NULL, NULL, NULL, NULL, NULL);
+    CHECK(!out.oom);
+    Json *j = json_parse(out.p, out.n, err);
+    CHECK(j != NULL);
+    const Json *e = json_get(j, "error");
+    CHECK(e && json_get(e, "message") && json_get(e, "type") && json_get(e, "param")->type == JSON_NULL &&
+          json_get(e, "code")->type == JSON_NULL);
+    json_free(j), free(out.p);
+
+    Json *oom_j = json_parse(API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1, err);
+    CHECK(oom_j != NULL);
+    const Json *oe = json_get(oom_j, "error");
+    CHECK(oe && json_get(oe, "param")->type == JSON_NULL && json_get(oe, "code")->type == JSON_NULL);
+    json_free(oom_j);
+  }
+
+  /* 5. RFC 9110 §11.6.2 Authorization: Bearer with multiple spaces */
+  {
+    Api a = {0};
+    snprintf(a.api_key, sizeof a.api_key, "sk-test-key");
+    Http h = {0};
+    snprintf(h.auth, sizeof h.auth, "Bearer   sk-test-key");
+    CHECK(server_auth_ok(&a, &h));
+    snprintf(h.auth, sizeof h.auth, "Bearer   wrong-key");
+    CHECK(!server_auth_ok(&a, &h));
+  }
+
+  /* 6. X-Request-Id parsing: valid echoed, whitespace/oversized ignored */
+  {
+    Http h = {0};
+    HttpHead rd = {0};
+    const char *raw = "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: client-req_42.a\r\n\r\n";
+    CHECK(send_req_and_read_head(raw, &h, &rd, err, NULL, 0) == 0 && !strcmp(h.req_id, "client-req_42.a"));
+    http_head_free(&rd);
+
+    const char *bad_rid = "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: bad id with space\r\n\r\n";
+    CHECK(send_req_and_read_head(bad_rid, &h, &rd, err, NULL, 0) == 0 && h.req_id[0] == '\0');
+    http_head_free(&rd);
+  }
+
+  /* 7. POST /health with a non-zero body returns 405 (not 400), consistent with /v1/models and /metrics */
+  {
+    Api a = {0};
+    snprintf(a.boot_tag, sizeof a.boot_tag, "tst-");
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    const char *req = "POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi";
+    CHECK(write(sv[1], req, strlen(req)) == (ssize_t)strlen(req));
+    shutdown(sv[1], SHUT_WR);
+    Http h = {.fd = sv[0]};
+    server_handle_conn(&a, &h);
+    close(sv[0]);
+    char resp[1024] = "";
+    const ssize_t rn = read(sv[1], resp, sizeof resp - 1);
+    close(sv[1]);
+    CHECK(rn > 0 && strstr(resp, "HTTP/1.1 405") && strstr(resp, "X-Request-Id: req-tst-"));
+  }
+
+  printf("  0.36.2 OpenAI compat (fields, reasoning, error schema, Bearer SP, X-Request-Id) ok\n");
+}
+
+static void test_0370_adapter_config(void)
+{
+  char dir[] = "/tmp/osmos-api-ad-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char path[PATH_MAX], err[OSMOS_ERR];
+  Config c;
+
+  snprintf(path, sizeof path, "%s/ok.json", dir);
+  FILE *f = fopen(path, "w");
+  CHECK(f != NULL);
+  fputs("{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"adapter\":\"/a.gguf\","
+        "\"adapter_strength\":1.5,\"adapter_rank\":2,\"adapter_layers\":\"4:20\"}",
+        f);
+  fclose(f);
+  CHECK(config_read(path, &c, err));
+  CHECK(c.adapter_strength == 1.5 && c.adapter_rank == 2u && !strcmp(c.adapter_layers, "4:20"));
+  char *argv[CONFIG_ARGS_MAX];
+  CHECK(config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
+  bool saw_s = false, saw_r = false, saw_l = false;
+  for (int i = 0; argv[i]; i++)
+  {
+    if (!strcmp(argv[i], "--adapter-strength") && argv[i + 1] && !strcmp(argv[i + 1], "1.5"))
+      saw_s = true;
+    if (!strcmp(argv[i], "--adapter-rank") && argv[i + 1] && !strcmp(argv[i + 1], "2"))
+      saw_r = true;
+    if (!strcmp(argv[i], "--adapter-layers") && argv[i + 1] && !strcmp(argv[i + 1], "4:20"))
+      saw_l = true;
+  }
+  CHECK(saw_s && saw_r && saw_l);
+  unlink(path);
+
+  const char *bad[] = {
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"adapter_rank\":2}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"adapter\":\"/a\",\"adapter_strength\":2.5}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"adapter\":\"/a\",\"adapter_rank\":9}",
+      "{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"adapter\":\"/a\",\"adapter_layers\":\"8:8\"}",
+  };
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+  {
+    snprintf(path, sizeof path, "%s/bad%zu.json", dir, i);
+    f = fopen(path, "w");
+    CHECK(f != NULL);
+    fputs(bad[i], f);
+    fclose(f);
+    CHECK(!config_read(path, &c, err));
+    unlink(path);
+  }
+  rmdir(dir);
+  printf("  0.37.0 adapter config overrides & argv forwarding ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -1820,6 +2331,11 @@ int main(void)
   test_0313_server_joinable_shutdown();
   test_0352_api_hardening();
   test_0355_m5_api_hardening();
+  test_0370_dense_quant_config();
+  test_0360_parser_and_api_sweep();
+  test_0362_dialect_and_part_contracts();
+  test_0362_openai_compat_and_http();
+  test_0370_adapter_config();
   printf("[test_api_safety] ok\n");
   return 0;
 }

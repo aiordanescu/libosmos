@@ -18,17 +18,111 @@ static void call_id_bytes(const Json *call, const char **s_out, size_t *len_out)
     *s_out = "", *len_out = 0;
 }
 
-static Json *make_orphan_msg(const char *cid, size_t clen, size_t *rem, bool *budget_hit)
+static void call_name_bytes(const Json *call, const char **s_out, size_t *len_out)
 {
-  Json *o = json_new_container(JSON_OBJECT, 3, rem, budget_hit);
+  const Json *fn = call && call->type == JSON_OBJECT ? json_get(call, "function") : NULL;
+  const Json *src = fn && fn->type == JSON_OBJECT ? fn : call;
+  const Json *v = src && src->type == JSON_OBJECT ? json_get(src, "name") : NULL;
+  if (v && v->type == JSON_STRING && v->len)
+    *s_out = v->s, *len_out = v->len;
+  else
+    *s_out = "", *len_out = 0;
+}
+
+static bool call_id_taken(const Json *calls, const char *cand, size_t clen)
+{
+  for (size_t k = 0; calls && calls->type == JSON_ARRAY && k < calls->n; k++)
+  {
+    const char *s = NULL;
+    size_t n = 0;
+    call_id_bytes(calls->item[k], &s, &n);
+    if (n == clen && !memcmp(s, cand, clen))
+      return true;
+  }
+  return false;
+}
+
+static Json *clone_call_with_id(const Json *orig, const char *cid, size_t clen, size_t *rem, bool *budget_hit)
+{
+  if (!orig || orig->type != JSON_OBJECT)
+    return json_clone_within(orig, rem, budget_hit);
+  size_t count = 1;
+  for (size_t k = 0; k < orig->n; k++)
+    if (!json_eq(orig->key[k], orig->klen[k], "id"))
+      count++;
+  Json *c = json_new_container(JSON_OBJECT, count, rem, budget_hit);
+  if (!c)
+    return NULL;
+  if (!json_obj_put(c, "id", 2, json_new_string(cid, clen, rem, budget_hit), rem, budget_hit))
+    return json_free(c), NULL;
+  for (size_t k = 0; k < orig->n; k++)
+  {
+    if (json_eq(orig->key[k], orig->klen[k], "id"))
+      continue;
+    if (!json_obj_put(c, orig->key[k], orig->klen[k], json_clone_within(orig->item[k], rem, budget_hit), rem,
+                      budget_hit))
+      return json_free(c), NULL;
+  }
+  return c;
+}
+
+static Json *clone_asst_with_synth_ids(const Json *asst, const Json *calls, char (*synth_ids)[32], size_t *rem,
+                                       bool *budget_hit)
+{
+  Json *c = json_new_container(JSON_OBJECT, asst->n, rem, budget_hit);
+  if (!c)
+    return NULL;
+  for (size_t k = 0; k < asst->n; k++)
+  {
+    Json *val = NULL;
+    if (asst->item[k] == calls)
+    {
+      val = json_new_container(JSON_ARRAY, calls->n, rem, budget_hit);
+      for (size_t q = 0; val && q < calls->n; q++)
+      {
+        val->item[q] = synth_ids[q][0]
+                           ? clone_call_with_id(calls->item[q], synth_ids[q], strlen(synth_ids[q]), rem, budget_hit)
+                           : json_clone_within(calls->item[q], rem, budget_hit);
+        if (!val->item[q])
+          json_free(val), val = NULL;
+        else
+          val->n = q + 1;
+      }
+    }
+    else
+      val = json_clone_within(asst->item[k], rem, budget_hit);
+    if (!json_obj_put(c, asst->key[k], asst->klen[k], val, rem, budget_hit))
+      return json_free(c), NULL;
+  }
+  return c;
+}
+
+static Json *make_orphan_msg(const char *cid, size_t clen, const char *fn_name, size_t fn_len, size_t *rem,
+                             bool *budget_hit)
+{
+  Json *o = json_new_container(JSON_OBJECT, fn_len ? 4u : 3u, rem, budget_hit);
   if (!o)
     return NULL;
   if (!json_obj_put(o, "role", 4, json_new_string("tool", 4, rem, budget_hit), rem, budget_hit) ||
       !json_obj_put(o, "tool_call_id", 12, json_new_string(cid, clen, rem, budget_hit), rem, budget_hit) ||
+      (fn_len && !json_obj_put(o, "name", 4, json_new_string(fn_name, fn_len, rem, budget_hit), rem, budget_hit)) ||
       !json_obj_put(o, "content", 7, json_new_string(LOOP_ORPHAN_TEXT, strlen(LOOP_ORPHAN_TEXT), rem, budget_hit), rem,
                     budget_hit))
     return json_free(o), NULL;
   return o;
+}
+
+static bool push_synth(LoopFillView *v, size_t *scap, Json *node)
+{
+  if (v->n_synth == *scap)
+  {
+    Json **sp = realloc(v->synth, (*scap) * 2 * sizeof *sp);
+    if (!sp)
+      return false;
+    v->synth = sp, *scap *= 2;
+  }
+  v->synth[v->n_synth++] = node;
+  return true;
 }
 
 void loop_fill_view_destroy(LoopFillView *v)
@@ -50,7 +144,7 @@ bool loop_fill_view_create(const Json *body, size_t budget, LoopFillView *v, cha
     return osmos_fail(err, "messages: an array");
   size_t rem = budget ? budget : API_TREE_MAX;
   bool budget_hit = false;
-  size_t mcap = ms->n + 16, mn = 0, scap = 16;
+  size_t mcap = ms->n + 16, mn = 0, scap = 16, synth_seq = 0;
   v->msg_items = malloc(mcap * sizeof *v->msg_items);
   v->synth = malloc(scap * sizeof *v->synth);
   v->body_items = malloc((body->n ? body->n : 1) * sizeof *v->body_items);
@@ -71,6 +165,7 @@ bool loop_fill_view_create(const Json *body, size_t budget, LoopFillView *v, cha
         return loop_fill_view_destroy(v), osmos_fail(err, "out of memory (the orphans' results)");
       v->msg_items = p, mcap = nc;
     }
+    const size_t asst_slot = mn;
     for (size_t t = i; t < end; t++)
       v->msg_items[mn++] = ms->item[t];
     if (!c)
@@ -78,6 +173,8 @@ bool loop_fill_view_create(const Json *body, size_t budget, LoopFillView *v, cha
     size_t stk[LOOP_STACK_CALLS], *map = NULL;
     if (!loop_match_calls(ms, i, end, c, stk, &map, NULL))
       return loop_fill_view_destroy(v), osmos_fail(err, "out of memory (the orphans' results)");
+    char (*synth_ids)[32] = NULL;
+    bool need_asst_clone = false;
     for (size_t q = 0; q < c->n; q++)
     {
       if (map[q] != SIZE_MAX)
@@ -85,25 +182,57 @@ bool loop_fill_view_create(const Json *body, size_t budget, LoopFillView *v, cha
       const char *cid = "";
       size_t clen = 0;
       call_id_bytes(c->item[q], &cid, &clen);
-      Json *smsg = make_orphan_msg(cid, clen, &rem, &budget_hit);
-      if (!smsg)
+      if (!clen && c->item[q] && c->item[q]->type == JSON_OBJECT)
       {
+        if (!synth_ids)
+        {
+          synth_ids = calloc(c->n, sizeof *synth_ids);
+          if (!synth_ids)
+          {
+            if (map != stk)
+              free(map);
+            return loop_fill_view_destroy(v), osmos_fail(err, "out of memory (the orphans' results)");
+          }
+        }
+        do
+          snprintf(synth_ids[q], sizeof synth_ids[q], "osmos_orphan_%zu", synth_seq++);
+        while (call_id_taken(c, synth_ids[q], strlen(synth_ids[q])));
+        need_asst_clone = true;
+      }
+    }
+    if (need_asst_clone)
+    {
+      Json *ca = clone_asst_with_synth_ids(ms->item[i], c, synth_ids, &rem, &budget_hit);
+      if (!ca || !push_synth(v, &scap, ca))
+      {
+        json_free(ca);
+        free(synth_ids);
         if (map != stk)
           free(map);
         return loop_fill_view_destroy(v),
                osmos_fail(err, "%s", budget_hit ? "json: past its memory budget" : "out of memory (the orphans' results)");
       }
-      if (v->n_synth == scap)
+      v->msg_items[asst_slot] = ca;
+    }
+    for (size_t q = 0; q < c->n; q++)
+    {
+      if (map[q] != SIZE_MAX)
+        continue;
+      const char *cid = "", *fn_name = "";
+      size_t clen = 0, fn_len = 0;
+      if (synth_ids && synth_ids[q][0])
+        cid = synth_ids[q], clen = strlen(cid);
+      else
+        call_id_bytes(c->item[q], &cid, &clen);
+      call_name_bytes(c->item[q], &fn_name, &fn_len);
+      Json *smsg = make_orphan_msg(cid, clen, fn_name, fn_len, &rem, &budget_hit);
+      if (!smsg)
       {
-        Json **sp = realloc(v->synth, scap * 2 * sizeof *sp);
-        if (!sp)
-        {
-          json_free(smsg);
-          if (map != stk)
-            free(map);
-          return loop_fill_view_destroy(v), osmos_fail(err, "out of memory (the orphans' results)");
-        }
-        v->synth = sp, scap *= 2;
+        free(synth_ids);
+        if (map != stk)
+          free(map);
+        return loop_fill_view_destroy(v),
+               osmos_fail(err, "%s", budget_hit ? "json: past its memory budget" : "out of memory (the orphans' results)");
       }
       if (mn == mcap)
       {
@@ -111,15 +240,24 @@ bool loop_fill_view_create(const Json *body, size_t budget, LoopFillView *v, cha
         if (!mp)
         {
           json_free(smsg);
+          free(synth_ids);
           if (map != stk)
             free(map);
           return loop_fill_view_destroy(v), osmos_fail(err, "out of memory (the orphans' results)");
         }
         v->msg_items = mp, mcap *= 2;
       }
-      v->synth[v->n_synth++] = smsg;
+      if (!push_synth(v, &scap, smsg))
+      {
+        json_free(smsg);
+        free(synth_ids);
+        if (map != stk)
+          free(map);
+        return loop_fill_view_destroy(v), osmos_fail(err, "out of memory (the orphans' results)");
+      }
       v->msg_items[mn++] = smsg;
     }
+    free(synth_ids);
     if (map != stk)
       free(map);
     i = end - 1;

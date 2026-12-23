@@ -30,6 +30,8 @@ extern "C" {
 #define FQ4_TILE_ROWS 16
 #define FQ4_GROUP 256
 #define FQ4_ACT_GROUP 32u /* sub-block activation quant group (8 per FQ4_GROUP -> 1 wave32, zero barriers!) */
+#define FQ4_ACT_NUMERICS 2u /* W4A8's arithmetic, in a saved state's identity: raised when its bits change (2: xsum of the
+                               quantized activations) */
 #define FQ4_TILE_BYTES 2176u /* 16 * 128 B nibbles + 16 * 8 B (d, dm) */
 #define FQ4_ROW_BYTES_PER_BLK 136u
 #define FQ4_JOINT_MAX 4
@@ -42,7 +44,7 @@ typedef struct Fq4Act
 {
   int8_t *q;    /* [n][cols] row-major symmetric int8 in [-127, 127] (gs=32) */
   float *sx;    /* [n][cols / FQ4_ACT_GROUP] F32 per-32-element group scales */
-  float *xsum;  /* [n][cols / FQ4_GROUP] F32 per-256-element exact group sums sum_k(x) */
+  float *xsum;  /* [n][cols / FQ4_GROUP] F32 per-256-element group sums of the quantized activations, sum_g(sx_g * sum(q)) */
   uint32_t cols;
   uint32_t cap_rows;
   float *part;  /* optional [n][cols / FQ4_ACT_GROUP] scratch for 1-pass split-wave fq4_gate_up_swiglu (NULL ok) */
@@ -131,10 +133,6 @@ bool mg_qk_rope_kv_ctrl(const MgKvCtrl *ctrl, uint32_t heads, uint32_t kv_heads,
 
 /* Output scale + tanh softcap in one launch: x[i] = cap > 0 ? cap * tanhf((x[i] * scale) / cap) : x[i] * scale */
 bool mg_scale_softcap(float *x, uint64_t n, float scale, float cap, void *stream);
-
-/* y [n, cols] -= strength (u . y) u for each row, u [cols] of unit length (osmos/mg/adapter.h): a row's bits the same
-   whatever n. cols a multiple of 256 up to OPS_RMS_ADD_MAX_DIM. */
-bool mg_project(float *y, const float *u, float strength, uint32_t n, uint32_t cols, void *stream);
 
 #ifdef __cplusplus
 }

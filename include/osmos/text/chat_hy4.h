@@ -29,6 +29,8 @@ bool hchat_parse(const char *text, size_t len, bool thinking, const Json *tools,
                  char err[OSMOS_ERR]);
 bool hchat_parse_shaped(const char *text, const char *shape, size_t len, bool thinking, const Json *tools,
                         const HchatTokens *t, JsonBuf *out, char err[OSMOS_ERR]);
+void hchat_loose(const char *text, const char *shape, size_t len, bool thinking, const Json *tools,
+                 const HchatTokens *t, JsonBuf *out);
 /* every special token's text of the suffix a completion's text or a request's string can't hold (NULL-terminated:
    the caller's array of HCHAT_REFUSED + 1) */
 #define HCHAT_REFUSED 16

@@ -82,6 +82,8 @@ $(OBJ_DIR)/npu/npu_xrt.o: $(SRC_DIR)/npu/npu_xrt.cpp
 # the CPU lane (src/cpu) and LSA reference (src/lsa/lsa.c): no contraction but the fmaf they write (as the kernels')
 $(OBJ_DIR)/cpu/%.o: override CFLAGS += -ffp-contract=off -mavx2 -mfma -mf16c -I$(KERNEL_DIR)
 $(OBJ_DIR)/lsa/lsa.o: override CFLAGS += -ffp-contract=off
+$(OBJ_DIR)/model/adapter.o: override CFLAGS += -ffp-contract=off
+$(OBJ_DIR)/model/adapter_extract.o: override CFLAGS += -ffp-contract=off
 # test_cpu_q8's and test_cpu_lane's replays of lane.h's contract: their products each rounded, as the kernels'
 $(BIN_DIR)/test_cpu_q8: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
 $(BIN_DIR)/test_cpu_lane: override CFLAGS += -ffp-contract=off -I$(KERNEL_DIR)
@@ -114,6 +116,10 @@ $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c
 ALLOC_COUNT_WRAP := -Wl,--wrap=hipMalloc,--wrap=hipFree,--wrap=hipHostMalloc,--wrap=hipHostFree,--wrap=hipHostRegister,--wrap=hipHostUnregister,--wrap=hsa_amd_memory_pool_allocate,--wrap=hsa_amd_memory_pool_free
 $(BIN_DIR)/gpu/test_engine_ledger_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 $(BIN_DIR)/gpu/test_vision_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
+$(BIN_DIR)/gpu/test_dq_all_families_gpu: GPU_TEST_INC := -DOSMOS_ALLOC_COUNT_WRAP
+$(BIN_DIR)/gpu/test_dq_all_families_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
+$(BIN_DIR)/gpu/test_adapter_all_families_gpu: GPU_TEST_INC := -DOSMOS_ALLOC_COUNT_WRAP
+$(BIN_DIR)/gpu/test_adapter_all_families_gpu: GPU_TEST_LINK := $(ALLOC_COUNT_WRAP)
 
 $(BIN_DIR)/gpu/test_ds4_stage_ring_gpu: GPU_TEST_INC := -Isrc/ds4
 
@@ -130,6 +136,8 @@ $(BIN_DIR)/bench/%: tools/bench/%.hip tools/bench/bench_common.h $(LIB) $(HIP_LI
 	$(HIPCC) -O2 $(DEPFLAGS) -MF $(OBJ_DIR)/tools/bench/$*.d -Iinclude -I$(KERNEL_DIR) --offload-arch=$(HIP_ARCH) $< -L$(LIB_DIR) -losmos_hip -losmos -lhsa-runtime64 $(NPU_LIBS) -lpthread $(HIP_RUNPATH) -o $@
 
 bench: $(BENCH)
+
+calibrate-dense: $(BIN_DIR)/bench/calibrate_dense
 
 # the server (tools/serve): the engine over stdin / stdout, maya's serve protocol; --parallel's loop libevt's (in
 # libosmos.a, as above)
@@ -254,4 +262,4 @@ tsan:
 	$(MAKE) clean
 	$(MAKE) CFLAGS="-Wall -Wextra -Werror -Iinclude -Isrc/model -Isrc/mem -O1 -g -fsanitize=thread" LDLIBS="-lpthread -lm -fsanitize=thread" tests
 
-.PHONY: all clean tests asan tsan gpu-tests gpu-build serve requant api api-test vision
+.PHONY: all clean tests asan tsan gpu-tests gpu-build serve requant api api-test vision bench calibrate-dense

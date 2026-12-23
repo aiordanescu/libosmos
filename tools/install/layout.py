@@ -19,6 +19,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "convert"))
 import gguf_assemble  # noqa: E402  (tools/convert: a delta's set, made where it is installed)
 import overlay_q4x  # noqa: E402
+import adapter_lora  # noqa: E402
 import adapter_mg  # noqa: E402
 import manifest  # noqa: E402  (a derived file's delta parts: manifest.deltas)
 import stamp  # noqa: E402
@@ -118,6 +119,15 @@ def _derive(m, fid, models, have, trust_size, fetch, found):
         try:
             adapter_mg.convert(lora, model, d["strength"], out)
         except adapter_mg.AdapterError as x:
+            raise LayoutError(f"{fid}: {x}")
+        return _made(e, fid, out)
+    if d["with"] == "adapter_lora":
+        lora = _resolve(m, d["lora"], have, trust_size, fetch, found)[0]
+        model = _resolve(m, d["model"], have, trust_size, fetch, found)[0] if d.get("model") else None
+        try:
+            adapter_lora.convert(lora, out, strength=d["strength"], model_path=model,
+                                 sites=d.get("sites"), layers=d.get("layers"))
+        except adapter_lora.AdapterError as x:
             raise LayoutError(f"{fid}: {x}")
         return _made(e, fid, out)
     patch, _ = _resolve(m, d["patch"], have, trust_size, fetch, found)
@@ -267,7 +277,7 @@ def _npu(tar, out):
 
 
 def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=False, ctx=None, recur=None, vision=False,
-        dflash2=False, q5k_dense=False, q8_dense=False, int4=False):
+        dflash2=False, q5k_dense=False, q8_dense=False, int4=False, calib=None):
     """the pack's folder made; the path of its osmos.json. npu: its NPU kernels unpacked and named (0.7.0). ctx: the
     context length (--ctx, 0.7.3) in place of the pack's max_context - osmos.json's, so osmos-api and rig's row agree.
     recur: {checkpoint, passes, cd, prompt_split} (--recur; each or None for the pack's own): the looped adapter's
@@ -328,33 +338,47 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         src, _ = _resolve(m, pack["lsa"], have, trust_size, fetch, found)
         cfg["lsa"] = os.path.join(out, os.path.basename(m["files"][pack["lsa"]]["path"]))
         _link(src, cfg["lsa"])
-    if sum(bool(x) for x in (abliterated, q5k_dense, q8_dense)) > 1:
-        raise LayoutError(f"pack {pid}: --abliterated, --q5k-dense, and --q8-dense are mutually exclusive (the engine takes one --overlay)")
+    lib_kind = "adapter" if pack.get("adapter") else ("overlay" if pack.get("overlay") else None)
+    lib_overlay = abliterated and lib_kind == "overlay"
+    if q5k_dense and q8_dense:
+        raise LayoutError(f"pack {pid}: --q5k-dense and --q8-dense are mutually exclusive")
+    if calib is not None:
+        if not calib:
+            raise LayoutError(f"pack {pid}: --calib cannot be empty")
+        if not (q5k_dense or q8_dense):
+            raise LayoutError(f"pack {pid}: --calib requires --q5k-dense or --q8-dense")
+        if not os.path.isfile(calib):
+            raise LayoutError(f"pack {pid}: --calib file not found: {calib}")
     if abliterated:
-        kind = "overlay" if pack.get("overlay") else "adapter"  # (tensors in the model's place, or a direction out)
-        if not pack.get(kind):
+        if not lib_kind:
             raise LayoutError(f"pack {pid} has no abliteration overlay or adapter")
-        oid = pack[kind]
+        oid = pack[lib_kind]
         src = (_derive(m, oid, models, have, trust_size, fetch, found) if "derive" in m["files"][oid]
                else _resolve(m, oid, have, trust_size, fetch, found)[0])
-        cfg[kind] = os.path.join(out, os.path.basename(m["files"][oid]["path"]))
-        _link(src, cfg[kind])
+        cfg[lib_kind] = os.path.join(out, os.path.basename(m["files"][oid]["path"]))
+        _link(src, cfg[lib_kind])
     if q5k_dense:
-        if not pack.get("dense_q5k"):
-            raise LayoutError(f"pack {pid} has no Q5_K dense overlay (dense_q5k)")
-        oid = pack["dense_q5k"]
-        src = (_derive(m, oid, models, have, trust_size, fetch, found) if "derive" in m["files"][oid]
-               else _resolve(m, oid, have, trust_size, fetch, found)[0])
-        cfg["overlay"] = os.path.join(out, os.path.basename(m["files"][oid]["path"]))
-        _link(src, cfg["overlay"])
+        if pack.get("dense_q5k") and not lib_overlay and not calib:
+            oid = pack["dense_q5k"]
+            src = (_derive(m, oid, models, have, trust_size, fetch, found) if "derive" in m["files"][oid]
+                   else _resolve(m, oid, have, trust_size, fetch, found)[0])
+            cfg["overlay"] = os.path.join(out, os.path.basename(m["files"][oid]["path"]))
+            _link(src, cfg["overlay"])
+        else:
+            cfg["dense_quant"] = "q5k"
+            if calib:
+                cfg["calib"] = os.path.abspath(calib)
     if q8_dense:
-        if not pack.get("dense_q8"):
-            raise LayoutError(f"pack {pid} has no Q8_0 dense overlay (dense_q8)")
-        oid = pack["dense_q8"]
-        src = (_derive(m, oid, models, have, trust_size, fetch, found) if "derive" in m["files"][oid]
-               else _resolve(m, oid, have, trust_size, fetch, found)[0])
-        cfg["overlay"] = os.path.join(out, os.path.basename(m["files"][oid]["path"]))
-        _link(src, cfg["overlay"])
+        if pack.get("dense_q8") and not lib_overlay and not calib:
+            oid = pack["dense_q8"]
+            src = (_derive(m, oid, models, have, trust_size, fetch, found) if "derive" in m["files"][oid]
+                   else _resolve(m, oid, have, trust_size, fetch, found)[0])
+            cfg["overlay"] = os.path.join(out, os.path.basename(m["files"][oid]["path"]))
+            _link(src, cfg["overlay"])
+        else:
+            cfg["dense_quant"] = "q8"
+            if calib:
+                cfg["calib"] = os.path.abspath(calib)
     if npu:
         if not pack.get("npu"):
             raise LayoutError(f"pack {pid} has no NPU kernels (npu): the GPU alone runs it")
@@ -385,7 +409,17 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         mm = os.path.join(out, os.path.basename(m["files"][pack["mmproj"]]["path"]))
         _link(src, mm)
         cfg["vision"] = {"mmproj": mm}
+        if pack.get("vision_tokens"):
+            cfg["vision"]["tokens"] = pack["vision_tokens"]
     cfg.update(pack["settings"])
+    if q5k_dense and not (pack.get("dense_q5k") and not lib_overlay and not calib):
+        cfg["dense_quant"] = "q5k"
+        if calib:
+            cfg["calib"] = os.path.abspath(calib)
+    if q8_dense and not (pack.get("dense_q8") and not lib_overlay and not calib):
+        cfg["dense_quant"] = "q8"
+        if calib:
+            cfg["calib"] = os.path.abspath(calib)
     if int4:
         cfg["int4"] = "dense" if int4 == "dense" else True
         if cfg.get("int8") is False:

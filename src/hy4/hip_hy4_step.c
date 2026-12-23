@@ -19,6 +19,7 @@ static bool embed(Hy4Forward *f, uint32_t n)
   const GgufTensor *t = f->w->embed;
   const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc;
   return q4x_rows(t->type, hy4_dev(f, t), t->bytes / t->dims[1], D, f->tok, n, f->xn, f->st) &&
+         osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_EMBED, -1, f->xn, n, D, f->st) &&
          q4x_streams(f->xn, n, hc, D, f->h, f->st);
 }
 
@@ -58,7 +59,7 @@ static bool launches(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t n
       if (f->slot[row] >= 0)
         ok = hipMemcpyAsync(f->hx + (uint64_t)f->slot[row] * hc * D, f->h + (uint64_t)row * hc * D,
                             (uint64_t)hc * D * F, hipMemcpyDeviceToDevice, f->st) == hipSuccess;
-  const uint32_t out_type = f->head8 ? QTYPE_Q8_0 : f->w->output->type;
+  const uint32_t out_type = f->head8 ? QTYPE_Q8_0 : hy4_type(f, f->w->output);
   const void *out_w = f->head8 ? f->head8 : hy4_dev(f, f->w->output);
   const bool head_mm = read && kept > 0 && kept <= MM_MAX_TOKENS && kept <= f->x16_tokens && !(D % MM_TILE) &&
                        mm_known(out_type) && mm_fits(out_type, V, D);

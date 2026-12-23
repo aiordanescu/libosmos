@@ -223,24 +223,50 @@ static void test_fq4_w4a8_invariance() {
   CHECK(hipMemcpy(hasx.data(), dasx, hasx.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
   CHECK(hipMemcpy(haxsum.data(), daxsum, haxsum.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
 
+  // Verify quantized axsum invariant: every block's xsum == exact ordered sum_{g=0..7} (sx[g] * sum_{k=0..31} q[g,k]),
+  // canceling the -dm_w * sum(e) common-mode quantization error against d_w * sum(q_w * x_hat).
+  for (uint32_t t = 0; t < MAX_N; t++) {
+    for (uint32_t b = 0; b < NB; b++) {
+      float xs_ref = 0.0f;
+      for (uint32_t g = 0; g < 8; g++) {
+        int32_t qsum = 0;
+        for (uint32_t k = 0; k < 32; k++) qsum += (int32_t) haq[t * C + b * 256 + g * 32 + k];
+        const float wsum = hasx[t * NS + b * 8 + g] * (float) qsum;
+        xs_ref = (g == 0) ? wsum : (xs_ref + wsum);
+      }
+      CHECK(std::memcmp(&haxsum[t * NB + b], &xs_ref, 4) == 0);
+    }
+  }
+
   std::vector<float> cpu_y(MAX_N * R, 0.0f);
+  double mse_fp32 = 0.0, ref_energy = 0.0;
   for (uint32_t t = 0; t < MAX_N; t++) {
     for (uint32_t r = 0; r < R; r++) {
       float acc = 0.0f;
+      double exact_fp32 = 0.0;
       for (uint32_t b = 0; b < NB; b++) {
         float sum_s = 0.0f;
         for (uint32_t g = 0; g < 8; g++) {
           int32_t idot = 0;
-          for (uint32_t k = 0; k < 32; k++)
-            idot += (int32_t) hq4[r * C + b * 256 + g * 32 + k] * (int32_t) haq[t * C + b * 256 + g * 32 + k];
+          for (uint32_t k = 0; k < 32; k++) {
+            const uint32_t idx = b * 256 + g * 32 + k;
+            idot += (int32_t) hq4[r * C + idx] * (int32_t) haq[t * C + idx];
+            exact_fp32 += ((double) hd[r * NB + b] * (double) hq4[r * C + idx] - (double) hdm[r * NB + b]) *
+                          (double) hx[t * C + idx];
+          }
           sum_s += hasx[t * NS + b * 8 + g] * (float) idot;
         }
         const float term = hd[r * NB + b] * sum_s - hdm[r * NB + b] * haxsum[t * NB + b];
         acc += term;
       }
       cpu_y[t * R + r] = acc;
+      const double diff = (double) acc - exact_fp32;
+      mse_fp32 += diff * diff;
+      ref_energy += exact_fp32 * exact_fp32;
     }
   }
+  const double rel_rmse = std::sqrt(mse_fp32 / ref_energy);
+  CHECK(rel_rmse < 0.004);  // unquantized-axsum bug blew this up ~3x+!
 
   // Run M=1 token by token to establish 1-token reference bits
   std::vector<float> y1(MAX_N * R);
@@ -627,12 +653,13 @@ static void test_nan_subnormal_and_guards() {
   Fq4Act act = {dq, dsx, dxsum, C, 2u, nullptr};
   CHECK(fq4_quant_x(dx, C, 2u, C, &act, nullptr));
   CHECK(hipDeviceSynchronize() == hipSuccess);
-  std::vector<float> hsx(2u * NS);
+  std::vector<float> hsx(2u * NS), hxs(2u);
   std::vector<int8_t> hq(2u * C);
   CHECK(hipMemcpy(hsx.data(), dsx, hsx.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
+        hipMemcpy(hxs.data(), dxsum, hxs.size() * 4, hipMemcpyDeviceToHost) == hipSuccess &&
         hipMemcpy(hq.data(), dq, hq.size(), hipMemcpyDeviceToHost) == hipSuccess);
-  CHECK(std::isnan(hsx[0]) && std::isfinite(hsx[1]));
-  CHECK(hsx[NS + 0] == 0.0f);
+  CHECK(std::isnan(hsx[0]) && std::isfinite(hsx[1]) && std::isnan(hxs[0]));
+  CHECK(hsx[NS + 0] == 0.0f && hxs[1] == 0.0f);
   for (uint32_t i = 0; i < 32u; i++) CHECK(hq[C + i] == 0);
   CHECK(hipFree(dx) == hipSuccess && hipFree(dq) == hipSuccess && hipFree(dsx) == hipSuccess &&
         hipFree(dxsum) == hipSuccess);

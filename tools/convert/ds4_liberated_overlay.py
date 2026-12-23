@@ -133,7 +133,7 @@ def write_edits(path, sites, edits, src, scale, log):
     with open(path, "wb") as f:
         for n, k, rows, cols, ty in sites:
             raw, m = edit(R.fp8_values(src, k, rows, cols), *edits[n], scale, ty)
-            if m["fit_cosine"] < FIT_MIN:
+            if not np.isfinite(m["fit_cosine"]) or m["fit_cosine"] < FIT_MIN:
                 raise SystemExit(f"{n}: cosine {m['fit_cosine']:.4f} of the adapter's A and -u'W: not made from these weights")
             f.seek(at)
             f.write(raw)
@@ -158,6 +158,8 @@ def assemble(out, stock_path, note, order, rec):
 
 
 def build(first, stock_path, adapter, originals, scale, out, log=print):
+    if not np.isfinite(scale):
+        raise SystemExit(f"--scale must be finite (got {scale})")
     pack = {}
     for p in sorted(glob.glob(first.replace("-00001-of-", "-?????-of-"))):
         pack.update(tensors(p))

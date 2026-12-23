@@ -9,6 +9,7 @@
 #include "round.h"
 
 extern "C" {
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mm.h"
 }
 
@@ -720,6 +721,10 @@ bool run(uint32_t type, const Mats& m, uint32_t cols, const void* x16, uint32_t 
          uint32_t max_n = MM_MAX_TOKENS) {
   if (!m.w[0] || !m.y[0] || !x16 || !cols || !n || n > max_n || !m.rows[0] || (m.w[1] && (!m.rows[1] || !m.y[1])))
     return false;
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0)) {
+    calib_tap_observe_x16(g_osmos_calib_tap, m.w[0], x16, n, cols, (void*) s);
+    if (m.w[1]) calib_tap_observe_x16(g_osmos_calib_tap, m.w[1], x16, n, cols, (void*) s);
+  }
   switch (type) {
 #define RUN(t) \
   case quant::t: return launch<quant::t>(m, cols, x16, n, s);
@@ -819,12 +824,16 @@ extern "C" bool mm_run_x16(uint32_t type, const void* w, uint32_t rows, uint32_t
                            float* y, uint32_t ys, void* x16_out, int32_t* overflow, void* stream) {
   if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows || !cols)
     return false;
+  if (type != quant::kBF16 && type != quant::kBF16R && type != quant::kQ8_0)
+    return false; /* Inkling's control downs' types, so far */
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
+    calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
   const mm::Silu ep = {1.0f, (_Float16*) x16_out, overflow, rows, true};
   switch (type) {
     case quant::kBF16: return silu_launch<quant::kBF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kBF16R: return silu_launch<quant::kBF16R>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kQ8_0: return silu_launch<quant::kQ8_0>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
-    default: return false;  /* Inkling's control downs' types, so far */
+    default: return false;
   }
 }
 
@@ -832,12 +841,16 @@ extern "C" bool mm_run_silu(uint32_t type, const void* w, uint32_t rows, uint32_
                             float* y, uint32_t ys, float scale, void* x16_out, int32_t* overflow, void* stream) {
   if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows || !cols)
     return false;
+  if (type != quant::kQ8_0 && type != quant::kBF16 && type != quant::kBF16R)
+    return false; /* the mixers' down's types */
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
+    calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
   const mm::Silu ep = {scale, (_Float16*) x16_out, overflow, rows, false};
   switch (type) {
     case quant::kQ8_0: return silu_launch<quant::kQ8_0>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kBF16: return silu_launch<quant::kBF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kBF16R: return silu_launch<quant::kBF16R>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
-    default: return false;  /* the mixers' down's types */
+    default: return false;
   }
 }
 
@@ -901,12 +914,16 @@ extern "C" bool mm_run_gated_mean(uint32_t type, const void* w, uint32_t hc, uin
   if (!w || !x16 || !xn || !out || out16 == x16 || (out16 && !overflow) || !n || n > MM_MAX_TOKENS || !hc ||
       hc > MM_GATED_MEAN_MAX_HC || !dim || dim % mm::kTile || !cols)
     return false;
+  if (type != quant::kQ8_0 && type != quant::kBF16 && type != quant::kBF16R)
+    return false; /* the mixers' up's types */
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
+    calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
   const mm::GatedMean gm = {xn, out, (_Float16*) out16, overflow, row0, hc, dim};
   switch (type) {
     case quant::kQ8_0: return gm_launch<quant::kQ8_0>(w, cols, x16, n, gm, (hipStream_t) stream);
     case quant::kBF16: return gm_launch<quant::kBF16>(w, cols, x16, n, gm, (hipStream_t) stream);
     case quant::kBF16R: return gm_launch<quant::kBF16R>(w, cols, x16, n, gm, (hipStream_t) stream);
-    default: return false;  /* the mixers' up's types */
+    default: return false;
   }
 }
 
@@ -931,6 +948,9 @@ extern "C" bool mm_batch(uint32_t type, uint32_t cols, const MmPart* parts, uint
   for (uint32_t i = 0; i < count; i++)
     p.w[i] = (const uint8_t*) parts[i].w, p.x16[i] = (const _Float16*) parts[i].x16, p.y[i] = parts[i].y,
     p.rows[i] = parts[i].rows, p.ys[i] = parts[i].ys;
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
+    for (uint32_t i = 0; i < count; i++)
+      calib_tap_observe_x16(g_osmos_calib_tap, parts[i].w, parts[i].x16, n, cols, stream);
   switch (type) {
 #define BATCH(t) \
   case quant::t: return batch<quant::t>(p, count, cols, n, s);
@@ -944,6 +964,8 @@ extern "C" bool mm_batch_x16(uint32_t type, uint32_t cols, const MmPart* parts, 
                              uint32_t n, int32_t* overflow, void* stream) {
   if (!parts || !x16_out || !overflow || !count || count > MM_BATCH_MAX || !cols || !n || n > MM_BATCH_TOKENS)
     return false;
+  if (type != quant::kQ8_0 && type != quant::kBF16 && type != quant::kBF16R)
+    return false;
   mm::PartsX16 px = {};
   px.overflow = overflow;
   for (uint32_t i = 0; i < count; i++) {
@@ -951,6 +973,9 @@ extern "C" bool mm_batch_x16(uint32_t type, uint32_t cols, const MmPart* parts, 
     px.p.y[i] = parts[i].y, px.p.rows[i] = parts[i].rows, px.p.ys[i] = parts[i].ys;
     px.x16_out[i] = (_Float16*) x16_out[i];
   }
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
+    for (uint32_t i = 0; i < count; i++)
+      calib_tap_observe_x16(g_osmos_calib_tap, parts[i].w, parts[i].x16, n, cols, stream);
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
     case quant::kQ8_0: return batch_x16<quant::kQ8_0>(px, count, cols, n, s);
@@ -1299,6 +1324,10 @@ extern "C" bool mm_tokens_swiglu_x16(uint32_t type, const void* wg, const void* 
   if (!wg || !wu || !x16 || !xe16 || x16 == xe16 || !overflow || !n || n > MM_X16_ROWS_MAX ||
       !mm_swiglu_x16_ok(type, rows, cols))
     return false;
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0)) {
+    calib_tap_observe_x16(g_osmos_calib_tap, wg, x16, n, cols, stream);
+    calib_tap_observe_x16(g_osmos_calib_tap, wu, x16, n, cols, stream);
+  }
   const hipStream_t s = (hipStream_t) stream;
   for (uint32_t t0 = 0; t0 < n; t0 += MM_MAX_TOKENS) {
     const uint32_t m = n - t0 < MM_MAX_TOKENS ? n - t0 : MM_MAX_TOKENS;
@@ -1391,6 +1420,8 @@ extern "C" bool mm_tokens_clamped_relu2_x16(uint32_t type, const void* w, uint32
   if (!w || !x16 || !xe16 || x16 == xe16 || !overflow || !n || n > MM_X16_ROWS_MAX || !std::isfinite(clamp_scale) ||
       !(clamp_scale > 0.0f) || !mm_clamped_relu2_x16_ok(type, rows, cols))
     return false;
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
+    calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
 #define DCRRUN(t) case quant::t: return dense_crelu2_launch<quant::t>(w, rows, cols, x16, n, clamp_scale, xe16, overflow, s);

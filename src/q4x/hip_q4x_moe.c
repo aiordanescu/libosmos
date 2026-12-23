@@ -324,6 +324,8 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
   const uint32_t D = (uint32_t)g->n_embd, sff = (uint32_t)g->ff_shexp;
+  const int sh_layer = (L >= f->w->layer && L < f->w->layer + g->n_layers) ? (int)(L - f->w->layer) : -1;
+  const bool sh_ad = sh_layer >= 0 && (f->ad.sites & OSMOS_ADAPTER_FFN_SHEXP) != 0;
   Q4xX16 sd;
   /* a small step's (decode, a draft's verify): the shared expert on the second stream, beside the routed experts -
      both latency-bound at a few tokens, together nearer the memory's bandwidth. it reads b.mixed and b.x16 read-only
@@ -345,6 +347,7 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
     const bool ok = mm_tokens_swiglu_x16(shg_ty, q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, b->x16, n,
                                          INFINITY, b->xe16, b->overflow, f->s0) &&
                     mm_run(shd_ty, q4x_dev(f, L->sh_down), D, sff, b->xe16, n, b->sh, D, f->s0) &&
+                    (!sh_ad || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, sh_layer, b->sh, n, D, f->s0)) &&
                     q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
     if (ok && !f->sub_step)
       f->sh_x16_ready = true;
@@ -369,6 +372,7 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
                     w4a4_gate_up_swiglu(q4x_dev(f, L->sh_gate), q4x_dev(f, L->sh_up), sff, D, &in_act, n, &mid_act,
                                         f->st) &&
                     w4a4_mat(q4x_dev(f, L->sh_down), D, sff, &mid_act, n, b->sh, D, f->st) &&
+                    (!sh_ad || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, sh_layer, b->sh, n, D, f->st)) &&
                     q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
     f->st = f->s0;
     if (ok && side_stream)
@@ -394,6 +398,7 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
                        ? mm_run(q4x_type(f, L->sh_down), q4x_dev(f, L->sh_down), D, sff, b->x16b, n, b->sh, D, f->st)
                        : q4x_mat(f, L->sh_down, D, sff, b->shg, sff, n, b->sh, D, n <= MM_MAX_TOKENS)) &&
                   q4x_lora(f, Q4X_SITE_SH_DOWN, b->shg, sff, n, b->sh, D) &&
+                  (!sh_ad || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, sh_layer, b->sh, n, D, f->st)) &&
                   q4x_mat(f, L->sh_gate_inp, 1, D, b->mixed, D, n, b->sl, 1, false);
   f->st = f->s0;
   if (ok && side_stream)
@@ -452,6 +457,7 @@ bool q4x_ple(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, uint32_t n)
   const uint32_t D = (uint32_t)g->n_embd, hc = (uint32_t)g->hc, hd = hc * D;
   bool ok = ple_table_rows(f, n) &&
          q4x_mat2(f, L->ple_key, hd, b->key, hd, L->ple_value, D, b->val, D, D, b->emb, D, n, false) &&
+         osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ENGRAM, l, b->val, n, D, f->s0) &&
          q4x_ple_gate_norm(b->key, b->h, b->val, q4x_fv(f, L->ple_norm_key), q4x_fv(f, L->ple_norm_query),
                            q4x_fv(f, L->ple_norm_conv), n, hc, D, g->rms_eps, NULL, b->gated, b->nrm, f->s0);
   Q4xConvRun cr[Q4X_MAX_RUNS];

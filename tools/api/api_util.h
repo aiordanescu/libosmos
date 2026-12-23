@@ -11,7 +11,8 @@
 #include <sys/socket.h>
 #include <time.h>
 
-#define API_OOM_ERROR_BODY "{\"error\": {\"message\": \"out of memory\", \"type\": \"server_error\"}}"
+#define API_OOM_ERROR_BODY \
+  "{\"error\": {\"message\": \"out of memory\", \"type\": \"server_error\", \"param\": null, \"code\": null}}"
 
 /* scrub sensitive memory in a way the compiler cannot dead-store-eliminate */
 static inline void api_scrub(void *p, size_t n)
@@ -87,6 +88,13 @@ static inline size_t api_strip_eos(const char *shape, size_t n, const char *eos)
     return n;
   const size_t elen = strlen(eos);
   return n >= elen && !memcmp(shape + n - elen, eos, elen) ? n - elen : n;
+}
+
+/* strip primary eos or alternate eos2 (when non-NULL) from shape[0..n) */
+static inline size_t api_strip_eos2(const char *shape, size_t n, const char *eos, const char *eos2)
+{
+  const size_t n1 = api_strip_eos(shape, n, eos);
+  return n1 != n ? n1 : api_strip_eos(shape, n, eos2);
 }
 
 /* parse unsigned integer with optional k/K (1024) or m/M (1048576) suffix in [lo, hi];

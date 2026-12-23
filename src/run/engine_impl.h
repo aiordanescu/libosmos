@@ -67,6 +67,8 @@ enum
   OSMOS_TAKES_CPU_THREADS = 1u << 17, /* CPU offload worker threads (--cpu-threads, DeepSeek & Mistral 5) */
 };
 
+struct OsmosCalibTap;
+
 typedef struct OsmosFamily
 {
   const char *arch; /* general.architecture */
@@ -125,6 +127,10 @@ typedef struct OsmosFamily
                      bool read, const OsmosSpan *spans, uint32_t n_spans, char err[OSMOS_ERR]);
   /* or NULL: facts.seed_window (built drafter's seed window when a family supports multiple drafter kinds) */
   uint32_t (*seed_window)(const void *eng);
+  /* optional registration of all resident 2-D dense tensors for on-device activation calibration (osmos_calib_begin) */
+  bool (*calib_register)(const void *eng, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
+  /* optional per-layer residual tap (NULL disables; zero overhead when unset) */
+  void (*tap)(void *eng, OsmosTapFn fn, void *ctx);
 } OsmosFamily;
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */
@@ -218,6 +224,7 @@ struct OsmosModel
   const OsmosFamily *fam;
   void *impl;
   OsmosFacts facts;
+  bool has_adapter;
 };
 
 struct Osmos
@@ -241,6 +248,7 @@ struct Osmos
   uint32_t step_cap;     /* min(o->max_tokens, o->max_ctx): upper bound on osmos_round_tokens across every family */
   bool vision;           /* built with OsmosOptions' vision: its steps take spans of embd-wide rows */
   uint32_t embd;
+  struct OsmosCalibTap *calib_tap; /* active on-device activation calibration collector, or NULL */
 };
 
 struct OsmosSeq

@@ -50,6 +50,7 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
   memcpy(f->pin_tok, tok, (size_t)n * 4); /* coherent mapped -> f->ids_d visible directly on device */
   GPU(ops_embed(W->embed->type, f->embed, C, f->ids_d, n, 1, f->h, f->st));
   GPU(ops_rms(f->h, C, C, f->embed_norm, g->rms_eps, n, f->h, C, f->st));
+  GPU(osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_EMBED, -1, f->h, n, C, f->st));
   for (uint32_t r = 0; r < runs; r++)
     for (int c = 0; c < INK2_CONVS; c++)
       for (int sl = 0; sl < g->n_slots; sl++)
@@ -95,7 +96,7 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
 
   /* Phase C: final norm & LM head on kept rows */
   const uint32_t VR = (uint32_t)W->output->dims[1], V = f->vocab, slot0 = f->n_slots;
-  const uint32_t out_type = ink2_type(W->output);
+  const uint32_t out_type = ink2_mat_type(f, W->output);
   const bool head_mm = ink2_mm_takes(f, out_type, VR, C);
   uint32_t first[INK2_MAX_RUNS], kept = 0;
   for (uint32_t r = 0; r < runs; r++)

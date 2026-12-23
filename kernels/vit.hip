@@ -203,8 +203,8 @@ constexpr uint32_t kActVec = 8;
 __global__ void bias_act_vec_kernel(const float* __restrict__ y, uint32_t n, uint32_t cols, uint32_t ys,
                                     const float* __restrict__ b, VitAct act, _Float16* __restrict__ x16,
                                     _Float16* __restrict__ x16_lo, uint32_t xts, bool aligned, int32_t* overflow) {
-  const uint32_t c = (blockIdx.x * kThreads + threadIdx.x) * kActVec;
-  const uint32_t t = blockIdx.y;
+  const uint32_t t = blockIdx.x;
+  const uint32_t c = (blockIdx.y * kThreads + threadIdx.x) * kActVec;
   if (c >= xts) return;
   float v[kActVec] = {};
   if (t < n && c < cols) {
@@ -1247,6 +1247,12 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
   const uint32_t n16 = whole(n, kTile);
   if (qt * kTile >= n16) return;
   bool bad = false;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const uint32_t row = qt * kTile + osmos_acc_row(j);
+    const float ls = l[osmos_slot(j)];
+    bad |= (row < n) && !(ls >= 0.0f && isfinite(ls));
+  }
   if ((hd & 7u) == 0 && ((uintptr_t) x16 & 15u) == 0) {
     // stage each 16x16 output tile through free wave-private LDS (lds.kp.ps[wave]) for coalesced uint4 stores
     _Float16* pw = lds.kp.ps[wave];
@@ -1333,13 +1339,13 @@ extern "C" bool vit_rmsnorm(const float* x, uint32_t n, uint32_t dim, const floa
 
 extern "C" bool vit_bias_act(const float* y, uint32_t n, uint32_t cols, uint32_t ys, const float* b, VitAct act,
                              void* x16, void* x16_lo, uint32_t xts, int32_t* overflow, void* stream) {
+  const uint32_t gy = xts ? (xts / kActVec + kThreads - 1) / kThreads : 0u;
   if (!y || !n || !cols || ys < cols || !x16 || x16_lo == x16 || xts < cols || xts % kTile || !overflow ||
-      (act != VIT_GELU_TANH && act != VIT_GELU_ERF) || whole(n, kTile) > launches::kMaxGridY)
+      (act != VIT_GELU_TANH && act != VIT_GELU_ERF) || gy > launches::kMaxGridY)
     return false;
   const uint32_t rows = whole(n, kTile);
-  const uint32_t gx = (xts / kActVec + kThreads - 1) / kThreads;
   const bool aligned = ((uintptr_t) y % 16 == 0) && (ys % 4 == 0) && (!b || (uintptr_t) b % 16 == 0);
-  bias_act_vec_kernel<<<dim3(gx, rows), kThreads, 0, st(stream)>>>(
+  bias_act_vec_kernel<<<dim3(rows, gy), kThreads, 0, st(stream)>>>(
       y, n, cols, ys, b, act, (_Float16*) x16, (_Float16*) x16_lo, xts, aligned, overflow);
   return ok();
 }

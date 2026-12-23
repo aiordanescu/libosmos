@@ -14,7 +14,7 @@
 #include "osmos/model/fnv.h"
 #include "osmos/run/gpu.h"
 
-static uint64_t compute_identity(const MgForward *f, const MgAdapter *ad)
+static uint64_t compute_identity(const MgForward *f)
 {
   const MgWeights *w = f->w;
   const MgGeometry *g = &w->geo;
@@ -33,21 +33,57 @@ static uint64_t compute_identity(const MgForward *f, const MgAdapter *ad)
   memcpy(&fb[4], &g->softcap, 4);
   h = fnv(fb, sizeof fb, h);
   h = fnv(g->is_swa, (size_t)g->n_layers * sizeof g->is_swa[0], h);
+  if (f->w4a8)
+    h = fnv_u64(FQ4_ACT_NUMERICS, h);
+  if (f->dq_mode != OSMOS_DQ_NONE && (f->dq_stats.n_q5k || f->dq_stats.n_q8))
+  {
+    h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)f->dq_stats.n_q5k << 16) |
+                    f->dq_stats.n_q8,
+                h);
+    if (f->has_calib && f->dq_stats.calib_hits > 0)
+      h = fnv_u64(f->calib_hash, h);
+  }
   for (int i = 0; i < w->model->n_files; i++)
     h = fnv_file(w->model->paths[i], h);
-  if (ad)
-  {
-    h = fnv(&ad->strength, sizeof ad->strength, h);
-    h = fnv(ad->rows, (uint64_t)ad->n_embd * sizeof *ad->rows, h);
-  }
+  if (f->ad.dev_rows)
+    h = fnv_u64(f->ad.identity, h);
   return h;
+}
+
+typedef struct MgDqCtx
+{
+  const Gguf *m;
+  const bool *dq_want;
+  const bool *w4_want;
+  bool int4;
+  OsmosDenseQuant mode;
+} MgDqCtx;
+
+static void mg_mark(const Gguf *m, bool *want, const GgufTensor *t)
+{
+  if (t && t >= m->tensors && t < m->tensors + m->n_tensors)
+    want[t - m->tensors] = true;
+}
+
+static uint32_t mg_dq_policy(const GgufTensor *t, void *arg)
+{
+  const MgDqCtx *c = arg;
+  if (!c || c->mode == OSMOS_DQ_NONE || !t || t->n_dims != 2)
+    return 0;
+  const size_t idx = (size_t)(t - c->m->tensors);
+  if (!c->dq_want[idx])
+    return 0;
+  if (c->int4 && c->w4_want[idx] && t->dims[0] <= UINT32_MAX && t->dims[1] <= UINT32_MAX &&
+      w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return 0;
+  return osmos_dq_target_type(c->mode, t->type, t->dims[1], t->dims[0]);
 }
 
 static bool try_repack_one(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, int32_t *d_unif,
                            int32_t *h_unif, bool *repacked, char *err)
 {
   *repacked = false;
-  if (!t || t->type != QTYPE_Q4_K || (rows % FQ4_TILE_ROWS) || (cols % FQ4_GROUP))
+  if (!t || mg_dq_type(f, t) || t->type != QTYPE_Q4_K || (rows % FQ4_TILE_ROWS) || (cols % FQ4_GROUP))
     return true;
   const size_t idx = (size_t)(t - f->w->model->tensors);
   if (!f->dev[idx])
@@ -72,7 +108,7 @@ static bool try_repack_w4a4_one(MgForward *f, const GgufTensor *t, uint32_t rows
                                 char *err)
 {
   *repacked = false;
-  if (!t || !w4a4_takes(t->type, rows, cols))
+  if (!t || mg_dq_type(f, t) || !w4a4_takes(t->type, rows, cols))
     return true;
   const size_t idx = (size_t)(t - f->w->model->tensors);
   if (!f->dev[idx])
@@ -184,19 +220,14 @@ static bool repack_weights(MgForward *f, bool want_int4, bool no_w4a8, char *err
   return true;
 }
 
-static bool adapter_make(MgForward *f, const MgAdapter *ad, char *err)
+static bool adapter_make(MgForward *f, const OsmosAdapter *ad, const OsmosAdapterOverride *ov, char *err)
 {
   if (!ad)
     return true;
   const MgGeometry *g = &f->w->geo;
   if (ad->n_embd != g->n_embd || ad->n_layers != g->n_layers)
     return osmos_fail(err, "mg: an adapter made for other weights");
-  const uint64_t bytes = (uint64_t)mg_adapter_rows(g->n_layers) * (uint64_t)g->n_embd * MG_F;
-  if (!mg_alloc(&f->bufs, &f->ad_rows, bytes))
-    return gpu_fail_alloc(f->ledger, err, "GPU memory refused (adapter)");
-  f->ad_strength = ad->strength;
-  return hipMemcpy(f->ad_rows, ad->rows, bytes, hipMemcpyHostToDevice) == hipSuccess ||
-         osmos_fail(err, "mg: adapter upload failed");
+  return osmos_adapter_gpu_upload(ad, ov, f->ledger, &f->ad, err);
 }
 
 static void print_profile(const MgForward *f)
@@ -254,9 +285,10 @@ void mg_forward_destroy(MgForward *f)
     gpu_free_table(f->ledger, f->df->model, f->df_dev, f->df_in_joint);
   if (f->w)
     gpu_free_table(f->ledger, f->w->model, f->dev, f->in_fq4);
+  osmos_adapter_gpu_free(&f->ad, f->ledger);
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
-  free(f->fq4), free(f->w4a4), free(f->in_fq4), free(f->df_fq4), free(f->df_in_joint), free(f->slot);
+  free(f->dq_m), free(f->fq4), free(f->w4a4), free(f->in_fq4), free(f->df_fq4), free(f->df_in_joint), free(f->slot);
   free(f);
 }
 
@@ -280,6 +312,9 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
   f->kv_type = o->kv_type, f->vision = o->vision;
+  f->dq_mode = o->dense_quant;
+  f->has_calib = o->calib != NULL;
+  f->calib_hash = o->calib ? o->calib->identity : 0;
   f->pf.on = osmos_env_int("MG_PROFILE", 0, 0, 2);
   const uint32_t pad_ring = o->max_tokens > MG_MAX_BACK ? o->max_tokens : MG_MAX_BACK;
   f->swa_ring = (uint32_t)g->window + pad_ring;
@@ -299,17 +334,46 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   bool ok = mg_df_validate(f, o->dflash, o->dflash_window, &df_gw, &df_scratch, err);
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "mg: stream not created"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "mg: wait event not created"));
-  ok = ok && gpu_upload_table(f->ledger, w->model, GPU_READ_PIECE, NULL, NULL, &f->dev, err);
+  if (ok)
+  {
+    const Gguf *m = w->model;
+    const size_t nt = m->n_tensors ? m->n_tensors : 1;
+    bool *dq_want = calloc(nt, sizeof *dq_want);
+    bool *w4_want = calloc(nt, sizeof *w4_want);
+    if (!dq_want || !w4_want)
+      ok = osmos_fail(err, "out of memory");
+    else
+    {
+      mg_mark(m, dq_want, w->output);
+      for (int l = 0; l < g->n_layers; l++)
+      {
+        const MgLayer *L = &w->layer[l];
+        mg_mark(m, dq_want, L->q);
+        if (osmos_dq_takes_sensitive(f->dq_mode))
+          mg_mark(m, dq_want, L->k), mg_mark(m, dq_want, L->v);
+        mg_mark(m, dq_want, L->gate), mg_mark(m, dq_want, L->out);
+        mg_mark(m, dq_want, L->ffn_gate), mg_mark(m, dq_want, L->ffn_up), mg_mark(m, dq_want, L->ffn_down);
+        mg_mark(m, w4_want, L->q), mg_mark(m, w4_want, L->gate);
+        mg_mark(m, w4_want, L->ffn_gate), mg_mark(m, w4_want, L->ffn_up), mg_mark(m, w4_want, L->ffn_down);
+      }
+      MgDqCtx dq_ctx = {m, dq_want, w4_want, o->int4, f->dq_mode};
+      const gpu_dq_policy pol = f->dq_mode != OSMOS_DQ_NONE ? mg_dq_policy : NULL;
+      ok = gpu_upload_table_dq(f->ledger, m, GPU_READ_PIECE, NULL, NULL, pol, &dq_ctx, o->calib, f->st, &f->dev,
+                               &f->dq_m, &f->dq_stats, err);
+    }
+    free(dq_want), free(w4_want);
+  }
   ok = ok && repack_weights(f, o->int4, o->no_w4a8, err);
-  ok = ok && adapter_make(f, o->adapter, err);
+  ok = ok && adapter_make(f, o->adapter, &o->adapter_ov, err);
   ok = ok && mg_kv_make(f, o->kv_tokens, o->kv_bytes, err);
   ok = ok && mg_bufs_make(f, o->dflash ? &df_gw : NULL, df_scratch, err);
   ok = ok && mg_df_make(f, o->dflash, &df_gw, !o->no_w4a8, err);
   ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "mg: GPU sync failed at create"));
   if (ok)
   {
-    f->identity = compute_identity(f, o->adapter);
-    f->fixed_bytes = gpu_table_bytes(w->model, f->dev, f->in_fq4) + f->bufs.bytes + f->d.bufs.bytes + f->df_bytes;
+    f->identity = compute_identity(f);
+    f->fixed_bytes = gpu_table_bytes_dq(w->model, f->dev, f->in_fq4, f->dq_m) + f->bufs.bytes + f->d.bufs.bytes +
+                     f->df_bytes + f->ad.bytes;
   }
   if (!ok)
     return mg_forward_destroy(f), (err && !*err ? osmos_fail(err, "mg: forward not created") : false), NULL;
@@ -324,3 +388,38 @@ bool mg_forward_kv_full(const MgForward *f) { return f && f->kv_full; }
 bool mg_forward_w4a8(const MgForward *f) { return f && f->w4a8; }
 bool mg_forward_int4(const MgForward *f) { return f && f->int4; }
 uint64_t mg_identity(const MgForward *f) { return f ? f->identity : 0; }
+void mg_forward_dq_note(const MgForward *f, char *out, size_t cap)
+{
+  if (!out || !cap)
+    return;
+  out[0] = '\0';
+  if (!f || f->dq_mode == OSMOS_DQ_NONE)
+    return;
+  osmos_dq_note(f->dq_mode, f->dq_stats.n_q5k, f->dq_stats.n_q8, f->dq_stats.delta_bytes, f->dq_stats.calib_hits,
+                f->has_calib, out, cap);
+}
+
+bool mg_calib_register(const MgForward *f, OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  if (!f || !tap)
+    return osmos_fail(err, "mg: invalid calibration register arguments");
+  const Gguf *m = f->w->model;
+  size_t added = 0;
+  for (size_t i = 0; i < m->n_tensors; i++)
+  {
+    const GgufTensor *t = &m->tensors[i];
+    if (!f->dev || !f->dev[i] || t->n_dims != 2 || t == f->w->embed || t->dims[0] > UINT32_MAX)
+      continue;
+    if (!calib_tap_add_tensor(tap, t->name, f->dev[i], (uint32_t)t->dims[0], err))
+      return false;
+    added++;
+  }
+  if (added == 0 && f->w4a8)
+    return osmos_fail(err, "mg: all 2-D matrices are already Q4_K/FQ4 (use --no-int8 to calibrate Q4_K or a BF16/Q8_0 pack)");
+  return true;
+}
+
+void mg_forward_adapter_note(const MgForward *f, char *out, size_t cap)
+{
+  osmos_adapter_gpu_note(f ? &f->ad : NULL, out, cap);
+}

@@ -7,6 +7,8 @@
 
 #include "osmos/gpu/kept.h"
 #include "osmos/m5/weights.h"
+#include "osmos/model/adapter.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/probe.h"
@@ -100,6 +102,10 @@ typedef struct M5Options
   uint32_t n_devices;
   uint32_t lanes;  /* planned concurrent sequence lanes for VRAM reserve sizing (0: 1 lane) */
   int cpu_threads; /* CPU offload worker threads for Tier-1 pinned-RAM experts (0: off, GPU only) */
+  OsmosDenseQuant dense_quant; /* opt-in dynamic GPU dense quantization (--q8-dense / --q5k-dense) */
+  const OsmosCalib *calib;     /* optional borrowed imatrix calibration weights for Q5_K */
+  const OsmosAdapter *adapter; /* engine-wide residual-direction adapter (osmos/model/adapter.h; NULL: none) */
+  OsmosAdapterOverride adapter_ov;
 } M5Options;
 
 /* image rows replacing token embeddings at step tokens [t, t + n) (NoPE: no rotary grid needed) */
@@ -113,10 +119,13 @@ M5Forward *m5_forward_create(const M5Weights *w, uint32_t max_ctx, uint32_t max_
 M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char err[OSMOS_ERR]);
 void m5_forward_destroy(M5Forward *f);
 void m5_forward_probe(M5Forward *f, OsmosProbe fn, void *arg);
+typedef void (*m5_tap_fn)(void *arg, int layer, const float *dev_h, uint32_t n, uint32_t streams, uint32_t dim);
+void m5_forward_tap(M5Forward *f, m5_tap_fn fn, void *arg);
 
 uint64_t m5_kv_page_bytes(const M5Geometry *g, bool has_mtp);
 uint64_t m5_kv_page_bytes_fmt(const M5Geometry *g, bool has_mtp, bool kv_q4);
 uint64_t m5_forward_bytes(const M5Forward *f);
+void m5_forward_adapter_note(const M5Forward *f, char *out, size_t cap);
 uint64_t m5_forward_kv_bytes(const M5Forward *f);
 uint32_t m5_forward_kv_pages(const M5Forward *f);
 uint32_t m5_forward_kv_used(const M5Forward *f);
@@ -127,6 +136,9 @@ bool m5_forward_has_mtp(const M5Forward *f);
 uint32_t m5_forward_mtp_depth(const M5Forward *f);
 void m5_forward_extra_mem(const M5Forward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
                           size_t note_cap);
+struct OsmosCalibTap;
+void m5_forward_dq_note(const M5Forward *f, char *out, size_t cap);
+bool m5_calib_register(const M5Forward *f, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
 
 M5Seq *m5_seq_create(M5Forward *f, char err[OSMOS_ERR]);
 bool m5_seq_reset_to(M5Seq *s, char err[OSMOS_ERR]);

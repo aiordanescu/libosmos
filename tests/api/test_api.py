@@ -317,8 +317,12 @@ class Api(Served, unittest.TestCase):
         self.assertNotIn("</think>", reasoning + content)
         fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
         self.assertEqual(fin[0]["choices"][0]["finish_reason"], "stop")
-        self.assertGreater(fin[0]["usage"]["prompt_tokens"], 0)
-        self.assertIn("predicted_per_second", fin[0]["timings"])
+        self.assertIsNone(fin[0]["choices"][0]["logprobs"])
+        self.assertIsNone(fin[0]["usage"])
+        # OpenAI streaming spec: stream_options.include_usage sends a separate final chunk with choices: []
+        self.assertEqual(ev[-1]["choices"], [])
+        self.assertGreater(ev[-1]["usage"]["prompt_tokens"], 0)
+        self.assertIn("predicted_per_second", ev[-1]["timings"])
         gen = [l for l in self.log() if l.startswith("GEN ")][-1].split()
         self.assertEqual(gen[1], "100")
         self.assertTrue(gen[-1].startswith(ids("<｜begin▁of▁sentence｜>")))
@@ -1842,7 +1846,8 @@ class Recur(Served, unittest.TestCase):
 class RecurMaxArgv(Served, unittest.TestCase):
     """every osmos.json flag set at once (keep + recur + slots + npu + toggles) fits within CONFIG_ARGS_MAX"""
     settings = {
-        "parallel": 4, "max_tokens": 2048, "engram": "/e", "picks": "/p", "drafter": "/d", "overlay": "/o", "adapter": "/a", "lsa": "/l",
+        "parallel": 4, "max_tokens": 2048, "engram": "/e", "picks": "/p", "drafter": "/d", "overlay": "/o",
+        "adapter": "/a", "adapter_strength": 1.25, "adapter_rank": 3, "adapter_layers": "2:30", "lsa": "/l",
         "no_guess": True, "stream_ngram": True, "kv_q8": True, "int8": False, "keep": 271, "profile": True,
         "stats": True, "rope_stages": "0:1", "npu": "/n", "npu_share": 0.15, "fill_gib": 8, "kv_tokens": 4096,
         "slots": {"keep": False, "shared": True, "dir": "/s", "cap": 4, "gb": 16, "ram_gb": 8, "min": 1024, "days": 7},
@@ -1854,6 +1859,9 @@ class RecurMaxArgv(Served, unittest.TestCase):
         argv = self.log()[0].split()
         self.assertIn("--keep", argv)
         self.assertEqual(argv[argv.index("--adapter") + 1], "/a")
+        self.assertEqual(argv[argv.index("--adapter-strength") + 1], "1.25")
+        self.assertEqual(argv[argv.index("--adapter-rank") + 1], "3")
+        self.assertEqual(argv[argv.index("--adapter-layers") + 1], "2:30")
         self.assertIn("--recur", argv)
         self.assertIn("--recur-cd-ref", argv)
         self.assertIn("--recur-prompt-split", argv)
@@ -2385,8 +2393,58 @@ class Qwen4Api(Served, unittest.TestCase):
     def test_0_eos_and_answer_after(self):
         self.ready()
         argv = self.log()[0].split()
-        self.assertEqual(argv[argv.index("--eos") + 1], ids(IM_END, QWEN4))
+        self.assertEqual(argv[argv.index("--eos") + 1], ids(IM_END, QWEN4) + "," + ids("<|endoftext|>", QWEN4))
         self.assertEqual(argv[argv.index("--answer-after") + 1], "</think>")
+        # 0.36.2: secondary EOS (<|endoftext|>) achieves stream == whole parity
+        self.reply("plan</think>Answer via EOT.<|endoftext|>")
+        r = self.post({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        w = json.loads(r.read())["choices"][0]
+        self.assertEqual((w["finish_reason"], w["message"]["reasoning_content"], w["message"]["content"]),
+                         ("stop", "plan", "Answer via EOT."))
+        self.reply("plan</think>Answer via EOT.<|endoftext|>")
+        ev = self.stream({"messages": [{"role": "user", "content": "hi"}]})
+        deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
+        self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "plan")
+        self.assertEqual("".join(d.get("content", "") for d in deltas), "Answer via EOT.")
+        fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
+        self.assertEqual(fin[0]["choices"][0]["finish_reason"], "stop")
+
+    def test_0b_config_effort_alias_is_the_dialects_word(self):
+        # osmos.json's reasoning_effort takes the words a request does: an alias renders as the level it maps to
+        for word, level in (("medium", "high"), ("minimal", "low"), ("xhigh", "xhigh")):
+            with self.subTest(word), tempfile.TemporaryDirectory(prefix="osmos_q4_eff_") as d:
+                cfg = os.path.join(d, "osmos.json")
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "p", "model": QWEN4, "max_context": 4096, "no_guess": True,
+                               "reasoning_effort": word}, f)
+                for name, content in (("reply", ids("ok</think>ok" + IM_END, QWEN4) + "\nstop"), ("pace", "0.001"),
+                                      ("ready", "")):
+                    with open(os.path.join(d, name), "w") as f:
+                        f.write(content)
+                proc, port = start_api(cfg, d)
+                try:
+                    msgs = [{"role": "user", "content": "hi"}]
+                    for _ in range(200):
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        c.request("GET", "/health")
+                        st = c.getresponse().status
+                        c.close()
+                        if st == 200:
+                            break
+                        time.sleep(0.02)
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("POST", "/v1/chat/completions", body=json.dumps({"messages": msgs}),
+                              headers={"Content-Type": "application/json"})
+                    resp = c.getresponse()
+                    self.assertEqual(resp.status, 200, resp.read())
+                    resp.read()
+                    c.close()
+                    with open(os.path.join(d, "log")) as f:
+                        gen = [l for l in f.read().splitlines() if l.startswith("GEN ")][-1].split()[-1]
+                    self.assertEqual(gen, self.prompt(msgs, effort=level))
+                finally:
+                    stop_api(proc)
 
     def test_1_default_high_and_stream(self):
         self.ready()
@@ -2613,6 +2671,23 @@ class InklingApi(Served, unittest.TestCase):
         self.assertEqual(fin[0]["choices"][0]["finish_reason"], "tool_calls")
         self.assertEqual(self.last_gen()[-1], self.prompt(msgs, TOOLS))
 
+    def test_2b_text_past_call_dropped(self):  # 0.36.0: the stream stops at the first call; the text after it is
+        # dropped from both answers and the calls stay (it was a 500)
+        self.ready()
+        text = (I_TEXT + "go" + I_END + i_call("get_weather", {"city": "Paris"}) + I_TEXT + "after" + I_END + I_EOS)
+        body = {"messages": [{"role": "user", "content": "weather in Paris?"}], "tools": TOOLS}
+        self.reply(text)
+        r = self.post(body)
+        self.assertEqual(r.status, 200)
+        c = json.loads(r.read())["choices"][0]
+        self.assertEqual((c["message"]["content"], c["finish_reason"]), ("go", "tool_calls"))
+        self.assertEqual([x["function"]["name"] for x in c["message"]["tool_calls"]], ["get_weather"])
+        self.reply(text)
+        ev = self.stream(body)
+        deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
+        self.assertEqual("".join(d.get("content") or "" for d in deltas), "go")
+        self.assertEqual([x["function"]["name"] for d in deltas for x in d.get("tool_calls", [])], ["get_weather"])
+
     def test_3_no_thinking(self):  # effort none: the model writes no thinking block - its text the content
         self.ready()
         self.reply(I_TEXT + "Red, blue, yellow." + I_END + I_EOS)
@@ -2790,13 +2865,31 @@ class Minicpm5Api(Served, unittest.TestCase):
     def test_0_eos_and_thinking(self):
         self.ready()
         argv = self.log()[0].split()
-        self.assertEqual(argv[argv.index("--eos") + 1], ids(IM_END, MC5))
+        self.assertEqual(argv[argv.index("--eos") + 1], ids(IM_END, MC5) + "," + ids("</s>", MC5))
         msgs = [{"role": "user", "content": "2+2?"}]
         self.reply("add\n</think>\n\n4" + IM_END)
         r = self.post({"messages": msgs})
         self.assertEqual(r.status, 200)
         m = json.loads(r.read())["choices"][0]["message"]
         self.assertEqual((m["reasoning_content"], m["content"]), ("add", "4"))
+        # 0.36.2: secondary EOS (</s>) stream == whole parity + error completion strips </s>
+        self.reply("add\n</think>\n\n4</s>")
+        r = self.post({"messages": msgs})
+        self.assertEqual(r.status, 200)
+        m2 = json.loads(r.read())["choices"][0]["message"]
+        self.assertEqual((m2["reasoning_content"], m2["content"]), ("add", "4"))
+        self.reply("add\n</think>\n\n4</s>")
+        ev = self.stream({"messages": msgs})
+        deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
+        self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "add")
+        self.assertEqual("".join(d.get("content", "") for d in deltas), "4")
+        fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
+        self.assertEqual(fin[0]["choices"][0]["finish_reason"], "stop")
+        self.reply("no close think</s>")
+        r = self.post({"messages": msgs})
+        self.assertEqual(r.status, 500)
+        eb = json.loads(r.read())["error"]
+        self.assertEqual(eb["completion"], "no close think")
         on = self.last_gen()[-1]
         self.reply("4" + IM_END)
         r = self.post({"messages": msgs, "reasoning_effort": "none"})
@@ -3686,6 +3779,45 @@ class IgnoreFieldsAny(Served, unittest.TestCase):
             r.read()
 
 
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class IgnoreFieldsUpgrade(Served, unittest.TestCase):
+    """0.36.2: service_tier, modalities and reasoning became known fields; an osmos.json that named them in
+    ignore_fields before (as the refusal said to) still starts, and the values it dropped are still dropped unread"""
+    model = QWEN4
+    settings = {"ignore_fields": ["service_tier", "modalities", "reasoning", "safety_identifier"]}
+    ask = [{"role": "user", "content": "2+2?"}]
+
+    def prompt_of(self, **extra):
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "max_tokens": 50, **extra})
+        self.assertEqual(r.status, 200, (extra, r.read()))
+        r.read()
+        return self.last_gen()[1], self.last_gen()[-1]
+
+    def test_named_ones_dropped_unread(self):
+        self.ready()
+        plain = self.prompt_of()
+        for extra in ({"service_tier": "flex"}, {"modalities": ["text", "audio"]}, {"safety_identifier": 7},
+                      {"reasoning": {"enabled": False}}, {"reasoning": {"effort": "none"}}, {"reasoning": "high"}):
+            self.assertEqual(self.prompt_of(**extra), plain, extra)
+        self.assertNotEqual(self.prompt_of(reasoning_effort="none", reasoning={"effort": "high"}), plain)
+
+
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class IgnoreFieldsAnyUpgrade(IgnoreFieldsUpgrade):
+    """the same under ["*"]: values and keys osmos-api does not take dropped, reasoning.effort (which it does) read"""
+    settings = {"ignore_fields": ["*"]}
+
+    def test_named_ones_dropped_unread(self):
+        self.ready()
+        plain, off = self.prompt_of(), self.prompt_of(reasoning_effort="none")
+        self.assertNotEqual(plain, off)
+        for extra in ({"service_tier": "flex"}, {"modalities": ["text", "audio"]}, {"safety_identifier": 7},
+                      {"reasoning": {"enabled": True, "summary": "auto"}}):
+            self.assertEqual(self.prompt_of(**extra), plain, extra)
+        self.assertEqual(self.prompt_of(reasoning={"effort": "none", "summary": "auto"}), off)
+
+
 HY4 = _first_existing([
     os.environ.get("OSMOS_TEST_HY4"),
     os.path.expanduser("~/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf"),
@@ -4568,13 +4700,14 @@ class MuseGlimmerApi(Served, unittest.TestCase):
     def test_0_stream_reasoning_and_user(self):
         self.ready()
         argv = self.log()[0].split()
-        self.assertEqual(argv[argv.index("--eos") + 1], ids("<|eot|>", MUSE))
+        self.assertEqual(argv[argv.index("--eos") + 1], ids("<|eot|>", MUSE) + "," + ids("<|end_of_text|>", MUSE))
         self.reply(" to=self<|message|>Thinking.<|eom|><|start|>assistant to=user<|message|>Paris.<|eot|>")
         ev = self.stream({"messages": [{"role": "user", "content": "Capital of France?"}], "reasoning_effort": "low"})
         deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
         self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "Thinking.")
         self.assertEqual("".join(d.get("content", "") for d in deltas), "Paris.")
-        self.assertEqual(ev[-1]["choices"][0]["finish_reason"], "stop")
+        fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
+        self.assertEqual(fin[0]["choices"][0]["finish_reason"], "stop")
 
     def test_1_stream_commentary_and_parallel_atem_tools(self):
         self.ready()
@@ -4610,7 +4743,8 @@ class MuseGlimmerApi(Served, unittest.TestCase):
         self.assertEqual(tcs[0]["function"]["name"], "search")
         self.assertEqual(json.loads(tcs[0]["function"]["arguments"]), {"q": "osmos", "limit": 3})
         self.assertEqual(json.loads(tcs[1]["function"]["arguments"]), {"q": "muse"})
-        self.assertEqual(ev[-1]["choices"][0]["finish_reason"], "tool_calls")
+        fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
+        self.assertEqual(fin[0]["choices"][0]["finish_reason"], "tool_calls")
 
     def test_2_response_format_and_effort_refusals(self):
         self.ready()
@@ -4699,6 +4833,128 @@ class MuseGlimmerApi(Served, unittest.TestCase):
         self.assertEqual(r.status, 400)
         self.assertIn("a video", json.loads(r.read())["error"]["message"])
 
+    def test_6_eos2_to_tool_loose_and_idless_orphan(self):
+        self.ready()
+        tools = [{"type": "function", "function": {"name": "search", "parameters": {
+            "type": "object", "properties": {"q": {"type": "string"}, "n": {"type": "integer"}}}}}]
+        body = {"messages": [{"role": "user", "content": "hi"}], "tools": tools}
+
+        # 1. <|end_of_text|> (eos2) stream == whole parity with trailing '<' before eos2
+        txt = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>a < b <<|end_of_text|>"
+        self.reply(txt)
+        r = self.post(body)
+        self.assertEqual(r.status, 200)
+        whole = json.loads(r.read())["choices"][0]["message"]
+        self.reply(txt)
+        ev = self.stream(body)
+        deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
+        self.assertEqual("".join(d.get("content", "") for d in deltas), whole["content"])
+        self.assertEqual(whole["content"], "a < b <")
+
+        # 2. to=tool recipient + literal </atem:invoke> inside parameter
+        tt = (" to=tool<|message|><atem:function_calls>\n<atem:invoke name=\"search\">\n"
+              "<atem:parameter name=\"q\">x </atem:invoke> y</atem:parameter>\n"
+              "<atem:parameter name=\"n\">4</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>")
+        self.reply(tt)
+        r = self.post(body)
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        tc = json.loads(r.read())["choices"][0]["message"]["tool_calls"][0]["function"]
+        self.assertEqual(tc["name"], "search")
+        self.assertEqual(json.loads(tc["arguments"]), {"q": "x </atem:invoke> y", "n": 4})
+
+        # 3. Truncated parallel tool calls preserve call #1 with call_* ID and finish_reason=length
+        trunc = (" to=self<|message|>p<|eom|><|start|>assistant to=search<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"search\">\n<atem:parameter name=\"q\">ok</atem:parameter>\n"
+                 "</atem:invoke>\n</atem:function_calls><|eom|>"
+                 "<|start|>assistant to=search<|message|><atem:function_calls>\n<atem:invoke name=\"search\">cut")
+        self.reply(trunc, finish="length")
+        r = self.post(body)
+        self.assertEqual(r.status, 200)
+        ch = json.loads(r.read())["choices"][0]
+        self.assertEqual(ch["finish_reason"], "length")
+        self.assertEqual(len(ch["message"]["tool_calls"]), 1)
+        self.assertTrue(ch["message"]["tool_calls"][0]["id"].startswith("call_"))
+
+        # 4. fill_orphans on ID-less orphaned tool call returns 200 (not 400)
+        self.reply(" to=user<|message|>ok<|eot|>")
+        r = self.post({
+            "tools": tools,
+            "osmos": {"fill_orphans": True},
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"type": "function", "function": {"name": "search", "arguments": '{"q":"a"}'}}]},
+                {"role": "user", "content": "continue"},
+            ],
+        })
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], "ok")
+
+    def test_7_config_reasoning_effort_and_muse_vision_default(self):
+        # 1. Invalid osmos.json reasoning_effort for Muse ("none") refused upfront at --check / startup
+        with tempfile.TemporaryDirectory(prefix="osmos_muse_eff_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "p", "model": MUSE, "max_context": 4096, "reasoning_effort": "none"}, f)
+            r = subprocess.run([API, "--config", cfg, "--engine", FAKE, "--check"],
+                               capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("reasoning_effort", r.stderr)
+
+            # 2. Valid osmos.json reasoning_effort ("high") + legacy vision block without "tokens" -> 4096 advertised
+            with open(cfg, "w") as f:
+                json.dump({"pack": "p", "model": MUSE, "max_context": 4096, "no_guess": True,
+                           "reasoning_effort": "high",
+                           "vision": {"mmproj": "/nonexistent-mmproj.gguf", "max_bytes": 4096}}, f)
+            proc, port = start_api(cfg, d)
+            try:
+                open(os.path.join(d, "ready"), "w").close()
+                for _ in range(200):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("GET", "/health")
+                    st = c.getresponse().status
+                    c.close()
+                    if st == 200:
+                        break
+                    time.sleep(0.02)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/models")
+                models = json.loads(c.getresponse().read())
+                c.close()
+                self.assertEqual(models["data"][0]["osmos"]["vision"]["tokens"], 4096)
+
+                # Omitted reasoning_effort uses osmos.json default ("high" -> "Reasoning strength: 256")
+                for name, content in (("reply", ids(" to=user<|message|>ok<|eot|>", MUSE) + "\nstop"), ("pace", "0.001")):
+                    with open(os.path.join(d, name), "w") as f:
+                        f.write(content)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": [{"role": "user", "content": "hi"}]}),
+                          headers={"Content-Type": "application/json"})
+                resp = c.getresponse()
+                self.assertEqual(resp.status, 200)
+                resp.read()
+                c.close()
+                with open(os.path.join(d, "log")) as f:
+                    gen1 = [l for l in f.read().splitlines() if l.startswith("GEN ")][-1].split()[-1]
+                self.assertIn(ids("Reasoning strength: 256", MUSE), gen1)
+
+                # Explicit per-request reasoning_effort ("low" -> "Reasoning strength: 8") overrides osmos.json default
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low"}),
+                          headers={"Content-Type": "application/json"})
+                resp = c.getresponse()
+                self.assertEqual(resp.status, 200)
+                resp.read()
+                c.close()
+                with open(os.path.join(d, "log")) as f:
+                    gen2 = [l for l in f.read().splitlines() if l.startswith("GEN ")][-1].split()[-1]
+                self.assertIn(ids("Reasoning strength: 8", MUSE), gen2)
+                self.assertNotIn(ids("Reasoning strength: 256", MUSE), gen2)
+            finally:
+                stop_api(proc)
+
 
 @unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek shard")
 class Audit0352Api(Served, unittest.TestCase):
@@ -4783,7 +5039,7 @@ class Mistral5Api(Served, unittest.TestCase):
                 {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"], "has_id": bool(tc.get("id"))}
                 for d in deltas for tc in d.get("tool_calls", [])
             ],
-            "finish_reason": ev[-1]["choices"][0]["finish_reason"],
+            "finish_reason": [e["choices"][0]["finish_reason"] for e in ev if e["choices"] and e["choices"][0]["finish_reason"]][0],
         }
         wm = whole["message"]
         want = {
@@ -4882,6 +5138,441 @@ class Mistral5Api(Served, unittest.TestCase):
         r = self.post({"messages": [{"role": "user", "content": "x"}], "tools": TOOLS})
         self.assertEqual(r.status, 500)
         r.read()
+
+    def test_4_idless_orphan_fill_returns_200(self):
+        self.ready()
+        self.reply("[THINK]ok[/THINK]resumed</s>")
+        r = self.post({
+            "tools": TOOLS,
+            "messages": [
+                {"role": "user", "content": "weather"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"type": "function", "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'}}]},
+                {"role": "user", "content": "go on"},
+            ],
+        })
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        body = json.loads(r.read())
+        self.assertEqual(body["choices"][0]["message"]["content"], "resumed")
+        self.assertTrue(body["osmos"]["loop"]["orphans_filled"])
+
+
+class Mistral5VisionReorder(Served, unittest.TestCase):
+    """Out-of-order multimodal tool results bind each image hash to its reordered placeholder (0.36.0)"""
+    model = M5
+    settings = {"vision": {"mmproj": "/nonexistent-mmproj.gguf", "tokens": 256, "max_bytes": 4096}}
+
+    def test_tool_image_order_matches_reordered_results(self):
+        self.ready()
+        self.reply("matched</s>")
+        img_a = png(16, 16)
+        img_b = png(32, 16)
+        ha, hb = fnv64(img_a), fnv64(img_b)
+        r = self.post({
+            "tools": TOOLS,
+            "messages": [
+                {"role": "user", "content": "compare"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "c2", "content": [image_part(data_url(img_b))]},
+                {"role": "tool", "tool_call_id": "c1", "content": [image_part(data_url(img_a))]},
+            ],
+        })
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        r.read()
+        gen = self.last_gen()
+        img = [x for x in gen if x.startswith("img=")][0][4:].split(",")
+        self.assertEqual([x.split(":")[1] for x in img], [ha, hb])
+
+    def test_input_image_untyped_and_text_with_image_url_no_mismatch(self):
+        self.ready()
+        self.reply("ok</s>")
+        img_a = png(16, 16)
+        r = self.post({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "describe "},
+                    {"type": "text", "text": "this", "image_url": {"url": "ignored"}},
+                    {"type": "input_image", "image_url": {"url": data_url(img_a)}},
+                    {"image_url": {"url": data_url(img_a)}},
+                ],
+            }]
+        })
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        r.read()
+        gen = self.last_gen()
+        img = [x for x in gen if x.startswith("img=")][0][4:].split(",")
+        self.assertEqual(len(img), 2)
+
+
+class Audit0362ConfigEffortAndVisionDefaults(unittest.TestCase):
+    """0.36.2: osmos.json reasoning_effort works on DeepSeek/Inkling-2, and Qwen4/Mistral5 vision default tokens match native caps"""
+
+    @unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek shard")
+    def test_1_ds4_config_reasoning_effort_and_override(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_ds4_eff_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "p", "model": MODEL, "max_context": 4096, "reasoning_effort": "max"}, f)
+            for name, content in (("reply", ids("ok</think>ok" + EOS) + "\nstop"), ("pace", "0.001"), ("ready", "")):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(content)
+            proc, port = start_api(cfg, d)
+            try:
+                for _ in range(200):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("GET", "/health")
+                    st = c.getresponse().status
+                    c.close()
+                    if st == 200:
+                        break
+                    time.sleep(0.02)
+                msgs = [{"role": "user", "content": "hi"}]
+                # Omitted -> uses osmos.json default ("max" -> 100)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions", body=json.dumps({"messages": msgs}),
+                          headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                self.assertEqual(r.status, 200, r.read())
+                r.read()
+                c.close()
+                # Explicit "high" (75) overrides default "max" (100)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": msgs, "reasoning_effort": "high"}),
+                          headers={"Content-Type": "application/json"})
+                r = c.getresponse()
+                self.assertEqual(r.status, 200, r.read())
+                r.read()
+                c.close()
+                with open(os.path.join(d, "log")) as f:
+                    gens = [l.split()[-1] for l in f.read().splitlines() if l.startswith("GEN ")]
+                self.assertEqual(len(gens), 2)
+                self.assertNotEqual(gens[0], gens[1])
+            finally:
+                stop_api(proc)
+
+    @unittest.skipUnless(os.path.exists(INK2), "no Inkling-2 shard")
+    def test_2_ink2_config_reasoning_effort_and_override(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_ink2_eff_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "p", "model": INK2, "max_context": 4096, "reasoning_effort": "low"}, f)
+            reply = "<|message_model|><|content_text|>ok<|end_message|><|content_model_end_sampling|>"
+            for name, content in (("reply", ids(reply, INK2) + "\nstop"), ("pace", "0.001"), ("ready", "")):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(content)
+            proc, port = start_api(cfg, d)
+            try:
+                for _ in range(200):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("GET", "/health")
+                    st = c.getresponse().status
+                    c.close()
+                    if st == 200:
+                        break
+                    time.sleep(0.02)
+                msgs = [{"role": "user", "content": "hi"}]
+                for body in ({"messages": msgs}, {"messages": msgs, "reasoning_effort": "high"}):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("POST", "/v1/chat/completions", body=json.dumps(body),
+                              headers={"Content-Type": "application/json"})
+                    r = c.getresponse()
+                    self.assertEqual(r.status, 200, r.read())
+                    r.read()
+                    c.close()
+                with open(os.path.join(d, "log")) as f:
+                    gens = [l.split()[-1] for l in f.read().splitlines() if l.startswith("GEN ")]
+                self.assertEqual(len(gens), 2)
+                self.assertIn(ids("Thinking effort level: 0.2", INK2), gens[0])
+                self.assertIn(ids("Thinking effort level: 0.9", INK2), gens[1])
+            finally:
+                stop_api(proc)
+
+    def test_3_vision_default_tokens_q4_and_m5(self):
+        cases = [(M5, 3025)]
+        if os.path.exists(QWEN4):
+            cases.append((QWEN4, 4096))
+        for model_path, want_tok in cases:
+            with self.subTest(want_tok), tempfile.TemporaryDirectory(prefix="osmos_vdef_") as d:
+                cfg = os.path.join(d, "osmos.json")
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "p", "model": model_path, "max_context": 4096,
+                               "vision": {"mmproj": "/nonexistent-mmproj.gguf"}}, f)
+                with open(os.path.join(d, "ready"), "w") as f:
+                    f.write("")
+                proc, port = start_api(cfg, d)
+                try:
+                    for _ in range(200):
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        c.request("GET", "/health")
+                        st = c.getresponse().status
+                        c.close()
+                        if st == 200:
+                            break
+                        time.sleep(0.02)
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("GET", "/v1/models")
+                    r = c.getresponse()
+                    self.assertEqual(r.status, 200)
+                    data = json.loads(r.read())["data"][0]
+                    c.close()
+                    self.assertEqual(data["osmos"]["vision"]["tokens"], want_tok)
+                finally:
+                    stop_api(proc)
+
+
+@unittest.skipUnless(os.path.exists(M5), "no Mistral 5 shard")
+class OpenAICompat0362(unittest.TestCase):
+    """0.36.2: OpenAI API compatibility & HTTP/SSE industry best practices"""
+
+    def test_0_headers_sse_usage_chunk_cors_and_fields(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_oai_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "p", "model": M5, "max_context": 4096}, f)
+            with open(os.path.join(d, "ready"), "w") as f:
+                f.write("")
+            with open(os.path.join(d, "pace"), "w") as f:
+                f.write("0.001")
+            proc, port = start_api(cfg, d, ["--allow-origin", "http://localhost:3000", "--api-key", "sk-oai-test"])
+            try:
+                for _ in range(200):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("GET", "/health")
+                    r = c.getresponse()
+                    st = r.status
+                    r.read()
+                    c.close()
+                    if st == 200:
+                        break
+                    time.sleep(0.02)
+
+                # 1. CORS preflight: 204 No Content MUST NOT send Content-Length (RFC 9110 §8.6), varies on A-C-R-H
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("OPTIONS", "/v1/chat/completions", headers={
+                    "Origin": "http://localhost:3000",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "Content-Type, Authorization, X-Request-Id",
+                })
+                r = c.getresponse()
+                r.read()
+                self.assertEqual(r.status, 204)
+                self.assertIsNone(r.getheader("Content-Length"))
+                self.assertIn("Access-Control-Request-Headers", r.getheader("Vary") or "")
+                self.assertTrue((r.getheader("X-Request-Id") or "").startswith("req-"))
+                c.close()
+
+                # 2. Precedence: POST /health without Content-Length -> 405 (not 411); POST /v1/chat/completions -> 411
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall(b"POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    raw = s.recv(4096).decode("utf-8", "replace")
+                self.assertTrue(raw.startswith("HTTP/1.1 405 "))
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer   sk-oai-test\r\n\r\n")
+                    raw = s.recv(4096).decode("utf-8", "replace")
+                self.assertTrue(raw.startswith("HTTP/1.1 411 "))
+
+                # 3. Error envelope always includes all 4 OpenAI keys + security headers + client X-Request-Id echo
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": [{"role": "user", "content": "hi"}], "service_tier": "flex"}),
+                          headers={"Content-Type": "application/json", "Authorization": "Bearer   sk-oai-test",
+                                   "X-Request-Id": "my-req-99", "Origin": "http://localhost:3000"})
+                r = c.getresponse()
+                eb = json.loads(r.read())
+                self.assertEqual(r.status, 400)
+                self.assertEqual(r.getheader("X-Request-Id"), "my-req-99")
+                self.assertEqual(r.getheader("Cache-Control"), "no-store")
+                self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+                expose = (r.getheader("Access-Control-Expose-Headers") or "").lower()
+                self.assertIn("retry-after", expose)
+                self.assertIn("x-request-id", expose)
+                self.assertEqual(set(eb["error"].keys()), {"message", "type", "param", "code"})
+                self.assertIsNone(eb["error"]["param"])
+                self.assertIsNone(eb["error"]["code"])
+                c.close()
+
+                # 4. Non-streaming completion: logprobs: null, standard OpenAI fields accepted
+                with open(os.path.join(d, "reply"), "w") as f:
+                    f.write(ids("Hi!</s>", M5) + "\nstop")
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({
+                              "messages": [{"role": "user", "content": "hi"}],
+                              "reasoning": {"effort": "none"},
+                              "service_tier": "auto",
+                              "modalities": ["text"],
+                              "safety_identifier": "user-hash-1",
+                              "prompt_cache_key": "sess-1",
+                          }),
+                          headers={"Content-Type": "application/json", "Authorization": "Bearer   sk-oai-test"})
+                r = c.getresponse()
+                body = json.loads(r.read())
+                self.assertEqual(r.status, 200)
+                self.assertIn("logprobs", body["choices"][0])
+                self.assertIsNone(body["choices"][0]["logprobs"])
+                self.assertTrue((r.getheader("X-Request-Id") or "").startswith("req-"))
+                c.close()
+
+                # 5. Streaming with include_usage + include_obfuscation: false -> proxy-safe SSE headers & separate usage chunk
+                with open(os.path.join(d, "reply"), "w") as f:
+                    f.write(ids("Hi!</s>", M5) + "\nstop")
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({
+                              "messages": [{"role": "user", "content": "hi"}],
+                              "reasoning": {"effort": "none"},
+                              "stream": True,
+                              "stream_options": {"include_usage": True, "include_obfuscation": False},
+                          }),
+                          headers={"Content-Type": "application/json", "Authorization": "Bearer sk-oai-test",
+                                   "X-Request-Id": "stream-req-1"})
+                r = c.getresponse()
+                raw_sse = r.read().decode("utf-8")
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.getheader("Content-Type"), "text/event-stream; charset=utf-8")
+                self.assertEqual(r.getheader("Cache-Control"), "no-cache, no-transform")
+                self.assertEqual(r.getheader("X-Accel-Buffering"), "no")
+                self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(r.getheader("X-Request-Id"), "stream-req-1")
+                evs = [e[len("data: "):] for e in raw_sse.split("\n\n") if e.startswith("data: ")]
+                self.assertEqual(evs[-1], "[DONE]")
+                chunks = [json.loads(e) for e in evs[:-1]]
+                self.assertGreaterEqual(len(chunks), 3)
+                for ch in chunks[:-1]:
+                    self.assertEqual(len(ch["choices"]), 1)
+                    self.assertIn("logprobs", ch["choices"][0])
+                    self.assertIsNone(ch["choices"][0]["logprobs"])
+                    self.assertIn("usage", ch)
+                    self.assertIsNone(ch["usage"])
+                self.assertEqual(chunks[-2]["choices"][0]["finish_reason"], "stop")
+                self.assertEqual(chunks[-1]["choices"], [])
+                self.assertGreater(chunks[-1]["usage"]["prompt_tokens"], 0)
+                self.assertIn("timings", chunks[-1])
+                self.assertIn("osmos", chunks[-1])
+                c.close()
+
+                # 6. Streaming WITHOUT include_usage -> no choices:[] chunk, no usage key, osmos on finish chunk
+                with open(os.path.join(d, "reply"), "w") as f:
+                    f.write(ids("Hi!</s>", M5) + "\nstop")
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": [{"role": "user", "content": "hi"}],
+                                           "reasoning": {"effort": "none"}, "stream": True}),
+                          headers={"Content-Type": "application/json", "Authorization": "Bearer sk-oai-test"})
+                r = c.getresponse()
+                evs = [e[len("data: "):] for e in r.read().decode("utf-8").split("\n\n") if e.startswith("data: ")]
+                chunks = [json.loads(e) for e in evs[:-1]]
+                self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+                self.assertNotIn("usage", chunks[-1])
+                self.assertIn("osmos", chunks[-1])
+                c.close()
+            finally:
+                stop_api(proc)
+
+
+class AdapterCheck(unittest.TestCase):
+    """osmos-api --check validates runtime residual-direction adapters and override flags fail-closed."""
+
+    @staticmethod
+    def _write_model(path, arch="deepseek41", embd=16, layers=40):
+        synth_gguf.write_synth_gguf(
+            path, arch=arch, pre="deepseek-v3",
+            specials=[EOS, "<｜begin▁of▁sentence｜>", "<think>", "</think>"],
+            extra_kvs=[(f"{arch}.embedding_length", synth_gguf.GGUF_UINT32, embd),
+                       (f"{arch}.block_count", synth_gguf.GGUF_UINT32, layers)],
+        )
+
+    @staticmethod
+    def _write_adapter(path, arch="deepseek41", adapter_type="residual-direction", strength=1.0, width=16, rank=2,
+                       layer_start=None, layer_end=None):
+        def s(t):
+            b = t.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+        kv = [
+            s("general.architecture") + struct.pack("<I", 8) + s(arch),
+            s("general.type") + struct.pack("<I", 8) + s("adapter"),
+            s("general.name") + struct.pack("<I", 8) + s("test-adapter"),
+            s("adapter.type") + struct.pack("<I", 8) + s(adapter_type),
+            s("adapter.strength") + struct.pack("<If", 6, strength),
+        ]
+        if layer_start is not None:
+            kv.append(s("adapter.layer_start") + struct.pack("<II", 4, layer_start))
+        if layer_end is not None:
+            kv.append(s("adapter.layer_end") + struct.pack("<II", 4, layer_end))
+        dims = [width] if rank == 1 else [width, rank]
+        vals = [0.0] * (width * rank)
+        for r in range(rank):
+            vals[r * width + r] = 1.0
+        tinfo = (s("direction") + struct.pack("<I", len(dims)) +
+                 b"".join(struct.pack("<Q", d) for d in dims) + struct.pack("<IQ", 0, 0))
+        head = b"GGUF" + struct.pack("<IQQ", 3, 1, len(kv)) + b"".join(kv) + tinfo
+        head_pad = b"\0" * (-len(head) % 32)
+        with open(path, "wb") as f:
+            f.write(head + head_pad + struct.pack(f"<{len(vals)}f", *vals))
+
+    def _run_check(self, cfg_dict, extra_args=()):
+        with tempfile.TemporaryDirectory(prefix="osmos_adchk_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump(cfg_dict, f)
+            return subprocess.run([API, "--config", cfg, "--engine", FAKE, "--check", *extra_args],
+                                  capture_output=True, text=True, timeout=10)
+
+    def test_valid_and_overrides(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_ad_") as d:
+            mdl = os.path.join(d, "ds4.gguf")
+            self._write_model(mdl, arch="deepseek41", embd=16, layers=40)
+            ad = os.path.join(d, "ok.gguf")
+            self._write_adapter(ad, arch="deepseek41", width=16, rank=3)
+            r = self._run_check({"pack": "p", "model": mdl, "max_context": 4096,
+                                 "adapter": ad, "adapter_strength": 1.25, "adapter_rank": 2,
+                                 "adapter_layers": "2:30"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            ad1 = os.path.join(d, "ok1.gguf")
+            self._write_adapter(ad1, arch="deepseek41", width=16, rank=1)
+            r2 = self._run_check({"pack": "p", "model": mdl, "max_context": 4096, "adapter": ad1})
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+
+    def test_refusals(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_ad_bad_") as d:
+            mdl = os.path.join(d, "ds4.gguf")
+            self._write_model(mdl, arch="deepseek41", embd=16, layers=40)
+            lora = os.path.join(d, "lora.gguf")
+            wrong = os.path.join(d, "wrong.gguf")
+            wrong_w = os.path.join(d, "wrong_w.gguf")
+            r1 = os.path.join(d, "r1.gguf")
+            sub = os.path.join(d, "sub.gguf")
+            ok = os.path.join(d, "ok.gguf")
+            self._write_adapter(lora, arch="deepseek41", adapter_type="lora")
+            self._write_adapter(wrong, arch="muse-glimmer")
+            self._write_adapter(wrong_w, arch="deepseek41", width=32)
+            self._write_adapter(r1, arch="deepseek41", width=16, rank=1)
+            self._write_adapter(sub, arch="deepseek41", width=16, rank=2, layer_start=10, layer_end=30)
+            self._write_adapter(ok, arch="deepseek41", width=16, rank=2)
+            cases = [
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": os.path.join(d, "missing.gguf")},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": lora},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": wrong},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": wrong_w},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter_strength": 1.2},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter_rank": 2},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter_layers": "1:5"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_strength": 3.0},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_rank": 9},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": r1, "adapter_rank": 2},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_layers": "8:4"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_layers": "10:50"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": sub, "adapter_layers": "5:25"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_layers": "bad"},
+            ]
+            for cfg_dict in cases:
+                r = self._run_check(cfg_dict)
+                self.assertNotEqual(r.returncode, 0, f"expected refusal for {cfg_dict}")
 
 
 if __name__ == "__main__":

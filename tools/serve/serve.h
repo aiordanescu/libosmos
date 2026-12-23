@@ -17,7 +17,7 @@
 #define SERVE_PATH_CAP PATH_MAX
 #define SERVE_GIB ((double)(1ull << 30))
 #define SERVE_READ_POINT 16384u /* tokens between a long read's points: what a cancel reads again, and a step at most */
-#define SERVE_IMG_BYTES_MAX (512ull << 20) /* default staged IMG float-row byte cap across all clients */
+#define SERVE_IMG_BYTES_MAX (2048ull << 20) /* staged IMG rows at most, all clients: 19 of Muse's largest (4096 x 6656 F32) */
 
 static inline uint64_t serve_gib_to_bytes(double gib)
 {
@@ -72,7 +72,8 @@ typedef struct Images
 } Images;
 
 bool images_rows_dir(ImageSource *src, const char *dir, char err[OSMOS_ERR]);
-bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint64_t ram_kept, uint32_t embd,
+/* tokens: an image's merged patches at most; 0 in is the projector's own default, told back */
+bool images_encoder(ImageSource *src, const char *mmproj, uint32_t *tokens, uint64_t ram_kept, uint32_t embd,
                     uint64_t *reserved, char err[OSMOS_ERR]);
 bool images_give(Images *s, long long rid, uint64_t hash, const char *path, uint32_t embd, OsmosImage *im,
                  char err[OSMOS_ERR]);

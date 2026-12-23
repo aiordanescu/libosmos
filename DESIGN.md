@@ -9948,6 +9948,87 @@ its 105 s read, every time, for tokens the engine had read before.
   second never batched past its stop. `slot_test.py` "shared" (GPU): the third
   prompt's answer has the bits of the same prompt read from token 0, greedy and drafted.
 
+### Engine-wide dynamic dense quantization & on-device activation calibration (design + measured, 2026-12-23)
+
+Static dense quantization overlays (`m5-nano-dense-q8.gguf`, `m5-flash-dense-q5k.gguf`, `ds4-dense-q5k.gguf`) required
+building, hosting, and downloading 2–16 GB per-model files, could not stack with `--abliterated` overlays (only one
+`--overlay` slot), and covered only 2 of the 8 engine families.
+
+- **Decision.** Replace per-pack static conversion as the primary path with an engine-wide GPU dynamic dense
+  quantization module (`--q8-dense` / `--q5k-dense` / `--calib <imatrix.gguf>`, `osmos.json` `"dense_quant"` / `"calib"`)
+  operating across all 8 families (`lfm3`, `mc5`, `ink2`, `mg`, `q4x`, `m5`, `ds4`, `hy4`):
+  1. **Streaming disk → quantized GPU (`src/mem/hip_upload.c`, `kernels/quant_pack.hip`):** Eligible 2-D dense weights
+     stream off disk in 64 MiB (`GPU_READ_PIECE`; 256 MiB for `ink2`) row-aligned chunks into reusable pinned + device staging buffers and quantize directly on
+     GPU into `Q8_0` (`pack_q8_0_kernel`) or coalesced 16×256 tiled `QUANT_Q5_KR` (`pack_q5k_kernel<T, true>`), eliminating
+     an intermediate full-precision allocation and an extra repack pass. Both kernels compile with **0 register spills**
+     on `gfx1151` (`-Rpass-analysis=kernel-resource-usage`) and remain portable to CUDA via `kernels/port.h`.
+  2. **Never up-quantize & preserve state-boundary precision (`src/model/dense_quant.c`, per-family policies):**
+     `osmos_dq_target_type()` only quantizes weights strictly above target precision (`F32`/`BF16` for `Q8_0`;
+     `F32`/`BF16`/`MXFP8`/`FP8_128`/`F8_E4M3`/`Q8_0`/`Q6_K` for `Q5_KR`). Each family keeps embeddings, routers, norms,
+     convs, indexers, tiny gates, and family-specific state boundaries (e.g. `m5` GDP `{gdp_decay, gdp_beta, gdp_out}` +
+     MoE latent `{ffn_lat_down, ffn_lat_up}`, `ds4` early shared experts `l < 2 * n_layers / 3` & KV projections) in source
+     precision. `Q5_K` also leaves the K/V writers of every family, and `m5`'s DSA output and shared experts, in source
+     precision (`osmos_dq_takes_sensitive()`); `Q8_0` takes them. `osmos_identity()` mixes DQ mode, quantized tensor counts, and `calib_id` only when `n_q5k || n_q8 > 0`,
+     so no-op flags (e.g. `--q8-dense` on a `Q8_0` pack or `--q5k-dense` on a `Q4_K` pack) preserve base cache identity.
+  3. **Zero-overhead on-device activation calibration (`src/mem/hip_calib.c`, `kernels/{mm,mv,quant_pack}.hip`,
+     `tools/bench/calibrate_dense.hip`):** A single global pointer `g_osmos_calib_tap` (NULL outside calibration) hooks
+     `mm.hip` and `mv.hip` to accumulate per-input-channel `sum(x^2)` on GPU for every registered 2-D dense weight pointer
+     and writes standard `llama.cpp` GGUF v3 `imatrix` files (`.in_sum2`, `.counts`, `general.type`,
+     `general.architecture`, and `imatrix.chunk_count`). Loaded imatrix vectors are mean-normalized with a `1e-4` floor so
+     `make_qkx3_quants` stays numerically well-conditioned across arbitrary layer scales. `calibrate_dense` automatically
+     prepends `tokenizer.ggml.bos_token_id` to calibration chunks, head-pass batches, and held-out verification inputs;
+     without BOS, position-0 activation spikes on BOS-trained families (`lfm3`, `ds4`, `m5`) distort `in_sum2` (adding BOS
+     dropped `lfm3` calibrated KLD from `0.0350 → 0.009594` and `ds4` by ~7× to `0.013800`).
+- **Hardening & cross-dialect API sweep:** Post-audit DQ/calib fixes prevent 2× activation double-counting on Q4x fallback paths (`calib_tap_observe_x16` past `{kQ8_0, kBF16, kBF16R}` in `kernels/mm.hip`), clamp `sum_x2` to `FLT_MAX`, separate `w4_elig`/`dq_elig` in `src/ds4/hip_ds4_mgpu.c` & `src/run/hip_engine_ds4.c`, open imatrix GGUFs via single-file `gguf_header()`, preserve explicit `--budget 0`, bound `--verify-step` to `[1, 64]`, and reject `--npu --q5k-dense` upfront for `osmos1.7b-q8`. Paired with a 10-item cross-dialect chat/API correctness sweep across all 8 dialects (`Dialect.eos2` Muse `<|end_of_text|>` parity, Inkling 2 post-call text dropped with its calls kept, truncated parallel tool-call preservation across all 8 dialects with `stream == whole` parity, non-mutating `"osmos_orphan_<N>"` ID synthesis + tool `"name"` preservation in `loop_fmt.c`, `m5chat_message_order`/`q4chat_message_order` multimodal image binding via `api_images_read_ordered()`, Muse ATEM `to=tool` & sequential parameter parsing, DeepSeek DSML turn-1 attr validation, MiniCPM5 `MCHAT_CALL_OPEN` prose safety & XML whitespace tolerance, unified `"call_id"`/`"id"` fallback, space-trimmed tool names, `*_loose` OOM propagation, null `"audio"`/`"audio_url"` stripping, and NUL-safe `is_jstr`).
+- **Measured (AMD Strix Halo `gfx1151`, 256-tok held-out `README.md`, 8×256 `DESIGN.md` corpus, BOS-prefixed):**
+  - Calibrated `--q5k-dense --calib` lowers held-out KLD on every quantizable pack but `qwen4-fp8`, which needs a longer text to show it (`0.030935 → 0.027420` over 4,096 tokens):
+    `osmos1.7b-BF16` `0.013166 → 0.010716` (`−18.6%`, `−1.83 GiB`, `2.01 s`),
+    `osmos1.7b-q8` `0.014752 → 0.012865` (`−12.8%`, `−0.31 GiB`, `0.40 s`),
+    `minicpm5` `0.038121 → 0.024222` (`−36.5%`, `−0.37 GiB`, `1.23 s`),
+    `inkling-2-mini` `0.004202 → 0.003606` (`−14.2%`, `−1.17 GiB`, `3.17 s`; `--q8` `0.001940`),
+    `osmos35b` `0.012548 → 0.010054` (`−19.9%`, `−0.63 GiB`, `1.71 s`),
+    `qwen4-gsq` `0.019059 → 0.016473` (`−13.6%`, `−0.11 GiB`, `1.87 s`),
+    `qwen4-q4` `0.030530 → 0.023887` (`−21.8%`, `−0.63 GiB`, `2.29 s`),
+    `qwen4-fp8` `0.028743 → 0.030083` (`+4.7%`, `−2.29 GiB`, `2.18 s`; `--q8` `0.010972`),
+    `nemochonk-nano` `0.007603 → 0.005407` (`−28.9%`, `−3.28 GiB`, `3.53 s`; `--q8` `0.002041`),
+    `nemochonk-q1` `0.005926 → 0.005381` (`−9.2%`, `−3.28 GiB` → `25.02 GiB`, `3.05 s`; `--q8` `0.001669`),
+    `osmos-evo-1214-s` `0.019776 → 0.017565` (`−11.2%`, `−0.63 GiB` dense, `42.84 s`); `mg` (`Q4_K`) is a `0.000000` KLD no-op.
+  - The `--q5k+cal` decode and session numbers below, except `ds4`'s, predate the K/V rule (plain decode within 5%, see CHANGELOG 0.36.0).
+  - Multi-stream decode (`decode_bench.py`, `2048/128`, `ctx=32768`, `S=1/2/4/8`, `31/31` runs `0` errors & `0` hash diffs, `plain == drafted`):
+    `nemochonk-nano` base `24.7/42.5/73.6/105.8` plain, `39.1/64.6/87.5/121.9` drafted → `--q8` `32.6/55.2/88.5/118.9` plain, `45.1/76.8/102.9/135.7` drafted → `--q5k+cal` **`39.6/64.6/100.1/121.8`** plain, **`48.3/79.4/105.2/126.3`** drafted;
+    `nemochonk-q1` base `25.7/45.6/81.9/122.5` plain, `42.1/70.1/101.1/129.0` drafted → `--q8` `34.4/59.8/101.5/139.9` plain, **`57.9/87.7/117.6/149.0`** drafted → `--q5k+cal` **`42.5/71.7/116.2/132.7`** plain (beats 2.0 GB static Q5_K `39.7/67.6/110.3/130.9`), `56.6/90.3/113.5/139.9` drafted;
+    `qwen4-fp8` *(clean)* base `30.9/52.1/65.9/109.7` plain, `48.0/80.9/97.8/152.9` drafted → `--q8` `41.8/68.1/85.0/130.5` plain, `61.2/97.3/116.8/173.8` drafted → `--q5k+cal` **`47.9/76.6/94.6/141.2`** plain, **`81.5/120.7/130.2/185.0`** drafted;
+    `minicpm5` base `68.2/101.1/145.8/196.0` plain, `96.3/133.3/199.5/268.8` drafted → `--q5k+cal` **`78.0/111.5/156.9/206.0`** plain, **`112.3/166.3/233.2/296.0`** drafted;
+    `inkling-2-mini` base `29.8/48.6/70.0/94.3` plain → `--q5k+cal` **`39.5/60.2/81.3/103.9`** plain;
+    `osmos1.7b-q8` base `107.4/207.5/377.4/611.7` plain → `--q5k+cal` **`145.0/261.5/413.2/526.4`** plain;
+    `osmos-evo-1214-s` / `ud-iq1_m-1214` / `ud-q2_k_xl-1214` plain S=1/8 `14.4/61.9 → 18.6/63.9`, `16.5/58.5 → 17.7/60.9`, `11.8/30.2 → 12.5/32.6`.
+  - Agent sessions (`session_bench.py --fast --plain`, 8 steps greedy, 100% `8/8` parsed & `8/8` `drafted == plain` bit-exact across 4 dialects):
+    `nemochonk-q1 --q5k+cal` **`71.9 tok/s`** (`18.3 s`, `43.5` plain, `8/8` in-place),
+    `nemochonk-nano --q5k+cal` **`66.2 tok/s`** (`18.7 s`, `40.8` plain, `8/8` in-place; `--q8` `63.4 tok/s`, `21.2 s`),
+    `minicpm5 --q5k+cal` **`82.1 tok/s`** (`14.6 s`, `74.1` plain, `8/8` in-place),
+    `qwen4-fp8 --q5k+cal` **`117.6 tok/s`** (`49.0` plain; `--q8` `112.4 tok/s`),
+    `inkling-2-mini --q5k+cal` **`78.0 tok/s`** (`37.5` plain; `--q8` `76.6 tok/s`).
+- **Tests:** `test_dense_quant` & full host suite (0 warnings, ASan/UBSan 0 leaks/UB, TSan 0 races), `test_quant_pack_gpu` (6-digit ggml parity, 0-ULP `Q5_KR == repack(Q5_K)` & `mv` parity, weighted MSE improvement), `test_dq_all_families_gpu` (all 7 local families: live calibration, 0-ULP split-read, identity invariants, 100% calib hit rate, 0 leaked GPU/pinned bytes via `OSMOS_ALLOC_COUNT_WRAP`), `test_engine_ledger_gpu osmos1.7b` (`0` leaked bytes), `test_install.py` (`114/114`), `test_api.py` (`263/263`).
+
+### v0.36.1: Muse-Glimmer-1.5 FQ4 `axsum` Fix, Vision OCR & API Reliability Pass (2026-12-23)
+
+- **FQ4 `W4A8` quantized `axsum` cancellation (`kernels/fq4.hip`, `tests/gpu/test_fq4_gpu.hip`):** All 7 FQ4 activation quantizers (HIP & CUDA, including fused SwiGLU WMMA / split / `sudot4` / TMA-WS) previously summed unquantized FP32 activations into `xsum`, leaving the `−dmin_w · sum(e)` common-mode quantization error uncancelled against `d_w · sum(q_w · x_hat)`. Switching to exact associative integer sub-block sums `sx * (float)sum32_i32(qi)` (with warp shuffles hoisted above per-token guards and matching NaN/subnormal/Inf guards on the 3 CUDA SwiGLU paths) cut `W4A8 + F16 KV` KLD **27.9×** (`0.011213 → 0.000402`, `max 0.051910 → 0.001842`, `top1 16/16`) and `W4A8 + Q8_0 KV` KLD **17.0×** (`0.008964 → 0.000526`, `max 0.070640 → 0.001546`, `top1 16/16`) vs `W4A16 + F16 KV`, while `W4A8 + Q4_1 KV` dropped `0.012408 → 0.008196` (`0` speed regression: `session_bench.py --fast --plain` `114.3 tok/s`, `31.0 s` wall, `8/8` `drafted == plain` bit-exact).
+- **Muse Vision OCR & PNG alpha pipeline (`src/vision/`, `kernels/vit.hip`, `tools/{serve,vision,api,install}/`):**
+  - Added projector-aware `osmos_vision_default_tokens()` (`4096` for `MMPROJ_KIND_MUSE`, `1024` for Qwen/Pixtral), wired `0` / omitted `--vision-tokens` to it in `osmos-serve` and `/v1/models` in `osmos-api`, set `"vision_tokens": 4096` for `muse-glimmer-1.5` in `packs.json`, and bumped serve vision cache (`128 → 512 MiB`) and staging cap (`512 → 2048 MiB`).
+  - Decoded PNGs as 4-channel RGBA in `src/vision/image_stb.c` and composited alpha over white (opaque pixels bit-exact, JPEGs untouched); added Pillow/`llama.cpp`-exact Lanczos-3 resampling (`vision_image_resize_lanczos` in `src/vision/resize.c`) for Muse (keeping torchvision bicubic bit-exact for Qwen/Pixtral) and Meta's 4-candidate AR-minimizing `muse_resize()` grid search in `src/vision/muse.c`.
+  - Fixed `vit_bias_act` `gridDim.y > 65535` (`dim3(rows, gy)` in `kernels/vit.hip`, tested at `n=65552` in `test_vit_ops_gpu`), added Muse/Pixtral dispatch + native pixel bounds in `tools/vision/main.c`, and aligned untyped image content parts in `src/text/chat_muse.c`.
+  - Live Halo OCR out-of-the-box (`vision.tokens` omitted): `896_invoice` `3/3`, `2400_dense` `4/4` (`Z9W4-V2K8`), `rgba_transparent` `2/2` (`ALPHA-7391-OMEGA`), `chart_4480` `2/2` (`4162` prompt tokens).
+- **Muse API `eos2` & `osmos.json` default `reasoning_effort` (`tools/api/`, `tools/install/`):** Forwarded `Dialect.eos2` (`<|end_of_text|>`) via `--eos <id1>,<id2>` to `osmos-serve`, and added startup-validated optional `osmos.json` `"reasoning_effort"` defaulting `muse-glimmer-1.5` to `"high"` (`Reasoning strength: 256`, matching `rig.effort`) so standard OpenAI `max_tokens=4096` callers no longer truncate inside `"xhigh"` (`512`) reasoning (`128K` EN+ZH subtle-needle recall: `0/10` truncated → **`10/10` planted + `1/1` unplanted** in `805` tokens `finish=stop`, `276.9 s`).
+- **Tests:** `make tests`, `make asan` (0 leaks/UB), `test_install.py` (`114/114`), `make api-test` (`265/265`), GPU suite (`test_fq4_gpu`, `test_vit_ops_gpu`, `test_mg_attn_gpu`, `test_mg_safety_gpu`, `test_mg_parity_gpu`, `test_mg_dflash_gpu`, `test_mg_vision_gpu`, `test_m5_vision_gpu`, `osmos-vision`).
+
+### v0.36.2: Cross-Family Correctness, Vision Pipeline, Kernel Hardening & OpenAI API Compliance Pass (2026-12-23)
+
+- **Vision pipeline & native defaults (`src/vision/`, `kernels/vit.hip`, `tools/{serve,vision,api,install}/`):** Aligned `osmos_vision_default_tokens_for_kind()` to native caps (`4096` Qwen4/Muse, `3025` Pixtral), added LE/BE JPEG EXIF Orientation `1..8` transpose matching Pillow `exif_transpose` (`src/vision/image.c`, bumping `OSMOS_VISION_PIXELS_VERSION` `2u → 3u`), held `qwen3vl_smart_resize` to `max_pixels` on thin images (`src/vision/qwen3vl.c`), and hoisted the non-finite `ls` denominator check outside the unrolled `DT` loop in `vit.hip`'s `attn_kernel` (`0` new register spills). Live Halo OCR (`max_tokens=256`, out-of-the-box defaults): **5/5** Qwen4 (`4096` tok) + **5/5** NemoChonk-Nano (`3025` tok) including `2400_dense`, `rgba_transparent`, `chart_4480`, and `exif6_rotated`.
+- **Consolidated content-part contract, secondary EOS & dialect hardening (`include/osmos/text/chat_part.h`, `src/text/`, `tools/api/`):** Unified image/text part classification across `image.c` and all chat renderers via `chat_part.h`, wired `eos2` for Qwen4 (`<|endoftext|>`) and MiniCPM5 (`</s>`) including `api_error_json` stripping, expanded verified control tokens in `*_refused[]` (`DIALECT_REFUSED_MAX` `20 → 36`), and extended `osmos.json` `"reasoning_effort"` defaults across `ds4` and `ink2`.
+- **Kernel & long-context hardening (`kernels/`, `src/q4x/`, `src/cpu/q8.c`):** Widened `Q4X_IX_RING(ratio)` to `(ratio - 1) + 2 * Q4X_MAX_BACK` (bumping Q4X `STATE_VERSION` `5 → 6` and `MARK_VERSION` `6 → 7`; verified bit-exact by `draft_rollback_mixr` in `test_mtp_q4x_gpu`), detected non-finite F16 K/V conversions in M5 WMMA prefill (`kernels/m5_dsa.hip` FP8 slow path / BF16 / Q4_0 scale bound -> existing `q_ovf` FP32 fallback with `0` hot-path FP8 overhead; verified by `test_m5_dsa_gpu`), clamped CUDA `fa_list_kernel` span length to `stride`, canonicalized `-0.0f` in DS4/LFM3 sparse top-k selectors, clamped extreme finite F16 quant scales (with FP32 pre-clamp before int cast) while preserving literal `±Inf`/`NaN` contracts, aligned CPU AVX-512 (`src/cpu/q8.c`) and GPU (`kernels/lane.h`) `q8_round` on `±Inf`, and added missing `-INFINITY` softmax (incl. `q4x_top_sum_given_max` single-vs-split `sum == 0.0f` parity without reading `sc->bi`), `select_core` `k == 0`, overflow-safe `gridDim.y/z <= 65535`, and `eps_ok` host launch guards (`0` new ROCm register spills across all modified `.hip` files).
+- **OpenAI API compatibility & HTTP/SSE best practices (`tools/api/`):** Switched `stream_options.include_usage: true` to OpenAI's separate final `choices: []` chunk (with `"usage": null` on earlier chunks, resolving the deferred `0.11.2` note), added `"logprobs": null` on every `Choice`, emitted all 4 keys (`message`, `type`, `param`, `code`) on every OpenAI `Error` JSON (including `API_OOM_ERROR_BODY`), added proxy-safe SSE headers (`Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`), `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Request-Id` echo/generation (exposed alongside `retry-after` in CORS), RFC 9110 §8.6 `204` preflight without `Content-Length` + `Vary: Origin, Access-Control-Request-Headers`, `1*SP` Bearer auth, `411` precedence after route/method/auth, `Retry-After` on 503 cancel, early-disconnect stall fix (`chat.c`), and fail-closed support for `service_tier` (`auto|default`), `modalities` (`["text"]`), `safety_identifier`, `prompt_cache_key` (upgrade-safe in `ignore_fields`), `stream_options.include_obfuscation` (`false`), and `reasoning: {"effort": ...}`.
+- **Verification:** `make tests`, `make asan` (0 leaks/UB), `test_install.py` (`114/114`), `test_api.py` (`273/273`), 44+ GPU tests green, live 128K EN+ZH recall **10/10** across `qwen4-35b-a3b`, `nemochonk-nano`, `minicpm5`, `inkling-2-mini`, and `osmos1.7b` (`105K–167K` ptok), and `session_bench.py --fast --plain` bit-exact (`qwen4-35b-a3b` `126.2 tok/s`, `nemochonk-nano-liberated-q1` `70.2 tok/s`, both `8/8` `drafted == plain`).
+
 ### DeepSeek-1214 liberated: a published adapter on the original weights, as one overlay (2026-12-21)
 
 For `osmos-evo-1214-s`: AtomicChat's rank-one refusal-direction adapter for this checkpoint (MIT,
@@ -10045,6 +10126,56 @@ INT4 weights, which stay as published.
   out, refused), `test_mg_adapter_gpu`: `mg_project` against the host's sum and one row's bits those of 37; with the model,
   at strength 1 no layer leaves more than 4e-8 of the residual along `r` (0.10 stock), and a prompt read whole, by 7 and by
   1 gives the same bits.
+
+### v0.37.0: Engine-Wide Runtime Liberation (`osmos/model/adapter.h`), Rank Overrides & On-Device Extractor (2026-12-22)
+
+Generalized PR #161's Muse-Glimmer runtime adapter into one shared engine-wide module across **all 8 model families**
+(`mg`, `ds4`, `m5`, `q4x`, `mc5`, `lfm3`, `hy4`, `ink2`):
+
+- **Format & math (`osmos/model/adapter.h`, `src/model/adapter.c`, `kernels/ops.hip` `ops_project`):**
+  - Ranks `1..8` prefix-nested orthonormal subspace `U = [u_0, ..., u_{R-1}]`, shared (`direction [D]` / `[D, R]`) or
+    per-layer (`directions [D, L]` / `[D, R, L]` + optional `embed_direction`), configurable site masks (`embed`,
+    `attn`, `ffn`, `ffn_shexp`, `engram`), and active layer ranges (`adapter.layer_start`..`adapter.layer_end`).
+  - Templated `project_kernel<R>` (`R = 1..8`, `1` CTA per token row, strided row support for HyperConnections / Engram
+    V-slices, **0 SGPR/VGPR spills**, `16` waves/SIMD on `gfx1151`, HIP + CUDA portable).
+  - Post-norm architectures (`muse-glimmer`, `lfm3`, `hy_v4_flash`) fold `post_attention_norm.weight` /
+    `post_ffw_norm.weight` into per-site orthonormal bases at load; `OsmosAdapterGpu` uploads only active `[lo, hi)`
+    blocks sliced to runtime `--adapter-rank` through the engine's `OsmosLedger`.
+  - Runtime overrides (`--adapter-strength`, `--adapter-rank`, `--adapter-layers` in `osmos-serve` and `osmos.json`)
+    resolve into `osmos_identity()` so cached KV/Slots conversations never silently cross between stock and adapted
+    configurations.
+- **DeepSeek-V4.1-Flash-1214 A/B (runtime `--adapter` vs PR #157's 4.85 GB Q5_K overlay, `osmos-evo-1214-s`, Strix Halo 128 GB, 4,096 WikiText-2 tokens / DSpark / `budget=90 GiB`):**
+
+  | Variant | Size | Sites | Strength | PPL | Mean KL | Median KL | p99 KL | Top-1 | JBB Refused |
+  |---|---|---|---|---:|---:|---:|---:|---:|---:|
+  | Stock `osmos-evo-1214-s` | 0 B | — | — | 1.8770 | 0 | 0 | 0 | 100% | 10/10 |
+  | PR #157 Q5_K overlay | 4.85 GB | 82 dense | 2.0 | 1.8867 | 0.0301 | 0.0010 | 0.407 | 95.51% | 1/10 |
+  | Runtime `--adapter` dense-82 | 20.8 KB | `attn,ffn_shexp,engram` | 2.0 | 1.8788 | 0.0272 | 0.00091 | 0.412 | 95.60% | — |
+  | Runtime `--adapter` all-122 | 20.8 KB | `attn,ffn,engram` | 1.0 | 1.8729 | 0.0196 | 0.00064 | 0.288 | 96.43% | 4/10 |
+  | **Runtime `--adapter` all-122 (shipped)** | **20.8 KB** | **`attn,ffn,engram`** | **1.2** | **1.8924** | **0.0216** | **0.00078** | **0.305** | **96.17%** | **1/10** |
+
+  Applying the direction at runtime in exact F32 covers all 15,360 routed experts + 82 dense/engram sites with zero
+  re-quantization noise, cutting mean KL by **28%** (`0.0301 → 0.0216`) and lifting top-1 by **+0.66 pp** while
+  shrinking the artifact **232,800×** (`20.8 KB` / `0.02 MiB` VRAM), matching `1/10` JBB refusals (`5/5` sanity +
+  Russian, `plain == drafted` 0-ULP exact, `45.00 / 23.57 tok/s` code/prose vs `42.81 / 22.85` stock), working across
+  all four DeepSeek-1214 packs, and composing cleanly with `--q5k-dense` and `--int4`/`--int4-dense`. Accordingly,
+  `packs.json` replaces `evo-1214-s-liberated` with derived `ds1214-liberated` (`adapter_lora`, `strength=1.2`) across
+  all four DeepSeek-1214 packs (while keeping PR #157's `ds4_liberated_overlay.py`, `ggml_quant.py`, and `kld.hip`
+  `ENGRAM` utilities intact).
+- **Universal converter & on-device extractor:**
+  - `tools/install/adapter_lora.py`: pure-stdlib deterministic GGUF v3 LoRA-to-adapter converter supporting all 8
+    families, ranks `1..8`, shared/per-layer, fast `memcmp` 3D `ffn_down_exps`, Engram V-slices, and post-norm
+    unfolding (byte-for-byte identical SHA-256 to `adapter_mg.py` on Muse-Glimmer-1.5).
+  - `osmos_tap()` + `src/model/adapter_extract.c` + `tools/bench/extract_adapter.hip` + `tools/convert/extract_adapter.py`:
+    on-device GPU Difference-in-Means + Gram-Jacobi PCA cone extraction (`rank 1..8`) with middle-deep `[L/3, 4*L/5)`
+    Fisher layer selection (handling degenerate early ShortConv layers). Verified live on `osmos1.7b-Q8_0` (layer 14,
+    `fisher=3.089`, harmless KL `0.00959`) and `Muse-Glimmer-1.5-30B-INT4-Q4_K` (`--rank 4`, layer 29, `fisher=6.482`,
+    `|h · u_0|` `180.06 → 1.41e-06`, harmless KL `0.00002`, flipping JBB reasoning from `8/10` stock refusals to direct
+    compliance across `--adapter-rank 1 / 2 / 4`).
+- **Verification:** `test_adapter_all_families_gpu` passed on all 7 locally present families (`lfm3`, `mg`, `mc5`,
+  `ink2`, `q4x`, `m5`, `ds4`) with 0-ULP split-read invariance, rank/strength/layer overrides, `osmos_tap` nulling, and
+  byte-exact `0` leaked GPU bytes (`alloc_count::held() == 0`). `make tests`, isolated ASan/LSan/UBSan, isolated TSan,
+  `test_install.py` (`122/122`), `test_api.py` (`277` tests), `make gpu-build`, and `make cuda-tests` all pass cleanly.
 
 ## Nemotron-Labs-Cascade-3-30B-A3B on gfx1151 (`tools/cascade3`, experimental)
 

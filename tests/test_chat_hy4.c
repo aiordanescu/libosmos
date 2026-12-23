@@ -159,6 +159,48 @@ int main(void)
     JsonBuf b = {0};
     assert(!hchat_parse_shaped(ht, hs, n1, false, NULL, &t, &b, cerr) && cerr[0]);
     free(b.p), free(ht), free(hs);
+
+    /* 0.36.0: space-trimmed tool name, hchat_loose completed call preservation, and call_id cluster reordering */
+    const char *ts = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\","
+                     "\"properties\":{\"days\":{\"type\":\"integer\"}}}}}]";
+    Json *tools = json_parse(ts, strlen(ts), err);
+    assert(tools);
+    char sp_call[512], tr_call[512];
+    const size_t sp_n = (size_t)snprintf(sp_call, sizeof sp_call, "%s%s get_weather %sdays%s%s3%s%s%s%s", t.calls,
+                                         t.call, t.key, t.key_end, t.value, t.value_end, t.call_end, t.calls_end, t.end);
+    b = (JsonBuf){0};
+    assert(hchat_parse(sp_call, sp_n, false, tools, &t, &b, cerr));
+    Json *j = json_parse(b.p, b.n, err);
+    assert(j);
+    const Json *fn = json_get(json_get(j, "tool_calls")->item[0], "function");
+    assert(!strcmp(json_str(fn, "name"), "get_weather"));
+    Json *ao = json_parse(json_str(fn, "arguments"), strlen(json_str(fn, "arguments")), err);
+    assert(ao && json_get(ao, "days")->type == JSON_INT);
+    json_free(ao), json_free(j), free(b.p);
+
+    const size_t tr_n = (size_t)snprintf(tr_call, sizeof tr_call, "plan%sok%s%sget_weather%sdays%s%s5%s%s%srun%scmd%scut",
+                                         t.think_end, t.calls, t.call, t.key, t.key_end, t.value, t.value_end,
+                                         t.call_end, t.call, t.key, t.key_end);
+    b = (JsonBuf){0};
+    hchat_loose(tr_call, tr_call, tr_n, true, tools, &t, &b);
+    assert(!b.oom);
+    j = json_parse(b.p, b.n, err);
+    assert(j && !strcmp(json_str(j, "reasoning_content"), "plan") && !strcmp(json_str(j, "content"), "ok") &&
+           json_get(j, "tool_calls")->n == 1);
+    json_free(j), free(b.p), json_free(tools);
+
+    const char *cid_s =
+        "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"\","
+        "\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":{}}},"
+        "{\"id\":\"c2\",\"function\":{\"name\":\"g\",\"arguments\":{}}}]},"
+        "{\"role\":\"tool\",\"call_id\":\"c2\",\"content\":\"second\"},"
+        "{\"role\":\"tool\",\"call_id\":\"c1\",\"content\":\"first\"}]";
+    Json *cm = json_parse(cid_s, strlen(cid_s), err);
+    b = (JsonBuf){0};
+    assert(cm && hchat_render(cm, NULL, "no_think", -1, &t, &b, cerr));
+    const char *p1 = strstr(b.p, "first"), *p2 = strstr(b.p, "second");
+    assert(p1 && p2 && p1 < p2);
+    free(b.p), json_free(cm);
   }
   printf("[test_chat_hy4] ok\n");
   return 0;

@@ -4,6 +4,7 @@
 
 #include "chat_common.h"
 #include "osmos/text/chat_hy4.h"
+#include "osmos/text/chat_part.h"
 #include "osmos/err.h"
 
 /* Hy4-flash's chat template rendered (osmos/text/chat_hy4.h): its macros and loop in its order */
@@ -127,11 +128,12 @@ static bool content(JsonBuf *b, const Json *c, char *err)
       continue;
     }
     const Json *type = json_get(it, "type");
-    if (json_get(it, "image") || json_get(it, "image_url") || json_get(it, "video") || json_get(it, "video_url") ||
-        is_jstr(type, "image") || is_jstr(type, "image_url") || is_jstr(type, "video") || is_jstr(type, "video_url"))
+    const bool untyped = !type || type->type == JSON_NULL;
+    if (chat_part_is_image(it) || is_jstr(type, "video") || is_jstr(type, "video_url") ||
+        (untyped && (chat_part_has_nonnull(it, "video") || chat_part_has_nonnull(it, "video_url"))))
       return osmos_fail(err, "an image or a video part (osmos reads text alone)");
     const Json *text = json_get(it, "text");
-    if (!is_jstr(type, "text") || !text || text->type != JSON_STRING)
+    if (!chat_part_is_text(it) || !text || text->type != JSON_STRING)
       return osmos_fail(err, "a content part not text");
     json_put(b, text->s, text->len);
   }
@@ -180,10 +182,12 @@ static bool head(JsonBuf *b, const HchatTokens *t, const char *role, size_t n)
   return true;
 }
 
-/* a tool message's id: tool_call_id where present (even null), else id */
+/* a tool message's id: tool_call_id where present (even null), else call_id, else id */
 static const Json *response_id(const Json *m)
 {
   const Json *id = json_get(m, "tool_call_id");
+  if (!id)
+    id = json_get(m, "call_id");
   return id ? id : json_get(m, "id");
 }
 
@@ -286,10 +290,10 @@ static bool assistant(JsonBuf *b, const Json *m, const Json *bm, bool think_kept
       const Json *f = chat_fn_of(calls->item[i]), *name = json_get(f, "name"), *args = json_get(f, "arguments");
       if (!name_ok(name))
         return osmos_fail(err, "a tool call without a name, or its name empty / holding '<' or NUL");
-      if (!args || args->type != JSON_OBJECT)
+      if (args && args->type != JSON_NULL && args->type != JSON_OBJECT)
         return osmos_fail(err, "a tool call's arguments not an object");
       json_puts(b, t->call), json_put(b, name->s, name->len);
-      for (size_t k = 0; k < args->n; k++)
+      for (size_t k = 0; args && args->type == JSON_OBJECT && k < args->n; k++)
       {
         if (memchr(args->key[k], '<', args->klen[k]) || memchr(args->key[k], '\0', args->klen[k]))
           return osmos_fail(err, "a tool call's argument key holding '<' or NUL");

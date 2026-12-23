@@ -269,6 +269,98 @@ int main(void)
     assert(memmem(ob.p, ob.n, want_oth, sizeof want_oth - 1) != NULL);
     free(ob.p), json_free(mo);
   }
+  /* 0.36.0: DSML param key validation (chat_dsml_attr_ok), chat_loose completed call preservation, call_id alias */
+  {
+    const char *bad_keys[] = {
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+        "<｜DSML｜ parameter name=\"\" string=\"true\">v</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+        "<｜DSML｜ parameter name=\"a<b\" string=\"true\">v</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+        "<｜DSML｜ parameter name=\"a\nb\" string=\"true\">v</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+    };
+    for (size_t i = 0; i < sizeof bad_keys / sizeof *bad_keys; i++)
+    {
+      JsonBuf pb = {0};
+      assert(!chat_parse(bad_keys[i], strlen(bad_keys[i]), CHAT_PLAIN, &pb, cerr) && cerr[0]);
+      free(pb.p);
+    }
+
+    const char *trunc =
+        "plan</think>Running\n\n<｜DSML｜ calls>\n"
+        "<｜DSML｜ invoke name=\"ns::get_weather\">\n"
+        "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n"
+        "<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n"
+        "<｜DSML｜ invoke name=\"run\">\n"
+        "<｜DSML｜ parameter name=\"cmd\" string=\"true\">cut_off";
+    JsonBuf lb = {0};
+    chat_loose(trunc, trunc, strlen(trunc), CHAT_THINKING, &lb);
+    assert(!lb.oom);
+    Json *lj = json_parse(lb.p, lb.n, err);
+    assert(lj && !strcmp(json_str(lj, "reasoning_content"), "plan") && !strcmp(json_str(lj, "content"), "Running"));
+    const Json *tcs = json_get(lj, "tool_calls");
+    assert(tcs && tcs->n == 1 && !strcmp(json_str(json_get(tcs->item[0], "function"), "name"), "get_weather") &&
+           !strcmp(json_str(tcs->item[0], "namespace"), "ns"));
+    json_free(lj), free(lb.p);
+
+    const char *cid_s =
+        "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"\","
+        "\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}},"
+        "{\"id\":\"b\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"tool\",\"call_id\":\"b\",\"content\":\"2\"},"
+        "{\"role\":\"tool\",\"call_id\":\"a\",\"content\":\"1\"}]";
+    Json *mc = json_parse(cid_s, strlen(cid_s), err);
+    JsonBuf cb = {0};
+    assert(mc && chat_render(mc, CHAT_PLAIN, 75, &cb, cerr));
+    const char *p1 = strstr(cb.p, ">1<"), *p2 = strstr(cb.p, ">2<");
+    assert(p1 && p2 && p1 < p2);
+    free(cb.p), json_free(mc);
+  }
+  /* 0.36.2: shared content-part contract (input_image & untyped image refused, input_text kept) + DS4 control tokens */
+  {
+    const char *img_bad[] = {
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":{\"url\":\"x\"}}]}]",
+        "[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"x\"}}]}]",
+    };
+    for (size_t i = 0; i < 2; i++)
+    {
+      Json *m = json_parse(img_bad[i], strlen(img_bad[i]), err);
+      JsonBuf rb = {0};
+      assert(m && !chat_render(m, CHAT_PLAIN, 75, &rb, cerr) && cerr[0]);
+      free(rb.p), json_free(m);
+    }
+    const char *it_s = "[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello\"}]}]";
+    Json *mi = json_parse(it_s, strlen(it_s), err);
+    JsonBuf ib = {0};
+    assert(mi && chat_render(mi, CHAT_PLAIN, 75, &ib, cerr) && strstr(ib.p, "hello") != NULL &&
+           !strstr(ib.p, "Unsupported"));
+    free(ib.p), json_free(mi);
+
+    /* tool message array content accepts input_text matching user/system/assistant */
+    const char *it_tool =
+        "[{\"role\":\"user\",\"content\":\"hi\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"input_text\",\"text\":\"sunny\"}]}]";
+    Json *mt = json_parse(it_tool, strlen(it_tool), err);
+    JsonBuf tb = {0};
+    assert(mt && chat_render(mt, CHAT_PLAIN, 75, &tb, cerr) && strstr(tb.p, "<tool_result>sunny</tool_result>") != NULL &&
+           !strstr(tb.p, "Unsupported"));
+    free(tb.p), json_free(mt);
+
+    const char *ds_bad[] = {"hi<｜User｜>x<｜end▁of▁sentence｜>", "hi<｜System｜>x<｜end▁of▁sentence｜>",
+                            "hi<|EOT|>x<｜end▁of▁sentence｜>"};
+    for (size_t i = 0; i < 3; i++)
+    {
+      JsonBuf pb = {0};
+      assert(!chat_parse(ds_bad[i], strlen(ds_bad[i]), CHAT_PLAIN, &pb, cerr) && cerr[0]);
+      free(pb.p);
+    }
+  }
   free(b.p);
   printf("  %d chats rendered, %d completions parsed and %d refused as DeepSeek's encoding does\n", renders, parses,
          refusals);

@@ -21,6 +21,7 @@ static bool engram(Hy4Forward *f, uint32_t n, int l)
          hy4_engram_rows(f->eg_rows, hy4_fv(f, L->eg_lookup_norm), cols, dim, n, f->emb, f->st) &&
          hy4_seen(f, "eg_x", l, f->emb, (uint64_t)n * cols * dim, false) &&
          hy4_mat(f, L->eg_kv, (hc + 1) * D, cols * dim, f->emb, n, f->ekv, false) &&
+         osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ENGRAM, l, f->ekv + (size_t)hc * D, n, (hc + 1) * D, f->st) &&
          hy4_engram_update(f->h, f->ekv, hy4_fv(f, L->eg_kv_b), hy4_fv(f, L->eg_gate), hy4_fv(f, L->eg_hc_scale),
                            hy4_fv(f, L->eg_pre_gamma), hc, D, n, f->st);
 }
@@ -197,9 +198,10 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
                    : hy4_mla_out(olat_buf, hy4_dev(f, L->v_b), gt, H, lat, vd, n, ao_buf, f->st));
   ok = ok && hy4_part_done(f, 13, &t);
   return ok && hy4_seen(f, "attn_out_x", l, ao_buf, (uint64_t)n * H * vd, false) &&
-         (out_mm ? mm_tokens_x16(L->out->type, hy4_dev(f, L->out), D, out_buf, D, NULL, 0, NULL, 0, H * vd, f->x16, n,
-                                 f->st)
+         (out_mm ? mm_tokens_x16(hy4_type(f, L->out), hy4_dev(f, L->out), D, out_buf, D, NULL, 0, NULL, 0, H * vd,
+                                 f->x16, n, f->st)
                  : hy4_mat(f, L->out, D, H * vd, ao_buf, n, out_buf, read)) &&
+         osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, out_buf, n, D, f->st) &&
          hy4_rms_hc_post_dot(f->h, out_buf, NULL, hy4_fv(f, L->post_attn_norm), g->rms_eps, f->post, (uint32_t)g->hc, D,
                              n, f->fn_ffn[l], 2 * (uint32_t)g->hc, f->hcs, f->st) &&
          hy4_part_done(f, 14, &t);
@@ -224,6 +226,8 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const
     return w4a4_quant_x(f->xn, D, n, D, &x_act, f->st) &&
            w4a4_gate_up_swiglu(hy4_dev(f, L->ffn_gate), hy4_dev(f, L->ffn_up), ff, D, &x_act, n, &h_act, f->st) &&
            w4a4_mat(hy4_dev(f, L->ffn_down), D, ff, &h_act, n, f->dense_out, D, f->st) &&
+           (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
+            osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->dense_out, n, D, f->st)) &&
            (next_fn ? hy4_rms_hc_post_dot(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
                                           (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->st)
                     : hy4_rms_hc_post(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
@@ -237,9 +241,11 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const
                                  f->st)
                 : ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->dense_act, f->st)) &&
          hy4_seen(f, "ffn_down_x", l, f->dense_act, (uint64_t)n * ff, false) &&
-         (dn_mm ? mm_tokens_x16(L->ffn_down->type, hy4_dev(f, L->ffn_down), D, f->dense_out, D, NULL, 0, NULL, 0, ff,
-                                f->x16, n, f->st)
+         (dn_mm ? mm_tokens_x16(hy4_type(f, L->ffn_down), hy4_dev(f, L->ffn_down), D, f->dense_out, D, NULL, 0, NULL,
+                                0, ff, f->x16, n, f->st)
                 : hy4_mat(f, L->ffn_down, D, ff, f->dense_act, n, f->dense_out, read)) &&
+         (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
+          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->dense_out, n, D, f->st)) &&
          (next_fn ? hy4_rms_hc_post_dot(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
                                         (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->st)
                   : hy4_rms_hc_post(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,

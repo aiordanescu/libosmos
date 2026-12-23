@@ -113,17 +113,18 @@ static void run_line(Engine *e, Run *r, const char *what, const char *l, char pp
   else if (!strcmp(what, "PP") &&
            sscanf(l, "PP %lld %u %u %lf %lf %u %15s", &rid, &held, &total, &ms, &rate, &reused, via) >= 6)
   {
-    const unsigned to_read = total > reused ? total - reused : 0, done = held > reused ? held - reused : 0;
+    const unsigned reused_c = reused <= total ? reused : total;
+    const unsigned to_read = total - reused_c, done = held > reused_c ? held - reused_c : 0;
     const unsigned computed = done < to_read ? done : to_read;
     pthread_mutex_lock(&r->mu);
-    r->prompt_n = total, r->prompt_done = computed, r->prompt_ms = ms, r->reused = reused;
+    r->prompt_n = total, r->prompt_done = computed, r->prompt_ms = ms, r->reused = reused_c;
     r->pp_held = held, r->pp_seq++;
     snprintf(r->via, sizeof r->via, "%s", via);
     if (held < total) /* final PP (held >= total) emits no SSE progress comment; first T wakes the worker */
       pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
     snprintf(pp_log, 192, "osmos-api: request %lld: a %u-token prompt, %u reused (%s), %u of %u read in %.1f s\n", rid,
-             total, reused, via, computed, to_read, ms / 1e3);
+             total, reused_c, via, computed, to_read, ms / 1e3);
   }
   else if (!strcmp(what, "DONE"))
   {

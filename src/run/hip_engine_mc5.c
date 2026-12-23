@@ -4,6 +4,7 @@
 #include "engine_impl.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/mc5/forward.h"
+#include "osmos/model/adapter.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/model/gguf.h"
 
@@ -24,6 +25,7 @@ typedef struct Model
 {
   Gguf *g;
   Mc5Weights *w;
+  OsmosAdapter *ad; /* or NULL */
 } Model;
 
 static void m_close(void *p)
@@ -31,6 +33,7 @@ static void m_close(void *p)
   Model *m = p;
   if (!m)
     return;
+  osmos_adapter_destroy(m->ad);
   mc5_weights_destroy(m->w);
   gguf_destroy(m->g);
   free(m);
@@ -44,10 +47,13 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   if (!(m->g = gguf_create(files->model, err)) || !(m->w = mc5_weights_create(m->g, err)))
     return m_close(m), NULL;
   const Mc5Geometry *geo = &m->w->geo;
+  if (files->adapter &&
+      !(m->ad = osmos_adapter_open(files->adapter, "minicpm5_moe", geo->n_embd, geo->n_layers, NULL, err)))
+    return m_close(m), NULL;
   /* seed_window: the drafter's context the prompt's last Q4X_DFLASH_WINDOW_MAX positions (its window at most) */
   *facts = (OsmosFacts){"minicpm5_moe", (uint32_t)geo->n_vocab, geo->native_ctx, MC5_LOGIT_ROWS,
                         Q4X_DFLASH_WINDOW_MAX, true, (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0,
-                        0, 0, 0, 0, 0, 0};
+                        0, 0, 0, 0, 0, 0, (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes =
       2ull * (uint64_t)geo->n_layers * KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(geo->n_kv_heads * geo->head_dim));
@@ -61,6 +67,8 @@ typedef struct Eng
   Gguf *dg;              /* the drafter's file, or NULL */
   Q4xDflash *df;         /* its DSpark, or NULL */
   uint32_t round_tokens;
+  OsmosTapFn tap;
+  void *tap_ctx;
 } Eng;
 
 static void e_destroy(void *p)
@@ -92,14 +100,22 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!(e->dg = gguf_create(o->drafter, err)) || !(e->df = q4x_dflash_create_for(e->dg, &t, err)))
       return e_destroy(e), NULL;
   }
+  OsmosCalib *calib = NULL;
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "minicpm5_moe", err)))
+    return e_destroy(e), NULL;
   /* the experts sized to the budget (budget auto's builds: the first the smallest) */
   const Mc5Options mo = {.max_tokens = osmos_step_tokens(o, MC5_STEP_TOKENS), .max_ctx = o->max_ctx,
                          .logit_rows = MC5_LOGIT_ROWS, .budget = o->budget, .ledger = ledger, .no_int8 = o->no_int8,
                          .kv_tokens = kv_tokens, .dspark = e->df,
                          .dspark_q8 = true, .int4 = o->int4,
-                         .int4_dense = o->int4_dense}; /* (its Q8_0 copy: 7.0 ms a draft against BF16's 11.1,
+                         .int4_dense = o->int4_dense, /* (its Q8_0 copy: 7.0 ms a draft against BF16's 11.1,
                                                                  acceptance the same: test_mc5_dspark_gpu) */
-  if (!(e->f = mc5_forward_create(m->w, &mo, err)))
+                         .dense_quant = o->dense_quant, .calib = calib,
+                         .adapter = m->ad,
+                         .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers}};
+  e->f = mc5_forward_create(m->w, &mo, err);
+  osmos_calib_destroy(calib);
+  if (!e->f)
     return e_destroy(e), NULL;
   e->round_tokens = osmos_round_tokens_for(mc5_forward_whole(e->f), g->n_experts, g->n_used, MC5_LOGIT_ROWS, 0);
   return e;
@@ -116,6 +132,8 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_bytes = mc5_forward_kv_bytes(f), s->kv_pages = mc5_forward_kv_pages(f);
   s->kv_used = mc5_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = mc5_forward_resident_frac(f);
+  mc5_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
+  mc5_forward_adapter_note(f, s->adapter, sizeof s->adapter);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -166,10 +184,29 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   return true;
 }
 
+static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  return mc5_calib_register(fwd(p), tap, err);
+}
+
+static void mc5_tap_wrap(void *arg, int layer, const float *dev_h, uint32_t n, uint32_t dim)
+{
+  const Eng *e = arg;
+  if (e->tap)
+    e->tap(e->tap_ctx, layer, dev_h, n, 1u, dim);
+}
+
+static void e_tap(void *p, OsmosTapFn fn, void *ctx)
+{
+  Eng *e = p;
+  e->tap = fn, e->tap_ctx = ctx;
+  mc5_forward_tap(e->f, fn ? mc5_tap_wrap : NULL, fn ? e : NULL);
+}
+
 const OsmosFamily osmos_mc5 = {
     "minicpm5_moe",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_INT4, /* its options (engine_impl.h) */
-    0u,
+    OSMOS_FILES_ADAPTER,
     m_open,       m_close,     e_create,    e_destroy, e_identity, e_stats,
     e_step,       e_kept,      e_block,     s_create,  s_destroy,  s_reset, s_prompt, s_rollback,
     s_reach,      s_position,  s_state_bytes, s_save_to, s_load_from,
@@ -180,4 +217,6 @@ const OsmosFamily osmos_mc5 = {
     s_seed_all,   s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
     e_seed_window,
+    e_calib_register,
+    e_tap,
 };

@@ -8,26 +8,64 @@
 bool muse_resize(uint32_t height, uint32_t width, uint32_t factor, uint64_t max_pixels, uint32_t *h, uint32_t *w,
                  char err[OSMOS_ERR])
 {
-  if (!height || !width || !factor || max_pixels < (uint64_t)factor * factor || !h || !w)
+  const uint64_t tok_px = (uint64_t)factor * factor;
+  if (!height || !width || !factor || max_pixels < tok_px || !h || !w)
     return osmos_fail(err, "muse_resize: %ux%u, factor %u, max_pixels %llu", width, height, factor,
                       (unsigned long long)max_pixels);
-  const double hd = (double)height, wd = (double)width, f = (double)factor;
-  double hb = fmax(f, nearbyint(hd / f) * f);
-  double wb = fmax(f, nearbyint(wd / f) * f);
-  if (hb * wb > (double)max_pixels)
+  /* Meta transformers get_aspect_ratio_preserving_size / llama.cpp muse_glimmer_grid_size:
+     4-candidate (floor/ceil) grid search minimizing aspect-ratio distortion, breaking ties by larger token count */
+  const uint64_t max_tokens = max_pixels / tok_px;
+  const uint64_t max_side_tok = VISION_IMAGE_SIDE_MAX / factor;
+  double i_nph = (double)height / (double)factor;
+  double i_npw = (double)width / (double)factor;
+  const double ratio = i_nph > 0.0 ? i_npw / i_nph : 1.0;
+  if (i_nph * i_npw > (double)max_tokens)
   {
-    const double beta = sqrt(hd * wd / (double)max_pixels);
-    hb = fmax(f, floor(hd / beta / f) * f);
-    wb = fmax(f, floor(wd / beta / f) * f);
-    while (hb * wb > (double)max_pixels && (hb > f || wb > f))
+    i_nph = sqrt((double)max_tokens / ratio);
+    i_npw = i_nph * ratio;
+  }
+  const int64_t hs[2] = {(int64_t)floor(i_nph), (int64_t)ceil(i_nph)};
+  const int64_t ws[2] = {(int64_t)floor(i_npw), (int64_t)ceil(i_npw)};
+  const double target_ar = (double)height / (double)width;
+  int64_t best_nph = -1, best_npw = -1;
+  double best_d = 0.0;
+  for (int a = 0; a < 2; a++)
+  {
+    for (int b = 0; b < 2; b++)
     {
-      if (hb >= wb && hb > f)
-        hb -= f;
-      else
-        wb -= f;
+      const int64_t nph = hs[a], npw = ws[b];
+      if (nph < 1 || npw < 1 || (uint64_t)nph > max_side_tok || (uint64_t)npw > max_side_tok ||
+          (uint64_t)nph > max_tokens / (uint64_t)npw)
+        continue;
+      const double d = fabs((double)nph / (double)npw - target_ar);
+      const uint64_t nt = (uint64_t)nph * (uint64_t)npw;
+      const uint64_t best_nt = best_nph > 0 ? (uint64_t)best_nph * (uint64_t)best_npw : 0ull;
+      if (best_nph < 0 || d < best_d || (d == best_d && nt > best_nt))
+        best_nph = nph, best_npw = npw, best_d = d;
     }
   }
-  if (hb < f || wb < f || hb > VISION_IMAGE_SIDE_MAX || wb > VISION_IMAGE_SIDE_MAX || hb * wb > (double)max_pixels)
+  if (best_nph < 0)
+  {
+    best_nph = (int64_t)llround(i_nph);
+    best_npw = (int64_t)llround(i_npw);
+    if (best_nph < 1)
+      best_nph = 1;
+    if (best_npw < 1)
+      best_npw = 1;
+    if ((uint64_t)best_nph > max_side_tok)
+      best_nph = (int64_t)max_side_tok;
+    if ((uint64_t)best_npw > max_side_tok)
+      best_npw = (int64_t)max_side_tok;
+    if ((uint64_t)best_nph > max_tokens / (uint64_t)best_npw)
+    {
+      if (best_nph >= best_npw)
+        best_nph = (int64_t)(max_tokens / (uint64_t)best_npw);
+      else
+        best_npw = (int64_t)(max_tokens / (uint64_t)best_nph);
+    }
+  }
+  const uint64_t hb = (uint64_t)best_nph * factor, wb = (uint64_t)best_npw * factor;
+  if (!hb || !wb || hb > VISION_IMAGE_SIDE_MAX || wb > VISION_IMAGE_SIDE_MAX || hb * wb > max_pixels)
     return osmos_fail(err, "muse_resize: image %ux%u does not fit max_pixels %llu", width, height,
                       (unsigned long long)max_pixels);
   *h = (uint32_t)hb, *w = (uint32_t)wb;

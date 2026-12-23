@@ -14,17 +14,19 @@
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/fq4.h"
 #include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/step_common.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/mem/kv_pool_hip.h"
 #include "osmos/mem/ledger_hip.h"
-#include "osmos/mg/adapter.h"
 #include "osmos/mg/forward.h"
 #include "osmos/model/qtype.h"
 #include "osmos/q4x/dflash.h"
+#include "osmos/run/adapter_gpu.h"
 #include "osmos/run/gpu.h"
 
 #define MG_F sizeof(float)
@@ -72,13 +74,17 @@ struct MgForward
   bool vision;
   uint64_t identity;
 
-  float *ad_rows; /* the adapter's unit vectors on the GPU (mg_adapter_row), NULL without one */
-  float ad_strength;
+  OsmosAdapterGpu ad;
 
   void **dev;  /* raw GGUF tensors on GPU (index in w->model->tensors); NULL for repacked tensors */
   void **fq4;  /* repacked FQ4 buffers (owned in f->bufs); NULL if tensor stays in dev or w4a4 */
   void **w4a4; /* repacked W4H32 buffers (owned in f->bufs); NULL if tensor stays in dev or fq4 */
   bool *in_fq4;
+  OsmosDenseQuant dq_mode;
+  bool has_calib;
+  uint64_t calib_hash;
+  uint32_t *dq_m;
+  GpuDqStats dq_stats;
 
   void *st;     /* primary HIP stream */
   bool st_busy; /* true while async drafter seed may be in flight on f->st */
@@ -212,6 +218,20 @@ static inline const void *mg_df_fq4(const MgForward *f, const GgufTensor *t)
 {
   return (f->df && f->df_fq4 && t) ? f->df_fq4[t - f->df->model->tensors] : NULL;
 }
+static inline uint32_t mg_dq_type(const MgForward *f, const GgufTensor *t)
+{
+  if (!f || !f->dq_m || !t)
+    return 0;
+  const Gguf *m = f->w->model;
+  if (t < m->tensors || t >= m->tensors + m->n_tensors)
+    return 0;
+  return f->dq_m[t - m->tensors];
+}
+static inline uint32_t mg_type(const MgForward *f, const GgufTensor *t)
+{
+  const uint32_t dq = mg_dq_type(f, t);
+  return dq ? dq : (t ? t->type : 0);
+}
 
 static inline AttnRows mg_attn_rows(MgKvType t)
 {
@@ -253,7 +273,7 @@ bool mg_kv_make(MgForward *f, uint32_t kv_tokens, uint64_t kv_bytes, char *err);
 bool mg_bufs_make(MgForward *f, const Q4xDflashGeometry *df_gw, uint64_t df_scratch, char *err);
 
 /* hip_mg_mat.c */
-bool mg_mm_takes(const GgufTensor *t, uint32_t rows, uint32_t cols);
+bool mg_mm_takes(const MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols);
 bool mg_mat_fq4_or_fb(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x,
                       const Fq4Act *act, const W4a4Act *w4, uint32_t n, float *y, bool *x16_ready);
 bool mg_mat_pair_or_fb(MgForward *f, const GgufTensor *t0, uint32_t r0, float *y0, const GgufTensor *t1, uint32_t r1,
@@ -261,8 +281,8 @@ bool mg_mat_pair_or_fb(MgForward *f, const GgufTensor *t0, uint32_t r0, float *y
                        bool *x16_ready);
 bool mg_seen(MgForward *f, const char *step, int layer, void *dev, uint64_t n, bool ints);
 
-/* hip_mg_mat.c: the adapter's direction taken out of n rows a site wrote (true, nothing queued, without an adapter) */
-bool mg_adapt(MgForward *f, uint32_t row, float *y, uint32_t n);
+/* hip_mg_mat.c: the adapter's direction(s) taken out of n rows a site wrote (true, nothing queued, without an adapter) */
+bool mg_adapt(MgForward *f, OsmosAdapterSite site, int layer, float *y, uint32_t n);
 
 /* hip_mg_layer.c */
 bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, bool fuse_out, bool head_x16,

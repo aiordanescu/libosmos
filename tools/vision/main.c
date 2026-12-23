@@ -18,6 +18,8 @@
 #include "osmos/model/fnv.h"
 #include "osmos/run/fit.h"
 #include "osmos/vision/image.h"
+#include "osmos/vision/muse.h"
+#include "osmos/vision/pixtral.h"
 #include "osmos/vision/qwen3vl.h"
 #include "osmos/vision/vision.h"
 
@@ -125,9 +127,11 @@ static int run(OsmosVision *v, const Args *a, int i, const char *name, const flo
 
 static int image(OsmosVision *v, const Args *a, int i, const char *path)
 {
-  uint32_t patch, merge, ev;
+  uint32_t patch, merge, ev, pos_side = 0, image_size = 0;
   float mean[3], std[3];
   osmos_vision_shape(v, &patch, &merge, &ev, mean, std);
+  osmos_vision_meta(v, &pos_side, &image_size);
+  const MmprojKind kind = osmos_vision_kind(v);
   char err[OSMOS_ERR] = "";
   size_t len = 0;
   uint8_t *bytes = slurp(path, &len);
@@ -137,11 +141,29 @@ static int image(OsmosVision *v, const Args *a, int i, const char *path)
   VisionImage *im = vision_image_decode(bytes, len, a->o.max_source_pixels, err), *sized = NULL;
   uint32_t h = 0, w = 0;
   float *px = NULL;
-  const int ok = im &&
-                 qwen3vl_smart_resize(im->height, im->width, patch * merge, a->o.min_pixels, a->o.max_pixels, &h, &w,
-                                      err) &&
-                 (sized = vision_image_resize(im, w, h, err)) && (px = malloc((size_t)h * w * 3 * sizeof(float))) &&
-                 qwen3vl_patches(sized, patch, merge, mean, std, px, err);
+  int32_t *psp = NULL;
+  const uint32_t factor = patch * merge;
+  int ok = im &&
+           (kind == MMPROJ_KIND_PIXTRAL
+                ? pixtral_resize(im->height, im->width, factor, image_size, a->o.max_pixels, &h, &w, err)
+            : kind == MMPROJ_KIND_MUSE
+                ? muse_resize(im->height, im->width, factor, a->o.max_pixels, &h, &w, err)
+                : qwen3vl_smart_resize(im->height, im->width, factor, a->o.min_pixels, a->o.max_pixels, &h, &w, err)) &&
+           (sized = kind == MMPROJ_KIND_MUSE ? vision_image_resize_lanczos(im, w, h, err)
+                                             : vision_image_resize(im, w, h, err)) &&
+           (px = malloc((size_t)h * w * 3 * sizeof(float)));
+  if (ok && kind == MMPROJ_KIND_MUSE)
+  {
+    const uint32_t gh = h / patch, gw = w / patch;
+    ok = (psp = malloc((size_t)gh * gw * sizeof *psp)) != NULL;
+    if (ok)
+    {
+      muse_sp_perm(gh, gw, pos_side, psp, NULL, NULL, NULL, NULL, NULL);
+      ok = muse_patches(sized, patch, psp, mean, std, px, err);
+    }
+  }
+  else if (ok)
+    ok = qwen3vl_patches(sized, patch, merge, mean, std, px, err);
   const double prep = now_ms() - t0;
   int rc = 1;
   if (!ok)
@@ -152,14 +174,14 @@ static int image(OsmosVision *v, const Args *a, int i, const char *path)
          dump(a->out, i, "rgb", sized->rgb, (size_t)h * w * 3);
     rc |= run(v, a, i, path, px, h / patch, w / patch, prep, im->width, im->height);
   }
-  free(px), free(bytes);
+  free(psp), free(px), free(bytes);
   vision_image_destroy(sized), vision_image_destroy(im);
   return rc;
 }
 
 int main(int argc, char **argv)
 {
-  Args a = {{NULL, OSMOS_VISION_QWEN_MIN_PIXELS, OSMOS_VISION_QWEN_MAX_PIXELS, 0, false}, 3, 0, NULL, NULL, 0, 0, 0};
+  Args a = {{NULL, 0, 0, 0, false}, 3, 0, NULL, NULL, 0, 0, 0};
   int first = argc;
   for (int i = 1; i < argc; i++)
   {
@@ -198,6 +220,27 @@ int main(int argc, char **argv)
     a.o.max_source_pixels = SOURCE_PIXELS;
   char err[OSMOS_ERR] = "";
   OsmosLedger *l = ledger_create(FIT_RAM_FREE, err);
+  if (!a.o.min_pixels || !a.o.max_pixels)
+  {
+    /* Probe projector header lazily so non-Qwen patch sizes (e.g. Muse/Pixtral 14*2=28) get valid native pixel bounds */
+    const OsmosVisionOpts probe = {a.o.mmproj, 1, 1024ull * 28 * 28, a.o.max_source_pixels, true};
+    OsmosVision *pv = l ? osmos_vision_create(&probe, l, err) : NULL;
+    if (!pv)
+      return fprintf(stderr, "osmos-vision: %s\n", err), ledger_destroy(l), 1;
+    uint32_t patch = 0, merge = 0, ev = 0;
+    float mean[3], std[3];
+    osmos_vision_shape(pv, &patch, &merge, &ev, mean, std);
+    const MmprojKind kind = osmos_vision_kind(pv);
+    const uint64_t tok_px = (uint64_t)(patch * merge) * (patch * merge);
+    const uint64_t def_max =
+        kind == MMPROJ_KIND_QWEN3VL ? OSMOS_VISION_QWEN_MAX_PIXELS : (uint64_t)osmos_vision_default_tokens(pv) * tok_px;
+    const uint64_t def_min = kind == MMPROJ_KIND_QWEN3VL ? OSMOS_VISION_QWEN_MIN_PIXELS : tok_px;
+    if (!a.o.max_pixels)
+      a.o.max_pixels = def_max;
+    if (!a.o.min_pixels)
+      a.o.min_pixels = def_min <= a.o.max_pixels ? def_min : a.o.max_pixels;
+    osmos_vision_destroy(pv);
+  }
   const double t0 = now_ms();
   OsmosVision *v = l ? osmos_vision_create(&a.o, l, err) : NULL;
   if (!v)

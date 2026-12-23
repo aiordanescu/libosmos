@@ -128,6 +128,6 @@ bool request_ds(const Dialect *d, const Json *body, Request *r, char err[OSMOS_E
   }
   json_free(tl), json_free(rf);
   r->messages = arr;
-  r->effort = r->mode == CHAT_PLAIN ? 75 : effort_of(request_effort(body), err);
+  r->effort = r->mode == CHAT_PLAIN ? 75 : effort_of(request_effort(body, r), err);
   return r->effort >= 0;
 }

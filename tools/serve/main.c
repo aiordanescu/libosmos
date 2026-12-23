@@ -213,7 +213,7 @@ int main(int argc, char **argv)
     goto cleanup;
   }
   uint64_t enc_reserve = 0;
-  if (a.mmproj && !images_encoder(&sv.img.src, a.mmproj, a.vision_tokens, sv.ram_kept, fx.embd, &enc_reserve, err))
+  if (a.mmproj && !images_encoder(&sv.img.src, a.mmproj, &a.vision_tokens, sv.ram_kept, fx.embd, &enc_reserve, err))
   {
     rc = die(err);
     goto cleanup;
@@ -257,6 +257,8 @@ int main(int argc, char **argv)
                           .no_int8 = a.no_int8,
                           .int4 = a.int4 || a.int4_dense,
                           .int4_dense = a.int4_dense,
+                          .dense_quant = a.q5k_dense ? OSMOS_DQ_Q5K : (a.q8_dense ? OSMOS_DQ_Q8 : OSMOS_DQ_NONE),
+                          .calib = a.calib,
                           .kv_tokens = a.kv_bytes ? 0u : (a.kv_tokens ? a.kv_tokens : auto_kv),
                           .kv_bytes = a.kv_bytes,
                           .keep = a.keep == fx.experts ? 0u : a.keep,
@@ -266,7 +268,10 @@ int main(int argc, char **argv)
                           .recur_cd = a.recur_cd,
                           .recur_cd_first = a.recur_cd_first,
                           .recur_prompt_split = a.recur_prompt_split,
-                          .vision = vision};
+                          .vision = vision,
+                          .adapter_strength = a.adapter_strength,
+                          .adapter_rank = a.adapter_rank,
+                          .adapter_layers = a.adapter_layers};
   if (!a.no_fit_hint && !o.budget && fx.streams && !(o.int4 && !o.int4_dense) && !(o.devices && o.devices[0]))
   {
     char gpu_id[256] = "";
@@ -311,6 +316,10 @@ int main(int argc, char **argv)
       out("NOTE devices: %s\n", kst.devices_note);
     if (kst.recur[0])
       out("NOTE recur: %s\n", kst.recur);
+    if (kst.dense_quant[0])
+      out("NOTE dense-quant: %s\n", kst.dense_quant);
+    if (kst.adapter[0])
+      out("NOTE adapter: %s\n", kst.adapter);
   }
   if (a.vision_rows)
     out("NOTE vision: image rows %u wide, from %s\n", sv.embd, a.vision_rows);

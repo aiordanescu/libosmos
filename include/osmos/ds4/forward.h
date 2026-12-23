@@ -10,6 +10,8 @@
 
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/kept.h"
+#include "osmos/model/adapter.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
 #include "osmos/model/weights.h"
 #include "osmos/recur/recur.h"
@@ -60,6 +62,10 @@ typedef struct ForwardOptions
                      W4H32 or the build refused - the maths never depend on the budget */
   int devices[8];  /* explicit GPU device IDs for multi-GPU pipeline split (n_devices <= 1: single current device) */
   uint32_t n_devices;
+  OsmosDenseQuant dense_quant; /* opt-in dynamic GPU dense quantization (--q8-dense / --q5k-dense) */
+  const OsmosCalib *calib;     /* optional borrowed imatrix calibration weights for Q5_K */
+  const OsmosAdapter *adapter; /* engine-wide residual-direction adapter (osmos/model/adapter.h; NULL: none) */
+  OsmosAdapterOverride adapter_ov;
 } ForwardOptions;
 
 Forward *forward_create(const Weights *w, int n_layers, uint32_t max_ctx, uint64_t budget, char err[OSMOS_ERR]);
@@ -68,10 +74,13 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
 Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err[OSMOS_ERR]);
 void forward_destroy(Forward *f);
 void forward_probe(Forward *f, OsmosProbe fn, void *arg);
+typedef void (*ds4_tap_fn)(void *arg, int layer, const float *dev_h, uint32_t n, uint32_t hc, uint32_t dim);
+void forward_tap(Forward *f, ds4_tap_fn fn, void *arg);
 uint64_t forward_kv_bytes(const Forward *f);
 uint32_t forward_kv_pages(const Forward *f);
 uint32_t forward_kv_used(const Forward *f);
 const char *forward_recur_line(const Forward *f); /* the looped adapter's load line (recur_line), "" none */
+void forward_adapter_note(const Forward *f, char *out, size_t cap);
 bool forward_kv_full(const Forward *f);
 void forward_kv_shuffle(Forward *f, uint64_t seed);
 
@@ -117,6 +126,9 @@ void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, ui
 uint64_t forward_cpu_picks(const Forward *f);
 void forward_waits(const Forward *f, uint64_t n[2], uint64_t ns[2]);
 void forward_extra_mem(const Forward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note, size_t note_cap);
+struct OsmosCalibTap;
+void forward_dq_note(const Forward *f, char *out, size_t cap);
+bool forward_calib_register(const Forward *f, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
 
 #endif
 

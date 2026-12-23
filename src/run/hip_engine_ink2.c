@@ -14,6 +14,7 @@
 #include "osmos/gpu/ink2_ops.h"
 #include "osmos/ink2/forward.h"
 #include "osmos/ink2/weights.h"
+#include "osmos/model/adapter.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q4x/dflash.h"
 
@@ -21,6 +22,7 @@ typedef struct Model
 {
   Gguf *g;
   Ink2Weights *w;
+  OsmosAdapter *ad; /* or NULL */
 } Model;
 
 static void m_close(void *p)
@@ -28,6 +30,7 @@ static void m_close(void *p)
   Model *m = p;
   if (!m)
     return;
+  osmos_adapter_destroy(m->ad);
   ink2_weights_destroy(m->w);
   gguf_destroy(m->g);
   free(m);
@@ -46,10 +49,15 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
     return m_close(m), NULL;
   }
   const Ink2Geometry *geo = &m->w->geo;
+  if (files->adapter &&
+      !(m->ad = osmos_adapter_open(files->adapter, gguf_arch(m->g) ? gguf_arch(m->g) : "inkling2", geo->n_embd,
+                                   geo->n_layers, NULL, err)))
+    return m_close(m), NULL;
   /* a decode round's most tokens below every expert's read (a step past it reads them all, as a prompt's) */
   *facts = (OsmosFacts){"inkling2", (uint32_t)geo->n_vocab, geo->native_ctx,
                         osmos_stream_round_tokens(geo->n_experts, geo->n_used), geo->native_ctx, true,
-                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0};
+                        (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0,
+                        (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = ink2_kv_page_bytes(geo, true, NULL);
   facts->lane_state_bytes = 64ull << 20; /* linear-attention per-lane recurrent state */
@@ -112,6 +120,9 @@ typedef struct Eng
   Ink2Mtp *mtp;    /* the drafter (DSpark MTP), or NULL */
   Q4xDflash *df;   /* the drafter (DFlash2), or NULL */
   uint64_t *picks; /* the picks file's counts, or NULL */
+  int n_layers;
+  OsmosTapFn tap;
+  void *tap_ctx;
 } Eng;
 
 static void e_destroy(void *p)
@@ -174,16 +185,24 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }
+  OsmosCalib *calib = NULL;
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "inkling2", err)))
+    return e_destroy(e), NULL;
   const uint32_t step = osmos_step_tokens(o, INK2_STEP_TOKENS);
   const Ink2Options io = {.max_ctx = o->max_ctx, .max_tokens = step, .picks = e->picks, .mtp = e->mtp,
                           .budget = o->budget, .logit_rows = INK2_LOGIT_ROWS, .values_q8 = o->kv_q8, .ledger = ledger,
                           .profile = o->profile, .no_int8 = o->no_int8, .int4 = o->int4, .int4_dense = o->int4_dense, .dflash = e->df,
-                          .kv_tokens = kv_tokens};
-  if (!(e->f = ink2_forward_create(m->w, &io, err)))
+                          .kv_tokens = kv_tokens, .dense_quant = o->dense_quant, .calib = calib,
+                          .adapter = m->ad,
+                          .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers}};
+  e->f = ink2_forward_create(m->w, &io, err);
+  osmos_calib_destroy(calib);
+  if (!e->f)
     return e_destroy(e), NULL;
   e->round_tokens =
       osmos_round_tokens_for(ink2_forward_whole(e->f), m->w->geo.n_experts, m->w->geo.n_used, INK2_LOGIT_ROWS, step);
   e->seed_window = e->df ? (uint32_t)e->df->geo.window : e->mtp ? (uint32_t)m->w->geo.native_ctx : 0u;
+  e->n_layers = m->w->geo.n_layers;
   return e;
 }
 
@@ -196,6 +215,8 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_bytes = ink2_forward_kv_bytes(f), s->kv_pages = ink2_forward_kv_pages(f);
   s->kv_used = ink2_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = ink2_forward_resident_frac(f);
+  ink2_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
+  ink2_forward_adapter_note(f, s->adapter, sizeof s->adapter);
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run, INK2_MAX_RUNS of them at most); a sequence
@@ -281,13 +302,33 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 static bool e_kv_full(const void *p) { return ink2_forward_kv_full(((const Eng *)p)->f); }
 static bool s_draft_ready(const void *s) { return ink2_seq_draft_ready(s); }
 
+static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  return ink2_calib_register(((const Eng *)p)->f, tap, err);
+}
+
 OSMOS_SEQ_WRAPPERS(ink2_seq_, ink2_seq_reset)
+
+static void ink2_tap_wrap(void *arg, int slot, const char *what, const float *dev, uint32_t n, uint32_t dim)
+{
+  (void)what;
+  const Eng *e = arg;
+  if (e->tap && slot >= 0 && slot < e->n_layers)
+    e->tap(e->tap_ctx, slot, dev, n, 1u, dim);
+}
+
+static void e_tap(void *p, OsmosTapFn fn, void *ctx)
+{
+  Eng *e = p;
+  e->tap = fn, e->tap_ctx = ctx;
+  ink2_forward_tap(e->f, fn ? ink2_tap_wrap : NULL, fn ? e : NULL);
+}
 
 const OsmosFamily osmos_ink2 = {
     "inkling2",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_PROFILE |
         OSMOS_TAKES_INT4, /* its options (engine_impl.h) */
-    0u,
+    OSMOS_FILES_ADAPTER,
     m_open,     m_close,       e_create,  e_destroy,   e_identity, e_stats,
     e_step,     e_kept,      e_block,   s_create,    s_destroy, s_reset,  s_prompt, s_rollback,
     s_reach,    s_position, s_state_bytes, s_save_to, s_load_from, s_seed,     s_draft_all,
@@ -302,4 +343,6 @@ const OsmosFamily osmos_ink2 = {
     s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
     e_seed_window,
+    e_calib_register,
+    e_tap,
 };

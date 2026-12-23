@@ -6,10 +6,12 @@
 #include "osmos/dflash/dflash_core.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/step_common.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/ink2/forward.h"
 #include "osmos/ink2/mtp.h"
@@ -21,6 +23,7 @@
 #include "osmos/mem/membrane.h"
 #include "osmos/mem/moe_stage.h"
 #include "osmos/model/moe_route.h"
+#include "osmos/run/adapter_gpu.h"
 
 /* a conv tail's rows past its 2 keep: a step of at most these appended in place (a decode's, a drafted round's); a
    larger step's inputs read from the step's buffer, the tail keeping their last keep rows (ink2_tail_put) */
@@ -119,6 +122,12 @@ struct Ink2Forward
   GpuBufs bufs;
   void **dense_dev; /* raw dense matrices uploaded via gpu_upload_table (+ Q5_K repack) */
   uint64_t dense_bytes;
+  OsmosDenseQuant dq_mode;
+  const OsmosCalib *dq_calib;
+  bool has_calib;
+  uint64_t calib_hash;
+  uint32_t *dq_m;
+  GpuDqStats dq_stats;
   uint64_t identity;
   uint64_t steps;
   uint64_t passes;
@@ -224,6 +233,7 @@ struct Ink2Forward
   void *st;
   void *wait_ev;
   bool st_busy; /* true while async work on f->st (e.g., conv_slab memset or DFlash2 seed) may be in flight */
+  OsmosAdapterGpu ad;
 };
 
 enum
@@ -277,6 +287,7 @@ bool ink2_whole_tables(Ink2Forward *f, char *err);
 /* hip_ink2_mat.c */
 bool ink2_repacks_q5k(const GgufTensor *t);
 bool ink2_is_w4(const Ink2Forward *f, const GgufTensor *t);
+uint32_t ink2_dq_type(const Ink2Forward *f, const GgufTensor *t);
 uint32_t ink2_type(const GgufTensor *t);
 uint32_t ink2_mat_type(const Ink2Forward *f, const GgufTensor *t);
 bool ink2_mm_takes(const Ink2Forward *f, uint32_t type, uint32_t rows, uint32_t cols);

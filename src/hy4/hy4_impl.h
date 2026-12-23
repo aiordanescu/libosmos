@@ -13,6 +13,7 @@
 #include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/step_common.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/hy4/forward.h"
 #include "osmos/mem/experts.h"
@@ -23,6 +24,7 @@
 #include "osmos/mem/rowstream.h"
 #include "osmos/model/engram.h"
 #include "osmos/model/moe_route.h"
+#include "osmos/run/adapter_gpu.h"
 #include "osmos/run/gpu.h"
 
 #define F sizeof(float)
@@ -44,6 +46,12 @@ struct Hy4Forward
   bool kv8, skip_output, whole, q8, kv_full, int4, int4_dense, w4a4_experts;
   uint8_t *w4_m;         /* [w->model->n_tensors]: 1 if f->dev[i] is repacked in-place to W4H32 */
   int64_t w4_dense_delta;
+  OsmosDenseQuant dq_mode;
+  const OsmosCalib *dq_calib;
+  uint64_t calib_id;
+  bool has_calib;
+  uint32_t *dq_m;
+  GpuDqStats dq_stats;
   uint8_t *w4_x_q;       /* persistent dense W4A4 activation nibbles */
   float *w4_x_sx;        /* persistent dense W4A4 activation scales */
   uint8_t *w4_h_q;       /* Phase 3 dense FFN fused gate_up_swiglu output nibbles */
@@ -159,6 +167,7 @@ struct Hy4Forward
   float *groups_pool[HY4_MAX_LAYERS];
   uint32_t hm_heads, hm_c, hm_stride; /* cached hy4_head_meta params for f->hcnt / f->head_xo */
   GpuBufs bufs;
+  OsmosAdapterGpu ad;
 };
 
 struct Hy4Seq
@@ -226,6 +235,18 @@ static inline const void *hy4_dev(const Hy4Forward *f, const GgufTensor *t)
   return f->dev[t - f->w->model->tensors];
 }
 static inline const float *hy4_fv(const Hy4Forward *f, const GgufTensor *t) { return (const float *)hy4_dev(f, t); }
+static inline uint32_t hy4_dq_type(const Hy4Forward *f, const GgufTensor *t)
+{
+  return (f && f->dq_m && t && t >= f->w->model->tensors &&
+          (size_t)(t - f->w->model->tensors) < f->w->model->n_tensors)
+             ? f->dq_m[t - f->w->model->tensors]
+             : 0u;
+}
+static inline uint32_t hy4_type(const Hy4Forward *f, const GgufTensor *t)
+{
+  const uint32_t dqt = hy4_dq_type(f, t);
+  return dqt ? dqt : t->type;
+}
 
 /* Resident weights & setup (hip_hy4_resident.c) */
 bool hy4_as_f32(Hy4Forward *f, const GgufTensor *t, float **out, bool *needs_sync);

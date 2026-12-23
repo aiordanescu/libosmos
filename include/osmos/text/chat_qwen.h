@@ -21,6 +21,7 @@ bool qchat_render_with(const Json *messages, const Json *branch, const Json *too
 bool qchat_parse(const char *text, size_t len, ChatMode mode, const Json *tools, JsonBuf *out, char err[OSMOS_ERR]);
 bool qchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
                         JsonBuf *out, char err[OSMOS_ERR]);
+void qchat_loose(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools, JsonBuf *out);
 size_t qchat_space_lead(const char *p, size_t n);
 size_t qchat_space_trail(const char *p, size_t n);
 extern const char *const qchat_refused[]; /* special tokens' text a completion can't hold (NULL-terminated) */

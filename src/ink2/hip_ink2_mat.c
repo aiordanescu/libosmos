@@ -23,9 +23,22 @@ bool ink2_is_w4(const Ink2Forward *f, const GgufTensor *t)
   return f && gpu_tensor_flagged(f->w->model, f->w4_m, t);
 }
 
+uint32_t ink2_dq_type(const Ink2Forward *f, const GgufTensor *t)
+{
+  if (!f || !f->dq_m || !t)
+    return 0;
+  const Gguf *m = f->w->model;
+  if (t < m->tensors || t >= m->tensors + m->n_tensors)
+    return 0;
+  return f->dq_m[t - m->tensors];
+}
+
 uint32_t ink2_mat_type(const Ink2Forward *f, const GgufTensor *t)
 {
-  return ink2_is_w4(f, t) ? INK2_TYPE_W4A4 : ink2_type(t);
+  if (ink2_is_w4(f, t))
+    return INK2_TYPE_W4A4;
+  const uint32_t dq = ink2_dq_type(f, t);
+  return dq ? dq : ink2_type(t);
 }
 
 /* mm's: its table's types, and BF16 where the model's dense weights are BF16 (f->bf16_mm: Mini's, as released) */
@@ -53,7 +66,8 @@ bool ink2_mat(Ink2Forward *f, const GgufTensor *t, const void *w, const float *x
                        .allow_bf16_mm = f->bf16_mm,
                        .prefer_mm_tile = false,
                        .w4_act = {f->w4_x_q, f->w4_x_sx, cols, f->max_tokens}};
-  return gpu_mat_one(&c, w4 ? t->type : ink2_type(t), w4, w, rows, cols, x, cols, n, y, rows, true);
+  const uint32_t dq = ink2_dq_type(f, t);
+  return gpu_mat_one(&c, w4 ? t->type : (dq ? dq : ink2_type(t)), w4, w, rows, cols, x, cols, n, y, rows, true);
 }
 
 bool ink2_mat2(Ink2Forward *f, const GgufTensor *t0, const void *w0, float *y0, const GgufTensor *t1, const void *w1,

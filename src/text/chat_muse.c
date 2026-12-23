@@ -7,6 +7,7 @@
 #include "chat_muse_impl.h"
 #include "osmos/err.h"
 #include "osmos/text/chat_muse.h"
+#include "osmos/text/chat_part.h"
 
 static bool render_content(JsonBuf *out, const Json *content, const Json *bcontent, char err[OSMOS_ERR])
 {
@@ -26,11 +27,11 @@ static bool render_content(JsonBuf *out, const Json *content, const Json *bconte
     if (!p || p->type != JSON_OBJECT)
       return osmos_fail(err, "each content part must be an object");
     const Json *ty = json_get(bp, "type");
-    if (is_jstr(ty, "image") || is_jstr(ty, "input_image") || is_jstr(ty, "image_url"))
+    if (chat_part_is_image(bp))
       json_puts(out, MUSECHAT_IMAGE);
     else if (is_jstr(ty, "video") || is_jstr(ty, "input_video") || is_jstr(ty, "video_url"))
       return osmos_fail(err, "a video: osmos reads text only (no vision placeholder rendered)");
-    else if (is_jstr(ty, "text") || is_jstr(ty, "input_text") || is_jstr(ty, "output_text"))
+    else if (chat_part_is_text(bp) || is_jstr(ty, "output_text"))
     {
       const Json *tx = json_get(p, "text");
       if (tx && tx->type == JSON_STRING)
@@ -171,6 +172,8 @@ static bool resolve_tool_name(const Json *msg, const Json *bmsg, const Json *mes
   if (bnm && bnm->type == JSON_STRING && bnm->len)
     return *btn_out = bnm, *tn_out = (nm && nm->type == JSON_STRING && nm->len) ? nm : bnm, true;
   const Json *btcid = json_get(bmsg, "tool_call_id"), *tcid = json_get(msg, "tool_call_id");
+  if (!btcid || btcid->type != JSON_STRING || !btcid->len)
+    btcid = json_get(bmsg, "call_id"), tcid = json_get(msg, "call_id");
   if (!btcid || btcid->type != JSON_STRING || !btcid->len)
     return osmos_fail(err, "tool message has no name and no matching tool_call_id");
   if (!build_call_index(messages, branch, idx, err))

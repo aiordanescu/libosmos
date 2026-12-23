@@ -10,6 +10,9 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/kvfmt.h"
 #include "osmos/gpu/mgpu.h"
+#include "osmos/gpu/upload.h"
+#include "osmos/gpu/w4a4.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
 
@@ -17,15 +20,34 @@
 #define DS4_MGPU_STAGE_SCR (2560ull << 20) /* per-stage activation & routing scratch estimate */
 #define DS4_MGPU_BOUNCE_MAX 256u           /* max rows transferred per host bounce chunk */
 
-static uint64_t layer_total_bytes(const Weights *w, int l, uint32_t kv_pages)
+static uint64_t ds4_plan_tensor_bytes(const GgufTensor *t, OsmosDenseQuant dq_mode, bool int4, bool dq_elig)
+{
+  if (!t)
+    return 0;
+  if (int4 && t->n_dims == 2 && t->dims[0] <= UINT32_MAX && t->dims[1] <= UINT32_MAX &&
+      w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+  if (dq_elig && dq_mode != OSMOS_DQ_NONE && t->n_dims == 2)
+    return gpu_tensor_bytes_dq(t, osmos_dq_target_type(dq_mode, t->type, t->dims[1], t->dims[0]));
+  return t->bytes;
+}
+
+static uint64_t layer_total_bytes(const Weights *w, int l, uint32_t kv_pages, OsmosDenseQuant dq_mode, bool int4)
 {
   const Geometry *g = &w->geo;
   const LayerWeights *L = &w->layer[l];
   const GgufTensor *const *t = (const GgufTensor *const *)L;
+  const int sh_from = (g->n_layers * 2) / 3;
   uint64_t b = 0;
   for (size_t i = 0; i < TENSORS_A_LAYER; i++)
     if (t[i] && t[i] != L->eg_embd && t[i] != L->eg_q && t[i] != L->eg_k && t[i] != L->eg_gate)
-      b += t[i]->bytes;
+    {
+      const bool w4_elig = t[i] == L->q_a || t[i] == L->q_b || t[i] == L->sh_gate || t[i] == L->sh_up ||
+                           t[i] == L->sh_down;
+      const bool dq_elig = t[i] == L->q_a || t[i] == L->q_b || t[i] == L->out_b ||
+                           (l >= sh_from && (t[i] == L->sh_gate || t[i] == L->sh_up || t[i] == L->sh_down));
+      b += ds4_plan_tensor_bytes(t[i], dq_mode, int4 && w4_elig, dq_elig);
+    }
   if (g->kv_source[l] && g->compress[l])
   {
     const uint64_t rows = (uint64_t)kv_pages * (KV_PAGE_TOKENS / (uint32_t)g->compress[l]);
@@ -87,9 +109,10 @@ bool ds4_mgpu_plan(const Weights *w, int n_layers, const ForwardOptions *o, uint
   uint64_t prefix[WEIGHTS_MAX_LAYERS + 1];
   prefix[0] = 0;
   for (int l = 0; l < n_layers; l++)
-    prefix[l + 1] = prefix[l] + layer_total_bytes(w, l, kv_pages);
+    prefix[l + 1] = prefix[l] + layer_total_bytes(w, l, kv_pages, o->dense_quant, o->int4);
 
-  const uint64_t top_b = (w->embed ? w->embed->bytes : 0) + (w->output ? w->output->bytes : 0) +
+  const uint64_t top_b = (w->embed ? w->embed->bytes : 0) +
+                         ds4_plan_tensor_bytes(w->output, o->dense_quant, false, w->output != w->embed) +
                          (w->output_norm ? w->output_norm->bytes : 0);
   const uint64_t draft_est = o->drafter ? DRAFTER_VRAM_EST : 0;
   const uint64_t stage_scr = DS4_MGPU_STAGE_SCR + FIT_HEADROOM;
@@ -208,6 +231,7 @@ bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tok
     s->no_guess = f->no_guess, s->ahead_limit = f->ahead_limit, s->logit_rows = 0u;
     s->ram_kept = f->ram_kept;
     s->no_int8 = f->no_int8, s->int4 = f->int4, s->int4_dense = f->int4_dense;
+    s->dq_mode = f->dq_mode, s->dq_calib = o->calib, s->has_calib = f->has_calib, s->calib_id = f->calib_id;
     s->draft_depth = f->draft_depth;
     s->lane = f->lane, s->lane_threads = f->lane_threads, s->use_q8 = f->use_q8;
     s->pf.on = f->pf.on;

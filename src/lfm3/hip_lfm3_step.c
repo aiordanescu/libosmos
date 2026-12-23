@@ -83,6 +83,7 @@ static bool step(Lfm3Forward *f, Lfm3Seq *const *seqs, const uint32_t *lens, uin
     lfm3_op_w4a4(f, 0, &l0_all_w4, &l0_any_w4);
   bool xn16 = !l0_any_w4 && read && n <= f->x16_rows && g->n_layers > 0 && lfm3_op_takes(f, 0, D);
   ok = ok && ops_embed(f->w->embd->type, lfm3_dev(f, f->w->embd), D, f->tok, n, 1, f->h, f->st) &&
+       osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_EMBED, -1, f->h, n, D, f->st) &&
        (l0_any_w4 ? w4a4_rms_quant(f->h, D, lfm3_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, D,
                                    l0_all_w4 ? NULL : f->xn, D, &f->w4_d, f->st)
         : xn16    ? ops_rms_x16(f->h, D, D, lfm3_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, NULL, D, f->x16,

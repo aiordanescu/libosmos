@@ -3,6 +3,7 @@
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/mv.h"
+#include "osmos/run/gpu.h"
 
 bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const float *ix_qnb, const float *ix_knw,
                 const float *ix_knb, uint8_t *kv_base, uint8_t *ix_base, uint64_t kv_page_stride, M5KvFmt kv_fmt,
@@ -37,9 +38,10 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
     if (!read && j_dsa)
     {
       const MvOut outs[3] = {{f->dsa_q, HQ * HD, HQ * HD}, {f->dsa_k, HD, HD}, {f->dsa_v, HD, HD}};
-      ok = mv_joint(dt->q->type, j_dsa, D, x_in, D, n, outs, 3u, f->st);
+      ok = mv_joint(m5_type(f, dt->q), j_dsa, D, x_in, D, n, outs, 3u, f->st);
     }
-    else if (m5_is_w4a4(f, dt->q) && !m5_is_w4a4(f, dt->k) && !m5_is_w4a4(f, dt->v))
+    else if (!m5_is_w4a4(f, dt->k) && !m5_is_w4a4(f, dt->v) &&
+             (m5_is_w4a4(f, dt->q) || (m5_type(f, dt->q) != m5_type(f, dt->k) && m5_type(f, dt->k) == m5_type(f, dt->v))))
       ok = m5_mat_on(f, dt->q, HQ * HD, f->dsa_q, x_in, D, n, read, &ready) &&
            m5_mat_pair(f, dt->k, HD, f->dsa_k, dt->v, HD, f->dsa_v, x_in, D, n, read, &ready);
     else
@@ -166,7 +168,7 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
                            {f->gdp_z, HV, HV},
                            {f->gdp_decay, H, H},
                            {f->gdp_beta, H * P, H * P}};
-    ok = mv_joint(L->gdp_qkv->type, f->j_gdp[gi], D, f->xn, D, n, outs, 4u, f->st);
+    ok = mv_joint(m5_type(f, L->gdp_qkv), f->j_gdp[gi], D, f->xn, D, n, outs, 4u, f->st);
   }
   else
   {
@@ -174,18 +176,18 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
     if (!read && f->j_gdp_qo[gi])
     {
       const MvOut qo_outs[2] = {{f->gdp_qkv_in, f->d_conv, f->d_conv}, {f->gdp_z, HV, HV}};
-      ok = mv_joint(L->gdp_qkv->type, f->j_gdp_qo[gi], D, f->xn, D, n, qo_outs, 2u, f->st);
+      ok = mv_joint(m5_type(f, L->gdp_qkv), f->j_gdp_qo[gi], D, f->xn, D, n, qo_outs, 2u, f->st);
     }
     else
       ok = m5_mat_pair(f, L->gdp_qkv, f->d_conv, f->gdp_qkv_in, L->gdp_o_gate, HV, f->gdp_z, f->xn, D, n, read, &ready);
     if (ok && db_packed)
       ok = (ready || mm_x16_whole(f->xn, D, n, D, f->x16, f->overflow, f->st)) &&
-           mm_tokens_x16(L->gdp_decay->type, f->j_gdp_db[gi], H + H * P, f->gdp_og, H + H * P, NULL, 0, NULL, 0, D,
-                         f->x16, n, f->st);
+           mm_tokens_x16(m5_type(f, L->gdp_decay), f->j_gdp_db[gi], H + H * P, f->gdp_og, H + H * P, NULL, 0, NULL, 0,
+                         D, f->x16, n, f->st);
     else if (ok && !read && f->j_gdp_db[gi])
     {
       const MvOut db_outs[2] = {{f->gdp_decay, H, H}, {f->gdp_beta, H * P, H * P}};
-      ok = mv_joint(L->gdp_decay->type, f->j_gdp_db[gi], D, f->xn, D, n, db_outs, 2u, f->st);
+      ok = mv_joint(m5_type(f, L->gdp_decay), f->j_gdp_db[gi], D, f->xn, D, n, db_outs, 2u, f->st);
     }
     else if (ok)
       ok = m5_mat_on(f, L->gdp_decay, H, f->gdp_decay, f->xn, D, n, read, &ready) &&
@@ -305,11 +307,12 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
     return false;
 
   /* 1. Run mixer (GDP or DSA) on pre-prepared f->xn */
-  const float *mix_out = is_gdp ? f->gdp_out : f->dsa_out;
+  float *mix_out = is_gdp ? f->gdp_out : f->dsa_out;
   bool ok = is_gdp ? gdp_run(f, l, n_seqs, n, max_len, *on_x, read)
                    : m5_dsa_run(f, &L->dsa, F->ix_q_norm_w, F->ix_q_norm_b, F->ix_k_norm_w, F->ix_k_norm_b,
                                 f->kv_pool_dev[g->dsa_idx[l]], f->ix_pool_dev[g->dsa_idx[l]], f->kv_page_stride,
                                 f->kv_fmt, n_seqs, n, min_pos, max_pos, max_len, f->xn, *on_x, read, f->dsa_out, l);
+  ok = ok && osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, mix_out, n, D, f->st);
   if (!ok)
     return false;
 
@@ -351,7 +354,8 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
                                   dn_side ? &s_act : NULL, f->st) &&
            m5_mat_on(f, L->ffn_down, D, f->ff_o, f->ff_a, FF, n, read, &act_ready);
     }
-    ok = ok && write_next(f, l, n, read, f->ff_o, NULL, F->ffn_res_write, F->ffn_res_ret, on_x);
+    ok = ok && (!(f->ad.sites & OSMOS_ADAPTER_FFN_SHEXP) ? osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->ff_o, n, D, f->st) : true) &&
+         write_next(f, l, n, read, f->ff_o, NULL, F->ffn_res_write, F->ffn_res_ret, on_x);
   }
   else
   {
@@ -363,7 +367,12 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
                                  in_side ? NULL : f->xn, in_side ? &s_in : NULL, NULL, NULL, f->st) &&
          m5_moe_run(f, &L->moe, F->router_bias, F->lat_norm, (uint32_t)g->moe_idx[l] - f->moe_slot_base, n, read,
                     f->xn, in_side, f->x_sc, m5_sc_side_ok(f, l, n, read), f->out_moe, f->sh_o, l, &pf) &&
+         (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
+          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->out_moe, n, D, f->st)) &&
+         osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->sh_o, n, D, f->st) &&
          write_next(f, l, n, read, f->out_moe, f->sh_o, F->ffn_res_write, F->ffn_res_ret, on_x);
   }
+  if (ok && f->tap && (ok = gpu_stream_drain(f->st)))
+    f->tap(f->tap_arg, l, f->R, n, S, D);
   return ok && m5_seen(f, "block_R", l, f->R, (uint64_t)n * S * D, false);
 }

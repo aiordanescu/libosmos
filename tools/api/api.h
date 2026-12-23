@@ -182,14 +182,15 @@ typedef struct Http
   char host[256];        /* Host header value ("" if absent) */
   char auth[512];        /* Authorization header value ("" if absent) */
   char req_headers[512]; /* validated Access-Control-Request-Headers for CORS preflight */
-  char cors[512];        /* allowed origin's CORS response header lines */
+  char req_id[136];      /* validated client X-Request-Id or server-generated request id */
+  char cors[640];        /* allowed origin's CORS response header lines */
 } Http;
 
 typedef struct HttpHead
 {
   char *buf;
   size_t len, body_off, content_len;
-  bool chunked, cont, any_bytes, http10;
+  bool has_length, chunked, cont, any_bytes, http10;
   double deadline;
 } HttpHead;
 
@@ -207,7 +208,7 @@ bool http_stream_event(int fd, const char *data, size_t n);
 bool http_stream_comment(int fd);
 bool http_stream_comment_text(int fd, const char *text);
 void api_error_json(JsonBuf *b, int status, const char *message, const char *param, const char *code,
-                    const JsonBuf *completion, const char *eos);
+                    const JsonBuf *completion, const char *eos, const char *eos2);
 bool http_error(const Http *h, int status, const char *message);
 bool http_error_code(const Http *h, int status, const char *message, const char *param, const char *code);
 bool http_error_head(const Http *h, int status, const char *message, const char *param, const char *code,
@@ -239,6 +240,11 @@ typedef struct Api
   bool has_quant;
   QuantReport quant;
   int32_t eos;
+  int32_t eos2;
+  bool has_default_effort;   /* true when osmos.json sets a default thinking reasoning_effort */
+  char reasoning_effort[16]; /* canonical level string (Qwen/Hy4/M5/Muse), or "" */
+  int default_effort;        /* DeepSeek effort budget (1..100), or 0 */
+  Json *default_effort_value; /* Inkling-2 effort value (owned), or NULL */
   unsigned parallel;
   size_t body_max;
   size_t tree_max;
@@ -255,6 +261,7 @@ typedef struct Api
   ApiVision vision;
   char api_key[API_KEY_MAX]; /* empty = auth disabled */
   char boot_tag[16];         /* base-36 startup timestamp tag for unique call/completion IDs */
+  _Atomic uint64_t next_req_id; /* monotonic request counter for X-Request-Id */
   long long started;
   /* network & active connection tracking (server.c) */
   bool loopback;

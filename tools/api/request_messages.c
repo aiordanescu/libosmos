@@ -73,7 +73,7 @@ static Json *clone_calls(const Json *list, size_t *rem, bool *budget_hit, char *
   return arr;
 }
 
-/* strip null media keys (image/image_url/video/video_url: null) serialized by typed OpenAI SDKs on non-media parts */
+/* strip null media keys (image/video/audio: null) serialized by typed OpenAI SDKs on non-media parts */
 static bool drop_null_media_key(const Json *o, size_t i)
 {
   const Json *v = o->item[i];
@@ -82,13 +82,14 @@ static bool drop_null_media_key(const Json *o, size_t i)
   const char *k = o->key[i];
   const size_t kl = o->klen[i];
   if (!json_eq(k, kl, "image") && !json_eq(k, kl, "image_url") && !json_eq(k, kl, "video") &&
-      !json_eq(k, kl, "video_url"))
+      !json_eq(k, kl, "video_url") && !json_eq(k, kl, "audio") && !json_eq(k, kl, "audio_url"))
     return false;
   const Json *t = json_get(o, "type");
   return !(t && t->type == JSON_STRING &&
            (json_eq(t->s, t->len, "image") || json_eq(t->s, t->len, "image_url") ||
             json_eq(t->s, t->len, "input_image") || json_eq(t->s, t->len, "video") ||
-            json_eq(t->s, t->len, "video_url")));
+            json_eq(t->s, t->len, "video_url") || json_eq(t->s, t->len, "audio") ||
+            json_eq(t->s, t->len, "audio_url") || json_eq(t->s, t->len, "input_audio")));
 }
 
 static Json *clone_content_part(const Json *p, size_t *rem, bool *budget_hit)

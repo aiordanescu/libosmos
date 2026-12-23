@@ -1,5 +1,5 @@
 """a Muse-Glimmer-1.5 refusal-direction LoRA turned into the residual-direction adapter the engine reads (osmos-serve's
---adapter: include/osmos/mg/adapter.h).
+--adapter: include/osmos/model/adapter.h).
 
 such a LoRA takes one direction r of the residual stream out of every matrix that writes into it: the token embedding,
 and each layer's attention output and FFN down. its B is r at the embedding, and r p / |r p| at a layer's site, p that
@@ -21,7 +21,7 @@ from gguf_scan import DEFAULT_ALIGN, GgufScanError, STRING, scan_header  # noqa:
 
 ARCH = "muse-glimmer"
 KIND = "residual-direction"
-STRENGTH_MAX = 2.0  # osmos/mg/adapter.h's MG_ADAPTER_STRENGTH_MAX
+STRENGTH_MAX = 2.0  # osmos/model/adapter.h's OSMOS_ADAPTER_STRENGTH_MAX
 F32, Q4_K = 0, 12
 SITES = (("attn_output", "post_attention_norm"), ("ffn_down", "post_ffw_norm"))
 B_MIN = 0.9999   # a B against r's at its site: 0.999996 at the least over AtomicChat's 104, F32 on both sides

@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "chat_impl.h"
+#include "osmos/text/chat_part.h"
 
 /* encoding.py's messages read for text: process_image_messages' text parts joined (an image refused), and
    merge_tool_messages - a tool message a user turn's tool result, consecutive user turns one */
@@ -34,10 +35,9 @@ static bool placeholder(const Json *c)
   return false;
 }
 
-static bool image(const Json *part) /* an image part: text-only here */
+static bool image(const Json *part) /* an image part: text-only here (chat_part.h) */
 {
-  const Json *t = json_get(part, "type");
-  return is_jstr(t, "image") || is_jstr(t, "image_url");
+  return chat_part_is_image(part);
 }
 
 /* a message's content as text: a string, or text parts joined by blank lines (none for null); bc is branch twin */
@@ -61,8 +61,8 @@ static bool text_of(Msg *m, const Json *c, const Json *bc, char *err)
   {
     if (image(c->item[i]))
       return free(b.p), chat_fail(err, m->role, "an image part (images: not taken yet)");
-    const Json *t = json_get(c->item[i], "type"), *x = json_get(c->item[i], "text");
-    if (is_jstr(t, "text")) /* by its length: a NUL in it kept */
+    const Json *x = json_get(c->item[i], "text");
+    if (chat_part_is_text(c->item[i])) /* by its length: a NUL in it kept */
       json_puts(&b, k++ ? "\n\n" : ""),
           json_put(&b, x && x->type == JSON_STRING ? x->s : "", x && x->type == JSON_STRING ? x->len : 0);
   }
@@ -129,6 +129,8 @@ Msg *chat_read(const Json *src, const Json *branch, size_t *n_out, char *err)
         if (c && c->type == JSON_OBJECT) /* encoding.py writes its Python repr ({'a': 1}): refused, not guessed */
           return chat_fail(err, role, "content an object (a string, text parts or a number)"), read_fail(ms, n);
         const Json *idj = json_get(bs, "tool_call_id");
+        if (!idj || idj->type != JSON_STRING || !idj->len)
+          idj = json_get(bs, "call_id");
         const char *id = idj && idj->type == JSON_STRING ? idj->s : "";
         const size_t idlen = idj && idj->type == JSON_STRING ? idj->len : 0;
         ok = add_block(m, BLK_TOOL, c, id, idlen);
@@ -138,7 +140,7 @@ Msg *chat_read(const Json *src, const Json *branch, size_t *n_out, char *err)
         {
           if (image(c->item[k]))
             return chat_fail(err, role, "an image part (images: not taken yet)"), read_fail(ms, n);
-          const bool is_text = is_jstr(json_get(c->item[k], "type"), "text");
+          const bool is_text = chat_part_is_text(c->item[k]);
           ok = add_block(m, is_text ? BLK_TEXT : BLK_OTHER, is_text ? json_get(c->item[k], "text") : c->item[k], NULL, 0);
         }
       else if (!c || c->type == JSON_STRING)

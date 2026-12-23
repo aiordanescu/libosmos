@@ -53,7 +53,8 @@ static const void *dev_at(const Q4xForward *f, const GgufTensor *t, uint64_t row
     return p;
   if (q4x_is_w4a4(f, t))
     return p + (row0 / W4A4_TILE_ROWS) * ((uint64_t)t->dims[0] / W4A4_GROUP) * W4A4_SUBTILE_BYTES;
-  return p + row0 * (t->bytes / t->dims[1]);
+  const uint64_t tb = gpu_tensor_bytes_dq(t, q4x_dq_type(f, t));
+  return p + row0 * (tb / t->dims[1]);
 }
 
 static W4a4Act w4_act_for(const Q4xForward *f, uint32_t cols, uint32_t n)

@@ -36,7 +36,7 @@ static bool check_binary_effort(const Json *eff, const char *family, char err[OS
 bool request_qwen(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
-  const Json *eff = request_effort(body);
+  const Json *eff = request_effort(body, r);
   if (eff && eff->type != JSON_NULL)
   {
     if (!effort_short_str(eff, sizeof r->level) ||
@@ -53,7 +53,7 @@ bool request_qwen(const Dialect *d, const Json *body, Request *r, char err[OSMOS
 bool request_qwen4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
-  const Json *eff = request_effort(body);
+  const Json *eff = request_effort(body, r);
   if (eff && eff->type != JSON_NULL)
   {
     if (!effort_short_str(eff, sizeof r->level))
@@ -76,7 +76,7 @@ bool request_qwen4(const Dialect *d, const Json *body, Request *r, char err[OSMO
 
 bool request_hy4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
-  const Json *eff = request_effort(body);
+  const Json *eff = request_effort(body, r);
   if (eff && eff->type != JSON_NULL && !effort_short_str(eff, sizeof r->level))
   {
     char list[128] = "no_think, high, max";
@@ -108,7 +108,7 @@ bool request_hy4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_
 bool request_ink2(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
-  const Json *eff = request_effort(body);
+  const Json *eff = request_effort(body, r);
   if (eff && eff->type != JSON_NULL)
   {
     if (eff->type == JSON_STRING)
@@ -150,25 +150,25 @@ bool request_ink2(const Dialect *d, const Json *body, Request *r, char err[OSMOS
 bool request_lfm3(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
-  return check_binary_effort(request_effort(body), "LFM3", err) && finish_family(body, r, err);
+  return check_binary_effort(request_effort(body, r), "LFM3", err) && finish_family(body, r, err);
 }
 
 bool request_mc5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
-  return check_binary_effort(request_effort(body), "MiniCPM5", err) && finish_family(body, r, err);
+  return check_binary_effort(request_effort(body, r), "MiniCPM5", err) && finish_family(body, r, err);
 }
 
 bool request_cascade(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
-  return check_binary_effort(request_effort(body), "Cascade 3", err) && finish_family(body, r, err);
+  return check_binary_effort(request_effort(body, r), "Cascade 3", err) && finish_family(body, r, err);
 }
 
 bool request_m5(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   (void)d;
-  const Json *eff = request_effort(body);
+  const Json *eff = request_effort(body, r);
   if (eff && eff->type != JSON_NULL && !effort_short_str(eff, sizeof r->level))
     return osmos_fail(err, "reasoning_effort: none, minimal, low, medium, high, or max");
   if (r->mode == CHAT_PLAIN)
@@ -192,7 +192,7 @@ bool request_muse(const Dialect *d, const Json *body, Request *r, char err[OSMOS
   (void)d;
   if (r->mode == CHAT_PLAIN)
     return osmos_fail(err, "muse-glimmer always reasons; set reasoning_effort to low, medium, high, or xhigh");
-  const Json *eff = request_effort(body);
+  const Json *eff = request_effort(body, r);
   if (eff && eff->type != JSON_NULL)
   {
     if (!effort_short_str(eff, sizeof r->level) ||

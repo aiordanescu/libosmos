@@ -12,6 +12,7 @@ import numpy as np
 from qtypes import NAMES, SIZES
 
 _LIB = None
+_INITED = set()
 
 
 def load():
@@ -29,6 +30,8 @@ def load():
     ]
     lib.ggml_row_size.restype = ctypes.c_size_t
     lib.ggml_row_size.argtypes = [ctypes.c_int, ctypes.c_int64]
+    if hasattr(lib, "ggml_quantize_init"):
+        lib.ggml_quantize_init.argtypes = [ctypes.c_int]
     _LIB = lib
     return lib
 
@@ -39,6 +42,9 @@ def quantize(ty, rows, cols, read_rows):
     if cols % per != 0:
         raise ValueError(f"{NAMES[ty]} cols={cols} not divisible by {per}")
     lib = load()
+    if ty not in _INITED and hasattr(lib, "ggml_quantize_init"):
+        lib.ggml_quantize_init(ty)
+        _INITED.add(ty)
     row_bytes = int(lib.ggml_row_size(ty, cols))
     if row_bytes != cols // per * size:
         raise RuntimeError(f"unexpected ggml {NAMES[ty]} row_size {row_bytes} for cols={cols}")

@@ -1255,9 +1255,19 @@ AVX512 static void round_rows(const float *x, uint32_t rows, uint32_t cols, uint
       const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(a), _mm512_abs_ps(b)));
       const __m512 inv = _mm512_set1_ps(lane_q8_inv(amax));
       const int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
-      _mm_storeu_si128((__m128i *)qb, _mm512_cvtepi32_epi8(_mm512_cvt_roundps_epi32(_mm512_mul_ps(a, inv), rn)));
-      _mm_storeu_si128((__m128i *)(qb + GROUP),
-                       _mm512_cvtepi32_epi8(_mm512_cvt_roundps_epi32(_mm512_mul_ps(b, inv), rn)));
+      __m512i qa = _mm512_cvt_roundps_epi32(_mm512_mul_ps(a, inv), rn);
+      __m512i qb_v = _mm512_cvt_roundps_epi32(_mm512_mul_ps(b, inv), rn);
+      if (!isfinite(amax))
+      {
+        const __m512 pinf = _mm512_set1_ps(INFINITY), ninf = _mm512_set1_ps(-INFINITY);
+        const __m512i p127 = _mm512_set1_epi32(127), n127 = _mm512_set1_epi32(-127);
+        qa = _mm512_mask_blend_epi32(_mm512_cmp_ps_mask(a, pinf, _CMP_EQ_OQ), qa, p127);
+        qa = _mm512_mask_blend_epi32(_mm512_cmp_ps_mask(a, ninf, _CMP_EQ_OQ), qa, n127);
+        qb_v = _mm512_mask_blend_epi32(_mm512_cmp_ps_mask(b, pinf, _CMP_EQ_OQ), qb_v, p127);
+        qb_v = _mm512_mask_blend_epi32(_mm512_cmp_ps_mask(b, ninf, _CMP_EQ_OQ), qb_v, n127);
+      }
+      _mm_storeu_si128((__m128i *)qb, _mm512_cvtepi32_epi8(qa));
+      _mm_storeu_si128((__m128i *)(qb + GROUP), _mm512_cvtepi32_epi8(qb_v));
       d[(uint64_t)r * nb + s] = lane_q8_scale(amax);
     }
 }

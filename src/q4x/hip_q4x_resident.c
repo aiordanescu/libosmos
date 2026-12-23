@@ -48,11 +48,86 @@ const void *q4x_dev(const Q4xForward *f, const GgufTensor *t)
   return NULL;
 }
 
-/* the type the GPU reads a resident tensor as (QUANT_BF16R if repacked in place at load, else its file's type) */
+uint32_t q4x_dq_type(const Q4xForward *f, const GgufTensor *t)
+{
+  if (!f || !t || !f->w)
+    return 0u;
+  const Gguf *m = f->w->model, *o = f->w->overlay;
+  if (f->dq_m && m && t >= m->tensors && t < m->tensors + m->n_tensors)
+    return f->dq_m[t - m->tensors];
+  if (f->dq_ov && o && t >= o->tensors && t < o->tensors + o->n_tensors)
+    return f->dq_ov[t - o->tensors];
+  return 0u;
+}
+
+static bool q4x_w4_will_take(const Q4xForward *f, const GgufTensor *t)
+{
+  if (!f || !f->int4 || !t || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX ||
+      !w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return false;
+  const Q4xWeights *w = f->w;
+  const Q4xGeometry *g = &w->geo;
+  const uint64_t ch = 2u * (uint64_t)g->ssm_groups * (uint64_t)g->ssm_state + (uint64_t)g->ssm_inner;
+  const uint64_t in = (uint64_t)g->ssm_inner;
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+  {
+    const Q4xLayer *L = &w->layer[l];
+    const bool qg = L->gate != L->qkv || (ch % W4A4_TILE_ROWS == 0 && in % W4A4_TILE_ROWS == 0);
+    if ((qg && (t == L->qkv || t == L->gate)) || t == L->q || t == L->sh_gate || t == L->sh_up || t == L->sh_down)
+      return true;
+  }
+  return false;
+}
+
+uint32_t q4x_dq_target(const Q4xForward *f, const GgufTensor *t)
+{
+  if (!f || f->dq_mode == OSMOS_DQ_NONE || !t || t->n_dims != 2 || q4x_w4_will_take(f, t))
+    return 0u;
+  const Q4xWeights *w = f->w;
+  const Q4xGeometry *g = &w->geo;
+  if (t == w->embed || t == w->ple_table)
+    return 0u;
+  bool eligible = (f->is_primary && t == w->output);
+  bool fused_qg_unaligned = false;
+  const uint64_t ch = 2u * (uint64_t)g->ssm_groups * (uint64_t)g->ssm_state + (uint64_t)g->ssm_inner;
+  const uint64_t in = (uint64_t)g->ssm_inner;
+  for (int l = f->layer_lo; !eligible && l < f->layer_hi; l++)
+  {
+    const Q4xLayer *L = &w->layer[l];
+    if (t == L->qkv || t == L->gate)
+    {
+      eligible = true;
+      if (L->gate == L->qkv && ((ch % MM_TILE) != 0 || (in % MM_TILE) != 0))
+        fused_qg_unaligned = true;
+    }
+    else if (t == L->k || t == L->v)
+      eligible = osmos_dq_takes_sensitive(f->dq_mode);
+    else if (t == L->ssm_out || t == L->q || t == L->out || t == L->sh_gate || t == L->sh_up || t == L->sh_down)
+      eligible = true;
+  }
+  if (!eligible)
+    return 0u;
+  uint32_t target = osmos_dq_target_type(f->dq_mode, t->type, t->dims[1], t->dims[0]);
+  if (fused_qg_unaligned && target == OSMOS_DQ_TYPE_Q5_KR)
+    target = QTYPE_Q5_K; /* keep row-major when fused [qkv; gate] slices off a 16-row tile boundary */
+  return target;
+}
+
+static uint32_t q4x_dq_policy_cb(const GgufTensor *t, void *arg)
+{
+  return q4x_dq_target((const Q4xForward *)arg, t);
+}
+
+/* the type the GPU reads a resident tensor as (dynamic quant, or QUANT_BF16R if repacked in place, else file type) */
 uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t)
 {
-  if (!f || !t || !f->bf16_mm)
+  if (!f || !t)
     return t ? t->type : 0;
+  const uint32_t dqt = q4x_dq_type(f, t);
+  if (dqt)
+    return dqt;
+  if (!f->bf16_mm)
+    return t->type;
   const Gguf *m = f->w->model, *o = f->w->overlay;
   if (f->bf16r_m && t >= m->tensors && t < m->tensors + m->n_tensors)
     return f->bf16r_m[t - m->tensors] ? QUANT_BF16R : t->type;
@@ -66,7 +141,7 @@ uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t)
 
 static bool repack_one_bf16r(Q4xForward *f, const GgufTensor *t)
 {
-  if (!t || t->type != QTYPE_BF16 || t->n_dims != 2 || q4x_is_w4a4(f, t))
+  if (!t || t->type != QTYPE_BF16 || t->n_dims != 2 || q4x_is_w4a4(f, t) || q4x_dq_type(f, t))
     return true;
   const uint64_t cols = t->dims[0], rows = t->dims[1];
   if (!rows || rows % MM_TILE || cols < 2048 || cols > 16384 || (cols & (cols - 1)))
@@ -145,7 +220,7 @@ bool q4x_is_w4a4(const Q4xForward *f, const GgufTensor *t)
 
 static bool repack_one_w4a4(Q4xForward *f, const GgufTensor *t, char *err)
 {
-  if (!t)
+  if (!t || q4x_dq_type(f, t))
     return true;
   if (f->w->overlay && t >= f->w->overlay->tensors && t < f->w->overlay->tensors + f->w->overlay->n_tensors)
     return gpu_repack_w4a4_one(f->ledger, f->w->overlay, f->ov_dev, f->w4_ov, t, &f->w4_dense_delta, NULL, err);
@@ -453,18 +528,45 @@ static bool not_uploaded_overlay(const GgufTensor *t, void *arg)
   return q4x_skip_overlay(u->f, t, u->skip);
 }
 
-/* f: whose experts the membrane reads (NULL: a file of none - the overlay's, the heads'); l: the forward's ledger */
-bool q4x_upload(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const Gguf *shadow, const GgufTensor *skip,
-                void ***dev, char *err)
+/* f: whose experts the membrane reads (NULL: a file of none - the external table's, the drafter's); l: ledger */
+bool q4x_upload(OsmosLedger *l, Q4xForward *f, const Gguf *g, const Gguf *shadow, const GgufTensor *skip, void ***dev,
+                char *err)
 {
   UploadSkip u = {f, shadow, skip};
+  if (f && f->dq_mode != OSMOS_DQ_NONE)
+  {
+    GpuDqStats st = {0};
+    const bool ok = gpu_upload_table_dq(l, g, GPU_READ_PIECE, not_uploaded, &u, q4x_dq_policy_cb, f, f->dq_calib,
+                                        f->s0, dev, &f->dq_m, &st, err);
+    if (ok)
+    {
+      f->dq_stats.n_q5k += st.n_q5k;
+      f->dq_stats.n_q8 += st.n_q8;
+      f->dq_stats.calib_hits += st.calib_hits;
+      f->dq_stats.delta_bytes += st.delta_bytes;
+    }
+    return ok;
+  }
   return gpu_upload_table(l, g, GPU_READ_PIECE, not_uploaded, &u, dev, err);
 }
 
-bool q4x_upload_overlay(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const GgufTensor *skip, void ***dev,
-                        char *err)
+bool q4x_upload_overlay(OsmosLedger *l, Q4xForward *f, const Gguf *g, const GgufTensor *skip, void ***dev, char *err)
 {
   UploadSkip u = {f, NULL, skip};
+  if (f && f->dq_mode != OSMOS_DQ_NONE)
+  {
+    GpuDqStats st = {0};
+    const bool ok = gpu_upload_table_dq(l, g, GPU_READ_PIECE, not_uploaded_overlay, &u, q4x_dq_policy_cb, f,
+                                        f->dq_calib, f->s0, dev, &f->dq_ov, &st, err);
+    if (ok)
+    {
+      f->dq_stats.n_q5k += st.n_q5k;
+      f->dq_stats.n_q8 += st.n_q8;
+      f->dq_stats.calib_hits += st.calib_hits;
+      f->dq_stats.delta_bytes += st.delta_bytes;
+    }
+    return ok;
+  }
   return gpu_upload_table(l, g, GPU_READ_PIECE, not_uploaded_overlay, &u, dev, err);
 }
 

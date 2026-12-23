@@ -15,6 +15,7 @@
 #include "fit_hint.h"
 #include "osmos/model/fnv.h"
 #include "osmos/version.h"
+#include "osmos/vision/vision.h"
 #include "serve.h"
 
 #define FIT_HINT_VERSION 2u
@@ -131,7 +132,7 @@ bool serve_vision_id(const char *mmproj, uint32_t tokens, const char *rows, uint
   h = hash_path_depth(h, path, 1, &ok);
   if (!ok)
     return false;
-  *id_out = mmproj ? fnv(&tokens, sizeof tokens, h) : h;
+  *id_out = mmproj ? fnv_u64(OSMOS_VISION_PIXELS_VERSION, fnv(&tokens, sizeof tokens, h)) : h;
   return true;
 }
 
@@ -235,6 +236,15 @@ bool serve_fit_hint_path(char *out, size_t cap, const char *cache_dir, const cha
   h = hash_path_depth(h, files->lsa, 0, &ok);
   h = mix_canon_str(h, files->adapter);
   h = hash_path_depth(h, files->adapter, 0, &ok);
+  if (files->adapter)
+  {
+    const float as = o->adapter_strength == 0.0f ? 0.0f : o->adapter_strength;
+    uint32_t as_bits = 0;
+    memcpy(&as_bits, &as, sizeof as_bits);
+    const uint64_t ad_nums[] = {as_bits, o->adapter_rank};
+    h = fnv(ad_nums, sizeof ad_nums, h);
+    h = mix_str(h, o->adapter_layers);
+  }
   h = mix_canon_str(h, o->picks);
   h = hash_path_depth(h, o->picks, 0, &ok);
   if (o->drafter && strcmp(o->drafter, "inline") != 0)
@@ -255,8 +265,14 @@ bool serve_fit_hint_path(char *out, size_t cap, const char *cache_dir, const cha
                            o->kv_tokens,              o->kv_bytes,    share_bits,          (uint64_t)o->no_guess,
                            (uint64_t)o->stream_ngram, (uint64_t)o->kv_q8, (uint64_t)o->profile, (uint64_t)o->no_int8,
                            (uint64_t)o->int4,         o->keep,            (uint64_t)o->vision,
-                           (uint64_t)o->int4_dense,   (uint64_t)o->kv_q4, (uint64_t)(o->cpu_threads > 0 ? o->cpu_threads : 0)};
+                           (uint64_t)o->int4_dense,   (uint64_t)o->kv_q4, (uint64_t)(o->cpu_threads > 0 ? o->cpu_threads : 0),
+                           (uint64_t)o->dense_quant};
   h = fnv(nums, sizeof nums, h);
+  if (o->calib && o->calib[0])
+  {
+    h = mix_canon_str(h, o->calib);
+    h = hash_path_depth(h, o->calib, 0, &ok);
+  }
   if (o->devices)
     h = mix_str(h, o->devices);
   if (o->recur)

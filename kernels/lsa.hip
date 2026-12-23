@@ -73,6 +73,7 @@ __device__ inline uint32_t next_pow2_min32(uint32_t x) {
 // a double's bits in an order whose ascending is the value's (NaN sinks to 0)
 __device__ inline uint64_t ordered(double v) {
   if (isnan(v)) return 0ull;
+  if (v == 0.0) v = 0.0;
   const uint64_t u = (uint64_t) __double_as_longlong(v);
   return u >> 63 ? ~u : u | (1ull << 63);
 }
@@ -823,6 +824,7 @@ __global__ __launch_bounds__(256) void batch_scores_kernel(const float* __restri
 // a float's bits in an order whose ascending is the value's (NaN sinks to 0)
 __device__ inline uint32_t ordered32(float v) {
   if (isnan(v)) return 0u;
+  if (v == 0.0f) v = 0.0f;
   const uint32_t u = __float_as_uint(v);
   return u & 0x80000000u ? ~u : u | 0x80000000u;
 }

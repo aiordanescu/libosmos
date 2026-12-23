@@ -4,6 +4,7 @@
 
 #include "chat_impl.h"
 #include "osmos/err.h"
+#include "osmos/text/chat_part.h"
 
 /* encoding.py's encode_messages for text: the messages read (chat_read.c), tool results put in their calls' order
    (sort_tool_results_by_call_order), earlier reasoning dropped (_drop_thinking_messages), each rendered
@@ -128,7 +129,7 @@ static void put_blocks(JsonBuf *b, const Msg *m)
         {
           const Json *tj = json_get(x->v->item[i], "type"), *s = json_get(x->v->item[i], "text");
           json_puts(b, i ? "\n\n" : "");
-          if (is_jstr(tj, "text"))
+          if (chat_part_is_text(x->v->item[i]))
             json_put(b, s && s->type == JSON_STRING ? s->s : "", s && s->type == JSON_STRING ? s->len : 0);
           else
             json_puts(b, "[Unsupported "),

@@ -16,11 +16,12 @@
    position's blocks and its raw keys' ring - then a checksum */
 
 #define STATE_MAGIC 0x53583451u /* "Q4XS" */
-#define STATE_VERSION 5u /* 2: the attention cache in Q8_0; 3: QSA's pooled keys and ring; 4: the MTP head's
+#define STATE_VERSION 6u /* 2: the attention cache in Q8_0; 3: QSA's pooled keys and ring; 4: the MTP head's
                             cache, indexer and pending h (a forward with a head: its identity says so); 5: the last
-                            cells' rotary positions (images: osmos/model/mrope.h) */
+                            cells' rotary positions (images: osmos/model/mrope.h); 6: widened Q4X_IX_RING for MTP
+                            draft+rollback safety */
 #define MARK_MAGIC 0x4b4d3451u /* "Q4MK" */
-#define MARK_VERSION 6u        /* 6: trailing 8-byte StatePartsHash checksum verified before GPU write */
+#define MARK_VERSION 7u        /* 6: trailing 8-byte StatePartsHash checksum; 7: widened Q4X_IX_RING */
 
 typedef struct Header
 {
@@ -145,12 +146,29 @@ uint64_t q4x_compute_identity(const Q4xForward *f)
   }
   if (f->int4)
     h = fnv_u64(0x5734413400000001ull | (f->w4a4_experts ? 2ull : 0ull), h);
+  if (f->dq_mode != OSMOS_DQ_NONE)
+  {
+    uint32_t nq5 = 0, nq8 = 0, hits = 0;
+    for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
+      if (f->stages[d])
+        nq5 += f->stages[d]->dq_stats.n_q5k, nq8 += f->stages[d]->dq_stats.n_q8,
+            hits += f->stages[d]->dq_stats.calib_hits;
+    if (nq5 || nq8)
+    {
+      h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)nq5 << 16) | nq8, h);
+      if (f->has_calib && hits > 0)
+        h = fnv_u64(f->calib_id, h);
+    }
+  }
   const Gguf *files[3] = {f->w->model, f->w->table, f->w->overlay}; /* external table / overlay: another model's states */
   for (int k = 0; k < 3; k++)
     if (files[k])
       for (int i = 0; i < files[k]->n_files; i++) /* each file: fnv.h's fnv_file */
         h = fnv_file(files[k]->paths[i], h);
-  return recur_identity(f->recur, h); /* a looped forward's: its adapter's files and knobs (nothing without one) */
+  h = recur_identity(f->recur, h); /* a looped forward's: its adapter's files and knobs (nothing without one) */
+  if (f->ad.dev_rows)
+    h = fnv_u64(f->ad.identity, h);
+  return h;
 }
 
 uint64_t q4x_identity(const Q4xForward *f) { return f ? f->identity : 0; }

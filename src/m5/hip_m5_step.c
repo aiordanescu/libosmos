@@ -6,6 +6,7 @@
 #include "m5_impl.h"
 #include "osmos/err.h"
 #include "osmos/mem/host_slots.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/kept.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mm.h"
@@ -23,7 +24,8 @@ static bool embed_with_spans(M5Forward *f, uint32_t n, const M5Span *spans, uint
 {
   const M5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, S = (uint32_t)g->n_streams;
-  if (!ops_embed(f->w->embed->type, m5_dev(f, f->w->embed), D, f->tok, n, 1u, f->xn, f->st))
+  if (!ops_embed(f->w->embed->type, m5_dev(f, f->w->embed), D, f->tok, n, 1u, f->xn, f->st) ||
+      !osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_EMBED, -1, f->xn, n, D, f->st))
     return osmos_fail(err, "m5: embedding lookup failed");
 
   f->last_n_spans = 0;
@@ -95,6 +97,8 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
     f->kv_full = false, f->rows = 0, f->kept_rows = 0, f->last_n_spans = 0;
   if (!f || !seqs || !lens || !tokens || !n_seqs || n_seqs > M5_MAX_RUNS)
     return osmos_fail(err, "m5: invalid step arguments or past M5_MAX_RUNS");
+  if (n_spans && !f->vision)
+    return osmos_fail(err, "m5: vision spans without vision enabled");
   if (n_spans && !spans)
     return osmos_fail(err, "m5: n_spans > 0 with NULL spans");
   if (!overflow_settle(&f->ovf, err))
@@ -173,7 +177,7 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   const bool pipe_vram = host_slots_bytes(f->ex.slots) * 20u <= f->stage_moe_bytes &&
                          f->stages[1] && host_slots_bytes(f->stages[1]->ex.slots) * 20u <= f->stages[1]->stage_moe_bytes;
   const bool use_pipe = read && f->n_stages == 2u && f->pipe && f->whole && f->stages[1] && f->stages[1]->whole &&
-                        pipe_vram && !n_spans && !f->probe && n >= M5_PIPE_MIN_TOK;
+                        pipe_vram && !n_spans && !f->probe && !f->tap && n >= M5_PIPE_MIN_TOK;
   memcpy(f->last_tok, tokens, (size_t)n * 4);
   bool on_x = false;
   bool ok = true;
@@ -222,7 +226,8 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   const uint32_t graph_pos =
       ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
   const uint32_t graph_max_len = n - n_seqs + 1u;
-  const bool use_graph = ok && !graphed && !f->graphs_off && f->whole && !read && !n_spans && !f->probe && !f->cpu && dense_kept;
+  const bool use_graph = ok && !graphed && !f->graphs_off && !g_osmos_calib_tap && f->whole && !read && !n_spans &&
+                         !f->probe && !f->tap && !f->cpu && dense_kept;
   const bool graph_head = use_graph && f->n_stages == 1u;
   if (use_graph)
   {

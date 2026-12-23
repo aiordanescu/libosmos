@@ -11,13 +11,13 @@
 #include "osmos/cpu/lane.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
+#include "osmos/model/adapter.h"
 #include "osmos/recur/spec.h"
 #include "osmos/run/fit.h"
 
 #define SERVE_MAX_CTX_DEFAULT 1048576u
 #define SERVE_MAX_TOK_DEFAULT 2048u
 #define SERVE_CTX_LIMIT 16777216u
-#define SERVE_VISION_TOK_DEFAULT 1024u
 #define SERVE_VISION_TOK_MIN 64u
 #define SERVE_VISION_TOK_MAX 16384u
 #define SERVE_GIB_MAX 1e6
@@ -152,7 +152,10 @@ void serve_cli_print_help(FILE *out)
         "  --picks <file>             Expert pick rankings (osmos-picks.bin)\n"
         "  --dspark, --drafter <path> Drafter path or 'inline' (MTP/DFly2/DFlash2)\n"
         "  --overlay <gguf>           Tensor overlay GGUF (e.g. abliteration patch)\n"
-        "  --adapter <gguf>           Residual-direction adapter, applied as the model runs (Muse)\n"
+        "  --adapter <gguf>           Residual-direction adapter, applied at runtime\n"
+        "  --adapter-strength F       Override adapter projection strength in (0, 2]\n"
+        "  --adapter-rank K           Override adapter rank (1..file_rank, up to 8)\n"
+        "  --adapter-layers lo:hi     Override adapter active layer range [lo, hi)\n"
         "  --lsa <maps>               Latent sparse attention maps (LFM3)\n"
         "  --keep N                   Keep top N experts/layer (requires --picks)\n"
         "  --stream-ngram             Stream Qwen n-gram table from SSD\n"
@@ -161,6 +164,9 @@ void serve_cli_print_help(FILE *out)
         "  --int4                     Opt-in whole-engine W4A4 execution (RHT32 + iu4 WMMA); a MoE's routed\n"
         "                             experts too, refused when they do not fit\n"
         "  --int4-dense               --int4 with the routed experts kept in source precision\n"
+        "  --q8-dense                 On-the-fly GPU Q8_0 quantization of eligible dense projections (all families)\n"
+        "  --q5k-dense                On-the-fly GPU Q5_KR quantization of eligible dense projections (all families)\n"
+        "  --calib <imatrix.gguf>     Optional activation calibration GGUF imatrix (requires --q8-dense/--q5k-dense)\n"
         "  --rope-stages <f:s,...>    YaRN RoPE stages (from:factor,...)\n\n"
         "Context, batching & memory:\n"
         "  --max-context N[k|m]       Max sequence context (default 1048576, 1..16777216)\n"
@@ -184,8 +190,8 @@ void serve_cli_print_help(FILE *out)
         "  --no-draft-depth           Disable adaptive draft depth gating\n"
         "  --drafter-feature <feat>   DFlash2 tap feature when absent in GGUF (mean|hc_mixed)\n"
         "  --vision <mmproj>          Native GPU vision projector GGUF\n"
-        "  --vision-tokens N          Max merged vision patches per image (default 1024, 64..16384; Pixtral\n"
-        "                             adds one break row per patch row)\n"
+        "  --vision-tokens N          Max merged vision patches per image (default 4096 Qwen & Muse / 3025 Pixtral,\n"
+        "                             64..16384; Pixtral adds one break row per patch row)\n"
         "  --vision-rows <dir>        Pre-encoded .rows directory (mutually exclusive with --vision)\n\n"
         "Recurrence & NPU:\n"
         "  --recur <path>             Looped adapter path (R5-A dir or .safetensors)\n"
@@ -213,13 +219,14 @@ void serve_cli_print_help(FILE *out)
 
 bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   memset(a, 0, sizeof *a);
   const char *max_ctx_s = NULL, *max_tok_s = NULL, *budget_s = NULL, *fill_s = NULL, *par_s = NULL;
   const char *kv_tok_s = NULL, *kv_gb_s = NULL, *eos_s = NULL, *share_s = NULL;
   const char *draft_max_s = NULL, *draft_cum_s = NULL, *keep_s = NULL, *vision_tok_s = NULL;
   const char *recur_passes_s = NULL, *recur_cd_s = NULL, *cd_ref = NULL;
   const char *slot_cap_s = NULL, *slot_gb_s = NULL, *slot_ram_s = NULL, *slot_min_s = NULL, *slot_days_s = NULL;
-  const char *cpu_threads_s = NULL;
+  const char *cpu_threads_s = NULL, *ad_str_s = NULL, *ad_rank_s = NULL;
   bool dummy_serve = false;
 
   const FlagOpt flags[] = {
@@ -233,6 +240,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--no-int8", &a->no_int8},
       {"--int4", &a->int4},
       {"--int4-dense", &a->int4_dense},
+      {"--q8-dense", &a->q8_dense},
+      {"--q5k-dense", &a->q5k_dense},
       {"--no-draft-depth", &a->no_draft_depth},
       {"--profile", &a->profile},
       {"--stats", &a->stats},
@@ -246,7 +255,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--model", &a->model},           {"--engram", &a->engram},
       {"--picks", &a->picks},           {"--dspark", &a->dspark},
       {"--drafter", &a->dspark},        {"--overlay", &a->overlay},
-      {"--adapter", &a->adapter},
+      {"--adapter", &a->adapter},       {"--adapter-strength", &ad_str_s},
+      {"--adapter-rank", &ad_rank_s},   {"--adapter-layers", &a->adapter_layers},
       {"--lsa", &a->lsa},               {"--max-context", &max_ctx_s},
       {"--max-tokens", &max_tok_s},     {"--budget", &budget_s},
       {"--fill", &fill_s},              {"--parallel", &par_s},
@@ -263,7 +273,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--vision-rows", &a->vision_rows}, {"--vision", &a->mmproj},
       {"--vision-tokens", &vision_tok_s}, {"--fit-cache", &a->fit_cache},
       {"--drafter-feature", &a->drafter_feature}, {"--devices", &a->devices},
-      {"--cpu-threads", &cpu_threads_s},
+      {"--cpu-threads", &cpu_threads_s}, {"--calib", &a->calib},
   };
 
   for (int i = 1; i < argc; i++)
@@ -308,6 +318,10 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--int4 and --int4-dense cannot be combined (--int4-dense is --int4 with source experts)");
   if ((a->int4 || a->int4_dense) && a->no_int8)
     return osmos_fail(err, "--int4 and --no-int8 cannot be combined");
+  if (a->q8_dense && a->q5k_dense)
+    return osmos_fail(err, "--q8-dense and --q5k-dense cannot be combined");
+  if (a->calib && !a->q8_dense && !a->q5k_dense)
+    return osmos_fail(err, "--calib requires --q8-dense or --q5k-dense");
   if (!serve_parse_u32(slot_cap_s, SERVE_SLOT_CAP_DEFAULT, 1, SERVE_SLOT_CAP_MAX, &a->sf.cap))
     return osmos_fail(err, "--slot-cap '%s': whole integer in 1..%u", slot_cap_s, SERVE_SLOT_CAP_MAX);
   if (!serve_parse_num(slot_gb_s, SERVE_SLOT_GB_DEFAULT, SERVE_SLOT_GB_MIN, SERVE_GIB_MAX, &a->sf.gb))
@@ -334,6 +348,21 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--keep '%s': whole count of experts/layer >= 1", keep_s);
   if (a->keep && !a->picks)
     return osmos_fail(err, "--keep requires --picks (expert pick rankings file)");
+  if ((ad_str_s || ad_rank_s || a->adapter_layers) && !a->adapter)
+    return osmos_fail(err, "--adapter-strength, --adapter-rank and --adapter-layers require --adapter");
+  double ad_str = 0.0;
+  if (ad_str_s && (!serve_parse_num(ad_str_s, 0.0, 0.0, OSMOS_ADAPTER_STRENGTH_MAX, &ad_str) || !(ad_str >= (double)FLT_MIN)))
+    return osmos_fail(err, "--adapter-strength '%s': number strictly in (0, %g]", ad_str_s,
+                      (double)OSMOS_ADAPTER_STRENGTH_MAX);
+  a->adapter_strength = (float)ad_str;
+  if (ad_rank_s && !serve_parse_u32(ad_rank_s, 0, 1, OSMOS_ADAPTER_MAX_RANK, &a->adapter_rank))
+    return osmos_fail(err, "--adapter-rank '%s': integer in 1..%u", ad_rank_s, (unsigned)OSMOS_ADAPTER_MAX_RANK);
+  if (a->adapter_layers)
+  {
+    int alo = 0, ahi = 0;
+    if (!osmos_adapter_parse_layers(a->adapter_layers, INT_MAX, &alo, &ahi, err))
+      return false;
+  }
   if (!serve_parse_u32(recur_passes_s, 0, 1, RECUR_PASSES_MAX, &a->recur_passes))
     return osmos_fail(err, "--recur-passes '%s': whole integer in 1..%u", recur_passes_s, (unsigned)RECUR_PASSES_MAX);
   double rcd = 0.0;
@@ -349,8 +378,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
   a->recur_cd_first = cd_ref && !strcmp(cd_ref, "first");
   if (a->mmproj && a->vision_rows)
     return osmos_fail(err, "--vision and --vision-rows are mutually exclusive");
-  if (!serve_parse_u32(vision_tok_s, SERVE_VISION_TOK_DEFAULT, SERVE_VISION_TOK_MIN, SERVE_VISION_TOK_MAX,
-                       &a->vision_tokens))
+  a->vision_tokens = 0;
+  if (vision_tok_s && !serve_parse_u32(vision_tok_s, 0, SERVE_VISION_TOK_MIN, SERVE_VISION_TOK_MAX, &a->vision_tokens))
     return osmos_fail(err, "--vision-tokens '%s': integer in %u..%u", vision_tok_s, SERVE_VISION_TOK_MIN,
                       SERVE_VISION_TOK_MAX);
   if (vision_tok_s && !a->mmproj)

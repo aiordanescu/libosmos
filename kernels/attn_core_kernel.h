@@ -608,7 +608,7 @@ __global__ __launch_bounds__(W * 32) void fa_interior_kernel(AttnArgs a, const f
         mn[j] = fmaxf(m[j], fa_row_max(s[j]));
       }
 #pragma unroll
-      for (int j = 0; j < 8; j++) pv[j] = expf(s[j] - mn[j]);
+      for (int j = 0; j < 8; j++) pv[j] = s[j] == -INFINITY ? 0.0f : expf(s[j] - mn[j]);
 #pragma unroll
       for (int j = 0; j < 8; j++) {
         ps[wave][(2 * j + half) * kFaKey + col] = (_Float16) pv[j];

@@ -108,12 +108,15 @@ static bool build_chunk(Answer *s, const char *delta, const char *finish, const 
   if (!prepare_chunk(s))
     return false;
   json_puts(&s->scratch, delta);
-  json_puts(&s->scratch, ", \"finish_reason\": ");
+  json_puts(&s->scratch, ", \"logprobs\": null, \"finish_reason\": ");
   if (finish)
     json_dump_string(&s->scratch, finish, strlen(finish));
   else
     json_puts(&s->scratch, "null");
-  json_puts(&s->scratch, "}]"), json_puts(&s->scratch, extra), json_puts(&s->scratch, "}\n\n");
+  json_puts(&s->scratch, "}]");
+  if (s->include_usage)
+    json_puts(&s->scratch, ", \"usage\": null");
+  json_puts(&s->scratch, extra), json_puts(&s->scratch, "}\n\n");
   if (s->scratch.oom)
     return s->gone = s->oom = true, false;
   return true;
@@ -126,7 +129,7 @@ bool answer_open_stream(Answer *s, const char *head)
   if (!build_chunk(s, "{\"role\": \"assistant\", \"content\": \"\"}", NULL, ""))
     return false;
   if (http_stream_open_raw_h(s->http, head, s->scratch.p, s->scratch.n))
-    s->wrote_any = true;
+    s->opened = s->wrote_any = true;
   else
     s->gone = true;
   return !s->gone;
@@ -139,6 +142,25 @@ bool answer_chunk(Answer *s, const char *delta, const char *finish, const char *
   return build_chunk(s, delta, finish, extra) && emit_scratch(s);
 }
 
+bool answer_usage_chunk(Answer *s, const char *extra)
+{
+  if (s->gone || !s->stream)
+    return !s->gone;
+  s->scratch.n = 0;
+  s->scratch.oom = false;
+  json_puts(&s->scratch, "data: {\"id\": \"");
+  json_puts(&s->scratch, s->id);
+  json_puts(&s->scratch, "\", \"object\": \"chat.completion.chunk\"");
+  char t[64];
+  snprintf(t, sizeof t, ", \"created\": %lld, \"model\": ", s->created);
+  json_puts(&s->scratch, t);
+  json_dump_string(&s->scratch, s->model, strlen(s->model));
+  json_puts(&s->scratch, ", \"choices\": []");
+  json_puts(&s->scratch, extra);
+  json_puts(&s->scratch, "}\n\n");
+  return emit_scratch(s);
+}
+
 static void delta(Answer *s, const char *p, size_t n)
 {
   if (!n)
@@ -148,7 +170,10 @@ static void delta(Answer *s, const char *p, size_t n)
     return;
   json_puts(&s->scratch, s->phase == PHASE_REASONING ? "{\"reasoning_content\": " : "{\"content\": ");
   json_dump_string(&s->scratch, p, n);
-  json_puts(&s->scratch, "}, \"finish_reason\": null}]}\n\n");
+  json_puts(&s->scratch, "}, \"logprobs\": null, \"finish_reason\": null}]");
+  if (s->include_usage)
+    json_puts(&s->scratch, ", \"usage\": null");
+  json_puts(&s->scratch, "}\n\n");
   (void)emit_scratch(s);
 }
 
@@ -163,14 +188,27 @@ static void ensure_marks(Answer *s)
   mc->marks[1] = s->d->eos, mc->mlen[1] = strlen(s->d->eos);
   mc->nm = 2;
   mc->max_mlen = mc->mlen[0] > mc->mlen[1] ? mc->mlen[0] : mc->mlen[1];
-  for (int k = 0; s->d->refused && s->d->refused[k] && mc->nm < 2 + DIALECT_REFUSED_MAX; k++)
-    if (strcmp(s->d->refused[k], mc->marks[0]) && strcmp(s->d->refused[k], mc->marks[1]))
+  if (s->d->eos2 && s->d->eos2[0] && strcmp(s->d->eos2, mc->marks[0]) && strcmp(s->d->eos2, mc->marks[1]))
+  {
+    mc->marks[mc->nm] = s->d->eos2, mc->mlen[mc->nm] = strlen(s->d->eos2);
+    if (mc->mlen[mc->nm] > mc->max_mlen)
+      mc->max_mlen = mc->mlen[mc->nm];
+    mc->nm++;
+  }
+  mc->refused_from = mc->nm;
+  for (int k = 0; s->d->refused && s->d->refused[k] && mc->nm < mc->refused_from + DIALECT_REFUSED_MAX; k++)
+  {
+    bool dup = false;
+    for (int j = 0; !dup && j < mc->refused_from; j++)
+      dup = strcmp(s->d->refused[k], mc->marks[j]) == 0;
+    if (!dup)
     {
       mc->marks[mc->nm] = s->d->refused[k], mc->mlen[mc->nm] = strlen(mc->marks[mc->nm]);
       if (mc->mlen[mc->nm] > mc->max_mlen)
         mc->max_mlen = mc->mlen[mc->nm];
       mc->nm++;
     }
+  }
   int lead = -2;
   for (int m = 0; m < mc->nm; m++)
   {
@@ -291,7 +329,7 @@ void answer_advance(Answer *s)
       return;
     }
     size_t e = (size_t)(at - p);
-    if (which >= 2)
+    if (which >= mc->refused_from)
       e -= held_suffix(p, e, mc);
     if (s->d->trims)
       e -= qchat_space_trail(p, e);
@@ -310,7 +348,7 @@ void answer_flush(Answer *s)
   if (!s->text.p || s->sent >= s->text.n)
     return;
   const char *shp = answer_shape_ptr(s);
-  size_t n = api_strip_eos(shp, s->text.n, s->d->eos);
+  size_t n = api_strip_eos2(shp, s->text.n, s->d->eos, s->d->eos2);
   if (n <= s->sent)
     return;
   n -= s->sent;
@@ -369,7 +407,11 @@ void answer_flush(Answer *s)
   {
     const char *at_call = memmem(shp + s->sent, n, s->d->calls_open, strlen(s->d->calls_open));
     if (at_call)
+    {
       n = (size_t)(at_call - (shp + s->sent));
+      if (s->d->trims)
+        n -= qchat_space_trail(shp + s->sent, n);
+    }
   }
   delta(s, s->text.p + s->sent, n);
   s->sent += n;

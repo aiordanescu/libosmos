@@ -760,6 +760,9 @@ static void test_images_rows(void)
   gen_free(&g);
 
   /* P1-5: staged image byte cap + orphan eviction (other rids evicted oldest-first; single rid past cap fails closed) */
+  /* a request's images at the default token cap: as many at Muse's 4096 as 0.36.0 staged at 1024 (19 of 6656 wide) */
+  _Static_assert(SERVE_IMG_BYTES_MAX / (4096ull * 6656 * sizeof(float)) >= (512ull << 20) / (1024ull * 6656 * sizeof(float)),
+                 "Muse's default images staged");
   imgs.bytes_max = 64; /* 2 images of 2*4*4 = 32 bytes each */
   assert(images_give(&imgs, 10, 2ull, "/unused", 4, &im, err) && imgs.n == 1 && imgs.bytes == 32);
   assert(images_give(&imgs, 11, 2ull, "/unused", 4, &im, err) && imgs.n == 2 && imgs.bytes == 64);
@@ -1883,6 +1886,63 @@ static void test_deep_reach_lanes(void)
   }
 }
 
+static void test_cli_dense_quant(void)
+{
+  ServeArgs a;
+  char err[OSMOS_ERR] = "";
+  char *ok_q8[] = {"osmos-serve", "--model", "m.gguf", "--q8-dense"};
+  assert(serve_cli_parse(4, ok_q8, &a, err) && a.q8_dense && !a.q5k_dense && !a.calib);
+  char *ok_q5[] = {"osmos-serve", "--model", "m.gguf", "--q5k-dense", "--calib", "im.gguf"};
+  assert(serve_cli_parse(6, ok_q5, &a, err) && a.q5k_dense && !a.q8_dense && a.calib && !strcmp(a.calib, "im.gguf"));
+  char *both[] = {"osmos-serve", "--model", "m.gguf", "--q8-dense", "--q5k-dense"};
+  assert(!serve_cli_parse(5, both, &a, err) && strstr(err, "cannot be combined"));
+  char *calib_only[] = {"osmos-serve", "--model", "m.gguf", "--calib", "im.gguf"};
+  assert(!serve_cli_parse(5, calib_only, &a, err) && strstr(err, "--calib requires"));
+
+  /* fit_hint path must change when dense_quant or calib changes */
+  char dir[] = "/tmp/osmos-dq-fit-XXXXXX";
+  assert(mkdtemp(dir) != NULL);
+  char mf[PATH_MAX], cf[PATH_MAX], p0[PATH_MAX], p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX];
+  snprintf(mf, sizeof mf, "%s/m.gguf", dir);
+  snprintf(cf, sizeof cf, "%s/c.gguf", dir);
+  FILE *f = fopen(mf, "wb");
+  assert(f && fwrite("x", 1, 1, f) == 1 && fclose(f) == 0);
+  f = fopen(cf, "wb");
+  assert(f && fwrite("y", 1, 1, f) == 1 && fclose(f) == 0);
+  OsmosFiles files = {.model = mf};
+  OsmosOptions o = {.max_ctx = 4096, .max_tokens = 2048};
+  assert(serve_fit_hint_path(p0, sizeof p0, dir, "gpu0", &files, &o, 1, NULL, 0));
+  o.dense_quant = OSMOS_DQ_Q8;
+  assert(serve_fit_hint_path(p1, sizeof p1, dir, "gpu0", &files, &o, 1, NULL, 0));
+  o.dense_quant = OSMOS_DQ_Q5K;
+  assert(serve_fit_hint_path(p2, sizeof p2, dir, "gpu0", &files, &o, 1, NULL, 0));
+  o.calib = cf;
+  assert(serve_fit_hint_path(p3, sizeof p3, dir, "gpu0", &files, &o, 1, NULL, 0));
+  assert(strcmp(p0, p1) != 0 && strcmp(p1, p2) != 0 && strcmp(p2, p3) != 0);
+  unlink(mf);
+  unlink(cf);
+  rmdir(dir);
+}
+
+static void test_adapter_cli_overrides(void)
+{
+  ServeArgs a;
+  char err[OSMOS_ERR] = "";
+  char *ok_argv[] = {"osmos-serve",     "--model",  "/m.gguf", "--adapter",        "/a.gguf",
+                     "--adapter-strength", "1.25",  "--adapter-rank", "3",         "--adapter-layers",
+                     "4:28"};
+  assert(serve_cli_parse((int)(sizeof ok_argv / sizeof *ok_argv), ok_argv, &a, err));
+  assert(a.adapter_strength == 1.25f && a.adapter_rank == 3u && !strcmp(a.adapter_layers, "4:28"));
+  char *no_ad[] = {"osmos-serve", "--model", "/m.gguf", "--adapter-rank", "2"};
+  assert(!serve_cli_parse(5, no_ad, &a, err) && strstr(err, "--adapter"));
+  char *bad_str[] = {"osmos-serve", "--model", "/m.gguf", "--adapter", "/a.gguf", "--adapter-strength", "2.5"};
+  assert(!serve_cli_parse(7, bad_str, &a, err));
+  char *bad_rank[] = {"osmos-serve", "--model", "/m.gguf", "--adapter", "/a.gguf", "--adapter-rank", "9"};
+  assert(!serve_cli_parse(7, bad_rank, &a, err));
+  char *bad_lay[] = {"osmos-serve", "--model", "/m.gguf", "--adapter", "/a.gguf", "--adapter-layers", "10:5"};
+  assert(!serve_cli_parse(7, bad_lay, &a, err));
+}
+
 int main(void)
 {
   signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
@@ -1890,6 +1950,8 @@ int main(void)
   test_cut_mid_round();
   test_serve_build_int4();
   test_cli();
+  test_cli_dense_quant();
+  test_adapter_cli_overrides();
   test_fit_hint();
   test_images_rows();
   test_multi_and_round();

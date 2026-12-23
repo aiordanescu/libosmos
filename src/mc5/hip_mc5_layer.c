@@ -20,8 +20,9 @@ static bool attention(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t 
   const uint32_t hd = (uint32_t)g->head_dim, q = H * hd, kv = KV * hd;
   double t = f->pf.on > 1 ? osmos_now_s() : 0;
   bool ready = !f->probe && n <= f->x16_rows && mc5_attn_x16(f, l);
-  const bool batch4 = ready && n <= MM_BATCH_TOKENS && L->gate->type == L->q->type && L->k->type == L->q->type &&
-                      L->v->type == L->q->type && mc5_mm_takes(f, L->q, q, D) && mc5_mm_takes(f, L->gate, q, D) &&
+  const uint32_t qt = mc5_type(f, L->q);
+  const bool batch4 = ready && n <= MM_BATCH_TOKENS && mc5_type(f, L->gate) == qt && mc5_type(f, L->k) == qt &&
+                      mc5_type(f, L->v) == qt && mc5_mm_takes(f, L->q, q, D) && mc5_mm_takes(f, L->gate, q, D) &&
                       mc5_mm_takes(f, L->k, kv, D) && mc5_mm_takes(f, L->v, kv, D);
   const bool w4_all = f->int4 && mc5_is_w4a4(f, L->q) && mc5_is_w4a4(f, L->gate) && mc5_is_w4a4(f, L->k) &&
                       mc5_is_w4a4(f, L->v);
@@ -36,7 +37,7 @@ static bool attention(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t 
                            {mc5_dev(f, L->v), kv, f->v, kv}};
   bool ok = mc5_seen(f, "attn_x", l, f->xn, (uint64_t)n * D, false) &&
             (w4_all ? (w4a4_quant_x(f->xn, D, n, D, &w4_a, f->st) && w4a4_mat_multi(w4_o, 4, D, &w4_a, n, f->st))
-             : batch4 ? mm_batch(L->q->type, D, ap, 4, n, f->st)
+             : batch4 ? mm_batch(qt, D, ap, 4, n, f->st)
                       : (mc5_mat_pair(f, L->q, q, f->q, L->gate, q, f->gate, f->xn, D, n, &ready) &&
                          mc5_mat_pair(f, L->k, kv, f->k, L->v, kv, f->v, f->xn, D, n, &ready))) &&
             mc5_part(f, 0, &t);
@@ -95,14 +96,14 @@ static bool dense(Mc5Forward *f, uint32_t n, int l)
            w4a4_mat(mc5_dev(f, L->ffn_down), D, ff, &mid_a, n, f->y, D, f->st) && mc5_part(f, 9, &t);
   }
   const uint64_t n16 = ((uint64_t)n + MM_TILE - 1u) / MM_TILE * MM_TILE;
-  const bool fused_gu = ready && sw_x16 && L->ffn_gate->type == L->ffn_up->type &&
+  const uint32_t gt = mc5_type(f, L->ffn_gate), dt = mc5_type(f, L->ffn_down);
+  const bool fused_gu = ready && sw_x16 && gt == mc5_type(f, L->ffn_up) &&
                         !mc5_is_w4a4(f, L->ffn_gate) && !mc5_is_w4a4(f, L->ffn_up) &&
-                        mm_swiglu_x16_ok(L->ffn_gate->type, ff, D) && n16 * ff * 2u <= (uint64_t)f->max_tokens * ff * F;
+                        mm_swiglu_x16_ok(gt, ff, D) && n16 * ff * 2u <= (uint64_t)f->max_tokens * ff * F;
   if (fused_gu)
-    return mm_tokens_swiglu_x16(L->ffn_gate->type, mc5_dev(f, L->ffn_gate), mc5_dev(f, L->ffn_up), ff, D, f->x16, n,
+    return mm_tokens_swiglu_x16(gt, mc5_dev(f, L->ffn_gate), mc5_dev(f, L->ffn_up), ff, D, f->x16, n,
                                 INFINITY, f->ga, f->overflow, f->st) &&
-           mm_tokens_x16(L->ffn_down->type, mc5_dev(f, L->ffn_down), D, f->y, D, NULL, 0, NULL, 0, ff, f->ga, n,
-                         f->st) &&
+           mm_tokens_x16(dt, mc5_dev(f, L->ffn_down), D, f->y, D, NULL, 0, NULL, 0, ff, f->ga, n, f->st) &&
            mc5_part(f, 9, &t);
   return mc5_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
          mc5_mat_pair(f, L->ffn_gate, ff, f->ga, L->ffn_up, ff, f->up, f->xn, D, n, &ready) &&
@@ -153,11 +154,15 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
   if (tap_done)
     *tap_done = false;
   if (!attention(f, run, runs, n, l, read) ||
+      !osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, f->y, n, D, f->st) ||
       !residual(f, n, L->ffn_norm, read, mc5_ffn_x16(f, l), moe_q8 && !defer_q8,
                 l < g->n_dense && mc5_dense_all_mm(f, l)))
     return false;
   if (l < g->n_dense)
-    return dense(f, n, l) && residual(f, n, next, read, next_x16, false, next_all_mm);
+    return dense(f, n, l) &&
+           (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
+            osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->y, n, D, f->st)) &&
+           residual(f, n, next, read, next_x16, false, next_all_mm);
   float *tap_dst = f->df && f->tap_of[l] >= 0 ? f->taps + (uint64_t)f->tap_of[l] * D : NULL;
   const uint32_t tap_stride = tap_dst ? (uint32_t)f->df->geo.n_taps * D : 0;
   /* next_xn uses persistent f->xn (never f->xf, which aliases f->sh in Phase C!) */
@@ -171,5 +176,7 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
       *tap_done = true;
     return true;
   }
+  if ((f->ad.sites & OSMOS_ADAPTER_FFN) && !osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->y, n, D, f->st))
+    return false;
   return residual(f, n, next, read, next_x16, false, next_all_mm);
 }
