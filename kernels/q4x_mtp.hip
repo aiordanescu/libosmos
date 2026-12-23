@@ -134,7 +134,7 @@ __global__ __launch_bounds__(kTopThreads / 2) void top_sum_merge_kernel(const To
   const float sum = block_sum<kTopThreads / 2>(s, lds);
   if (!t) {
     if (id) id[r] = sc[r].bi;
-    p[r] = (sc[r].bi < 0 && sum == 0.0f) ? 0.0f : 1.0f / sum;
+    p[r] = sum == 0.0f ? 0.0f : 1.0f / sum;
   }
 }
 
@@ -179,7 +179,7 @@ __global__ __launch_bounds__(kTopThreads) void top_sum_given_max_kernel(const fl
   const float sum = block_sum<kTopThreads>(
       top_sum_stripe<Softcap>(logits + (uint64_t) r * stride, n, threadIdx.x, max_vals[(uint64_t) r * max_stride], softcap),
       lds);
-  if (!threadIdx.x) p[r] = 1.0f / sum;
+  if (!threadIdx.x) p[r] = sum == 0.0f ? 0.0f : 1.0f / sum;
 }
 
 template <bool Softcap>

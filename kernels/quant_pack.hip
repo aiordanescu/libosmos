@@ -104,8 +104,7 @@ __global__ void pack_q8_0_kernel(const uint8_t* __restrict__ src, uint32_t rows,
     const float d = fminf(amax / 127.0f, 65504.0f);
     const float id = (d != 0.0f && isfinite(1.0f / d)) ? (1.0f / d) : 0.0f;
     const float s = raw * id;
-    int q = isfinite(s) ? (int) roundf(s) : 0;
-    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    const int q = isfinite(s) ? (int) roundf(fminf(fmaxf(s, -127.0f), 127.0f)) : 0;
 
     uint8_t* out = dst + blk * quant::Block<quant::kQ8_0>::bytes;
     if (lane == 0u) {

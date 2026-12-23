@@ -102,7 +102,8 @@ __global__ __launch_bounds__(128) void dsa_kv_store_fp8_kernel(const uint32_t* s
       const float amax = block128_amax_nan(val, lds);
       float sc, qsc;
       ue8m0_from_amax(amax, 0.0f, &sc, &qsc);
-      const float scaled = isfinite(val) ? (val * qsc) : (val > 0.0f ? rnd::kFp8Max : -rnd::kFp8Max);
+      const float scaled =
+          isnan(val) ? val : (isfinite(val) ? (val * qsc) : (val > 0.0f ? rnd::kFp8Max : -rnd::kFp8Max));
       row[part * 256u + g * 128u + tid] = f32_to_e4m3_byte(scaled);
       if (tid == 0u) scales[part * 2u + g] = sc;
       __syncthreads();
@@ -149,9 +150,9 @@ __global__ __launch_bounds__(256) void dsa_kv_store_q4_0_kernel(const uint32_t* 
     const _Float16 dh = has_nan ? (_Float16) NAN : (_Float16) d_clamped;
     const float d = (float) dh;
     const float id = (d != 0.0f && isfinite(d)) ? (1.0f / d) : 0.0f;
-    const float qf = isfinite(x) ? (x * id + 8.5f) : ((x > 0.0f) == (d > 0.0f) ? 15.0f : 0.0f);
-    int qi = (int) floorf(qf);
-    qi = qi < 0 ? 0 : (qi > 15 ? 15 : qi);
+    const float qf =
+        isfinite(x) ? fminf(fmaxf(x * id + 8.5f, 0.0f), 15.0f) : ((x > 0.0f) == (d > 0.0f) ? 15.0f : 0.0f);
+    const int qi = (int) floorf(qf);
     const int qi_hi = __shfl_xor(qi, 1, 32);
     if ((lane & 1u) == 0u) row[part * 128u + blk * 16u + (lane >> 1)] = (uint8_t) (qi | (qi_hi << 4));
     if (lane == 0u) scales[part * 8u + blk] = dh;
@@ -179,7 +180,9 @@ __global__ __launch_bounds__(128) void dsa_ix_k_store_kernel(const uint32_t* seq
   ue8m0_from_amax(amax, kIxAmaxFloor, &sc, &qsc);
 
   uint8_t* row = ix_base + paged_off(pages, seq_of[t], pos_of[t], page_shift, page_stride, kIxRowBytes);
-  row[tid] = f32_to_e4m3_byte(normed * qsc);
+  const float scaled =
+      isnan(normed) ? normed : (isfinite(normed) ? (normed * qsc) : (normed > 0.0f ? rnd::kFp8Max : -rnd::kFp8Max));
+  row[tid] = f32_to_e4m3_byte(scaled);
   if (tid == 0u) *(float*) (row + 128u) = sc;
 }
 
@@ -194,7 +197,8 @@ __global__ __launch_bounds__(128) void dsa_ix_q_prep_kernel(const float* iq_raw,
   const float amax = block128_amax_nan(v, lds);
   float sc, qsc;
   ue8m0_from_amax(amax, kIxAmaxFloor, &sc, &qsc);
-  iq_deq[base + tid] = isnan(sc) ? __builtin_nanf("") : rnd::e4m3_value_finite(f32_to_e4m3_byte(v * qsc)) * sc;
+  const float scaled = isnan(v) ? v : (isfinite(v) ? (v * qsc) : (v > 0.0f ? rnd::kFp8Max : -rnd::kFp8Max));
+  iq_deq[base + tid] = isnan(sc) ? __builtin_nanf("") : rnd::e4m3_value_finite(f32_to_e4m3_byte(scaled)) * sc;
   if (tid == 0u) iw_scaled[(uint64_t) t * H + h] = iw_raw[(uint64_t) t * H + h] * w_scale;
 }
 
@@ -1358,7 +1362,8 @@ extern "C" bool m5_dsa_ix_select(const M5DsaBatch* b, const float* iq_deq, const
     const uint32_t n_tiles = (max_ctx + 7u) >> 3;
     const uint32_t n_blks = n_tiles < kIxDecMaxBlks ? (n_tiles ? n_tiles : 1u) : kIxDecMaxBlks;
     const bool seq_grp = (ix_heads == 4u || ix_heads == 8u) && b->tok_off && b->tok_len && b->max_len > 1u &&
-                         b->n_seqs > 0u && b->n_seqs <= launches::kMaxGridY;
+                         b->max_len <= launches::kMaxGridY * kIxDecGrp && b->n_seqs > 0u &&
+                         b->n_seqs <= launches::kMaxGridY;
     if (seq_grp) {
       const dim3 g(n_blks, (b->max_len + kIxDecGrp - 1u) / kIxDecGrp, b->n_seqs);
       if (ix_heads == 4u)
