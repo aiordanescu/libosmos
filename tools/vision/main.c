@@ -232,7 +232,8 @@ int main(int argc, char **argv)
     osmos_vision_shape(pv, &patch, &merge, &ev, mean, std);
     const MmprojKind kind = osmos_vision_kind(pv);
     const uint64_t tok_px = (uint64_t)(patch * merge) * (patch * merge);
-    const uint64_t def_max = kind == MMPROJ_KIND_QWEN3VL ? OSMOS_VISION_QWEN_MAX_PIXELS : 4096ull * tok_px;
+    const uint64_t def_max =
+        kind == MMPROJ_KIND_QWEN3VL ? OSMOS_VISION_QWEN_MAX_PIXELS : (uint64_t)osmos_vision_default_tokens(pv) * tok_px;
     const uint64_t def_min = kind == MMPROJ_KIND_QWEN3VL ? OSMOS_VISION_QWEN_MIN_PIXELS : tok_px;
     if (!a.o.max_pixels)
       a.o.max_pixels = def_max;

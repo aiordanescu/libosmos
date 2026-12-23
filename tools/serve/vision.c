@@ -205,17 +205,14 @@ static void encoder_destroy(void *ctx)
   free(c);
 }
 
-#define VISION_QWEN_TOKEN_PX (32u * 32u) /* a Qwen3-VL token: 16-pixel patches merged 2 x 2 */
-
 bool images_encoder(ImageSource *src, const char *mmproj, uint32_t *tokens, uint64_t ram_kept, uint32_t embd,
                     uint64_t *reserved, char err[OSMOS_ERR])
 {
   Encoder *c = calloc(1, sizeof *c);
   if (!c)
     return osmos_fail(err, "out of memory");
-  const uint32_t init_tok = *tokens ? *tokens : 1024u;
-  const OsmosVisionOpts o = {mmproj, OSMOS_VISION_QWEN_MIN_PIXELS, (uint64_t)init_tok * VISION_QWEN_TOKEN_PX,
-                              IMAGE_PIXELS_MAX, true};
+  /* Probe lazily with a safe bounded pixel budget (avoids exceeding MM_X16_ROWS_MAX on 14px projectors for large --vision-tokens) */
+  const OsmosVisionOpts o = {mmproj, 1, 1024ull * 28 * 28, IMAGE_PIXELS_MAX, true};
   if (!(c->ledger = ledger_create(ram_kept, err)) || !(c->v = osmos_vision_create(&o, c->ledger, err)))
   {
     ledger_destroy(c->ledger), free(c);
@@ -230,7 +227,7 @@ bool images_encoder(ImageSource *src, const char *mmproj, uint32_t *tokens, uint
     encoder_destroy(c);
     return false;
   }
-  /* --vision-tokens counts merged patches (0: projector native default — 4096 Muse, 1024 Qwen/Pixtral) */
+  /* --vision-tokens counts merged patches (0: projector native default from osmos_vision_default_tokens) */
   const uint32_t eff_tokens = *tokens ? *tokens : osmos_vision_default_tokens(c->v);
   const uint64_t token_px = (uint64_t)(patch * merge) * (patch * merge);
   const uint64_t want_max = (uint64_t)eff_tokens * token_px;

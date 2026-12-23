@@ -1323,6 +1323,7 @@
       "dflash2_feature": "hc_mixed",
       "overlay": null,
       "mmproj": "qwen4-35b-mmproj-bf16",
+      "vision_tokens": 4096,
       "rig": {
         "id": "qwen4-35b-a3b-q4",
         "max_tokens": 131072,
@@ -1369,6 +1370,7 @@
       "dflash2_feature": "hc_mixed",
       "overlay": null,
       "mmproj": "qwen4-35b-mmproj-bf16",
+      "vision_tokens": 4096,
       "rig": {
         "id": "qwen4-35b-a3b-gsq-iq3xxs",
         "max_tokens": 131072,
@@ -1417,6 +1419,7 @@
       "dflash2_feature": "hc_mixed",
       "overlay": "qwen4-35b-fp8-lib-kl2",
       "mmproj": "qwen4-35b-mmproj-bf16",
+      "vision_tokens": 4096,
       "rig": {
         "id": "qwen4-35b-a3b-fp8",
         "max_tokens": 131072,
@@ -1462,6 +1465,7 @@
       "dflash2_feature": "hc_mixed",
       "overlay": null,
       "mmproj": "qwen4-35b-mmproj-bf16",
+      "vision_tokens": 4096,
       "rig": {
         "id": "osmos35b",
         "max_tokens": 131072,
@@ -1504,6 +1508,7 @@
       "overlay": null,
       "dense_q8": "m5-nano-dense-q8",
       "mmproj": "m5-nano-mmproj-bf16",
+      "vision_tokens": 3025,
       "rig": {
         "id": "nemochonk-nano",
         "max_tokens": 131072,
@@ -1550,6 +1555,7 @@
       "dense_q5k": "m5-flash-dense-q5k",
       "dense_q8": "m5-flash-dense-q8",
       "mmproj": "m5-flash-mmproj-bf16",
+      "vision_tokens": 3025,
       "rig": {
         "id": "nemochonk-flash",
         "max_tokens": 131072,
@@ -1633,6 +1639,7 @@
       "dense_q5k": "m5-nano-lib-dense-q5k",
       "dense_q8": "m5-nano-lib-dense-q8",
       "mmproj": "m5-nano-lib-mmproj-bf16",
+      "vision_tokens": 3025,
       "rig": {
         "id": "nemochonk-nano-liberated",
         "max_tokens": 131072,
@@ -1672,6 +1679,7 @@
       "dense_q5k": "m5-nano-lib-q1-dense-q5k",
       "dense_q8": "m5-nano-lib-q1-dense-q8",
       "mmproj": "m5-nano-lib-mmproj-bf16",
+      "vision_tokens": 3025,
       "rig": {
         "id": "nemochonk-nano-liberated-q1",
         "max_tokens": 131072,

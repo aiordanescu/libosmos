@@ -69,8 +69,10 @@ static bool vision_of(Api *a, const Config *c, bool create_dir, char err[OSMOS_E
     return osmos_fail(err, "osmos.json: vision: this model's chat takes no images (no image placeholder)");
   v->on = true;
   snprintf(v->rows, sizeof v->rows, "%s", c->vision_mmproj[0] ? c->vision_mmproj : c->vision_rows);
-  const unsigned def_tok =
-      !strcmp(a->d->arch, "muse-glimmer") ? API_VISION_MUSE_TOKENS_DEFAULT : API_VISION_TOKENS_DEFAULT;
+  const MmprojKind vkind = !strcmp(a->d->arch, "muse-glimmer") ? MMPROJ_KIND_MUSE
+                           : !strcmp(a->d->arch, "mistral5")   ? MMPROJ_KIND_PIXTRAL
+                                                               : MMPROJ_KIND_QWEN3VL;
+  const unsigned def_tok = osmos_vision_default_tokens_for_kind(vkind);
   v->tokens = c->vision_mmproj[0] ? (c->vision_tokens ? c->vision_tokens : def_tok) : 0;
   v->max_images = c->vision_max_images > 0 && c->vision_max_images < GEN_IMAGES_MAX ? (unsigned)c->vision_max_images
                                                                                     : GEN_IMAGES_MAX;

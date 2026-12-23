@@ -17,7 +17,6 @@
 #define SERVE_MAX_CTX_DEFAULT 1048576u
 #define SERVE_MAX_TOK_DEFAULT 2048u
 #define SERVE_CTX_LIMIT 16777216u
-#define SERVE_VISION_TOK_DEFAULT 1024u
 #define SERVE_VISION_TOK_MIN 64u
 #define SERVE_VISION_TOK_MAX 16384u
 #define SERVE_GIB_MAX 1e6
@@ -186,7 +185,7 @@ void serve_cli_print_help(FILE *out)
         "  --no-draft-depth           Disable adaptive draft depth gating\n"
         "  --drafter-feature <feat>   DFlash2 tap feature when absent in GGUF (mean|hc_mixed)\n"
         "  --vision <mmproj>          Native GPU vision projector GGUF\n"
-        "  --vision-tokens N          Max merged vision patches per image (default 4096 Muse / 1024 Qwen & Pixtral,\n"
+        "  --vision-tokens N          Max merged vision patches per image (default 4096 Qwen & Muse / 3025 Pixtral,\n"
         "                             64..16384; Pixtral adds one break row per patch row)\n"
         "  --vision-rows <dir>        Pre-encoded .rows directory (mutually exclusive with --vision)\n\n"
         "Recurrence & NPU:\n"
@@ -358,9 +357,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
   if (a->mmproj && a->vision_rows)
     return osmos_fail(err, "--vision and --vision-rows are mutually exclusive");
   a->vision_tokens = 0;
-  if (vision_tok_s &&
-      !serve_parse_u32(vision_tok_s, SERVE_VISION_TOK_DEFAULT, SERVE_VISION_TOK_MIN, SERVE_VISION_TOK_MAX,
-                       &a->vision_tokens))
+  if (vision_tok_s && !serve_parse_u32(vision_tok_s, 0, SERVE_VISION_TOK_MIN, SERVE_VISION_TOK_MAX, &a->vision_tokens))
     return osmos_fail(err, "--vision-tokens '%s': integer in %u..%u", vision_tok_s, SERVE_VISION_TOK_MIN,
                       SERVE_VISION_TOK_MAX);
   if (vision_tok_s && !a->mmproj)

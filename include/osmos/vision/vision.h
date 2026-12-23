@@ -18,11 +18,21 @@ extern "C" {
 #endif
 
 /* Qwen's preprocessor_config (both models): smart_resize's bounds, shortest_edge and longest_edge */
-#define OSMOS_VISION_PIXELS_VERSION 2u /* a file's pixels to patches, in a saved state's identity: raised when they change (2: PNG
-                                          alpha over white, Muse's Lanczos-3 and grid) */
+#define OSMOS_VISION_PIXELS_VERSION 3u /* a file's pixels to patches, in a saved state's identity: raised when they change (2: PNG
+                                          alpha over white, Muse's Lanczos-3 and grid; 3: JPEG EXIF orientation) */
 #define OSMOS_VISION_MIN_TOKENS 64u
+#define OSMOS_VISION_DEFAULT_TOKENS_QWEN3VL 4096u
+#define OSMOS_VISION_DEFAULT_TOKENS_PIXTRAL 3025u /* native image_size=1540 -> 55 x 55 merged patches */
+#define OSMOS_VISION_DEFAULT_TOKENS_MUSE 4096u
 #define OSMOS_VISION_QWEN_MIN_PIXELS 65536ull
 #define OSMOS_VISION_QWEN_MAX_PIXELS 16777216ull
+
+static inline uint32_t osmos_vision_default_tokens_for_kind(MmprojKind kind)
+{
+  return kind == MMPROJ_KIND_PIXTRAL ? OSMOS_VISION_DEFAULT_TOKENS_PIXTRAL
+         : kind == MMPROJ_KIND_MUSE  ? OSMOS_VISION_DEFAULT_TOKENS_MUSE
+                                     : OSMOS_VISION_DEFAULT_TOKENS_QWEN3VL;
+}
 
 typedef struct OsmosVisionOpts
 {

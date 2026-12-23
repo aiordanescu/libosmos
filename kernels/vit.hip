@@ -1259,7 +1259,7 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
         const uint32_t row = qt * kTile + r16, d = (uint32_t) dt * kTile + c16;
         const float ls = l[osmos_slot(j)];
         float v = (row < n && d < hd && ls > 0.0f) ? o[dt][j] / ls : 0.0f;
-        bad |= (d < hd) && !(fabsf(v) <= mm::kF16Max);
+        bad |= (row < n && d < hd) && (!(ls >= 0.0f && isfinite(ls)) || !(fabsf(v) <= mm::kF16Max));
         osmos_keep(v);
         pw[r16 * kTile + c16] = (_Float16) v;
       }
@@ -1278,7 +1278,7 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
         if (row >= n16 || d >= hd) continue;
         const float ls = l[osmos_slot(j)];
         float v = (row < n && ls > 0.0f) ? o[dt][j] / ls : 0.0f;
-        bad |= !(fabsf(v) <= mm::kF16Max);
+        bad |= (row < n) && (!(ls >= 0.0f && isfinite(ls)) || !(fabsf(v) <= mm::kF16Max));
         osmos_keep(v);
         x16[mm::x16_at(row, head * hd + d, xts)] = (_Float16) v;
       }
