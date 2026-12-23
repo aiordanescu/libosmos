@@ -128,8 +128,9 @@ static bool content(JsonBuf *b, const Json *c, char *err)
       continue;
     }
     const Json *type = json_get(it, "type");
-    if (chat_part_is_image(it) || json_get(it, "video") || json_get(it, "video_url") || is_jstr(type, "video") ||
-        is_jstr(type, "video_url"))
+    const bool untyped = !type || type->type == JSON_NULL;
+    if (chat_part_is_image(it) || is_jstr(type, "video") || is_jstr(type, "video_url") ||
+        (untyped && (chat_part_has_nonnull(it, "video") || chat_part_has_nonnull(it, "video_url"))))
       return osmos_fail(err, "an image or a video part (osmos reads text alone)");
     const Json *text = json_get(it, "text");
     if (!chat_part_is_text(it) || !text || text->type != JSON_STRING)

@@ -279,8 +279,20 @@ static const char *finish_of(const Run *r, const Json *m)
   return "stop";
 }
 
+static void stream_oom(const Answer *s)
+{
+  if (s->opened)
+    http_stream_event(s->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
+}
+
 void reply_stream_end(Answer *s, const Request *rq, const Run *r, const Json *m, size_t prompt_n)
 {
+  if (s->gone)
+  {
+    if (s->oom)
+      stream_oom(s);
+    return;
+  }
   const Json *calls = json_get(m, "tool_calls");
   if (calls && calls->n)
   {
@@ -300,27 +312,39 @@ void reply_stream_end(Answer *s, const Request *rq, const Run *r, const Json *m,
     if (d.oom)
     {
       s->gone = s->oom = true;
-      http_stream_event(s->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
+      stream_oom(s);
       free(d.p);
       return;
     }
     answer_chunk(s, d.p, NULL, "");
     free(d.p);
+    if (s->gone)
+    {
+      if (s->oom)
+        stream_oom(s);
+      return;
+    }
   }
   JsonBuf u = {0};
   if (rq->usage)
   {
     /* OpenAI streaming spec: finish_reason chunk first, then separate final chunk with choices:[] + usage */
     answer_chunk(s, "{}", finish_of(r, m), "");
+    if (s->gone)
+    {
+      if (s->oom)
+        stream_oom(s);
+      return;
+    }
     usage(&u, r, prompt_n, s->reasoning_tokens);
     osmos_json(&u, &rq->loop, r, prompt_n);
     if (u.oom)
     {
       s->gone = s->oom = true;
-      http_stream_event(s->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
+      stream_oom(s);
     }
-    else
-      answer_usage_chunk(s, u.p ? u.p : "");
+    else if (!answer_usage_chunk(s, u.p ? u.p : "") && s->oom)
+      stream_oom(s);
   }
   else
   {
@@ -328,10 +352,10 @@ void reply_stream_end(Answer *s, const Request *rq, const Run *r, const Json *m,
     if (u.oom)
     {
       s->gone = s->oom = true;
-      http_stream_event(s->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
+      stream_oom(s);
     }
-    else
-      answer_chunk(s, "{}", finish_of(r, m), u.p ? u.p : "");
+    else if (!answer_chunk(s, "{}", finish_of(r, m), u.p ? u.p : "") && s->oom)
+      stream_oom(s);
   }
   free(u.p);
   if (!s->gone)

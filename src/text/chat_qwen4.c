@@ -97,13 +97,14 @@ static bool content_to(const Json *c, const Json *bc, bool system, JsonBuf *t, c
       json_puts(t, QCHAT_IMAGE);
       continue;
     }
-    if (is_jstr(type, "video") || is_jstr(type, "video_url") || chat_part_has_nonnull(bit, "video") ||
-        chat_part_has_nonnull(bit, "video_url"))
+    const bool untyped = !type || type->type == JSON_NULL;
+    if (is_jstr(type, "video") || is_jstr(type, "video_url") ||
+        (untyped && (chat_part_has_nonnull(bit, "video") || chat_part_has_nonnull(bit, "video_url"))))
       return osmos_fail(err, "%s",
                         system ? "System message cannot contain videos."
                                : "a video: osmos reads text only (no vision placeholder rendered)");
-    if (is_jstr(type, "audio") || is_jstr(type, "audio_url") || chat_part_has_nonnull(bit, "audio") ||
-        chat_part_has_nonnull(bit, "audio_url"))
+    if (is_jstr(type, "audio") || is_jstr(type, "audio_url") ||
+        (untyped && (chat_part_has_nonnull(bit, "audio") || chat_part_has_nonnull(bit, "audio_url"))))
       return osmos_fail(err, "%s",
                         system ? "System message cannot contain audio."
                                : "an audio: osmos reads text only (no audio placeholder rendered)");

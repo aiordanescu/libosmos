@@ -129,7 +129,7 @@ bool answer_open_stream(Answer *s, const char *head)
   if (!build_chunk(s, "{\"role\": \"assistant\", \"content\": \"\"}", NULL, ""))
     return false;
   if (http_stream_open_raw_h(s->http, head, s->scratch.p, s->scratch.n))
-    s->wrote_any = true;
+    s->opened = s->wrote_any = true;
   else
     s->gone = true;
   return !s->gone;

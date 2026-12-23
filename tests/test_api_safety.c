@@ -2241,6 +2241,24 @@ static void test_0362_openai_compat_and_http(void)
     http_head_free(&rd);
   }
 
+  /* 7. POST /health with a non-zero body returns 405 (not 400), consistent with /v1/models and /metrics */
+  {
+    Api a = {0};
+    snprintf(a.boot_tag, sizeof a.boot_tag, "tst-");
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    const char *req = "POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi";
+    CHECK(write(sv[1], req, strlen(req)) == (ssize_t)strlen(req));
+    shutdown(sv[1], SHUT_WR);
+    Http h = {.fd = sv[0]};
+    server_handle_conn(&a, &h);
+    close(sv[0]);
+    char resp[1024] = "";
+    const ssize_t rn = read(sv[1], resp, sizeof resp - 1);
+    close(sv[1]);
+    CHECK(rn > 0 && strstr(resp, "HTTP/1.1 405") && strstr(resp, "X-Request-Id: req-tst-"));
+  }
+
   printf("  0.36.2 OpenAI compat (fields, reasoning, error schema, Bearer SP, X-Request-Id) ok\n");
 }
 

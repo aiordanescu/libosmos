@@ -418,7 +418,7 @@ void api_chat(Api *a, Http *h)
     if (s.oom)
     {
       engine_mark_error(&a->engine, r);
-      if (rq.stream)
+      if (rq.stream && s.opened)
         http_stream_event(h->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
       else
         http_error(h, 500, "out of memory");
@@ -480,6 +480,8 @@ void api_chat(Api *a, Http *h)
         if (!parsed)
           answer_flush(&s);
         reply_stream_end(&s, &rq, r, m, n);
+        if (s.oom)
+          engine_mark_error(&a->engine, r);
       }
       else
         reply_whole(&s, r, m, n);

@@ -90,6 +90,8 @@ bool qchat_parse_with_refused(const char *text, const char *shape, size_t len, C
     body_len = len - en;
   else if (en2 && len >= en2 && !memcmp(shape + len - en2, eos2, en2))
     body_len = len - en2;
+  else if (eos2)
+    return osmos_fail(err, "no end of turn (" QCHAT_EOS " or %s)", eos2);
   else
     return osmos_fail(err, "%s", "no end of turn (" QCHAT_EOS ")");
   Span body = {shape, body_len}, reasoning = {shape, 0};

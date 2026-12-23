@@ -191,6 +191,25 @@ static void decode_jpeg_exif(void)
   VisionImage *im = vision_image_decode(bad_buf, bn + sizeof bad_app1, 1000, err);
   assert(im && im->width == 24 && im->height == 16 && quad_color(im, 2, 2) == 'R');
   vision_image_destroy(im);
+  /* Non-0xFF garbage byte before a fake 0xE1 marker must stop EXIF scan (no desync / false rotation) */
+  uint8_t pad_app1[37];
+  pad_app1[0] = 0x42; /* non-0xFF stray byte */
+  uint8_t rot6[36] = {
+      0xff, 0xe1, 0x00, 34, 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0,
+      0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+  };
+  memcpy(pad_app1 + 1, rot6, sizeof rot6);
+  uint8_t pad_buf[8192 + sizeof pad_app1];
+  memcpy(pad_buf, base, 2);
+  memcpy(pad_buf + 2, pad_app1, sizeof pad_app1);
+  memcpy(pad_buf + 2 + sizeof pad_app1, base + 2, bn - 2);
+  err[0] = 0;
+  im = vision_image_decode(pad_buf, bn + sizeof pad_app1, 1000, err);
+  if (im)
+  {
+    assert(im->width == 24 && im->height == 16 && quad_color(im, 2, 2) == 'R');
+    vision_image_destroy(im);
+  }
   printf("  jpeg exif: orientations 1..8 (LE & BE) match Pillow exif_transpose; malformed APP1 safe\n");
 }
 

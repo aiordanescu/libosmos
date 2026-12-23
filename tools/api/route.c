@@ -222,10 +222,10 @@ void server_handle_conn(Api *a, Http *h)
                         NULL, NULL, NULL);
   if (route == ROUTE_HEALTH)
   {
-    if (rd.chunked || rd.content_len)
-      return refuse_early(h, &rd, 400, "/health takes no request body", NULL, NULL, NULL);
     if (!get && !head)
       return refuse_early(h, &rd, 405, "method not allowed", NULL, NULL, "Allow: GET, HEAD\r\n");
+    if (rd.chunked || rd.content_len)
+      return refuse_early(h, &rd, 400, "/health takes no request body", NULL, NULL, NULL);
     http_head_free(&rd);
     const bool ready = engine_ready(&a->engine, NULL);
     const char *b = ready ? "{\"status\": \"ok\"}" : "{\"status\": \"loading\"}";

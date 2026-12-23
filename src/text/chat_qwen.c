@@ -89,7 +89,8 @@ static bool content(const Json *c, bool system, JsonBuf *t, char *err)
       json_puts(t, QCHAT_IMAGE);
       continue;
     }
-    if (json_get(it, "video") || is_jstr(type, "video"))
+    const bool untyped = !type || type->type == JSON_NULL;
+    if (is_jstr(type, "video") || (untyped && chat_part_has_nonnull(it, "video")))
       return osmos_fail(err, "%s", system ? "System message cannot contain videos."
                                     : "a video: osmos reads text only (no vision placeholder rendered)");
     const Json *text = json_get(it, "text");

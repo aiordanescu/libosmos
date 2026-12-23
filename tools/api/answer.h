@@ -52,6 +52,7 @@ typedef struct Answer
   Phase cut;       /* phase DONE was reached in (a flush sends held bytes in this field) */
   bool begun;      /* phase has streamed text (until then a trimming dialect skips leading whitespace) */
   bool boundary;   /* block-shaped dialect: next bytes are a block header */
+  bool opened;     /* HTTP 200 SSE response headers have been written to fd */
   bool wrote_any;  /* set whenever bytes are written to fd (used by reply_more for keep-alive timer) */
   bool gone;       /* client closed connection or local OOM aborted the stream */
   bool oom;        /* local OOM caused gone (fail closed) */

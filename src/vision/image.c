@@ -87,6 +87,8 @@ static uint8_t jpeg_exif_orientation(const uint8_t *b, size_t len)
   size_t pos = 2;
   while (pos + 2 <= len)
   {
+    if (b[pos] != 0xff)
+      break;
     while (pos < len && b[pos] == 0xff)
       pos++;
     if (pos >= len)
@@ -99,7 +101,7 @@ static uint8_t jpeg_exif_orientation(const uint8_t *b, size_t len)
     if (pos + 2 > len)
       break;
     const uint16_t seglen = rd16(b + pos, false);
-    if (seglen < 2 || pos + seglen > len)
+    if (seglen < 2 || seglen > len - pos)
       break;
     const uint8_t *seg = b + pos + 2;
     const size_t slen = (size_t)seglen - 2;
