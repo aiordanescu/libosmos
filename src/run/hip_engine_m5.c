@@ -119,7 +119,7 @@ static uint64_t m5_total_need_est(const M5Weights *w, const OsmosOptions *o, boo
   }
   if (o->dense_quant != OSMOS_DQ_NONE)
   {
-    const bool w4 = o->int4;
+    const bool w4 = o->int4, sens = osmos_dq_takes_sensitive(o->dense_quant);
     if (w->output != w->embed)
       m5_sub_dq(&b, w->output, o->dense_quant, false);
     for (int l = 0; l < g->n_layers; l++)
@@ -130,24 +130,30 @@ static uint64_t m5_total_need_est(const M5Weights *w, const OsmosOptions *o, boo
       else
       {
         m5_sub_dq(&b, L->dsa.q, o->dense_quant, w4);
-        m5_sub_dq(&b, L->dsa.k, o->dense_quant, false);
-        m5_sub_dq(&b, L->dsa.v, o->dense_quant, false);
-        m5_sub_dq(&b, L->dsa.out, o->dense_quant, false);
+        if (sens)
+        {
+          m5_sub_dq(&b, L->dsa.k, o->dense_quant, false);
+          m5_sub_dq(&b, L->dsa.v, o->dense_quant, false);
+          m5_sub_dq(&b, L->dsa.out, o->dense_quant, false);
+        }
       }
       if (g->ffn_kind[l] == M5_FFN_DENSE)
         m5_sub_dq(&b, L->ffn_up, o->dense_quant, w4), m5_sub_dq(&b, L->ffn_down, o->dense_quant, w4);
-      else if (g->ffn_kind[l] == M5_FFN_MOE)
+      else if (g->ffn_kind[l] == M5_FFN_MOE && sens)
         m5_sub_dq(&b, L->moe.sh_up, o->dense_quant, w4), m5_sub_dq(&b, L->moe.sh_down, o->dense_quant, w4);
     }
     if (inline_mtp && g->mtp_layers > 0)
     {
       const M5MtpLayer *m = &w->mtp;
       m5_sub_dq(&b, m->dsa.q, o->dense_quant, false);
-      m5_sub_dq(&b, m->dsa.k, o->dense_quant, false);
-      m5_sub_dq(&b, m->dsa.v, o->dense_quant, false);
-      m5_sub_dq(&b, m->dsa.out, o->dense_quant, false);
-      m5_sub_dq(&b, m->moe.sh_up, o->dense_quant, false);
-      m5_sub_dq(&b, m->moe.sh_down, o->dense_quant, false);
+      if (sens)
+      {
+        m5_sub_dq(&b, m->dsa.k, o->dense_quant, false);
+        m5_sub_dq(&b, m->dsa.v, o->dense_quant, false);
+        m5_sub_dq(&b, m->dsa.out, o->dense_quant, false);
+        m5_sub_dq(&b, m->moe.sh_up, o->dense_quant, false);
+        m5_sub_dq(&b, m->moe.sh_down, o->dense_quant, false);
+      }
     }
   }
   const uint32_t kvt = o->kv_tokens ? o->kv_tokens : o->max_ctx;

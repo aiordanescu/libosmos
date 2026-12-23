@@ -266,8 +266,10 @@ bool ink2_upload(Ink2Forward *f, char *err)
     mark_raw(m, want, L->rel), mark_raw(m, want, L->out), mark_raw(m, want, L->gate);
     mark_raw(m, want, L->sink), mark_raw(m, want, L->router);
     mark_raw(m, want, L->k_conv_proj), mark_raw(m, want, L->v_conv_proj);
-    /* Eligible for dynamic dense quant: q/k/v/out/gate + output (keep embed, router, rel, sink, conv_proj, ctrl_* in source precision) */
-    mark_raw(m, dq_want, L->q), mark_raw(m, dq_want, L->k), mark_raw(m, dq_want, L->v);
+    /* Eligible for dynamic dense quant: q/out/gate + output, and k/v under Q8_0 only (keep embed, router, rel, sink, conv_proj, ctrl_* in source precision) */
+    mark_raw(m, dq_want, L->q);
+    if (osmos_dq_takes_sensitive(f->dq_mode))
+      mark_raw(m, dq_want, L->k), mark_raw(m, dq_want, L->v);
     mark_raw(m, dq_want, L->out), mark_raw(m, dq_want, L->gate);
     /* Keep state-boundary projections (KV writers k/v, post-attention out, and loop ctrl_*) in source precision */
     mark_raw(m, w4_want, L->q), mark_raw(m, w4_want, L->rel), mark_raw(m, w4_want, L->gate);

@@ -215,18 +215,20 @@ static uint64_t t_bytes_w4(const M5Forward *f, const GgufTensor *t, bool eligibl
 
 static uint64_t dsa_bytes(const M5Forward *f, const M5DsaTensors *d, bool w4_dense)
 {
-  return t_bytes_dq(f, d->q, true, w4_dense) + t_bytes_dq(f, d->k, true, false) + t_bytes_dq(f, d->v, true, false) +
-         t_bytes_dq(f, d->out, true, false) + t_bytes(d->ix_q_norm_w) + t_bytes(d->ix_q_norm_b) + t_bytes(d->ix_q) +
+  const bool sens = osmos_dq_takes_sensitive(f->dq_mode);
+  return t_bytes_dq(f, d->q, true, w4_dense) + t_bytes_dq(f, d->k, sens, false) + t_bytes_dq(f, d->v, sens, false) +
+         t_bytes_dq(f, d->out, sens, false) + t_bytes(d->ix_q_norm_w) + t_bytes(d->ix_q_norm_b) + t_bytes(d->ix_q) +
          t_bytes(d->ix_k) + t_bytes(d->ix_k_norm_w) + t_bytes(d->ix_k_norm_b) + t_bytes(d->ix_w);
 }
 
 static uint64_t moe_bytes(const M5Forward *f, const M5MoeTensors *m, bool w4_dense)
 {
   const bool w4_exp = f->int4 && !f->int4_dense;
+  const bool sens = osmos_dq_takes_sensitive(f->dq_mode);
   return t_bytes(m->sc_norm) + t_bytes(m->router) + t_bytes(m->router_bias) + t_bytes_w4(f, m->lat_down, w4_dense) +
          t_bytes(m->lat_norm) + t_bytes_w4(f, m->lat_up, w4_dense) + t_bytes_w4(f, m->exp_up, w4_exp) +
-         t_bytes_w4(f, m->exp_down, w4_exp) + t_bytes_dq(f, m->sh_up, true, w4_dense) +
-         t_bytes_dq(f, m->sh_down, true, w4_dense);
+         t_bytes_w4(f, m->exp_down, w4_exp) + t_bytes_dq(f, m->sh_up, sens, w4_dense) +
+         t_bytes_dq(f, m->sh_down, sens, w4_dense);
 }
 
 static uint64_t layer_weight_bytes(const M5Forward *f, int l, uint32_t kv_pages, uint32_t lanes)

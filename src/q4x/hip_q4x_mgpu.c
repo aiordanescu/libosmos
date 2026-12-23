@@ -70,7 +70,8 @@ static uint64_t layer_weight_bytes(const Q4xForward *f, int l, uint32_t kv_pages
   {
     const uint64_t kv_slab = (uint64_t)kv_pages * KV_PAGE_TOKENS * sb.kv_row;
     const uint64_t ix_slab = (uint64_t)kv_pages * (KV_PAGE_TOKENS / (uint32_t)g->ix_ratio) * sb.ix_block;
-    b += t_w4_bytes(f, L->q, w4d, true) + t_w4_bytes(f, L->k, false, true) + t_w4_bytes(f, L->v, false, true) +
+    const bool sens = osmos_dq_takes_sensitive(f->dq_mode);
+    b += t_w4_bytes(f, L->q, w4d, true) + t_w4_bytes(f, L->k, false, sens) + t_w4_bytes(f, L->v, false, sens) +
          t_w4_bytes(f, L->out, false, true) +
          t_bytes(L->q_norm) + t_bytes(L->k_norm) +
          t_bytes(L->ix_k) + t_bytes(L->ix_q) +

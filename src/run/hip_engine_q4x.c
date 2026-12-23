@@ -132,8 +132,11 @@ static uint64_t q4x_total_need_est(const Model *m, const OsmosOptions *o, bool h
       else
       {
         q4x_sub_dq(&bytes, L->q, o->dense_quant, o->int4);
-        q4x_sub_dq(&bytes, L->k, o->dense_quant, false);
-        q4x_sub_dq(&bytes, L->v, o->dense_quant, false);
+        if (osmos_dq_takes_sensitive(o->dense_quant))
+        {
+          q4x_sub_dq(&bytes, L->k, o->dense_quant, false);
+          q4x_sub_dq(&bytes, L->v, o->dense_quant, false);
+        }
         q4x_sub_dq(&bytes, L->out, o->dense_quant, false);
       }
       q4x_sub_dq(&bytes, L->sh_gate, o->dense_quant, o->int4);

@@ -54,6 +54,10 @@ const char *osmos_dq_name(OsmosDenseQuant mode);
    Never up-quantizes or re-quantizes weights already at or below the target bpw. */
 uint32_t osmos_dq_target_type(OsmosDenseQuant mode, uint32_t src_type, uint64_t rows, uint64_t cols);
 
+/* Whether `mode` may quantize the projections most sensitive to rounding: the K/V writers of every family, and
+   Mistral 5's DSA output and shared experts. Q8_0 may; Q5_K leaves them in source precision. */
+bool osmos_dq_takes_sensitive(OsmosDenseQuant mode);
+
 /* Exact byte size of a matrix [rows, cols] in `target_type` (QTYPE_Q8_0, QTYPE_Q5_K, OSMOS_DQ_TYPE_Q5_KR), or 0. */
 uint64_t osmos_dq_bytes(uint32_t target_type, uint64_t rows, uint64_t cols);
 

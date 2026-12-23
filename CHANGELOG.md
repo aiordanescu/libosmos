@@ -13,7 +13,8 @@ Promotes `--q8-dense` and `--q5k-dense` from static, per-pack downloaded overlay
   - Warp-parallel `pack_q8_0_kernel` and 256-thread in-warp `pack_q5k_kernel<T, kRepack>` implementing ggml's `make_qkx3_quants` (37-step importance-weighted least-squares search) + `make_qp_quants8` directly into canonical `Q5_K` or 16×256 tiled `QUANT_Q5_KR` in a single DRAM pass across 7 source dtypes (`F32`, `BF16`, `MXFP8`, `FP8_128`, `F8_E4M3`, `Q8_0`, `Q6_K`), verified to 6 significant digits against CPU `ggml` reference and **0 register spills** via `-Rpass-analysis=kernel-resource-usage` (portable across HIP & CUDA via `kernels/port.h`).
   - Streaming chunked disk-to-quantized-GPU uploader (`gpu_upload_table_dq` / `gpu_read_tensor_dq_fd` in `src/mem/hip_upload.c`) reusing bounded 64 MiB (`GPU_READ_PIECE`; 256 MiB for `ink2`) pinned/device staging buffers so peak load memory stays bounded even on 95B–768B models.
 - **All 8 model families integrated (`src/{lfm3,mc5,ink2,mg,q4x,m5,ds4,hy4}/`, `src/run/hip_engine*.c`):**
-  - Every family defines its own state-boundary precision allowlist (keeping embeddings, routers, norms, convs, indexers, tiny residual/control gates, and architecture-specific sensitive boundaries — e.g., `m5` GDP `{gdp_decay, gdp_beta, gdp_out}` & MoE latent `{ffn_lat_down, ffn_lat_up}`, `ds4` early-layer shared experts `L < 2*n_layers/3` & KV projections, `q4x`/`hy4`/`ink2`/`mc5` K/V/SSM/attention state boundaries — in source precision).
+  - Every family defines its own state-boundary precision allowlist (keeping embeddings, routers, norms, convs, indexers, tiny residual/control gates, and architecture-specific sensitive boundaries — e.g., `m5` GDP `{gdp_decay, gdp_beta, gdp_out}` & MoE latent `{ffn_lat_down, ffn_lat_up}`, `ds4` early-layer shared experts `L < 2*n_layers/3` & KV projections, `hy4` K/V writers — in source precision).
+  - `--q5k-dense` also keeps the projections most sensitive to rounding in source precision (`osmos_dq_takes_sensitive()`): the K/V writers of `lfm3`/`mc5`/`ink2`/`mg`/`q4x`/`m5`, and `m5`'s DSA output and shared experts. `--q8-dense` still takes them.
   - Unifies `osmos_identity()` across all 8 families: mixes `dq_mode`, quantized tensor counts `(n_q5k, n_q8)`, and `calib_id` only when at least one tensor actually changes precision, so no-op flags (e.g. `--q8-dense` on a `Q8_0` pack or `--q5k-dense` on a `Q4_K` pack) preserve base slot/cache identity.
   - Exposes `OsmosStats.dense_quant` (`osmos-serve` logs `NOTE dense-quant: ...`), mixes `dense_quant` + `calib` into `fit_hint.c`, and validates `calib` in `osmos-api --check` (`tools/api/{config.h,config_read.c,config_argv.c,main.c}`, `tools/serve/{cli.c,cli.h,main.c,drive.py}`).
 
@@ -35,7 +36,7 @@ Promotes `--q8-dense` and `--q5k-dense` from static, per-pack downloaded overlay
 - **Orphaned tool-call repair without mutating request JSON (`tools/api/loop_fmt.c`):** `make_orphan_msg` now preserves the call's function `"name"` (needed by Inkling 2), and `loop_fill_view_create` clones any assistant message containing an ID-less orphaned call with a unique non-colliding `"osmos_orphan_<N>"` ID on both the call and synthetic tool result (turning HTTP 400 into HTTP 200 on Mistral 5 and Muse).
 - **Out-of-order multimodal `tool` image binding (`src/text/{chat_m5_read.c,chat_qwen4.c}`, `tools/api/{dialect.h,dialect.c,image.h,image.c,chat.c}`):** Exported `m5chat_message_order()` and `q4chat_message_order()` behind `Dialect.msg_order` + `api_images_read_ordered()`, ensuring `im.v[]` image hashes always bind in the exact reordered placeholder order emitted by Mistral 5 and Qwen 4.
 - **Per-dialect parser & input-safety fixes:**
-  - **Inkling 2 (`src/text/chat_ink2_parse.c`):** Added `bool called` guard rejecting post-tool-call blocks (matching Muse and streaming `PHASE_DONE`).
+  - **Inkling 2 (`src/text/chat_ink2_parse.c`):** Text or thinking after a tool call is dropped and the calls are kept, in whole and streamed replies alike (the stream already stops at the first call).
   - **Muse ATEM (`src/text/chat_muse_parse.c`):** Allowed `to=tool` recipients (validated via `chat_name_clean`) and parsed `<atem:parameter>...</atem:parameter>` sequentially so `</atem:invoke>` inside a parameter value never truncates the call.
   - **DeepSeek DSML (`src/text/{chat_impl.h,chat_tools.c,chat_parse.c}`):** Shared `chat_dsml_attr_ok()` and enforced it on turn-1 parsed parameter names.
   - **MiniCPM5 XML (`include/osmos/text/chat_mc5.h`, `src/text/chat_mc5_parse.c`, `tools/api/dialect.c`):** Exported `MCHAT_CALL_OPEN` (`"<function name=\""`) so prose `<function>` no longer triggers HTTP 500, and tolerated ASCII whitespace around XML tags (`take_ws`).
@@ -48,23 +49,26 @@ Promotes `--q8-dense` and `--q5k-dense` from static, per-pack downloaded overlay
 | Family · Pack | Calib time & tensors | Mode | VRAM (GiB) | Load (s) | KLD mean | KLD med | KLD p99 | Top-1 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `lfm3` · `osmos1.7b-BF16` | 2.01 s · 154 | `--q8-dense` | 2.30 *(−1.28)* | 0.98 | 0.000296 | 0.000104 | 0.002522 | 99.61% |
-| | | `--q5k-dense` → **`+calib`** | 1.72 *(−1.86)* | 2.47 | `0.011315 →` **0.009594** *(−15.2%)* | **0.003465** | **0.076011** | **96.86%** |
-| `lfm3` · `osmos1.7b-q8` | 0.40 s · 154 | `--q5k-dense` → **`+calib`** | 1.48 *(−0.32)* | 2.17 | `0.016475 →` **0.013506** *(−18.0%)* | **0.010416** | **0.061590** | **93.73%** |
-| `mc5` · `minicpm5` | 1.23 s · 252 | `--q5k-dense` → **`+calib`** | 14.71 *(−0.38)* | 3.91 | `0.051973 →` **0.027848** *(−46.4%)* | **0.017243** | **0.175651** | **90.59%** |
+| | | `--q5k-dense` → **`+calib`** | 1.75 *(−1.83)* | 2.50 | `0.013166 →` **0.010716** *(−18.6%)* | **0.008706** | **0.039253** | **92.94%** |
+| `lfm3` · `osmos1.7b-q8` | 0.40 s · 154 | `--q5k-dense` → **`+calib`** | 1.50 *(−0.31)* | 2.19 | `0.014752 →` **0.012865** *(−12.8%)* | **0.010164** | **0.054947** | **92.94%** |
+| `mc5` · `minicpm5` | 1.23 s · 252 | `--q5k-dense` → **`+calib`** | 14.74 *(−0.37)* | 4.17 | `0.038121 →` **0.024222** *(−36.5%)* | **0.017597** | **0.150389** | **90.59%** |
 | `ink2` · `inkling-2-mini` | 3.17 s · 345 | `--q8-dense` | 16.80 *(−0.95)* | 3.42 | 0.001940 | 0.000670 | 0.020950 | 98.04% |
-| | | `--q5k-dense` → **`+calib`** | 16.44 *(−1.31)* | 4.35 | `0.006814 →` **0.005238** *(−23.1%)* | **0.002355** | **0.043049** | **96.86%** |
-| `q4x` · `osmos35b` | 1.71 s · 605 | `--q5k-dense` → **`+calib`** | 52.49 *(−0.64)* | 12.82 | `0.012759 →` **0.009229** *(−27.7%)* | **0.006156** | **0.056498** | **94.12%** |
+| | | `--q5k-dense` → **`+calib`** | 16.63 *(−1.17)* | 4.27 | `0.004202 →` **0.003606** *(−14.2%)* | **0.001825** | **0.024604** | **97.65%** |
+| `q4x` · `osmos35b` | 1.71 s · 605 | `--q5k-dense` → **`+calib`** | 52.54 *(−0.63)* | 12.69 | `0.012548 →` **0.010054** *(−19.9%)* | **0.006578** | **0.071778** | **96.08%** |
 | `q4x` · `qwen4-gsq` | 1.87 s · 465 | `--q8-dense` | 52.50 *(−0.02)* | 10.91 | 0.010348 | 0.002778 | 0.112283 | 96.86% |
-| | | `--q5k-dense` → **`+calib`** | 52.38 *(−0.13)* | 11.69 | `0.019886 →` **0.017741** *(−10.8%)* | **0.008510** | **0.155532** | **95.69%** |
-| `q4x` · `qwen4-q4` | 2.29 s · 465 | `--q5k-dense` → **`+calib`** | 59.35 *(−0.64)* | 13.91 | `0.028611 →` **0.026389** *(−7.8%)* | **0.012736** | **0.240985** | **92.55%** |
+| | | `--q5k-dense` → **`+calib`** | 52.45 *(−0.11)* | 11.54 | `0.019059 →` **0.016473** *(−13.6%)* | **0.007655** | **0.147257** | **96.08%** |
+| `q4x` · `qwen4-q4` | 2.29 s · 465 | `--q5k-dense` → **`+calib`** | 59.40 *(−0.63)* | 13.79 | `0.030530 →` **0.023887** *(−21.8%)* | **0.011529** | **0.190917** | **90.59%** |
 | `q4x` · `qwen4-fp8` | 2.18 s · 605 | `--q8-dense` | 73.05 *(−1.67)* | 14.81 | 0.010972 | 0.002968 | 0.110514 | 97.65% |
-| | | `--q5k-dense` → **`+calib`** | 72.41 *(−2.31)* | 16.50 | `0.033622 →` **0.026631** *(−20.8%)* | **0.012391** | **0.255175** | **90.20%** |
+| | | `--q5k-dense` → **`+calib`** | 72.48 *(−2.29)* | 16.43 | `0.028743 →` **0.030083** *(+4.7%)* | **0.011743** | **0.322143** | **90.59%** |
 | `m5` · `nemochonk-nano` | 3.53 s · 349 | `--q8-dense` | 50.68 *(−2.29)* | 9.69 | 0.002041 | 0.000826 | 0.018822 | 97.25% |
-| | | `--q5k-dense` → **`+calib`** | 49.43 *(−3.53)* | 13.11 | `0.010908 →` **0.008679** *(−20.4%)* | **0.006051** | **0.045961** | **94.90%** |
+| | | `--q5k-dense` → **`+calib`** | 49.72 *(−3.28)* | 12.24 | `0.007603 →` **0.005407** *(−28.9%)* | **0.003848** | **0.034569** | **95.29%** |
 | `m5` · `nemochonk-q1` | 3.05 s · 349 | `--q8-dense` | 25.97 *(−2.29)* | 5.43 | 0.001669 | 0.000926 | 0.011467 | 96.47% |
-| | | `--q5k-dense` → **`+calib`** | 24.72 *(−3.53)* | 8.89 | `0.009815 →` **0.008929** *(−9.0%)* | **0.006162** | **0.061526** | **92.16%** |
+| | | `--q5k-dense` → **`+calib`** | 25.02 *(−3.28)* | 8.05 | `0.005926 →` **0.005381** *(−9.2%)* | **0.003928** | **0.030798** | **95.29%** |
 | | *(2.0 GB static ref)* | `static-q5k` | 25.10 *(−3.16)* | 4.92 | 0.005673 | 0.004687 | 0.027033 | 93.33% |
 | `ds4` · `osmos-evo-1214-s` | 42.84 s · 334 | `--q5k-dense` → **`+calib`** | 63.88 *(−0.63 dense)* | 7.52 | `0.019776 →` **0.017565** *(−11.2%)* | **0.010129** | **0.111548** | **90.59%** |
+
+- **What keeping the sensitive projections costs and buys (4,096-tok held-out `README.md`, `--q5k-dense --calib`, all projections in Q5_K → K/V and `m5` DSA out + shared experts kept):** KLD `nemochonk-q1` `0.007036 → 0.003996` (2.0 GB static overlay: `0.004058`), `minicpm5` `0.019363 → 0.017506`, `inkling-2-mini` `0.006694 → 0.006029`, `qwen4-fp8` `0.029956 → 0.027420`, `osmos35b` `0.008799 → 0.008478`, for `0.25` GiB on `nemochonk-q1`, `0.13` GiB on `inkling-2-mini` and `≤ 0.02` GiB on the rest. Plain decode at `S=1 / 8` moves `42.5 / 135 → 40.6 / 134` (`nemochonk-q1`), `78.0 / 275 → 77.2 / 273` (`minicpm5`), `39.8 / 129 → 37.9 / 127` (`inkling-2-mini`), `144.8 / 510 → 145.2 / 498` (`osmos1.7b-q8`). Over 24 prompts at `S=8`, `minicpm5` draft acceptance goes `58.3% → 73.1%` (lossless `75.3%`) and drafted decode `485 → 524 tok/s`.
+- **The `--q5k+cal` decode and session numbers below, except `ds4`'s, were measured before K/V stayed in source precision;** expect plain decode within 5% of them. On `osmos1.7b-q8`, Q5_K is faster at `S=1` (`+35%`) and slower at `S=8` (`−19%`): use the base pack for many streams.
 
 - **12-pack multi-stream decode throughput (`decode_bench.py`, `2048/128`, `ctx=32768`, `S=1/2/4/8` `tok/s`, `31/31` runs `0` errors & `0` hash diffs, 100% 0-ULP `plain == drafted`; `q4x` reports `clean` due to early EOS on one prompt):**
 

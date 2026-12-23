@@ -31,6 +31,10 @@ int main(void)
 
   /* 2. Target-type policy matrix (never up-quantizes; falls back to Q8_0 on non-256-aligned BF16 under Q5K) */
   CHECK(osmos_dq_target_type(OSMOS_DQ_NONE, QTYPE_BF16, 256, 256) == 0);
+  /* Sensitive projections (K/V writers, m5 DSA out + shared experts): Q8_0 only, never Q5_K */
+  CHECK(!osmos_dq_takes_sensitive(OSMOS_DQ_NONE));
+  CHECK(osmos_dq_takes_sensitive(OSMOS_DQ_Q8));
+  CHECK(!osmos_dq_takes_sensitive(OSMOS_DQ_Q5K));
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q8, QTYPE_BF16, 256, 256) == QTYPE_Q8_0);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q8, QTYPE_F32, 32, 64) == QTYPE_Q8_0);
   CHECK(osmos_dq_target_type(OSMOS_DQ_Q8, QTYPE_Q8_0, 256, 256) == 0);

@@ -100,8 +100,9 @@ uint32_t q4x_dq_target(const Q4xForward *f, const GgufTensor *t)
       if (L->gate == L->qkv && ((ch % MM_TILE) != 0 || (in % MM_TILE) != 0))
         fused_qg_unaligned = true;
     }
-    else if (t == L->ssm_out || t == L->q || t == L->k || t == L->v || t == L->out || t == L->sh_gate ||
-             t == L->sh_up || t == L->sh_down)
+    else if (t == L->k || t == L->v)
+      eligible = osmos_dq_takes_sensitive(f->dq_mode);
+    else if (t == L->ssm_out || t == L->q || t == L->out || t == L->sh_gate || t == L->sh_up || t == L->sh_down)
       eligible = true;
   }
   if (!eligible)

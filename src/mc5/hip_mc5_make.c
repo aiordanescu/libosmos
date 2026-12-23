@@ -62,8 +62,10 @@ static bool mc5_dq_eligible(const Mc5Forward *f, const GgufTensor *t)
   for (int l = 0; l < g->n_layers; l++)
   {
     const Mc5Layer *L = &w->layer[l];
-    if (t == L->q || t == L->gate || t == L->k || t == L->v || t == L->out)
+    if (t == L->q || t == L->gate || t == L->out)
       return true;
+    if (t == L->k || t == L->v)
+      return osmos_dq_takes_sensitive(f->dq_mode);
     if (l < g->n_dense && (t == L->ffn_gate || t == L->ffn_up || t == L->ffn_down))
       return true;
     if (l >= g->n_dense && (t == L->sh_gate || t == L->sh_up || t == L->sh_down))

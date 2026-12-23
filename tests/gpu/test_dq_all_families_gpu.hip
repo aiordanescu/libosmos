@@ -42,20 +42,21 @@ struct DqPack {
   uint64_t budget_gib;  // for streaming MoE families (0 = FIT_BUDGET_NOW)
   bool calib_no_int8;   // true on stock Q4_K Muse where default W4A8 repacks all matrices to FQ4
   bool expect_q5k;      // true if pack has weights > Q5_K that should dynamically quantize
+  const char* q5k_note; // exact Q5_K tensor count: the sensitive projections (K/V, m5 out + shared) stay out, or NULL
 };
 
 static const DqPack kPacks[] = {
-    {"lfm3", "/Models/osmos/osmos1.7b/osmos1.7b-BF16.gguf", nullptr, nullptr, 0, false, true},
-    {"mc5", "/Models/osmos/minicpm5/MiniCPM5-15B-A2.5B-Q8_0.gguf", nullptr, nullptr, 0, false, true},
-    {"ink2", "/Models/osmos/inkling-2-mini/Inkling-2-Mini-00001-of-00002.gguf", nullptr, nullptr, 0, false, true},
-    {"mg", "/Models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", nullptr, nullptr, 0, true, false},
+    {"lfm3", "/Models/osmos/osmos1.7b/osmos1.7b-BF16.gguf", nullptr, nullptr, 0, false, true, "(132 Q5_KR,"},
+    {"mc5", "/Models/osmos/minicpm5/MiniCPM5-15B-A2.5B-Q8_0.gguf", nullptr, nullptr, 0, false, true, "(169 Q5_KR,"},
+    {"ink2", "/Models/osmos/inkling-2-mini/Inkling-2-Mini-00001-of-00002.gguf", nullptr, nullptr, 0, false, true, "(73 Q5_KR,"},
+    {"mg", "/Models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", nullptr, nullptr, 0, true, false, nullptr},
     {"q4x", "/Models/qwen4-35b-a3b-fp8/Qwen4-35B-A3B-FP8.gguf",
-     "/Models/osmos/qwen4-35b-a3b/Qwen4-35B-A3B-engram-BF16.gguf_file", nullptr, 0, false, true},
-    {"m5", "/Models/nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf", nullptr, nullptr, 0, false, true},
+     "/Models/osmos/qwen4-35b-a3b/Qwen4-35B-A3B-engram-BF16.gguf_file", nullptr, 0, false, true, "(231 Q5_KR,"},
+    {"m5", "/Models/nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf", nullptr, nullptr, 0, false, true, "(81 Q5_KR,"},
     {"ds4", "/Models/osmos/osmos-evo-1214-s/DeepSeek-V4.1-Flash-1214-osmos-evo-s-00001-of-00005.gguf",
      "/Models/osmos/osmos-evo-1214-s/DeepSeek-V4.1-Flash-1214-engram-MXFP8.gguf_file",
-     "/Models/osmos/osmos-evo-1214-s/osmos-picks.bin", 64, false, true},
-    {"hy4", "/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf", nullptr, nullptr, 24, false, true},
+     "/Models/osmos/osmos-evo-1214-s/osmos-picks.bin", 64, false, true, nullptr},
+    {"hy4", "/Models/osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf", nullptr, nullptr, 24, false, true, nullptr},
 };
 
 static std::string home_path(const char* rel) {
@@ -221,6 +222,7 @@ static bool test_pack(const DqPack& p) {
   const uint64_t id_q5 = check_mode(p, m, picks_ok, OSMOS_DQ_Q5K, nullptr, "q5k", opened, &note_q5);
   const uint64_t id_cal = check_mode(p, m, picks_ok, OSMOS_DQ_Q5K, cal_path.c_str(), "q5k+calib", opened, &note_cal);
 
+  std::printf("  %s: q5k %s\n", p.name, note_q5.c_str());
   CHECK(note_base.empty());
   if (!note_q8.empty())
     CHECK(id_q8 != id_base);
@@ -230,6 +232,7 @@ static bool test_pack(const DqPack& p) {
     CHECK(!note_q5.empty() && note_q5.find("Q5_K") != std::string::npos);
     CHECK(!note_cal.empty() && note_cal.find("calib") != std::string::npos);
     CHECK(id_q5 != id_base && id_q5 != id_q8);
+    if (p.q5k_note) CHECK(note_q5.find(p.q5k_note) != std::string::npos);
     CHECK(id_cal != id_q5);
   } else {
     CHECK(note_q5.empty() && note_cal.empty());

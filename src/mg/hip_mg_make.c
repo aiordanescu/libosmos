@@ -333,7 +333,9 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
       for (int l = 0; l < g->n_layers; l++)
       {
         const MgLayer *L = &w->layer[l];
-        mg_mark(m, dq_want, L->q), mg_mark(m, dq_want, L->k), mg_mark(m, dq_want, L->v);
+        mg_mark(m, dq_want, L->q);
+        if (osmos_dq_takes_sensitive(f->dq_mode))
+          mg_mark(m, dq_want, L->k), mg_mark(m, dq_want, L->v);
         mg_mark(m, dq_want, L->gate), mg_mark(m, dq_want, L->out);
         mg_mark(m, dq_want, L->ffn_gate), mg_mark(m, dq_want, L->ffn_up), mg_mark(m, dq_want, L->ffn_down);
         mg_mark(m, w4_want, L->q), mg_mark(m, w4_want, L->gate);

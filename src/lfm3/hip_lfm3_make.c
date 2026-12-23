@@ -51,8 +51,10 @@ static bool lfm3_dq_eligible(const Lfm3Forward *f, const GgufTensor *t)
     const Lfm3Layer *L = &w->layer[l];
     if (g->kind[l] == LFM3_CONV && (t == L->in_proj || t == L->out_proj))
       return true;
-    if (g->kind[l] != LFM3_CONV && (t == L->q || t == L->k || t == L->v || t == L->gate || t == L->out))
+    if (g->kind[l] != LFM3_CONV && (t == L->q || t == L->gate || t == L->out))
       return true;
+    if (g->kind[l] != LFM3_CONV && (t == L->k || t == L->v))
+      return osmos_dq_takes_sensitive(f->dq_mode);
     if (t == L->ffn_gate || t == L->ffn_up || t == L->ffn_down)
       return true;
   }

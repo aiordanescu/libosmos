@@ -45,6 +45,8 @@ static bool src_decodable(uint32_t ty)
   return ty == QTYPE_F32 || (qtype_paths(ty) & QTYPE_DECODE) != 0;
 }
 
+bool osmos_dq_takes_sensitive(OsmosDenseQuant mode) { return mode == OSMOS_DQ_Q8; }
+
 uint32_t osmos_dq_target_type(OsmosDenseQuant mode, uint32_t src_type, uint64_t rows, uint64_t cols)
 {
   if (mode == OSMOS_DQ_NONE || !rows || !cols || rows > UINT32_MAX || cols > UINT32_MAX || !src_decodable(src_type))

@@ -128,7 +128,7 @@ static bool m5_w4_will_take(const M5Forward *f, const GgufTensor *t)
 
 /* Eligible for dynamic dense quantization (--q8-dense / --q5k-dense): keep sensitive state-boundary projections
    (gdp_decay, gdp_beta, gdp_out, moe.lat_down, moe.lat_up, routers, DSA indexers, embed, MTP linear) in source
-   precision. */
+   precision. DSA k/v/out and the shared experts go to Q8_0 but never to Q5_K. */
 static bool m5_dq_eligible(const M5Forward *f, const GgufTensor *t)
 {
   const M5Weights *w = f->w;
@@ -145,18 +145,22 @@ static bool m5_dq_eligible(const M5Forward *f, const GgufTensor *t)
       if (t == L->gdp_qkv || t == L->gdp_o_gate)
         return true;
     }
-    else if (t == L->dsa.q || t == L->dsa.k || t == L->dsa.v || t == L->dsa.out)
+    else if (t == L->dsa.q)
       return true;
+    else if (t == L->dsa.k || t == L->dsa.v || t == L->dsa.out)
+      return osmos_dq_takes_sensitive(f->dq_mode);
     if (g->ffn_kind[l] == M5_FFN_DENSE && (t == L->ffn_up || t == L->ffn_down))
       return true;
     if (g->ffn_kind[l] == M5_FFN_MOE && (t == L->moe.sh_up || t == L->moe.sh_down))
-      return true;
+      return osmos_dq_takes_sensitive(f->dq_mode);
   }
   if (f->is_primary && f->has_mtp)
   {
     const M5MtpLayer *m = &w->mtp;
-    if (t == m->dsa.q || t == m->dsa.k || t == m->dsa.v || t == m->dsa.out || t == m->moe.sh_up || t == m->moe.sh_down)
+    if (t == m->dsa.q)
       return true;
+    if (t == m->dsa.k || t == m->dsa.v || t == m->dsa.out || t == m->moe.sh_up || t == m->moe.sh_down)
+      return osmos_dq_takes_sensitive(f->dq_mode);
   }
   return false;
 }
