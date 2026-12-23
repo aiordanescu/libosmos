@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.36.2]: Cross-Family Correctness, Vision Pipeline, Kernel Hardening & OpenAI API Compliance Pass
+
+Engine-wide correctness, contract-consolidation, and OpenAI API compliance pass extending the `v0.35.4`/`v0.35.5`/`v0.36.1` sweeps across all active model families (`q4x`, `m5`, `mc5`, `ink2`, `lfm3`, `ds4`, `mg`) while preserving strict **0-ULP determinism** (`plain == drafted`, `S=1..8`, `prefill == M=1 decode`, `rollback`/`mark`/`state`, `stream == whole`), **0 new kernel register spills**, **0 leaked GPU/pinned bytes**, and saved-state identity safety.
+
+### Vision Pipeline & Native Token Defaults (`src/vision/`, `kernels/vit.hip`, `tools/{serve,vision,api,install}/`)
+
+- **Native projector token defaults (`include/osmos/vision/vision.h`, `src/vision/{hip_vision.c,cuda_vision_none.c}`, `tools/{serve,api,install}/`):** Aligned `osmos_vision_default_tokens_for_kind()` to projector-native caps: **`4096`** for `MMPROJ_KIND_QWEN3VL` (Qwen4) and `MMPROJ_KIND_MUSE` (Muse-Glimmer-1.5), and **`3025`** (`55×55` merged grid) for `MMPROJ_KIND_PIXTRAL` (Mistral 5), updated `packs.json` defaults and `osmos-api` `/v1/models` reporting, and verified `test_install.py` (`114/114`).
+- **JPEG EXIF orientation (`src/vision/image_stb.c`, `include/osmos/vision/vision.h`, `tests/test_vision_image.c`):** Added full little-endian and big-endian EXIF APP1 Orientation (`1..8`) transpose matching Pillow `ImageOps.exif_transpose` (safe on malformed/truncated APP1 headers), with fixture `tests/fixtures/vision/quads.jpg`. Bumped `OSMOS_VISION_PIXELS_VERSION` (`2u → 3u`) so saved conversation slots containing rotated JPEGs never reuse pre-EXIF cached rows.
+- **Resize clamp, ViT NaN guard & safe probing (`src/vision/resize.c`, `kernels/vit.hip`, `tools/api/image.c`):** Clamped bicubic/Lanczos-3 output taps to `[0, 255]`, guarded non-finite softmax denominator `ls` in `vit.hip`'s `attn_kernel` hoisted outside the unrolled `DT` loop (**0 new register spills** across all 17 modified `.hip` files), and hardened image dimension probing before decode.
+
+### Shared Content-Part Contract, Secondary EOS & Dialect Hardening (`include/osmos/text/chat_part.h`, `src/text/`, `tools/api/`)
+
+- **Single shared content-part contract (`include/osmos/text/chat_part.h`):** Consolidated image/text part classification (`chat_part_is_image`, `chat_part_is_text`) across `tools/api/image.c` and all chat renderers (`chat_qwen4.c`, `chat_qwen.c`, `chat_m5_read.c`, `chat_muse.c`, `chat_mc5.c`, `chat_ink2.c`, `chat_lfm3.c`, `chat_hy4.c`, `chat_read.c`) so typed non-image parts with stray/null media keys never drift between image extraction and placeholder emission; allowed `arguments: null` in `chat_hy4.c` matching all other dialects.
+- **Qwen4 & MiniCPM5 secondary EOS (`src/text/{chat_qwen4.c,chat_mc5.c,chat_mc5_parse.c}`, `tools/api/{dialect.c,http_write.c}`):** Wired `eos2` (`<|endoftext|>` on Qwen4, `</s>` on MiniCPM5) through `--eos <eos>,<eos2>`, streaming `AnswerMarks`, `answer_flush`, `reply_reasoning_tokens`, and `api_error_json` completion stripping.
+- **Expanded verified control-token refusal lists & unified `osmos.json` effort defaults (`tools/api/{dialect.h,answer.h,chat.c,main.c,request.c}`, `src/text/`):** Raised `DIALECT_REFUSED_MAX` (`20 → 36`) and expanded verified GGUF control tokens in `*_refused[]` across all active dialects; extended startup-validated `osmos.json` `"reasoning_effort"` defaults across `ds4` (`rq.effort`) and `ink2` (`rq.effort_value`) in addition to level-string families (`q4x`, `m5`, `mg`).
+
+### Quantization, Long-Context & Speculative Kernel Hardening (`kernels/`, `src/q4x/`, `src/cpu/`)
+
+- **Q4X MTP mixed-ratio indexer ring wraparound (`src/q4x/{q4x_impl.h,hip_q4x_seq.c}`, `tests/gpu/test_mtp_q4x_gpu.hip`):** Widened `Q4X_IX_RING(ratio)` from `(ratio - 1) + Q4X_MAX_BACK` to `(ratio - 1) + 2 * Q4X_MAX_BACK` so speculative MTP drafting + rollback never overwrites live mixed-ratio indexer history; bumped Q4X `STATE_VERSION` (`5 → 6`) and `MARK_VERSION` (`6 → 7`) because saved states and marks serialize `ix_ring`, and added `draft_rollback_mixr` bit-exact GPU regression test.
+- **Mistral 5 WMMA prefill K/V F16 overflow detection (`kernels/m5_dsa.hip`, `tests/gpu/test_m5_dsa_gpu.hip`):** Detected non-finite F16 K/V conversions in WMMA prefill (FP8 slow path, BF16, and Q4_0 scale bound `|d| > 8188`) and routed cleanly through the existing `q_ovf` FP32 fallback with **zero added instructions on the hot FP8 fast path** and a dedicated GPU regression test across FP8, BF16, and Q4_0 KV formats.
+- **Numerical safety, CPU/GPU parity & launch guards (`kernels/`, `src/cpu/q8.c`):**
+  - Clamped CUDA `fa_list_kernel` span length to `stride` (`kernels/attn_core_heads.h`).
+  - Canonicalized signed zero (`-0.0f → +0.0f`) in DS4 (`kernels/attn_select.hip`) and LFM3 (`kernels/lsa.hip`) sparse top-k key selectors so bit-identical tie-breaking never depends on sign bit of zero.
+  - Clamped extreme finite-outlier F16 quant scales to `65504.0f` while preserving literal `±Inf` and `NaN` contracts across `block.h`, `ink2.hip`, `m5_dsa.hip`, `quant_pack.hip`, `round.h`, `round.hip`, and `w4a4_common.h`; aligned CPU AVX-512 (`src/cpu/q8.c`) and GPU (`kernels/lane.h`) `q8_round` on `±Inf` (`±127`) with zero hot-path overhead.
+  - Guarded `-INFINITY` softmax terms (`attn_core_heads.h`, `attn_core_kernel.h`, `m5_dsa.hip`, `q4x_mtp.hip`), `select_core` `k == 0` (`kernels/select.h`), and missing `gridDim.y/z <= 65535` & `eps_ok` host launch guards across `attn_core`, `attn_core_latent`, `m5_gdp`, `q4x_attn`, `q4x_qsa`, `q4x_ssm`, and `w4a4_group`.
+
+### OpenAI API Compatibility & HTTP/SSE Industry Best Practices (`tools/api/`, `tests/`)
+
+- **Spec-exact OpenAI Chat Completions & Streaming schema (`tools/api/{answer.h,answer.c,reply.c,http_write.c,api_util.h}`):**
+  - When `stream_options.include_usage: true`, `osmos-api` now emits the `finish_reason` chunk first (with `"usage": null` on content and finish chunks) followed by a **separate final chunk** with `"choices": []`, `"usage"`, `"timings"`, and `"osmos"` right before `data: [DONE]` — matching OpenAI's official streaming spec so SDKs (`openai-python`, `openai-node`, LiteLLM, Vercel AI SDK) receive token usage instead of dropping it. Clamped `prompt_tokens_details.cached_tokens <= prompt_tokens`.
+  - Added `"logprobs": null` to every `choices[0]` (both `chat.completion` and `chat.completion.chunk`) for strict OpenAPI/Pydantic clients.
+  - Always emit all 4 OpenAI `Error` keys (`message`, `type`, `param`, `code`, with `null` when absent), including in static `API_OOM_ERROR_BODY`.
+- **Reverse-proxy SSE, tracing & RFC 9110/9112 compliance (`tools/api/{api.h,http_read.c,http_write.c,route.c,server.h,chat.c}`):**
+  - Added `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, and `X-Content-Type-Options: nosniff` on SSE streams (preventing nginx/ingress buffering) and `Cache-Control: no-store` + `X-Content-Type-Options: nosniff` on JSON/error responses.
+  - Added `X-Request-Id` support across all responses (echoing validated client `X-Request-Id` or generating `req-<boot_tag><seq>`) and exposed `retry-after` and `x-request-id` in `Access-Control-Expose-Headers`.
+  - Fixed RFC 9110 §8.6 CORS preflight `204 No Content` (omits forbidden `Content-Length` header and varies on `Origin, Access-Control-Request-Headers`), permitted `1*SP` in `Authorization: Bearer` (RFC 9110 §11.6.2), moved `411 Length Required` after Host/Origin/Auth/404/405 checks (`POST /health` without CL now returns `405`), added `Retry-After: 5` on non-streaming `503` shutdown cancel, expanded header formatting headroom (`1536 → 2048` B), and fixed streaming early-disconnect/OOM stalling prefill before the first token (`chat.c`).
+- **Standard OpenAI request parameters (fail-closed, `tools/api/{request.h,request.c,config_sub.c}`):** Accepted `service_tier` (`"auto" | "default" | null`, refusing `"flex"`/`"priority"`), `modalities` (`["text"] | null`, refusing `"audio"`), `safety_identifier` (`string | null`), `prompt_cache_key` (`string | null`, remaining upgrade-safe in existing `osmos.json` `ignore_fields`), `stream_options.include_obfuscation` (`false | null`, refusing `true`), and `reasoning: {"effort": ...}` (strict allowlist `{"effort"}`, refusing conflicts with `reasoning_effort`/`thinking`).
+
+### Verification & Live Benchmarks (AMD Strix Halo `gfx1151`, 128 GB, ROCm)
+
+- **Suites & Safety:** `make tests` (all host C tests, `-Wall -Wextra -Werror`), `make asan` (ASan + LSan + UBSan, **0 leaks / 0 UB**), `test_install.py` (**114/114**), `test_api.py` (**273/273**, including `OpenAICompat0362`, `Audit0362ConfigEffortAndVisionDefaults`, `Version`, and `Fill`), **0 new register spills** across all 17 modified `.hip` files (verified via `-Rpass-analysis=kernel-resource-usage` against `origin/main`), and **44+ GPU tests** green (including `test_mtp_q4x_gpu`, `test_m5_dsa_gpu`, `test_vit_ops_gpu`, `test_m5_vision_gpu`, `test_mg_vision_gpu`, `test_q8_gpu`, `test_cpu_q8_gpu`, `test_cpu_lane_gpu`, `test_seqstate_gpu`, `test_rollback_gpu`).
+- **Live Halo Vision OCR + EXIF-6 (`osmos-api` out-of-the-box defaults, `max_tokens=256`):** **10/10** across **Qwen4-35B-A3B** (default `4096` tokens: **5/5** — `896_invoice`, `2400_dense` @ `3,789` ptok, `rgba_transparent`, `chart_4480` @ `4,106` ptok, `exif6_rotated`) and **NemoChonk-Nano** (default `3025` Pixtral tokens: **5/5** — `896_invoice`, `2400_dense` @ `2,102` ptok, `rgba_transparent`, `chart_4480` @ `1,150` ptok, `exif6_rotated`).
+- **Live Halo 128K EN+ZH subtle-needle recall (`osmos-api`, `--ctx 192k`, `T=0`, `reasoning_effort: "none"`):** **10/10** across all 5 active local families:
+  - `qwen4-35b-a3b`: EN `127K` **PASS** (`2,166` pp / `86.0` tg tok/s), ZH `105K` **PASS** (`2,184` pp / `78.7` tg tok/s)
+  - `nemochonk-nano`: EN `127K` **PASS** (`1,808` pp / `55.3` tg tok/s), ZH `153K` **PASS** (`1,722` pp / `50.3` tg tok/s)
+  - `minicpm5`: EN `124K` **PASS** (`1,020` pp / `30.7` tg tok/s), ZH `108K` **PASS** (`1,128` pp / `40.6` tg tok/s)
+  - `inkling-2-mini`: EN `140K` **PASS** (`1,094` pp / `27.0` tg tok/s), ZH `167K` **PASS** (`1,021` pp / `24.1` tg tok/s)
+  - `osmos1.7b`: EN `133K` **PASS** (`5,778` pp / `107.3` tg tok/s), ZH `163K` **PASS** (`5,445` pp / `107.4` tg tok/s)
+- **Live coding-session parity (`session_bench.py --fast --plain`, greedy, streaming with separate usage chunk):**
+  - `qwen4-35b-a3b`: **`126.2 tok/s`** median decode (`11.4 s` wall; plain `48.8 tok/s`), `8/8` parsed, `8/8` `drafted == plain` bit-exact.
+  - `nemochonk-nano-liberated-q1`: **`70.2 tok/s`** median decode (`18.7 s` wall; plain `40.7 tok/s`), `8/8` parsed, `8/8` `drafted == plain` bit-exact.
+
 ## [0.36.1]: Muse-Glimmer-1.5 Numerical Fidelity, Vision OCR & API Reliability Pass
 
 Targeted correctness and quality release for **Meta Muse-Glimmer-1.5-30B (`muse-glimmer-1.5`)** addressing W4A8 activation-quantization drift, high-resolution & transparent-PNG vision OCR, and OpenAI API long-context defaults while preserving strict **0-ULP determinism** (`plain == drafted`, `prefill == M=1 decode`, `S=1..8`, `rollback`/`mark`/`state`), zero speed regression, and zero leaked GPU bytes.

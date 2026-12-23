@@ -106,7 +106,7 @@ Installer flags:
 - `--calib <imatrix.gguf>`: pair a `llama.cpp`-compatible GGUF v3 activation importance matrix with `--q5k-dense` or `--q8-dense` (`"calib"` in `osmos.json`; forces on-the-fly engine quantization). Generate one on device in seconds with `make calibrate-dense && python3 tools/convert/calibrate_dense.py --model <gguf> --out <imatrix.gguf>` (`−9%` to `−36%` lower `Q5_KR` KLD on 10 of 11 benchmarked packs).
 - `kv_q4` (not an installer flag: `osmos-serve --kv-q4`, or `"kv_q4": true` in a pack's `osmos.json`; `nemochonk-nano-liberated-q1` ships with it on): native `Q4_0` paged KV cache on **Mistral 5** (`m5`, `18 B / 32` elements — cuts DSA + MTP KV cache memory to ~`3.0 GiB @ 1M`, enabling 95B `nemochonk-nano-liberated-q1` at 1M context on a single 32 GB GPU).
 - `--dflash2`: use Qwen4's DFlash2 parallel block drafter instead of inline MTP (opt-in on all Qwen4 packs; composes with `--recur` and `--vision`).
-- `--vision`: add native GPU image input (`image_url` base64 PNG/JPEG) on Qwen4, Mistral 5 (Pixtral 30L), and Muse-Glimmer-1.5 (ViT-G/14) packs (validates `mmproj` at startup; loads projector weights lazily on the first valid image).
+- `--vision`: add native GPU image input (`image_url` base64 PNG/JPEG with white alpha compositing and EXIF orientation transpose) on Qwen4 (`4096` default tokens), Mistral 5 Pixtral 30L (`3025` default tokens), and Muse-Glimmer-1.5 ViT-G/14 (`4096` default tokens) packs (validates `mmproj` at startup; loads projector weights lazily on the first valid image).
 - `--recur [<ckpt>] [--recur-passes T] [--recur-prompt-split]`: wire a recurrent-depth adapter (`titus`, `loop4hc`, `xupremix`, `alesha`; DeepSeek's R5-A checkpoints `r5a-000250`, `r5a-000300`, `v41-000060`).
 - `--liberated` / `--abliterated`: apply a weight overlay without modifying base shards (`qwen4-35b-a3b-fp8`'s `kl2` overlay).
 - `--npu`: enable XDNA 2 NPU prompt assist (`osmos-evo-1214[-s]`, `ud-*-1214`, `osmos1.7b-q8`); needs `amdxdna` + `libxrt-dev`.
@@ -158,7 +158,7 @@ Common options:
 
 Key `osmos.json` fields (relative paths resolve beside `osmos.json`):
 - **Required:** `pack`, `model`, `max_context`
-- **Serving:** `served_name`, `parallel` (`1..64`), `max_tokens`, `max_body_mb` (`1..128`), `ignore_fields`, `fill_orphans`, `preserve_thinking`, `temperature`, `top_p`, `top_k`, `min_p`
+- **Serving:** `served_name`, `parallel` (`1..64`), `max_tokens`, `max_body_mb` (`1..128`), `ignore_fields`, `fill_orphans`, `preserve_thinking`, `reasoning_effort`, `temperature`, `top_p`, `top_k`, `min_p`
 - **Memory & KV:** `budget_gib`, `drafted_budget_gib`, `fill_gib`, `kv_tokens`, `kv_gb`, `kv_q8`, `kv_q4`, `devices` (`"0,1"` / `"auto"`), `cpu_threads`, `slots` (`keep`, `shared` *(opt-in `--slot-shared`)*, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`)
 - **Add-ons:** `drafter` (`"inline"` or path), `drafter_feature` (`"mean"` \| `"hc_mixed"`), `draft_depth`, `engram`, `overlay`, `picks`, `keep` (requires `picks`), `lsa`, `rope_stages`, `int8`, `int4` (`true` or `"dense"`), `dense_quant` (`"q8"` \| `"q5k"`), `calib`, `no_guess`, `stream_ngram`, `npu`, `npu_share`, `recur` (`path`, `passes`, `cd`, `cd_ref`, `prompt_split`), `vision` (`mmproj` or `rows`, `tokens`, `max_images`, `max_bytes`, `max_pixels`, `fetch_urls`)
 
