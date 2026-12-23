@@ -1846,7 +1846,8 @@ class Recur(Served, unittest.TestCase):
 class RecurMaxArgv(Served, unittest.TestCase):
     """every osmos.json flag set at once (keep + recur + slots + npu + toggles) fits within CONFIG_ARGS_MAX"""
     settings = {
-        "parallel": 4, "max_tokens": 2048, "engram": "/e", "picks": "/p", "drafter": "/d", "overlay": "/o", "lsa": "/l",
+        "parallel": 4, "max_tokens": 2048, "engram": "/e", "picks": "/p", "drafter": "/d", "overlay": "/o",
+        "adapter": "/a", "adapter_strength": 1.25, "adapter_rank": 3, "adapter_layers": "2:30", "lsa": "/l",
         "no_guess": True, "stream_ngram": True, "kv_q8": True, "int8": False, "keep": 271, "profile": True,
         "stats": True, "rope_stages": "0:1", "npu": "/n", "npu_share": 0.15, "fill_gib": 8, "kv_tokens": 4096,
         "slots": {"keep": False, "shared": True, "dir": "/s", "cap": 4, "gb": 16, "ram_gb": 8, "min": 1024, "days": 7},
@@ -1857,6 +1858,10 @@ class RecurMaxArgv(Served, unittest.TestCase):
         self.ready()
         argv = self.log()[0].split()
         self.assertIn("--keep", argv)
+        self.assertEqual(argv[argv.index("--adapter") + 1], "/a")
+        self.assertEqual(argv[argv.index("--adapter-strength") + 1], "1.25")
+        self.assertEqual(argv[argv.index("--adapter-rank") + 1], "3")
+        self.assertEqual(argv[argv.index("--adapter-layers") + 1], "2:30")
         self.assertIn("--recur", argv)
         self.assertIn("--recur-cd-ref", argv)
         self.assertIn("--recur-prompt-split", argv)
@@ -5468,6 +5473,106 @@ class OpenAICompat0362(unittest.TestCase):
                 c.close()
             finally:
                 stop_api(proc)
+
+
+class AdapterCheck(unittest.TestCase):
+    """osmos-api --check validates runtime residual-direction adapters and override flags fail-closed."""
+
+    @staticmethod
+    def _write_model(path, arch="deepseek41", embd=16, layers=40):
+        synth_gguf.write_synth_gguf(
+            path, arch=arch, pre="deepseek-v3",
+            specials=[EOS, "<｜begin▁of▁sentence｜>", "<think>", "</think>"],
+            extra_kvs=[(f"{arch}.embedding_length", synth_gguf.GGUF_UINT32, embd),
+                       (f"{arch}.block_count", synth_gguf.GGUF_UINT32, layers)],
+        )
+
+    @staticmethod
+    def _write_adapter(path, arch="deepseek41", adapter_type="residual-direction", strength=1.0, width=16, rank=2,
+                       layer_start=None, layer_end=None):
+        def s(t):
+            b = t.encode("utf-8")
+            return struct.pack("<Q", len(b)) + b
+        kv = [
+            s("general.architecture") + struct.pack("<I", 8) + s(arch),
+            s("general.type") + struct.pack("<I", 8) + s("adapter"),
+            s("general.name") + struct.pack("<I", 8) + s("test-adapter"),
+            s("adapter.type") + struct.pack("<I", 8) + s(adapter_type),
+            s("adapter.strength") + struct.pack("<If", 6, strength),
+        ]
+        if layer_start is not None:
+            kv.append(s("adapter.layer_start") + struct.pack("<II", 4, layer_start))
+        if layer_end is not None:
+            kv.append(s("adapter.layer_end") + struct.pack("<II", 4, layer_end))
+        dims = [width] if rank == 1 else [width, rank]
+        vals = [0.0] * (width * rank)
+        for r in range(rank):
+            vals[r * width + r] = 1.0
+        tinfo = (s("direction") + struct.pack("<I", len(dims)) +
+                 b"".join(struct.pack("<Q", d) for d in dims) + struct.pack("<IQ", 0, 0))
+        head = b"GGUF" + struct.pack("<IQQ", 3, 1, len(kv)) + b"".join(kv) + tinfo
+        head_pad = b"\0" * (-len(head) % 32)
+        with open(path, "wb") as f:
+            f.write(head + head_pad + struct.pack(f"<{len(vals)}f", *vals))
+
+    def _run_check(self, cfg_dict, extra_args=()):
+        with tempfile.TemporaryDirectory(prefix="osmos_adchk_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump(cfg_dict, f)
+            return subprocess.run([API, "--config", cfg, "--engine", FAKE, "--check", *extra_args],
+                                  capture_output=True, text=True, timeout=10)
+
+    def test_valid_and_overrides(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_ad_") as d:
+            mdl = os.path.join(d, "ds4.gguf")
+            self._write_model(mdl, arch="deepseek41", embd=16, layers=40)
+            ad = os.path.join(d, "ok.gguf")
+            self._write_adapter(ad, arch="deepseek41", width=16, rank=3)
+            r = self._run_check({"pack": "p", "model": mdl, "max_context": 4096,
+                                 "adapter": ad, "adapter_strength": 1.25, "adapter_rank": 2,
+                                 "adapter_layers": "2:30"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            ad1 = os.path.join(d, "ok1.gguf")
+            self._write_adapter(ad1, arch="deepseek41", width=16, rank=1)
+            r2 = self._run_check({"pack": "p", "model": mdl, "max_context": 4096, "adapter": ad1})
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+
+    def test_refusals(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_ad_bad_") as d:
+            mdl = os.path.join(d, "ds4.gguf")
+            self._write_model(mdl, arch="deepseek41", embd=16, layers=40)
+            lora = os.path.join(d, "lora.gguf")
+            wrong = os.path.join(d, "wrong.gguf")
+            wrong_w = os.path.join(d, "wrong_w.gguf")
+            r1 = os.path.join(d, "r1.gguf")
+            sub = os.path.join(d, "sub.gguf")
+            ok = os.path.join(d, "ok.gguf")
+            self._write_adapter(lora, arch="deepseek41", adapter_type="lora")
+            self._write_adapter(wrong, arch="muse-glimmer")
+            self._write_adapter(wrong_w, arch="deepseek41", width=32)
+            self._write_adapter(r1, arch="deepseek41", width=16, rank=1)
+            self._write_adapter(sub, arch="deepseek41", width=16, rank=2, layer_start=10, layer_end=30)
+            self._write_adapter(ok, arch="deepseek41", width=16, rank=2)
+            cases = [
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": os.path.join(d, "missing.gguf")},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": lora},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": wrong},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": wrong_w},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter_strength": 1.2},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter_rank": 2},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter_layers": "1:5"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_strength": 3.0},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_rank": 9},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": r1, "adapter_rank": 2},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_layers": "8:4"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_layers": "10:50"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": sub, "adapter_layers": "5:25"},
+                {"pack": "p", "model": mdl, "max_context": 4096, "adapter": ok, "adapter_layers": "bad"},
+            ]
+            for cfg_dict in cases:
+                r = self._run_check(cfg_dict)
+                self.assertNotEqual(r.returncode, 0, f"expected refusal for {cfg_dict}")
 
 
 if __name__ == "__main__":

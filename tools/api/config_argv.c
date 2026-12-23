@@ -53,6 +53,16 @@ bool config_argv(Config *c, const char *engine, int eos, int eos2, const char *a
     ok = push2(argv, &n, "--dspark", c->drafter);
   if (ok && c->overlay[0])
     ok = push2(argv, &n, "--overlay", c->overlay);
+  if (ok && c->adapter[0])
+  {
+    ok = push2(argv, &n, "--adapter", c->adapter);
+    if (ok && c->adapter_strength > 0)
+      ok = push_fmt(c, argv, &n, "--adapter-strength", "%.9g", c->adapter_strength);
+    if (ok && c->adapter_rank > 0)
+      ok = push_fmt(c, argv, &n, "--adapter-rank", "%u", c->adapter_rank);
+    if (ok && c->adapter_layers[0])
+      ok = push2(argv, &n, "--adapter-layers", c->adapter_layers);
+  }
   if (ok && c->lsa[0])
     ok = push2(argv, &n, "--lsa", c->lsa);
   ok = ok && push_fmt(c, argv, &n, "--max-context", "%u", c->max_context);

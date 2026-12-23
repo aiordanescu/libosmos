@@ -50,6 +50,7 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
   memcpy(f->pin_tok, tok, (size_t)n * 4); /* coherent mapped -> f->ids_d visible directly on device */
   GPU(ops_embed(W->embed->type, f->embed, C, f->ids_d, n, 1, f->h, f->st));
   GPU(ops_rms(f->h, C, C, f->embed_norm, g->rms_eps, n, f->h, C, f->st));
+  GPU(osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_EMBED, -1, f->h, n, C, f->st));
   for (uint32_t r = 0; r < runs; r++)
     for (int c = 0; c < INK2_CONVS; c++)
       for (int sl = 0; sl < g->n_slots; sl++)

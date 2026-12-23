@@ -28,7 +28,8 @@ static bool embed_and_norm0(MgForward *f, uint32_t n, const int32_t *tok_dev, co
 {
   const MgGeometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd;
-  if (!ops_embed(f->w->embed->type, mg_dev(f, f->w->embed), D, tok_dev, n, 1u, f->xn, f->st))
+  if (!ops_embed(f->w->embed->type, mg_dev(f, f->w->embed), D, tok_dev, n, 1u, f->xn, f->st) ||
+      !mg_adapt(f, OSMOS_SITE_EMBED, -1, f->xn, n)) /* (before image rows: edits token embeddings alone) */
     return false;
   for (uint32_t i = 0; i < n_spans; i++)
   {

@@ -30,6 +30,16 @@ void m5_forward_probe(M5Forward *f, OsmosProbe fn, void *arg)
     f->probe = fn, f->probe_arg = arg;
 }
 
+void m5_forward_tap(M5Forward *f, m5_tap_fn fn, void *arg)
+{
+  if (!f)
+    return;
+  f->tap = fn, f->tap_arg = arg;
+  for (uint32_t s = 0; s < f->n_stages; s++)
+    if (f->stages[s])
+      f->stages[s]->tap = fn, f->stages[s]->tap_arg = arg;
+}
+
 bool m5_seen(M5Forward *f, const char *step, int layer, void *dev, uint64_t n, bool ints)
 {
   if (!f->probe)
@@ -278,6 +288,8 @@ static uint64_t compute_identity(const M5Forward *f)
         h = fnv_u64(f->calib_id, h);
     }
   }
+  if (f->ad.dev_rows)
+    h = fnv_u64(f->ad.identity, h);
   return h;
 }
 
@@ -316,6 +328,7 @@ void m5_stage_destroy_body(M5Forward *f)
   free(f->in_joint), free(f->in_joint_ov), free(f->w4_m), free(f->w4_ov);
   free(f->dq_m), free(f->dq_ov);
   f->dq_m = NULL, f->dq_ov = NULL;
+  osmos_adapter_gpu_free(&f->ad, f->ledger);
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
   free(f->slot), free(f->last_tok), free(f->last_spans);
@@ -345,6 +358,8 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
     return NULL;
   if (o->int4 && o->no_int8)
     return osmos_fail(err, "m5: --int4 cannot be combined with --no-int8"), NULL;
+  if (o->adapter && (o->adapter->n_embd != g->n_embd || o->adapter->n_layers != g->n_layers))
+    return osmos_fail(err, "m5: an adapter made for other weights"), NULL;
 
   M5Forward *f = calloc(1, sizeof *f);
   if (!f)
@@ -392,6 +407,16 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
   }
   if (ok && n_stages > 1u)
     ok = m5_mgpu_create_stages(f, o, kvt, layer_lo, layer_hi, err);
+  for (uint32_t d = 0; ok && o->adapter && d < n_stages; d++)
+  {
+    M5Forward *st = f->stages[d];
+    if (n_stages > 1u && hipSetDevice(st->device_id) != hipSuccess)
+      ok = osmos_fail(err, "m5: hipSetDevice(%d) failed", st->device_id);
+    else if ((ok = osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, st->ledger, &st->ad, err)))
+      st->fixed_bytes += st->ad.bytes;
+  }
+  if (n_stages > 1u)
+    (void)hipSetDevice(f->device_id);
 
   if (ok)
   {
@@ -460,6 +485,10 @@ uint64_t m5_forward_bytes(const M5Forward *f)
     if (f->stages[d])
       tot += f->stages[d]->fixed_bytes + f->stages[d]->pinned_bytes;
   return tot;
+}
+void m5_forward_adapter_note(const M5Forward *f, char *out, size_t cap)
+{
+  osmos_adapter_gpu_note(f ? &f->ad : NULL, out, cap);
 }
 uint64_t m5_forward_kv_bytes(const M5Forward *f)
 {

@@ -104,7 +104,7 @@ def load_pack_config(config_path):
     base = os.path.dirname(os.path.abspath(path))
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    for k in ("model", "engram", "overlay", "picks", "lsa", "npu", "calib"):
+    for k in ("model", "engram", "overlay", "adapter", "picks", "lsa", "npu", "calib"):
         if k in cfg:
             cfg[k] = _abs_from(base, cfg[k])
     if cfg.get("drafter") and cfg["drafter"] != "inline":
@@ -170,6 +170,14 @@ def pack_serve_args(cfg, include_drafter=True):
             args += ["--drafter-feature", str(cfg["drafter_feature"])]
     if cfg.get("overlay"):
         args += ["--overlay", str(cfg["overlay"])]
+    if cfg.get("adapter"):
+        args += ["--adapter", str(cfg["adapter"])]
+        if cfg.get("adapter_strength"):
+            args += ["--adapter-strength", str(cfg["adapter_strength"])]
+        if cfg.get("adapter_rank"):
+            args += ["--adapter-rank", str(cfg["adapter_rank"])]
+        if cfg.get("adapter_layers"):
+            args += ["--adapter-layers", str(cfg["adapter_layers"])]
     if cfg.get("lsa"):
         args += ["--lsa", str(cfg["lsa"])]
     if cfg.get("no_guess"):

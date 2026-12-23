@@ -55,3 +55,8 @@ bool mg_seen(MgForward *f, const char *step, int layer, void *dev, uint64_t n, b
   f->probe(step, layer, -1, dev, n, ints, f->probe_arg);
   return true;
 }
+
+bool mg_adapt(MgForward *f, OsmosAdapterSite site, int layer, float *y, uint32_t n)
+{
+  return osmos_adapter_gpu_apply(&f->ad, site, layer, y, n, (uint32_t)f->w->geo.n_embd, f->st);
+}

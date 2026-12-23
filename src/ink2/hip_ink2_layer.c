@@ -6,6 +6,7 @@
 #include "osmos/err.h"
 #include "osmos/gpu/ink2_ops.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/run/gpu.h"
 
 typedef struct SwCopyBack
 {
@@ -262,6 +263,9 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
                          (uint64_t)C * 4, n, hipMemcpyDeviceToDevice, f->st) == hipSuccess);
     (*nb)++;
   }
+  /* an adapter's directions come out of what a write adds, past its conv: the conv's weights are a channel's own, so a
+     direction taken out before it comes back. its conv then adds nothing, and the residual is added after */
+  const bool ad_attn = osmos_adapter_gpu_active(&f->ad, OSMOS_SITE_ATTN, l);
   for (uint32_t r0 = 0; r0 < runs; r0 += INK2_RUNS_MAX)
   {
     const uint32_t nr_b = runs - r0 < INK2_RUNS_MAX ? runs - r0 : INK2_RUNS_MAX;
@@ -275,12 +279,15 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
       const float *hist = ink2_tail_last(ct, taps - 1);
       float *keep = ink2_tail_claim(ct, lens[r]);
       cts[i] = ct;
-      cruns[i] = (Ink2ConvRun){f->o + aC, hist, boundary ? NULL : f->h + aC, f->r + aC, keep, lens[r]};
+      cruns[i] = (Ink2ConvRun){f->o + aC, hist, boundary || ad_attn ? NULL : f->h + aC, f->r + aC, keep, lens[r]};
     }
     GPU(ink2_conv_keep_runs(cruns, nr_b, C, taps, d->out_conv, conv_res, conv_scale, f->st));
     for (uint32_t i = 0; i < nr_b; i++)
       GPU(cruns[i].keep || ink2_tail_put(cts[i], cruns[i].x, cruns[i].n_tok, f->st));
   }
+  if (ad_attn)
+    GPU(osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, f->r, n, C, f->st) &&
+        (boundary || ink2_axpy(f->r, f->h, nC, 1.0f, f->st)));
 
   /* Phase A2 is dead; f->msg (ph_a_base) is still live for FFN loop control; f->tmp (ph_a1) starts */
   GPU(ink2_attn_res(d->ffn_res_q, 1, f->blocks, *nb, maxb, f->r, n, C, g->rms_eps, res_scale, f->tmp, f->res_sc,
@@ -304,6 +311,7 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
   if (!ink2_moe(f, l, next_l, n, err))
     return false;
   ink2_pf(f, PF_MOE);
+  const bool ad_ffn = osmos_adapter_gpu_active(&f->ad, OSMOS_SITE_FFN, l); /* (as the attention's) */
   for (uint32_t r0 = 0; r0 < runs; r0 += INK2_RUNS_MAX)
   {
     const uint32_t nr_b = runs - r0 < INK2_RUNS_MAX ? runs - r0 : INK2_RUNS_MAX;
@@ -315,20 +323,27 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
       Ink2Tail *cf = &seqs[r]->conv[slot][INK2_CONV_FFN];
       const uint32_t nr = lens[r];
       const uint64_t aC = (uint64_t)at[r] * C, aK = (uint64_t)at[r] * K;
+      const float *add = ad_ffn ? NULL : f->r + aC;
       const float *hist = ink2_tail_last(cf, taps - 1);
       float *keep = ink2_tail_claim(cf, nr);
       if (keep)
-        mruns[nm++] = (Ink2MoeConvRun){f->m_a + aK, f->m_row + aK, hist, f->r + aC, f->h + aC, keep, nr};
+        mruns[nm++] = (Ink2MoeConvRun){f->m_a + aK, f->m_row + aK, hist, add, f->h + aC, keep, nr};
       else
         GPU(ink2_moe_sum(f->moe + aC, f->ed, f->m_a + aK, f->m_row + aK, K, nr, C, f->st) &&
-            ink2_conv_put(cf, f->moe + aC, nr, C, taps, d->ffn_out_conv, conv_res, conv_scale, f->r + aC, f->h + aC,
+            ink2_conv_put(cf, f->moe + aC, nr, C, taps, d->ffn_out_conv, conv_res, conv_scale, add, f->h + aC,
                           f->st));
     }
     if (nm)
       GPU(ink2_moe_conv_runs(f->ed, K, mruns, nm, C, taps, d->ffn_out_conv, conv_res, conv_scale, f->st));
   }
+  if (ad_ffn)
+    GPU(osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->h, n, C, f->st) &&
+        ink2_axpy(f->h, f->r, nC, 1.0f, f->st));
   if (f->tap)
+  {
+    GPU(gpu_stream_drain(f->st));
     f->tap(f->tap_arg, slot, "l_out", f->h, n, C);
+  }
 #undef GPU
   return true;
 }

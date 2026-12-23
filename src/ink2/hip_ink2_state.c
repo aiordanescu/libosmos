@@ -42,6 +42,8 @@ uint64_t ink2_compute_identity(const Ink2Forward *f)
   const Gguf *m = f->w->model;
   for (int i = 0; i < m->n_files; i++)
     h = fnv_file(m->paths[i], h);
+  if (f->ad.identity)
+    h = fnv_u64(f->ad.identity, h);
   return h;
 }
 

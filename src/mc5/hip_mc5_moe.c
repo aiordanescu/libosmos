@@ -236,7 +236,10 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, bool xq_prepared, cons
   const bool fused_sh = !sh_w4 && ready && sw_x16 && shgt == mc5_type(f, L->sh_up) &&
                         !mc5_is_w4a4(f, L->sh_gate) && !mc5_is_w4a4(f, L->sh_up) &&
                         mm_swiglu_x16_ok(shgt, sh, D) && n16 * sh * 2u <= (uint64_t)f->max_tokens * sh * F;
-  const bool fuse_post = D <= OPS_RMS_ADD_MAX_DIM && K <= OPS_MAX_TOPK;
+  const bool ad_ffn = (f->ad.sites & OSMOS_ADAPTER_FFN) && osmos_adapter_gpu_active(&f->ad, OSMOS_SITE_FFN, l);
+  const bool ad_shexp = !ad_ffn && (f->ad.sites & OSMOS_ADAPTER_FFN_SHEXP) &&
+                        osmos_adapter_gpu_active(&f->ad, OSMOS_SITE_FFN, l);
+  const bool fuse_post = !ad_ffn && D <= OPS_RMS_ADD_MAX_DIM && K <= OPS_MAX_TOPK;
   if (post_done)
     *post_done = fuse_post;
   /* on decode (no probe/part-profiling): run the shared expert on s2 beside the router and routed experts - same
@@ -271,6 +274,7 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, bool xq_prepared, cons
                  : mc5_is_w4a4(f, L->sh_down)
                      ? mc5_mat_ready_on(f, L->sh_down, D, sh, f->act_sh, n, f->sh, false, f->s2)
                      : mv_strided(shdt, mc5_dev(f, L->sh_down), D, sh, f->act_sh, sh, n, f->sh, D, f->s2)))) &&
+        (!ad_shexp || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->sh, n, D, f->s2)) &&
         hipEventRecord(f->e_sh_out, (hipStream_t)f->s2) == hipSuccess &&
         mv_strided(L->router->type, mc5_dev(f, L->router), E, D, f->xn, D, n, f->logit_r, E, f->st) &&
         (fused_router || ops_router_scored(f->logit_r, mc5_fv(f, L->router_bias), E, K, g->expert_scale,
@@ -308,6 +312,7 @@ bool mc5_moe(Mc5Forward *f, uint32_t n, int l, bool read, bool xq_prepared, cons
                          : ops_swiglu(f->ga_sh, f->up_sh, sh, INFINITY, NULL, n, f->act_sh, f->st)) &&
                  mc5_seen(f, "sh_down_x", l, f->act_sh, (uint64_t)n * sh, false) &&
                  mc5_mat_ready(f, L->sh_down, D, sh, f->act_sh, n, f->sh, sw_x16))) &&
+         (!ad_shexp || osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->sh, n, D, f->st)) &&
          mc5_part(f, 8, &t) &&
          (fuse_post ? ops_gather_sum_add_rms_x16(f->h, f->eg_y, sidx, K, n, D, f->sh,
                                                  next_w ? mc5_fv(f, next_w) : NULL, g->rms_eps, next_xn,

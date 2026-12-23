@@ -23,6 +23,7 @@
 #include "osmos/mem/tier.h"
 #include "osmos/model/moe_route.h"
 #include "osmos/model/qtype.h"
+#include "osmos/run/adapter_gpu.h"
 #include "osmos/run/gpu.h"
 
 /* m5 enables WMMA matrix cores for BF16 as well as QTYPE_MM types (MXFP8, MXFP4, etc.) */
@@ -91,6 +92,7 @@ struct M5Forward
   const void **w4_wptr;
   uint32_t mtp_depth;
   uint64_t identity;
+  OsmosAdapterGpu ad;
 
   void *st;
   void *wait_ev;
@@ -211,6 +213,8 @@ struct M5Forward
   uint32_t rows, kept_rows;
   OsmosProbe probe;
   void *probe_arg;
+  m5_tap_fn tap;
+  void *tap_arg;
   GpuBufs bufs;
 
   /* Per-stage CUDA Graph cache for decode (whole=yes, !read; dense ix_bucket=0 and power-of-2 sparse buckets) */

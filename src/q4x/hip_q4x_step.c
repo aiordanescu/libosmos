@@ -54,7 +54,8 @@ static bool embed(Q4xForward *f, const Q4xRun *r, uint32_t runs, const int32_t *
                  hipSuccess) &&
             (!pos_rows || hipMemcpyAsync(b->mpos, b->pin_mpos, pos_rows * MROPE_AXES * 4, hipMemcpyHostToDevice,
                                          f->s0) == hipSuccess) &&
-            q4x_pin_sent(f) && q4x_embed_rows(f, b->tok, n, b->x);
+            q4x_pin_sent(f) && q4x_embed_rows(f, b->tok, n, b->x) &&
+            osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_EMBED, -1, b->x, n, (uint32_t)D, f->s0);
   for (uint32_t k = 0; ok && k < f->n_vspan; k++) /* an image's rows in place of its tokens' embeddings */
     ok = hipMemcpyAsync(b->x + f->vspan[k].t * D, b->vrow + f->vspan[k].row * D, f->vspan[k].n * D * sizeof(float),
                         hipMemcpyDeviceToDevice, f->s0) == hipSuccess;
@@ -109,6 +110,7 @@ static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int
   return ok && (l != g->ple_layer || q4x_ple(f, r, runs, l, n)) &&
          q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, pending) &&
          q4x_tap_mixed(f, l, k0, n) && (g->recurrent[l] ? q4x_deltanet(f, r, runs, l, slot, n) : q4x_attention(f, L, c, runs, n)) &&
+         osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, b->out, n, D, f->s0) &&
          q4x_mix(f, L->hc_ffn_norm, L->hc_ffn_down, L->hc_ffn_up, L->hc_ffn_inject, n, true) &&
          q4x_moe_shared(f, L, n);
 }
@@ -176,10 +178,14 @@ bool q4x_layer_run(Q4xForward *f, const Q4xRun *r, uint32_t runs, const RecurVis
     }
     f->sub_step = false;
   }
-  ok = ok && q4x_moe(f, L, n, err);
+  ok = ok && q4x_moe(f, L, n, err) &&
+       (!(f->ad.sites & OSMOS_ADAPTER_FFN_SHEXP) ? osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, b->out, n, D, f->s0)
+                                                 : true);
   *pending = true;
-  if (ok && f->probe) /* the layer's residual whole for the probe (l_last) */
+  if (ok && (f->probe || f->tap)) /* the layer's residual whole for the probe / layer tap */
     ok = q4x_inj_wait(f) && q4x_hc_combine(b->h, b->out, b->inj, n, hc, D, inv, f->s0), *pending = false;
+  if (ok && f->tap && !v->later && (ok = gpu_stream_drain(f->s0)))
+    f->tap(f->tap_arg, l, b->h, n, hc, D);
   /* a MEAN tap: the layer's residual whole, its streams' mean (HC_MIXED's: q4x_tap_mixed, the layer after's) - at
      its last visit (a looped core's pass T - 1: RecurVisit.later) */
   for (uint32_t k = 0; ok && f->tap_feature == Q4X_DF_FEATURE_MEAN && k < f->n_taps; k++)
@@ -426,8 +432,8 @@ bool q4x_graph_stage(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, 
   return true;
 #else
   const Q4xGeometry *g = &f->w->geo;
-  if (f->graphs_off || g_osmos_calib_tap || !f->dev_ctrl || !f->pin_ctrl || !f->exp_tab || f->probe || f->recur ||
-      f->vision || f->npu ||
+  if (f->graphs_off || g_osmos_calib_tap || !f->dev_ctrl || !f->pin_ctrl || !f->exp_tab || f->probe || f->tap ||
+      f->recur || f->vision || f->npu ||
       f->reading || start_l >= end_l || !runs || runs > Q4X_GRAPH_MAX_RUNS || !n || n > Q4X_GRAPH_MAX_TOK ||
       g->ssm_conv != 4 || g->head_dim != Q4X_HEAD_DIM || g->ssm_state != Q4X_SSM_STATE || g->ix_ratio < 2)
     return true;
@@ -711,7 +717,7 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   const RecurSchedule *sch = recur_schedule_of(f->recur);
   const int visits = f->n_stages > 1u ? f->layer_hi : (sch ? sch->n_visits : g->n_layers);
   const bool pipe_2gpu = f->n_stages == 2u && f->whole && f->stages[1] && f->stages[1]->whole &&
-                         !host_slots_bytes(f->ex.slots) && !host_slots_bytes(f->stages[1]->ex.slots) && !f->probe &&
+                         !host_slots_bytes(f->ex.slots) && !host_slots_bytes(f->stages[1]->ex.slots) && !f->probe && !f->tap &&
                          !f->recur && !f->npu && n >= Q4X_PIPE_MIN_TOK && f->pipe_ev[0] && f->stages[1]->pipe_ev[0];
   bool graphed = false;
   if (ok && pipe_2gpu)
@@ -722,7 +728,7 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   else
   {
     const bool try_graph = !f->graphs_off && !g_osmos_calib_tap && f->dev_ctrl && f->exp_tab && !f->probe &&
-                           !f->recur && !f->vision &&
+                           !f->tap && !f->recur && !f->vision &&
                            !f->npu && !f->reading && n <= Q4X_GRAPH_MAX_TOK && runs <= Q4X_GRAPH_MAX_RUNS &&
                            g->ple_layer + 1 < visits && (f->n_stages > 1u || (kept == n && row0 == 0));
     const int eager_hi = try_graph ? g->ple_layer + 1 : visits;

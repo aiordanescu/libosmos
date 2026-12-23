@@ -23,6 +23,7 @@
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/model/moe_route.h"
 #include "osmos/q4x/dflash.h"
+#include "osmos/run/adapter_gpu.h"
 #include "osmos/run/gpu.h"
 
 #define F sizeof(float)
@@ -140,6 +141,7 @@ struct Mc5Forward
     double dec_part_s[MC5_PARTS], read_part_s[MC5_PARTS];
   } pf;
   GpuBufs bufs; /* every GPU and pinned buffer of the forward, recorded as made; freed from it */
+  OsmosAdapterGpu ad;
 };
 
 struct Mc5Seq

@@ -33,8 +33,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-from concurrent.futures import ThreadPoolExecutor
-import ctypes
 import glob
 import json
 import os
@@ -46,6 +44,7 @@ import time
 
 import numpy as np
 
+import ggml_quant
 from qtypes import SIZES
 
 F32, Q8_0, Q5_K, BF16, MXFP4, MXFP8 = 0, 8, 13, 30, 39, 43
@@ -279,61 +278,10 @@ def dequantize_q8_0(q8_raw: bytes, rows: int, cols: int) -> np.ndarray:
     return (d[:, :, None] * q).reshape(rows, cols)
 
 
-_GGML_LIB = None
-
-
-def _load_ggml_q5k():
-    global _GGML_LIB
-    if _GGML_LIB is not None:
-        return _GGML_LIB
-    path = os.environ.get("GGML_LIB", os.path.expanduser("~/Projects/llama.cpp/build-hip/bin/libggml-base.so"))
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"libggml-base.so not found at {path} (set GGML_LIB to your llama.cpp libggml-base.so for --overlay-q5k)")
-    lib = ctypes.CDLL(path)
-    lib.ggml_quantize_chunk.restype = ctypes.c_size_t
-    lib.ggml_quantize_chunk.argtypes = [
-        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
-    ]
-    lib.ggml_row_size.restype = ctypes.c_size_t
-    lib.ggml_row_size.argtypes = [ctypes.c_int, ctypes.c_int64]
-    lib.ggml_quantize_init.argtypes = [ctypes.c_int]
-    lib.ggml_quantize_init(Q5_K)
-    _GGML_LIB = lib
-    return lib
-
-
 def quantize_q5_k(bf16_raw: bytes, rows: int, cols: int) -> bytes:
     """Quantize BF16 [rows, cols] -> GGML Q5_K (13) via libggml-base (176 bytes per 256-value super-block)."""
-    if cols % 256 != 0:
-        raise ValueError(f"Q5_K cols={cols} not divisible by 256")
-    lib = _load_ggml_q5k()
-    row_bytes = int(lib.ggml_row_size(Q5_K, cols))
-    if row_bytes != (cols // 256) * 176:
-        raise RuntimeError(f"unexpected ggml Q5_K row_size {row_bytes} for cols={cols}")
-    out = bytearray(rows * row_bytes)
     u16 = np.frombuffer(bf16_raw, dtype="<u2").reshape(rows, cols)
-
-    def _run_slice(r0: int, r1: int) -> tuple[int, int, bytes]:
-        nr = r1 - r0
-        w = np.ascontiguousarray((u16[r0:r1].astype("<u4") << 16).view("<f4"))
-        buf = ctypes.create_string_buffer(nr * row_bytes)
-        wrote = int(lib.ggml_quantize_chunk(Q5_K, w.ctypes.data, buf, 0, nr, cols, None))
-        if wrote != nr * row_bytes:
-            raise RuntimeError(f"ggml_quantize_chunk(Q5_K) wrote {wrote} != {nr * row_bytes}")
-        return r0, r1, buf.raw
-
-    workers = min(16, max(1, os.cpu_count() or 1))
-    if rows <= 256 or workers == 1:
-        _, _, raw = _run_slice(0, rows)
-        return raw
-    slice_rows = max(64, min(1024, (rows + workers - 1) // workers))
-    ranges = [(r0, min(r0 + slice_rows, rows)) for r0 in range(0, rows, slice_rows)]
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        for r0, r1, raw in ex.map(lambda ab: _run_slice(ab[0], ab[1]), ranges):
-            out[r0 * row_bytes:r1 * row_bytes] = raw
-    return bytes(out)
+    return ggml_quant.quantize(Q5_K, rows, cols, lambda r0, r1: (u16[r0:r1].astype("<u4") << 16).view("<f4"))
 
 
 def parse_blocks(pattern: str) -> list[dict]:
@@ -1001,7 +949,7 @@ def export_overlay_entries(all_entries: list, out_path: str, mode: str = "q8", l
     if mode not in ("q8", "q5k"):
         raise ValueError(f"unknown overlay mode {mode!r}")
     if mode == "q5k":
-        _load_ggml_q5k()
+        ggml_quant.load()
     ov_entries = []
     n_q5k, n_q8 = 0, 0
     for name, dims, qt, prod in all_entries:

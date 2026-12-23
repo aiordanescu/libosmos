@@ -327,6 +327,8 @@ static uint64_t compute_identity(const Lfm3Forward *f)
     if (f->has_calib && f->dq_stats.calib_hits > 0)
       h = fnv_u64(f->calib_id, h);
   }
+  if (f->ad.identity)
+    h = fnv_u64(f->ad.identity, h);
   return h;
 }
 
@@ -437,6 +439,7 @@ void lfm3_forward_destroy(Lfm3Forward *f)
   attn_core_destroy(f->attn[0]), attn_core_destroy(f->attn[1]);
   kv_pool_destroy(f->kv_pool);
   df_buffers_free(&f->d); /* before gpu_bufs_free (f->d borrows f->scratch) */
+  osmos_adapter_gpu_free(&f->ad, f->ledger);
   gpu_bufs_free(&f->bufs);
   free(f->w4a4);
   free(f->slot);
@@ -513,6 +516,10 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   f->dq_calib = NULL;
   ok = ok && lfm3_bufs_make(f, o->dflash ? &df_gw : NULL, df_scratch, o->npu != NULL, err);
   ok = ok && lfm3_df_make(f, o->dflash, &df_gw, err);
+  ok = ok && (!o->adapter || (o->adapter->n_embd == g->n_embd && o->adapter->n_layers == g->n_layers) ||
+              osmos_fail(err, "adapter dimensions (%d x %d) mismatch model (%d x %d)", o->adapter->n_embd,
+                         o->adapter->n_layers, g->n_embd, g->n_layers));
+  ok = ok && osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, f->ledger, &f->ad, err);
   ok = ok && (!o->npu || npu_make(f, o, err));
   ok = ok && (hipDeviceSynchronize() == hipSuccess || osmos_fail(err, "GPU sync failed during forward create"));
   if (!ok)
@@ -522,6 +529,10 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
 }
 
 uint64_t lfm3_identity(const Lfm3Forward *f) { return f ? f->identity : 0; }
+void lfm3_forward_adapter_note(const Lfm3Forward *f, char *out, size_t cap)
+{
+  osmos_adapter_gpu_note(f ? &f->ad : NULL, out, cap);
+}
 
 void lfm3_forward_npu_stats(const Lfm3Forward *f, uint64_t *calls, uint64_t *parts, double *wait_us)
 {

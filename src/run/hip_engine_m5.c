@@ -9,6 +9,7 @@
 #include "osmos/m5/weights.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/mem/tier.h"
+#include "osmos/model/adapter.h"
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
 #include "osmos/gpu/w4a4.h"
@@ -25,6 +26,7 @@ typedef struct Model
 {
   Gguf *g, *ov;
   M5Weights *w;
+  OsmosAdapter *ad; /* or NULL */
 } Model;
 
 typedef struct Eng
@@ -41,6 +43,7 @@ static void m_close(void *p)
   Model *m = p;
   if (!m)
     return;
+  osmos_adapter_destroy(m->ad);
   m5_weights_destroy(m->w);
   gguf_destroy(m->g);
   gguf_destroy(m->ov);
@@ -61,12 +64,16 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
             "osmos-serve: m5 overlay: kept %u quantized state-boundary/latent tensors in base precision (+%.2f GiB)\n",
             m->w->ov_kept_base, (double)m->w->ov_kept_delta / (1024.0 * 1024.0 * 1024.0));
   const M5Geometry *geo = &m->w->geo;
+  if (files->adapter &&
+      !(m->ad = osmos_adapter_open(files->adapter, "mistral5", (int)geo->n_embd, geo->n_layers, NULL, err)))
+    return m_close(m), NULL;
   const uint32_t ctx = geo->native_ctx > 0 && geo->native_ctx <= INT32_MAX ? (uint32_t)geo->native_ctx : 0u;
   if (!ctx)
     return osmos_fail(err, "mistral5.context_length: missing"), m_close(m), NULL;
   const uint32_t sr = geo->n_moe > 0 ? osmos_stream_round_tokens(geo->n_experts, geo->n_used) : OSMOS_LOGIT_ROWS;
   *facts = (OsmosFacts){"mistral5", (uint32_t)geo->n_vocab, ctx, sr, 0, geo->n_moe > 0, (uint32_t)geo->n_experts,
-                        (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0};
+                        (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0, (uint32_t)geo->n_layers,
+                        (uint32_t)geo->n_embd};
   facts->seed_window = ctx;
   facts->vision = true, facts->embd = (uint32_t)geo->n_embd;
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
@@ -212,6 +219,8 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .cpu_threads = o->cpu_threads,
       .dense_quant = o->dense_quant,
       .calib = calib,
+      .adapter = m->ad,
+      .adapter_ov = {o->adapter_strength, o->adapter_rank, o->adapter_layers},
   };
   if (!osmos_resolve_devices(o->devices, m5_total_need_est(m->w, o, inline_mtp), mo.devices, &mo.n_devices, err))
     return osmos_calib_destroy(calib), e_destroy(e), NULL;
@@ -241,6 +250,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_used = m5_forward_kv_used(f);
   s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = m5_forward_resident_frac(f);
+  m5_forward_adapter_note(f, s->adapter, sizeof s->adapter);
   m5_forward_extra_mem(f, &s->vram_held, &s->ram_held, &s->held, s->devices_note, sizeof s->devices_note);
   m5_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
 }
@@ -308,11 +318,13 @@ static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[
   return m5_calib_register(((const Eng *)p)->f, tap, err);
 }
 
+static void e_tap(void *p, OsmosTapFn fn, void *ctx) { m5_forward_tap(((Eng *)p)->f, fn, ctx); }
+
 const OsmosFamily osmos_m5 = {
     "mistral5",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_VISION |
         OSMOS_TAKES_INT4 | OSMOS_TAKES_KV_Q4 | OSMOS_TAKES_DEVICES | OSMOS_TAKES_CPU_THREADS,
-    OSMOS_FILES_OVERLAY,
+    OSMOS_FILES_OVERLAY | OSMOS_FILES_ADAPTER,
     m_open,
     m_close,
     e_create,
@@ -348,4 +360,5 @@ const OsmosFamily osmos_m5 = {
     e_step_spans,
     e_seed_window,
     e_calib_register,
+    e_tap,
 };

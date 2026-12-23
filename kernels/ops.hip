@@ -1756,3 +1756,57 @@ extern "C" bool ops_copy_rows(float* dst, const float* src, const int32_t* idx, 
   copy_rows_kernel<<<grid((uint64_t) n * len), kThreads, 0, st(stream)>>>(dst, src, idx, n, len);
   return ok();
 }
+
+namespace {
+// One block per row, 2-pass stride-256 loop: 0 stack arrays (LOCAL:0 on HIP & CUDA), arbitrary cols & stride,
+// row-independent bit-exact (n=1 == n=N), exact rank-K orthogonal projection in one launch.
+template <uint32_t K>
+__global__ __launch_bounds__(kThreads) void project_kernel(float* __restrict__ y, const float* __restrict__ u,
+                                                           float s, uint32_t cols, uint32_t stride) {
+  __shared__ float lds[kThreads];
+  __shared__ float coeff[K];
+  const uint32_t tid = threadIdx.x;
+  float* yr = y + (uint64_t) blockIdx.x * stride;
+  float dots[K];
+#pragma unroll
+  for (uint32_t k = 0; k < K; k++) dots[k] = 0.0f;
+  for (uint32_t c = tid; c < cols; c += kThreads) {
+    const float yv = yr[c];
+#pragma unroll
+    for (uint32_t k = 0; k < K; k++) dots[k] = fmaf(yv, u[(uint64_t) k * cols + c], dots[k]);
+  }
+#pragma unroll
+  for (uint32_t k = 0; k < K; k++) {
+    const float d = block_sum<kThreads>(dots[k], lds);
+    if (tid == 0) coeff[k] = s * d;
+  }
+  __syncthreads();
+  for (uint32_t c = tid; c < cols; c += kThreads) {
+    float yv = yr[c];
+#pragma unroll
+    for (uint32_t k = 0; k < K; k++) yv = fmaf(-coeff[k], u[(uint64_t) k * cols + c], yv);
+    yr[c] = yv;
+  }
+}
+}  // namespace
+
+extern "C" bool ops_project(float* y, const float* u, float strength, uint32_t n, uint32_t cols, uint32_t stride,
+                            uint32_t rank, void* stream) {
+  if (!y || !u || !std::isfinite(strength) || !cols || cols > 0x7fffffffu || stride < cols || !rank ||
+      rank > OPS_PROJECT_MAX_RANK)
+    return false;
+  if (!n || strength == 0.0f) return true;
+  if (n > 0x7fffffffu) return false;
+  switch (rank) {
+    case 1: project_kernel<1><<<n, kThreads, 0, st(stream)>>>(y, u, strength, cols, stride); break;
+    case 2: project_kernel<2><<<n, kThreads, 0, st(stream)>>>(y, u, strength, cols, stride); break;
+    case 3: project_kernel<3><<<n, kThreads, 0, st(stream)>>>(y, u, strength, cols, stride); break;
+    case 4: project_kernel<4><<<n, kThreads, 0, st(stream)>>>(y, u, strength, cols, stride); break;
+    case 5: project_kernel<5><<<n, kThreads, 0, st(stream)>>>(y, u, strength, cols, stride); break;
+    case 6: project_kernel<6><<<n, kThreads, 0, st(stream)>>>(y, u, strength, cols, stride); break;
+    case 7: project_kernel<7><<<n, kThreads, 0, st(stream)>>>(y, u, strength, cols, stride); break;
+    case 8: project_kernel<8><<<n, kThreads, 0, st(stream)>>>(y, u, strength, cols, stride); break;
+    default: return false;
+  }
+  return ok();
+}

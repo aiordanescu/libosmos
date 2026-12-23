@@ -35,6 +35,7 @@
 #include "osmos/mem/ledger_hip.h"
 #include "osmos/npu/npu.h"
 #include "osmos/q4x/dflash.h"
+#include "osmos/run/adapter_gpu.h"
 
 #define F 4ull                               /* a float's bytes */
 #define LFM3_X16_ROWS_MAX MM_X16_ROWS_MAX    /* cap x16 slab at mm's max tiled rows */
@@ -159,6 +160,7 @@ struct Lfm3Forward
   float *ik_pool[LFM3_MAX_LAYERS], *cent_pool[LFM3_MAX_LAYERS];
   int32_t *mem_pool[LFM3_MAX_LAYERS];
   GpuBufs bufs;
+  OsmosAdapterGpu ad;
   Lfm3Prof prof;
 };
 

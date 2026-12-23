@@ -12,6 +12,7 @@
 
 #include "osmos/gpu/kept.h"
 #include "osmos/mc5/weights.h"
+#include "osmos/model/adapter.h"
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
 #include "osmos/run/fit.h"
@@ -44,8 +45,10 @@ typedef struct Mc5Options
   bool int4;                       /* opt-in W4A4 (--int4): repack eligible dense + resident routed MoE experts to W4H32 */
   bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
                      W4H32 or the build refused - the maths never depend on the budget */
-  OsmosDenseQuant dense_quant; /* opt-in dynamic GPU dense quantization (--q8-dense / --q5k-dense) */
-  const OsmosCalib *calib;     /* optional borrowed imatrix calibration weights for Q5_K */
+  OsmosDenseQuant dense_quant;     /* opt-in dynamic GPU dense quantization (--q8-dense / --q5k-dense) */
+  const OsmosCalib *calib;         /* optional borrowed imatrix calibration weights for Q5_K */
+  const OsmosAdapter *adapter;     /* optional runtime residual-direction adapter (borrowed) */
+  OsmosAdapterOverride adapter_ov; /* runtime adapter overrides (0/NULL = file defaults) */
 } Mc5Options;
 
 /* the weights to the GPU, a step's buffers; NULL and err for a model refused, memory the GPU refuses */
@@ -103,6 +106,7 @@ uint32_t mc5_seq_reach(const Mc5Seq *s);
 bool mc5_seq_rollback(Mc5Seq *s, uint32_t n);
 void mc5_seq_fail(Mc5Seq *s);
 uint64_t mc5_identity(const Mc5Forward *f);
+void mc5_forward_adapter_note(const Mc5Forward *f, char *out, size_t cap);
 
 /* DSpark (a forward made with Mc5Options' dspark): seed the drafter's context at positions from .. to - 1 from the
    sequence's last step's taps, and draft up to max tokens after y (the token at the sequence's position) -

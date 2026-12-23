@@ -100,6 +100,7 @@ void q4x_stage_destroy_body(Q4xForward *f)
   if (f->ple_copied)
     (void)hipEventDestroy(f->ple_copied);
   attn_core_destroy(f->attn);
+  osmos_adapter_gpu_free(&f->ad, f->ledger);
   gpu_bufs_free(&f->bufs); /* every GPU and pinned buffer the forward made (the step's, the KV pool's, the MTP head's,
                               the experts' table, the n-gram stage): from the record - the readers stopped above */
   kv_pool_destroy(f->kv_pool);
@@ -142,6 +143,8 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
     return osmos_fail(err, "q4x: --devices cannot be combined with --recur"), NULL;
   if (o->n_devices >= 2u && o->npu)
     return osmos_fail(err, "q4x: --devices cannot be combined with --npu"), NULL;
+  if (o->adapter && (o->adapter->n_embd != w->geo.n_embd || o->adapter->n_layers != w->geo.n_layers))
+    return osmos_fail(err, "q4x: an adapter made for other weights"), NULL;
   int dev0 = 0;
   if (o->n_devices >= 1u)
   {
@@ -302,6 +305,18 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
   if (n_stages > 1u && !q4x_mgpu_create_stages(f, o, kv_tokens, layer_lo, layer_hi, err))
     return q4x_forward_destroy(f), NULL;
+  for (uint32_t d = 0; o->adapter && d < n_stages; d++)
+  {
+    Q4xForward *st = f->stages[d];
+    if (n_stages > 1u && hipSetDevice(st->device_id) != hipSuccess)
+      return (void)hipSetDevice(f->device_id), osmos_fail(err, "q4x: hipSetDevice(%d) failed", st->device_id),
+             q4x_forward_destroy(f), NULL;
+    if (!osmos_adapter_gpu_upload(o->adapter, &o->adapter_ov, st->ledger, &st->ad, err))
+      return (void)(n_stages > 1u && hipSetDevice(f->device_id)), q4x_forward_destroy(f), NULL;
+    st->fixed_bytes += st->ad.bytes;
+  }
+  if (n_stages > 1u)
+    (void)hipSetDevice(f->device_id);
   uint64_t total_fixed = 0, total_moe = 0;
   for (uint32_t d = 0; d < n_stages; d++)
     total_fixed += f->stages[d]->fixed_bytes, total_moe += f->stages[d]->stage_moe_bytes;
@@ -502,6 +517,21 @@ void q4x_forward_probe(Q4xForward *f, OsmosProbe fn, void *arg)
 {
   if (f)
     f->probe = fn, f->probe_arg = arg;
+}
+
+void q4x_forward_tap(Q4xForward *f, q4x_tap_fn fn, void *arg)
+{
+  if (!f)
+    return;
+  f->tap = fn, f->tap_arg = arg;
+  for (uint32_t s = 0; s < f->n_stages; s++)
+    if (f->stages[s])
+      f->stages[s]->tap = fn, f->stages[s]->tap_arg = arg;
+}
+
+void q4x_forward_adapter_note(const Q4xForward *f, char *out, size_t cap)
+{
+  osmos_adapter_gpu_note(f ? &f->ad : NULL, out, cap);
 }
 
 Q4xSeqBytes q4x_seq_bytes(const Q4xGeometry *g)

@@ -6,6 +6,7 @@
 #include "osmos/gpu/kvfmt.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/mem/tier.h"
+#include "osmos/model/adapter.h"
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/weights.h"
@@ -23,6 +24,7 @@ typedef struct Model
 {
   Gguf *g, *table, *overlay;
   Weights *w;
+  OsmosAdapter *ad; /* or NULL */
 } Model;
 
 typedef struct Eng
@@ -40,6 +42,7 @@ static void m_close(void *p)
   Model *m = p;
   if (!m)
     return;
+  osmos_adapter_destroy(m->ad);
   weights_destroy(m->w);
   gguf_destroy(m->g);
   gguf_destroy(m->table);
@@ -75,11 +78,15 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   if (!(m->w = weights_create_with(&wo, err)))
     return m_close(m), NULL;
   const Geometry *geo = &m->w->geo;
+  if (files->adapter &&
+      !(m->ad = osmos_adapter_open(files->adapter, "deepseek41", (int)geo->n_embd, geo->n_layers, NULL, err)))
+    return m_close(m), NULL;
   const GgufKv *ctx = gguf_kv(m->g, "deepseek41.context_length");
   *facts = (OsmosFacts){"deepseek41", (uint32_t)geo->n_vocab,
                          ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
                          osmos_stream_round_tokens(geo->n_experts, geo->n_used), (uint32_t)geo->window, true,
-                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0, 0, 0, 0, 0, 0, 0};
+                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0, 0, 0, 0, 0, 0, 0,
+                         (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
   osmos_gguf_bytes(m->g, m->table, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = ds4_kv_page_bytes(geo);
   facts->lane_state_bytes = 512ull << 20;
@@ -194,7 +201,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                        {0},
                        0,
                        o->dense_quant,
-                       calib};
+                       calib,
+                       m->ad,
+                       {o->adapter_strength, o->adapter_rank, o->adapter_layers}};
   if (!osmos_resolve_devices(o->devices, ds4_total_need_est(m, o, kv_tokens, page_b), fo.devices, &fo.n_devices, err))
     return osmos_calib_destroy(calib), e_destroy(e), NULL;
   e->experts = (uint32_t)m->w->geo.n_experts;
@@ -220,6 +229,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_used = forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = forward_resident_frac(f);
   snprintf(s->recur, sizeof s->recur, "%s", forward_recur_line(f));
+  forward_adapter_note(f, s->adapter, sizeof s->adapter);
   forward_extra_mem(f, &s->vram_held, &s->ram_held, &s->held, s->devices_note, sizeof s->devices_note);
   forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
 }
@@ -286,12 +296,14 @@ static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[
   return forward_calib_register(((const Eng *)p)->f, tap, err);
 }
 
+static void e_tap(void *p, OsmosTapFn fn, void *ctx) { forward_tap(((Eng *)p)->f, fn, ctx); }
+
 const OsmosFamily osmos_ds4 = {
     "deepseek41",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU |
         OSMOS_TAKES_KEEP | OSMOS_TAKES_RECUR | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_INT4 | OSMOS_TAKES_DEVICES |
         OSMOS_TAKES_CPU_THREADS, /* its options (engine_impl.h) */
-    OSMOS_FILES_TABLE | OSMOS_FILES_OVERLAY,
+    OSMOS_FILES_TABLE | OSMOS_FILES_OVERLAY | OSMOS_FILES_ADAPTER,
     m_open,   m_close,   e_create, e_destroy,  e_identity,    e_stats,
     e_step,       e_kept,  e_block,  s_create,   s_destroy, s_reset,     s_prompt, s_rollback,
     s_reach,      s_position, s_state_bytes, s_save_to, s_load_from, s_seed,        s_draft_all, /* batched across DRAFTER_LANES */
@@ -307,4 +319,5 @@ const OsmosFamily osmos_ds4 = {
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
     NULL, /* seed_window: facts.seed_window */
     e_calib_register,
+    e_tap,
 };

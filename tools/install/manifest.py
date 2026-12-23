@@ -6,7 +6,8 @@ NPU kernels): release (its tag, vX.Y.Z), path (the asset's name), bytes, sha256 
 (null, or {file, slot: [no, count]}), picks, drafter (file ids), drafter_kind (dspark: a directory of its files - the
 default; mtp: one GGUF, the model's MTP head; dfly: one safetensors, Hy4-flash's DFly2 as its release ships it; dflash:
 one GGUF, a block drafter (llama.cpp's architecture dflash: MiniCPM5's DSpark); dflash2: one GGUF, the q4x family's
-DFlash2 block drafter (llama.cpp's architecture dflash with its candidate selector, or dflash2_gguf.py's dflash2)), overlay (a file id or null), dense_q5k (optional: a file id - opt-in Q5_K dense overlay for --q5k-dense), dense_q8 (optional: a file id - opt-in Q8_0 dense overlay for --q8-dense), lsa (optional: a file id - latent sparse
+DFlash2 block drafter (llama.cpp's architecture dflash with its candidate selector, or dflash2_gguf.py's dflash2)), overlay (a file id or null), adapter (optional: a file id - osmos-serve's --adapter, --liberated's
+where a pack has no overlay), dense_q5k (optional: a file id - opt-in Q5_K dense overlay for --q5k-dense), dense_q8 (optional: a file id - opt-in Q8_0 dense overlay for --q8-dense), lsa (optional: a file id - latent sparse
 attention's maps, osmos.json's "lsa"), npu (optional: a release asset's id,
 a tarball of the NPU's kernels - a directory a format and kind), mmproj (optional: a file id - the model's vision
 projector, laid out with --vision: osmos.json's vision.mmproj, osmos-serve's --vision), dflash2 (optional: a file id - a
@@ -21,7 +22,10 @@ before a conversation, measured - the installer's need; without, host.GPU_GIB_ME
 
 a derived file: made, not downloaded - derive {with: the converter, its inputs (file ids of published files), mode},
 path, bytes and sha256 (its result's, pinned as a download's is), no repo nor revision. overlay_q4x's: patch, key
-(huihui-ai's abliteration and its key), model (the shards it stands in for), mode (overlay_q4x.MODES). gguf_assemble's
+(huihui-ai's abliteration and its key), model (the shards it stands in for), mode (overlay_q4x.MODES). adapter_mg's: lora
+(a refusal-direction LoRA), model (the one file whose weights it is checked against), strength (above 0, at most
+adapter_mg.STRENGTH_MAX). adapter_lora's: lora (any family's refusal-direction LoRA), optional model (required for
+post-norm architectures), strength (above 0, at most adapter_lora.STRENGTH_MAX), optional sites and layers. gguf_assemble's
 (tools/convert/gguf_assemble.py): base (a set's shards, in order), delta (gguf_delta.py's file, or a list of its parts), shard (which of the
 base's this file is, from 1) - every file of one base and delta made at once, each checked against its own sha256.
 
@@ -36,6 +40,8 @@ their checkpoints' ids apart), opt-in (the installer's --recur)."""
 import json
 import re
 
+import adapter_lora
+import adapter_mg
 import overlay_q4x
 from host import GPU_GIB_MEASURED
 
@@ -90,7 +96,7 @@ def _file(fid, f):
         raise ManifestError(f"file {fid}: stamp {f['stamp']!r} is not [no, count]")
 
 
-CONVERTERS = ("overlay_q4x", "gguf_assemble")
+CONVERTERS = ("overlay_q4x", "gguf_assemble", "adapter_mg", "adapter_lora")
 
 
 def _acyclic(m, fid, seen=()):
@@ -114,6 +120,29 @@ def _derived(m, fid, f):
         ins = [d.get("patch"), d.get("key")] + (d.get("model") if isinstance(d.get("model"), list) else [None])
         if d.get("mode") not in overlay_q4x.MODES:
             raise ManifestError(f"file {fid}: mode {d.get('mode')!r} is not one of {sorted(overlay_q4x.MODES)}")
+    elif d["with"] == "adapter_mg":
+        ins, st = [d.get("lora"), d.get("model")], d.get("strength")
+        if isinstance(st, bool) or not isinstance(st, (int, float)) or not 0 < st <= adapter_mg.STRENGTH_MAX:
+            raise ManifestError(f"file {fid}: strength {st!r} is not above 0 and at most {adapter_mg.STRENGTH_MAX:g}")
+    elif d["with"] == "adapter_lora":
+        ins = [d.get("lora")] + ([d["model"]] if d.get("model") is not None else [])
+        st = d.get("strength")
+        if isinstance(st, bool) or not isinstance(st, (int, float)) or not 0 < st <= adapter_lora.STRENGTH_MAX:
+            raise ManifestError(f"file {fid}: strength {st!r} is not above 0 and at most {adapter_lora.STRENGTH_MAX:g}")
+        if d.get("sites") is not None:
+            if not isinstance(d["sites"], str) or not d["sites"].strip():
+                raise ManifestError(f"file {fid}: sites {d['sites']!r} must be a non-empty string")
+            try:
+                adapter_lora._parse_sites(d["sites"])
+            except adapter_lora.AdapterError as x:
+                raise ManifestError(f"file {fid}: {x}")
+        if d.get("layers") is not None:
+            if not isinstance(d["layers"], str):
+                raise ManifestError(f"file {fid}: layers {d['layers']!r} is not a string")
+            try:
+                adapter_lora._parse_layers(d["layers"], 0)
+            except adapter_lora.AdapterError as x:
+                raise ManifestError(f"file {fid}: {x}")
     else:  # gguf_assemble: base's shards with a delta in, this file the output of base's shard `shard` (from 1)
         base = d.get("base") if isinstance(d.get("base"), list) and d.get("base") else [None]
         ins = deltas(d)   # (the base's shards published, or made by another gguf_assemble set: a patch's)
@@ -315,7 +344,7 @@ def check(m):
                 raise ManifestError(f"pack {pid}: table slot {t.get('slot')!r} is not [no, count] with no <= count")
             if "stamp" not in m["files"][t["file"]]:
                 raise ManifestError(f"pack {pid}: table {t['file']} has no published stamp")
-        for k in ("picks", "overlay", "dense_q5k", "dense_q8", "lsa", "engram", "mmproj", "dflash2"):
+        for k in ("picks", "overlay", "adapter", "dense_q5k", "dense_q8", "lsa", "engram", "mmproj", "dflash2"):
             if p.get(k) is not None:
                 _ref(m, pid, k, p[k])
         if "vision_tokens" in p:

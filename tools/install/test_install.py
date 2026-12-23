@@ -6,7 +6,9 @@ published, the user's files found (by bytes, then SHA-256 - their names free), a
 import argparse
 import hashlib
 import json
+import math
 import os
+import random
 import shutil
 import struct
 import subprocess
@@ -20,6 +22,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import doctor  # noqa: E402
 import fetch  # noqa: E402
 import layout  # noqa: E402
+import adapter_lora  # noqa: E402
+import adapter_mg  # noqa: E402
 import overlay_q4x  # noqa: E402
 import osmos_install  # noqa: E402
 import manifest  # noqa: E402
@@ -276,6 +280,13 @@ class Manifest(unittest.TestCase):
                           mg["overlay"], mg["mmproj"], mg.get("vision_tokens")),
                          (["muse-glimmer-1.5-q4k"], 25, None, None, ["muse-glimmer-1.5-dflash2"], "dflash2", None,
                           "muse-glimmer-1.5-mmproj", 4096))
+        lib = m["files"][mg["adapter"]]  # --liberated: AtomicChat's direction, an adapter made here of its LoRA
+        self.assertEqual(lib["derive"], {"with": "adapter_mg", "lora": "muse-glimmer-1.5-lora",
+                                         "model": "muse-glimmer-1.5-q4k", "strength": 1.1})
+        self.assertEqual(m["files"]["muse-glimmer-1.5-lora"]["repo"], "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF")
+        self.assertEqual(osmos_install.needed(m, ["muse-glimmer-1.5"], True),
+                         ["muse-glimmer-1.5-q4k", "muse-glimmer-1.5-dflash2", "muse-glimmer-1.5-lora"])
+        self.assertNotIn("muse-glimmer-1.5-lora", osmos_install.needed(m, ["muse-glimmer-1.5"], False))
         self.assertEqual(mg["settings"], {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0,
                                           "top_p": 0.95, "top_k": 64, "reasoning_effort": "high"})
         self.assertEqual((mg["rig"]["efforts"], mg["rig"]["effort"], mg["rig"]["aliases"]),
@@ -306,10 +317,20 @@ class Manifest(unittest.TestCase):
                          ("deepseek-1214-evo", ["low", "high", "max"], "max", ["ds-evo-1214", "ds1214"]))
         s12 = m["packs"]["osmos-evo-1214-s"]  # 0.30.0/0.30.3: Strix Halo 128 GB edition (external --engram)
         self.assertEqual((s12["shards"], s12["gpu_gib"], s12["table"], s12["engram"], s12["picks"], s12["drafter"],
-                          s12["overlay"], s12["npu"]),
+                          s12["overlay"], s12["adapter"], s12["npu"]),
                          (["evo-1214-s-1", "evo-1214-s-2", "evo-1214-s-3", "evo-1214-s-4"], 26,
                           None, "engram-1214-mxfp8", "picks-evo-1214-s",
-                          ["drafter-1214-bin", "drafter-1214-json"], None, "npu-ds"))
+                          ["drafter-1214-bin", "drafter-1214-json"], None, "ds1214-liberated", "npu-ds"))
+        # 0.37.0: DeepSeek-1214 --liberated is a 20.8 KB runtime adapter (derived from AtomicChat's LoRA) on all 4 packs
+        # and composes cleanly alongside --q5k-dense
+        ds_lib = m["files"]["ds1214-liberated"]
+        self.assertEqual(ds_lib["derive"], {"with": "adapter_lora", "lora": "ds1214-lora", "strength": 1.2})
+        self.assertEqual(m["files"]["ds1214-lora"]["repo"],
+                         "AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF")
+        self.assertEqual([f for f in osmos_install.needed(m, ["osmos-evo-1214-s"], True, q5k_dense=True)
+                          if f in ("ds1214-lora", "evo-1214-dense-q5k")], ["ds1214-lora", "evo-1214-dense-q5k"])
+        osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(
+            ["osmos-evo-1214-s", "--liberated", "--q5k-dense"]))
         self.assertEqual(s12["settings"], e12["settings"])
         self.assertEqual((s12["rig"]["id"], s12["rig"]["efforts"], s12["rig"]["effort"], s12["rig"]["aliases"]),
                          ("deepseek-1214-evo-s", e12["rig"]["efforts"], e12["rig"]["effort"],
@@ -334,8 +355,9 @@ class Manifest(unittest.TestCase):
         self.assertEqual((q12["rig"]["id"], q12["rig"]["efforts"], q12["rig"]["effort"], q12["rig"]["aliases"]),
                          ("deepseek-1214-ud-q2", e12["rig"]["efforts"], e12["rig"]["effort"],
                           ["ds1214-q2", "ds1214-ud-q2"]))
-        for pid in ("osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214"):  # 0.30.2/0.31.2: shared opt-in Q5_K dense overlay
+        for pid in ("osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214"):  # 0.30.2/0.31.2/0.37.0: shared Q5_K dense & runtime liberation adapter
             self.assertEqual(m["packs"][pid]["dense_q5k"], "evo-1214-dense-q5k", pid)
+            self.assertEqual(m["packs"][pid]["adapter"], "ds1214-liberated", pid)
         self.assertNotIn("engram-iq4_nl", m["files"])  # one Engram for every DeepSeek pack: none of its own
         self.assertEqual(osmos_install.needed(m, ["osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214"],
                                               False).count("engram-1214-mxfp8"), 1)  # fetched once for them all
@@ -359,7 +381,7 @@ class Manifest(unittest.TestCase):
                 _mark(fid)
             if p.get("table"):
                 _mark(p["table"]["file"])
-            for k in ("picks", "overlay", "dense_q5k", "dense_q8", "lsa", "engram", "mmproj", "dflash2", "npu"):
+            for k in ("picks", "overlay", "adapter", "dense_q5k", "dense_q8", "lsa", "engram", "mmproj", "dflash2", "npu"):
                 _mark(p.get(k))
         for lid in used_recur:
             for ck in m["recur"][lid]["checkpoints"].values():
@@ -1258,7 +1280,8 @@ def gguf_tensors(path, texts, tensors, align=32):
     if isinstance(texts, str):
         texts = {"general.architecture": texts}
     texts = texts or {}
-    kv = b"".join(s(k) + struct.pack("<I", 8) + s(v) for k, v in texts.items())
+    kv = b"".join(s(k) + (struct.pack("<II", 4, v) if isinstance(v, int) else struct.pack("<I", 8) + s(v))
+                  for k, v in texts.items())
     head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(texts)) + kv
     info, blob = b"", b""
     for name, dims, ty, data in tensors:
@@ -1299,6 +1322,8 @@ def read_tensors(path):
         elif ty == 4:
             v = take("<I")
             align = v if k == "general.alignment" else align
+        elif ty == 6:
+            take("<f")
         else:
             raise AssertionError(f"a value type the test does not read: {ty}")
     infos = []
@@ -1591,6 +1616,299 @@ class RecurLoop4HC(unittest.TestCase):
             ok = json.loads(json.dumps(m))
             ok["recur"]["h"]["checkpoints"]["fp32"]["prompt_split"] = True  # (the format's: taken)
             manifest.check(ok)
+
+
+class Adapter(unittest.TestCase):
+    """adapter_mg: a refusal-direction LoRA read as its one direction, laid out as osmos.json's adapter; a LoRA that is
+    anything else refused, nothing left"""
+    WIDTH, VOCAB, LAYERS = 256, 80, 2
+
+    def files(self, d, scale=1.0, bent=None, drop=None):
+        """a model (its embedding Q4_K, its post-norms) and the LoRA that takes a direction out of it - scale: its A's;
+        bent: a B not the direction's; drop: a pair left out"""
+        rnd, f32 = random.Random(7), lambda v: struct.pack(f"<{len(v)}f", *v)
+        unit = lambda v: [x / math.sqrt(sum(y * y for y in v)) for x in v]
+        self.r = unit([rnd.gauss(0, 1) for _ in range(self.WIDTH)])
+        blocks = [struct.pack("<2e", 0.01, 0.02) + bytes(rnd.randrange(256) for _ in range(140)) for _ in range(self.VOCAB)]
+        rows = [adapter_mg._q4k(b) for b in blocks]
+        tensors = [("token_embd.weight", [self.WIDTH, self.VOCAB], 12, b"".join(blocks))]
+        a = [-scale * sum(x * y for x, y in zip(self.r, row)) for row in rows]
+        lora = [("token_embd.weight.lora_a", [self.VOCAB, 1], 0, f32(a)), ("token_embd.weight.lora_b", [1, self.WIDTH], 0, f32(self.r))]
+        for l in range(self.LAYERS):
+            for w, p in adapter_mg.SITES:
+                norm = [rnd.uniform(0.1, 3) for _ in range(self.WIDTH)]
+                tensors.append((f"blk.{l}.{p}.weight", [self.WIDTH], 0, f32(norm)))
+                n = f"blk.{l}.{w}.weight"
+                u = self.r if n == bent else unit([x * y for x, y in zip(self.r, norm)])
+                if n != drop:
+                    lora += [(n + ".lora_a", [32, 1], 0, f32([0.5] * 32)), (n + ".lora_b", [1, self.WIDTH], 0, f32(u))]
+        model, path = os.path.join(d, "mg.gguf"), os.path.join(d, "lora.gguf")
+        gguf_tensors(model, adapter_mg.ARCH, tensors)
+        gguf_tensors(path, {"general.architecture": adapter_mg.ARCH, "general.type": "adapter", "adapter.type": "lora",
+                            "general.name": "Someone's LoRA"}, lora)
+        return model, path
+
+    def test_made(self):
+        with tempfile.TemporaryDirectory() as d:
+            model, lora = self.files(d)
+            out = os.path.join(d, "a.gguf")
+            adapter_mg.convert(lora, model, 1.1, out)
+            got = read_tensors(out)
+            self.assertEqual((set(got), got["direction"][:2]), ({"direction"}, ([self.WIDTH], 0)))
+            for x, y in zip(struct.unpack(f"<{self.WIDTH}f", got["direction"][2][:4 * self.WIDTH]), self.r):
+                self.assertAlmostEqual(x, y, 6)
+            texts = adapter_mg._File(out).texts
+            self.assertEqual((texts["general.type"], texts["adapter.type"], texts["general.name"]),
+                             ("adapter", "residual-direction", "Someone's LoRA"))
+
+    def test_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "a.gguf")
+            for why, kw in (("not the embedding's direction", {"bent": "blk.1.ffn_down.weight"}),
+                            ("not a pair for each", {"drop": "blk.0.attn_output.weight"}),
+                            ("not this model's rows", {"scale": -1.0}),    # a direction added, not taken out
+                            ("not this model's rows", {"scale": 2.0})):
+                model, lora = self.files(d, **kw)
+                with self.assertRaisesRegex(adapter_mg.AdapterError, why):
+                    adapter_mg.convert(lora, model, 1.1, out)
+            model, lora = self.files(d)
+            for strength in (0, -1, 2.1, True, "1", float("nan")):
+                with self.assertRaisesRegex(adapter_mg.AdapterError, "strength"):
+                    adapter_mg.convert(lora, model, strength, out)
+            with self.assertRaisesRegex(adapter_mg.AdapterError, "not a muse-glimmer LoRA"):
+                adapter_mg.convert(model, model, 1.1, out)
+            self.assertEqual(sorted(os.listdir(d)), ["lora.gguf", "mg.gguf"])
+
+    def test_laid_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            have, models, made = os.path.join(d, "have"), os.path.join(d, "models"), os.path.join(d, "made.gguf")
+            os.makedirs(have)
+            model, lora = self.files(have)
+            adapter_mg.convert(lora, model, 1.1, made)
+            ad = {"derive": {"with": "adapter_mg", "lora": "l", "model": "s", "strength": 1.1}, "path": "a-adapter.gguf",
+                  "bytes": os.path.getsize(made), "sha256": sha(made)}
+            m = {"version": 1, "rig": RIG_PIN, "files": {"s": entry(model), "l": entry(lora), "a": ad},
+                 "packs": {"p": {"title": "t", "shards": ["s"], "table": None, "picks": None, "drafter": [], "overlay": None,
+                                 "adapter": "a", "rig": ROW, "settings": {}}}}
+            manifest.check(m)
+            cfg = layout.read_config(layout.lay(m, "p", models, [have], False, True, None))
+            self.assertEqual(sha(cfg["adapter"]), sha(made))
+            self.assertNotIn("overlay", cfg)
+            self.assertNotIn("adapter", layout.read_config(layout.lay(m, "p", models, [have], False, False, None)))
+            for bad in (0, 2.5, True, "1.1", None):
+                ad["derive"]["strength"] = bad
+                with self.assertRaisesRegex(manifest.ManifestError, "strength"):
+                    manifest.check(m)
+            ad["derive"]["strength"] = 1.0  # another result than pinned: refused, nothing left of it
+            with self.assertRaisesRegex(layout.LayoutError, "pinned"):
+                layout.lay(m, "p", os.path.join(d, "again"), [have], False, True, None)
+            self.assertFalse(os.path.exists(os.path.join(d, "again", "derived", "a-adapter.gguf")))
+
+
+class AdapterLora(unittest.TestCase):
+    """adapter_lora: universal multi-family LoRA -> residual-direction adapter converter and --q5k-dense composition."""
+    WIDTH = 32
+
+    @staticmethod
+    def _f32(vals):
+        return struct.pack(f"<{len(vals)}f", *vals)
+
+    @staticmethod
+    def _unit(v):
+        n = math.sqrt(sum(x * x for x in v))
+        return [x / n for x in v]
+
+    def _ds4_lora(self, d, bad_exp=False, bad_engram_key=False):
+        rnd = random.Random(19)
+        u = self._unit([rnd.gauss(0, 1) for _ in range(self.WIDTH)])
+        other = self._unit([rnd.gauss(0, 1) for _ in range(self.WIDTH)])
+        exps = u + u + (other if bad_exp else u) + u
+        engram_k = ([1.0] * (4 * self.WIDTH)) if bad_engram_key else ([0.0] * (4 * self.WIDTH))
+        engram_b = engram_k + u
+        tensors = [
+            ("blk.0.attn_output.weight.lora_a", [16, 1], 0, self._f32([0.1] * 16)),
+            ("blk.0.attn_output.weight.lora_b", [1, self.WIDTH], 0, self._f32(u)),
+            ("blk.0.ffn_down_shexp.weight.lora_a", [16, 1], 0, self._f32([0.1] * 16)),
+            ("blk.0.ffn_down_shexp.weight.lora_b", [1, self.WIDTH], 0, self._f32(u)),
+            ("blk.0.ffn_down_exps.weight.lora_a", [16, 1, 4], 0, self._f32([0.1] * 64)),
+            ("blk.0.ffn_down_exps.weight.lora_b", [1, self.WIDTH, 4], 0, self._f32(exps)),
+            ("blk.0.engram_kv.weight.lora_a", [16, 1], 0, self._f32([0.1] * 16)),
+            ("blk.0.engram_kv.weight.lora_b", [1, 5 * self.WIDTH], 0, self._f32(engram_b)),
+        ]
+        path = os.path.join(d, "ds4_lora.gguf")
+        gguf_tensors(path, {"general.architecture": "deepseek41", "general.type": "adapter", "adapter.type": "lora",
+                            "general.name": "DS4-Uncensored"}, tensors)
+        return path, u
+
+    def test_ds4_3d_experts_engram_and_refusals(self):
+        with tempfile.TemporaryDirectory() as d:
+            lora, u = self._ds4_lora(d)
+            out = os.path.join(d, "ds4_ad.gguf")
+            info = adapter_lora.convert(lora, out, strength=1.0)
+            self.assertEqual((info["arch"], info["rank"], info["per_layer"], info["sites"]),
+                             ("deepseek41", 1, False, ("attn", "ffn", "engram")))
+            got = read_tensors(out)
+            self.assertEqual((set(got), got["direction"][:2]), ({"direction"}, ([self.WIDTH], 0)))
+            vals = struct.unpack(f"<{self.WIDTH}f", got["direction"][2][:4 * self.WIDTH])
+            dot = abs(sum(a * b for a, b in zip(vals, u)))
+            self.assertAlmostEqual(dot, 1.0, places=5)
+            # Divergent routed expert or non-zero Engram key slices refused
+            bad1, _ = self._ds4_lora(d, bad_exp=True)
+            with self.assertRaisesRegex(adapter_lora.AdapterError, "diverges"):
+                adapter_lora.convert(bad1, out, strength=1.0)
+            bad2, _ = self._ds4_lora(d, bad_engram_key=True)
+            with self.assertRaisesRegex(adapter_lora.AdapterError, "non-zero key slices"):
+                adapter_lora.convert(bad2, out, strength=1.0)
+
+    def test_each_familys_residual_writers_are_taken(self):
+        """the tensors a family's residual is written by, under the names its GGUF gives them: Mistral 5's routed
+        experts leave their latent by ffn_lat_up, the Engram's value is Qwen4's ple_value and DeepSeek's engram_wkv"""
+        rnd = random.Random(29)
+        u = self._unit([rnd.gauss(0, 1) for _ in range(self.WIDTH)])
+        for arch, bases, sites in (
+                ("mistral5", ["gdp_out", "ffn_lat_up", "ffn_down_shexp"], ("attn", "ffn")),
+                ("qwen4exp", ["ssm_out", "ffn_down_exps", "ple_value"], ("attn", "ffn", "engram")),
+                ("deepseek41", ["attn_output_b", "ffn_down_exps", "engram_wkv"], ("attn", "ffn", "engram"))):
+            with self.subTest(arch), tempfile.TemporaryDirectory() as d:
+                tensors = []
+                for b in bases:
+                    v = [0.0] * (4 * self.WIDTH) + u if b == "engram_wkv" else u
+                    tensors += [(f"blk.0.{b}.weight.lora_a", [16, 1], 0, self._f32([0.1] * 16)),
+                                (f"blk.0.{b}.weight.lora_b", [1, len(v)], 0, self._f32(v))]
+                lora = os.path.join(d, "lora.gguf")
+                gguf_tensors(lora, {"general.architecture": arch, "general.type": "adapter", "adapter.type": "lora"},
+                             tensors)
+                self.assertEqual(adapter_lora.convert(lora, os.path.join(d, "ad.gguf"))["sites"], sites)
+
+    def test_multirank_per_layer_and_postnorm(self):
+        with tempfile.TemporaryDirectory() as d:
+            rnd = random.Random(23)
+            rank, n_layers = 3, 5
+            tensors = []
+            for ly in (1, 2, 3):
+                basis = adapter_lora._orthonormalize(
+                    [[rnd.gauss(0, 1) for _ in range(self.WIDTH)] for _ in range(rank)], "t")
+                # Pack [rank, width] -> row-major [width][rank]
+                packed = [basis[r][j] for j in range(self.WIDTH) for r in range(rank)]
+                tensors += [
+                    (f"blk.{ly}.attn_output.weight.lora_a", [16, rank], 0, self._f32([0.1] * 16 * rank)),
+                    (f"blk.{ly}.attn_output.weight.lora_b", [rank, self.WIDTH], 0, self._f32(packed)),
+                    (f"blk.{ly}.ffn_down.weight.lora_a", [16, rank], 0, self._f32([0.1] * 16 * rank)),
+                    (f"blk.{ly}.ffn_down.weight.lora_b", [rank, self.WIDTH], 0, self._f32(packed)),
+                ]
+            lora = os.path.join(d, "q4x_lora.gguf")
+            gguf_tensors(lora, {"general.architecture": "qwen4exp", "general.type": "adapter", "adapter.type": "lora"},
+                         tensors)
+            out = os.path.join(d, "q4x_ad.gguf")
+            info = adapter_lora.convert(lora, out, strength=1.2)
+            self.assertEqual((info["rank"], info["per_layer"], info["layer_start"], info["layer_end"]), (3, True, 1, 4))
+            got = read_tensors(out)
+            self.assertEqual(got["directions"][:2], ([self.WIDTH, rank, 4], 0))
+            # Post-norm architecture (lfm3) requires --model and unfolds post-norms
+            u = self._unit([rnd.gauss(0, 1) for _ in range(self.WIDTH)])
+            pa = [rnd.uniform(0.3, 2.5) for _ in range(self.WIDTH)]
+            pf = [rnd.uniform(0.3, 2.5) for _ in range(self.WIDTH)]
+            lfm_model = os.path.join(d, "lfm3.gguf")
+            lfm_lora = os.path.join(d, "lfm3_lora.gguf")
+            gguf_tensors(lfm_model, "lfm3", [
+                ("blk.0.post_attention_norm.weight", [self.WIDTH], 0, self._f32(pa)),
+                ("blk.0.post_ffw_norm.weight", [self.WIDTH], 0, self._f32(pf)),
+            ])
+            gguf_tensors(lfm_lora, {"general.architecture": "lfm3", "general.type": "adapter", "adapter.type": "lora"}, [
+                ("blk.0.shortconv.out_proj.weight.lora_a", [8, 1], 0, self._f32([0.2] * 8)),
+                ("blk.0.shortconv.out_proj.weight.lora_b", [1, self.WIDTH], 0,
+                 self._f32(self._unit([x * w for x, w in zip(u, pa)]))),
+                ("blk.0.ffn_down.weight.lora_a", [8, 1], 0, self._f32([0.2] * 8)),
+                ("blk.0.ffn_down.weight.lora_b", [1, self.WIDTH], 0,
+                 self._f32(self._unit([x * w for x, w in zip(u, pf)]))),
+            ])
+            with self.assertRaisesRegex(adapter_lora.AdapterError, "post-norms"):
+                adapter_lora.convert(lfm_lora, os.path.join(d, "lfm3_ad.gguf"), strength=1.0)
+            lfm_out = os.path.join(d, "lfm3_ad.gguf")
+            adapter_lora.convert(lfm_lora, lfm_out, strength=1.0, model_path=lfm_model)
+            vals = struct.unpack(f"<{self.WIDTH}f", read_tensors(lfm_out)["direction"][2][:4 * self.WIDTH])
+            self.assertAlmostEqual(abs(sum(a * b for a, b in zip(vals, u))), 1.0, places=5)
+
+    def test_installer_composes_adapter_with_q5k_dense(self):
+        with tempfile.TemporaryDirectory() as d:
+            have, models, made = os.path.join(d, "have"), os.path.join(d, "models"), os.path.join(d, "made.gguf")
+            os.makedirs(have)
+            lora, _ = self._ds4_lora(have)
+            shard = os.path.join(have, "ds-00001-of-00001.gguf")
+            q5k = os.path.join(have, "dense-q5k.gguf")
+            put(shard, b"shard-bytes")
+            put(q5k, b"q5k-bytes")
+            adapter_lora.convert(lora, made, strength=1.0)
+            ad = {"derive": {"with": "adapter_lora", "lora": "l", "strength": 1.0}, "path": "ds4-lib.gguf",
+                  "bytes": os.path.getsize(made), "sha256": sha(made)}
+            m = {
+                "version": 1, "rig": RIG_PIN,
+                "files": {"s": entry(shard), "l": entry(lora), "dq": entry(q5k), "a": ad},
+                "packs": {"p": {"title": "ds4", "shards": ["s"], "table": None, "picks": None, "drafter": [],
+                                "overlay": None, "adapter": "a", "dense_q5k": "dq", "rig": ROW, "settings": {}}},
+            }
+            manifest.check(m)
+            # --liberated + --q5k-dense allowed because liberation is an adapter, not an overlay
+            osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--liberated", "--q5k-dense"]))
+            self.assertEqual(osmos_install.needed(m, ["p"], True, q5k_dense=True), ["s", "l", "dq"])
+            cfg = layout.read_config(layout.lay(m, "p", models, [have], False, True, None, q5k_dense=True))
+            self.assertEqual(sha(cfg["adapter"]), sha(made))
+            self.assertEqual(sha(cfg["overlay"]), sha(q5k))
+            # Bad sites / layers refused by manifest.check
+            for key, bad in (("sites", ""), ("sites", "bogus"), ("sites", "ffn,ffn_shexp"), ("layers", "5:2"), ("layers", "bad")):
+                m2 = json.loads(json.dumps(m))
+                m2["files"]["a"]["derive"][key] = bad
+                with self.assertRaises(manifest.ManifestError):
+                    manifest.check(m2)
+
+    def test_postnorm_embed_forward_multishard_and_layer_counts(self):
+        with tempfile.TemporaryDirectory() as d:
+            rnd = random.Random(31)
+            u = self._unit([rnd.gauss(0, 1) for _ in range(self.WIDTH)])
+            # Multi-shard hy_v4_flash model (2 shards, 2 trunk layers + 1 MTP nextn layer = block_count 3)
+            # Include a 0.0 post-norm weight on layer 0 to verify embed_basis forward-check runs BEFORE blk.* (no invert)
+            pa0 = [0.0] + [rnd.uniform(0.4, 2.0) for _ in range(self.WIDTH - 1)]
+            pa1 = [rnd.uniform(0.4, 2.0) for _ in range(self.WIDTH)]
+            s1 = os.path.join(d, "hy4-00001-of-00002.gguf")
+            s2 = os.path.join(d, "hy4-00002-of-00002.gguf")
+            gguf_tensors(s1, {"general.architecture": "hy_v4_flash", "hy_v4_flash.block_count": 3,
+                              "hy_v4_flash.nextn_predict_layers": 1}, [
+                ("token_embd.weight", [self.WIDTH, 40], 0, self._f32([0.0] * self.WIDTH * 40)),
+                ("blk.0.post_attention_norm.weight", [self.WIDTH], 0, self._f32(pa0)),
+            ])
+            gguf_tensors(s2, {"general.architecture": "hy_v4_flash"}, [
+                ("blk.1.post_attention_norm.weight", [self.WIDTH], 0, self._f32(pa1)),
+            ])
+            lora = os.path.join(d, "hy4_lora.gguf")
+            # token_embd.weight.lora_a uses [vocab, rank] matching adapter_mg / test_install
+            gguf_tensors(lora, {"general.architecture": "hy_v4_flash", "general.type": "adapter",
+                                "adapter.type": "lora"}, [
+                ("token_embd.weight.lora_a", [40, 1], 0, self._f32([0.1] * 40)),
+                ("token_embd.weight.lora_b", [1, self.WIDTH], 0, self._f32(u)),
+                ("blk.0.attn_output.weight.lora_a", [8, 1], 0, self._f32([0.1] * 8)),
+                ("blk.0.attn_output.weight.lora_b", [1, self.WIDTH], 0,
+                 self._f32(self._unit([x * w for x, w in zip(u, pa0)]))),
+                ("blk.1.attn_output.weight.lora_a", [8, 1], 0, self._f32([0.1] * 8)),
+                ("blk.1.attn_output.weight.lora_b", [1, self.WIDTH], 0,
+                 self._f32(self._unit([x * w for x, w in zip(u, pa1)]))),
+            ])
+            out = os.path.join(d, "hy4_ad.gguf")
+            info = adapter_lora.convert(lora, out, strength=1.0, model_path=s1)
+            self.assertEqual((info["n_layers"], info["layer_start"], info["layer_end"], info["per_layer"]),
+                             (2, 0, 2, False))
+            vals = struct.unpack(f"<{self.WIDTH}f", read_tensors(out)["direction"][2][:4 * self.WIDTH])
+            self.assertAlmostEqual(abs(sum(a * b for a, b in zip(vals, u))), 1.0, places=5)
+            # Engram layer outside non-engram active range refused fail-closed
+            bad_eg = os.path.join(d, "bad_eg.gguf")
+            gguf_tensors(bad_eg, {"general.architecture": "deepseek41", "general.type": "adapter",
+                                  "adapter.type": "lora"}, [
+                ("blk.2.attn_output.weight.lora_a", [8, 1], 0, self._f32([0.1] * 8)),
+                ("blk.2.attn_output.weight.lora_b", [1, self.WIDTH], 0, self._f32(u)),
+                ("blk.0.engram_kv.weight.lora_a", [8, 1], 0, self._f32([0.1] * 8)),
+                ("blk.0.engram_kv.weight.lora_b", [1, 5 * self.WIDTH], 0, self._f32([0.0] * (4 * self.WIDTH) + u)),
+            ])
+            with self.assertRaisesRegex(adapter_lora.AdapterError, "outside active range"):
+                adapter_lora.convert(bad_eg, os.path.join(d, "bad_eg_out.gguf"), strength=1.0)
 
 
 class Overlay(unittest.TestCase):

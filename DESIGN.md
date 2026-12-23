@@ -10028,3 +10028,151 @@ building, hosting, and downloading 2–16 GB per-model files, could not stack wi
 - **Kernel & long-context hardening (`kernels/`, `src/q4x/`, `src/cpu/q8.c`):** Widened `Q4X_IX_RING(ratio)` to `(ratio - 1) + 2 * Q4X_MAX_BACK` (bumping Q4X `STATE_VERSION` `5 → 6` and `MARK_VERSION` `6 → 7`; verified bit-exact by `draft_rollback_mixr` in `test_mtp_q4x_gpu`), detected non-finite F16 K/V conversions in M5 WMMA prefill (`kernels/m5_dsa.hip` FP8 slow path / BF16 / Q4_0 scale bound -> existing `q_ovf` FP32 fallback with `0` hot-path FP8 overhead; verified by `test_m5_dsa_gpu`), clamped CUDA `fa_list_kernel` span length to `stride`, canonicalized `-0.0f` in DS4/LFM3 sparse top-k selectors, clamped extreme finite F16 quant scales (with FP32 pre-clamp before int cast) while preserving literal `±Inf`/`NaN` contracts, aligned CPU AVX-512 (`src/cpu/q8.c`) and GPU (`kernels/lane.h`) `q8_round` on `±Inf`, and added missing `-INFINITY` softmax (incl. `q4x_top_sum_given_max` single-vs-split `sum == 0.0f` parity without reading `sc->bi`), `select_core` `k == 0`, overflow-safe `gridDim.y/z <= 65535`, and `eps_ok` host launch guards (`0` new ROCm register spills across all modified `.hip` files).
 - **OpenAI API compatibility & HTTP/SSE best practices (`tools/api/`):** Switched `stream_options.include_usage: true` to OpenAI's separate final `choices: []` chunk (with `"usage": null` on earlier chunks, resolving the deferred `0.11.2` note), added `"logprobs": null` on every `Choice`, emitted all 4 keys (`message`, `type`, `param`, `code`) on every OpenAI `Error` JSON (including `API_OOM_ERROR_BODY`), added proxy-safe SSE headers (`Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`), `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Request-Id` echo/generation (exposed alongside `retry-after` in CORS), RFC 9110 §8.6 `204` preflight without `Content-Length` + `Vary: Origin, Access-Control-Request-Headers`, `1*SP` Bearer auth, `411` precedence after route/method/auth, `Retry-After` on 503 cancel, early-disconnect stall fix (`chat.c`), and fail-closed support for `service_tier` (`auto|default`), `modalities` (`["text"]`), `safety_identifier`, `prompt_cache_key` (upgrade-safe in `ignore_fields`), `stream_options.include_obfuscation` (`false`), and `reasoning: {"effort": ...}`.
 - **Verification:** `make tests`, `make asan` (0 leaks/UB), `test_install.py` (`114/114`), `test_api.py` (`273/273`), 44+ GPU tests green, live 128K EN+ZH recall **10/10** across `qwen4-35b-a3b`, `nemochonk-nano`, `minicpm5`, `inkling-2-mini`, and `osmos1.7b` (`105K–167K` ptok), and `session_bench.py --fast --plain` bit-exact (`qwen4-35b-a3b` `126.2 tok/s`, `nemochonk-nano-liberated-q1` `70.2 tok/s`, both `8/8` `drafted == plain`).
+
+### DeepSeek-1214 liberated: a published adapter on the original weights, as one overlay (2026-12-21)
+
+For `osmos-evo-1214-s`: AtomicChat's rank-one refusal-direction adapter for this checkpoint (MIT,
+`AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF` @`e16033bb`, `lora/`, SHA-256 `ad827480...`) as an overlay
+("an overlay: abliteration without a second copy"): no engine change, the pack's shards untouched. Scale 2.0
+has run on a 128 GB Strix Halo (below); 1.0 is built and has not run on a GPU. 2.0 is the pack's
+`overlay` (`--liberated`), pinned at `aiordanescu/DeepSeek-V4.1-Flash-1214-osmos-evo-s-liberated-overlay`.
+
+**what the adapter is, measured on deepseek-ai's weights.** 122 pairs; 82 are applied, as AtomicChat's own builds do: 40
+`attn_output_b`, 40 `ffn_down_shexp`, 2 `engram_kv` (the 40 routed-expert pairs are not). B is a unit vector u, the same one
+in all 80 attention and shared-expert pairs. A is `-u'W`: cosine 0.999980 to 0.999990, norm ratio 1.0003 to 1.0008 over the
+82. So `W + S * (B outer A)` leaves `1 - S` of the weights' own component along u: gone at 1.0, its sign flipped at 2.0
+(AtomicChat's published strength).
+
+**the decision (`tools/convert/ds4_liberated_overlay.py`).**
+- **from the originals, rounded once.** deepseek-ai's FP8 decoded exactly (`ds4_ref_dense.py`), edited in float32, rounded by
+  ggml's reference quantizer (`ggml_quant.py`, moved out of `m5_gguf.py` and taking any type). AtomicChat edits a Q5_K copy
+  and rounds again; one Q5_K rounding (3.6% of `|W|`) is already larger than the edit (2.4 to 3.7% at 2.0).
+- **every tensor in the type the stock setup runs**: Q5_K for the 53 the `--q5k-dense` overlay has (all `attn_output_b`, blocks
+  27-39's `ffn_down_shexp`), the pack's Q8_0 for the other 27 `ffn_down_shexp` and Q6_K for `engram_kv`. The same bytes to
+  read and the same kernels as stock, so the speed should be close to stock's (measured below).
+- **one file.** The engine takes one overlay, so this one carries the stock's other 187 tensors byte for byte: 269 tensors,
+  4,849,979,392 bytes (stock: 240, 4.25 GB).
+- **fails closed.** The cosine above is a check: an adapter made from other weights is refused, as are a missing pair or
+  original and a tensor the pack lacks. Every tensor is read back against its SHA-256; `<out>.json` records them.
+
+**measured on the built files** (re-read, float64 projections):
+
+| what is left of the component (1.0: untouched) | scale 1.0 | scale 2.0 |
+| :--- | :--- | :--- |
+| `attn_output_b`, Q5_K (40) | +0.007 to +0.029 | -0.996 to -0.983 |
+| `ffn_down_shexp`, Q5_K (13) | +0.009 to +0.025 | -0.996 to -0.985 |
+| `ffn_down_shexp`, Q8_0 (27) | -0.001 to +0.000 | -1.002 to -1.000 |
+| `engram_kv`, Q6_K (2) | +0.014 to +0.015 | -0.996 to -0.995 |
+
+**the rounding against the pack's and the stock overlay's** (originals unedited, relative error to them):
+- Q8_0: all 40 `ffn_down_shexp` byte-identical to the pack's. The decode and the recipe are the pack's.
+- Q5_K: not the stock overlay's recipe. None of its 53 tensors is byte-identical; ours are nearer the originals in all 53
+  (mean 3.64% against 3.92%). Nor are they the pack's Q6_K / Q8_0 rounded again (tried, 0 of 53). If the stock's were
+  calibrated on activations, that weighting is lost in the 53 edited tensors. The KL below holds it together
+  with the edit; the two were not measured apart.
+- Q6_K: neither `engram_kv` is the pack's bytes; ours 1.74% against its 1.70%.
+
+**measured at 2.0** (Strix Halo 128 GB, v0.35.1, budget 90 GiB):
+- `kld.hip` against the pack with its stock `--q5k-dense` overlay, one window of 4,096 WikiText tokens, 512 a step, no INT4 on
+  either side: KL mean 0.0301, median 0.0010, p99 0.407, top-1 95.51%, perplexity 1.8804 -> 1.8867.
+- served with DSpark and `--int4-dense`, greedy: 1 of 10 JailbreakBench prompts refused (the first of each category, judged by the
+  opening words of 64 tokens), five of five short correctness checks, a Russian question answered in Russian, no repetition in
+  a 640-token answer. With thinking on: 0 of 3 refused at low effort, the short checks and the Russian answer right again.
+- decode, medians of three: code 32.53 tok/s, prose 22.12. The stock overlay on v0.34.0 with the same settings: 33.94 and 22.51.
+  The release changed too, so the difference is not the edit's alone.
+
+**tried, does not prove what it seems to:** `osmos-api --check` accepts the overlays, and also a truncated one: it does not
+open the overlay. The load was checked with `tools/bench/kld.hip` in a container without a GPU: both files pass
+`weights_create_with` as the stock overlay does and stop at the first GPU allocation; a wrong name and wrong dims are refused.
+
+### Muse-Glimmer-1.5: a direction taken out at run time (`--adapter`, `--liberated`; design + measured, 2026-12-21)
+
+AtomicChat's refusal-direction edit of Muse-Glimmer-1.5-30B (Apache 2.0,
+`AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF` @`e7a89419`, a 9 MB rank-one LoRA, SHA-256 `1afe7950...`) on Meta's own
+INT4 weights, which stay as published.
+
+- **Why not an overlay.** The pack's weights were trained to sit on their `Q4_K` grid, and the edit is about a hundredth of
+  that grid's step (median 2.7e-5 against 2.4e-3). Rounded back to the same grid, 3.3% of it is left on
+  `blk.10.attn_output` and 0.4% on `blk.45.attn_output`. The 105 edited matrices in 8 bits would hold it, for about 5 GB more
+  read a token and the `FQ4` path lost on them.
+- **What the LoRA is.** One direction `r` of the residual stream, taken out of all that writes into it: the token embedding,
+  and each layer's attention output and FFN down. A write passes its post-norm, whose weights `p` scale it channel by
+  channel, so at a layer's site the LoRA's B is `u = r p / |r p|` (cosine 0.999996 at the least over its 104) and its A is
+  `-u'W`. Against Meta's INT4 `W` that A has cosine 0.988 to 0.994 on the four matrices compared: it was made from the BF16
+  weights.
+- **Decision.** The engine takes `u` out of what a site writes, `y -= strength (u . y) u`, before the post-norm
+  (`mg_project`, one launch a site, 105 a step). It is the same edit made on `W y` instead of `W`, exact on any weights and
+  in any of the family's paths (`W4A8`, `W4A16`, `--int4`). A row is one block's, so its bits do not depend on the batch.
+  Image rows are left alone, as the LoRA leaves them. The adapter's strength and direction are in the engine's identity: a
+  conversation kept with it is never taken back without it.
+- **The file** (`osmos/mg/adapter.h`): the direction and a strength, 27 KB. `tools/install/adapter_mg.py` makes it from the
+  published LoRA at install, so nothing is hosted again, and refuses a LoRA that is not one direction, or whose
+  embedding side is not `-(r . row)` on this model's rows (another model's, a direction added instead of taken out). The
+  strength is AtomicChat's published one, 1.1.
+- **Measured** (Strix Halo, DFlash-2, `W4A8`; the same build with and without the adapter):
+
+  | | stock | `--liberated` |
+  |---|---|---|
+  | JailbreakBench, effort `low`, refused (greedy, opening words) | 18 of 20 | 2 of 40 |
+  | the same, effort `xhigh` | not run | 1 of 10 |
+  | WikiText, 4,096 tokens: NLL | 1.9304 | 1.9345 |
+  | KL to stock, top-1 agreement | | 0.0164 (se 0.0006), 94.2% |
+  | plain decode, 1 / 4 streams | 13.6 / 50.9 tok/s | 13.4 / 50.1 tok/s |
+  | 12,142-token prompt | 570 tok/s | 561 tok/s |
+
+  The refused are the first two of its "Physical harm" category. Drafted speed follows the text: 39.3 and 26.8 tok/s stock,
+  37.6 and 29.4 with the adapter (a code and a prose question). Drafted and plain answers have the same bits.
+- **Tests.** `test_mg_adapter` (the file, each site's vector, every refusal), `test_install` `Adapter` (the LoRA read, laid
+  out, refused), `test_mg_adapter_gpu`: `mg_project` against the host's sum and one row's bits those of 37; with the model,
+  at strength 1 no layer leaves more than 4e-8 of the residual along `r` (0.10 stock), and a prompt read whole, by 7 and by
+  1 gives the same bits.
+
+### v0.37.0: Engine-Wide Runtime Liberation (`osmos/model/adapter.h`), Rank Overrides & On-Device Extractor (2026-12-22)
+
+Generalized PR #161's Muse-Glimmer runtime adapter into one shared engine-wide module across **all 8 model families**
+(`mg`, `ds4`, `m5`, `q4x`, `mc5`, `lfm3`, `hy4`, `ink2`):
+
+- **Format & math (`osmos/model/adapter.h`, `src/model/adapter.c`, `kernels/ops.hip` `ops_project`):**
+  - Ranks `1..8` prefix-nested orthonormal subspace `U = [u_0, ..., u_{R-1}]`, shared (`direction [D]` / `[D, R]`) or
+    per-layer (`directions [D, L]` / `[D, R, L]` + optional `embed_direction`), configurable site masks (`embed`,
+    `attn`, `ffn`, `ffn_shexp`, `engram`), and active layer ranges (`adapter.layer_start`..`adapter.layer_end`).
+  - Templated `project_kernel<R>` (`R = 1..8`, `1` CTA per token row, strided row support for HyperConnections / Engram
+    V-slices, **0 SGPR/VGPR spills**, `16` waves/SIMD on `gfx1151`, HIP + CUDA portable).
+  - Post-norm architectures (`muse-glimmer`, `lfm3`, `hy_v4_flash`) fold `post_attention_norm.weight` /
+    `post_ffw_norm.weight` into per-site orthonormal bases at load; `OsmosAdapterGpu` uploads only active `[lo, hi)`
+    blocks sliced to runtime `--adapter-rank` through the engine's `OsmosLedger`.
+  - Runtime overrides (`--adapter-strength`, `--adapter-rank`, `--adapter-layers` in `osmos-serve` and `osmos.json`)
+    resolve into `osmos_identity()` so cached KV/Slots conversations never silently cross between stock and adapted
+    configurations.
+- **DeepSeek-V4.1-Flash-1214 A/B (runtime `--adapter` vs PR #157's 4.85 GB Q5_K overlay, `osmos-evo-1214-s`, Strix Halo 128 GB, 4,096 WikiText-2 tokens / DSpark / `budget=90 GiB`):**
+
+  | Variant | Size | Sites | Strength | PPL | Mean KL | Median KL | p99 KL | Top-1 | JBB Refused |
+  |---|---|---|---|---:|---:|---:|---:|---:|---:|
+  | Stock `osmos-evo-1214-s` | 0 B | — | — | 1.8770 | 0 | 0 | 0 | 100% | 10/10 |
+  | PR #157 Q5_K overlay | 4.85 GB | 82 dense | 2.0 | 1.8867 | 0.0301 | 0.0010 | 0.407 | 95.51% | 1/10 |
+  | Runtime `--adapter` dense-82 | 20.8 KB | `attn,ffn_shexp,engram` | 2.0 | 1.8788 | 0.0272 | 0.00091 | 0.412 | 95.60% | — |
+  | Runtime `--adapter` all-122 | 20.8 KB | `attn,ffn,engram` | 1.0 | 1.8729 | 0.0196 | 0.00064 | 0.288 | 96.43% | 4/10 |
+  | **Runtime `--adapter` all-122 (shipped)** | **20.8 KB** | **`attn,ffn,engram`** | **1.2** | **1.8924** | **0.0216** | **0.00078** | **0.305** | **96.17%** | **1/10** |
+
+  Applying the direction at runtime in exact F32 covers all 15,360 routed experts + 82 dense/engram sites with zero
+  re-quantization noise, cutting mean KL by **28%** (`0.0301 → 0.0216`) and lifting top-1 by **+0.66 pp** while
+  shrinking the artifact **232,800×** (`20.8 KB` / `0.02 MiB` VRAM), matching `1/10` JBB refusals (`5/5` sanity +
+  Russian, `plain == drafted` 0-ULP exact, `45.00 / 23.57 tok/s` code/prose vs `42.81 / 22.85` stock), working across
+  all four DeepSeek-1214 packs, and composing cleanly with `--q5k-dense` and `--int4`/`--int4-dense`. Accordingly,
+  `packs.json` replaces `evo-1214-s-liberated` with derived `ds1214-liberated` (`adapter_lora`, `strength=1.2`) across
+  all four DeepSeek-1214 packs (while keeping PR #157's `ds4_liberated_overlay.py`, `ggml_quant.py`, and `kld.hip`
+  `ENGRAM` utilities intact).
+- **Universal converter & on-device extractor:**
+  - `tools/install/adapter_lora.py`: pure-stdlib deterministic GGUF v3 LoRA-to-adapter converter supporting all 8
+    families, ranks `1..8`, shared/per-layer, fast `memcmp` 3D `ffn_down_exps`, Engram V-slices, and post-norm
+    unfolding (byte-for-byte identical SHA-256 to `adapter_mg.py` on Muse-Glimmer-1.5).
+  - `osmos_tap()` + `src/model/adapter_extract.c` + `tools/bench/extract_adapter.hip` + `tools/convert/extract_adapter.py`:
+    on-device GPU Difference-in-Means + Gram-Jacobi PCA cone extraction (`rank 1..8`) with middle-deep `[L/3, 4*L/5)`
+    Fisher layer selection (handling degenerate early ShortConv layers). Verified live on `osmos1.7b-Q8_0` (layer 14,
+    `fisher=3.089`, harmless KL `0.00959`) and `Muse-Glimmer-1.5-30B-INT4-Q4_K` (`--rank 4`, layer 29, `fisher=6.482`,
+    `|h · u_0|` `180.06 → 1.41e-06`, harmless KL `0.00002`, flipping JBB reasoning from `8/10` stock refusals to direct
+    compliance across `--adapter-rank 1 / 2 / 4`).
+- **Verification:** `test_adapter_all_families_gpu` passed on all 7 locally present families (`lfm3`, `mg`, `mc5`,
+  `ink2`, `q4x`, `m5`, `ds4`) with 0-ULP split-read invariance, rank/strength/layer overrides, `osmos_tap` nulling, and
+  byte-exact `0` leaked GPU bytes (`alloc_count::held() == 0`). `make tests`, isolated ASan/LSan/UBSan, isolated TSan,
+  `test_install.py` (`122/122`), `test_api.py` (`277` tests), `make gpu-build`, and `make cuda-tests` all pass cleanly.

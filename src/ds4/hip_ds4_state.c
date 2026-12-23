@@ -73,6 +73,8 @@ uint64_t fwd_compute_identity(const Forward *f)
         h = fnv_u64(f->calib_id, h);
     }
   }
+  if (f->ad.dev_rows)
+    h = fnv_u64(f->ad.identity, h);
   return h;
 }
 

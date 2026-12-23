@@ -154,11 +154,15 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
   if (tap_done)
     *tap_done = false;
   if (!attention(f, run, runs, n, l, read) ||
+      !osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, f->y, n, D, f->st) ||
       !residual(f, n, L->ffn_norm, read, mc5_ffn_x16(f, l), moe_q8 && !defer_q8,
                 l < g->n_dense && mc5_dense_all_mm(f, l)))
     return false;
   if (l < g->n_dense)
-    return dense(f, n, l) && residual(f, n, next, read, next_x16, false, next_all_mm);
+    return dense(f, n, l) &&
+           (!(f->ad.sites & OSMOS_ADAPTER_FFN) ||
+            osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->y, n, D, f->st)) &&
+           residual(f, n, next, read, next_x16, false, next_all_mm);
   float *tap_dst = f->df && f->tap_of[l] >= 0 ? f->taps + (uint64_t)f->tap_of[l] * D : NULL;
   const uint32_t tap_stride = tap_dst ? (uint32_t)f->df->geo.n_taps * D : 0;
   /* next_xn uses persistent f->xn (never f->xf, which aliases f->sh in Phase C!) */
@@ -172,5 +176,7 @@ bool mc5_layer(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n, int 
       *tap_done = true;
     return true;
   }
+  if ((f->ad.sites & OSMOS_ADAPTER_FFN) && !osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, f->y, n, D, f->st))
+    return false;
   return residual(f, n, next, read, next_x16, false, next_all_mm);
 }

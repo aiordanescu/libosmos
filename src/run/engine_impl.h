@@ -40,6 +40,7 @@ enum
   OSMOS_FILES_TABLE = 1u << 0,
   OSMOS_FILES_OVERLAY = 1u << 1,
   OSMOS_FILES_LSA = 1u << 2,
+  OSMOS_FILES_ADAPTER = 1u << 3,
 };
 
 /* the options a family takes (OsmosFamily's takes): one set past the family's refused by osmos_create, the option
@@ -128,6 +129,8 @@ typedef struct OsmosFamily
   uint32_t (*seed_window)(const void *eng);
   /* optional registration of all resident 2-D dense tensors for on-device activation calibration (osmos_calib_begin) */
   bool (*calib_register)(const void *eng, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
+  /* optional per-layer residual tap (NULL disables; zero overhead when unset) */
+  void (*tap)(void *eng, OsmosTapFn fn, void *ctx);
 } OsmosFamily;
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */
@@ -221,6 +224,7 @@ struct OsmosModel
   const OsmosFamily *fam;
   void *impl;
   OsmosFacts facts;
+  bool has_adapter;
 };
 
 struct Osmos

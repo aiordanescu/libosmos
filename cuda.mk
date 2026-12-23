@@ -34,7 +34,7 @@ CUDA_TESTS ?= test_kvfmt_gpu test_mv_gpu test_mv_f32_wide_gpu test_mm_gpu test_q
 	test_fuse_gpu test_copy_gpu test_gated_mean_gpu test_wait_gpu test_q4x_attn_gpu test_q4x_deltanet_gpu \
 	test_q4x_conv_sum_gpu test_q4x_qsa_gpu test_lsa_gpu test_mm_fp4_gpu test_lfm3_rope_gpu test_w4a4_gpu \
 	test_m5_ops_gpu test_m5_dsa_gpu test_ledger_discrete_gpu test_gpu_info_cuda_gpu test_ds4_stage_ring_gpu \
-	test_q4x_ctrl_gpu test_mgpu_pipe_gpu
+	test_q4x_ctrl_gpu test_mgpu_pipe_gpu test_adapter_gpu test_adapter_all_families_gpu
 CUDA_TEST_BINS := $(patsubst %,$(BIN_DIR)/cuda/%,$(CUDA_TESTS))
 CUDA_SERVE := $(BIN_DIR)/cuda/osmos-serve
 CUDA_CALIBRATE := $(BIN_DIR)/cuda/calibrate_dense
@@ -74,11 +74,18 @@ $(CUDA_CALIBRATE): tools/bench/calibrate_dense.hip tools/bench/bench_common.h $(
 	$(CLANG_CUDA) $(CUDA_GPUFLAGS) $(DEPFLAGS) -MF $(CUDA_OBJ)/tools/bench/calibrate_dense.d $< -L$(LIB_DIR) -losmos_cuda -losmos \
 		$(CUDA_LINK) -o $@
 
+CUDA_EXTRACT := $(BIN_DIR)/cuda/extract_adapter
+$(CUDA_EXTRACT): tools/bench/extract_adapter.hip $(LIB) $(CUDA_LIB) $(CUDA_VIEW)/.made
+	@mkdir -p $(dir $@) $(CUDA_OBJ)/tools/bench
+	$(CLANG_CUDA) $(CUDA_GPUFLAGS) $(DEPFLAGS) -MF $(CUDA_OBJ)/tools/bench/extract_adapter.d $< -L$(LIB_DIR) \
+		-losmos_cuda -losmos $(CUDA_LINK) -o $@
+
 cuda: $(LIB) $(CUDA_LIB)
 
 cuda-serve: $(CUDA_SERVE)
 
 cuda-calibrate: $(CUDA_CALIBRATE)
+cuda-extract: $(CUDA_EXTRACT)
 
 cuda-tests-build: $(CUDA_TEST_BINS)
 
@@ -88,7 +95,7 @@ cuda-tests: $(CUDA_TEST_BINS)
 		$$t; rc=$$?; [ $$rc -eq 0 ] || [ $$rc -eq 77 ] || exit 1; \
 	done
 
-.PHONY: cuda cuda-serve cuda-calibrate cuda-tests cuda-tests-build
+.PHONY: cuda cuda-serve cuda-calibrate cuda-extract cuda-tests cuda-tests-build
 
 # the FP4 matrix cores' and TMA warp-specialized FQ4 instructions are sm_120a's (the arch-specific target), not sm_120's
 $(CUDA_OBJ)/kernels/mm_fp4.o: CUDA_ARCH = sm_120a

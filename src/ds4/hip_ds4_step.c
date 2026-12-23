@@ -9,6 +9,7 @@
 #include "osmos/err.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/q8.h"
+#include "osmos/run/gpu.h"
 
 static bool layer_in(Forward *f, int l, const float *pre, int *nth, char *err)
 {
@@ -61,6 +62,8 @@ static bool layer_in(Forward *f, int l, const float *pre, int *nth, char *err)
   fwd_probe(f, "attn_x", l, p, b->x, n * D, false);
   if (!fwd_attention(f, l, err))
     return false;
+  if (!osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, b->y, n, D, NULL))
+    return osmos_fail(err, "a GPU call failed (the attention adapter)");
   (void)fwd_part(f, 3, &pt);
   f->xf_x16 = f->n_sub == 1 && !f->probe &&
               (!f->w4a4_experts || fwd_mm_takes(fwd_type(f, L->router), g->n_experts, D) ||
@@ -88,14 +91,22 @@ static bool layer_out_(Forward *f, int l, char *err)
 {
   Scratch *b = &f->b;
   const uint32_t hc = f->g->hc, D = f->g->n_embd, n = f->n;
-  f->hcp_next = f->n_sub == 1 && !f->probe && f->next < f->layer_hi && !f->g->engram[f->next] && l != f->dec &&
-                !fwd_recur_edge(f);
+  f->hcp_next = f->n_sub == 1 && !f->probe && !f->tap && f->next < f->layer_hi && !f->g->engram[f->next] &&
+                l != f->dec && !fwd_recur_edge(f);
+  if (!(f->ad.sites & OSMOS_ADAPTER_FFN_SHEXP) && !osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_FFN, l, b->moe, n, D, NULL))
+    return osmos_fail(err, "a GPU call failed (the FFN adapter)");
   const bool ok = f->hcp_next ? ops_hc_post_dot(b->moe, b->mid, b->f_post, b->f_comb, hc, D, n, b->h,
                                                 fwd_f32(f, f->w->layer[f->next].hc_attn_fn), b->hcp, NULL)
                               : ops_hc_post(b->moe, b->mid, b->f_post, b->f_comb, hc, D, n, b->h, NULL);
   if (!ok)
     return osmos_fail(err, "a GPU call failed (the FFN's hc_post)");
   fwd_probe(f, "h_out", l, f->at, b->h, n * hc * D, false);
+  if (f->tap)
+  {
+    if (!gpu_stream_drain(NULL))
+      return osmos_fail(err, "a GPU call failed (the layer tap sync)");
+    f->tap(f->tap_arg, l, b->h, n, hc, D);
+  }
   return true;
 }
 
@@ -224,7 +235,8 @@ static bool begin(Forward *f, char *err)
   if (!fwd_put_async(f->b.ids, f->pin->tok, f->n * 4) ||
       (send_oa && !fwd_put_async(f->b.oa_cnt, f->pin->oa_cnt, (uint64_t)g->o_groups * 4)) ||
       !fwd_put_async(f->b.pos, f->pin->pos, f->n * 4) ||
-      !ops_embed(f->w->embed->type, fwd_dev(f, f->w->embed), g->n_embd, f->b.ids, f->n, g->hc, f->b.h, NULL))
+      !ops_embed(f->w->embed->type, fwd_dev(f, f->w->embed), g->n_embd, f->b.ids, f->n, g->hc, f->b.h, NULL) ||
+      !osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_EMBED, -1, f->b.h, f->n * g->hc, g->n_embd, NULL))
   {
     if (send_oa)
       sub->oa_cnt_val = 0;
