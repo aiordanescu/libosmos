@@ -393,7 +393,8 @@ __global__ void calib_accum_f32_kernel(const float* __restrict__ x, uint32_t xs,
   float acc = sum_x2[c];
   for (uint32_t t = 0; t < n; t++) {
     const float v = x[(uint64_t) t * xs + c];
-    if (isfinite(v)) acc += v * v;
+    const float v2 = v * v;
+    if (isfinite(v2)) acc += v2;
   }
   sum_x2[c] = acc;
 }
@@ -405,7 +406,8 @@ __global__ void calib_accum_x16_kernel(const _Float16* __restrict__ x16, uint32_
   float acc = sum_x2[c];
   for (uint32_t t = 0; t < n; t++) {
     const float v = (float) x16[mm::x16_at(t, c, cols)];
-    if (isfinite(v)) acc += v * v;
+    const float v2 = v * v;
+    if (isfinite(v2)) acc += v2;
   }
   sum_x2[c] = acc;
 }

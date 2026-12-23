@@ -4,7 +4,9 @@
 
 #include "engine_impl.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/mem/tier.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/q4x/dflash_llama.h"
@@ -94,12 +96,51 @@ static void e_destroy(void *p)
   free(e);
 }
 
+static void q4x_sub_dq(uint64_t *bytes, const GgufTensor *t, OsmosDenseQuant mode, bool skip_w4)
+{
+  if (!t || mode == OSMOS_DQ_NONE || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX)
+    return;
+  if (skip_w4 && w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return;
+  const uint32_t ty = osmos_dq_target_type(mode, t->type, t->dims[1], t->dims[0]);
+  const uint64_t dq_b = ty ? osmos_dq_bytes(ty, t->dims[1], t->dims[0]) : 0;
+  if (dq_b && t->bytes > dq_b && *bytes > t->bytes - dq_b)
+    *bytes -= t->bytes - dq_b;
+}
+
 static uint64_t q4x_total_need_est(const Model *m, const OsmosOptions *o, bool has_mtp, bool inline_mtp)
 {
   const Q4xGeometry *geo = &m->w->geo;
   uint64_t raw_b = 0, w4_b = 0;
   osmos_gguf_bytes(m->g, m->table, &raw_b, &w4_b);
   uint64_t bytes = (o->int4 && !o->int4_dense && w4_b) ? w4_b : raw_b;
+  if (o->dense_quant != OSMOS_DQ_NONE)
+  {
+    const Q4xWeights *w = m->w;
+    if (w->output != w->embed)
+      q4x_sub_dq(&bytes, w->output, o->dense_quant, false);
+    for (int l = 0; l < geo->n_layers; l++)
+    {
+      const Q4xLayer *L = &w->layer[l];
+      if (geo->recurrent[l])
+      {
+        q4x_sub_dq(&bytes, L->qkv, o->dense_quant, o->int4);
+        if (L->gate != L->qkv)
+          q4x_sub_dq(&bytes, L->gate, o->dense_quant, o->int4);
+        q4x_sub_dq(&bytes, L->ssm_out, o->dense_quant, false);
+      }
+      else
+      {
+        q4x_sub_dq(&bytes, L->q, o->dense_quant, o->int4);
+        q4x_sub_dq(&bytes, L->k, o->dense_quant, false);
+        q4x_sub_dq(&bytes, L->v, o->dense_quant, false);
+        q4x_sub_dq(&bytes, L->out, o->dense_quant, false);
+      }
+      q4x_sub_dq(&bytes, L->sh_gate, o->dense_quant, o->int4);
+      q4x_sub_dq(&bytes, L->sh_up, o->dense_quant, o->int4);
+      q4x_sub_dq(&bytes, L->sh_down, o->dense_quant, o->int4);
+    }
+  }
   uint32_t n_attn = 0;
   for (int l = 0; l < geo->n_layers; l++)
     n_attn += !geo->recurrent[l];
@@ -160,7 +201,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
      expert resident) */
   /* (kv_bytes: the forward's to turn into tokens - a looped adapter's extra attention slots are a page's too) */
   OsmosCalib *calib = NULL;
-  if (o->calib && !(calib = osmos_calib_open(o->calib, "qwen4exp", err)))
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "qwen4exp", err)))
     return e_destroy(e), NULL;
   const uint32_t step = osmos_step_tokens(o, Q4X_STEP_TOKENS);
   Q4xOptions qo = {.max_ctx = o->max_ctx,

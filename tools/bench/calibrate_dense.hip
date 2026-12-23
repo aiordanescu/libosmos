@@ -11,6 +11,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -61,6 +62,38 @@ static int32_t read_bos_id(const char* model_path, uint32_t vocab) {
   }
   gguf_destroy(g);
   return bos;
+}
+
+static bool parse_u32_opt(const char* flag, const char* s, uint32_t min_v, uint32_t max_v, uint32_t* out) {
+  if (!s || !s[0] || s[0] == '-') {
+    std::fprintf(stderr, "calibrate_dense: invalid %s '%s'\n", flag, s ? s : "");
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const unsigned long long v = std::strtoull(s, &end, 10);
+  if (errno != 0 || !end || *end != '\0' || v < min_v || v > max_v) {
+    std::fprintf(stderr, "calibrate_dense: %s must be in [%u, %u] (got '%s')\n", flag, min_v, max_v, s);
+    return false;
+  }
+  *out = (uint32_t) v;
+  return true;
+}
+
+static bool parse_budget_opt(const char* s, double* out) {
+  if (!s || !s[0]) {
+    std::fprintf(stderr, "calibrate_dense: invalid --budget ''\n");
+    return false;
+  }
+  errno = 0;
+  char* end = nullptr;
+  const double v = std::strtod(s, &end);
+  if (errno != 0 || !end || *end != '\0' || !std::isfinite(v) || v < 0.0 || v > 16384.0) {
+    std::fprintf(stderr, "calibrate_dense: --budget must be a finite GiB value in [0, 16384] (got '%s')\n", s);
+    return false;
+  }
+  *out = v;
+  return true;
 }
 
 static bool tokenize_file(const char* model_path, const char* text_path, uint32_t vocab, std::vector<int32_t>& out,
@@ -145,6 +178,7 @@ static bool run_eval(const OsmosFiles* files, const OsmosOptions* base_opt, bool
   const uint32_t step = (rt > 0 && rt < vstep) ? rt : vstep;
   const uint32_t n_scored = vlen - 1u;
   if (ref_lp_out) ref_lp_out->assign((size_t) n_scored * (size_t) V, 0.0f);
+  std::vector<float> h_logits(V);
   std::vector<double> cand_lp(V);
   std::vector<double> kls;
   kls.reserve(n_scored);
@@ -167,7 +201,12 @@ static bool run_eval(const OsmosFiles* files, const OsmosOptions* base_opt, bool
         ok = false;
         break;
       }
-      const int32_t top = bench_log_softmax(lg, V, cand_lp.data());
+      if (hipMemcpy(h_logits.data(), lg, (size_t) V * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
+        std::snprintf(err, OSMOS_ERR, "%s: D2H logits copy failed at row %u", label, r);
+        ok = false;
+        break;
+      }
+      const int32_t top = bench_log_softmax(h_logits.data(), V, cand_lp.data());
       if (top < 0) {
         std::snprintf(err, OSMOS_ERR, "%s: non-finite logits at token %u", label, at + r);
         ok = false;
@@ -213,10 +252,10 @@ static bool run_eval(const OsmosFiles* files, const OsmosOptions* base_opt, bool
 
 static void usage(const char* prog) {
   std::fprintf(stderr,
-               "usage: %s --model <gguf> --out <imatrix.gguf>\n"
-               "          (--text <corpus.txt> | --tokens-file <ids.txt>)\n"
+               "usage: %s --model <gguf> (--out <imatrix.gguf> (--text <corpus.txt> | --tokens-file <ids.txt>)\n"
+               "          | --eval-calib <imatrix.gguf> (--verify-text <path> | --verify-tokens <ids.txt>))\n"
                "          [--engram <path>] [--overlay <path>] [--lsa <path>] [--picks <path>]\n"
-               "          [--budget <GiB>] [--chunk-len <512>] [--chunks <32>] [--head-tokens <64>]\n"
+               "          [--budget <GiB>] [--devices <spec>] [--chunk-len <512>] [--chunks <32>] [--head-tokens <64>]\n"
                "          [--no-int8] [--verify-text <path> | --verify-tokens <ids.txt>]\n"
                "          [--verify-len <256>] [--verify-step <64>] [--compare-overlay <gguf>]\n",
                prog);
@@ -231,6 +270,7 @@ int main(int argc, char** argv) {
   const char* overlay_path = nullptr;
   const char* lsa_path = nullptr;
   const char* picks_path = nullptr;
+  const char* devices_spec = nullptr;
   const char* verify_text = nullptr;
   const char* verify_toks = nullptr;
   const char* compare_overlay = nullptr;
@@ -259,14 +299,15 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--overlay")) overlay_path = need("--overlay");
     else if (!std::strcmp(argv[i], "--lsa")) lsa_path = need("--lsa");
     else if (!std::strcmp(argv[i], "--picks")) picks_path = need("--picks");
-    else if (!std::strcmp(argv[i], "--budget")) budget_gib = std::atof(need("--budget"));
-    else if (!std::strcmp(argv[i], "--chunk-len")) chunk_len = (uint32_t) std::strtoul(need("--chunk-len"), nullptr, 10);
-    else if (!std::strcmp(argv[i], "--chunks")) n_chunks = (uint32_t) std::strtoul(need("--chunks"), nullptr, 10);
-    else if (!std::strcmp(argv[i], "--head-tokens")) head_tokens = (uint32_t) std::strtoul(need("--head-tokens"), nullptr, 10);
+    else if (!std::strcmp(argv[i], "--devices")) devices_spec = need("--devices");
+    else if (!std::strcmp(argv[i], "--budget")) { if (!parse_budget_opt(need("--budget"), &budget_gib)) return 2; }
+    else if (!std::strcmp(argv[i], "--chunk-len")) { if (!parse_u32_opt("--chunk-len", need("--chunk-len"), 1u, 1u << 20, &chunk_len)) return 2; }
+    else if (!std::strcmp(argv[i], "--chunks")) { if (!parse_u32_opt("--chunks", need("--chunks"), 1u, 1u << 20, &n_chunks)) return 2; }
+    else if (!std::strcmp(argv[i], "--head-tokens")) { if (!parse_u32_opt("--head-tokens", need("--head-tokens"), 0u, 1u << 20, &head_tokens)) return 2; }
     else if (!std::strcmp(argv[i], "--verify-text")) verify_text = need("--verify-text");
     else if (!std::strcmp(argv[i], "--verify-tokens")) verify_toks = need("--verify-tokens");
-    else if (!std::strcmp(argv[i], "--verify-len")) verify_len = (uint32_t) std::strtoul(need("--verify-len"), nullptr, 10);
-    else if (!std::strcmp(argv[i], "--verify-step")) verify_step = (uint32_t) std::strtoul(need("--verify-step"), nullptr, 10);
+    else if (!std::strcmp(argv[i], "--verify-len")) { if (!parse_u32_opt("--verify-len", need("--verify-len"), 2u, 1u << 20, &verify_len)) return 2; }
+    else if (!std::strcmp(argv[i], "--verify-step")) { if (!parse_u32_opt("--verify-step", need("--verify-step"), 1u, 64u, &verify_step)) return 2; }
     else if (!std::strcmp(argv[i], "--compare-overlay")) compare_overlay = need("--compare-overlay");
     else if (!std::strcmp(argv[i], "--eval-calib")) eval_calib = need("--eval-calib");
     else if (!std::strcmp(argv[i], "--no-int8")) no_int8 = true;
@@ -280,7 +321,8 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (!model_path || (!eval_calib && (!out_path || (!text_path && !tok_path))) || chunk_len == 0 || n_chunks == 0) {
+  if (!model_path || (eval_calib && !verify_text && !verify_toks) ||
+      (!eval_calib && (!out_path || (!text_path && !tok_path)))) {
     usage(argv[0]);
     return 2;
   }
@@ -303,6 +345,7 @@ int main(int argc, char** argv) {
     o.picks = picks_path;
   }
   o.no_int8 = no_int8;
+  o.devices = devices_spec;
 
   if (eval_calib) {
     out_path = eval_calib;
@@ -363,7 +406,7 @@ int main(int argc, char** argv) {
     const int32_t* src = cal_toks.data() + (size_t) c * (size_t) chunk_len;
     if (bos_id >= 0 && src[0] != bos_id) {
       chunk_buf[0] = bos_id;
-      std::memcpy(chunk_buf.data() + 1, src, (size_t) (chunk_len - 1u) * sizeof(int32_t));
+      if (chunk_len > 1u) std::memcpy(chunk_buf.data() + 1, src, (size_t) (chunk_len - 1u) * sizeof(int32_t));
       src = chunk_buf.data();
     }
     if (!oseq_reset(s, err) || !oseq_prompt(s, chunk_len) ||
@@ -390,8 +433,10 @@ int main(int argc, char** argv) {
       osmos_close(m);
       return 1;
     }
-    std::vector<int32_t> head_toks(cal_toks.begin(), cal_toks.begin() + ht);
-    if (bos_id >= 0 && !head_toks.empty() && head_toks[0] != bos_id) head_toks[0] = bos_id;
+    std::vector<int32_t> head_toks;
+    head_toks.reserve(ht);
+    if (bos_id >= 0 && !cal_toks.empty() && cal_toks[0] != bos_id) head_toks.push_back(bos_id);
+    for (size_t k = 0; k < cal_toks.size() && head_toks.size() < ht; k++) head_toks.push_back(cal_toks[k]);
     std::vector<OsmosSeq*> hseqs(hstep, s);
     for (uint32_t off = 0; off < ht; off += hstep) {
       const uint32_t k = ht - off < hstep ? ht - off : hstep;

@@ -1848,7 +1848,7 @@ static void test_0370_dense_quant_config(void)
   }
   unlink(cfgp);
   rmdir(dir);
-  printf("  0.37.0 dense_quant & calib config/argv validation ok\n");
+  printf("  0.36.0 dense_quant & calib config/argv validation ok\n");
 }
 
 int main(void)

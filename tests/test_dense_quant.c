@@ -57,8 +57,9 @@ int main(void)
 
   /* 4. Calib write + read + lookup + floor + determinism + arch check */
   char err[OSMOS_ERR] = "";
-  const char *p1 = "/tmp/osmos_test_calib_1.gguf";
-  const char *p2 = "/tmp/osmos_test_calib_2.gguf";
+  char p1[128], p2[128];
+  snprintf(p1, sizeof p1, "/tmp/osmos_test_calib_%ld_1.gguf", (long)getpid());
+  snprintf(p2, sizeof p2, "/tmp/osmos_test_calib_%ld_2.gguf", (long)getpid());
   float a[64], b[32];
   for (int i = 0; i < 64; i++)
     a[i] = i == 0 ? 0.0f : (float)(i * 2);
@@ -100,6 +101,21 @@ int main(void)
   /* Wrong arch refused */
   CHECK(!osmos_calib_open(p1, "deepseek41", err));
 
+  /* Tiny positive count with huge sum2 must stay finite (no FP32 div-by-count overflow -> NaN). */
+  float huge_v[4] = {1e30f, 2e30f, 0.0f, 1e30f};
+  const OsmosCalibWriteEntry tiny_c = {"blk.0.tiny.weight", 4, 1e-38f, huge_v};
+  CHECK(osmos_calib_write(p2, "inkling2", 1, &tiny_c, 1, err));
+  CHECK(osmos_calib_check_file(p2, "inkling2", err));
+  CHECK(osmos_calib_check_file(p2, "inkling2_loop", err));
+  OsmosCalib *c_tiny = osmos_calib_open(p2, "inkling2_loop", err);
+  CHECK(c_tiny);
+  const float *wt = osmos_calib_lookup(c_tiny, "blk.0.tiny.weight", 4);
+  CHECK(wt);
+  for (int i = 0; i < 4; i++)
+    CHECK(isfinite(wt[i]) && wt[i] > 0.0f);
+  CHECK(fabsf(wt[1] / wt[0] - 2.0f) < 1e-5f);
+  osmos_calib_destroy(c_tiny);
+
   /* Negative / NaN refused on write */
   float bad_v[4] = {1.0f, -1.0f, 2.0f, 3.0f};
   const OsmosCalibWriteEntry bad_e = {"blk.0.x.weight", 4, 1.0f, bad_v};
@@ -107,7 +123,9 @@ int main(void)
 
   char note[128];
   osmos_dq_note(OSMOS_DQ_Q5K, 120, 4, -(int64_t)(2ull << 30), 120, true, note, sizeof note);
-  CHECK(strstr(note, "Q5_KR") && strstr(note, "120 Q5_KR") && strstr(note, "calib 120/124"));
+  CHECK(strstr(note, "Q5_KR") && strstr(note, "120 Q5_KR") && strstr(note, "calib 120/120"));
+  osmos_dq_note(OSMOS_DQ_Q8, 0, 120, -(int64_t)(1ull << 30), 0, true, note, sizeof note);
+  CHECK(strstr(note, "Q8_0") && !strstr(note, "calib"));
 
   osmos_calib_destroy(c1);
   osmos_calib_destroy(c2);

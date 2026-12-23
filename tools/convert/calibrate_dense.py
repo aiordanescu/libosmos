@@ -193,6 +193,7 @@ def main() -> int:
     ap.add_argument("--lsa", help="Optional LSA map GGUF.")
     ap.add_argument("--picks", help="Optional MoE expert picks profile.")
     ap.add_argument("--budget", type=float, help="Expert cache budget in GiB (streaming MoE families).")
+    ap.add_argument("--devices", help="Optional GPU device spec (e.g. '0', '1', 'auto', '0,1').")
     ap.add_argument("--chunk-len", type=int, default=512, help="Tokens per calibration chunk (default: 512).")
     ap.add_argument("--chunks", type=int, default=16, help="Number of calibration chunks (default: 16).")
     ap.add_argument("--head-tokens", type=int, default=64, help="Extra unprompted tokens for LM head stats (default: 64).")
@@ -204,6 +205,12 @@ def main() -> int:
     ap.add_argument("--compare-overlay", help="Optional static overlay GGUF to include in --verify A/B table.")
     ap.add_argument("--bin", dest="binary", help="Explicit path to calibrate_dense binary.")
     args = ap.parse_args()
+    if args.text and args.tokens_file:
+        ap.error("--text and --tokens-file are mutually exclusive")
+    if args.chunk_len <= 0 or args.chunks <= 0 or args.head_tokens < 0:
+        ap.error("--chunk-len and --chunks must be positive; --head-tokens must be >= 0")
+    if args.verify_len < 2 or args.verify_step <= 0:
+        ap.error("--verify-len must be >= 2 and --verify-step must be > 0")
 
     binary = find_binary(args.binary)
     if not os.path.isfile(binary):
@@ -247,6 +254,8 @@ def main() -> int:
             cmd += ["--picks", args.picks]
         if args.budget is not None:
             cmd += ["--budget", str(args.budget)]
+        if args.devices:
+            cmd += ["--devices", args.devices]
         if args.no_int8:
             cmd += ["--no-int8"]
         if verify_text:

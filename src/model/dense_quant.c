@@ -110,9 +110,8 @@ void osmos_dq_note(OsmosDenseQuant mode, uint32_t n_q5k, uint32_t n_q8, int64_t 
     return;
   const double gib = (double)delta_bytes / (double)(1ull << 30);
   const char *tag = mode == OSMOS_DQ_Q5K ? "Q5_KR" : "Q8_0";
-  if (has_calib)
-    snprintf(out, cap, "%s (%u Q5_KR, %u Q8_0; %+.2f GiB, calib %u/%u)", tag, n_q5k, n_q8, gib, calib_hits,
-             n_q5k + n_q8);
+  if (has_calib && n_q5k > 0)
+    snprintf(out, cap, "%s (%u Q5_KR, %u Q8_0; %+.2f GiB, calib %u/%u)", tag, n_q5k, n_q8, gib, calib_hits, n_q5k);
   else
     snprintf(out, cap, "%s (%u Q5_KR, %u Q8_0; %+.2f GiB)", tag, n_q5k, n_q8, gib);
 }
@@ -133,6 +132,15 @@ static bool ends_with(const char *s, const char *suf, size_t *base_len)
   return true;
 }
 
+static const char *canon_calib_arch(const char *arch)
+{
+  if (!arch)
+    return "";
+  if (!strcmp(arch, "inkling2_loop"))
+    return "inkling2";
+  return arch;
+}
+
 static bool check_header_common(const Gguf *g, const char *path, const char *expected_arch, char *arch_out,
                                 uint32_t *samples_out, size_t *n_valid_out, char err[OSMOS_ERR])
 {
@@ -145,7 +153,7 @@ static bool check_header_common(const Gguf *g, const char *path, const char *exp
     arch_out[0] = '\0';
   if (ga && ga->type == GGUF_STRING && ga->v.s && ga->v.s[0])
   {
-    if (expected_arch && expected_arch[0] && strcmp(ga->v.s, expected_arch) != 0)
+    if (expected_arch && expected_arch[0] && strcmp(canon_calib_arch(ga->v.s), canon_calib_arch(expected_arch)) != 0)
       return osmos_fail(err, "calib '%s': architecture '%s' does not match model '%s'", path, ga->v.s, expected_arch);
     if (arch_out)
       snprintf(arch_out, 64, "%s", ga->v.s);
@@ -317,20 +325,28 @@ OsmosCalib *osmos_calib_open(const char *path, const char *expected_arch, char e
         gguf_destroy(g);
         return NULL;
       }
-      buf[j] /= count;
       sum += (double)buf[j];
     }
-    if (!(sum > 0.0))
+    if (!isfinite(sum) || !(sum > 0.0))
     {
       free(buf);
       free(bname);
+      if (!isfinite(sum))
+      {
+        close(fd);
+        osmos_calib_destroy(c);
+        gguf_destroy(g);
+        osmos_fail(err, "calib '%s': non-finite activation sum on '%s'", path, t->name);
+        return NULL;
+      }
       continue; /* all-zero activations: skip cleanly */
     }
+    /* count cancels in mean normalization; normalizing directly from double sum prevents FP32 div-by-tiny-count overflow. */
     const double inv_mean = (double)cols / sum;
     for (uint32_t j = 0; j < cols; j++)
     {
       float v = (float)((double)buf[j] * inv_mean);
-      if (v < CALIB_FLOOR_FRAC)
+      if (!isfinite(v) || v < CALIB_FLOOR_FRAC)
         v = CALIB_FLOOR_FRAC;
       buf[j] = v;
     }
@@ -523,13 +539,16 @@ bool osmos_calib_write(const char *path, const char *arch, uint32_t samples, con
     return free(hd.p), free(ord), osmos_fail(err, "out of memory");
 
   const size_t plen = strlen(path);
-  char *tmp = malloc(plen + 6);
+  char *tmp = malloc(plen + 13);
   if (!tmp)
     return free(hd.p), free(ord), osmos_fail(err, "out of memory");
   memcpy(tmp, path, plen);
-  memcpy(tmp + plen, ".part", 6);
+  memcpy(tmp + plen, ".part.XXXXXX", 13);
 
-  FILE *fp = fopen(tmp, "wb");
+  const int tfd = mkstemp(tmp);
+  FILE *fp = tfd >= 0 ? fdopen(tfd, "wb") : NULL;
+  if (tfd >= 0 && !fp)
+    close(tfd);
   bool ok = fp && fwrite(hd.p, 1, hd.n, fp) == hd.n;
   static const uint8_t zeros[CALIB_ALIGN] = {0};
   for (size_t i = 0; ok && i < n_entries; i++)
@@ -548,8 +567,10 @@ bool osmos_calib_write(const char *path, const char *arch, uint32_t samples, con
     ok = false;
   if (!ok)
   {
-    unlink(tmp);
-    osmos_fail(err, "calib_write: failed writing '%s': %s", path, strerror(errno));
+    const int saved_errno = errno;
+    if (tfd >= 0)
+      unlink(tmp);
+    osmos_fail(err, "calib_write: failed writing '%s': %s", path, strerror(saved_errno));
   }
   free(tmp), free(hd.p), free(ord);
   return ok;

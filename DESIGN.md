@@ -9958,7 +9958,7 @@ building, hosting, and downloading 2–16 GB per-model files, could not stack wi
   quantization module (`--q8-dense` / `--q5k-dense` / `--calib <imatrix.gguf>`, `osmos.json` `"dense_quant"` / `"calib"`)
   operating across all 8 families (`lfm3`, `mc5`, `ink2`, `mg`, `q4x`, `m5`, `ds4`, `hy4`):
   1. **Streaming disk → quantized GPU (`src/mem/hip_upload.c`, `kernels/quant_pack.hip`):** Eligible 2-D dense weights
-     stream off disk in 32 MiB row-aligned chunks into reusable pinned + device staging buffers and quantize directly on
+     stream off disk in 64 MiB (`GPU_READ_PIECE`; 256 MiB for `ink2`) row-aligned chunks into reusable pinned + device staging buffers and quantize directly on
      GPU into `Q8_0` (`pack_q8_0_kernel`) or coalesced 16×256 tiled `QUANT_Q5_KR` (`pack_q5k_kernel<T, true>`), eliminating
      an intermediate full-precision allocation and an extra repack pass. Both kernels compile with **0 register spills**
      on `gfx1151` (`-Rpass-analysis=kernel-resource-usage`) and remain portable to CUDA via `kernels/port.h`.
@@ -9972,8 +9972,8 @@ building, hosting, and downloading 2–16 GB per-model files, could not stack wi
   3. **Zero-overhead on-device activation calibration (`src/mem/hip_calib.c`, `kernels/{mm,mv,quant_pack}.hip`,
      `tools/bench/calibrate_dense.hip`):** A single global pointer `g_osmos_calib_tap` (NULL outside calibration) hooks
      `mm.hip` and `mv.hip` to accumulate per-input-channel `sum(x^2)` on GPU for every registered 2-D dense weight pointer
-     and writes standard `llama.cpp` GGUF v3 `imatrix` files (`.in_sum2`, `.counts`, `imatrix.datasets`,
-     `imatrix.chunk_count`, plus `osmos.calib.arch`). Loaded imatrix vectors are mean-normalized with a `1e-4` floor so
+     and writes standard `llama.cpp` GGUF v3 `imatrix` files (`.in_sum2`, `.counts`, `general.type`,
+     `general.architecture`, and `imatrix.chunk_count`). Loaded imatrix vectors are mean-normalized with a `1e-4` floor so
      `make_qkx3_quants` stays numerically well-conditioned across arbitrary layer scales. `calibrate_dense` automatically
      prepends `tokenizer.ggml.bos_token_id` to calibration chunks, head-pass batches, and held-out verification inputs;
      without BOS, position-0 activation spikes on BOS-trained families (`lfm3`, `ds4`, `m5`) distort `in_sum2` (adding BOS

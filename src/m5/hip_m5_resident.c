@@ -337,8 +337,9 @@ static bool build_mtp_head_from_file(M5Forward *f, uint32_t dv, uint32_t D, char
 {
   const GgufTensor *t = f->w->output;
   const Gguf *g = in_gguf(f->w->overlay, t) ? f->w->overlay : f->w->model;
-  if (!t || !g || !t->dims[1] || (t->bytes % t->dims[1]) != 0 || !quant_known(t->type))
+  if (!t || !g || !t->dims[1] || (t->bytes % t->dims[1]) != 0 || (t->type != QTYPE_F32 && !quant_known(t->type)))
     return true;
+  const bool src_f32 = t->type == QTYPE_F32;
   const uint64_t src_rb = t->bytes / t->dims[1];
   const uint64_t dst_rb = (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
   const uint64_t bytes = (uint64_t)dv * dst_rb;
@@ -348,20 +349,29 @@ static bool build_mtp_head_from_file(M5Forward *f, uint32_t dv, uint32_t D, char
   int fd = open(g->paths[t->file], O_RDONLY);
   void *pin = NULL, *stage = NULL, *q = NULL;
   float *tmp = NULL;
-  bool ok = fd >= 0 && ledger_host_malloc(f->ledger, &pin, stage_b, 0) == hipSuccess &&
+  const char *io_err = fd < 0 ? "m5: cannot open GGUF for MTP draft head" : NULL;
+  bool ok = !io_err && ledger_host_malloc(f->ledger, &pin, stage_b, 0) == hipSuccess &&
             ledger_malloc(f->ledger, &stage, stage_b) == hipSuccess &&
-            ledger_malloc(f->ledger, (void **)&tmp, tmp_b) == hipSuccess &&
+            (src_f32 || ledger_malloc(f->ledger, (void **)&tmp, tmp_b) == hipSuccess) &&
             ledger_malloc(f->ledger, &q, bytes) == hipSuccess;
   for (uint32_t r = 0; ok && r < dv; r += chunk)
   {
     const uint32_t m = dv - r < chunk ? dv - r : chunk;
     const size_t nb = (size_t)((uint64_t)m * src_rb);
-    ok = pread_all(fd, pin, nb, t->offset + (uint64_t)r * src_rb) &&
-         hipMemcpyAsync(stage, pin, nb, hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess &&
-         quant_dequant(t->type, stage, (uint64_t)m * D, tmp, f->st) &&
-         quant_pack_q4_0(tmp, (uint64_t)m * D, (uint8_t *)q + (uint64_t)r * dst_rb, f->st) &&
+    if (!pread_all(fd, pin, nb, t->offset + (uint64_t)r * src_rb))
+    {
+      io_err = "m5: read failed building MTP draft head";
+      ok = false;
+      break;
+    }
+    const float *src_f = src_f32 ? (const float *)stage : tmp;
+    ok = hipMemcpyAsync(stage, pin, nb, hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess &&
+         (src_f32 || quant_dequant(t->type, stage, (uint64_t)m * D, tmp, f->st)) &&
+         quant_pack_q4_0(src_f, (uint64_t)m * D, (uint8_t *)q + (uint64_t)r * dst_rb, f->st) &&
          gpu_stream_drain(f->st);
   }
+  if (!ok)
+    (void)gpu_stream_drain(f->st);
   if (tmp)
     (void)ledger_free(f->ledger, tmp);
   if (stage)
@@ -374,7 +384,7 @@ static bool build_mtp_head_from_file(M5Forward *f, uint32_t dv, uint32_t D, char
   {
     if (q)
       (void)ledger_free(f->ledger, q);
-    return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (MTP draft head)");
+    return io_err ? osmos_fail(err, "%s", io_err) : gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (MTP draft head)");
   }
   f->mtp_head = q;
   if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->mtp_head, bytes))
@@ -393,12 +403,13 @@ static bool build_mtp_head(M5Forward *f, char *err)
   const uint32_t dv = M5_MTP_VOCAB < V ? M5_MTP_VOCAB : V;
   if (D % QTYPE_Q8_0_VALUES != 0)
     return true;
-  const uint32_t out_ty = m5_type(f, f->w->output);
-  if (out_ty == QUANT_Q5_KR)
+  const uint32_t dqt = m5_dq_type(f, f->w->output);
+  if (dqt == QUANT_Q5_KR)
     return build_mtp_head_from_file(f, dv, D, err);
+  const uint32_t out_ty = dqt ? dqt : f->w->output->type;
   if (!quant_known(out_ty))
     return true;
-  const uint64_t rb = gpu_tensor_bytes_dq(f->w->output, m5_dq_type(f, f->w->output)) / (uint64_t)V;
+  const uint64_t rb = gpu_tensor_bytes_dq(f->w->output, dqt) / (uint64_t)V;
   const uint64_t bytes = (uint64_t)dv * (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
   if (!gpu_q4_rows(f->ledger, out_ty, m5_dev(f, f->w->output), rb, dv, D, &f->mtp_head))
     return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (MTP draft head)");

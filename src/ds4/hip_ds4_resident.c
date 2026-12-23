@@ -311,7 +311,8 @@ bool fwd_dense(Forward *f, char *err)
     {
       const GgufTensor *t = t_dq[i];
       const uint32_t target = t_dq_ty[i];
-      const float *im = (f->dq_calib && t->dims[0] <= UINT32_MAX)
+      const bool uses_im = target == OSMOS_DQ_TYPE_Q5_KR || target == QTYPE_Q5_K;
+      const float *im = (uses_im && f->dq_calib && t->dims[0] <= UINT32_MAX)
                             ? osmos_calib_lookup(f->dq_calib, t->name, (uint32_t)t->dims[0])
                             : NULL;
       void *dev = NULL;
@@ -335,7 +336,7 @@ bool fwd_dense(Forward *f, char *err)
         break;
       }
       f->ttype[tidx] = target;
-      if (target == OSMOS_DQ_TYPE_Q5_KR || target == QTYPE_Q5_K)
+      if (uses_im)
         f->dq_stats.n_q5k++;
       else if (target == QTYPE_Q8_0)
         f->dq_stats.n_q8++;
@@ -343,6 +344,7 @@ bool fwd_dense(Forward *f, char *err)
         f->dq_stats.calib_hits++;
       f->dq_stats.delta_bytes += (int64_t)dst_b - (int64_t)t->bytes;
     }
+    (void)hipStreamSynchronize(NULL);
     if (d_im)
       (void)ledger_free(f->ledger, d_im);
     if (stage)

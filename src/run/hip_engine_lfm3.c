@@ -104,7 +104,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       return e_destroy(e), NULL;
   }
   OsmosCalib *calib = NULL;
-  if (o->calib && !(calib = osmos_calib_open(o->calib, "lfm3", err)))
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "lfm3", err)))
     return e_destroy(e), NULL;
   const Lfm3Options ho = {.max_tokens = steps,
                           .max_ctx = o->max_ctx,

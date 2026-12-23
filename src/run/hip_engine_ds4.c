@@ -4,7 +4,9 @@
 
 #include "engine_impl.h"
 #include "osmos/gpu/kvfmt.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/mem/tier.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
 #include "osmos/model/weights.h"
 #include "osmos/ds4/drafter.h"
@@ -98,11 +100,43 @@ static void e_destroy(void *p)
   free(e);
 }
 
+static void ds4_sub_dq(uint64_t *need, const GgufTensor *t, OsmosDenseQuant mode, bool skip_w4)
+{
+  if (!t || mode == OSMOS_DQ_NONE || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX)
+    return;
+  if (skip_w4 && w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return;
+  const uint32_t ty = osmos_dq_target_type(mode, t->type, t->dims[1], t->dims[0]);
+  const uint64_t dq_b = ty ? osmos_dq_bytes(ty, t->dims[1], t->dims[0]) : 0;
+  if (dq_b && t->bytes > dq_b && *need > t->bytes - dq_b)
+    *need -= t->bytes - dq_b;
+}
+
 static uint64_t ds4_total_need_est(const Model *m, const OsmosOptions *o, uint32_t kv_tokens, uint64_t page_b)
 {
   uint64_t raw_b = 0, w4_b = 0;
   osmos_gguf_bytes(m->g, m->table, &raw_b, &w4_b);
   uint64_t need = (o->int4 && !o->int4_dense && w4_b) ? w4_b : raw_b;
+  if (o->dense_quant != OSMOS_DQ_NONE)
+  {
+    const Weights *w = m->w;
+    const int sh_from = (w->geo.n_layers * 2) / 3;
+    if (w->output != w->embed)
+      ds4_sub_dq(&need, w->output, o->dense_quant, false);
+    for (int l = 0; l < w->geo.n_layers; l++)
+    {
+      const LayerWeights *L = &w->layer[l];
+      ds4_sub_dq(&need, L->q_a, o->dense_quant, o->int4);
+      ds4_sub_dq(&need, L->q_b, o->dense_quant, o->int4);
+      ds4_sub_dq(&need, L->out_b, o->dense_quant, o->int4);
+      if (l >= sh_from)
+      {
+        ds4_sub_dq(&need, L->sh_gate, o->dense_quant, o->int4);
+        ds4_sub_dq(&need, L->sh_up, o->dense_quant, o->int4);
+        ds4_sub_dq(&need, L->sh_down, o->dense_quant, o->int4);
+      }
+    }
+  }
   const uint32_t kvt = kv_tokens ? kv_tokens : o->max_ctx;
   need += (uint64_t)kv_pages_for(kvt, KV_PAGE_TOKENS) * page_b;
   if (o->drafter)
@@ -130,7 +164,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
      zero-head-of-line demand misses; automatically lifted to 0 during passing prompt visits (membrane_visit). */
   const uint64_t ahead_bytes = 6ull << 20;
   OsmosCalib *calib = NULL;
-  if (o->calib && !(calib = osmos_calib_open(o->calib, "deepseek41", err)))
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "deepseek41", err)))
     return e_destroy(e), NULL;
   /* whole: the lane (every engine's, all its experts on the GPU), the NPU, the drafter - the forward's own */
   ForwardOptions fo = {m->w->geo.n_layers,

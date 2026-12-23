@@ -317,7 +317,9 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         _link(src, cfg["lsa"])
     if q5k_dense and q8_dense:
         raise LayoutError(f"pack {pid}: --q5k-dense and --q8-dense are mutually exclusive")
-    if calib:
+    if calib is not None:
+        if not calib:
+            raise LayoutError(f"pack {pid}: --calib cannot be empty")
         if not (q5k_dense or q8_dense):
             raise LayoutError(f"pack {pid}: --calib requires --q5k-dense or --q8-dense")
         if not os.path.isfile(calib):
@@ -383,6 +385,14 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         _link(src, mm)
         cfg["vision"] = {"mmproj": mm}
     cfg.update(pack["settings"])
+    if q5k_dense and not (pack.get("dense_q5k") and not abliterated and not calib):
+        cfg["dense_quant"] = "q5k"
+        if calib:
+            cfg["calib"] = os.path.abspath(calib)
+    if q8_dense and not (pack.get("dense_q8") and not abliterated and not calib):
+        cfg["dense_quant"] = "q8"
+        if calib:
+            cfg["calib"] = os.path.abspath(calib)
     if int4:
         cfg["int4"] = "dense" if int4 == "dense" else True
         if cfg.get("int8") is False:

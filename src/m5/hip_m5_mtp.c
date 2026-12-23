@@ -5,6 +5,7 @@
 
 #include "m5_impl.h"
 #include "osmos/err.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/ops.h"
@@ -169,7 +170,8 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     const uint32_t graph_pos =
         ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
     const bool swapped = (in_h != f->mtp_in_h);
-    const bool mtp_graph = ok && !f->graphs_off && f->whole && !f->probe && !f->cpu && na <= M5_MAX_RUNS;
+    const bool mtp_graph =
+        ok && !f->graphs_off && !g_osmos_calib_tap && f->whole && !f->probe && !f->cpu && na <= M5_MAX_RUNS;
     bool graphed = false;
     if (mtp_graph)
     {

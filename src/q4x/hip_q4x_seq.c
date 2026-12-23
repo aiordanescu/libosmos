@@ -147,14 +147,15 @@ uint64_t q4x_compute_identity(const Q4xForward *f)
     h = fnv_u64(0x5734413400000001ull | (f->w4a4_experts ? 2ull : 0ull), h);
   if (f->dq_mode != OSMOS_DQ_NONE)
   {
-    uint32_t nq5 = 0, nq8 = 0;
+    uint32_t nq5 = 0, nq8 = 0, hits = 0;
     for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
       if (f->stages[d])
-        nq5 += f->stages[d]->dq_stats.n_q5k, nq8 += f->stages[d]->dq_stats.n_q8;
+        nq5 += f->stages[d]->dq_stats.n_q5k, nq8 += f->stages[d]->dq_stats.n_q8,
+            hits += f->stages[d]->dq_stats.calib_hits;
     if (nq5 || nq8)
     {
       h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)nq5 << 16) | nq8, h);
-      if (f->has_calib)
+      if (f->has_calib && hits > 0)
         h = fnv_u64(f->calib_id, h);
     }
   }

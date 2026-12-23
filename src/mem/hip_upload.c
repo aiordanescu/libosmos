@@ -125,6 +125,8 @@ const char *gpu_read_tensor_dq_fd(OsmosLedger *l, int fd, const GgufTensor *t, u
     if (!qok || !gpu_stream_drain(stream))
       why = "on-the-fly GPU quantization failed";
   }
+  if (why)
+    (void)gpu_stream_drain(stream);
   if (!why && t->bytes)
     (void)posix_fadvise(fd, (off_t)t->offset, (off_t)t->bytes, POSIX_FADV_DONTNEED);
   return why;
@@ -217,7 +219,8 @@ bool gpu_upload_table_dq(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_uplo
       }
       if (!why)
       {
-        const float *im = (calib && t->n_dims == 2 && t->dims[0] <= UINT32_MAX)
+        const bool uses_im = target == OSMOS_DQ_TYPE_Q5_KR || target == QTYPE_Q5_K;
+        const float *im = (uses_im && calib && t->n_dims == 2 && t->dims[0] <= UINT32_MAX)
                               ? osmos_calib_lookup(calib, t->name, (uint32_t)t->dims[0])
                               : NULL;
         why = gpu_read_tensor_dq_fd(l, fds[t->file], t, target, im, &d_im, &d_im_cap, pin, stage, piece, stream,
@@ -228,7 +231,7 @@ bool gpu_upload_table_dq(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_uplo
             dq_types[i] = target;
           if (stats)
           {
-            if (target == OSMOS_DQ_TYPE_Q5_KR || target == QTYPE_Q5_K)
+            if (uses_im)
               stats->n_q5k++;
             else if (target == QTYPE_Q8_0)
               stats->n_q8++;
@@ -244,8 +247,10 @@ bool gpu_upload_table_dq(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_uplo
     if ((ok = !why) == false && err)
       osmos_fail(err, "%s: not read into GPU memory (%s)", t->name, why);
   }
-  /* hipMemcpy H2D <= 64 KB may return asynchronously on stream 0; drain stream 0 before non-blocking streams read *dev */
-  if (ok && hipStreamSynchronize(NULL) != hipSuccess)
+  /* hipMemcpy H2D <= 64 KB may return asynchronously on stream 0; drain both streams before freeing pin/stage/d_im. */
+  if (stream)
+    (void)gpu_stream_drain(stream);
+  if (hipStreamSynchronize(NULL) != hipSuccess && ok)
   {
     ok = false;
     if (err)

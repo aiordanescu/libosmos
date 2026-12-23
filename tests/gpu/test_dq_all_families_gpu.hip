@@ -113,7 +113,8 @@ static uint64_t check_mode(const DqPack& p, OsmosModel* m, const std::string& pi
   }
   const float* l1 = osmos_logits(e, 11);
   CHECK(l1);
-  std::vector<float> ref(l1, l1 + V);
+  std::vector<float> ref(V);
+  CHECK(hipMemcpy(ref.data(), l1, (size_t) V * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
   for (uint32_t v = 0; v < V; v++) CHECK(std::isfinite(ref[v]));
 
   std::vector<OsmosSeq*> r2a(7, s2), r2b(5, s2);
@@ -127,7 +128,9 @@ static uint64_t check_mode(const DqPack& p, OsmosModel* m, const std::string& pi
   }
   const float* l2 = osmos_logits(e, 4);
   CHECK(l2);
-  CHECK(std::memcmp(ref.data(), l2, (size_t) V * sizeof(float)) == 0);
+  std::vector<float> cand(V);
+  CHECK(hipMemcpy(cand.data(), l2, (size_t) V * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+  CHECK(std::memcmp(ref.data(), cand.data(), (size_t) V * sizeof(float)) == 0);
 
   oseq_destroy(s2);
   oseq_destroy(s1);
@@ -168,7 +171,8 @@ static bool test_pack(const DqPack& p) {
 #endif
 
   // 1. Live on-device calibration + save + destroy (verify zero leaks!).
-  const std::string cal_path = std::string("/tmp/osmos_test_dq_") + p.name + ".gguf";
+  const std::string cal_path =
+      std::string("/tmp/osmos_test_dq_") + std::to_string((long long) getpid()) + "_" + p.name + ".gguf";
   unlink(cal_path.c_str());
   {
     OsmosOptions o = {};
@@ -245,6 +249,11 @@ static bool test_pack(const DqPack& p) {
 }
 
 int main(int argc, char** argv) {
+  int ndev = 0;
+  if (hipGetDeviceCount(&ndev) != hipSuccess || ndev <= 0) {
+    std::printf("[test_dq_all_families_gpu] no GPU available, skipped\n");
+    return 77;
+  }
   const char* only = argc > 1 ? argv[1] : nullptr;
   std::printf("[test_dq_all_families_gpu] start\n");
   int ran = 0;

@@ -3,6 +3,7 @@
 
 #include "osmos/mem/membrane.h"
 #include "osmos/q4x/ple.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/run/gpu.h"
@@ -425,7 +426,8 @@ bool q4x_graph_stage(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, 
   return true;
 #else
   const Q4xGeometry *g = &f->w->geo;
-  if (f->graphs_off || !f->dev_ctrl || !f->pin_ctrl || !f->exp_tab || f->probe || f->recur || f->vision || f->npu ||
+  if (f->graphs_off || g_osmos_calib_tap || !f->dev_ctrl || !f->pin_ctrl || !f->exp_tab || f->probe || f->recur ||
+      f->vision || f->npu ||
       f->reading || start_l >= end_l || !runs || runs > Q4X_GRAPH_MAX_RUNS || !n || n > Q4X_GRAPH_MAX_TOK ||
       g->ssm_conv != 4 || g->head_dim != Q4X_HEAD_DIM || g->ssm_state != Q4X_SSM_STATE || g->ix_ratio < 2)
     return true;
@@ -719,7 +721,8 @@ bool q4x_step_spans(Q4xForward *f, Q4xSeq *const *seqs, const uint32_t *lens, ui
   }
   else
   {
-    const bool try_graph = !f->graphs_off && f->dev_ctrl && f->exp_tab && !f->probe && !f->recur && !f->vision &&
+    const bool try_graph = !f->graphs_off && !g_osmos_calib_tap && f->dev_ctrl && f->exp_tab && !f->probe &&
+                           !f->recur && !f->vision &&
                            !f->npu && !f->reading && n <= Q4X_GRAPH_MAX_TOK && runs <= Q4X_GRAPH_MAX_RUNS &&
                            g->ple_layer + 1 < visits && (f->n_stages > 1u || (kept == n && row0 == 0));
     const int eager_hi = try_graph ? g->ple_layer + 1 : visits;

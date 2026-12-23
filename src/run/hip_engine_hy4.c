@@ -91,7 +91,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       return e_destroy(e), NULL;
   }
   OsmosCalib *calib = NULL;
-  if (o->calib && !(calib = osmos_calib_open(o->calib, "hy_v4_flash", err)))
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "hy_v4_flash", err)))
     return e_destroy(e), NULL;
   const uint32_t steps = osmos_step_tokens(o, HY4_STEP_TOKENS);
   const Hy4Options ho = {.max_tokens = steps,

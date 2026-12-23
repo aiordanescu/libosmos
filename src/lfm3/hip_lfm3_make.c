@@ -224,12 +224,13 @@ static bool head_q8(Lfm3Forward *f, char *err)
         return gpu_fail_alloc(f->ledger, err, "the head's Q5_K copy not made (GPU memory)");
       const float *im = f->dq_calib ? osmos_calib_lookup(f->dq_calib, t->name, D) : NULL;
       float *d_im = NULL;
-      bool ok = true;
+      bool ok = true, oom = false;
       if (im)
       {
-        if (ledger_malloc(f->ledger, (void **)&d_im, (uint64_t)D * sizeof(float)) != hipSuccess ||
-            hipMemcpyAsync(d_im, im, (uint64_t)D * sizeof(float), hipMemcpyHostToDevice, (hipStream_t)f->st) !=
-                hipSuccess)
+        if (ledger_malloc(f->ledger, (void **)&d_im, (uint64_t)D * sizeof(float)) != hipSuccess)
+          ok = false, oom = true;
+        else if (hipMemcpyAsync(d_im, im, (uint64_t)D * sizeof(float), hipMemcpyHostToDevice, (hipStream_t)f->st) !=
+                 hipSuccess)
           ok = false;
       }
       if (ok)
@@ -237,13 +238,16 @@ static bool head_q8(Lfm3Forward *f, char *err)
                   ? quant_pack_q5kr(t->type, lfm3_dev(f, t), V, D, d_im, f->head_q8, f->st)
                   : quant_pack_q5k(t->type, lfm3_dev(f, t), V, D, d_im, f->head_q8, f->st)) &&
              gpu_stream_drain(f->st);
+      if (!ok)
+        (void)gpu_stream_drain(f->st);
       if (d_im)
         (void)ledger_free(f->ledger, d_im);
       if (!ok)
       {
         (void)ledger_free(f->ledger, f->head_q8);
         f->head_q8 = NULL;
-        return osmos_fail(err, "the head's Q5_K quantization failed");
+        return oom ? gpu_fail_alloc(f->ledger, err, "the head's Q5_K calibration copy not made (GPU memory)")
+                   : osmos_fail(err, "the head's Q5_K quantization failed");
       }
       if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->head_q8, q5_bytes))
       {
@@ -318,7 +322,7 @@ static uint64_t compute_identity(const Lfm3Forward *f)
     h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)f->dq_stats.n_q5k << 16) |
                     f->dq_stats.n_q8,
                 h);
-    if (f->has_calib)
+    if (f->has_calib && f->dq_stats.calib_hits > 0)
       h = fnv_u64(f->calib_id, h);
   }
   return h;

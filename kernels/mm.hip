@@ -824,6 +824,8 @@ extern "C" bool mm_run_x16(uint32_t type, const void* w, uint32_t rows, uint32_t
                            float* y, uint32_t ys, void* x16_out, int32_t* overflow, void* stream) {
   if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows || !cols)
     return false;
+  if (type != quant::kBF16 && type != quant::kBF16R && type != quant::kQ8_0)
+    return false; /* Inkling's control downs' types, so far */
   if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
     calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
   const mm::Silu ep = {1.0f, (_Float16*) x16_out, overflow, rows, true};
@@ -831,7 +833,7 @@ extern "C" bool mm_run_x16(uint32_t type, const void* w, uint32_t rows, uint32_t
     case quant::kBF16: return silu_launch<quant::kBF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kBF16R: return silu_launch<quant::kBF16R>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kQ8_0: return silu_launch<quant::kQ8_0>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
-    default: return false;  /* Inkling's control downs' types, so far */
+    default: return false;
   }
 }
 
@@ -957,6 +959,8 @@ extern "C" bool mm_batch(uint32_t type, uint32_t cols, const MmPart* parts, uint
 extern "C" bool mm_batch_x16(uint32_t type, uint32_t cols, const MmPart* parts, void* const* x16_out, uint32_t count,
                              uint32_t n, int32_t* overflow, void* stream) {
   if (!parts || !x16_out || !overflow || !count || count > MM_BATCH_MAX || !cols || !n || n > MM_BATCH_TOKENS)
+    return false;
+  if (type != quant::kQ8_0 && type != quant::kBF16 && type != quant::kBF16R)
     return false;
   mm::PartsX16 px = {};
   px.overflow = overflow;

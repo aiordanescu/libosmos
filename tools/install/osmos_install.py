@@ -3,7 +3,7 @@
 
     tools/install/osmos_install.py --list
     tools/install/osmos_install.py osmos-evo-1214 [qwen4-35b-a3b-fp8] [--models DIR] [--have DIR ...] [--trust-size]
-                                   [--abliterated|--liberated] [--q5k-dense] [--q8-dense] [--int4|--int4-dense] [--vision] [--dflash2]
+                                   [--abliterated|--liberated] [--q5k-dense] [--q8-dense] [--calib IMATRIX] [--int4|--int4-dense] [--vision] [--dflash2]
                                    [--recur [CHECKPOINT] [--recur-passes T] [--recur-cd OMEGA]
                                     [--recur-prompt-split]]
                                    [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
@@ -303,7 +303,9 @@ def q5k_dense_ask(m, a):
     _ = m
     if a.q5k_dense and a.q8_dense:
         raise SystemExit("--q5k-dense / --q8-dense: mutually exclusive - pick one")
-    if a.calib:
+    if a.calib is not None:
+        if not a.calib:
+            raise SystemExit("--calib: path cannot be empty")
         if not (a.q5k_dense or a.q8_dense):
             raise SystemExit("--calib requires --q5k-dense or --q8-dense")
         if not os.path.isfile(a.calib):

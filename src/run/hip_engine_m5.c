@@ -9,7 +9,9 @@
 #include "osmos/m5/weights.h"
 #include "osmos/mem/kv_pool.h"
 #include "osmos/mem/tier.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
+#include "osmos/gpu/w4a4.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
 
@@ -84,6 +86,18 @@ static void e_destroy(void *p)
   free(e);
 }
 
+static void m5_sub_dq(uint64_t *b, const GgufTensor *t, OsmosDenseQuant mode, bool skip_w4)
+{
+  if (!t || mode == OSMOS_DQ_NONE || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX)
+    return;
+  if (skip_w4 && w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return;
+  const uint32_t ty = osmos_dq_target_type(mode, t->type, t->dims[1], t->dims[0]);
+  const uint64_t dq_b = ty ? osmos_dq_bytes(ty, t->dims[1], t->dims[0]) : 0;
+  if (dq_b && t->bytes > dq_b && *b > t->bytes - dq_b)
+    *b -= t->bytes - dq_b;
+}
+
 static uint64_t m5_total_need_est(const M5Weights *w, const OsmosOptions *o, bool inline_mtp)
 {
   const M5Geometry *g = &w->geo;
@@ -102,6 +116,39 @@ static uint64_t m5_total_need_est(const M5Weights *w, const OsmosOptions *o, boo
         b -= mt->bytes - ot->bytes;
     }
     b += w->ov_kept_delta;
+  }
+  if (o->dense_quant != OSMOS_DQ_NONE)
+  {
+    const bool w4 = o->int4;
+    if (w->output != w->embed)
+      m5_sub_dq(&b, w->output, o->dense_quant, false);
+    for (int l = 0; l < g->n_layers; l++)
+    {
+      const M5Layer *L = &w->layer[l];
+      if (g->is_gdp[l])
+        m5_sub_dq(&b, L->gdp_qkv, o->dense_quant, w4), m5_sub_dq(&b, L->gdp_o_gate, o->dense_quant, w4);
+      else
+      {
+        m5_sub_dq(&b, L->dsa.q, o->dense_quant, w4);
+        m5_sub_dq(&b, L->dsa.k, o->dense_quant, false);
+        m5_sub_dq(&b, L->dsa.v, o->dense_quant, false);
+        m5_sub_dq(&b, L->dsa.out, o->dense_quant, false);
+      }
+      if (g->ffn_kind[l] == M5_FFN_DENSE)
+        m5_sub_dq(&b, L->ffn_up, o->dense_quant, w4), m5_sub_dq(&b, L->ffn_down, o->dense_quant, w4);
+      else if (g->ffn_kind[l] == M5_FFN_MOE)
+        m5_sub_dq(&b, L->moe.sh_up, o->dense_quant, w4), m5_sub_dq(&b, L->moe.sh_down, o->dense_quant, w4);
+    }
+    if (inline_mtp && g->mtp_layers > 0)
+    {
+      const M5MtpLayer *m = &w->mtp;
+      m5_sub_dq(&b, m->dsa.q, o->dense_quant, false);
+      m5_sub_dq(&b, m->dsa.k, o->dense_quant, false);
+      m5_sub_dq(&b, m->dsa.v, o->dense_quant, false);
+      m5_sub_dq(&b, m->dsa.out, o->dense_quant, false);
+      m5_sub_dq(&b, m->moe.sh_up, o->dense_quant, false);
+      m5_sub_dq(&b, m->moe.sh_down, o->dense_quant, false);
+    }
   }
   const uint32_t kvt = o->kv_tokens ? o->kv_tokens : o->max_ctx;
   const uint32_t kv_pages = kv_pages_for(kvt, KV_PAGE_TOKENS);
@@ -136,7 +183,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   }
 
   OsmosCalib *calib = NULL;
-  if (o->calib && !(calib = osmos_calib_open(o->calib, "mistral5", err)))
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "mistral5", err)))
     return e_destroy(e), NULL;
   const uint32_t step = osmos_step_tokens(o, M5_STEP_TOKENS);
   M5Options mo = {

@@ -18,13 +18,15 @@
 
 static uint64_t t_bytes(const GgufTensor *t) { return t ? t->bytes : 0; }
 
-static uint64_t t_w4_bytes(const GgufTensor *t, bool w4)
+static uint64_t t_w4_bytes(const Q4xForward *f, const GgufTensor *t, bool w4, bool dq_elig)
 {
   if (!t)
     return 0;
   if (w4 && t->n_dims == 2 && t->dims[0] <= UINT32_MAX && t->dims[1] <= UINT32_MAX &&
       w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
     return w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
+  if (dq_elig && f->dq_mode != OSMOS_DQ_NONE && t->n_dims == 2)
+    return gpu_tensor_bytes_dq(t, osmos_dq_target_type(f->dq_mode, t->type, t->dims[1], t->dims[0]));
   return t->bytes;
 }
 
@@ -58,24 +60,25 @@ static uint64_t layer_weight_bytes(const Q4xForward *f, int l, uint32_t kv_pages
          t_bytes(L->ple_norm_conv) + t_bytes(L->ple_conv);
   if (g->recurrent[l])
   {
-    b += t_w4_bytes(L->qkv, w4d) + (L->gate != L->qkv ? t_w4_bytes(L->gate, w4d) : 0) +
+    b += t_w4_bytes(f, L->qkv, w4d, true) + (L->gate != L->qkv ? t_w4_bytes(f, L->gate, w4d, true) : 0) +
          t_bytes(L->alpha) + (L->beta != L->alpha ? t_bytes(L->beta) : 0) +
          t_bytes(L->conv) + t_bytes(L->a) + t_bytes(L->dt) + t_bytes(L->ssm_norm) +
-         t_bytes(L->ssm_out);
+         t_w4_bytes(f, L->ssm_out, false, true);
     b += (uint64_t)lanes * Q4X_SLOTS * (sb.ssm + sb.conv);
   }
   else
   {
     const uint64_t kv_slab = (uint64_t)kv_pages * KV_PAGE_TOKENS * sb.kv_row;
     const uint64_t ix_slab = (uint64_t)kv_pages * (KV_PAGE_TOKENS / (uint32_t)g->ix_ratio) * sb.ix_block;
-    b += t_w4_bytes(L->q, w4d) + t_bytes(L->k) + t_bytes(L->v) + t_bytes(L->out) +
+    b += t_w4_bytes(f, L->q, w4d, true) + t_w4_bytes(f, L->k, false, true) + t_w4_bytes(f, L->v, false, true) +
+         t_w4_bytes(f, L->out, false, true) +
          t_bytes(L->q_norm) + t_bytes(L->k_norm) +
          t_bytes(L->ix_k) + t_bytes(L->ix_q) +
          t_bytes(L->ix_k_norm) + t_bytes(L->ix_q_norm) +
          2u * kv_slab + ix_slab + (uint64_t)lanes * sb.ix_ring;
   }
   b += t_bytes(L->router) + t_bytes(L->sh_gate_inp) +
-       t_w4_bytes(L->sh_gate, w4d) + t_w4_bytes(L->sh_up, w4d) + t_w4_bytes(L->sh_down, w4d) +
+       t_w4_bytes(f, L->sh_gate, w4d, true) + t_w4_bytes(f, L->sh_up, w4d, true) + t_w4_bytes(f, L->sh_down, w4d, true) +
        expert_w4_bytes(L->exp_gate, E, w4e) + expert_w4_bytes(L->exp_up, E, w4e) + expert_w4_bytes(L->exp_down, E, w4e);
   return b;
 }
@@ -99,7 +102,7 @@ static uint64_t primary_fixed_bytes(const Q4xForward *f, uint32_t kv_pages)
 {
   const Q4xWeights *w = f->w;
   const Q4xGeometry *g = &w->geo;
-  uint64_t b = t_bytes(w->embed) + (w->output != w->embed ? t_bytes(w->output) : 0) +
+  uint64_t b = t_bytes(w->embed) + (w->output != w->embed ? t_w4_bytes(f, w->output, false, true) : 0) +
                t_bytes(w->out_hc_norm) + t_bytes(w->out_hc_down) + t_bytes(w->out_hc_up) +
                (uint64_t)f->logit_rows * (uint64_t)g->n_vocab * F;
   if (!f->stream_ngram && w->ple_table)

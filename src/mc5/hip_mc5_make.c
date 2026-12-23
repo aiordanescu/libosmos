@@ -105,7 +105,7 @@ static uint64_t compute_identity(const Mc5Forward *f)
     h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)f->dq_stats.n_q5k << 16) |
                     f->dq_stats.n_q8,
                 h);
-    if (f->has_calib)
+    if (f->has_calib && f->dq_stats.calib_hits > 0)
       h = fnv_u64(f->calib_id, h);
   }
   return h;

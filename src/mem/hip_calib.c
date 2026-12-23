@@ -34,9 +34,12 @@ struct OsmosCalibTap
 
 static int cmp_slot_ptr(const void *a, const void *b)
 {
-  const uintptr_t pa = (uintptr_t)((const CalibSlot *)a)->ptr;
-  const uintptr_t pb = (uintptr_t)((const CalibSlot *)b)->ptr;
-  return (pa > pb) - (pa < pb);
+  const CalibSlot *sa = (const CalibSlot *)a, *sb = (const CalibSlot *)b;
+  const uintptr_t pa = (uintptr_t)sa->ptr;
+  const uintptr_t pb = (uintptr_t)sb->ptr;
+  if (pa != pb)
+    return (pa > pb) - (pa < pb);
+  return strcmp(sa->name, sb->name);
 }
 
 OsmosCalibTap *calib_tap_create(OsmosLedger *ledger, char err[OSMOS_ERR])
@@ -127,7 +130,7 @@ bool calib_tap_finalize(OsmosCalibTap *tap, char err[OSMOS_ERR])
   for (size_t i = 0; i < tap->n_slots; i++)
   {
     tap->slots[i].offset = total;
-    if (tap->slots[i].cols > UINT64_MAX - total)
+    if (tap->slots[i].cols > UINT64_MAX / sizeof(float) - total)
       return osmos_fail(err, "calib: total accumulator elements overflow");
     total += tap->slots[i].cols;
   }
@@ -208,13 +211,16 @@ bool calib_tap_write(const OsmosCalibTap *tap, const char *path, const char *arc
     const CalibSlot *s = &tap->slots[i];
     if (s->count == 0)
       continue;
-    /* Deduplicate by name in case a family registered an alias (keep higher count) */
+    /* Deduplicate by name in case a family registered an alias (keep higher count; break ties deterministically). */
     bool dup = false;
     for (size_t j = 0; j < nw; j++)
       if (!strcmp(entries[j].name, s->name))
       {
-        if ((float)s->count > entries[j].count)
-          entries[j] = (OsmosCalibWriteEntry){s->name, s->cols, (float)s->count, h_sum2 + s->offset};
+        const float sc = (float)s->count;
+        if (sc > entries[j].count ||
+            (sc == entries[j].count && memcmp(h_sum2 + s->offset, entries[j].in_sum2,
+                                              (size_t)s->cols * sizeof(float)) < 0))
+          entries[j] = (OsmosCalibWriteEntry){s->name, s->cols, sc, h_sum2 + s->offset};
         dup = true;
         break;
       }

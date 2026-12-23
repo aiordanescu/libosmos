@@ -88,7 +88,8 @@ Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, cha
       f->q8_ok[l] = true, f->q8_any = true;
   }
   if (!ink2_upload(f, err))
-    return ink2_forward_destroy(f), NULL;
+    return f->dq_calib = NULL, ink2_forward_destroy(f), NULL;
+  f->dq_calib = NULL;
   f->ctrl_down_all_mm = g->loop.passes > 0;
   for (int l = g->loop.start; f->ctrl_down_all_mm && l < g->loop.end; l++)
     for (int c = 0; f->ctrl_down_all_mm && c < INK2_CTRLS; c++)

@@ -93,7 +93,7 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       return e_destroy(e), NULL;
   }
   OsmosCalib *calib = NULL;
-  if (o->calib && !(calib = osmos_calib_open(o->calib, "minicpm5_moe", err)))
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "minicpm5_moe", err)))
     return e_destroy(e), NULL;
   /* the experts sized to the budget (budget auto's builds: the first the smallest) */
   const Mc5Options mo = {.max_tokens = osmos_step_tokens(o, MC5_STEP_TOKENS), .max_ctx = o->max_ctx,

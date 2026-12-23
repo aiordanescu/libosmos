@@ -34,7 +34,7 @@ uint64_t ink2_compute_identity(const Ink2Forward *f)
     h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)f->dq_stats.n_q5k << 16) |
                     f->dq_stats.n_q8,
                 h);
-    if (f->calib_hash)
+    if (f->has_calib && f->dq_stats.calib_hits > 0)
       h = fnv_u64(f->calib_hash, h);
   }
   for (int l = 0; l < g->n_slots; l++)
