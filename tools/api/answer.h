@@ -14,9 +14,10 @@ typedef enum Phase
 
 typedef struct AnswerMarks
 {
-  const char *marks[2 + DIALECT_REFUSED_MAX];
-  size_t mlen[2 + DIALECT_REFUSED_MAX];
+  const char *marks[3 + DIALECT_REFUSED_MAX];
+  size_t mlen[3 + DIALECT_REFUSED_MAX];
   int nm;
+  int refused_from; /* index where refused special-token marks begin (2, or 3 when Dialect.eos2 is set) */
   size_t max_mlen;
   uint64_t lead_bits[4]; /* 256-bit first-byte mask of active markers */
   int single_lead;       /* >= 0 if all markers share one lead byte, else -1 */

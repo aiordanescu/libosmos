@@ -4698,6 +4698,63 @@ class MuseGlimmerApi(Served, unittest.TestCase):
         self.assertEqual(r.status, 400)
         self.assertIn("a video", json.loads(r.read())["error"]["message"])
 
+    def test_6_eos2_to_tool_loose_and_idless_orphan(self):
+        self.ready()
+        tools = [{"type": "function", "function": {"name": "search", "parameters": {
+            "type": "object", "properties": {"q": {"type": "string"}, "n": {"type": "integer"}}}}}]
+        body = {"messages": [{"role": "user", "content": "hi"}], "tools": tools}
+
+        # 1. <|end_of_text|> (eos2) stream == whole parity with trailing '<' before eos2
+        txt = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>a < b <<|end_of_text|>"
+        self.reply(txt)
+        r = self.post(body)
+        self.assertEqual(r.status, 200)
+        whole = json.loads(r.read())["choices"][0]["message"]
+        self.reply(txt)
+        ev = self.stream(body)
+        deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
+        self.assertEqual("".join(d.get("content", "") for d in deltas), whole["content"])
+        self.assertEqual(whole["content"], "a < b <")
+
+        # 2. to=tool recipient + literal </atem:invoke> inside parameter
+        tt = (" to=tool<|message|><atem:function_calls>\n<atem:invoke name=\"search\">\n"
+              "<atem:parameter name=\"q\">x </atem:invoke> y</atem:parameter>\n"
+              "<atem:parameter name=\"n\">4</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>")
+        self.reply(tt)
+        r = self.post(body)
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        tc = json.loads(r.read())["choices"][0]["message"]["tool_calls"][0]["function"]
+        self.assertEqual(tc["name"], "search")
+        self.assertEqual(json.loads(tc["arguments"]), {"q": "x </atem:invoke> y", "n": 4})
+
+        # 3. Truncated parallel tool calls preserve call #1 with call_* ID and finish_reason=length
+        trunc = (" to=self<|message|>p<|eom|><|start|>assistant to=search<|message|><atem:function_calls>\n"
+                 "<atem:invoke name=\"search\">\n<atem:parameter name=\"q\">ok</atem:parameter>\n"
+                 "</atem:invoke>\n</atem:function_calls><|eom|>"
+                 "<|start|>assistant to=search<|message|><atem:function_calls>\n<atem:invoke name=\"search\">cut")
+        self.reply(trunc, finish="length")
+        r = self.post(body)
+        self.assertEqual(r.status, 200)
+        ch = json.loads(r.read())["choices"][0]
+        self.assertEqual(ch["finish_reason"], "length")
+        self.assertEqual(len(ch["message"]["tool_calls"]), 1)
+        self.assertTrue(ch["message"]["tool_calls"][0]["id"].startswith("call_"))
+
+        # 4. fill_orphans on ID-less orphaned tool call returns 200 (not 400)
+        self.reply(" to=user<|message|>ok<|eot|>")
+        r = self.post({
+            "tools": tools,
+            "osmos": {"fill_orphans": True},
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"type": "function", "function": {"name": "search", "arguments": '{"q":"a"}'}}]},
+                {"role": "user", "content": "continue"},
+            ],
+        })
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], "ok")
+
 
 @unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek shard")
 class Audit0352Api(Served, unittest.TestCase):
@@ -4881,6 +4938,53 @@ class Mistral5Api(Served, unittest.TestCase):
         r = self.post({"messages": [{"role": "user", "content": "x"}], "tools": TOOLS})
         self.assertEqual(r.status, 500)
         r.read()
+
+    def test_4_idless_orphan_fill_returns_200(self):
+        self.ready()
+        self.reply("[THINK]ok[/THINK]resumed</s>")
+        r = self.post({
+            "tools": TOOLS,
+            "messages": [
+                {"role": "user", "content": "weather"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"type": "function", "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'}}]},
+                {"role": "user", "content": "go on"},
+            ],
+        })
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        body = json.loads(r.read())
+        self.assertEqual(body["choices"][0]["message"]["content"], "resumed")
+        self.assertTrue(body["osmos"]["loop"]["orphans_filled"])
+
+
+class Mistral5VisionReorder(Served, unittest.TestCase):
+    """Out-of-order multimodal tool results bind each image hash to its reordered placeholder (0.36.0)"""
+    model = M5
+    settings = {"vision": {"mmproj": "/nonexistent-mmproj.gguf", "tokens": 256, "max_bytes": 4096}}
+
+    def test_tool_image_order_matches_reordered_results(self):
+        self.ready()
+        self.reply("matched</s>")
+        img_a = png(16, 16)
+        img_b = png(32, 16)
+        ha, hb = fnv64(img_a), fnv64(img_b)
+        r = self.post({
+            "tools": TOOLS,
+            "messages": [
+                {"role": "user", "content": "compare"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+                    {"id": "c2", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "c2", "content": [image_part(data_url(img_b))]},
+                {"role": "tool", "tool_call_id": "c1", "content": [image_part(data_url(img_a))]},
+            ],
+        })
+        self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
+        r.read()
+        gen = self.last_gen()
+        img = [x for x in gen if x.startswith("img=")][0][4:].split(",")
+        self.assertEqual([x.split(":")[1] for x in img], [ha, hb])
 
 
 if __name__ == "__main__":

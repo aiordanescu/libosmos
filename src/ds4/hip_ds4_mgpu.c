@@ -42,9 +42,11 @@ static uint64_t layer_total_bytes(const Weights *w, int l, uint32_t kv_pages, Os
   for (size_t i = 0; i < TENSORS_A_LAYER; i++)
     if (t[i] && t[i] != L->eg_embd && t[i] != L->eg_q && t[i] != L->eg_k && t[i] != L->eg_gate)
     {
-      const bool elig = t[i] == L->q_a || t[i] == L->q_b || t[i] == L->out_b ||
-                        (l >= sh_from && (t[i] == L->sh_gate || t[i] == L->sh_up || t[i] == L->sh_down));
-      b += ds4_plan_tensor_bytes(t[i], dq_mode, int4 && elig, elig);
+      const bool w4_elig = t[i] == L->q_a || t[i] == L->q_b || t[i] == L->sh_gate || t[i] == L->sh_up ||
+                           t[i] == L->sh_down;
+      const bool dq_elig = t[i] == L->q_a || t[i] == L->q_b || t[i] == L->out_b ||
+                           (l >= sh_from && (t[i] == L->sh_gate || t[i] == L->sh_up || t[i] == L->sh_down));
+      b += ds4_plan_tensor_bytes(t[i], dq_mode, int4 && w4_elig, dq_elig);
     }
   if (g->kv_source[l] && g->compress[l])
   {

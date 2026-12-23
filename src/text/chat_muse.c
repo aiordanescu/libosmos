@@ -172,6 +172,8 @@ static bool resolve_tool_name(const Json *msg, const Json *bmsg, const Json *mes
     return *btn_out = bnm, *tn_out = (nm && nm->type == JSON_STRING && nm->len) ? nm : bnm, true;
   const Json *btcid = json_get(bmsg, "tool_call_id"), *tcid = json_get(msg, "tool_call_id");
   if (!btcid || btcid->type != JSON_STRING || !btcid->len)
+    btcid = json_get(bmsg, "call_id"), tcid = json_get(msg, "call_id");
+  if (!btcid || btcid->type != JSON_STRING || !btcid->len)
     return osmos_fail(err, "tool message has no name and no matching tool_call_id");
   if (!build_call_index(messages, branch, idx, err))
     return false;

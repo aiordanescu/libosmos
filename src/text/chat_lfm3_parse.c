@@ -18,3 +18,8 @@ bool lchat_parse(const char *text, size_t len, ChatMode mode, const Json *tools,
 {
   return lchat_parse_shaped(text, text, len, mode, tools, out, err);
 }
+
+void lchat_loose(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools, JsonBuf *out)
+{
+  qchat_loose_with_refused(text, shape, len, mode, tools, lchat_refused, out);
+}

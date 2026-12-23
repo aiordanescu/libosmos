@@ -128,7 +128,7 @@ static uint64_t ds4_total_need_est(const Model *m, const OsmosOptions *o, uint32
       const LayerWeights *L = &w->layer[l];
       ds4_sub_dq(&need, L->q_a, o->dense_quant, o->int4);
       ds4_sub_dq(&need, L->q_b, o->dense_quant, o->int4);
-      ds4_sub_dq(&need, L->out_b, o->dense_quant, o->int4);
+      ds4_sub_dq(&need, L->out_b, o->dense_quant, false);
       if (l >= sh_from)
       {
         ds4_sub_dq(&need, L->sh_gate, o->dense_quant, o->int4);

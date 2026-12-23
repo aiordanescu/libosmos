@@ -9978,17 +9978,32 @@ building, hosting, and downloading 2–16 GB per-model files, could not stack wi
      prepends `tokenizer.ggml.bos_token_id` to calibration chunks, head-pass batches, and held-out verification inputs;
      without BOS, position-0 activation spikes on BOS-trained families (`lfm3`, `ds4`, `m5`) distort `in_sum2` (adding BOS
      dropped `lfm3` calibrated KLD from `0.0350 → 0.009594` and `ds4` by ~7× to `0.013800`).
+- **Hardening & cross-dialect API sweep:** Post-audit DQ/calib fixes prevent 2× activation double-counting on Q4x fallback paths (`calib_tap_observe_x16` past `{kQ8_0, kBF16, kBF16R}` in `kernels/mm.hip`), clamp `sum_x2` to `FLT_MAX`, separate `w4_elig`/`dq_elig` in `src/ds4/hip_ds4_mgpu.c` & `src/run/hip_engine_ds4.c`, open imatrix GGUFs via single-file `gguf_header()`, preserve explicit `--budget 0`, bound `--verify-step` to `[1, 64]`, and reject `--npu --q5k-dense` upfront for `osmos1.7b-q8`. Paired with a 10-item cross-dialect chat/API correctness sweep across all 8 dialects (`Dialect.eos2` Muse `<|end_of_text|>` parity, Inkling 2 post-call block rejection, truncated parallel tool-call preservation across all 8 dialects with `stream == whole` parity, non-mutating `"osmos_orphan_<N>"` ID synthesis + tool `"name"` preservation in `loop_fmt.c`, `m5chat_message_order`/`q4chat_message_order` multimodal image binding via `api_images_read_ordered()`, Muse ATEM `to=tool` & sequential parameter parsing, DeepSeek DSML turn-1 attr validation, MiniCPM5 `MCHAT_CALL_OPEN` prose safety & XML whitespace tolerance, unified `"call_id"`/`"id"` fallback, space-trimmed tool names, `*_loose` OOM propagation, null `"audio"`/`"audio_url"` stripping, and NUL-safe `is_jstr`).
 - **Measured (AMD Strix Halo `gfx1151`, 256-tok held-out `README.md`, 8×256 `DESIGN.md` corpus, BOS-prefixed):**
-  - Calibrated `--q5k-dense --calib` lowers held-out KLD across every quantizable family:
-    `lfm3` `0.011315 → 0.009594` (`−15.2%`, `−1.86 GiB`, `2.01 s` calib),
-    `mc5` `0.042812 → 0.027262` (`−36.3%`, `−0.38 GiB`, `1.23 s`),
-    `ink2` `0.008244 → 0.004568` (`−44.6%`, `−1.31 GiB`, `3.18 s`),
-    `q4x` `0.029023 → 0.019514` (`−32.8%`, `−2.31 GiB`, `2.22 s`),
-    `m5` `0.010908 → 0.008679` (`−20.4%`, `−3.53 GiB`, `3.53 s`),
-    `ds4` `0.015172 → 0.013800` (`−9.0%`, `−0.63 GiB` dense, `45.1 s`); `mg` (`Q4_K`) is a `0.000000` KLD no-op.
-  - Decode (`decode_bench.py`, `2048/128`, `S=1/4`, `0` hash diffs, `plain == drafted`):
-    `m5` base `24.7 / 73.0` plain, `39.7 / 88.1` drafted → `--q8-dense` **`32.5 / 88.1`** plain, **`54.2 / 101.6`** drafted
-    → `--q5k-dense --calib` **`39.6 / 99.2`** plain, **`58.2 / 100.5`** (`100.2` clean) drafted;
-    `q4x` base `30.9 / 82.6` plain, `62.5 / 143.2` drafted → `--q8-dense` **`41.5 / 100.8`** plain, **`77.8 / 166.2`** drafted
-    → `--q5k-dense --calib` **`48.5 / 109.3`** plain, **`88.4 / 171.1`** (`151.1` clean) drafted.
-- **Tests:** `test_dense_quant` (host + ASan/UBSan + TSan), `test_quant_pack_gpu` (6-digit ggml parity, 0-ULP `Q5_KR == repack(Q5_K)` & `mv` parity, weighted MSE improvement), `test_dq_all_families_gpu` (all 7 local families: live calibration, 0-ULP split-read, identity invariants, 100% calib hit rate, 0 leaked GPU/pinned bytes via `OSMOS_ALLOC_COUNT_WRAP`), `test_install.py` (`113/113`), `test_api.py` (`260/260`).
+  - Calibrated `--q5k-dense --calib` lowers held-out KLD across every quantizable pack:
+    `osmos1.7b-BF16` `0.011315 → 0.009594` (`−15.2%`, `−1.86 GiB`, `2.01 s`),
+    `osmos1.7b-q8` `0.016475 → 0.013506` (`−18.0%`, `−0.32 GiB`, `0.40 s`),
+    `minicpm5` `0.051973 → 0.027848` (`−46.4%`, `−0.38 GiB`, `1.23 s`),
+    `inkling-2-mini` `0.006814 → 0.005238` (`−23.1%`, `−1.31 GiB`, `3.17 s`; `--q8` `0.001940`),
+    `osmos35b` `0.012759 → 0.009229` (`−27.7%`, `−0.64 GiB`, `1.71 s`),
+    `qwen4-gsq` `0.019886 → 0.017741` (`−10.8%`, `−0.13 GiB`, `1.87 s`),
+    `qwen4-q4` `0.028611 → 0.026389` (`−7.8%`, `−0.64 GiB`, `2.29 s`),
+    `qwen4-fp8` `0.033622 → 0.026631` (`−20.8%`, `−2.31 GiB`, `2.18 s`; `--q8` `0.010972`),
+    `nemochonk-nano` `0.010908 → 0.008679` (`−20.4%`, `−3.53 GiB`, `3.53 s`; `--q8` `0.002041`),
+    `nemochonk-q1` `0.009815 → 0.008929` (`−9.0%`, `−3.53 GiB` → `24.72 GiB`, `3.05 s`; `--q8` `0.001669`),
+    `osmos-evo-1214-s` `0.019776 → 0.017565` (`−11.2%`, `−0.63 GiB` dense, `42.84 s`); `mg` (`Q4_K`) is a `0.000000` KLD no-op.
+  - Multi-stream decode (`decode_bench.py`, `2048/128`, `ctx=32768`, `S=1/2/4/8`, `31/31` runs `0` errors & `0` hash diffs, `plain == drafted`):
+    `nemochonk-nano` base `24.7/42.5/73.6/105.8` plain, `39.1/64.6/87.5/121.9` drafted → `--q8` `32.6/55.2/88.5/118.9` plain, `45.1/76.8/102.9/135.7` drafted → `--q5k+cal` **`39.6/64.6/100.1/121.8`** plain, **`48.3/79.4/105.2/126.3`** drafted;
+    `nemochonk-q1` base `25.7/45.6/81.9/122.5` plain, `42.1/70.1/101.1/129.0` drafted → `--q8` `34.4/59.8/101.5/139.9` plain, **`57.9/87.7/117.6/149.0`** drafted → `--q5k+cal` **`42.5/71.7/116.2/132.7`** plain (beats 2.0 GB static Q5_K `39.7/67.6/110.3/130.9`), `56.6/90.3/113.5/139.9` drafted;
+    `qwen4-fp8` *(clean)* base `30.9/52.1/65.9/109.7` plain, `48.0/80.9/97.8/152.9` drafted → `--q8` `41.8/68.1/85.0/130.5` plain, `61.2/97.3/116.8/173.8` drafted → `--q5k+cal` **`47.9/76.6/94.6/141.2`** plain, **`81.5/120.7/130.2/185.0`** drafted;
+    `minicpm5` base `68.2/101.1/145.8/196.0` plain, `96.3/133.3/199.5/268.8` drafted → `--q5k+cal` **`78.0/111.5/156.9/206.0`** plain, **`112.3/166.3/233.2/296.0`** drafted;
+    `inkling-2-mini` base `29.8/48.6/70.0/94.3` plain → `--q5k+cal` **`39.5/60.2/81.3/103.9`** plain;
+    `osmos1.7b-q8` base `107.4/207.5/377.4/611.7` plain → `--q5k+cal` **`145.0/261.5/413.2/526.4`** plain;
+    `osmos-evo-1214-s` / `ud-iq1_m-1214` / `ud-q2_k_xl-1214` plain S=1/8 `14.4/61.9 → 18.6/63.9`, `16.5/58.5 → 17.7/60.9`, `11.8/30.2 → 12.5/32.6`.
+  - Agent sessions (`session_bench.py --fast --plain`, 8 steps greedy, 100% `8/8` parsed & `8/8` `drafted == plain` bit-exact across 4 dialects):
+    `nemochonk-q1 --q5k+cal` **`71.9 tok/s`** (`18.3 s`, `43.5` plain, `8/8` in-place),
+    `nemochonk-nano --q5k+cal` **`66.2 tok/s`** (`18.7 s`, `40.8` plain, `8/8` in-place; `--q8` `63.4 tok/s`, `21.2 s`),
+    `minicpm5 --q5k+cal` **`82.1 tok/s`** (`14.6 s`, `74.1` plain, `8/8` in-place),
+    `qwen4-fp8 --q5k+cal` **`117.6 tok/s`** (`49.0` plain; `--q8` `112.4 tok/s`),
+    `inkling-2-mini --q5k+cal` **`78.0 tok/s`** (`37.5` plain; `--q8` `76.6 tok/s`).
+- **Tests:** `test_dense_quant` & full host suite (0 warnings, ASan/UBSan 0 leaks/UB, TSan 0 races), `test_quant_pack_gpu` (6-digit ggml parity, 0-ULP `Q5_KR == repack(Q5_K)` & `mv` parity, weighted MSE improvement), `test_dq_all_families_gpu` (all 7 local families: live calibration, 0-ULP split-read, identity invariants, 100% calib hit rate, 0 leaked GPU/pinned bytes via `OSMOS_ALLOC_COUNT_WRAP`), `test_engine_ledger_gpu osmos1.7b` (`0` leaked bytes), `test_install.py` (`114/114`), `test_api.py` (`263/263`).

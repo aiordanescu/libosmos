@@ -129,6 +129,8 @@ Msg *chat_read(const Json *src, const Json *branch, size_t *n_out, char *err)
         if (c && c->type == JSON_OBJECT) /* encoding.py writes its Python repr ({'a': 1}): refused, not guessed */
           return chat_fail(err, role, "content an object (a string, text parts or a number)"), read_fail(ms, n);
         const Json *idj = json_get(bs, "tool_call_id");
+        if (!idj || idj->type != JSON_STRING || !idj->len)
+          idj = json_get(bs, "call_id");
         const char *id = idj && idj->type == JSON_STRING ? idj->s : "";
         const size_t idlen = idj && idj->type == JSON_STRING ? idj->len : 0;
         ok = add_block(m, BLK_TOOL, c, id, idlen);

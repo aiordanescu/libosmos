@@ -212,6 +212,45 @@ int main(void)
     assert(arg_o && !strcmp(json_str(arg_o, "k"), "a<b & c>d \"e\" 'f' &raw"));
     json_free(arg_o), json_free(msg), free(b.p);
     assert(!renders("[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":\"bad\"}]", cerr) && cerr[0]);
+
+    /* 7. 0.36.0: bare <function> prose accepted, XML whitespace + space-trimmed fn name, mchat_loose keeps calls */
+    const char *prose = "Use <function> or <function foo> in prose." MCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(mchat_parse(prose, strlen(prose), CHAT_PLAIN, NULL, &b, cerr));
+    msg = json_parse(b.p, b.n, err);
+    assert(msg && !strcmp(json_str(msg, "content"), "Use <function> or <function foo> in prose.") &&
+           json_get(msg, "tool_calls")->n == 0);
+    json_free(msg), free(b.p);
+
+    const char *ts = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\","
+                     "\"properties\":{\"days\":{\"type\":\"integer\"}}}}}]";
+    Json *tools = json_parse(ts, strlen(ts), err);
+    assert(tools);
+    const char *ws_xml =
+        "<function name=\" get_weather \">\n  <param name=\"days\">3</param>\n</function> \n "
+        "<function name=\"ping\">\n</function>  " MCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(mchat_parse(ws_xml, strlen(ws_xml), CHAT_PLAIN, tools, &b, cerr));
+    msg = json_parse(b.p, b.n, err);
+    const Json *tcs = msg ? json_get(msg, "tool_calls") : NULL;
+    assert(tcs && tcs->n == 2 && !strcmp(json_str(json_get(tcs->item[0], "function"), "name"), "get_weather") &&
+           !strcmp(json_str(json_get(tcs->item[1], "function"), "name"), "ping"));
+    arg_o = json_parse(json_str(json_get(tcs->item[0], "function"), "arguments"),
+                       strlen(json_str(json_get(tcs->item[0], "function"), "arguments")), err);
+    assert(arg_o && json_get(arg_o, "days")->type == JSON_INT);
+    json_free(arg_o), json_free(msg), free(b.p);
+
+    const char *trunc =
+        "plan</think>\nHi  \n<function name=\"get_weather\"><param name=\"days\">4</param></function>\n"
+        "<function name=\"ping\"><param name=\"k\">cut";
+    b = (JsonBuf){0};
+    mchat_loose(trunc, trunc, strlen(trunc), CHAT_THINKING, tools, &b);
+    assert(!b.oom);
+    msg = json_parse(b.p, b.n, err);
+    assert(msg && !strcmp(json_str(msg, "reasoning_content"), "plan") && !strcmp(json_str(msg, "content"), "Hi"));
+    tcs = json_get(msg, "tool_calls");
+    assert(tcs && tcs->n == 1 && !strcmp(json_str(json_get(tcs->item[0], "function"), "name"), "get_weather"));
+    json_free(msg), free(b.p), json_free(tools);
   }
   printf("[test_chat_mc5] ok\n");
   return 0;

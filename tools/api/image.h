@@ -46,7 +46,10 @@ typedef struct ApiImages
   size_t n;
 } ApiImages;
 
-/* reads and validates all image parts in user and tool messages; sets *oom true on allocation failure (HTTP 500 vs 400) */
+/* reads and validates all image parts in user and tool messages; order (if non-NULL, length messages->n) specifies
+   rendered message order so image indices match reordered tool-result placeholders. Sets *oom true on OOM (500 vs 400) */
+bool api_images_read_ordered(const ApiVision *cfg, const Json *messages, const size_t *order, ApiImages *out, bool *oom,
+                             char err[OSMOS_ERR]);
 bool api_images_read_ex(const ApiVision *cfg, const Json *messages, ApiImages *out, bool *oom, char err[OSMOS_ERR]);
 bool api_images_read(const ApiVision *cfg, const Json *messages, ApiImages *out, char err[OSMOS_ERR]);
 void api_images_free(ApiImages *im);

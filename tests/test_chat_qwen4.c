@@ -122,6 +122,24 @@ int main(void)
         assert(strstr(e2, "argument name"));
       free(b.p), json_free(m);
     }
+
+    /* 0.36.0: q4chat_message_order matches tool reordering (incl. call_id) and audio/video: null on text parts ok */
+    const char *reord =
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"audio\":null,\"audio_url\":null,\"video\":null}]},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+        "{\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":{}}},"
+        "{\"id\":\"c2\",\"function\":{\"name\":\"g\",\"arguments\":{}}}]},"
+        "{\"role\":\"tool\",\"call_id\":\"c2\",\"content\":\"second\"},"
+        "{\"role\":\"tool\",\"call_id\":\"c1\",\"content\":\"first\"}]";
+    Json *rm = json_parse(reord, strlen(reord), jerr);
+    assert(rm);
+    size_t ord[4] = {0};
+    assert(q4chat_message_order(rm, ord, e2) && ord[0] == 0 && ord[1] == 1 && ord[2] == 3 && ord[3] == 2);
+    JsonBuf rb = {0};
+    assert(q4chat_render(rm, NULL, CHAT_PLAIN, NULL, true, &rb, e2));
+    const char *p1 = strstr(rb.p, "first"), *p2 = strstr(rb.p, "second");
+    assert(p1 && p2 && p1 < p2);
+    free(rb.p), json_free(rm);
   }
   printf("  forged names, empty messages, NULL out, NUL role & string-arg validation ok\n");
   printf("[test_chat_qwen4] ok\n");

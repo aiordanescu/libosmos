@@ -341,7 +341,7 @@ int main(int argc, char** argv) {
   o.max_tokens = chunk_len > head_tokens ? chunk_len : head_tokens;
   if (o.max_tokens < 64u) o.max_tokens = 64u;
   if (facts.streams) {
-    o.budget = budget_gib > 0.0 ? (uint64_t) (budget_gib * (double) (1ull << 30)) : FIT_BUDGET_NOW;
+    o.budget = budget_gib >= 0.0 ? (uint64_t) (budget_gib * (double) (1ull << 30)) : FIT_BUDGET_NOW;
     o.picks = picks_path;
   }
   o.no_int8 = no_int8;

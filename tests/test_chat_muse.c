@@ -459,6 +459,71 @@ int main(void)
     assert(!musechat_parse(bleed_p, strlen(bleed_p), NULL, &pb, err) && err[0]);
     free(pb.p);
   }
+  /* 0.36.0: ATEM to=tool recipient, </atem:invoke> inside parameter value, musechat_loose_with completed call
+     preservation, and call_id alias resolution */
+  {
+    char err[OSMOS_ERR] = "";
+    Json *tools = must_json(
+        "[{\"type\":\"function\",\"function\":{\"name\":\"search\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"q\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}}}}}]");
+
+    /* 1. to=tool recipient (documented in Muse system prompt) + literal </atem:invoke> inside parameter */
+    const char *to_tool =
+        " to=tool<|message|><atem:function_calls>\n"
+        "<atem:invoke name=\"search\">\n"
+        "<atem:parameter name=\"q\">keep </atem:invoke> literal</atem:parameter>\n"
+        "<atem:parameter name=\"n\">7</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eot|>";
+    JsonBuf out = {0};
+    assert(musechat_parse(to_tool, strlen(to_tool), tools, &out, err));
+    Json *j = must_json(out.p);
+    const Json *tcs = json_get(j, "tool_calls");
+    assert(tcs && tcs->n == 1);
+    const Json *fn = json_get(tcs->item[0], "function");
+    assert(!strcmp(json_str(fn, "name"), "search"));
+    Json *args = must_json(json_str(fn, "arguments"));
+    assert(!strcmp(json_str(args, "q"), "keep </atem:invoke> literal"));
+    assert(json_get(args, "n")->type == JSON_INT && !strcmp(json_get(args, "n")->s, "7"));
+    json_free(args), json_free(j), free(out.p);
+
+    /* 2. musechat_loose_with preserves completed call #1 (schema-typed) when parallel call #2 is truncated */
+    const char *trunc_tc =
+        " to=self<|message|>plan<|eom|>"
+        "<|start|>assistant to=commentary<|message|>working<|eom|>"
+        "<|start|>assistant to=search<|message|><atem:function_calls>\n"
+        "<atem:invoke name=\"search\">\n"
+        "<atem:parameter name=\"q\">ok</atem:parameter>\n"
+        "<atem:parameter name=\"n\">3</atem:parameter>\n"
+        "</atem:invoke>\n</atem:function_calls><|eom|>"
+        "<|start|>assistant to=search<|message|><atem:function_calls>\n"
+        "<atem:invoke name=\"search\"><atem:parameter name=\"q\">cut_off";
+    out = (JsonBuf){0};
+    musechat_loose_with(trunc_tc, trunc_tc, strlen(trunc_tc), tools, &out);
+    assert(!out.oom);
+    j = must_json(out.p);
+    assert(!strcmp(json_str(j, "reasoning_content"), "plan"));
+    assert(!strcmp(json_str(j, "content"), "working"));
+    tcs = json_get(j, "tool_calls");
+    assert(tcs && tcs->n == 1);
+    fn = json_get(tcs->item[0], "function");
+    assert(!strcmp(json_str(fn, "name"), "search"));
+    args = must_json(json_str(fn, "arguments"));
+    assert(!strcmp(json_str(args, "q"), "ok") && json_get(args, "n")->type == JSON_INT &&
+           !strcmp(json_get(args, "n")->s, "3"));
+    json_free(args), json_free(j), free(out.p);
+
+    /* 3. tool message using call_id alias resolves function name */
+    Json *cid_msgs = must_json(
+        "[{\"role\":\"user\",\"content\":\"q\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"search\",\"arguments\":{}}}]},"
+        "{\"role\":\"tool\",\"call_id\":\"c1\",\"content\":\"found\"}]");
+    out = (JsonBuf){0};
+    assert(musechat_render(cid_msgs, tools, NULL, NULL, &out, err));
+    assert(strstr(out.p, "<|start|>tool search<|message|><tool_output name=\"search\">\nfound\n</tool_output><|eot|>") !=
+           NULL);
+    free(out.p), json_free(cid_msgs), json_free(tools);
+  }
   printf("[test_chat_muse] ok\n");
   return 0;
 }

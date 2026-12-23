@@ -43,6 +43,8 @@ bool m5chat_parse(const char *text, size_t len, JsonBuf *out, char err[OSMOS_ERR
 bool m5chat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf *out, char err[OSMOS_ERR]);
 void m5chat_loose(const char *text, const char *shape, size_t len, JsonBuf *out);
 long m5chat_header(const char *p, size_t n, M5chatBlock *kind);
+/* compute message render order (size messages->n) matching m5chat_render_with's tool-result reordering */
+bool m5chat_message_order(const Json *messages, size_t *order, char err[OSMOS_ERR]);
 
 extern const char *const m5chat_refused[]; /* special tokens a completion body cannot hold (NULL-terminated) */
 

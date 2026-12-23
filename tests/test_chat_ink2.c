@@ -148,6 +148,43 @@ int main(void)
     assert(u1 && !ichat_render(u1, NULL, &nan_e, &nb, cerr) && cerr[0]);
     free(nb.p), json_free(u1);
     printf("  0.31.3: injection guards, ichat_header/loose, distinct shaped parse, branch sort ok\n");
+
+    /* 0.36.0: post-call text/thinking refused (stream parity), ichat_loose keeps completed parallel calls, call_id alias */
+    const char *post_text =
+        ICHAT_MODEL "fn" ICHAT_CALL "{\"name\":\"fn\",\"args\":{}}" ICHAT_END ICHAT_MODEL ICHAT_TEXT "after" ICHAT_END
+            ICHAT_EOS;
+    const char *post_think =
+        ICHAT_MODEL "fn" ICHAT_CALL "{\"name\":\"fn\",\"args\":{}}" ICHAT_END ICHAT_MODEL ICHAT_THINKING "t" ICHAT_END
+            ICHAT_EOS;
+    JsonBuf b = {0};
+    assert(!ichat_parse(post_text, strlen(post_text), &b, cerr) && strstr(cerr, "past a tool call"));
+    free(b.p);
+    b = (JsonBuf){0};
+    assert(!ichat_parse(post_think, strlen(post_think), &b, cerr) && strstr(cerr, "past a tool call"));
+    free(b.p);
+
+    const char *trunc_tc =
+        ICHAT_MODEL ICHAT_THINKING "plan" ICHAT_END ICHAT_MODEL ICHAT_TEXT "go" ICHAT_END ICHAT_MODEL
+        "get_weather" ICHAT_CALL "{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}" ICHAT_END ICHAT_MODEL
+        "run" ICHAT_CALL "{\"name\":\"run\",\"args\":{\"cmd\":\"cut";
+    b = (JsonBuf){0};
+    ichat_loose(trunc_tc, trunc_tc, strlen(trunc_tc), &b);
+    assert(!b.oom);
+    Json *lj = json_parse(b.p, b.n, err);
+    assert(lj && !strcmp(json_str(lj, "reasoning_content"), "plan") && !strcmp(json_str(lj, "content"), "go"));
+    const Json *ltcs = json_get(lj, "tool_calls");
+    assert(ltcs && ltcs->n == 1 && !strcmp(json_str(json_get(ltcs->item[0], "function"), "name"), "get_weather"));
+    json_free(lj), free(b.p);
+
+    const char *cid_s =
+        "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"\","
+        "\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"get_weather\",\"arguments\":{}}}]},"
+        "{\"role\":\"tool\",\"call_id\":\"c1\",\"content\":\"sunny\"}]";
+    Json *cm = json_parse(cid_s, strlen(cid_s), err);
+    b = (JsonBuf){0};
+    assert(cm && ichat_render(cm, NULL, NULL, &b, cerr) &&
+           strstr(b.p, "<|message_tool|>get_weather<|content_text|>sunny<|end_message|>") != NULL);
+    free(b.p), json_free(cm);
   }
   printf("[test_chat_ink2] ok\n");
   return 0;

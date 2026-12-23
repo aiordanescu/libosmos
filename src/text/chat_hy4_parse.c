@@ -15,7 +15,7 @@
 
 /* one call from rest: its JSON into calls */
 static bool call(Span *rest, const Json *tools, const HchatTokens *t, const char *const *refused, JsonBuf *calls,
-                 const char *shape, const char *text, char *err)
+                 const char *shape, const char *text, bool *oom_out, char *err)
 {
   Span fn;
   if (!cspan_take(rest, t->call))
@@ -26,7 +26,11 @@ static bool call(Span *rest, const Json *tools, const HchatTokens *t, const char
     return osmos_fail(err, "a tool call not closed");
   fn = (Span){rest->p, (size_t)((k && k < c ? k : c) - rest->p)};
   *rest = cspan_past(*rest, fn.n);
-  const Span rfn = cspan_on(fn, shape, text);
+  Span rfn = cspan_on(fn, shape, text);
+  while (rfn.n && *rfn.p == ' ')
+    rfn.p++, rfn.n--;
+  while (rfn.n && rfn.p[rfn.n - 1] == ' ')
+    rfn.n--;
   if (!rfn.n || memchr(rfn.p, '<', rfn.n) || memchr(rfn.p, '\0', rfn.n) || !cspan_clean(fn, refused))
     return osmos_fail(err, "a tool call's name empty, or holding '<', NUL or a special token");
   JsonBuf args = {0};
@@ -43,8 +47,12 @@ static bool call(Span *rest, const Json *tools, const HchatTokens *t, const char
     ok = ok && !memchr(rkey.p, '<', rkey.n) && !memchr(rkey.p, '\0', rkey.n);
     const int dup = ok ? chat_params_add(&seen, rkey.p, rkey.n) : 0;
     if (!ok || dup <= 0)
+    {
+      if (dup < 0 && oom_out)
+        *oom_out = true;
       return chat_params_free(&seen), free(args.p),
              osmos_fail(err, "%s", dup < 0 ? "out of memory" : "a tool call's argument malformed or repeated");
+    }
     json_puts(&args, seen.n > 1 ? ", " : ""), json_dump_string(&args, rkey.p, rkey.n), json_puts(&args, ": ");
     chat_arg_value(&args, rraw.p, rraw.n, chat_arg_schema(tools, rfn.p, rfn.n, rkey.p, rkey.n));
   }
@@ -53,8 +61,10 @@ static bool call(Span *rest, const Json *tools, const HchatTokens *t, const char
   if (!cspan_take(rest, t->call_end))
     return free(args.p), osmos_fail(err, "a tool call not closed after its arguments");
   chat_emit_call(calls, rfn.p, rfn.n, args.p, args.n);
-  const bool oom = args.oom;
+  const bool oom = args.oom || calls->oom;
   free(args.p);
+  if (oom && oom_out)
+    *oom_out = true;
   return !oom || osmos_fail(err, "out of memory");
 }
 
@@ -92,7 +102,7 @@ bool hchat_parse_shaped(const char *text, const char *shape, size_t len, bool th
     for (size_t k = 0; !cspan_take(&rest, t->calls_end); k++)
     {
       json_puts(&calls, k ? ", " : "");
-      if (!call(&rest, tools, t, refused, &calls, shape, text, err))
+      if (!call(&rest, tools, t, refused, &calls, shape, text, NULL, err))
         return free(calls.p), false;
     }
     if (rest.n)
@@ -104,4 +114,62 @@ bool hchat_parse_shaped(const char *text, const char *shape, size_t len, bool th
   const bool oom = calls.oom || out->oom;
   free(calls.p);
   return !oom || osmos_fail(err, "out of memory");
+}
+
+void hchat_loose(const char *text, const char *shape, size_t len, bool thinking, const Json *tools,
+                 const HchatTokens *t, JsonBuf *out)
+{
+  if (!out)
+    return;
+  if (!text || !shape || !t)
+  {
+    out->oom = true;
+    return;
+  }
+  const size_t en = strlen(t->end);
+  if (len >= en && !memcmp(shape + len - en, t->end, en))
+    len -= en;
+  const char *refused[HCHAT_REFUSED + 1];
+  hchat_refused(t, refused);
+  if (tools && tools->type != JSON_ARRAY)
+    tools = NULL;
+  Span body = {shape, len}, reasoning = {"", 0};
+  if (thinking && !cspan_upto(&body, t->think_end, &reasoning))
+  {
+    reasoning = body;
+    body = (Span){shape + len, 0};
+  }
+  const char *at = body.n ? memmem(body.p, body.n, t->calls, strlen(t->calls)) : NULL;
+  Span content = {body.p, at ? (size_t)(at - body.p) : body.n};
+  Span rest = cspan_past(body, content.n);
+  JsonBuf calls = {0};
+  json_puts(&calls, "[");
+  bool oom = false;
+  if (cspan_take(&rest, t->calls))
+  {
+    for (size_t k = 0; rest.n && !cspan_take(&rest, t->calls_end);)
+    {
+      JsonBuf one = {0};
+      char ignored[OSMOS_ERR] = "";
+      if (!call(&rest, tools, t, refused, &one, shape, text, &oom, ignored))
+      {
+        free(one.p);
+        break;
+      }
+      json_puts(&calls, k++ ? ", " : "");
+      json_put(&calls, one.p ? one.p : "", one.n);
+      oom |= one.oom;
+      free(one.p);
+      if (oom)
+        break;
+    }
+  }
+  json_puts(&calls, "]");
+  content = cspan_on(content, shape, text);
+  reasoning = reasoning.n ? cspan_on(reasoning, shape, text) : (Span){"", 0};
+  if (calls.oom || oom)
+    out->oom = true;
+  else
+    chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, calls.p, calls.n);
+  free(calls.p);
 }

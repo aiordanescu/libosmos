@@ -177,12 +177,12 @@ Json *reply_message(const Answer *s, const Request *rq, const char *boot_tag, lo
   if (s->d->loose)
   {
     JsonBuf l = {0};
-    s->d->loose(tp, sp, s->text.n, &l);
+    s->d->loose(s->d, rq, tp, sp, s->text.n, &l);
     Json *m = parse_or_err(&l, budget, err);
     free(l.p);
     return assign_call_ids(m, tag, rid, err);
   }
-  size_t n = api_strip_eos(sp, s->text.n, s->d->eos);
+  size_t n = api_strip_eos2(sp, s->text.n, s->d->eos, s->d->eos2);
   const char *think_end = s->d->think_end;
   const char *end = mode == CHAT_THINKING ? memmem(sp, n, think_end, strlen(think_end)) : NULL;
   size_t rn = mode != CHAT_THINKING ? 0 : end ? (size_t)(end - sp) : n;

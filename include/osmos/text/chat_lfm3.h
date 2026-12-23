@@ -18,6 +18,7 @@ bool lchat_render_with(const Json *messages, const Json *branch, const Json *too
 bool lchat_parse(const char *text, size_t len, ChatMode mode, const Json *tools, JsonBuf *out, char err[OSMOS_ERR]);
 bool lchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
                         JsonBuf *out, char err[OSMOS_ERR]);
+void lchat_loose(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools, JsonBuf *out);
 extern const char *const lchat_refused[]; /* special tokens' text a completion can't hold (NULL-terminated) */
 
 #endif

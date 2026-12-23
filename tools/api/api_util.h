@@ -89,6 +89,13 @@ static inline size_t api_strip_eos(const char *shape, size_t n, const char *eos)
   return n >= elen && !memcmp(shape + n - elen, eos, elen) ? n - elen : n;
 }
 
+/* strip primary eos or alternate eos2 (when non-NULL) from shape[0..n) */
+static inline size_t api_strip_eos2(const char *shape, size_t n, const char *eos, const char *eos2)
+{
+  const size_t n1 = api_strip_eos(shape, n, eos);
+  return n1 != n ? n1 : api_strip_eos(shape, n, eos2);
+}
+
 /* parse unsigned integer with optional k/K (1024) or m/M (1048576) suffix in [lo, hi];
    allow_bare=false requires an explicit k/m suffix (for osmos.json string fields) */
 static inline bool api_parse_scaled_u64(const char *s, size_t len, bool allow_bare, unsigned long long lo,

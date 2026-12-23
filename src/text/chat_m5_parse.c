@@ -78,7 +78,7 @@ static size_t scan_json_object(const char *s, size_t n)
 }
 
 static bool parse_one_call(Span *sp, const char *shape, const char *text, JsonBuf *calls, size_t *n_calls,
-                           char err[OSMOS_ERR])
+                           bool *oom_out, char err[OSMOS_ERR])
 {
   Span s = *sp;
   if (!cspan_take(&s, M5CHAT_CALLS))
@@ -113,19 +113,31 @@ static bool parse_one_call(Span *sp, const char *shape, const char *text, JsonBu
   Json *v = json_parse_within(arg_src.p, obj_n, CHAT_ARGS_BUDGET, NULL, jerr);
   if (!v || v->type != JSON_OBJECT)
   {
+    if (!v && oom_out && strstr(jerr, "out of memory"))
+      *oom_out = true;
     json_free(v);
-    return osmos_fail(err, "tool call arguments JSON does not parse as an object");
+    return osmos_fail(err, "%s",
+                      !v && strstr(jerr, "out of memory") ? "out of memory"
+                                                          : "tool call arguments JSON does not parse as an object");
   }
   JsonBuf dumped = {0};
   json_dump(&dumped, v);
   json_free(v);
   if (dumped.oom)
+  {
+    if (oom_out)
+      *oom_out = true;
     return free(dumped.p), osmos_fail(err, "out of memory");
+  }
   json_puts(calls, (*n_calls)++ ? ", " : "");
   chat_emit_call(calls, name_tx.p, name_tx.n, dumped.p, dumped.n);
   free(dumped.p);
   if (calls->oom)
+  {
+    if (oom_out)
+      *oom_out = true;
     return osmos_fail(err, "out of memory");
+  }
   *sp = cspan_lstrip(cspan_past(s, obj_n));
   return true;
 }
@@ -134,7 +146,7 @@ static bool parse_calls(Span s, const char *shape, const char *text, JsonBuf *ca
 {
   size_t n_calls = 0;
   while (s.n)
-    if (!parse_one_call(&s, shape, text, calls, &n_calls, err))
+    if (!parse_one_call(&s, shape, text, calls, &n_calls, NULL, err))
       return false;
   return true;
 }
@@ -220,16 +232,17 @@ void m5chat_loose(const char *text, const char *shape, size_t len, JsonBuf *out)
   content = cspan_on(c_sh, shape, text);
   JsonBuf calls = {0};
   json_puts(&calls, "[");
+  bool oom = false;
   if (at_call)
   {
     Span tail = cspan_past(s, (size_t)(at_call - s.p));
     size_t n_calls = 0;
     char ignored[OSMOS_ERR] = "";
-    while (tail.n && parse_one_call(&tail, shape, text, &calls, &n_calls, ignored))
+    while (tail.n && parse_one_call(&tail, shape, text, &calls, &n_calls, &oom, ignored))
       ;
   }
   json_puts(&calls, "]");
-  if (calls.oom)
+  if (calls.oom || oom)
     out->oom = true;
   else
     chat_emit_assistant(out, content.p, content.n, reason.p, reason.n, calls.p, calls.n);

@@ -19,40 +19,78 @@ Promotes `--q8-dense` and `--q5k-dense` from static, per-pack downloaded overlay
 
 ### On-Device Activation Calibration (`include/osmos/gpu/calib_tap.h`, `src/mem/hip_calib.c`, `kernels/{mm,mv}.hip`, `tools/bench/calibrate_dense.hip`, `tools/convert/calibrate_dense.py`)
 
-- **Zero-overhead live activation tap (`g_osmos_calib_tap`):** When inactive (`NULL`), `kernels/mm.hip` and `kernels/mv.hip` incur only a single predicted-not-taken branch; when active via `osmos_calib_begin` → `osmos_read`/`osmos_batch` → `osmos_calib_save` → `osmos_calib_end`, accumulates per-input-channel `sum(x^2)` across every 2-D resident dense weight on GPU (`quant_calib_accum_f32` / `quant_calib_accum_x16`), automatically bypassing CUDA Graphs during capture on `mg` and accounting for the accumulator buffer on `OsmosLedger` (0 leaked bytes).
+- **Zero-overhead live activation tap (`g_osmos_calib_tap`):** When inactive (`NULL`), `kernels/mm.hip` and `kernels/mv.hip` incur only a single predicted-not-taken branch; when active via `osmos_calib_begin` → `osmos_read`/`osmos_batch` → `osmos_calib_save` → `osmos_calib_end`, accumulates per-input-channel `sum(x^2)` across every 2-D resident dense weight on GPU (`quant_calib_accum_f32` / `quant_calib_accum_x16`, clamping accumulation to `FLT_MAX` against `+inf` overflow), automatically bypassing CUDA Graphs during capture on `mg` and accounting for the accumulator buffer on `OsmosLedger` (0 leaked bytes). `calib_tap_observe_x16()` in `kernels/mm.hip` runs strictly after the `{kQ8_0, kBF16, kBF16R}` guard in `mm_run_silu` / `mm_run_gated_mean` so Q4x fallback paths never double-count calibration activations.
 - **Standalone calibrator & CLI wrapper (`make calibrate-dense` / `make cuda-calibrate`):**
-  - `bin/bench/calibrate_dense` tokenizes any text corpus natively using the model's GGUF tokenizer, automatically prepends `tokenizer.ggml.bos_token_id` to calibration chunks, head-pass tokens, and held-out verification sequences (preventing position-0 activation spikes on BOS-trained families such as `lfm3`, `ds4`, and `m5`), calibrates `lm_head` via an extra unprompted batch pass, validates the output GGUF with `osmos_calib_open`, and supports built-in held-out KLD verification (`--verify-text`, `--compare-overlay`).
+  - `bin/bench/calibrate_dense` tokenizes any text corpus natively using the model's GGUF tokenizer, automatically prepends `tokenizer.ggml.bos_token_id` to calibration chunks, head-pass tokens, and held-out verification sequences (preventing position-0 activation spikes on BOS-trained families such as `lfm3`, `ds4`, and `m5`), calibrates `lm_head` via an extra unprompted batch pass, validates the output GGUF with `osmos_calib_open` (single-file `gguf_header()` matching `osmos_calib_check_file()`), preserves explicit `--budget 0`, bounds `--verify-step` to `[1, 64]`, and supports built-in held-out KLD verification (`--verify-text`, `--compare-overlay`).
   - `tools/convert/calibrate_dense.py` provides a zero-dependency wrapper with a built-in multi-domain calibration corpus and held-out verification split.
-- **Engine-wide installer flags (`tools/install/{layout.py,osmos_install.py,test_install.py}`):**
-  - `--q8-dense` and `--q5k-dense` now work on **every pack** in the catalog (emitting `"dense_quant": "q8" | "q5k"` when a pack has no static overlay or when combined with `--abliterated`/`--calib`, while preserving backwards-compatible static overlays when present alone).
+- **Multi-GPU & `--int4` composition hardening (`src/ds4/hip_ds4_mgpu.c`, `src/run/hip_engine_ds4.c`, `tools/install/osmos_install.py`):**
+  - Separated `w4_elig` from `dq_elig` on DeepSeek-V4.1 multi-GPU and resident sizing so `--int4` + DQ sizes `L->out_b` and early `L->sh_*` buffers accurately.
+  - `--q8-dense` and `--q5k-dense` now work on **every pack** in the catalog (emitting `"dense_quant": "q8" | "q5k"` when a pack has no static overlay or when combined with `--abliterated`/`--calib`, preserving backwards-compatible static overlays when present alone, and refusing incompatible `--npu --q5k-dense` upfront on `osmos1.7b-q8`).
   - Added `--calib <imatrix.gguf>` (fail-closed if missing or without `--q8-dense`/`--q5k-dense`, writing absolute `"calib"` into `osmos.json`).
+
+### Cross-Dialect Chat Parser, Multimodal Ordering & Tool-Call API Hardening (`src/text/`, `tools/api/`)
+
+- **Muse `<|end_of_text|>` (`eos2`) streaming & flush parity (`tools/api/{dialect.h,dialect.c,api_util.h,answer.h,answer.c,chat.c,reply.c}`):** Added `Dialect.eos2` (`MUSECHAT_EOS`), `api_strip_eos2()`, and `AnswerMarks.refused_from` so trailing `<` prefixes before `<|end_of_text|>` stream identically to whole replies, `answer_flush` strips `eos2`, and `reply_reasoning_tokens` excludes `eos2`.
+- **Truncated parallel tool-call preservation across all 8 dialects (`include/osmos/text/chat*.h`, `src/text/chat*_parse.c`, `tools/api/{dialect.h,dialect.c,reply.c,answer.c}`):** Implemented `chat_loose`, `qchat_loose_with_refused`/`qchat_loose`, `lchat_loose`, `mchat_loose`, `hchat_loose`, `musechat_loose_with`, and upgraded `ichat_loose` alongside `m5chat_loose`, propagating OOM cleanly and trimming trailing whitespace before `calls_open` on `trims` dialects in `answer_flush` so completed calls before `max_tokens` truncation retain `call_*` IDs and `finish_reason: "length"` with 100% `stream == whole` parity.
+- **Orphaned tool-call repair without mutating request JSON (`tools/api/loop_fmt.c`):** `make_orphan_msg` now preserves the call's function `"name"` (needed by Inkling 2), and `loop_fill_view_create` clones any assistant message containing an ID-less orphaned call with a unique non-colliding `"osmos_orphan_<N>"` ID on both the call and synthetic tool result (turning HTTP 400 into HTTP 200 on Mistral 5 and Muse).
+- **Out-of-order multimodal `tool` image binding (`src/text/{chat_m5_read.c,chat_qwen4.c}`, `tools/api/{dialect.h,dialect.c,image.h,image.c,chat.c}`):** Exported `m5chat_message_order()` and `q4chat_message_order()` behind `Dialect.msg_order` + `api_images_read_ordered()`, ensuring `im.v[]` image hashes always bind in the exact reordered placeholder order emitted by Mistral 5 and Qwen 4.
+- **Per-dialect parser & input-safety fixes:**
+  - **Inkling 2 (`src/text/chat_ink2_parse.c`):** Added `bool called` guard rejecting post-tool-call blocks (matching Muse and streaming `PHASE_DONE`).
+  - **Muse ATEM (`src/text/chat_muse_parse.c`):** Allowed `to=tool` recipients (validated via `chat_name_clean`) and parsed `<atem:parameter>...</atem:parameter>` sequentially so `</atem:invoke>` inside a parameter value never truncates the call.
+  - **DeepSeek DSML (`src/text/{chat_impl.h,chat_tools.c,chat_parse.c}`):** Shared `chat_dsml_attr_ok()` and enforced it on turn-1 parsed parameter names.
+  - **MiniCPM5 XML (`include/osmos/text/chat_mc5.h`, `src/text/chat_mc5_parse.c`, `tools/api/dialect.c`):** Exported `MCHAT_CALL_OPEN` (`"<function name=\""`) so prose `<function>` no longer triggers HTTP 500, and tolerated ASCII whitespace around XML tags (`take_ws`).
+  - **Cross-dialect consistency (`tools/api/{loop_impl.h,request_messages.c}`, `src/text/{chat_args.c,chat_{muse,ink2,read,qwen4,hy4,lfm3}.c,chat_{qwen,mc5,hy4}_parse.c}`):** Unified `"call_id"`/`"id"` tool-result alias fallback across all non-Mistral renderers and `loop_tool_id()`, trimmed leading/trailing ASCII spaces on function names in Qwen/MC5/Hy4, stripped null `"audio"`/`"audio_url"` keys (matching `has_nonnull` in `chat_qwen4.c`), and made `is_jstr` embedded-NUL safe.
 
 ### Benchmarks & Verification (AMD Strix Halo `gfx1151`, 128 GB, ROCm)
 
-- **Held-out KLD, VRAM, and calibration speed across all 7 local families (`bin/bench/calibrate_dense`, 256-tok held-out `README.md`, 8×256 `DESIGN.md` corpus, BOS-prefixed):**
+- **Calibration speed, VRAM savings, and held-out KLD across 12 local AMD packs (`bin/bench/calibrate_dense`, 256-tok held-out `README.md`, 8×256 `DESIGN.md` corpus, BOS-prefixed; `muse-glimmer-1.5` `Q4_K` is a `0.000000` KLD no-op):**
 
 | Family · Pack | Calib time & tensors | Mode | VRAM (GiB) | Load (s) | KLD mean | KLD med | KLD p99 | Top-1 |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lfm3` · `osmos1.7b-BF16` | 2.01 s · 154 tensors | `--q8-dense` | 2.30 *(−1.28)* | 0.98 | 0.000296 | 0.000104 | 0.002522 | 99.61% |
+| `lfm3` · `osmos1.7b-BF16` | 2.01 s · 154 | `--q8-dense` | 2.30 *(−1.28)* | 0.98 | 0.000296 | 0.000104 | 0.002522 | 99.61% |
 | | | `--q5k-dense` → **`+calib`** | 1.72 *(−1.86)* | 2.47 | `0.011315 →` **0.009594** *(−15.2%)* | **0.003465** | **0.076011** | **96.86%** |
-| `mc5` · `MiniCPM5-15B-Q8_0` | 1.23 s · 252 tensors | `--q5k-dense` → **`+calib`** | 14.73 *(−0.38)* | 3.88 | `0.042812 →` **0.027262** *(−36.3%)* | **0.006125** | **0.204808** | **95.29%** |
-| `ink2` · `Inkling-2-Mini` | 3.18 s · 345 tensors | `--q8-dense` | 16.86 *(−0.95)* | 3.39 | 0.003689 | 0.000212 | 0.041332 | 98.82% |
-| | | `--q5k-dense` → **`+calib`** | 16.49 *(−1.31)* | 4.38 | `0.008244 →` **0.004568** *(−44.6%)* | **0.000449** | **0.046402** | **99.22%** |
-| `q4x` · `Qwen4-35B-A3B-FP8` | 2.22 s · 605 tensors | `--q8-dense` | 73.09 *(−1.67)* | 14.86 | 0.016225 | 0.001156 | 0.236470 | 97.25% |
-| | | `--q5k-dense` → **`+calib`** | 72.45 *(−2.31)* | 16.46 | `0.029023 →` **0.019514** *(−32.8%)* | **0.001532** | **0.209502** | **96.47%** |
-| `m5` · `NemoChonk-Nano-95B` | 3.53 s · 349 tensors | `--q8-dense` | 50.68 *(−2.29)* | 9.73 | 0.002041 | 0.000826 | 0.018822 | 97.25% |
-| | | `--q5k-dense` → **`+calib`** | 49.43 *(−3.53)* | 13.24 | `0.010908 →` **0.008679** *(−20.4%)* | **0.006051** | **0.045961** | **94.90%** |
-| `ds4` · `DeepSeek-V4.1-1214-s` | 45.1 s · 334 tensors | `--q5k-dense` → **`+calib`** | 64.88 *(−0.63 dense)* | 7.56 | `0.015172 →` **0.013800** *(−9.0%)* | **0.001226** | **0.120706** | **96.47%** |
-| `mg` · `Muse-Glimmer-1.5-Q4_K` | 1.82 s · 417 tensors | `--q8`/`--q5k` *(no-op)* | 14.65 *(±0.00)* | 3.37 | 0.000000 | 0.000000 | 0.000000 | 100.00% |
+| `lfm3` · `osmos1.7b-q8` | 0.40 s · 154 | `--q5k-dense` → **`+calib`** | 1.48 *(−0.32)* | 2.17 | `0.016475 →` **0.013506** *(−18.0%)* | **0.010416** | **0.061590** | **93.73%** |
+| `mc5` · `minicpm5` | 1.23 s · 252 | `--q5k-dense` → **`+calib`** | 14.71 *(−0.38)* | 3.91 | `0.051973 →` **0.027848** *(−46.4%)* | **0.017243** | **0.175651** | **90.59%** |
+| `ink2` · `inkling-2-mini` | 3.17 s · 345 | `--q8-dense` | 16.80 *(−0.95)* | 3.42 | 0.001940 | 0.000670 | 0.020950 | 98.04% |
+| | | `--q5k-dense` → **`+calib`** | 16.44 *(−1.31)* | 4.35 | `0.006814 →` **0.005238** *(−23.1%)* | **0.002355** | **0.043049** | **96.86%** |
+| `q4x` · `osmos35b` | 1.71 s · 605 | `--q5k-dense` → **`+calib`** | 52.49 *(−0.64)* | 12.82 | `0.012759 →` **0.009229** *(−27.7%)* | **0.006156** | **0.056498** | **94.12%** |
+| `q4x` · `qwen4-gsq` | 1.87 s · 465 | `--q8-dense` | 52.50 *(−0.02)* | 10.91 | 0.010348 | 0.002778 | 0.112283 | 96.86% |
+| | | `--q5k-dense` → **`+calib`** | 52.38 *(−0.13)* | 11.69 | `0.019886 →` **0.017741** *(−10.8%)* | **0.008510** | **0.155532** | **95.69%** |
+| `q4x` · `qwen4-q4` | 2.29 s · 465 | `--q5k-dense` → **`+calib`** | 59.35 *(−0.64)* | 13.91 | `0.028611 →` **0.026389** *(−7.8%)* | **0.012736** | **0.240985** | **92.55%** |
+| `q4x` · `qwen4-fp8` | 2.18 s · 605 | `--q8-dense` | 73.05 *(−1.67)* | 14.81 | 0.010972 | 0.002968 | 0.110514 | 97.65% |
+| | | `--q5k-dense` → **`+calib`** | 72.41 *(−2.31)* | 16.50 | `0.033622 →` **0.026631** *(−20.8%)* | **0.012391** | **0.255175** | **90.20%** |
+| `m5` · `nemochonk-nano` | 3.53 s · 349 | `--q8-dense` | 50.68 *(−2.29)* | 9.69 | 0.002041 | 0.000826 | 0.018822 | 97.25% |
+| | | `--q5k-dense` → **`+calib`** | 49.43 *(−3.53)* | 13.11 | `0.010908 →` **0.008679** *(−20.4%)* | **0.006051** | **0.045961** | **94.90%** |
+| `m5` · `nemochonk-q1` | 3.05 s · 349 | `--q8-dense` | 25.97 *(−2.29)* | 5.43 | 0.001669 | 0.000926 | 0.011467 | 96.47% |
+| | | `--q5k-dense` → **`+calib`** | 24.72 *(−3.53)* | 8.89 | `0.009815 →` **0.008929** *(−9.0%)* | **0.006162** | **0.061526** | **92.16%** |
+| | *(2.0 GB static ref)* | `static-q5k` | 25.10 *(−3.16)* | 4.92 | 0.005673 | 0.004687 | 0.027033 | 93.33% |
+| `ds4` · `osmos-evo-1214-s` | 42.84 s · 334 | `--q5k-dense` → **`+calib`** | 63.88 *(−0.63 dense)* | 7.52 | `0.019776 →` **0.017565** *(−11.2%)* | **0.010129** | **0.111548** | **90.59%** |
 
-- **Decode throughput & 0-ULP determinism (`decode_bench.py`, `2048/128`, `ctx=32768`, `S=1/4`, `0` hash diffs, `plain == drafted`):**
-  - `nemochonk-nano` (`m5`, lossless → `--q8-dense` → `--q5k-dense --calib`, 0 GB downloaded):
-    - Plain `S=1/4`: `24.7 / 73.0` → **`32.5 (+31.6%) / 88.1 (+20.7%)`** → **`39.6 (+60.3%) / 99.2 (+35.9%) tok/s`**.
-    - Drafted `S=1/4` (steady / clean): `39.7 / 88.1 (79.8)` → **`54.2 (+36.5%) / 101.6 (97.1)`** → **`58.2 (+46.6%) / 100.5 (100.2, +25.6% clean) tok/s`**.
-  - `qwen4-35b-a3b-fp8` (`q4x`, lossless FP8 → `--q8-dense` → `--q5k-dense --calib`, 0 GB downloaded):
-    - Plain `S=1/4`: `30.9 / 82.6` → **`41.5 (+34.3%) / 100.8 (+22.0%)`** → **`48.5 (+57.0%) / 109.3 (+32.3%) tok/s`**.
-    - Drafted `S=1/4` (steady / clean): `62.5 / 143.2 (108.7)` → **`77.8 (+24.5%) / 166.2 (134.7)`** → **`88.4 (+41.4%) / 171.1 (151.1, +39.0% clean) tok/s`** (`84.4–88.1%` accept).
-- **Tests:** `make tests` (including `test_dense_quant`, 0 warnings), isolated ASan/LSan/UBSan (`0` leaks/UB), isolated TSan (`0` races), `test_install.py` (`113/113`), `make api-test` (`260/260`), `test_quant_pack_gpu` (0-ULP `Q5_KR == repack(Q5_K)` & `mv` parity), `test_dq_all_families_gpu` (all 7 local families: 0-ULP split-read, 100% calibration tensor coverage, 0 leaked GPU/pinned bytes via linker-wrapped `OSMOS_ALLOC_COUNT_WRAP`), `test_engine_ledger_gpu osmos1.7b` (`0` leaked bytes), and `-Rpass-analysis=kernel-resource-usage` (`0` spills in `quant_pack.hip` and `mv.hip`, `0` new spills in `mm.hip`).
+- **12-pack multi-stream decode throughput (`decode_bench.py`, `2048/128`, `ctx=32768`, `S=1/2/4/8` `tok/s`, `31/31` runs `0` errors & `0` hash diffs, 100% 0-ULP `plain == drafted`; `q4x` reports `clean` due to early EOS on one prompt):**
+
+| Pack | Mode *(0 GB extra download)* | Plain `S=1 / 2 / 4 / 8` | Drafted `S=1 / 2 / 4 / 8` |
+| --- | --- | ---: | ---: |
+| `osmos1.7b-q8` | base → `--q5k-dense --calib` | `107.4 / 207.5 / 377.4 / 611.7` → **`145.0 / 261.5 / 413.2 / 526.4`** | `105.3 / 183.1 / 319.7 / 484.9` → **`132.3 / 221.0 / 338.3 / 445.1`** |
+| `minicpm5` | base → `--q5k-dense --calib` | `68.2 / 101.1 / 145.8 / 196.0` → **`78.0 / 111.5 / 156.9 / 206.0`** | `96.3 / 133.3 / 199.5 / 268.8` → **`112.3 / 166.3 / 233.2 / 296.0`** |
+| `inkling-2-mini` | base → `--q8` → `--q5k+cal` | `29.8 / 48.6 / 70.0 / 94.3` → `35.5 / 55.9 / 76.8 / 100.5` → **`39.5 / 60.2 / 81.3 / 103.9`** | `35.8 / 65.1 / 103.2 / 126.1` → `40.9 / 65.4 / 105.7 / 128.9` → **`40.7 / 69.6 / 109.9 / 128.5`** |
+| `osmos35b` *(clean)* | base → `--q5k-dense --calib` | `52.1 / 90.7 / 124.7 / 198.6` → **`60.3 / 90.7 / 140.7 / 215.6`** | `74.3 / 125.1 / 160.5 / 232.4` → **`82.8 / 132.1 / 166.4 / 236.9`** |
+| `qwen4-gsq` *(clean)* | base → `--q8` → `--q5k+cal` | `53.9 / 95.7 / 130.8 / 202.3` → `54.5 / 96.8 / 131.9 / 206.8` → **`57.0 / 100.1 / 136.1 / 207.6`** | `95.3 / 150.2 / 171.0 / 249.0` → `88.9 / 142.7 / 171.6 / 246.9` → **`100.0 / 155.4 / 174.2 / 246.1`** |
+| `qwen4-q4` *(clean)* | base → `--q8` → `--q5k+cal` | `47.5 / 78.5 / 103.1 / 160.3` → `48.2 / 79.4 / 103.9 / 161.2` → **`54.7 / 87.8 / 114.1 / 172.1`** | `79.6 / 125.9 / 144.9 / 203.8` → `80.8 / 126.2 / 145.8 / 203.5` → **`90.0 / 130.3 / 150.4 / 206.2`** |
+| `qwen4-fp8` *(clean)* | base → `--q8` → `--q5k+cal` | `30.9 / 52.1 / 65.9 / 109.7` → `41.8 / 68.1 / 85.0 / 130.5` → **`47.9 / 76.6 / 94.6 / 141.2`** | `48.0 / 80.9 / 97.8 / 152.9` → `61.2 / 97.3 / 116.8 / 173.8` → **`81.5 / 120.7 / 130.2 / 185.0`** |
+| `nemochonk-nano` | base → `--q8` → `--q5k+cal` | `24.7 / 42.5 / 73.6 / 105.8` → `32.6 / 55.2 / 88.5 / 118.9` → **`39.6 / 64.6 / 100.1 / 121.8`** | `39.1 / 64.6 / 87.5 / 121.9` → `45.1 / 76.8 / 102.9 / 135.7` → **`48.3 / 79.4 / 105.2 / 126.3`** |
+| `nemochonk-q1` | base → `--q8` → `--q5k+cal` | `25.7 / 45.6 / 81.9 / 122.5` → `34.4 / 59.8 / 101.5 / 139.9` → **`42.5 / 71.7 / 116.2 / 132.7`** | `42.1 / 70.1 / 101.1 / 129.0` → **`57.9 / 87.7 / 117.6 / 149.0`** → `56.6 / 90.3 / 113.5 / 139.9` |
+| `nemochonk-q1` | `static-q5k` *(2.0 GB ref)* | `39.7 / 67.6 / 110.3 / 130.9` | `60.8 / 93.8 / 117.8 / 142.0` |
+| `osmos-evo-1214-s` | base → `--q5k-dense --calib` | `14.4 / 29.4 / 46.0 / 61.9` → **`18.6 / 31.2 / 47.8 / 63.9`** | `26.3 / 39.2 / 52.0 / 69.4` → **`26.1 / 43.4 / 54.3 / 67.3`** |
+| `ud-iq1_m-1214` | base → `--q5k-dense --calib` | `16.5 / 27.5 / 43.4 / 58.5` → **`17.7 / 29.1 / 44.8 / 60.9`** | `27.3 / 40.1 / 51.2 / 70.6` → `20.7 / 43.9 / 53.0 / 69.7` |
+| `ud-q2_k_xl-1214` | base → `--q5k-dense --calib` | `11.8 / 18.1 / 26.7 / 30.2` → **`12.5 / 18.9 / 28.9 / 32.6`** | `16.0 / 23.3 / 30.8 / 31.3` → `16.7 / 24.8 / 30.9 / 27.9` |
+
+- **Multi-turn tool-calling agent sessions (`session_bench.py --fast --plain`, 8 steps greedy across 4 chat dialects, 100% `8/8` parsed & `8/8` drafted == plain bit-exact):**
+  - `nemochonk-nano` (`m5`): `--q8-dense` **`63.4 tok/s`** drafted (`21.2 s`, `33.5` plain) / `--q5k-dense --calib` **`66.2 tok/s`** (**`18.7 s` wall**, `40.8` plain; `8/8` in-place, `60,600` cached tokens).
+  - `nemochonk-q1` (`m5`, `--kv-q4`): `--q5k-dense --calib` **`71.9 tok/s`** (**`18.3 s` wall**, `43.5` plain; `8/8` in-place, `60,600` cached tokens).
+  - `minicpm5` (`mc5`): `--q5k-dense --calib` **`82.1 tok/s`** (**`14.6 s` wall**, `74.1` plain; `8/8` in-place, `62,334` cached tokens).
+  - `qwen4-fp8` (`q4x`): `--q8-dense` **`112.4 tok/s`** (`42.2` plain) / `--q5k-dense --calib` **`117.6 tok/s`** (`49.0` plain; up from `85.9` drafted / `30.5` plain lossless).
+  - `inkling-2-mini` (`ink2`): `--q8-dense` **`76.6 tok/s`** (`33.8` plain) / `--q5k-dense --calib` **`78.0 tok/s`** (`37.5` plain).
+- **Tests:** `make tests` (including `test_dense_quant` and expanded cross-dialect chat/API safety suites, 0 warnings), isolated ASan/LSan/UBSan (`0` leaks/UB), isolated TSan (`0` races), `test_install.py` (`114/114`), `make api-test` (`263/263`), `test_quant_pack_gpu` (0-ULP `Q5_KR == repack(Q5_K)` & `mv` parity), `test_dq_all_families_gpu` (all 7 local families: 0-ULP split-read, 100% calibration tensor coverage, 0 leaked GPU/pinned bytes via linker-wrapped `OSMOS_ALLOC_COUNT_WRAP`), `test_engine_ledger_gpu osmos1.7b` (`0` leaked bytes), and `-Rpass-analysis=kernel-resource-usage` (`0` spills in `quant_pack.hip` and `mv.hip`, `0` new spills in `mm.hip`).
 
 ## [0.35.5]: Mistral 5 / NemoChonk `--q8-dense` Precision Upgrade & Tool-Call API Hardening
 

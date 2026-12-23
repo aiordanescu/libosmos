@@ -2953,6 +2953,16 @@ class Int4(unittest.TestCase):
                     osmos_install.run()
             self.assertIn("--int4 --npu", str(cm.exception))
 
+    def test_refuses_q5k_dense_with_npu_lfm3(self):
+        m = manifest.load(os.path.join(os.path.dirname(osmos_install.__file__), "packs.json"))
+        a_lfm = osmos_install.parser().parse_args(["osmos1.7b-q8", "--npu", "--q5k-dense"])
+        with self.assertRaises(SystemExit) as cm:
+            osmos_install.q5k_dense_ask(m, a_lfm)
+        self.assertIn("--q5k-dense --npu osmos1.7b-q8", str(cm.exception))
+        # npu-ds (DS4 routed experts only) remains compatible with --q5k-dense
+        a_ds = osmos_install.parser().parse_args(["osmos-evo-1214-s", "--npu", "--q5k-dense"])
+        osmos_install.q5k_dense_ask(m, a_ds)
+
 
 if __name__ == "__main__":
     unittest.main()

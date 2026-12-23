@@ -161,7 +161,7 @@ size_t reply_reasoning_tokens(const Answer *s, const Request *rq)
     return 0;
   const char *shp = answer_shape_ptr(s);
   const size_t n = s->text.n;
-  const size_t lim = api_strip_eos(shp, n, s->d->eos);
+  const size_t lim = api_strip_eos2(shp, n, s->d->eos, s->d->eos2);
   if (s->d->header && s->d->block_end)
   {
     size_t rtoks = 0, tok_i = 0, tok_off = 0, pos = 0;
@@ -242,7 +242,21 @@ void api_chat(Api *a, Http *h)
   }
   ApiImages im;
   bool img_oom = false;
-  if (!api_images_read_ex(&a->vision, rq.messages, &im, &img_oom, err))
+  size_t *img_order = NULL;
+  if (a->d->msg_order && rq.messages && rq.messages->type == JSON_ARRAY && rq.messages->n)
+  {
+    img_order = malloc(rq.messages->n * sizeof *img_order);
+    if (!img_order || !a->d->msg_order(rq.messages, img_order, err))
+    {
+      free(img_order);
+      http_error(h, 500, err[0] ? err : "out of memory");
+      request_free(&rq);
+      return;
+    }
+  }
+  const bool img_ok = api_images_read_ordered(&a->vision, rq.messages, img_order, &im, &img_oom, err);
+  free(img_order);
+  if (!img_ok)
   {
     if (img_oom)
       http_error(h, 500, err);

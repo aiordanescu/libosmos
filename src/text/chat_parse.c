@@ -93,6 +93,8 @@ static bool call(JsonBuf *out, Span name_sh, const Param *ps, size_t np, const c
     if (!cspan_clean(ps[i].name, chat_refused) || !cspan_clean(ps[i].value, chat_refused))
       return free(args.p), chat_fail(err, "a tool call", "a special token in its parameters");
     const Span pn = cspan_on(ps[i].name, shape, text), pv = cspan_on(ps[i].value, shape, text);
+    if (!chat_dsml_attr_ok(pn.p, pn.n))
+      return free(args.p), chat_fail(err, "a tool call", "a parameter name holds control chars, '\"', '<' or '>'");
     if (cspan_has(pn, CHAT_IMAGE) || cspan_has(pv, CHAT_IMAGE))
       return free(args.p), chat_fail(err, "a tool call", "the image placeholder in its parameters");
     json_puts(&args, i ? ", " : "");
@@ -250,4 +252,138 @@ bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode
   const bool oom = tc.oom || out->oom;
   free(tc.p);
   return !oom || chat_fail(err, "the message", "out of memory");
+}
+
+void chat_loose(const char *text, const char *shape, size_t len, ChatMode mode, JsonBuf *out)
+{
+  if (!out)
+    return;
+  if (!text || !shape)
+  {
+    out->oom = true;
+    return;
+  }
+  const size_t en = strlen(CHAT_EOS);
+  if (len >= en && !memcmp(shape + len - en, CHAT_EOS, en))
+    len -= en;
+  Span body = {shape, len}, reasoning = {"", 0};
+  if (mode == CHAT_THINKING)
+  {
+    if (!cspan_upto(&body, CHAT_THINK_END, &reasoning))
+    {
+      reasoning = body;
+      body = (Span){shape + len, 0};
+    }
+  }
+  const size_t cs_n = strlen(CHAT_CALLS_START);
+  const char *at_call = body.n ? memmem(body.p, body.n, CHAT_CALLS_START, cs_n) : NULL;
+  const Span content_sh = {body.p, at_call ? (size_t)(at_call - body.p) : body.n};
+  const Span content = cspan_on(content_sh, shape, text);
+  const Span reason = reasoning.n ? cspan_on(reasoning, shape, text) : (Span){"", 0};
+
+  JsonBuf tc = {0};
+  json_puts(&tc, "[");
+  bool oom = false;
+  if (at_call)
+  {
+    size_t i = (size_t)(at_call - shape) + cs_n;
+    if (i + 2 <= len && shape[i] == '>' && shape[i + 1] == '\n')
+    {
+      i += 2;
+      const char *inner[] = {CHAT_PARAM_OPEN, CHAT_INVOKE_CLOSE};
+      const char *pend[] = {"/" CHAT_DSML " parameter"};
+      const size_t open_n = strlen(CHAT_INVOKE_OPEN);
+      size_t n_calls = 0;
+      while (i + open_n <= len && !memcmp(shape + i, CHAT_INVOKE_OPEN, open_n))
+      {
+        i += open_n;
+        Span s;
+        int at = until(shape, len, &i, inner, 2, &s);
+        if (at < 0)
+          break;
+        size_t w = 0;
+        while (w < s.n && (s.p[w] == ' ' || (s.p[w] >= '\t' && s.p[w] <= '\r')))
+          w++;
+        const long nend = tail_at(s, "\">\n");
+        if (s.n - w < 6 || memcmp(s.p + w, "name=\"", 6) || nend < (long)(w + 6))
+          break;
+        const Span name = {s.p + w + 6, (size_t)nend - w - 6};
+        Param ps_stk[64], *ps = ps_stk;
+        size_t np = 0, pcap = 64;
+        ChatParams seen;
+        chat_params_init(&seen, false);
+        bool ok = true;
+        while (ok && at == 0)
+        {
+          if (np == pcap)
+          {
+            const size_t nc = pcap * 2;
+            Param *nv = ps == ps_stk ? malloc(nc * sizeof *nv) : realloc(ps, nc * sizeof *nv);
+            if (!nv)
+            {
+              oom = true, ok = false;
+              break;
+            }
+            if (ps == ps_stk)
+              memcpy(nv, ps_stk, np * sizeof *nv);
+            ps = nv, pcap = nc;
+          }
+          if (until(shape, len, &i, pend, 1, &s) != 0 || !param(s, &ps[np]))
+          {
+            ok = false;
+            break;
+          }
+          const Span rn = cspan_on(ps[np].name, shape, text);
+          const int dup = chat_params_add(&seen, rn.p, rn.n);
+          if (dup <= 0)
+          {
+            if (dup < 0)
+              oom = true;
+            ok = false;
+            break;
+          }
+          np++;
+          at = until(shape, len, &i, inner, 2, &s);
+          if (at < 0 || !is(s, ">\n"))
+            ok = false;
+        }
+        chat_params_free(&seen);
+        if (ok && (at != 1 || i >= len || shape[i] != '>'))
+          ok = false;
+        if (ok)
+        {
+          i++; /* consume '>' of </｜DSML｜ invoke> */
+          JsonBuf one = {0};
+          char ignored[OSMOS_ERR] = "";
+          if (call(&one, name, ps, np, shape, text, ignored))
+          {
+            json_puts(&tc, n_calls++ ? ", " : "");
+            json_put(&tc, one.p ? one.p : "", one.n);
+            oom |= one.oom;
+          }
+          else
+          {
+            if (strstr(ignored, "out of memory"))
+              oom = true;
+            ok = false;
+          }
+          free(one.p);
+        }
+        if (ps != ps_stk)
+          free(ps);
+        if (!ok || oom)
+          break;
+        if (i < len && shape[i] == '\n')
+          i++;
+        else
+          break;
+      }
+    }
+  }
+  json_puts(&tc, "]");
+  if (tc.oom || oom)
+    out->oom = true;
+  else
+    chat_emit_assistant(out, content.p, content.n, reason.p, reason.n, tc.p, tc.n);
+  free(tc.p);
 }

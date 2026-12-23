@@ -226,7 +226,7 @@ OsmosCalib *osmos_calib_open(const char *path, const char *expected_arch, char e
     osmos_fail(err, "calib: empty path");
     return NULL;
   }
-  Gguf *g = gguf_create(path, err);
+  Gguf *g = gguf_header(path, err);
   if (!g)
     return NULL;
   OsmosCalib *c = calloc(1, sizeof *c);

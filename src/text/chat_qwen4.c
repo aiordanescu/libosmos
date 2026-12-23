@@ -71,6 +71,12 @@ static bool render_tools_block(JsonBuf *b, const Json *tools, char *err)
   return true;
 }
 
+static bool has_nonnull(const Json *o, const char *k)
+{
+  const Json *v = json_get(o, k);
+  return v && v->type != JSON_NULL;
+}
+
 static bool content_to(const Json *c, bool system, JsonBuf *t, char *err)
 {
   if (!c || c->type == JSON_NULL)
@@ -95,11 +101,13 @@ static bool content_to(const Json *c, bool system, JsonBuf *t, char *err)
       json_puts(t, QCHAT_IMAGE);
       continue;
     }
-    if (is_jstr(type, "video") || is_jstr(type, "video_url") || json_get(it, "video") || json_get(it, "video_url"))
+    if (is_jstr(type, "video") || is_jstr(type, "video_url") || has_nonnull(it, "video") ||
+        has_nonnull(it, "video_url"))
       return osmos_fail(err, "%s",
                         system ? "System message cannot contain videos."
                                : "a video: osmos reads text only (no vision placeholder rendered)");
-    if (is_jstr(type, "audio") || is_jstr(type, "audio_url") || json_get(it, "audio") || json_get(it, "audio_url"))
+    if (is_jstr(type, "audio") || is_jstr(type, "audio_url") || has_nonnull(it, "audio") ||
+        has_nonnull(it, "audio_url"))
       return osmos_fail(err, "%s",
                         system ? "System message cannot contain audio."
                                : "an audio: osmos reads text only (no audio placeholder rendered)");
@@ -249,7 +257,9 @@ static bool reorder_tools(const Json *branch, size_t *order, char *err)
     {
       const Json *tm = branch->item[i];
       const Json *cid = json_get(tm, "tool_call_id");
-      if (!cid)
+      if (!cid || cid->type == JSON_NULL)
+        cid = json_get(tm, "call_id");
+      if (!cid || cid->type == JSON_NULL)
         cid = json_get(tm, "id");
       const size_t p = id_position(tcs, cid, &a, &b);
       if (!p)
@@ -383,4 +393,12 @@ bool q4chat_render_with(const Json *messages, const Json *branch, const Json *to
   if (ok && (out->oom || buf.oom))
     return osmos_fail(err, "out of memory");
   return ok;
+}
+
+bool q4chat_message_order(const Json *messages, size_t *order, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!messages || messages->type != JSON_ARRAY || (!order && messages->n))
+    return true;
+  return reorder_tools(messages, order, err);
 }

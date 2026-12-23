@@ -21,6 +21,7 @@ bool chat_render_with(const Json *messages, const Json *branch, ChatMode mode, i
 bool chat_parse(const char *text, size_t len, ChatMode mode, JsonBuf *out, char err[OSMOS_ERR]);
 bool chat_parse_shaped(const char *text, const char *shape, size_t len, ChatMode mode, JsonBuf *out,
                        char err[OSMOS_ERR]);
+void chat_loose(const char *text, const char *shape, size_t len, ChatMode mode, JsonBuf *out);
 extern const char *const chat_refused[]; /* special tokens' text a completion's reasoning or content can't hold */
 
 #endif

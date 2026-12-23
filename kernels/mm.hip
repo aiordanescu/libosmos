@@ -841,6 +841,8 @@ extern "C" bool mm_run_silu(uint32_t type, const void* w, uint32_t rows, uint32_
                             float* y, uint32_t ys, float scale, void* x16_out, int32_t* overflow, void* stream) {
   if (!w || !x16 || !y || !x16_out || x16_out == x16 || !overflow || !n || n > MM_SILU_MAX_TOKENS || !rows || !cols)
     return false;
+  if (type != quant::kQ8_0 && type != quant::kBF16 && type != quant::kBF16R)
+    return false; /* the mixers' down's types */
   if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
     calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
   const mm::Silu ep = {scale, (_Float16*) x16_out, overflow, rows, false};
@@ -848,7 +850,7 @@ extern "C" bool mm_run_silu(uint32_t type, const void* w, uint32_t rows, uint32_
     case quant::kQ8_0: return silu_launch<quant::kQ8_0>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kBF16: return silu_launch<quant::kBF16>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
     case quant::kBF16R: return silu_launch<quant::kBF16R>(w, rows, cols, x16, n, y, ys, ep, (hipStream_t) stream);
-    default: return false;  /* the mixers' down's types */
+    default: return false;
   }
 }
 
@@ -912,6 +914,8 @@ extern "C" bool mm_run_gated_mean(uint32_t type, const void* w, uint32_t hc, uin
   if (!w || !x16 || !xn || !out || out16 == x16 || (out16 && !overflow) || !n || n > MM_MAX_TOKENS || !hc ||
       hc > MM_GATED_MEAN_MAX_HC || !dim || dim % mm::kTile || !cols)
     return false;
+  if (type != quant::kQ8_0 && type != quant::kBF16 && type != quant::kBF16R)
+    return false; /* the mixers' up's types */
   if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
     calib_tap_observe_x16(g_osmos_calib_tap, w, x16, n, cols, stream);
   const mm::GatedMean gm = {xn, out, (_Float16*) out16, overflow, row0, hc, dim};
@@ -919,7 +923,7 @@ extern "C" bool mm_run_gated_mean(uint32_t type, const void* w, uint32_t hc, uin
     case quant::kQ8_0: return gm_launch<quant::kQ8_0>(w, cols, x16, n, gm, (hipStream_t) stream);
     case quant::kBF16: return gm_launch<quant::kBF16>(w, cols, x16, n, gm, (hipStream_t) stream);
     case quant::kBF16R: return gm_launch<quant::kBF16R>(w, cols, x16, n, gm, (hipStream_t) stream);
-    default: return false;  /* the mixers' up's types */
+    default: return false;
   }
 }
 
