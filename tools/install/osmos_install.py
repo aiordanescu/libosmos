@@ -3,7 +3,7 @@
 
     tools/install/osmos_install.py --list
     tools/install/osmos_install.py osmos-evo-1214 [qwen4-35b-a3b-fp8] [--models DIR] [--have DIR ...] [--trust-size]
-                                   [--abliterated|--liberated] [--q5k-dense] [--q8-dense] [--int4|--int4-dense] [--vision] [--dflash2]
+                                   [--abliterated|--liberated] [--q5k-dense] [--q8-dense] [--calib IMATRIX] [--int4|--int4-dense] [--vision] [--dflash2]
                                    [--recur [CHECKPOINT] [--recur-passes T] [--recur-cd OMEGA]
                                     [--recur-prompt-split]]
                                    [--rig [--rig-default yes|no|ask]] [--serve] [--no-build] [--dry-run]
@@ -96,7 +96,7 @@ def inputs(m, fid, made=lambda fid: False):
 
 
 def needed(m, pids, abliterated, made=lambda fid: False, recur=None, vision=False, dflash2=False, q5k_dense=False,
-           q8_dense=False):
+           q8_dense=False, calib=None):
     ids = []
     for pid in pids:
         p = m["packs"][pid]
@@ -112,9 +112,9 @@ def needed(m, pids, abliterated, made=lambda fid: False, recur=None, vision=Fals
         ids += [p["lsa"]] if p.get("lsa") else []
         if abliterated and p.get("overlay"):
             ids += inputs(m, p["overlay"])
-        if q5k_dense and p.get("dense_q5k"):
+        if q5k_dense and p.get("dense_q5k") and not abliterated and not calib:
             ids += inputs(m, p["dense_q5k"], made)
-        if q8_dense and p.get("dense_q8"):
+        if q8_dense and p.get("dense_q8") and not abliterated and not calib:
             ids += inputs(m, p["dense_q8"], made)
         if recur is not None:
             ids += manifest.recur_choice(m, p, recur)[1]["files"]
@@ -299,17 +299,21 @@ def dflash2_ask(m, a, recur):
 
 
 def q5k_dense_ask(m, a):
-    """--q5k-dense / --q8-dense refused before anything is fetched: combined overlays, or a pack lacking the overlay"""
-    if sum(bool(x) for x in (a.abliterated, a.q5k_dense, a.q8_dense)) > 1:
-        raise SystemExit("--abliterated / --q5k-dense / --q8-dense: the engine takes one --overlay - pick one")
-    if a.q5k_dense:
+    """--q5k-dense / --q8-dense / --calib validation before anything is fetched."""
+    if a.q5k_dense and a.q8_dense:
+        raise SystemExit("--q5k-dense / --q8-dense: mutually exclusive - pick one")
+    if a.npu and a.q5k_dense:
         for pid in a.packs:
-            if not m["packs"][pid].get("dense_q5k"):
-                raise SystemExit(f"--q5k-dense: pack {pid} has no Q5_K dense overlay")
-    if a.q8_dense:
-        for pid in a.packs:
-            if not m["packs"][pid].get("dense_q8"):
-                raise SystemExit(f"--q8-dense: pack {pid} has no Q8_0 dense overlay")
+            if m["packs"][pid].get("npu") == "npu-lfm3":
+                raise SystemExit(
+                    f"--q5k-dense --npu {pid}: NPU dense kernels require Q8_0 weights - drop --q5k-dense or --npu")
+    if a.calib is not None:
+        if not a.calib:
+            raise SystemExit("--calib: path cannot be empty")
+        if not (a.q5k_dense or a.q8_dense):
+            raise SystemExit("--calib requires --q5k-dense or --q8-dense")
+        if not os.path.isfile(a.calib):
+            raise SystemExit(f"--calib: file not found: {a.calib}")
 
 
 def parser():
@@ -325,9 +329,11 @@ def parser():
     ap.add_argument("--abliterated", "--liberated", dest="abliterated", action="store_true",
                     help="the pack's liberation / abliteration overlay (opt-in: DeepSeek & Qwen3.8 huihui-ai, Qwen4 FP8 kl2)")
     ap.add_argument("--q5k-dense", dest="q5k_dense", action="store_true",
-                    help="opt-in Q5_K dense overlay (DeepSeek-V4.1-Flash-1214: tiled Q5_KR attention, head, and L27-39 shared experts)")
+                    help="quantize eligible dense projections to tiled Q5_KR (engine-wide on-the-fly GPU quantization on all packs, or static dense_q5k overlay when available without --abliterated/--calib)")
     ap.add_argument("--q8-dense", dest="q8_dense", action="store_true",
-                    help="opt-in Q8_0 dense overlay (Mistral 5 / NemoChonk-Nano: Q8_0 GDP, latent MoE, and lm_head for faster decode and lower VRAM)")
+                    help="quantize eligible dense projections to Q8_0 (engine-wide on-the-fly GPU quantization on all packs, or static dense_q8 overlay when available without --abliterated/--calib)")
+    ap.add_argument("--calib", default=None, metavar="IMATRIX_GGUF",
+                    help="optional llama.cpp-compatible GGUF v3 imatrix calibration file for --q5k-dense / --q8-dense (forces engine-wide dynamic dense quantization)")
     ap.add_argument("--recur", nargs="?", const="", default=None, metavar="CHECKPOINT",
                     help="the pack's looped adapter (opt-in): its checkpoint fetched and osmos.json's recur set. "
                          "DeepSeek-V4.1's R5-A (~126 MB): v41-000060, T 2, LoopCD off by default (the coda's adapters "
@@ -518,7 +524,7 @@ def run():
     print("the files:")
     made = lambda fid: layout.made(m, fid, a.models, a.have, a.trust_size)  # noqa: E731
     ids = list(dict.fromkeys(needed(m, a.packs, a.abliterated, made, recur=recur, vision=a.vision, dflash2=a.dflash2,
-                                    q5k_dense=a.q5k_dense, q8_dense=a.q8_dense) +
+                                    q5k_dense=a.q5k_dense, q8_dense=a.q8_dense, calib=a.calib) +
                              ([m["packs"][p]["npu"] for p in a.packs] if a.npu else [])))
     found, fetch_ids = plan(m, ids, a.have, a.trust_size)
     for pid in a.packs if recur is not None else []:
@@ -541,7 +547,7 @@ def run():
         print(f"the pack {pid}:")
         cfgs.append(layout.lay(m, pid, a.models, a.have, a.trust_size, a.abliterated, get, found, npu=a.npu, ctx=a.ctx,
                                recur=recur, vision=a.vision, dflash2=a.dflash2, q5k_dense=a.q5k_dense,
-                               q8_dense=a.q8_dense, int4="dense" if a.int4_dense else a.int4))
+                               q8_dense=a.q8_dense, int4="dense" if a.int4_dense else a.int4, calib=a.calib))
         print(f"  {cfgs[-1]}")
     if a.rig:
         print("rig:")

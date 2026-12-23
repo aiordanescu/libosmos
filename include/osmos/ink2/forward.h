@@ -8,8 +8,10 @@
 #include "osmos/ink2/mtp.h"
 #include "osmos/ink2/weights.h"
 #include "osmos/gpu/kept.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
 struct Q4xDflash;
+struct OsmosCalibTap;
 
 /* a sequence's tokens a rollback can drop: a drafted round's (OSMOS_MAX_BLOCK) - its windows and conv histories keep
    that many rows past what the next token reads */
@@ -45,6 +47,8 @@ typedef struct Ink2Options
                      W4H32 or the build refused - the maths never depend on the budget */
   const struct Q4xDflash *dflash; /* DFlash2 drafter (osmos/q4x/dflash.h), or NULL: none (mutually exclusive with mtp) */
   uint32_t kv_tokens;    /* shared paged KV pool capacity in tokens (0: max_ctx); rounded up to whole KV_PAGE_TOKENS pages */
+  OsmosDenseQuant dense_quant;   /* optional on-the-fly GPU dense quantization (OSMOS_DQ_NONE = source precision) */
+  const OsmosCalib *calib;       /* optional borrowed imatrix calibration for dense_quant (NULL = uncalibrated) */
 } Ink2Options;
 
 Ink2Forward *ink2_forward_create(const Ink2Weights *w, const Ink2Options *o, char err[OSMOS_ERR]);
@@ -62,6 +66,8 @@ const uint64_t *ink2_forward_picks(const Ink2Forward *f);
 bool ink2_forward_whole(const Ink2Forward *f);
 float ink2_forward_resident_frac(const Ink2Forward *f);
 uint64_t ink2_identity(const Ink2Forward *f);
+void ink2_forward_dq_note(const Ink2Forward *f, char *out, size_t cap);
+bool ink2_calib_register(const Ink2Forward *f, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
 
 Ink2Seq *ink2_seq_create(Ink2Forward *f, char err[OSMOS_ERR]);
 void ink2_seq_destroy(Ink2Seq *s);

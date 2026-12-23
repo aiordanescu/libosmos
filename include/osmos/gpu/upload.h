@@ -9,6 +9,7 @@
 
 #include "osmos/err.h"
 #include "osmos/mem/ledger_hip.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
 
 /* default pinned H2D upload chunk size shared across engine families */
@@ -27,10 +28,40 @@ const char *gpu_read_tensor(OsmosLedger *l, const Gguf *g, const GgufTensor *t, 
 typedef bool (*gpu_upload_skip)(const GgufTensor *t, void *arg);
 bool gpu_upload_table(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_upload_skip skip, void *arg, void ***dev,
                       char *err);
+
+typedef struct GpuDqStats
+{
+  uint32_t n_q5k;
+  uint32_t n_q8;
+  uint32_t calib_hits;
+  int64_t delta_bytes;
+} GpuDqStats;
+
+/* Optional policy returning target quantized type (QTYPE_Q8_0, QTYPE_Q5_K, OSMOS_DQ_TYPE_Q5_KR), or 0 to keep raw. */
+typedef uint32_t (*gpu_dq_policy)(const GgufTensor *t, void *arg);
+
+/* Stream-upload every non-skipped tensor of `g` into GPU memory; tensors selected by `dq_policy` are quantized
+   chunk-by-chunk on GPU via a single staging buffer (zero BF16 VRAM spike) with optional `calib` importance weights.
+   When `dq_policy` is NULL, allocates zero staging memory and behaves identically to gpu_upload_table. */
+bool gpu_upload_table_dq(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_upload_skip skip, void *arg,
+                         gpu_dq_policy dq_policy, void *dq_arg, const OsmosCalib *calib, void *stream, void ***dev,
+                         uint32_t **dq_type_out, GpuDqStats *stats, char *err);
+
+/* Single-tensor chunked disk-to-GPU quantized upload using caller-provided pinned + device staging buffers. */
+const char *gpu_read_tensor_dq(OsmosLedger *l, const Gguf *g, const GgufTensor *t, uint32_t target_type,
+                               const float *imatrix, void *pin, void *stage, uint64_t piece, void *stream, void **dev);
+const char *gpu_read_tensor_dq_fd(OsmosLedger *l, int fd, const GgufTensor *t, uint32_t target_type,
+                                  const float *imatrix, float **d_im_buf, uint32_t *d_im_cap, void *pin, void *stage,
+                                  uint64_t piece, void *stream, void **dev);
+
+/* Effective resident byte size of `t` given `dq_type` (0 = original t->type). */
+uint64_t gpu_tensor_bytes_dq(const GgufTensor *t, uint32_t dq_type);
+
 /* a table's tensors freed (a shared one - shared[i], NULL none - left: its bytes another buffer's), then the table */
 void gpu_free_table(OsmosLedger *l, const Gguf *g, void **dev, const bool *shared);
 /* the bytes a table holds (each tensor read, a shared one - shared[i] - not its): a build's count of its upload */
 uint64_t gpu_table_bytes(const Gguf *g, void *const *dev, const bool *shared);
+uint64_t gpu_table_bytes_dq(const Gguf *g, void *const *dev, const bool *shared, const uint32_t *dq_type);
 
 struct GpuBufs;
 /* concatenate k resident tensors of g into one new GpuBufs allocation (*slot_out): copies each dev[i] into the
@@ -38,6 +69,9 @@ struct GpuBufs;
    returns the combined buffer, or NULL on allocation/copy failure */
 void *gpu_joint_concat(struct GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev, bool *in_joint,
                        const GgufTensor *const *t, int k, void **slot_out);
+/* Like gpu_joint_concat, honoring effective byte sizes from optional `dq_type` (refuses QUANT_Q5_KR slices). */
+void *gpu_joint_concat_dq(struct GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev, bool *in_joint,
+                          const uint32_t *dq_type, const GgufTensor *const *t, int k, void **slot_out);
 
 /* a head's Q8_0 copy: V rows of D values (type, row_bytes apart on the device) dequantized and quantized again by
    ggml's Q8_0 (q4x_kv_put: blocks of 32, d = amax / 127) 4,096 rows at a time, into a new allocation *out - Qwen3.5's

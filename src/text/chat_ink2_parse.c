@@ -54,6 +54,41 @@ static bool special_in(const char *p, size_t n)
   return false;
 }
 
+/* validate and emit one tool call body {"name": ..., "args": {...}} matching header name */
+static bool parse_call_json(const char *name, size_t name_n, const char *body, size_t body_n, JsonBuf *calls,
+                            size_t *n_calls, bool *oom_out, char err[OSMOS_ERR])
+{
+  if (!chat_name_clean(name, name_n))
+    return osmos_fail(err, "a call's header name holds control chars or '<'/'>'");
+  char jerr[OSMOS_ERR] = "";
+  Json *v = json_parse_within(body, body_n, CHAT_ARGS_BUDGET, NULL, jerr);
+  if (!v)
+  {
+    if (oom_out && strstr(jerr, "out of memory"))
+      *oom_out = true;
+    return osmos_fail(err, "%s", strstr(jerr, "out of memory") ? "out of memory" : "a call's JSON does not parse");
+  }
+  const Json *nm_v = json_get(v, "name"), *args = json_get(v, "args");
+  if (v->type != JSON_OBJECT || v->n != 2 || !nm_v || nm_v->type != JSON_STRING || !args || args->type != JSON_OBJECT ||
+      nm_v->len != name_n || memcmp(nm_v->s, name, name_n))
+    return json_free(v), osmos_fail(err, "a call's JSON not {name, args} of its header's name");
+  JsonBuf a = {0};
+  json_dump(&a, args);
+  json_free(v);
+  if (a.oom)
+  {
+    if (oom_out)
+      *oom_out = true;
+    return free(a.p), osmos_fail(err, "out of memory");
+  }
+  json_puts(calls, (*n_calls)++ ? ", " : "");
+  chat_emit_call(calls, name, name_n, a.p, a.n);
+  free(a.p);
+  if (calls->oom && oom_out)
+    *oom_out = true;
+  return !calls->oom || osmos_fail(err, "out of memory");
+}
+
 bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf *out, char err[OSMOS_ERR])
 {
   osmos_clear(err);
@@ -66,7 +101,7 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
   JsonBuf reasoning = {0}, content = {0}, calls = {0};
   json_puts(&calls, "[");
   size_t at = 0, n_calls = 0;
-  bool ok = true;
+  bool ok = true, called = false;
   while (ok && at < end)
   {
     if (!cspan_starts_at(shape + at, end - at, ICHAT_MODEL))
@@ -106,34 +141,14 @@ bool ichat_parse_shaped(const char *text, const char *shape, size_t len, JsonBuf
       ok = osmos_fail(err, "a special token in the text");
     else if ((kind == 2) != (name_n > 0))
       ok = osmos_fail(err, "a call's header names it; no other block's does");
+    else if (called && kind != 2)
+      continue; /* the stream stops at the first call: text past it reaches neither reply, the calls reach both */
     else if (kind == 0)
       json_put(&reasoning, text + body0, body_n);
     else if (kind == 1)
       json_put(&content, text + body0, body_n);
     else
-    {
-      if (!chat_name_clean(text + name0, name_n))
-      {
-        ok = osmos_fail(err, "a call's header name holds control chars or '<'/'>'");
-        break;
-      }
-      char jerr[OSMOS_ERR] = "";
-      Json *v = json_parse_within(text + body0, body_n, CHAT_ARGS_BUDGET, NULL, jerr);
-      const Json *nm_v = v ? json_get(v, "name") : NULL, *args = v ? json_get(v, "args") : NULL;
-      if (!v || v->type != JSON_OBJECT || v->n != 2 || !nm_v || nm_v->type != JSON_STRING || !args ||
-          args->type != JSON_OBJECT || nm_v->len != name_n || memcmp(nm_v->s, text + name0, name_n))
-        ok = osmos_fail(err, "%s", v ? "a call's JSON not {name, args} of its header's name" : "a call's JSON does not parse");
-      else
-      {
-        json_puts(&calls, n_calls++ ? ", " : "");
-        JsonBuf a = {0};
-        json_dump(&a, args);
-        chat_emit_call(&calls, text + name0, name_n, a.p, a.n);
-        calls.oom |= a.oom;
-        free(a.p);
-      }
-      json_free(v);
-    }
+      ok = parse_call_json(text + name0, name_n, text + body0, body_n, &calls, &n_calls, NULL, err), called = true;
   }
   if (ok)
   {
@@ -159,25 +174,66 @@ void ichat_loose(const char *text, const char *shape, size_t len, JsonBuf *out)
     out->oom = true;
     return;
   }
-  JsonBuf reasoning = {0}, content = {0};
-  const size_t ne = strlen(ICHAT_EOS);
+  JsonBuf reasoning = {0}, content = {0}, calls = {0};
+  json_puts(&calls, "[");
+  const size_t ne = strlen(ICHAT_EOS), nm = strlen(ICHAT_MODEL), nc = strlen(ICHAT_CALL), nend = strlen(ICHAT_END);
   if (len >= ne && !memcmp(shape + len - ne, ICHAT_EOS, ne))
     len -= ne;
-  for (size_t at = 0; at < len;)
+  size_t at = 0, n_calls = 0;
+  bool oom = false;
+  while (at < len)
   {
     IchatBlock kind;
     const long h = ichat_header(shape + at, len - at, &kind);
     if (h <= 0 || (kind != ICHAT_BLOCK_THINKING && kind != ICHAT_BLOCK_TEXT))
       break;
     at += (size_t)h;
-    const char *e = memmem(shape + at, len - at, ICHAT_END, strlen(ICHAT_END));
+    const char *e = memmem(shape + at, len - at, ICHAT_END, nend);
     const size_t n = e ? (size_t)(e - (shape + at)) : len - at;
     json_put(kind == ICHAT_BLOCK_THINKING ? &reasoning : &content, text + at, n);
-    at += n + (e ? strlen(ICHAT_END) : 0);
+    at += n + (e ? nend : 0);
   }
-  if (reasoning.oom || content.oom)
+  while (at < len)
+  {
+    IchatBlock kind;
+    const long h = ichat_header(shape + at, len - at, &kind);
+    if (h > 0 && (kind == ICHAT_BLOCK_THINKING || kind == ICHAT_BLOCK_TEXT))
+    {
+      /* a block past a call: dropped, as in ichat_parse_shaped */
+      const char *e = memmem(shape + at + h, len - at - (size_t)h, ICHAT_END, nend);
+      if (!e || special_in(shape + at + h, (size_t)(e - (shape + at + h))))
+        break;
+      at = (size_t)(e - shape) + nend;
+      continue;
+    }
+    if (h != 0 || kind != ICHAT_BLOCK_CALL)
+      break;
+    if (!cspan_starts_at(shape + at, len - at, ICHAT_MODEL))
+      break;
+    const size_t name0 = at + nm;
+    const char *k = memmem(shape + name0, len - name0, "<|content_", 10);
+    if (!k)
+      break;
+    const size_t name_n = (size_t)(k - (shape + name0));
+    const size_t kpos = (size_t)(k - shape);
+    if (!name_n || !cspan_starts_at(shape + kpos, len - kpos, ICHAT_CALL))
+      break;
+    const size_t body0 = kpos + nc;
+    const char *e = memmem(shape + body0, len - body0, ICHAT_END, nend);
+    if (!e)
+      break;
+    const size_t body_n = (size_t)(e - (shape + body0));
+    if (special_in(shape + body0, body_n) || special_in(shape + name0, name_n))
+      break;
+    char ignored[OSMOS_ERR] = "";
+    if (!parse_call_json(text + name0, name_n, text + body0, body_n, &calls, &n_calls, &oom, ignored))
+      break;
+    at = body0 + body_n + nend;
+  }
+  json_puts(&calls, "]");
+  if (reasoning.oom || content.oom || calls.oom || oom)
     out->oom = true;
   else
-    chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, NULL, 0);
-  free(reasoning.p), free(content.p);
+    chat_emit_assistant(out, content.p, content.n, reasoning.p, reasoning.n, calls.p, calls.n);
+  free(reasoning.p), free(content.p), free(calls.p);
 }

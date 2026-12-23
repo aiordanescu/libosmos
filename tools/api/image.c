@@ -212,14 +212,16 @@ static bool one(const ApiVision *cfg, const Json *url, ApiImage *im, bool *oom, 
   return true;
 }
 
-bool api_images_read_ex(const ApiVision *cfg, const Json *messages, ApiImages *out, bool *oom, char err[OSMOS_ERR])
+bool api_images_read_ordered(const ApiVision *cfg, const Json *messages, const size_t *order, ApiImages *out, bool *oom,
+                             char err[OSMOS_ERR])
 {
   memset(out, 0, sizeof *out);
   if (oom)
     *oom = false;
   for (size_t i = 0; messages && messages->type == JSON_ARRAY && i < messages->n; i++)
   {
-    const Json *m = messages->item[i], *c = json_get(m, "content");
+    const size_t idx = order ? order[i] : i;
+    const Json *m = idx < messages->n ? messages->item[idx] : NULL, *c = json_get(m, "content");
     for (size_t k = 0; c && c->type == JSON_ARRAY && k < c->n; k++)
     {
       const Json *p = c->item[k];
@@ -256,6 +258,11 @@ bool api_images_read_ex(const ApiVision *cfg, const Json *messages, ApiImages *o
     }
   }
   return true;
+}
+
+bool api_images_read_ex(const ApiVision *cfg, const Json *messages, ApiImages *out, bool *oom, char err[OSMOS_ERR])
+{
+  return api_images_read_ordered(cfg, messages, NULL, out, oom, err);
 }
 
 bool api_images_read(const ApiVision *cfg, const Json *messages, ApiImages *out, char err[OSMOS_ERR])

@@ -28,17 +28,19 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
   const Mc5DfAdapter *a = c;
   Mc5Forward *f = a->f;
   const GgufTensor *t = f->w->output;
+  const uint32_t ty = mc5_type(f, t);
   const uint32_t V = (uint32_t)f->w->geo.n_vocab, D = (uint32_t)f->w->geo.n_embd;
   const uint32_t v16 = V & ~15u, rem = V - v16;
-  const bool mm = a->br.std.mm && (t->type == QTYPE_BF16 || mm_known(t->type)) && mm_fits(t->type, v16, D);
+  const bool mm = a->br.std.mm && (ty == QTYPE_BF16 || mm_known(ty)) && mm_fits(ty, v16, D);
   if (v16 && (!rem || !(V % 8)) && mm)
   {
     const uint8_t *w = mc5_dev(f, t);
-    if (!mm_tokens(t->type, w, v16, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->x16, f->df_overflow, ready, f->st))
+    const uint64_t rb = gpu_tensor_bytes_dq(t, mc5_dq_type(f, t)) / V;
+    if (!mm_tokens(ty, w, v16, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->x16, f->df_overflow, ready, f->st))
       return false;
-    return !rem || mv_strided(t->type, w + (uint64_t)v16 * (t->bytes / V), rem, D, x, xs, n, logits + v16, V, f->st);
+    return !rem || mv_strided(ty, w + (uint64_t)v16 * rb, rem, D, x, xs, n, logits + v16, V, f->st);
   }
-  return mv_strided(t->type, mc5_dev(f, t), V, D, x, xs, n, logits, V, f->st);
+  return mv_strided(ty, mc5_dev(f, t), V, D, x, xs, n, logits, V, f->st);
 }
 
 static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logits)

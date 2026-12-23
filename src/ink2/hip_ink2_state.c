@@ -29,6 +29,14 @@ uint64_t ink2_compute_identity(const Ink2Forward *f)
     h = fnv_u64(0x7638, h);
   if (f->int4)
     h = fnv_u64(f->w4a4_experts ? 0x57344558ull : 0x5734444eull, h);
+  if (f->dq_mode != OSMOS_DQ_NONE && (f->dq_stats.n_q5k || f->dq_stats.n_q8))
+  {
+    h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)f->dq_stats.n_q5k << 16) |
+                    f->dq_stats.n_q8,
+                h);
+    if (f->has_calib && f->dq_stats.calib_hits > 0)
+      h = fnv_u64(f->calib_hash, h);
+  }
   for (int l = 0; l < g->n_slots; l++)
     h = fnv_u64(ink2_slot_sliding(g, l), h);
   const Gguf *m = f->w->model;

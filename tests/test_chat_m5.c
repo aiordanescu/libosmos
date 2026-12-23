@@ -382,6 +382,20 @@ static void check_parse_and_header(void)
     m5chat_loose(NULL, "x", 1, &out);
     assert(out.oom);
     free(out.p);
+
+    /* 0.36.0: m5chat_message_order matches m5chat_read tool reordering (and keeps identity on invalid count) */
+    const char *reord =
+        "[{\"role\":\"user\",\"content\":\"q\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+        "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{}}},"
+        "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":{}}}]},"
+        "{\"role\":\"tool\",\"call_id\":\"c2\",\"content\":\"b\"},"
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"a\"}]";
+    Json *rm = json_parse(reord, strlen(reord), err);
+    assert(rm);
+    size_t ord[4] = {0};
+    assert(m5chat_message_order(rm, ord, err) && ord[0] == 0 && ord[1] == 1 && ord[2] == 3 && ord[3] == 2);
+    json_free(rm);
   }
   printf("  parser, shaped defuse, refusals, header classifier, and loose fallback ok\n");
 }

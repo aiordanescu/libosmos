@@ -139,6 +139,42 @@ int main(void)
       free(b.p);
     }
     printf("  0.31.3: qchat_space_*, lstrip NUL refusal, distinct shaped parse, branch/tool_calls checks ok\n");
+
+    /* 0.36.0: space-trimmed function names, qchat_loose completed call preservation, and chat_args NUL-safe type */
+    const char *ts =
+        "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\","
+        "\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\"},"
+        "\"nul\":{\"type\":\"integer\\u0000evil\"}}}}}]";
+    Json *tools = json_parse(ts, strlen(ts), err);
+    assert(tools);
+    const char *spaced =
+        "<tool_call>\n<function= get_weather >\n<parameter=days>\n3\n</parameter>\n"
+        "<parameter=nul>\n42\n</parameter>\n</function>\n</tool_call>" QCHAT_EOS;
+    b = (JsonBuf){0};
+    assert(qchat_parse(spaced, strlen(spaced), CHAT_PLAIN, tools, &b, cerr));
+    Json *sj = json_parse(b.p, b.n, err);
+    assert(sj);
+    const Json *fn = json_get(json_get(sj, "tool_calls")->item[0], "function");
+    assert(!strcmp(json_str(fn, "name"), "get_weather"));
+    Json *sa = json_parse(json_str(fn, "arguments"), strlen(json_str(fn, "arguments")), err);
+    assert(sa && json_get(sa, "days")->type == JSON_INT && json_get(sa, "nul")->type == JSON_STRING);
+    json_free(sa), json_free(sj), free(b.p);
+
+    const char *trunc =
+        " plan </think>\nRunning  \n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+        "<parameter=days>\n2\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=get_weather>\n"
+        "<parameter=city>\ncut";
+    b = (JsonBuf){0};
+    qchat_loose(trunc, trunc, strlen(trunc), CHAT_THINKING, tools, &b);
+    assert(!b.oom);
+    Json *lj = json_parse(b.p, b.n, err);
+    assert(lj && !strcmp(json_str(lj, "reasoning_content"), "plan") && !strcmp(json_str(lj, "content"), "Running"));
+    const Json *ltcs = json_get(lj, "tool_calls");
+    assert(ltcs && ltcs->n == 1 && !strcmp(json_str(json_get(ltcs->item[0], "function"), "name"), "get_weather"));
+    sa = json_parse(json_str(json_get(ltcs->item[0], "function"), "arguments"),
+                    strlen(json_str(json_get(ltcs->item[0], "function"), "arguments")), err);
+    assert(sa && json_get(sa, "days")->type == JSON_INT && !strcmp(json_str(sa, "city"), "Paris"));
+    json_free(sa), json_free(lj), free(b.p), json_free(tools);
   }
   printf("[test_chat_qwen] ok\n");
   return 0;

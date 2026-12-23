@@ -90,6 +90,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }
+  OsmosCalib *calib = NULL;
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "hy_v4_flash", err)))
+    return e_destroy(e), NULL;
   const uint32_t steps = osmos_step_tokens(o, HY4_STEP_TOKENS);
   const Hy4Options ho = {.max_tokens = steps,
                          .max_ctx = o->max_ctx,
@@ -103,8 +106,12 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                          .no_int8 = o->no_int8,
                          .int4 = o->int4,
                          .int4_dense = o->int4_dense,
-                         .kv_tokens = kv_tokens};
-  if (!(e->f = hy4_forward_create(m->w, m->fds, &ho, err)))
+                         .kv_tokens = kv_tokens,
+                         .dense_quant = o->dense_quant,
+                         .calib = calib};
+  e->f = hy4_forward_create(m->w, m->fds, &ho, err);
+  osmos_calib_destroy(calib);
+  if (!e->f)
     return e_destroy(e), NULL;
   e->drafts = o->drafter ? HY4_DFLY_DRAFTS : 0;
   const Hy4Geometry *g = &m->w->geo;
@@ -121,6 +128,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_bytes = hy4_forward_kv_bytes(f), s->kv_pages = hy4_forward_kv_pages(f);
   s->kv_used = hy4_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = hy4_forward_resident_frac(f);
+  hy4_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -202,6 +210,11 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   return true;
 }
 
+static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  return hy4_calib_register(((const Eng *)p)->f, tap, err);
+}
+
 const OsmosFamily osmos_hy4 = {
     "hy_v4_flash",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_INT4,
@@ -220,4 +233,5 @@ const OsmosFamily osmos_hy4 = {
     s_draft_ready,
     NULL,
     NULL,
+    e_calib_register,
 };

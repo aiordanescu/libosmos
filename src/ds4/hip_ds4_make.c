@@ -13,6 +13,7 @@
 
 #include "ds4_impl.h"
 #include "osmos/err.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/kvfmt.h"
 #include "osmos/gpu/mgpu.h"
 #include "osmos/gpu/ops.h"
@@ -295,7 +296,7 @@ Forward *forward_create_ranked(const Weights *w, int n_layers, uint32_t max_ctx,
 {
   const ForwardOptions o = {n_layers, max_ctx, budget, picks, FORWARD_MAX_TOKENS, false, false, 0, 0, 0, NULL,
                             false, 0, NULL, NULL, 0, NULL, false, 0, 0, {NULL, 0, 0.0f, false, false}, false, false,
-                            false, {0}, 0};
+                            false, {0}, 0, OSMOS_DQ_NONE, NULL};
   return forward_create_with(w, &o, err);
 }
 
@@ -414,6 +415,10 @@ Forward *forward_create_with(const Weights *w, const ForwardOptions *o, char err
   f->no_int8 = o && o->no_int8;
   f->int4 = o && o->int4;
   f->int4_dense = o && o->int4_dense;
+  f->dq_mode = o ? o->dense_quant : OSMOS_DQ_NONE;
+  f->dq_calib = o ? o->calib : NULL;
+  f->has_calib = o && o->calib != NULL;
+  f->calib_id = (o && o->calib) ? o->calib->identity : 0ull;
   f->draft_depth = !(o && o->no_draft_depth);
   for (int i = 0; i < FWD_MAX_FILES; i++)
     f->fds[i] = f->dfds[i] = -1;
@@ -521,8 +526,6 @@ void fwd_stage_destroy_body(Forward *f)
   free((void *)f->vram_tab), f->vram_tab = NULL;
   resident_destroy(f->res), f->res = NULL;
   hip_slots_destroy(f->gpu_slots), f->gpu_slots = NULL;
-  free(f->tdev), f->tdev = NULL;
-  free(f->ttype), f->ttype = NULL;
   if (f->xf0)
     f->b.xf = f->xf0, f->b.moe = f->moe0, f->b.mid = f->mid0, f->b.f_post = f->f_post0, f->b.f_comb = f->f_comb0;
   free(f->m_by), free(f->m_row), free(f->m_base), free(f->m_slot0), free(f->m_gidx), free(f->m_hidx);
@@ -535,6 +538,8 @@ void fwd_stage_destroy_body(Forward *f)
     f->b.oa_cnt = s->oa_cnt, f->b.keep = s->keep, f->b.back = s->back, f->pin = s->pin, f->rows = s->rows;
   }
   gpu_bufs_free(&f->bufs);
+  free(f->tdev), f->tdev = NULL;
+  free(f->ttype), f->ttype = NULL;
   if (f->routed)
     hipEventDestroy(f->routed), f->routed = NULL;
   if (f->passed)
@@ -695,6 +700,55 @@ void forward_extra_mem(const Forward *f, uint64_t *vram, uint64_t *ram, uint64_t
       st[n++] = s ? (MgpuStageMem){s->device_id, s->layer_lo, s->layer_hi, s->ledger} : (MgpuStageMem){0};
     }
   mgpu_extra_mem(st, n, vram, ram, held, note, note_cap);
+}
+
+void forward_dq_note(const Forward *f, char *out, size_t cap)
+{
+  if (!out || !cap)
+    return;
+  out[0] = '\0';
+  if (!f || f->dq_mode == OSMOS_DQ_NONE)
+    return;
+  uint32_t nq5 = 0, nq8 = 0, hits = 0;
+  int64_t delta = 0;
+  for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
+    if (f->stages[d])
+    {
+      nq5 += f->stages[d]->dq_stats.n_q5k;
+      nq8 += f->stages[d]->dq_stats.n_q8;
+      hits += f->stages[d]->dq_stats.calib_hits;
+      delta += f->stages[d]->dq_stats.delta_bytes;
+    }
+  osmos_dq_note(f->dq_mode, nq5, nq8, delta, hits, f->has_calib, out, cap);
+}
+
+bool forward_calib_register(const Forward *f, OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  if (!f || !tap)
+    return osmos_fail(err, "ds4: invalid calibration register arguments");
+  if (f->n_stages > 1u)
+    return osmos_fail(err, "ds4: activation calibration requires a single GPU");
+  const Weights *w = f->w;
+  if (w->output && w->output->n_dims == 2 && w->output->dims[0] <= UINT32_MAX && fwd_dev(f, w->output))
+    if (!calib_tap_add_tensor(tap, w->output->name, fwd_dev(f, w->output), (uint32_t)w->output->dims[0], err))
+      return false;
+  const size_t per_layer = sizeof(LayerWeights) / sizeof(const GgufTensor *);
+  for (int l = 0; l < f->n_layers; l++)
+  {
+    const LayerWeights *L = &w->layer[l];
+    const GgufTensor *const *ts = (const GgufTensor *const *)L;
+    for (size_t i = 0; i < per_layer; i++)
+    {
+      const GgufTensor *t = ts[i];
+      if (!t || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t == L->eg_embd || t == L->exp_gate || t == L->exp_up ||
+          t == L->exp_down || t == L->eg_q || t == L->eg_k || t == L->eg_gate)
+        continue;
+      const void *dev = fwd_dev(f, t);
+      if (dev && !calib_tap_add_tensor(tap, t->name, dev, (uint32_t)t->dims[0], err))
+        return false;
+    }
+  }
+  return true;
 }
 void forward_guesses(const Forward *f, uint64_t *streamed, uint64_t *guessed, uint64_t *read)
 {

@@ -53,6 +53,7 @@ bool musechat_parse(const char *text, size_t len, const Json *tools, JsonBuf *ou
 bool musechat_parse_shaped(const char *text, const char *shape, size_t len, const Json *tools, JsonBuf *out,
                            char err[OSMOS_ERR]);
 void musechat_loose(const char *text, const char *shape, size_t len, JsonBuf *out);
+void musechat_loose_with(const char *text, const char *shape, size_t len, const Json *tools, JsonBuf *out);
 
 /* Streaming boundary classifier for tools/api/answer.c. Returns consumed header bytes, or MUSECHAT_HOLD. */
 long musechat_header(const char *p, size_t n, MuseBlock *kind);

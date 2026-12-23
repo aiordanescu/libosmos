@@ -79,6 +79,12 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push(argv, &n, "--no-int8");
   if (ok && c->int4)
     ok = push(argv, &n, c->int4_dense ? "--int4-dense" : "--int4");
+  if (ok && c->dense_quant == OSMOS_DQ_Q8)
+    ok = push(argv, &n, "--q8-dense");
+  else if (ok && c->dense_quant == OSMOS_DQ_Q5K)
+    ok = push(argv, &n, "--q5k-dense");
+  if (ok && c->calib[0])
+    ok = push2(argv, &n, "--calib", c->calib);
   if (ok && c->no_draft_depth)
     ok = push(argv, &n, "--no-draft-depth");
   if (ok && c->drafter_feature[0])

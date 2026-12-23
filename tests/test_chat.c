@@ -269,6 +269,57 @@ int main(void)
     assert(memmem(ob.p, ob.n, want_oth, sizeof want_oth - 1) != NULL);
     free(ob.p), json_free(mo);
   }
+  /* 0.36.0: DSML param key validation (chat_dsml_attr_ok), chat_loose completed call preservation, call_id alias */
+  {
+    const char *bad_keys[] = {
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+        "<｜DSML｜ parameter name=\"\" string=\"true\">v</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+        "<｜DSML｜ parameter name=\"a<b\" string=\"true\">v</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+        "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n"
+        "<｜DSML｜ parameter name=\"a\nb\" string=\"true\">v</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+    };
+    for (size_t i = 0; i < sizeof bad_keys / sizeof *bad_keys; i++)
+    {
+      JsonBuf pb = {0};
+      assert(!chat_parse(bad_keys[i], strlen(bad_keys[i]), CHAT_PLAIN, &pb, cerr) && cerr[0]);
+      free(pb.p);
+    }
+
+    const char *trunc =
+        "plan</think>Running\n\n<｜DSML｜ calls>\n"
+        "<｜DSML｜ invoke name=\"ns::get_weather\">\n"
+        "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n"
+        "<｜DSML｜ parameter name=\"days\" string=\"false\">2</｜DSML｜ parameter>\n"
+        "</｜DSML｜ invoke>\n"
+        "<｜DSML｜ invoke name=\"run\">\n"
+        "<｜DSML｜ parameter name=\"cmd\" string=\"true\">cut_off";
+    JsonBuf lb = {0};
+    chat_loose(trunc, trunc, strlen(trunc), CHAT_THINKING, &lb);
+    assert(!lb.oom);
+    Json *lj = json_parse(lb.p, lb.n, err);
+    assert(lj && !strcmp(json_str(lj, "reasoning_content"), "plan") && !strcmp(json_str(lj, "content"), "Running"));
+    const Json *tcs = json_get(lj, "tool_calls");
+    assert(tcs && tcs->n == 1 && !strcmp(json_str(json_get(tcs->item[0], "function"), "name"), "get_weather") &&
+           !strcmp(json_str(tcs->item[0], "namespace"), "ns"));
+    json_free(lj), free(lb.p);
+
+    const char *cid_s =
+        "[{\"role\":\"user\",\"content\":\"q\"},{\"role\":\"assistant\",\"content\":\"\","
+        "\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}},"
+        "{\"id\":\"b\",\"function\":{\"name\":\"g\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"tool\",\"call_id\":\"b\",\"content\":\"2\"},"
+        "{\"role\":\"tool\",\"call_id\":\"a\",\"content\":\"1\"}]";
+    Json *mc = json_parse(cid_s, strlen(cid_s), err);
+    JsonBuf cb = {0};
+    assert(mc && chat_render(mc, CHAT_PLAIN, 75, &cb, cerr));
+    const char *p1 = strstr(cb.p, ">1<"), *p2 = strstr(cb.p, ">2<");
+    assert(p1 && p2 && p1 < p2);
+    free(cb.p), json_free(mc);
+  }
   free(b.p);
   printf("  %d chats rendered, %d completions parsed and %d refused as DeepSeek's encoding does\n", renders, parses,
          refusals);

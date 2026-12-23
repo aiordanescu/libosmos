@@ -21,6 +21,7 @@ typedef struct Dialect
 {
   const char *arch;       /* general.architecture */
   const char *eos;        /* the end of turn's token text (osmos-serve's --eos) */
+  const char *eos2;       /* optional alternate end-of-turn token text (Muse's <|end_of_text|>), or NULL */
   const char *think_end;  /* the reasoning's end */
   const char *calls_open; /* a tool calls block's start, as the parse cuts the content there */
   bool trims;             /* its parse trims the reasoning and the content: their streams start past whitespace */
@@ -38,7 +39,8 @@ typedef struct Dialect
      to calls_open */
   long (*header)(const char *p, size_t n, DialectField *field);
   const char *block_end;
-  void (*loose)(const char *text, const char *shape, size_t n, JsonBuf *out);
+  void (*loose)(const struct Dialect *d, const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out);
+  bool (*msg_order)(const Json *messages, size_t *order, char err[OSMOS_ERR]); /* NULL: original message order */
   bool preserves;    /* its template's preserve_thinking default: osmos.json's preserve_thinking unset, this */
   bool has_preserve; /* true when the template supports chat_template_kwargs.preserve_thinking */
   bool has_format;   /* true when the template supports response_format (DeepSeek only; others refuse non-text once) */

@@ -6,6 +6,7 @@
 #include "m5_impl.h"
 #include "osmos/err.h"
 #include "osmos/mem/host_slots.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/kept.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mm.h"
@@ -222,7 +223,8 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   const uint32_t graph_pos =
       ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
   const uint32_t graph_max_len = n - n_seqs + 1u;
-  const bool use_graph = ok && !graphed && !f->graphs_off && f->whole && !read && !n_spans && !f->probe && !f->cpu && dense_kept;
+  const bool use_graph = ok && !graphed && !f->graphs_off && !g_osmos_calib_tap && f->whole && !read && !n_spans &&
+                         !f->probe && !f->cpu && dense_kept;
   const bool graph_head = use_graph && f->n_stages == 1u;
   if (use_graph)
   {

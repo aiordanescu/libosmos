@@ -8,6 +8,7 @@
 
 #include "hy4_impl.h"
 #include "osmos/err.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/moe_stage_gpu.h"
@@ -59,7 +60,7 @@ void hy4_forward_destroy(Hy4Forward *f)
   free(f->xfds);
   free((void *)f->h_tab), free(f->h_ex);
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint);
-  free(f->w4_m);
+  free(f->w4_m), free(f->dq_m);
   rowread_destroy(f->eg_read);
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
@@ -93,6 +94,14 @@ static uint64_t compute_identity(const Hy4Forward *f)
   h = fnv_u64(f->kv8, h);
   if (f->int4)
     h = fnv_u64(f->w4a4_experts ? 0x57344558ull : 0x5734444eull, h);
+  if (f->dq_mode != OSMOS_DQ_NONE && (f->dq_stats.n_q5k || f->dq_stats.n_q8))
+  {
+    h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)f->dq_stats.n_q5k << 16) |
+                    f->dq_stats.n_q8,
+                h);
+    if (f->has_calib && f->dq_stats.calib_hits > 0)
+      h = fnv_u64(f->calib_id, h);
+  }
   for (int i = 0; i < f->w->model->n_files; i++)
     h = fnv_file(f->w->model->paths[i], h);
   return h;
@@ -192,13 +201,15 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
   f->q8 = !o->no_int8;
   f->int4 = o->int4;
   f->int4_dense = o->int4_dense;
+  f->dq_mode = o->dense_quant, f->dq_calib = o->calib, f->has_calib = o->calib != NULL,
+  f->calib_id = o->calib ? o->calib->identity : 0ull;
   for (int l = 0; l < HY4_MAX_LAYERS; l++)
     f->dfly_slot[l] = -1;
   int hmax = 0;
   for (int l = 0; l < g->n_layers; l++)
     hmax = g->n_heads[l] > hmax ? g->n_heads[l] : hmax;
 
-  f->skip_output = o->head_q8 && w->output->type == QTYPE_BF16;
+  f->skip_output = o->head_q8 && w->output->type == QTYPE_BF16 && o->dense_quant != OSMOS_DQ_Q5K;
   bool ok = (uint64_t)hmax <= HY4_MAX_HEADS || osmos_fail(err, "more heads than this build's tables");
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the wait event not made"));
@@ -250,7 +261,8 @@ Hy4Forward *hy4_forward_create(const Hy4Weights *w, const int *fds, const Hy4Opt
        hy4_engram_reader(f, fds, err) && hy4_bufs_make(f, o->kv_tokens, err);
   ok = ok && (!o->dfly || hy4_dfly_load(f, o->dfly, o->dfly_q8, err));
   if (ok)
-    f->fixed_bytes = (uint64_t)((int64_t)gpu_table_bytes(w->model, f->dev, f->in_joint) + f->w4_dense_delta) +
+    f->fixed_bytes = (uint64_t)((int64_t)gpu_table_bytes_dq(w->model, f->dev, f->in_joint, f->dq_m) +
+                                f->w4_dense_delta) +
                      f->bufs.bytes + hy4_dfly_bytes(f) + rowread_cache_bytes(f->eg_read);
   const uint64_t bufs_before = f->bufs.bytes;
   ok = ok && hy4_experts(f, o->budget == FIT_BUDGET_NOW ? experts_fit_now(f->ledger, f->fixed_bytes) : o->budget, err);
@@ -283,3 +295,33 @@ void hy4_forward_kv_shuffle(Hy4Forward *f, uint64_t seed)
     kv_pool_shuffle(f->kv_pool, (uint32_t)seed);
 }
 uint64_t hy4_identity(const Hy4Forward *f) { return f ? f->identity : 0; }
+
+void hy4_forward_dq_note(const Hy4Forward *f, char *out, size_t cap)
+{
+  if (!out || !cap)
+    return;
+  out[0] = '\0';
+  if (!f || f->dq_mode == OSMOS_DQ_NONE)
+    return;
+  osmos_dq_note(f->dq_mode, f->dq_stats.n_q5k, f->dq_stats.n_q8, f->dq_stats.delta_bytes, f->dq_stats.calib_hits,
+                f->has_calib, out, cap);
+}
+
+bool hy4_calib_register(const Hy4Forward *f, OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  if (!f || !tap)
+    return osmos_fail(err, "hy4: invalid calibration register arguments");
+  const Hy4Weights *w = f->w;
+  if (f->head8 && w->output && w->output->n_dims == 2 && w->output->dims[0] <= UINT32_MAX)
+    if (!calib_tap_add_tensor(tap, w->output->name, f->head8, (uint32_t)w->output->dims[0], err))
+      return false;
+  for (size_t i = 0; i < w->model->n_tensors; i++)
+  {
+    const GgufTensor *t = &w->model->tensors[i];
+    if (!f->dev || !f->dev[i] || t->n_dims != 2 || t == w->embed || t->dims[0] > UINT32_MAX)
+      continue;
+    if (!calib_tap_add_tensor(tap, t->name, f->dev[i], (uint32_t)t->dims[0], err))
+      return false;
+  }
+  return true;
+}

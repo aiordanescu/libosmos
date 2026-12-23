@@ -37,9 +37,10 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
     if (!read && j_dsa)
     {
       const MvOut outs[3] = {{f->dsa_q, HQ * HD, HQ * HD}, {f->dsa_k, HD, HD}, {f->dsa_v, HD, HD}};
-      ok = mv_joint(dt->q->type, j_dsa, D, x_in, D, n, outs, 3u, f->st);
+      ok = mv_joint(m5_type(f, dt->q), j_dsa, D, x_in, D, n, outs, 3u, f->st);
     }
-    else if (m5_is_w4a4(f, dt->q) && !m5_is_w4a4(f, dt->k) && !m5_is_w4a4(f, dt->v))
+    else if (!m5_is_w4a4(f, dt->k) && !m5_is_w4a4(f, dt->v) &&
+             (m5_is_w4a4(f, dt->q) || (m5_type(f, dt->q) != m5_type(f, dt->k) && m5_type(f, dt->k) == m5_type(f, dt->v))))
       ok = m5_mat_on(f, dt->q, HQ * HD, f->dsa_q, x_in, D, n, read, &ready) &&
            m5_mat_pair(f, dt->k, HD, f->dsa_k, dt->v, HD, f->dsa_v, x_in, D, n, read, &ready);
     else
@@ -166,7 +167,7 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
                            {f->gdp_z, HV, HV},
                            {f->gdp_decay, H, H},
                            {f->gdp_beta, H * P, H * P}};
-    ok = mv_joint(L->gdp_qkv->type, f->j_gdp[gi], D, f->xn, D, n, outs, 4u, f->st);
+    ok = mv_joint(m5_type(f, L->gdp_qkv), f->j_gdp[gi], D, f->xn, D, n, outs, 4u, f->st);
   }
   else
   {
@@ -174,18 +175,18 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
     if (!read && f->j_gdp_qo[gi])
     {
       const MvOut qo_outs[2] = {{f->gdp_qkv_in, f->d_conv, f->d_conv}, {f->gdp_z, HV, HV}};
-      ok = mv_joint(L->gdp_qkv->type, f->j_gdp_qo[gi], D, f->xn, D, n, qo_outs, 2u, f->st);
+      ok = mv_joint(m5_type(f, L->gdp_qkv), f->j_gdp_qo[gi], D, f->xn, D, n, qo_outs, 2u, f->st);
     }
     else
       ok = m5_mat_pair(f, L->gdp_qkv, f->d_conv, f->gdp_qkv_in, L->gdp_o_gate, HV, f->gdp_z, f->xn, D, n, read, &ready);
     if (ok && db_packed)
       ok = (ready || mm_x16_whole(f->xn, D, n, D, f->x16, f->overflow, f->st)) &&
-           mm_tokens_x16(L->gdp_decay->type, f->j_gdp_db[gi], H + H * P, f->gdp_og, H + H * P, NULL, 0, NULL, 0, D,
-                         f->x16, n, f->st);
+           mm_tokens_x16(m5_type(f, L->gdp_decay), f->j_gdp_db[gi], H + H * P, f->gdp_og, H + H * P, NULL, 0, NULL, 0,
+                         D, f->x16, n, f->st);
     else if (ok && !read && f->j_gdp_db[gi])
     {
       const MvOut db_outs[2] = {{f->gdp_decay, H, H}, {f->gdp_beta, H * P, H * P}};
-      ok = mv_joint(L->gdp_decay->type, f->j_gdp_db[gi], D, f->xn, D, n, db_outs, 2u, f->st);
+      ok = mv_joint(m5_type(f, L->gdp_decay), f->j_gdp_db[gi], D, f->xn, D, n, db_outs, 2u, f->st);
     }
     else if (ok)
       ok = m5_mat_on(f, L->gdp_decay, H, f->gdp_decay, f->xn, D, n, read, &ready) &&

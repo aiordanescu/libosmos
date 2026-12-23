@@ -22,8 +22,8 @@ static void attn_needs(const MgForward *f, int l, uint32_t n, bool *all_w4, bool
   const bool p_q = w4_q || fq_q, p_k = w4_k || fq_k, p_v = w4_v || fq_v, p_g = w4_g || fq_g;
   *all_w4 = w4_q && w4_k && w4_v && w4_g;
   *all_fq = fq_q && fq_k && fq_v && fq_g;
-  const bool mm_q = !p_q && mg_mm_takes(L->q, q, D), mm_k = !p_k && mg_mm_takes(L->k, kv, D);
-  const bool mm_v = !p_v && mg_mm_takes(L->v, kv, D), mm_g = !p_g && mg_mm_takes(L->gate, q, D);
+  const bool mm_q = !p_q && mg_mm_takes(f, L->q, q, D), mm_k = !p_k && mg_mm_takes(f, L->k, kv, D);
+  const bool mm_v = !p_v && mg_mm_takes(f, L->v, kv, D), mm_g = !p_g && mg_mm_takes(f, L->gate, q, D);
   const bool any_mm = mm_q || mm_k || mm_v || mm_g;
   *need_act = fq_q || fq_k || fq_v || fq_g;
   *need_w4 = w4_q || w4_k || w4_v || w4_g;
@@ -90,7 +90,7 @@ static bool attention(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n,
 
   const bool out_w4 = mg_w4a4(f, L->out) != NULL && f->w4_q.q != NULL;
   const bool out_fq = mg_fq4(f, L->out) != NULL && f->act_q.q != NULL;
-  const bool att_x16 = !out_w4 && !out_fq && !f->probe && n <= f->x16_rows && mg_mm_takes(L->out, D, qdim);
+  const bool att_x16 = !out_w4 && !out_fq && !f->probe && n <= f->x16_rows && mg_mm_takes(f, L->out, D, qdim);
   const AttnRows kv_fmt = is_swa ? ATTN_ROWS_F16 : mg_attn_rows(f->kv_type);
   AttnCore *core = is_swa ? f->attn_swa : f->attn_glob;
 
@@ -209,7 +209,8 @@ static bool ffn(MgForward *f, uint32_t n, int l)
            fq4_mat(fd, D, ff, &f->act_ff, n, f->y, D, f->st) && mg_part(f, 6, &t);
 
   bool x16_ready = !f->probe && n <= f->x16_rows &&
-                   ((!(wg || fg) && mg_mm_takes(L->ffn_gate, ff, D)) || (!(wu || fu) && mg_mm_takes(L->ffn_up, ff, D)));
+                   ((!(wg || fg) && mg_mm_takes(f, L->ffn_gate, ff, D)) ||
+                    (!(wu || fu) && mg_mm_takes(f, L->ffn_up, ff, D)));
   bool ok = mg_seen(f, "ffn_x", l, f->xn, (uint64_t)n * D, false) &&
             mg_mat_pair_or_fb(f, L->ffn_gate, ff, f->ga, L->ffn_up, ff, f->up, D, f->xn, &f->act_d, &f->w4_d, n,
                               &x16_ready);
@@ -223,7 +224,7 @@ static bool ffn(MgForward *f, uint32_t n, int l)
          fq4_mat(fd, D, ff, &f->act_ff, n, f->y, D, f->st);
   else if (ok)
   {
-    const bool sw_x16 = !f->probe && n <= f->x16_rows && mg_mm_takes(L->ffn_down, D, ff);
+    const bool sw_x16 = !f->probe && n <= f->x16_rows && mg_mm_takes(f, L->ffn_down, D, ff);
     bool down_ready = sw_x16;
     ok = (sw_x16 ? ops_swiglu_x16(f->ga, f->up, ff, INFINITY, NULL, n, NULL, f->x16, f->overflow, f->st)
                  : ops_swiglu(f->ga, f->up, ff, INFINITY, NULL, n, f->act, f->st)) &&
@@ -250,8 +251,8 @@ bool mg_layer(MgForward *f, const MgRun *run, uint32_t runs, uint32_t n, int l, 
   const bool fg = mg_fq4(f, L->ffn_gate) != NULL, fu = mg_fq4(f, L->ffn_up) != NULL;
   const bool ffn_w4 = wg || wu;
   const bool ffn_act = fg || fu;
-  const bool mm_g = !(wg || fg) && mg_mm_takes(L->ffn_gate, ff, D);
-  const bool mm_u = !(wu || fu) && mg_mm_takes(L->ffn_up, ff, D);
+  const bool mm_g = !(wg || fg) && mg_mm_takes(f, L->ffn_gate, ff, D);
+  const bool mm_u = !(wu || fu) && mg_mm_takes(f, L->ffn_up, ff, D);
   const bool ffn_x16 = !f->probe && n <= f->x16_rows && (mm_g || mm_u);
   const bool ffn_cov = ((wg || fg) || (ffn_x16 && mm_g)) && ((wu || fu) || (ffn_x16 && mm_u));
   const bool ffn_xn = !ffn_cov || (ffn_w4 && ffn_act) || f->probe != NULL;

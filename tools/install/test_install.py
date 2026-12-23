@@ -1730,25 +1730,51 @@ class Derived(unittest.TestCase):
                 },
             }
             manifest.check(m)
-            # needed() includes dense_q5k only when q5k_dense=True
+            # needed() includes static dense_q5k only when q5k_dense=True without abliterated/calib
             self.assertEqual(osmos_install.needed(m, ["p"], False, q5k_dense=False), ["s1"])
             self.assertEqual(osmos_install.needed(m, ["p"], False, q5k_dense=True), ["s1", "dq"])
-            # q5k_dense_ask refuses missing dense_q5k and refuses combining with --abliterated
+            self.assertEqual(osmos_install.needed(m, ["p"], True, q5k_dense=True), ["s1", "ab"])
+            self.assertEqual(osmos_install.needed(m, ["plain"], False, q5k_dense=True), ["s1"])
+            # q5k_dense_ask accepts engine-wide --q5k-dense on any pack and alongside --abliterated; refuses --q8-dense combo
             osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q5k-dense"]))
+            osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["plain", "--q5k-dense"]))
+            osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q5k-dense", "--abliterated"]))
             with self.assertRaises(SystemExit):
-                osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["plain", "--q5k-dense"]))
-            with self.assertRaises(SystemExit):
-                osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q5k-dense", "--abliterated"]))
-            # layout.lay links the Q5_K overlay into cfg["overlay"]
+                osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q5k-dense", "--q8-dense"]))
+            # layout.lay links the static Q5_K overlay when present without --abliterated/--calib
             cfg = layout.read_config(layout.lay(m, "p", models, [have], trust_size=False, abliterated=False,
                                                 fetch=None, q5k_dense=True))
             self.assertEqual(cfg["overlay"], os.path.join(models, "p", "dense-q5k.gguf"))
             self.assertEqual(sha(cfg["overlay"]), sha(q5k))
-            # layout.lay refuses both flags and refuses a pack with no dense_q5k
+            self.assertNotIn("dense_quant", cfg)
+            # Engine-wide dynamic dense_quant works on packs without a static overlay and alongside --abliterated
+            cfg_plain = layout.read_config(layout.lay(m, "plain", models, [have], trust_size=False, abliterated=False,
+                                                      fetch=None, q5k_dense=True))
+            self.assertEqual(cfg_plain["dense_quant"], "q5k")
+            self.assertNotIn("overlay", cfg_plain)
+            cfg_combo = layout.read_config(layout.lay(m, "p", models, [have], trust_size=False, abliterated=True,
+                                                      fetch=None, q5k_dense=True))
+            self.assertEqual(cfg_combo["overlay"], os.path.join(models, "p", "abl.gguf"))
+            self.assertEqual(cfg_combo["dense_quant"], "q5k")
+            # --calib forces engine-wide dynamic dense_quant and writes absolute path; refuses missing file or no mode
+            cal = os.path.join(d, "imatrix.gguf")
+            put(cal, b"imatrix-bytes")
+            self.assertEqual(osmos_install.needed(m, ["p"], False, q5k_dense=True, calib=cal), ["s1"])
+            osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q5k-dense", "--calib", cal]))
+            with self.assertRaises(SystemExit):
+                osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--calib", cal]))
+            with self.assertRaises(SystemExit):
+                osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q5k-dense", "--calib", cal + ".missing"]))
+            cfg_cal = layout.read_config(layout.lay(m, "p", models, [have], trust_size=False, abliterated=False,
+                                                    fetch=None, q5k_dense=True, calib=cal))
+            self.assertEqual(cfg_cal["dense_quant"], "q5k")
+            self.assertEqual(cfg_cal["calib"], os.path.abspath(cal))
+            self.assertNotIn("overlay", cfg_cal)
             with self.assertRaises(layout.LayoutError):
-                layout.lay(m, "p", models, [have], trust_size=False, abliterated=True, fetch=None, q5k_dense=True)
+                layout.lay(m, "p", models, [have], trust_size=False, abliterated=False, fetch=None, calib=cal)
             with self.assertRaises(layout.LayoutError):
-                layout.lay(m, "plain", models, [have], trust_size=False, abliterated=False, fetch=None, q5k_dense=True)
+                layout.lay(m, "p", models, [have], trust_size=False, abliterated=False, fetch=None,
+                           q5k_dense=True, calib=cal + ".missing")
 
     def test_q8_dense_overlay(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1775,19 +1801,20 @@ class Derived(unittest.TestCase):
             self.assertEqual(osmos_install.needed(m, ["p"], False, q8_dense=False), ["s1"])
             self.assertEqual(osmos_install.needed(m, ["p"], False, q8_dense=True), ["s1", "dq8"])
             osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q8-dense"]))
-            with self.assertRaises(SystemExit):
-                osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["plain", "--q8-dense"]))
+            osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["plain", "--q8-dense"]))
             with self.assertRaises(SystemExit):
                 osmos_install.q5k_dense_ask(m, osmos_install.parser().parse_args(["p", "--q8-dense", "--q5k-dense"]))
             cfg = layout.read_config(layout.lay(m, "p", models, [have], trust_size=False, abliterated=False,
                                                 fetch=None, q8_dense=True))
             self.assertEqual(cfg["overlay"], os.path.join(models, "p", "m5-nano-dense-q8.gguf"))
             self.assertEqual(sha(cfg["overlay"]), sha(q8))
+            cfg_plain = layout.read_config(layout.lay(m, "plain", models, [have], trust_size=False, abliterated=False,
+                                                      fetch=None, q8_dense=True))
+            self.assertEqual(cfg_plain["dense_quant"], "q8")
+            self.assertNotIn("overlay", cfg_plain)
             with self.assertRaises(layout.LayoutError):
                 layout.lay(m, "p", models, [have], trust_size=False, abliterated=False, fetch=None,
                            q5k_dense=True, q8_dense=True)
-            with self.assertRaises(layout.LayoutError):
-                layout.lay(m, "plain", models, [have], trust_size=False, abliterated=False, fetch=None, q8_dense=True)
 
 
 class DerivedSet(unittest.TestCase):
@@ -2925,6 +2952,16 @@ class Int4(unittest.TestCase):
                 with self.assertRaises(SystemExit) as cm:
                     osmos_install.run()
             self.assertIn("--int4 --npu", str(cm.exception))
+
+    def test_refuses_q5k_dense_with_npu_lfm3(self):
+        m = manifest.load(os.path.join(os.path.dirname(osmos_install.__file__), "packs.json"))
+        a_lfm = osmos_install.parser().parse_args(["osmos1.7b-q8", "--npu", "--q5k-dense"])
+        with self.assertRaises(SystemExit) as cm:
+            osmos_install.q5k_dense_ask(m, a_lfm)
+        self.assertIn("--q5k-dense --npu osmos1.7b-q8", str(cm.exception))
+        # npu-ds (DS4 routed experts only) remains compatible with --q5k-dense
+        a_ds = osmos_install.parser().parse_args(["osmos-evo-1214-s", "--npu", "--q5k-dense"])
+        osmos_install.q5k_dense_ask(m, a_ds)
 
 
 if __name__ == "__main__":

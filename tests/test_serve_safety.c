@@ -1883,6 +1883,44 @@ static void test_deep_reach_lanes(void)
   }
 }
 
+static void test_cli_dense_quant(void)
+{
+  ServeArgs a;
+  char err[OSMOS_ERR] = "";
+  char *ok_q8[] = {"osmos-serve", "--model", "m.gguf", "--q8-dense"};
+  assert(serve_cli_parse(4, ok_q8, &a, err) && a.q8_dense && !a.q5k_dense && !a.calib);
+  char *ok_q5[] = {"osmos-serve", "--model", "m.gguf", "--q5k-dense", "--calib", "im.gguf"};
+  assert(serve_cli_parse(6, ok_q5, &a, err) && a.q5k_dense && !a.q8_dense && a.calib && !strcmp(a.calib, "im.gguf"));
+  char *both[] = {"osmos-serve", "--model", "m.gguf", "--q8-dense", "--q5k-dense"};
+  assert(!serve_cli_parse(5, both, &a, err) && strstr(err, "cannot be combined"));
+  char *calib_only[] = {"osmos-serve", "--model", "m.gguf", "--calib", "im.gguf"};
+  assert(!serve_cli_parse(5, calib_only, &a, err) && strstr(err, "--calib requires"));
+
+  /* fit_hint path must change when dense_quant or calib changes */
+  char dir[] = "/tmp/osmos-dq-fit-XXXXXX";
+  assert(mkdtemp(dir) != NULL);
+  char mf[PATH_MAX], cf[PATH_MAX], p0[PATH_MAX], p1[PATH_MAX], p2[PATH_MAX], p3[PATH_MAX];
+  snprintf(mf, sizeof mf, "%s/m.gguf", dir);
+  snprintf(cf, sizeof cf, "%s/c.gguf", dir);
+  FILE *f = fopen(mf, "wb");
+  assert(f && fwrite("x", 1, 1, f) == 1 && fclose(f) == 0);
+  f = fopen(cf, "wb");
+  assert(f && fwrite("y", 1, 1, f) == 1 && fclose(f) == 0);
+  OsmosFiles files = {.model = mf};
+  OsmosOptions o = {.max_ctx = 4096, .max_tokens = 2048};
+  assert(serve_fit_hint_path(p0, sizeof p0, dir, "gpu0", &files, &o, 1, NULL, 0));
+  o.dense_quant = OSMOS_DQ_Q8;
+  assert(serve_fit_hint_path(p1, sizeof p1, dir, "gpu0", &files, &o, 1, NULL, 0));
+  o.dense_quant = OSMOS_DQ_Q5K;
+  assert(serve_fit_hint_path(p2, sizeof p2, dir, "gpu0", &files, &o, 1, NULL, 0));
+  o.calib = cf;
+  assert(serve_fit_hint_path(p3, sizeof p3, dir, "gpu0", &files, &o, 1, NULL, 0));
+  assert(strcmp(p0, p1) != 0 && strcmp(p1, p2) != 0 && strcmp(p2, p3) != 0);
+  unlink(mf);
+  unlink(cf);
+  rmdir(dir);
+}
+
 int main(void)
 {
   signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
@@ -1890,6 +1928,7 @@ int main(void)
   test_cut_mid_round();
   test_serve_build_int4();
   test_cli();
+  test_cli_dense_quant();
   test_fit_hint();
   test_images_rows();
   test_multi_and_round();

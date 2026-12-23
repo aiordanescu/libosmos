@@ -4,6 +4,7 @@
 #include "mv.h"
 
 extern "C" {
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mv.h"
 }
 
@@ -480,6 +481,8 @@ extern "C" bool mv_run(uint32_t type, const void* w, uint32_t rows, uint32_t col
 extern "C" bool mv_strided(uint32_t type, const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs,
                            uint32_t n_tok, float* y, uint32_t ys, void* stream) {
   if (!w || !x || !y || !rows || !cols || !n_tok) return false;
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0))
+    calib_tap_observe_f32(g_osmos_calib_tap, w, x, xs, n_tok, cols, stream);
   const SingleOut out{y, ys};
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
@@ -506,8 +509,19 @@ extern "C" bool mv_joint(uint32_t type, const void* w, uint32_t cols, const floa
   jo.n = n_out;
   const uint32_t rows = (uint32_t) total;
   const hipStream_t s = (hipStream_t) stream;
+  const QTypeInfo* qi_tap = __builtin_expect(g_osmos_calib_tap != nullptr, 0) ? qtype_info(type) : nullptr;
   switch (type) {
-#define CASE(T) case quant::T: return by_tokens<quant::T>(w, rows, cols, x, xs, n_tok, jo, s);
+#define CASE(T)                                                                                                      \
+  case quant::T:                                                                                                     \
+    if (__builtin_expect(qi_tap != nullptr && qi_tap->values && !(cols % qi_tap->values), 0)) {                      \
+      const uint64_t trb = (uint64_t) (cols / qi_tap->values) * qi_tap->bytes;                                       \
+      const uint8_t* twp = (const uint8_t*) w;                                                                       \
+      for (uint32_t ti = 0; ti < n_out; ti++) {                                                                      \
+        calib_tap_observe_f32(g_osmos_calib_tap, twp, x, xs, n_tok, cols, stream);                                   \
+        twp += (uint64_t) out[ti].rows * trb;                                                                        \
+      }                                                                                                              \
+    }                                                                                                                \
+    return by_tokens<quant::T>(w, rows, cols, x, xs, n_tok, jo, s);
     MV_JOINT_TYPES(CASE)
 #undef CASE
     default: break;
@@ -590,6 +604,10 @@ extern "C" bool mv_gate_up_swiglu_ok(uint32_t type) {
 extern "C" bool mv_gate_up_swiglu(uint32_t type, const void* wg, const void* wu, uint32_t rows, uint32_t cols,
                                   const float* x, uint32_t xs, uint32_t n_tok, float* y, uint32_t ys, void* stream) {
   if (!wg || !wu || !x || !y || !rows || !cols || !n_tok) return false;
+  if (__builtin_expect(g_osmos_calib_tap != nullptr, 0)) {
+    calib_tap_observe_f32(g_osmos_calib_tap, wg, x, xs, n_tok, cols, stream);
+    calib_tap_observe_f32(g_osmos_calib_tap, wu, x, xs, n_tok, cols, stream);
+  }
   const hipStream_t s = (hipStream_t) stream;
   switch (type) {
 #define CASE(T) case quant::T: return swiglu_by_tokens<quant::T>(wg, wu, rows, cols, x, xs, n_tok, y, ys, s);

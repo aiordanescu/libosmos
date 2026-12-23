@@ -12,8 +12,8 @@
 
 bool lfm3_mm_takes(const Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols)
 {
-  return t && lfm3_dev(f, t) && (mm_known(t->type) || (t->type == QTYPE_BF16 && f->bf16_mm)) &&
-         mm_fits(t->type, rows, cols);
+  const uint32_t ty = t ? lfm3_type(f, t) : 0u;
+  return t && lfm3_dev(f, t) && (mm_known(ty) || (ty == QTYPE_BF16 && f->bf16_mm)) && mm_fits(ty, rows, cols);
 }
 
 void lfm3_op_w4a4(const Lfm3Forward *f, int l, bool *all_w4, bool *any_w4)
@@ -47,10 +47,11 @@ bool lfm3_op_takes(const Lfm3Forward *f, int l, uint32_t D)
 bool lfm3_mat(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n, float *y,
               bool read)
 {
+  const uint32_t ty = lfm3_type(f, t);
   if (read && lfm3_mm_takes(f, t, rows, cols))
-    return mm_tokens(t->type, lfm3_dev(f, t), rows, y, rows, NULL, 0, NULL, 0, cols, x, cols, n, f->x16, f->overflow,
-                     false, f->st);
-  return mv_strided(t->type, lfm3_dev(f, t), rows, cols, x, cols, n, y, rows, f->st);
+    return mm_tokens(ty, lfm3_dev(f, t), rows, y, rows, NULL, 0, NULL, 0, cols, x, cols, n, f->x16, f->overflow, false,
+                     f->st);
+  return mv_strided(ty, lfm3_dev(f, t), rows, cols, x, cols, n, y, rows, f->st);
 }
 
 bool lfm3_x16_once(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
@@ -64,15 +65,16 @@ bool lfm3_mat16(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t col
                 bool read, bool have16)
 {
   if (have16 && read && lfm3_mm_takes(f, t, rows, cols))
-    return mm_tokens_x16(t->type, lfm3_dev(f, t), rows, y, rows, NULL, 0, NULL, 0, cols, f->x16, n, f->st);
+    return mm_tokens_x16(lfm3_type(f, t), lfm3_dev(f, t), rows, y, rows, NULL, 0, NULL, 0, cols, f->x16, n, f->st);
   return lfm3_mat(f, t, rows, cols, x, n, y, read);
 }
 
 bool lfm3_mat2_16(Lfm3Forward *f, const GgufTensor *t0, uint32_t r0, float *y0, const GgufTensor *t1, uint32_t r1,
                   float *y1, uint32_t cols, const float *x, uint32_t n, bool read, bool have16)
 {
-  if (have16 && read && t0->type == t1->type && lfm3_mm_takes(f, t0, r0, cols) && lfm3_mm_takes(f, t1, r1, cols))
-    return mm_tokens_x16(t0->type, lfm3_dev(f, t0), r0, y0, r0, lfm3_dev(f, t1), r1, y1, r1, cols, f->x16, n, f->st);
+  const uint32_t ty0 = lfm3_type(f, t0);
+  if (have16 && read && ty0 == lfm3_type(f, t1) && lfm3_mm_takes(f, t0, r0, cols) && lfm3_mm_takes(f, t1, r1, cols))
+    return mm_tokens_x16(ty0, lfm3_dev(f, t0), r0, y0, r0, lfm3_dev(f, t1), r1, y1, r1, cols, f->x16, n, f->st);
   return lfm3_mat16(f, t0, r0, cols, x, n, y0, read, have16) && lfm3_mat16(f, t1, r1, cols, x, n, y1, read, have16);
 }
 
@@ -80,7 +82,7 @@ bool lfm3_ffn_in(Lfm3Forward *f, const Lfm3Layer *L, uint32_t ff, uint32_t D, ui
                  bool read, bool have16, char *err)
 {
   const bool xn16 = have16 || lfm3_x16_once(f, L->ffn_gate, ff, D, f->xn, n, read);
-  if (read && f->npu && xn16 && L->ffn_gate->type == QTYPE_Q8_0 && L->ffn_up->type == QTYPE_Q8_0 &&
+  if (read && f->npu && xn16 && lfm3_type(f, L->ffn_gate) == QTYPE_Q8_0 && lfm3_type(f, L->ffn_up) == QTYPE_Q8_0 &&
       ff > NPU_DENSE_LFM3_COLS && ga == f->ga && up == f->up)
   {
     const uint32_t nc = NPU_DENSE_LFM3_COLS, gpu_r = ff - nc;

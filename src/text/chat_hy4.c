@@ -180,10 +180,12 @@ static bool head(JsonBuf *b, const HchatTokens *t, const char *role, size_t n)
   return true;
 }
 
-/* a tool message's id: tool_call_id where present (even null), else id */
+/* a tool message's id: tool_call_id where present (even null), else call_id, else id */
 static const Json *response_id(const Json *m)
 {
   const Json *id = json_get(m, "tool_call_id");
+  if (!id)
+    id = json_get(m, "call_id");
   return id ? id : json_get(m, "id");
 }
 

@@ -24,9 +24,9 @@ const Json *chat_arg_schema(const Json *tools, const char *fn, size_t fn_n, cons
 static bool listed(const Json *types, const char *kind, bool *named)
 {
   if (types && types->type == JSON_STRING)
-    return *named = true, !strcmp(types->s, kind);
+    return *named = true, is_jstr(types, kind);
   for (size_t i = 0; types && types->type == JSON_ARRAY && i < types->n; i++)
-    if (types->item[i]->type == JSON_STRING && (*named = true) && !strcmp(types->item[i]->s, kind))
+    if (types->item[i]->type == JSON_STRING && (*named = true) && is_jstr(types->item[i], kind))
       return true;
   return false;
 }

@@ -319,6 +319,8 @@ static bool message(const Json *messages, const Json *branch, CallIndex *idx, co
       json_puts(&head, tokens[i][1]);
   const bool assistant = !strcmp(role, "assistant");
   const Json *name = json_get(msg, "name"), *id = json_get(bmsg, "tool_call_id");
+  if (!json_truthy(id))
+    id = json_get(bmsg, "call_id");
   bool ok = true;
   if (!strcmp(role, "tool") && json_truthy(name))
     ok = is_str(name) && chat_name_clean(name->s, name->len)

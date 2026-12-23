@@ -364,3 +364,75 @@ M5AggMsg *m5chat_read(const Json *messages, const Json *branch, size_t *na_out, 
   *na_out = na;
   return agg;
 }
+
+bool m5chat_message_order(const Json *messages, size_t *order, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!messages || messages->type != JSON_ARRAY || (!order && messages->n))
+    return true;
+  for (size_t i = 0; i < messages->n; i++)
+    order[i] = i;
+  const Json **pend_calls = NULL;
+  size_t n_pend = 0;
+  bool ok = true;
+  for (size_t i = 0; ok && i < messages->n;)
+  {
+    const int r = role_of(messages->item[i], NULL);
+    if (!r)
+      break;
+    size_t j = i + 1;
+    if (r != M5_R_SYS)
+      while (j < messages->n && role_of(messages->item[j], NULL) == r)
+        j++;
+    if (r == M5_R_TOOL)
+    {
+      size_t *ord = malloc((j - i) * sizeof *ord);
+      if (!ord)
+        ok = osmos_fail(err, "out of memory");
+      else
+      {
+        char oerr[OSMOS_ERR] = "";
+        if (order_tools(messages, i, j, pend_calls, n_pend, ord, oerr))
+        {
+          for (size_t k = 0; k < j - i; k++)
+            order[i + k] = i + ord[k];
+        }
+        else if (!strcmp(oerr, "out of memory"))
+          ok = osmos_fail(err, "out of memory");
+        free(ord);
+      }
+      free(pend_calls), pend_calls = NULL, n_pend = 0;
+    }
+    else
+    {
+      free(pend_calls), pend_calls = NULL, n_pend = 0;
+      if (r == M5_R_ASST && j < messages->n && role_of(messages->item[j], NULL) == M5_R_TOOL)
+      {
+        size_t cap = 0;
+        for (size_t k = i; ok && k < j; k++)
+        {
+          const Json *tcs = json_get(messages->item[k], "tool_calls");
+          if (tcs && tcs->type == JSON_ARRAY)
+            for (size_t c = 0; c < tcs->n; c++)
+            {
+              if (n_pend == cap)
+              {
+                const size_t nc = cap ? cap * 2 : 4;
+                const Json **p = realloc(pend_calls, nc * sizeof *p);
+                if (!p)
+                {
+                  ok = osmos_fail(err, "out of memory");
+                  break;
+                }
+                pend_calls = p, cap = nc;
+              }
+              pend_calls[n_pend++] = tcs->item[c];
+            }
+        }
+      }
+    }
+    i = j;
+  }
+  free(pend_calls);
+  return ok;
+}

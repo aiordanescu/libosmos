@@ -86,6 +86,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!e->df)
       return e_destroy(e), NULL;
   }
+  OsmosCalib *calib = NULL;
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "muse-glimmer", err)))
+    return e_destroy(e), NULL;
   const uint32_t step = osmos_step_tokens(o, MG_STEP_TOKENS);
   const uint32_t want_lr = e->df ? MG_LOGIT_ROWS : OSMOS_MAX_LANES;
   const uint32_t lr = want_lr < step ? want_lr : step;
@@ -101,8 +104,12 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .vision = o->vision,
       .ledger = ledger,
       .dflash = e->df,
+      .dense_quant = o->dense_quant,
+      .calib = calib,
   };
-  if (!(e->f = mg_forward_create(m->w, &mo, err)))
+  e->f = mg_forward_create(m->w, &mo, err);
+  osmos_calib_destroy(calib);
+  if (!e->f)
     return e_destroy(e), NULL;
   e->round_tokens = lr;
   e->seed_window = e->df ? (uint32_t)e->df->geo.window : 0u;
@@ -122,6 +129,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_used = mg_forward_kv_used(f);
   s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = 1.0f;
+  mg_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -192,6 +200,11 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   return true;
 }
 
+static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  return mg_calib_register(fwd(p), tap, err);
+}
+
 const OsmosFamily osmos_mg = {
     "muse-glimmer",
     OSMOS_TAKES_DRAFTER | OSMOS_TAKES_KV_Q8 | OSMOS_TAKES_VISION | OSMOS_TAKES_INT4,
@@ -230,4 +243,5 @@ const OsmosFamily osmos_mg = {
     s_draft_ready,
     e_step_spans,
     e_seed_window,
+    e_calib_register,
 };

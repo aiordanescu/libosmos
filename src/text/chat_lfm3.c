@@ -227,9 +227,15 @@ static bool tool_items(JsonBuf *b, const Json *c, size_t *count, char *err)
   return true;
 }
 
+static const Json *tool_call_id_of(const Json *m)
+{
+  const Json *id = json_get(m, "tool_call_id");
+  return json_truthy(id) ? id : json_get(m, "call_id");
+}
+
 static bool same_call(const Json *a, const Json *b)
 {
-  const Json *x = json_get(a, "tool_call_id"), *y = json_get(b, "tool_call_id");
+  const Json *x = tool_call_id_of(a), *y = tool_call_id_of(b);
   return json_truthy(x) && json_truthy(y) && x->type == JSON_STRING && y->type == JSON_STRING && x->len == y->len &&
          !memcmp(x->s, y->s, x->len);
 }

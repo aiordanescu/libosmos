@@ -1802,6 +1802,216 @@ static void test_0355_m5_api_hardening(void)
   printf("  0.35.5 Mistral 5 loose call_* IDs, whitespace header parity & call_id loop matching ok\n");
 }
 
+static void test_0370_dense_quant_config(void)
+{
+  char dir[] = "/tmp/osmos-dq-api-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char cfgp[PATH_MAX], err[OSMOS_ERR] = "";
+  snprintf(cfgp, sizeof cfgp, "%s/osmos.json", dir);
+  const struct
+  {
+    const char *json;
+    bool ok;
+    OsmosDenseQuant want;
+    const char *want_flag;
+  } cases[] = {
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"dense_quant\":\"q8\"}", true, OSMOS_DQ_Q8,
+       "--q8-dense"},
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"dense_quant\":\"q5k\",\"calib\":\"im.gguf\"}", true,
+       OSMOS_DQ_Q5K, "--q5k-dense"},
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"dense_quant\":\"q4\"}", false, OSMOS_DQ_NONE, NULL},
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"calib\":\"im.gguf\"}", false, OSMOS_DQ_NONE, NULL},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
+  {
+    FILE *fp = fopen(cfgp, "wb");
+    CHECK(fp && fwrite(cases[i].json, 1, strlen(cases[i].json), fp) == strlen(cases[i].json) && fclose(fp) == 0);
+    Config c;
+    const bool r = config_read(cfgp, &c, err);
+    CHECK(r == cases[i].ok);
+    if (r)
+    {
+      CHECK(c.dense_quant == cases[i].want);
+      char *argv[CONFIG_ARGS_MAX];
+      CHECK(config_argv(&c, "/bin/true", 2, NULL, argv, err));
+      bool found_flag = false, found_calib = false;
+      for (int k = 0; argv[k]; k++)
+      {
+        if (!strcmp(argv[k], cases[i].want_flag))
+          found_flag = true;
+        if (!strcmp(argv[k], "--calib") && argv[k + 1] && strstr(argv[k + 1], "im.gguf"))
+          found_calib = true;
+      }
+      CHECK(found_flag);
+      CHECK(found_calib == (c.calib[0] != '\0'));
+    }
+  }
+  unlink(cfgp);
+  rmdir(dir);
+  printf("  0.36.0 dense_quant & calib config/argv validation ok\n");
+}
+
+static void test_0360_parser_and_api_sweep(void)
+{
+  char err[OSMOS_ERR] = "";
+
+  /* 1. Muse <|end_of_text|> (eos2) parity: trailing '<' not dropped before eos2, flush strips eos2, reasoning_tokens
+     excludes eos2 */
+  {
+    const Dialect *dmg = dialect_of("muse-glimmer", NULL, NULL);
+    CHECK(dmg != NULL && dmg->eos2 != NULL && !strcmp(dmg->eos2, "<|end_of_text|>"));
+    const char *txt = " to=user<|message|>hello <<|end_of_text|>";
+    Answer s = {.fd = -1, .stream = false, .d = dmg, .phase = PHASE_REASONING, .boundary = true};
+    json_puts(&s.text, txt);
+    answer_advance(&s);
+    CHECK(s.phase == PHASE_DONE && s.sent == strlen(" to=user<|message|>hello <"));
+    answer_flush(&s);
+    CHECK(s.sent == strlen(" to=user<|message|>hello <")); /* <|end_of_text|> NOT flushed */
+    answer_free(&s);
+
+    const char *rtxt = " to=self<|message|>think<|end_of_text|>";
+    Answer sr = {.fd = -1, .stream = false, .d = dmg, .phase = PHASE_REASONING, .boundary = true};
+    uint16_t lens[3] = {(uint16_t)strlen(" to=self<|message|>"), 5, (uint16_t)strlen("<|end_of_text|>")};
+    sr.tok_lens = malloc(sizeof lens);
+    CHECK(sr.tok_lens != NULL);
+    memcpy(sr.tok_lens, lens, sizeof lens);
+    sr.tok_n = 3, sr.tok_cap = 3;
+    json_puts(&sr.text, rtxt);
+    Request rq = {.mode = CHAT_THINKING};
+    CHECK(reply_reasoning_tokens(&sr, &rq) == 1); /* only "think", NOT <|end_of_text|> */
+    answer_free(&sr);
+  }
+
+  /* 2. Truncated parallel tool calls across Qwen/DeepSeek/MC5/Ink2/Muse: call_* IDs assigned + stream flush cuts
+     cleanly before calls_open without leaking trailing whitespace or raw markup */
+  {
+    const Dialect *dq = dialect_of("qwen4exp", "qwen4", NULL);
+    const Dialect *dds = dialect_of("deepseek41", NULL, NULL);
+    const Dialect *dmc = dialect_of("minicpm5_moe", NULL, NULL);
+    CHECK(dq && dds && dmc);
+    const struct
+    {
+      const Dialect *d;
+      const char *raw;
+      const char *want_c;
+      const char *want_fn;
+      size_t want_sent;
+    } cases[] = {
+        {dq, "plan</think>\nHi  \n<tool_call>\n<function=f>\n</function>\n</tool_call>\n<tool_call>\n<function=cut", "Hi",
+         "f", 15},
+        {dds, "plan</think>Hi\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"cut",
+         "Hi", "f", 14},
+        {dmc, "plan</think>\nHi  \n<function name=\"f\"></function>\n<function name=\"cut", "Hi", "f", 15},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
+    {
+      Answer s = {.fd = -1, .stream = false, .d = cases[i].d, .phase = PHASE_REASONING};
+      json_puts(&s.text, cases[i].raw);
+      answer_advance(&s);
+      answer_flush(&s);
+      CHECK(s.sent == cases[i].want_sent);
+      Request rq = {.mode = CHAT_THINKING};
+      bool parsed = true;
+      Json *m = reply_message(&s, &rq, "t-", 7, &parsed, err);
+      CHECK(!parsed && m != NULL);
+      CHECK(!strcmp(json_str(m, "content"), cases[i].want_c));
+      const Json *tcs = json_get(m, "tool_calls");
+      CHECK(tcs && tcs->n == 1 && !strcmp(json_str(tcs->item[0], "id"), "call_t-7_0") &&
+            !strcmp(json_str(json_get(tcs->item[0], "function"), "name"), cases[i].want_fn));
+      json_free(m), answer_free(&s);
+    }
+  }
+
+  /* 3. fill_orphans on ID-less orphaned tool call synthesizes matching id + name: both Mistral 5 & Muse render 200 */
+  {
+    const char *idless =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"weather\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"type\":\"function\","
+        "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"user\",\"content\":\"next\"}]}";
+    Json *body = json_parse(idless, strlen(idless), err);
+    CHECK(body != NULL);
+    LoopFillView fv;
+    CHECK(loop_fill_view_create(body, API_TREE_MAX, &fv, err));
+    const Json *fms = json_get(&fv.body, "messages");
+    CHECK(fms && fms->n == 4);
+    const char *syn_id = json_str(fms->item[2], "tool_call_id");
+    CHECK(syn_id && syn_id[0] && !strcmp(json_str(fms->item[2], "name"), "get_weather"));
+    CHECK(!strcmp(json_str(json_get(fms->item[1], "tool_calls")->item[0], "id"), syn_id));
+    /* Original body was NOT mutated */
+    CHECK(json_get(json_get(json_get(body, "messages")->item[1], "tool_calls")->item[0], "id") == NULL);
+
+    const Dialect *ds[] = {dialect_of("mistral5", "tekken-num3", NULL), dialect_of("muse-glimmer", NULL, NULL)};
+    for (size_t i = 0; i < 2; i++)
+    {
+      Request rq;
+      CHECK(request_read(&fv.body, ds[i], false, true, 0, 1, 0, NULL, &rq, err));
+      JsonBuf out = {0};
+      CHECK(ds[i]->render(ds[i], &rq, &out, err) && out.n > 0);
+      free(out.p), request_free(&rq);
+    }
+    loop_fill_view_destroy(&fv), json_free(body);
+  }
+
+  /* 4. Out-of-order multimodal tool results preserve image order via Dialect.msg_order on Mistral 5 & Qwen 4 */
+  {
+    /* Minimal 1x1 and 2x1 PNGs with distinct bytes & hashes */
+    static const char png1[] =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    static const char png2[] =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAEElEQVR4nGP4z8DAwMDAwAAABQAB/U5P3QAAAABJRU5ErkJggg==";
+    char req[2048];
+    snprintf(req, sizeof req,
+             "[{\"role\":\"user\",\"content\":\"compare\"},"
+             "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+             "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":{}}},"
+             "{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"g\",\"arguments\":{}}}]},"
+             "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"%s\"}}]},"
+             "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"%s\"}}]}]",
+             png2, png1);
+    Json *ms = json_parse(req, strlen(req), err);
+    CHECK(ms != NULL);
+    ApiVision cfg = {.on = true, .max_images = 8, .max_bytes = 1 << 20, .max_pixels = 65536};
+    const Dialect *ds[] = {dialect_of("mistral5", "tekken-num3", NULL), dialect_of("qwen4exp", "qwen4", NULL)};
+    for (size_t i = 0; i < 2; i++)
+    {
+      CHECK(ds[i] && ds[i]->msg_order);
+      size_t ord[4] = {0};
+      CHECK(ds[i]->msg_order(ms, ord, err));
+      ApiImages im = {0};
+      bool oom = false;
+      CHECK(api_images_read_ordered(&cfg, ms, ord, &im, &oom, err) && im.n == 2);
+      CHECK(im.v[0].width == 1 && im.v[1].width == 2); /* c1 (1x1) first, c2 (2x1) second */
+      api_images_free(&im);
+    }
+    json_free(ms);
+  }
+
+  /* 5. loop_read honors "id" tool-result alias (matching Qwen4/Hy4) & request_messages strips audio/audio_url: null */
+  {
+    const char *id_alias =
+        "[{\"role\":\"user\",\"content\":\"go\"},"
+        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},"
+        "{\"role\":\"tool\",\"id\":\"c1\",\"content\":\"ok\"}]";
+    Json *ms = json_parse(id_alias, strlen(id_alias), err);
+    Loop l;
+    loop_read(ms, &l);
+    CHECK(l.n_orphan_calls == 0 && l.n_orphan_results == 0);
+    json_free(ms);
+
+    const char *aud_null =
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"audio\":null,\"audio_url\":null}]}]";
+    ms = json_parse(aud_null, strlen(aud_null), err);
+    Json *canon = NULL;
+    CHECK(request_messages(ms, API_TREE_MAX, &canon, err) && canon != NULL);
+    const Json *part = json_get(canon->item[0], "content")->item[0];
+    CHECK(json_get(part, "audio") == NULL && json_get(part, "audio_url") == NULL);
+    json_free(canon), json_free(ms);
+  }
+
+  printf("  0.36.0 Muse eos2, multi-dialect loose/flush, ID-less fill_orphans, image reorder & audio-null ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -1820,6 +2030,8 @@ int main(void)
   test_0313_server_joinable_shutdown();
   test_0352_api_hardening();
   test_0355_m5_api_hardening();
+  test_0370_dense_quant_config();
+  test_0360_parser_and_api_sweep();
   printf("[test_api_safety] ok\n");
   return 0;
 }

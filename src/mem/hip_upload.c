@@ -54,22 +54,140 @@ const char *gpu_read_tensor(OsmosLedger *l, const Gguf *g, const GgufTensor *t, 
   return why;
 }
 
-bool gpu_upload_table(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_upload_skip skip, void *arg, void ***dev,
-                      char *err)
+const char *gpu_read_tensor_dq_fd(OsmosLedger *l, int fd, const GgufTensor *t, uint32_t target_type,
+                                  const float *imatrix, float **d_im_buf, uint32_t *d_im_cap, void *pin, void *stage,
+                                  uint64_t piece, void *stream, void **dev)
 {
+  if (!piece || !stage || t->n_dims != 2 || !t->dims[0] || !t->dims[1] || t->dims[0] > UINT32_MAX ||
+      t->dims[1] > UINT32_MAX)
+    return "invalid dynamic quantization tensor shape";
+  const uint32_t cols = (uint32_t)t->dims[0], rows = (uint32_t)t->dims[1];
+  if (t->bytes == 0 || (t->bytes % rows) != 0)
+    return "invalid source row layout";
+  const uint64_t src_rb = t->bytes / rows;
+  const uint64_t dst_bytes = osmos_dq_bytes(target_type, rows, cols);
+  if (!dst_bytes || (dst_bytes % rows) != 0)
+    return "unsupported dynamic quantization target";
+  const uint64_t dst_rb = dst_bytes / rows;
+  const uint32_t row_align = target_type == OSMOS_DQ_TYPE_Q5_KR ? 16u : 1u;
+  uint64_t chunk_rows = piece / src_rb;
+  chunk_rows = (chunk_rows / row_align) * row_align;
+  if (chunk_rows == 0)
+    return "staging buffer too small for row chunk";
+  if (chunk_rows > rows)
+    chunk_rows = rows;
+
+  const hipError_t r = ledger_malloc(l, dev, dst_bytes);
+  if (r != hipSuccess)
+    return r == hipErrorOutOfMemory && ledger_why(l)[0] ? ledger_why(l) : "GPU memory refused";
+
+  float *d_im = NULL;
+  if (imatrix && (target_type == QTYPE_Q5_K || target_type == OSMOS_DQ_TYPE_Q5_KR))
+  {
+    if (!*d_im_buf || *d_im_cap < cols)
+    {
+      if (*d_im_buf)
+        (void)ledger_free(l, *d_im_buf), *d_im_buf = NULL, *d_im_cap = 0;
+      const hipError_t ir = ledger_malloc(l, (void **)d_im_buf, (uint64_t)cols * sizeof(float));
+      if (ir != hipSuccess)
+        return ir == hipErrorOutOfMemory && ledger_why(l)[0] ? ledger_why(l) : "GPU memory refused";
+      *d_im_cap = cols;
+    }
+    if (hipMemcpyAsync(*d_im_buf, imatrix, (uint64_t)cols * sizeof(float), hipMemcpyHostToDevice, (hipStream_t)stream) !=
+        hipSuccess)
+      return "calibration weights H2D copy failed";
+    d_im = *d_im_buf;
+  }
+
+  const char *why = NULL;
+  for (uint32_t r0 = 0; !why && r0 < rows; r0 += (uint32_t)chunk_rows)
+  {
+    const uint32_t nr = rows - r0 < (uint32_t)chunk_rows ? rows - r0 : (uint32_t)chunk_rows;
+    const size_t nbytes = (size_t)((uint64_t)nr * src_rb);
+    if (!fd_pread_full(fd, pin, nbytes, t->offset + (uint64_t)r0 * src_rb))
+    {
+      why = "its file's read failed";
+      break;
+    }
+    if (hipMemcpyAsync(stage, pin, nbytes, hipMemcpyHostToDevice, (hipStream_t)stream) != hipSuccess)
+    {
+      why = "the copy to GPU memory failed";
+      break;
+    }
+    uint8_t *dst = (uint8_t *)*dev + (uint64_t)r0 * dst_rb;
+    bool qok = false;
+    if (target_type == QTYPE_Q8_0)
+      qok = quant_pack_q8_0(t->type, stage, nr, cols, dst, stream);
+    else if (target_type == QTYPE_Q5_K)
+      qok = quant_pack_q5k(t->type, stage, nr, cols, d_im, dst, stream);
+    else if (target_type == OSMOS_DQ_TYPE_Q5_KR)
+      qok = quant_pack_q5kr(t->type, stage, nr, cols, d_im, dst, stream);
+    if (!qok || !gpu_stream_drain(stream))
+      why = "on-the-fly GPU quantization failed";
+  }
+  if (why)
+    (void)gpu_stream_drain(stream);
+  if (!why && t->bytes)
+    (void)posix_fadvise(fd, (off_t)t->offset, (off_t)t->bytes, POSIX_FADV_DONTNEED);
+  return why;
+}
+
+const char *gpu_read_tensor_dq(OsmosLedger *l, const Gguf *g, const GgufTensor *t, uint32_t target_type,
+                               const float *imatrix, void *pin, void *stage, uint64_t piece, void *stream, void **dev)
+{
+  if (dev)
+    *dev = NULL;
+  const int fd = open(g->paths[t->file], O_RDONLY);
+  if (fd < 0)
+    return "its file not opened";
+  float *d_im = NULL;
+  uint32_t d_im_cap = 0;
+  const char *why =
+      gpu_read_tensor_dq_fd(l, fd, t, target_type, imatrix, &d_im, &d_im_cap, pin, stage, piece, stream, dev);
+  if (d_im)
+    (void)ledger_free(l, d_im);
+  close(fd);
+  return why;
+}
+
+uint64_t gpu_tensor_bytes_dq(const GgufTensor *t, uint32_t dq_type)
+{
+  if (!t)
+    return 0;
+  if (dq_type && t->n_dims == 2)
+  {
+    const uint64_t b = osmos_dq_bytes(dq_type, t->dims[1], t->dims[0]);
+    if (b)
+      return b;
+  }
+  return t->bytes ? t->bytes : 1;
+}
+
+bool gpu_upload_table_dq(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_upload_skip skip, void *arg,
+                         gpu_dq_policy dq_policy, void *dq_arg, const OsmosCalib *calib, void *stream, void ***dev,
+                         uint32_t **dq_type_out, GpuDqStats *stats, char *err)
+{
+  if (dq_type_out)
+    *dq_type_out = NULL;
+  if (stats)
+    memset(stats, 0, sizeof *stats);
   if (!g || !dev || !piece)
   {
     if (err)
       osmos_fail(err, "gpu_upload_table: invalid arguments");
     return false;
   }
-  void *pin = NULL;
+  void *pin = NULL, *stage = NULL;
+  float *d_im = NULL;
+  uint32_t d_im_cap = 0;
   int *fds = g->n_files > 0 ? malloc((size_t)g->n_files * sizeof *fds) : NULL;
+  uint32_t *dq_types = dq_type_out ? calloc(g->n_tensors ? g->n_tensors : 1, sizeof *dq_types) : NULL;
   hipError_t pin_e = hipSuccess;
   if (!(*dev = calloc(g->n_tensors ? g->n_tensors : 1, sizeof **dev)) || (g->n_files > 0 && !fds) ||
-      (pin_e = ledger_host_malloc(l, &pin, piece, 0)) != hipSuccess)
+      (dq_type_out && !dq_types) || (pin_e = ledger_host_malloc(l, &pin, piece, 0)) != hipSuccess)
   {
     free(fds);
+    free(dq_types);
     if (err)
     {
       const char *why = pin_e == hipErrorOutOfMemory && ledger_why(l)[0] ? ledger_why(l) : NULL;
@@ -87,12 +205,52 @@ bool gpu_upload_table(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_upload_
       continue;
     if (fds[t->file] < 0)
       fds[t->file] = open(g->paths[t->file], O_RDONLY);
-    const char *why = fds[t->file] < 0 ? "its file not opened" : read_tensor_fd(l, fds[t->file], t, pin, piece, &(*dev)[i]);
+    const uint32_t target = dq_policy ? dq_policy(t, dq_arg) : 0u;
+    const char *why = NULL;
+    if (fds[t->file] < 0)
+      why = "its file not opened";
+    else if (target != 0u)
+    {
+      if (!stage)
+      {
+        const hipError_t se = ledger_malloc(l, &stage, piece);
+        if (se != hipSuccess)
+          why = se == hipErrorOutOfMemory && ledger_why(l)[0] ? ledger_why(l) : "GPU memory refused (quant staging)";
+      }
+      if (!why)
+      {
+        const bool uses_im = target == OSMOS_DQ_TYPE_Q5_KR || target == QTYPE_Q5_K;
+        const float *im = (uses_im && calib && t->n_dims == 2 && t->dims[0] <= UINT32_MAX)
+                              ? osmos_calib_lookup(calib, t->name, (uint32_t)t->dims[0])
+                              : NULL;
+        why = gpu_read_tensor_dq_fd(l, fds[t->file], t, target, im, &d_im, &d_im_cap, pin, stage, piece, stream,
+                                    &(*dev)[i]);
+        if (!why)
+        {
+          if (dq_types)
+            dq_types[i] = target;
+          if (stats)
+          {
+            if (uses_im)
+              stats->n_q5k++;
+            else if (target == QTYPE_Q8_0)
+              stats->n_q8++;
+            if (im)
+              stats->calib_hits++;
+            stats->delta_bytes += (int64_t)osmos_dq_bytes(target, t->dims[1], t->dims[0]) - (int64_t)t->bytes;
+          }
+        }
+      }
+    }
+    else
+      why = read_tensor_fd(l, fds[t->file], t, pin, piece, &(*dev)[i]);
     if ((ok = !why) == false && err)
       osmos_fail(err, "%s: not read into GPU memory (%s)", t->name, why);
   }
-  /* hipMemcpy H2D <= 64 KB may return asynchronously on stream 0; drain stream 0 before non-blocking streams read *dev */
-  if (ok && hipStreamSynchronize(NULL) != hipSuccess)
+  /* hipMemcpy H2D <= 64 KB may return asynchronously on stream 0; drain both streams before freeing pin/stage/d_im. */
+  if (stream)
+    (void)gpu_stream_drain(stream);
+  if (hipStreamSynchronize(NULL) != hipSuccess && ok)
   {
     ok = false;
     if (err)
@@ -102,17 +260,39 @@ bool gpu_upload_table(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_upload_
     if (fds[f] >= 0)
       close(fds[f]);
   free(fds);
+  if (d_im)
+    (void)ledger_free(l, d_im);
+  if (stage)
+    (void)ledger_free(l, stage);
   ledger_host_free(l, pin);
+  if (dq_type_out)
+  {
+    if (ok)
+      *dq_type_out = dq_types;
+    else
+      free(dq_types);
+  }
   return ok;
 }
 
-uint64_t gpu_table_bytes(const Gguf *g, void *const *dev, const bool *shared)
+bool gpu_upload_table(OsmosLedger *l, const Gguf *g, uint64_t piece, gpu_upload_skip skip, void *arg, void ***dev,
+                      char *err)
+{
+  return gpu_upload_table_dq(l, g, piece, skip, arg, NULL, NULL, NULL, NULL, dev, NULL, NULL, err);
+}
+
+uint64_t gpu_table_bytes_dq(const Gguf *g, void *const *dev, const bool *shared, const uint32_t *dq_type)
 {
   uint64_t n = 0;
   for (size_t i = 0; g && dev && i < g->n_tensors; i++)
     if (dev[i] && (!shared || !shared[i]))
-      n += g->tensors[i].bytes ? g->tensors[i].bytes : 1; /* (gpu_read_tensor's: a 0-byte tensor one byte) */
+      n += gpu_tensor_bytes_dq(&g->tensors[i], dq_type ? dq_type[i] : 0u);
   return n;
+}
+
+uint64_t gpu_table_bytes(const Gguf *g, void *const *dev, const bool *shared)
+{
+  return gpu_table_bytes_dq(g, dev, shared, NULL);
 }
 
 void gpu_free_table(OsmosLedger *l, const Gguf *g, void **dev, const bool *shared)
@@ -123,8 +303,8 @@ void gpu_free_table(OsmosLedger *l, const Gguf *g, void **dev, const bool *share
   free(dev);
 }
 
-void *gpu_joint_concat(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev, bool *in_joint,
-                       const GgufTensor *const *t, int k, void **slot_out)
+void *gpu_joint_concat_dq(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev, bool *in_joint,
+                          const uint32_t *dq_type, const GgufTensor *const *t, int k, void **slot_out)
 {
   if (!slot_out)
     return NULL;
@@ -139,12 +319,16 @@ void *gpu_joint_concat(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev,
     const size_t idx = (size_t)(t[i] - g->tensors);
     if (in_joint[idx] || !dev[idx])
       return NULL;
+    const uint32_t dqt = dq_type ? dq_type[idx] : 0u;
+    if (dqt == OSMOS_DQ_TYPE_Q5_KR)
+      return NULL; /* tiled Q5_KR cannot be row-concatenated into mv_joint */
     for (int j = 0; j < i; j++)
       if (t[j] == t[i])
         return NULL;
-    if (t[i]->bytes > UINT64_MAX - GPU_BUFS_PAD - bytes)
+    const uint64_t tb = dqt ? gpu_tensor_bytes_dq(t[i], dqt) : t[i]->bytes;
+    if (tb > UINT64_MAX - GPU_BUFS_PAD - bytes)
       return NULL;
-    bytes += t[i]->bytes;
+    bytes += tb;
   }
   /* skip zeroing the multi-GB payload overwritten immediately below; zero only the trailing GPU_BUFS_PAD */
   const uint64_t total = bytes + GPU_BUFS_PAD;
@@ -158,12 +342,20 @@ void *gpu_joint_concat(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev,
   for (int i = 0; i < k; i++)
   {
     const size_t idx = (size_t)(t[i] - g->tensors);
-    if (hipMemcpy(buf + at, dev[idx], t[i]->bytes, hipMemcpyDeviceToDevice) != hipSuccess)
+    const uint32_t dqt = dq_type ? dq_type[idx] : 0u;
+    const uint64_t tb = dqt ? gpu_tensor_bytes_dq(t[i], dqt) : t[i]->bytes;
+    if (hipMemcpy(buf + at, dev[idx], tb, hipMemcpyDeviceToDevice) != hipSuccess)
       return NULL;
     ledger_free(l, dev[idx]);
-    dev[idx] = buf + at, in_joint[idx] = true, at += t[i]->bytes;
+    dev[idx] = buf + at, in_joint[idx] = true, at += tb;
   }
   return buf;
+}
+
+void *gpu_joint_concat(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev, bool *in_joint,
+                       const GgufTensor *const *t, int k, void **slot_out)
+{
+  return gpu_joint_concat_dq(bufs, l, g, dev, in_joint, NULL, t, k, slot_out);
 }
 
 static bool gpu_quant_rows(OsmosLedger *l, uint32_t type, const void *src, uint64_t row_bytes, uint32_t V, uint32_t D,

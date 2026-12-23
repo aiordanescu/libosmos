@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "engine_impl.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/ops.h"
 #include "osmos/model/gguf.h"
 #include "osmos/text/answer.h"
@@ -152,6 +153,12 @@ Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_E
     return osmos_fail(err, "int4_dense without int4"), NULL;
   if (o->cpu_threads < 0)
     return osmos_fail(err, "cpu_threads must be >= 0"), NULL;
+  if (o->dense_quant != OSMOS_DQ_NONE && o->dense_quant != OSMOS_DQ_Q8 && o->dense_quant != OSMOS_DQ_Q5K)
+    return osmos_fail(err, "invalid dense_quant mode (%d)", (int)o->dense_quant), NULL;
+  if (o->calib && o->calib[0] && o->dense_quant == OSMOS_DQ_NONE)
+    return osmos_fail(err, "calib requires --q8-dense or --q5k-dense"), NULL;
+  if (o->calib && o->calib[0] && !osmos_calib_check_file(o->calib, m->fam->arch, err))
+    return NULL;
   const char *opt = untaken(m->fam, o);
   if (opt) /* (refused before anything is made, the family named) */
     return engine_named(m->fam, err, osmos_fail(err, "an option it does not take: %s", opt)), NULL;
@@ -214,6 +221,7 @@ void osmos_destroy(Osmos *e)
 {
   if (!e)
     return;
+  osmos_calib_end(e);
   if (e->impl)
     e->fam->destroy(e->impl); /* (the family's build, its borrowed ledger still here) */
   ledger_free(e->ledger, e->samp_scr), ledger_host_free(e->ledger, e->hpick);
@@ -551,3 +559,40 @@ bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_
 }
 
 uint32_t osmos_block(const Osmos *e) { return e ? e->fam->block(e->impl) : 0; }
+
+bool osmos_calib_begin(Osmos *e, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!e)
+    return osmos_fail(err, "calib_begin: NULL engine");
+  if (e->calib_tap)
+    return osmos_fail(err, "calib_begin: calibration already active on this engine");
+  if (g_osmos_calib_tap)
+    return osmos_fail(err, "calib_begin: another engine is already calibrating");
+  if (!e->fam->calib_register)
+    return engine_named(e->fam, err, osmos_fail(err, "activation calibration not wired for this family"));
+  OsmosCalibTap *tap = calib_tap_create(e->ledger, err);
+  if (!tap)
+    return false;
+  if (!e->fam->calib_register(e->impl, tap, err) || !calib_tap_finalize(tap, err))
+    return calib_tap_destroy(tap), false;
+  e->calib_tap = tap;
+  g_osmos_calib_tap = tap;
+  return true;
+}
+
+bool osmos_calib_save(Osmos *e, const char *path, uint32_t samples, size_t *n_written, char err[OSMOS_ERR])
+{
+  osmos_clear(err);
+  if (!e || !e->calib_tap)
+    return osmos_fail(err, "calib_save: calibration is not active");
+  return calib_tap_write(e->calib_tap, path, e->fam->arch, samples, n_written, err);
+}
+
+void osmos_calib_end(Osmos *e)
+{
+  if (!e || !e->calib_tap)
+    return;
+  calib_tap_destroy(e->calib_tap);
+  e->calib_tap = NULL;
+}

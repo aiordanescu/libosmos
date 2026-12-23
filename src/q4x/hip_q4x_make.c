@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mgpu.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/gpu/mm.h"
@@ -47,6 +48,7 @@ void q4x_stage_destroy_body(Q4xForward *f)
   free(f->h_hidx), free(f->h_cnt), free(f->h_ent), free(f->moe_build);
   free(f->bf16r_m), free(f->bf16r_ov), free(f->bf16r_mtp);
   free(f->w4_m), free(f->w4_ov);
+  free(f->dq_m), free(f->dq_ov);
   q4x_free_table(f, f->w->model, f->dev);
   if (f->w->table && f->tab_dev)
     q4x_free_table(f, f->w->table, f->tab_dev);
@@ -157,6 +159,10 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   f->bf16_mm = w->output->type == QTYPE_BF16;
   f->int4 = o->int4;
   f->int4_dense = o->int4_dense;
+  f->dq_mode = o->dense_quant;
+  f->dq_calib = o->calib;
+  f->has_calib = o->calib != NULL;
+  f->calib_id = o->calib ? o->calib->identity : 0ull;
   f->lanes = o->lanes;
   f->no_int8 = o->no_int8;
   f->draft_depth = !o->no_draft_depth;
@@ -252,7 +258,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   uint64_t weights = 0;
   for (size_t i = 0; i < w->model->n_tensors; i++)
     if (!q4x_skip_model(f, &w->model->tensors[i]))
-      weights += w->model->tensors[i].bytes;
+      weights += gpu_tensor_bytes_dq(&w->model->tensors[i], q4x_dq_target(f, &w->model->tensors[i]));
   if (w->table && !f->stream_ngram)
     for (size_t i = 0; i < w->table->n_tensors; i++)
       weights += w->table->tensors[i].bytes;
@@ -260,7 +266,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   if (w->overlay)
     for (size_t i = 0; i < w->overlay->n_tensors; i++)
       if (!q4x_skip_overlay(f, &w->overlay->tensors[i], ov_skip))
-        weights += w->overlay->tensors[i].bytes;
+        weights += gpu_tensor_bytes_dq(&w->overlay->tensors[i], q4x_dq_target(f, &w->overlay->tensors[i]));
   if (mtp && mtp->model != w->model)
     for (size_t i = 0; i < mtp->model->n_tensors; i++)
       if (!q4x_skip_mtp(&mtp->model->tensors[i]))
@@ -283,12 +289,13 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
                !q4x_mtp_buffers(f, err))) ||
       (f->df && (!q4x_upload(f->ledger, NULL, f->df->model, NULL, NULL, &f->df_dev, err) || !q4x_df_buffers(f, err))) ||
       !q4x_repack_w4a4(f, err) || !q4x_repack_bf16r(f, err))
-    return q4x_forward_destroy(f), NULL;
+    return f->dq_calib = NULL, q4x_forward_destroy(f), NULL;
+  f->dq_calib = NULL;
   /* the fixed part, counted (experts_plan's): the tables read, the records' buffers (incl. kv_pool) and recur - not
      the GPU's free memory before and after, which anything else moves */
-  const uint64_t raw_fixed = gpu_table_bytes(w->model, f->dev, NULL) +
+  const uint64_t raw_fixed = gpu_table_bytes_dq(w->model, f->dev, NULL, f->dq_m) +
                              (w->table && f->tab_dev ? gpu_table_bytes(w->table, f->tab_dev, NULL) : 0) +
-                             gpu_table_bytes(w->overlay, f->ov_dev, NULL) +
+                             gpu_table_bytes_dq(w->overlay, f->ov_dev, NULL, f->dq_ov) +
                              (mtp && f->mtp_dev ? gpu_table_bytes(mtp->model, f->mtp_dev, NULL) : 0) +
                              (f->df ? gpu_table_bytes(f->df->model, f->df_dev, NULL) + f->d.bufs.bytes : 0) +
                              f->bufs.bytes + recur_device_bytes(f->recur) + rowread_cache_bytes(f->ple_read);
@@ -436,6 +443,53 @@ void q4x_forward_extra_mem(const Q4xForward *f, uint64_t *vram, uint64_t *ram, u
       st[n++] = s ? (MgpuStageMem){s->device_id, s->layer_lo, s->layer_hi, s->ledger} : (MgpuStageMem){0};
     }
   mgpu_extra_mem(st, n, vram, ram, held, note, note_cap);
+}
+
+void q4x_forward_dq_note(const Q4xForward *f, char *out, size_t cap)
+{
+  if (!out || !cap)
+    return;
+  out[0] = '\0';
+  if (!f || f->dq_mode == OSMOS_DQ_NONE)
+    return;
+  uint32_t nq5 = 0, nq8 = 0, hits = 0;
+  int64_t delta = 0;
+  for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
+    if (f->stages[d])
+    {
+      nq5 += f->stages[d]->dq_stats.n_q5k;
+      nq8 += f->stages[d]->dq_stats.n_q8;
+      hits += f->stages[d]->dq_stats.calib_hits;
+      delta += f->stages[d]->dq_stats.delta_bytes;
+    }
+  osmos_dq_note(f->dq_mode, nq5, nq8, delta, hits, f->has_calib, out, cap);
+}
+
+bool q4x_calib_register(const Q4xForward *f, OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  if (!f || !tap)
+    return osmos_fail(err, "q4x: invalid calibration register arguments");
+  if (f->n_stages > 1u)
+    return osmos_fail(err, "q4x: activation calibration requires a single GPU");
+  const Q4xWeights *w = f->w;
+  for (size_t i = 0; i < w->model->n_tensors; i++)
+  {
+    const GgufTensor *t = &w->model->tensors[i];
+    if (!f->dev || !f->dev[i] || t->n_dims != 2 || t == w->embed || t == w->ple_table || t->dims[0] > UINT32_MAX)
+      continue;
+    if (!calib_tap_add_tensor(tap, t->name, f->dev[i], (uint32_t)t->dims[0], err))
+      return false;
+  }
+  if (w->overlay && f->ov_dev)
+    for (size_t i = 0; i < w->overlay->n_tensors; i++)
+    {
+      const GgufTensor *t = &w->overlay->tensors[i];
+      if (!f->ov_dev[i] || t->n_dims != 2 || t == w->embed || t == w->ple_table || t->dims[0] > UINT32_MAX)
+        continue;
+      if (!calib_tap_add_tensor(tap, t->name, f->ov_dev[i], (uint32_t)t->dims[0], err))
+        return false;
+    }
+  return true;
 }
 
 void q4x_forward_side_spin(Q4xForward *f, uint32_t us)

@@ -38,8 +38,9 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
                    : ops_rms(f->h, D, D, mc5_fv(f, f->w->layer[0].attn_norm), g->rms_eps, n, f->xn, D, f->st)) &&
             mc5_part(f, 10, &t);
   const GgufTensor *ot = f->w->output;
+  const uint32_t oty = mc5_type(f, ot);
   const uint32_t v16 = V & ~15u, rem = V - v16;
-  const bool head_mm = v16 && (!rem || !(V % 8)) && mm_known(ot->type) && mm_fits(ot->type, v16, D);
+  const bool head_mm = v16 && (!rem || !(V % 8)) && mm_known(oty) && mm_fits(oty, v16, D);
   const bool head_x16 = !f->probe && head_mm && kept <= f->x16_rows;
   const bool fuse_out = kept == n && !f->probe && !f->tap && g->n_layers > 0;
   const uint64_t T = f->df ? (uint64_t)f->df->geo.n_taps * D : 0; /* a token's taps (the drafter's) */
@@ -71,11 +72,11 @@ static bool launches(Mc5Forward *f, const Mc5Run *run, uint32_t runs, uint32_t n
     if (ok && head_mm)
     {
       const uint8_t *ow = mc5_dev(f, ot);
-      ok = (head_x16 ? mm_tokens_x16(ot->type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, f->x16, kept, f->st)
-                     : mm_tokens(ot->type, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, head_in, D, kept, f->x16,
+      const uint64_t orb = gpu_tensor_bytes_dq(ot, mc5_dq_type(f, ot)) / V;
+      ok = (head_x16 ? mm_tokens_x16(oty, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, f->x16, kept, f->st)
+                     : mm_tokens(oty, ow, v16, f->logits, V, NULL, 0, NULL, 0, D, head_in, D, kept, f->x16,
                                  f->overflow, false, f->st)) &&
-           (!rem || mv_strided(ot->type, ow + (uint64_t)v16 * (ot->bytes / V), rem, D, head_in, D, kept,
-                               f->logits + v16, V, f->st));
+           (!rem || mv_strided(oty, ow + (uint64_t)v16 * orb, rem, D, head_in, D, kept, f->logits + v16, V, f->st));
     }
     else if (ok)
       ok = mc5_mat(f, ot, V, D, head_in, kept, f->logits);

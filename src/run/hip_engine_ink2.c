@@ -174,12 +174,17 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }
+  OsmosCalib *calib = NULL;
+  if (o->calib && o->calib[0] && !(calib = osmos_calib_open(o->calib, "inkling2", err)))
+    return e_destroy(e), NULL;
   const uint32_t step = osmos_step_tokens(o, INK2_STEP_TOKENS);
   const Ink2Options io = {.max_ctx = o->max_ctx, .max_tokens = step, .picks = e->picks, .mtp = e->mtp,
                           .budget = o->budget, .logit_rows = INK2_LOGIT_ROWS, .values_q8 = o->kv_q8, .ledger = ledger,
                           .profile = o->profile, .no_int8 = o->no_int8, .int4 = o->int4, .int4_dense = o->int4_dense, .dflash = e->df,
-                          .kv_tokens = kv_tokens};
-  if (!(e->f = ink2_forward_create(m->w, &io, err)))
+                          .kv_tokens = kv_tokens, .dense_quant = o->dense_quant, .calib = calib};
+  e->f = ink2_forward_create(m->w, &io, err);
+  osmos_calib_destroy(calib);
+  if (!e->f)
     return e_destroy(e), NULL;
   e->round_tokens =
       osmos_round_tokens_for(ink2_forward_whole(e->f), m->w->geo.n_experts, m->w->geo.n_used, INK2_LOGIT_ROWS, step);
@@ -196,6 +201,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_bytes = ink2_forward_kv_bytes(f), s->kv_pages = ink2_forward_kv_pages(f);
   s->kv_used = ink2_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = ink2_forward_resident_frac(f);
+  ink2_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run, INK2_MAX_RUNS of them at most); a sequence
@@ -281,6 +287,11 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
 static bool e_kv_full(const void *p) { return ink2_forward_kv_full(((const Eng *)p)->f); }
 static bool s_draft_ready(const void *s) { return ink2_seq_draft_ready(s); }
 
+static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  return ink2_calib_register(((const Eng *)p)->f, tap, err);
+}
+
 OSMOS_SEQ_WRAPPERS(ink2_seq_, ink2_seq_reset)
 
 const OsmosFamily osmos_ink2 = {
@@ -302,4 +313,5 @@ const OsmosFamily osmos_ink2 = {
     s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
     e_seed_window,
+    e_calib_register,
 };

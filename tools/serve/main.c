@@ -257,6 +257,8 @@ int main(int argc, char **argv)
                           .no_int8 = a.no_int8,
                           .int4 = a.int4 || a.int4_dense,
                           .int4_dense = a.int4_dense,
+                          .dense_quant = a.q5k_dense ? OSMOS_DQ_Q5K : (a.q8_dense ? OSMOS_DQ_Q8 : OSMOS_DQ_NONE),
+                          .calib = a.calib,
                           .kv_tokens = a.kv_bytes ? 0u : (a.kv_tokens ? a.kv_tokens : auto_kv),
                           .kv_bytes = a.kv_bytes,
                           .keep = a.keep == fx.experts ? 0u : a.keep,
@@ -311,6 +313,8 @@ int main(int argc, char **argv)
       out("NOTE devices: %s\n", kst.devices_note);
     if (kst.recur[0])
       out("NOTE recur: %s\n", kst.recur);
+    if (kst.dense_quant[0])
+      out("NOTE dense-quant: %s\n", kst.dense_quant);
   }
   if (a.vision_rows)
     out("NOTE vision: image rows %u wide, from %s\n", sv.embd, a.vision_rows);

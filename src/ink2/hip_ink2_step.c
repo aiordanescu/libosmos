@@ -95,7 +95,7 @@ static bool run(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, uint
 
   /* Phase C: final norm & LM head on kept rows */
   const uint32_t VR = (uint32_t)W->output->dims[1], V = f->vocab, slot0 = f->n_slots;
-  const uint32_t out_type = ink2_type(W->output);
+  const uint32_t out_type = ink2_mat_type(f, W->output);
   const bool head_mm = ink2_mm_takes(f, out_type, VR, C);
   uint32_t first[INK2_MAX_RUNS], kept = 0;
   for (uint32_t r = 0; r < runs; r++)

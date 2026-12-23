@@ -3,6 +3,7 @@
 #include <stdbool.h>
 
 #include "api.h"
+#include "osmos/model/dense_quant.h"
 
 #define CONFIG_ARGS_MAX 96 /* config_argv's every flag and its NULL */
 #define CONFIG_NUMS_MAX 24 /* bump-allocated numeric string slots for config_argv */
@@ -29,6 +30,8 @@ typedef struct Config
   bool no_int8;
   bool int4;
   bool int4_dense; /* "int4": "dense" (int4 set too) */
+  OsmosDenseQuant dense_quant;
+  char calib[PATH_MAX];
   bool no_draft_depth;
   char keep[16];
   bool profile;

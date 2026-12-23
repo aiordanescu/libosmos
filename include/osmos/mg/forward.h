@@ -11,6 +11,7 @@
 
 #include "osmos/gpu/kept.h"
 #include "osmos/mg/weights.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
 #include "osmos/run/probe.h"
 
@@ -22,6 +23,7 @@ typedef struct MgForward MgForward;
 typedef struct MgSeq MgSeq;
 struct Q4xDflash;
 struct OsmosLedger;
+struct OsmosCalibTap;
 
 typedef enum MgKvType
 {
@@ -50,6 +52,8 @@ typedef struct MgOptions
   struct OsmosLedger *ledger;    /* borrowed GPU/pinned accounting ledger (NULL: uncounted) */
   const struct Q4xDflash *dflash; /* borrowed DFlash-2 drafter (NULL: disabled) */
   uint32_t dflash_window;        /* drafter SWA context ring override (0: file's sliding_window) */
+  OsmosDenseQuant dense_quant;   /* optional on-the-fly GPU dense quantization (OSMOS_DQ_NONE = source precision) */
+  const OsmosCalib *calib;       /* optional borrowed imatrix calibration for dense_quant (NULL = uncalibrated) */
 } MgOptions;
 
 MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OSMOS_ERR]);
@@ -64,6 +68,8 @@ bool mg_forward_kv_full(const MgForward *f);
 bool mg_forward_w4a8(const MgForward *f);
 bool mg_forward_int4(const MgForward *f);
 uint64_t mg_identity(const MgForward *f);
+void mg_forward_dq_note(const MgForward *f, char *out, size_t cap);
+bool mg_calib_register(const MgForward *f, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
 
 MgSeq *mg_seq_create(MgForward *f, char err[OSMOS_ERR]);
 void mg_seq_destroy(MgSeq *s);

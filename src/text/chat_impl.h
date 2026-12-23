@@ -63,5 +63,11 @@ bool chat_tools(JsonBuf *b, const Json *tools, char *err);
 /* an assistant message's tool calls: "\n\n" and its DSML calls block */
 bool chat_calls(JsonBuf *b, const Json *calls, char *err);
 
+/* DSML attribute value: non-empty, no control chars (< 0x20, incl. NUL/CR/LF), '"', '<' or '>' */
+static inline bool chat_dsml_attr_ok(const char *s, size_t n)
+{
+  return chat_name_clean(s, n) && !memchr(s, '"', n);
+}
+
 /* a tool name and its namespace (encoding.py's _split_tool_name): the qualified "ns::name" into out, or why not */
 bool chat_tool_name(const char *name, size_t nlen, const char *ns, size_t nslen, JsonBuf *out, char *err);

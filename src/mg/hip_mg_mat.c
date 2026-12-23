@@ -3,9 +3,10 @@
 #include "osmos/gpu/mm.h"
 #include "osmos/run/gpu.h"
 
-bool mg_mm_takes(const GgufTensor *t, uint32_t rows, uint32_t cols)
+bool mg_mm_takes(const MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols)
 {
-  return t && mm_known(t->type) && mm_fits(t->type, rows, cols);
+  const uint32_t type = mg_type(f, t);
+  return t && mm_known(type) && mm_fits(type, rows, cols);
 }
 
 bool mg_mat_fq4_or_fb(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x,
@@ -23,7 +24,7 @@ bool mg_mat_fq4_or_fb(MgForward *f, const GgufTensor *t, uint32_t rows, uint32_t
                        .x16_tokens = f->x16_rows,
                        .allow_bf16_mm = false,
                        .prefer_mm_tile = true};
-  return gpu_mat_on(&c, t->type, false, mg_dev(f, t), rows, cols, x, cols, n, y, rows, true, x16_ready);
+  return gpu_mat_on(&c, mg_type(f, t), false, mg_dev(f, t), rows, cols, x, cols, n, y, rows, true, x16_ready);
 }
 
 bool mg_mat_pair_or_fb(MgForward *f, const GgufTensor *t0, uint32_t r0, float *y0, const GgufTensor *t1, uint32_t r1,
@@ -41,8 +42,8 @@ bool mg_mat_pair_or_fb(MgForward *f, const GgufTensor *t0, uint32_t r0, float *y
                        .x16_tokens = f->x16_rows,
                        .allow_bf16_mm = false,
                        .prefer_mm_tile = true};
-  return gpu_mat_pair(&c, t0->type, false, mg_dev(f, t0), r0, y0, r0, t1->type, false, mg_dev(f, t1), r1, y1, r1, cols,
-                      x, cols, n, true, x16_ready);
+  return gpu_mat_pair(&c, mg_type(f, t0), false, mg_dev(f, t0), r0, y0, r0, mg_type(f, t1), false, mg_dev(f, t1), r1,
+                      y1, r1, cols, x, cols, n, true, x16_ready);
 }
 
 bool mg_seen(MgForward *f, const char *step, int layer, void *dev, uint64_t n, bool ints)

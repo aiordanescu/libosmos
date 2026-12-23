@@ -12,7 +12,8 @@ bool hy4_is_w4(const Hy4Forward *f, const GgufTensor *t)
 
 bool hy4_mm_ok(const Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols)
 {
-  return t && !hy4_is_w4(f, t) && mm_known(t->type) && mm_fits(t->type, rows, cols);
+  const uint32_t ty = t ? hy4_type(f, t) : 0u;
+  return t && !hy4_is_w4(f, t) && mm_known(ty) && mm_fits(ty, rows, cols);
 }
 
 static GpuMatCtx hy4_mat_ctx(Hy4Forward *f, uint32_t cols)
@@ -37,23 +38,26 @@ bool hy4_mat(Hy4Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, c
              bool read)
 {
   const GpuMatCtx c = hy4_mat_ctx(f, cols);
-  return gpu_mat_one(&c, t->type, hy4_is_w4(f, t), hy4_dev(f, t), rows, cols, x, cols, n, y, rows, read);
+  const bool w4 = hy4_is_w4(f, t);
+  return gpu_mat_one(&c, w4 ? t->type : hy4_type(f, t), w4, hy4_dev(f, t), rows, cols, x, cols, n, y, rows, read);
 }
 
 bool hy4_mat_on(Hy4Forward *f, const GgufTensor *t, uint32_t rows, float *y, const float *x, uint32_t cols, uint32_t n,
                 bool read, bool *ready)
 {
   const GpuMatCtx c = hy4_mat_ctx(f, cols);
-  return gpu_mat_on(&c, t->type, hy4_is_w4(f, t), hy4_dev(f, t), rows, cols, x, cols, n, y, rows, read, ready);
+  const bool w4 = hy4_is_w4(f, t);
+  return gpu_mat_on(&c, w4 ? t->type : hy4_type(f, t), w4, hy4_dev(f, t), rows, cols, x, cols, n, y, rows, read, ready);
 }
 
 bool hy4_mat_pair(Hy4Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
                   float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready)
 {
   const GpuMatCtx c = hy4_mat_ctx(f, cols);
-  return gpu_mat_pair(&c, t0->type, hy4_is_w4(f, t0), hy4_dev(f, t0), rows0, y0, rows0, t1 ? t1->type : 0u,
-                      t1 ? hy4_is_w4(f, t1) : false, t1 ? hy4_dev(f, t1) : NULL, rows1, y1, rows1, cols, x, cols, n,
-                      read, ready);
+  const bool w4_0 = hy4_is_w4(f, t0), w4_1 = t1 ? hy4_is_w4(f, t1) : false;
+  return gpu_mat_pair(&c, w4_0 ? t0->type : hy4_type(f, t0), w4_0, hy4_dev(f, t0), rows0, y0, rows0,
+                      t1 ? (w4_1 ? t1->type : hy4_type(f, t1)) : 0u, w4_1, t1 ? hy4_dev(f, t1) : NULL, rows1, y1,
+                      rows1, cols, x, cols, n, read, ready);
 }
 
 bool hy4_joint(Hy4Forward *f, const GpuJoint *j, uint32_t cols, const float *x, float *out)
