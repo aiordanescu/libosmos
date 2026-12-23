@@ -278,6 +278,8 @@ int main(int argc, char **argv)
     const bool eok = jb && request_read_with(jb, api.d, false, api.preserve_thinking, api.preserve_set, 0.0, 1.0, 0,
                                              0.0, API_TREE_MAX, NULL, NULL, &prq, err);
     const bool valid_eff = eok && prq.mode == CHAT_THINKING && prq.level[0];
+    if (valid_eff) /* the dialect's own word: an alias it maps (medium -> high) is not one its renderer takes */
+      snprintf(api.reasoning_effort, sizeof api.reasoning_effort, "%s", prq.level);
     request_free(&prq);
     json_free(jb);
     if (!valid_eff)
@@ -287,7 +289,6 @@ int main(int argc, char **argv)
       rc = cli_die(probe);
       goto cleanup;
     }
-    snprintf(api.reasoning_effort, sizeof api.reasoning_effort, "%s", c.reasoning_effort);
   }
   if (!vision_of(&api, &c, !cli.want_check, err))
   {

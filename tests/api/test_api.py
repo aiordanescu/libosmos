@@ -2387,6 +2387,42 @@ class Qwen4Api(Served, unittest.TestCase):
         self.assertEqual(argv[argv.index("--eos") + 1], ids(IM_END, QWEN4))
         self.assertEqual(argv[argv.index("--answer-after") + 1], "</think>")
 
+    def test_0b_config_effort_alias_is_the_dialects_word(self):
+        # osmos.json's reasoning_effort takes the words a request does: an alias renders as the level it maps to
+        for word, level in (("medium", "high"), ("minimal", "low"), ("xhigh", "xhigh")):
+            with self.subTest(word), tempfile.TemporaryDirectory(prefix="osmos_q4_eff_") as d:
+                cfg = os.path.join(d, "osmos.json")
+                with open(cfg, "w") as f:
+                    json.dump({"pack": "p", "model": QWEN4, "max_context": 4096, "no_guess": True,
+                               "reasoning_effort": word}, f)
+                for name, content in (("reply", ids("ok</think>ok" + IM_END, QWEN4) + "\nstop"), ("pace", "0.001"),
+                                      ("ready", "")):
+                    with open(os.path.join(d, name), "w") as f:
+                        f.write(content)
+                proc, port = start_api(cfg, d)
+                try:
+                    msgs = [{"role": "user", "content": "hi"}]
+                    for _ in range(200):
+                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        c.request("GET", "/health")
+                        st = c.getresponse().status
+                        c.close()
+                        if st == 200:
+                            break
+                        time.sleep(0.02)
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("POST", "/v1/chat/completions", body=json.dumps({"messages": msgs}),
+                              headers={"Content-Type": "application/json"})
+                    resp = c.getresponse()
+                    self.assertEqual(resp.status, 200, resp.read())
+                    resp.read()
+                    c.close()
+                    with open(os.path.join(d, "log")) as f:
+                        gen = [l for l in f.read().splitlines() if l.startswith("GEN ")][-1].split()[-1]
+                    self.assertEqual(gen, self.prompt(msgs, effort=level))
+                finally:
+                    stop_api(proc)
+
     def test_1_default_high_and_stream(self):
         self.ready()
         self.reply("let me think</think>The answer is 4, 🦀 é." + IM_END)
