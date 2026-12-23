@@ -523,6 +523,15 @@ int main(void)
     assert(strstr(out.p, "<|start|>tool search<|message|><tool_output name=\"search\">\nfound\n</tool_output><|eot|>") !=
            NULL);
     free(out.p), json_free(cid_msgs), json_free(tools);
+
+    /* 4. omitted-type image_url / image parts emit <|patch|> (parity with tools/api/image.c) */
+    Json *img_msgs = must_json(
+        "[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}},"
+        "{\"type\":\"text\",\"text\":\"read\"}]}]");
+    out = (JsonBuf){0};
+    assert(musechat_render(img_msgs, NULL, NULL, "low", &out, err));
+    assert(strstr(out.p, "<|start|>user<|message|>" MUSECHAT_IMAGE "read<|eot|>") != NULL);
+    free(out.p), json_free(img_msgs);
   }
   printf("[test_chat_muse] ok\n");
   return 0;

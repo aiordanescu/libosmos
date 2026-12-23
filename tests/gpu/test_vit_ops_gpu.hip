@@ -148,7 +148,24 @@ static void bias_act() {
       }
   }
   CHECK(host(ovf, 1)[0] == 0);
-  std::printf("  bias + GELU (tanh, erf): within f16's rounding of double, its two parts within 2e-6, the pad zero\n");
+  // Regression for gridDim.y > 65535 (e.g. Muse --vision-tokens 16384 -> 65536 ViT patches): n > 65535 must work
+  {
+    const uint32_t bn = 65552, bc = 16, bx = 16;
+    std::vector<float> by((size_t) bn * bc, 0.0f), bb(bc, 0.25f);
+    by[0] = 1.0f;
+    by[(size_t) (bn - 1) * bc + (bc - 1)] = -1.5f;
+    float *dby = dev(by), *dbb = dev(bb);
+    _Float16 *bhi = (_Float16*) zeros((size_t) bn * bx * 2), *blo = (_Float16*) zeros((size_t) bn * bx * 2);
+    CHECK(vit_bias_act(dby, bn, bc, bc, dbb, VIT_GELU_ERF, bhi, blo, bx, ovf, nullptr));
+    auto bh = host(bhi, (size_t) bn * bx);
+    const double z0 = 1.25, r0 = 0.5 * z0 * (1.0 + std::erf(z0 / std::sqrt(2.0)));
+    const double z1 = -1.25, r1 = 0.5 * z1 * (1.0 + std::erf(z1 / std::sqrt(2.0)));
+    CHECK(std::fabs(h2f(bh[mm::x16_at(0, 0, bx)]) - r0) <= 2e-3);
+    CHECK(std::fabs(h2f(bh[mm::x16_at(bn - 1, bc - 1, bx)]) - r1) <= 2e-3);
+    CHECK(host(ovf, 1)[0] == 0);
+    (void) hipFree(dby), (void) hipFree(dbb), (void) hipFree(bhi), (void) hipFree(blo);
+  }
+  std::printf("  bias + GELU (tanh, erf, n=65552): within f16's rounding of double, its two parts within 2e-6, the pad zero\n");
   (void) hipFree(dy), (void) hipFree(db), (void) hipFree(x16), (void) hipFree(lo16), (void) hipFree(ovf);
 }
 

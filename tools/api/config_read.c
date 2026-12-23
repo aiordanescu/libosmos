@@ -231,6 +231,8 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return config_vision(c, cfg_dir, v, err);
   if (!strcmp(k, "rope_stages"))
     return config_str_val(v, c->rope_stages, sizeof c->rope_stages, k, err);
+  if (!strcmp(k, "reasoning_effort"))
+    return config_str_val(v, c->reasoning_effort, sizeof c->reasoning_effort, k, err);
   if (!strcmp(k, "kv_gb"))
     return config_num_val(v, &c->kv_gb, k, err) &&
            (c->kv_gb <= CONFIG_GIB_MAX || config_fail(err, "a positive number of GiB", k));

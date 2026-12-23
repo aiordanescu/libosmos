@@ -17,7 +17,7 @@
 
 #define IMAGE_BYTES_MAX (512ull << 20)
 #define IMAGE_PIXELS_MAX (1ull << 26) /* 8192 x 8192 */
-#define CACHE_BYTES_MAX (128ull << 20)
+#define CACHE_BYTES_MAX (512ull << 20)
 #define CACHE_SLOTS_MAX 32u
 #define VISION_FNV_SEED2 (FNV_SEED ^ 0x9e3779b97f4a7c15ull)
 
@@ -213,7 +213,8 @@ bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint6
   Encoder *c = calloc(1, sizeof *c);
   if (!c)
     return osmos_fail(err, "out of memory");
-  const OsmosVisionOpts o = {mmproj, OSMOS_VISION_QWEN_MIN_PIXELS, (uint64_t)tokens * VISION_QWEN_TOKEN_PX,
+  const uint32_t init_tok = tokens ? tokens : 1024u;
+  const OsmosVisionOpts o = {mmproj, OSMOS_VISION_QWEN_MIN_PIXELS, (uint64_t)init_tok * VISION_QWEN_TOKEN_PX,
                               IMAGE_PIXELS_MAX, true};
   if (!(c->ledger = ledger_create(ram_kept, err)) || !(c->v = osmos_vision_create(&o, c->ledger, err)))
   {
@@ -229,15 +230,18 @@ bool images_encoder(ImageSource *src, const char *mmproj, uint32_t tokens, uint6
     encoder_destroy(c);
     return false;
   }
-  /* --vision-tokens counts merged patches: rescale pixel bounds to this projector's actual patch * merge size */
+  /* --vision-tokens counts merged patches (0: projector native default — 4096 Muse, 1024 Qwen/Pixtral) */
+  const uint32_t eff_tokens = tokens ? tokens : osmos_vision_default_tokens(c->v);
   const uint64_t token_px = (uint64_t)(patch * merge) * (patch * merge);
-  if (token_px != VISION_QWEN_TOKEN_PX)
+  const uint64_t want_max = (uint64_t)eff_tokens * token_px;
+  uint64_t want_min = (uint64_t)OSMOS_VISION_MIN_TOKENS * token_px;
+  if (want_min > want_max)
+    want_min = want_max;
+  if (want_max != o.max_pixels || want_min != o.min_pixels)
   {
     OsmosVisionOpts own = o;
-    own.min_pixels = (uint64_t)OSMOS_VISION_MIN_TOKENS * token_px;
-    own.max_pixels = (uint64_t)tokens * token_px;
-    if (own.min_pixels > own.max_pixels)
-      own.min_pixels = own.max_pixels;
+    own.min_pixels = want_min;
+    own.max_pixels = want_max;
     osmos_vision_destroy(c->v);
     if (!(c->v = osmos_vision_create(&own, c->ledger, err)))
     {

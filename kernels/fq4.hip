@@ -109,7 +109,10 @@ __global__ __launch_bounds__(256) void repack_q4k_kernel(const uint8_t* __restri
   }
 }
 
-// --- Activation quantization (per-32-element wave symmetric int8 + exact per-256 F32 group sum) ---
+// --- Activation quantization (per-32-element wave symmetric int8 + quantized per-256 F32 group sum) ---
+// Computing each 32-element sub-block sum from quantized activations sx * sum(qi) cancels the -dm_w * sum(e)
+// common-mode quantization error against d_w * sum(q_w * x_hat) (8.6x-15.2x MSE reduction on Muse Q4_K weights)
+// and makes the 32-element sum exact & associative across HIP, CUDA, and all fused SwiGLU layouts.
 
 constexpr uint32_t kActGroup = FQ4_ACT_GROUP;  // 32 (8 sub-groups per 256-col block)
 constexpr uint32_t kSubPerBlk = kGroup / kActGroup;  // 8
@@ -120,9 +123,9 @@ __device__ inline float wave_max32(float v) {
   return v;
 }
 
-__device__ inline float wave_sum32(float v) {
+__device__ inline int wave_sum32_i32(int v) {
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor(v, o, 32));
+  for (int o = 16; o > 0; o >>= 1) v += (int) osmos_shfl_xor_u32((uint32_t) v, o);
   return v;
 }
 
@@ -152,7 +155,7 @@ __device__ inline void quant_group256_gs32(float v, uint32_t tid, float* lds_sum
   int8_t qi;
   quant_wave_i8(v, sx, qi);
   q_out[tid] = qi;
-  const float wsum = wave_sum32(v);
+  const float wsum = sx * (float) wave_sum32_i32((int) qi);
   if (lane == 0u) {
     sx_out8[wave] = sx;
     lds_sum[wave] = wsum;
@@ -189,7 +192,7 @@ __device__ inline void quant_val_to_act(float v, uint32_t b, uint32_t tid, uint3
   int8_t qi;
   quant_wave_i8(v, sx, qi);
   qr[(uint64_t) b * kGroup + tid] = qi;
-  const float wsum = wave_sum32(v);
+  const float wsum = sx * (float) wave_sum32_i32((int) qi);
   if (lane == 0u) {
     sr[(uint64_t) b * kSubPerBlk + wave] = sx;
     lds_sum[b * kSubPerBlk + wave] = wsum;
@@ -958,21 +961,6 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_sudot4(
   }
 }
 
-// Exact binary-tree reduction matching wave_sum32 (xor 16 -> 8 -> 4 -> 2 -> 1) across a wave's 32 rows held as
-// s0[0..7] (rows 2j + hf) and s1[0..7] (rows 16 + 2j + hf) across paired lanes (lr, lr + 16).
-__device__ inline float exact_tree_sum32_pair(const float* s0, const float* s1) {
-  float p[8];
-#pragma unroll
-  for (int j = 0; j < 8; j++) p[j] = __fadd_rn(s0[j], s1[j]);
-  float q[4];
-#pragma unroll
-  for (int j = 0; j < 4; j++) q[j] = __fadd_rn(p[j], p[j + 4]);
-  const float r0 = __fadd_rn(q[0], q[2]);
-  const float r1 = __fadd_rn(q[1], q[3]);
-  const float e = __fadd_rn(r0, r1);
-  return __fadd_rn(e, osmos_other_half(e));
-}
-
 // Fused gate+up+SwiGLU WMMA with full-block B-in-LDS (8g, 1 barrier/block, <=10 KB LDS) and register-local exact gs=32
 // quantization (eliminates 32 KB sw_lds, ~2x faster prefill & ~1.6x faster S=4/8 verify, 0-ULP bit-exact).
 template <int RN, int SWIZ>
@@ -1103,30 +1091,33 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_wmma(
     }
     const bool has_nan = (nan_f | osmos_shfl_xor_u32(nan_f, 16)) != 0u;
     am = fmaxf(am, osmos_other_half(am));
-    const float wsum = exact_tree_sum32_pair(sw0[rn], sw1[rn]);
-    if (tok_ok[rn]) {
-      float sx = am > 0.0f ? am / 127.0f : 0.0f;
-      const float inv_raw = am > 0.0f ? 127.0f / am : 0.0f;
-      const bool sub_ovf = !isfinite(inv_raw);
-      if (sub_ovf) sx = 0.0f;
-      const float inv = (has_nan || sub_ovf) ? 0.0f : inv_raw;
-      if (has_nan) sx = __builtin_nanf("");
-      int8_t* qdst = oaq + (uint64_t) tok_id[rn] * out_cols + (uint64_t) ob * kGroup + wave * 32u;
+    float sx = am > 0.0f ? am / 127.0f : 0.0f;
+    const float inv_raw = am > 0.0f ? 127.0f / am : 0.0f;
+    const bool sub_ovf = !isfinite(inv_raw);
+    if (sub_ovf) sx = 0.0f;
+    const float inv = (has_nan || sub_ovf) ? 0.0f : inv_raw;
+    if (has_nan) sx = __builtin_nanf("");
+    int8_t* qdst = tok_ok[rn] ? (oaq + (uint64_t) tok_id[rn] * out_cols + (uint64_t) ob * kGroup + wave * 32u) : nullptr;
+    int qsum_half = 0;
 #pragma unroll
-      for (int j = 0; j < 8; j++) {
-        int q0 = inv > 0.0f ? (isfinite(sw0[rn][j]) ? (int) rintf(sw0[rn][j] * inv) : (sw0[rn][j] > 0.0f ? 127 : -127)) : 0;
-        if (q0 > 127) q0 = 127;
-        if (q0 < -127) q0 = -127;
+    for (int j = 0; j < 8; j++) {
+      int q0 = inv > 0.0f ? (isfinite(sw0[rn][j]) ? (int) rintf(sw0[rn][j] * inv) : (sw0[rn][j] > 0.0f ? 127 : -127)) : 0;
+      if (q0 > 127) q0 = 127;
+      if (q0 < -127) q0 = -127;
+      int q1 = inv > 0.0f ? (isfinite(sw1[rn][j]) ? (int) rintf(sw1[rn][j] * inv) : (sw1[rn][j] > 0.0f ? 127 : -127)) : 0;
+      if (q1 > 127) q1 = 127;
+      if (q1 < -127) q1 = -127;
+      qsum_half += q0 + q1;
+      if (qdst) {
         qdst[2 * j + hf] = (int8_t) q0;
-        int q1 = inv > 0.0f ? (isfinite(sw1[rn][j]) ? (int) rintf(sw1[rn][j] * inv) : (sw1[rn][j] > 0.0f ? 127 : -127)) : 0;
-        if (q1 > 127) q1 = 127;
-        if (q1 < -127) q1 = -127;
         qdst[16 + 2 * j + hf] = (int8_t) q1;
       }
-      if (hf == 0u) {
-        oasx[(uint64_t) tok_id[rn] * out_ns + (uint64_t) ob * kSubPerBlk + wave] = sx;
-        sSum[(uint32_t) rn * kTile + lr][wave] = wsum;
-      }
+    }
+    const int qsum = qsum_half + (int) osmos_shfl_xor_u32((uint32_t) qsum_half, 16);
+    const float wsum = sx * (float) qsum;
+    if (tok_ok[rn] && hf == 0u) {
+      oasx[(uint64_t) tok_id[rn] * out_ns + (uint64_t) ob * kSubPerBlk + wave] = sx;
+      sSum[(uint32_t) rn * kTile + lr][wave] = wsum;
     }
   }
   __syncthreads();
@@ -1354,31 +1345,35 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split(
       }
       const bool has_nan = (nan_f | osmos_shfl_xor_u32(nan_f, 16)) != 0u;
       am = fmaxf(am, osmos_other_half(am));
-      const float wsum = exact_tree_sum32_pair(sw, sw1);
-      if (full_n || gt < n_tok) {
-        float sx = am > 0.0f ? am / 127.0f : 0.0f;
-        const float inv_raw = am > 0.0f ? 127.0f / am : 0.0f;
-        const bool sub_ovf = !isfinite(inv_raw);
-        if (sub_ovf) sx = 0.0f;
-        const float inv = (has_nan || sub_ovf) ? 0.0f : inv_raw;
-        if (has_nan) sx = __builtin_nanf("");
-        const uint32_t sub_idx = bx * 2u + pair;
-        int8_t* qdst = oaq + (uint64_t) gt * out_cols + (uint64_t) sub_idx * 32u;
+      float sx = am > 0.0f ? am / 127.0f : 0.0f;
+      const float inv_raw = am > 0.0f ? 127.0f / am : 0.0f;
+      const bool sub_ovf = !isfinite(inv_raw);
+      if (sub_ovf) sx = 0.0f;
+      const float inv = (has_nan || sub_ovf) ? 0.0f : inv_raw;
+      if (has_nan) sx = __builtin_nanf("");
+      const uint32_t sub_idx = bx * 2u + pair;
+      const bool row_ok = full_n || gt < n_tok;
+      int8_t* qdst = row_ok ? (oaq + (uint64_t) gt * out_cols + (uint64_t) sub_idx * 32u) : nullptr;
+      int qsum_half = 0;
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-          int q0 = inv > 0.0f ? (isfinite(sw[j]) ? (int) rintf(sw[j] * inv) : (sw[j] > 0.0f ? 127 : -127)) : 0;
-          if (q0 > 127) q0 = 127;
-          if (q0 < -127) q0 = -127;
+      for (int j = 0; j < 8; j++) {
+        int q0 = inv > 0.0f ? (isfinite(sw[j]) ? (int) rintf(sw[j] * inv) : (sw[j] > 0.0f ? 127 : -127)) : 0;
+        if (q0 > 127) q0 = 127;
+        if (q0 < -127) q0 = -127;
+        int q1 = inv > 0.0f ? (isfinite(sw1[j]) ? (int) rintf(sw1[j] * inv) : (sw1[j] > 0.0f ? 127 : -127)) : 0;
+        if (q1 > 127) q1 = 127;
+        if (q1 < -127) q1 = -127;
+        qsum_half += q0 + q1;
+        if (qdst) {
           qdst[2 * j + hf] = (int8_t) q0;
-          int q1 = inv > 0.0f ? (isfinite(sw1[j]) ? (int) rintf(sw1[j] * inv) : (sw1[j] > 0.0f ? 127 : -127)) : 0;
-          if (q1 > 127) q1 = 127;
-          if (q1 < -127) q1 = -127;
           qdst[16 + 2 * j + hf] = (int8_t) q1;
         }
-        if (hf == 0u) {
-          oasx[(uint64_t) gt * out_ns + sub_idx] = sx;
-          oaxsum_part[(uint64_t) gt * out_ns + sub_idx] = wsum;
-        }
+      }
+      const int qsum = qsum_half + (int) osmos_shfl_xor_u32((uint32_t) qsum_half, 16);
+      const float wsum = sx * (float) qsum;
+      if (row_ok && hf == 0u) {
+        oasx[(uint64_t) gt * out_ns + sub_idx] = sx;
+        oaxsum_part[(uint64_t) gt * out_ns + sub_idx] = wsum;
       }
     }
     __syncthreads();
@@ -1784,16 +1779,21 @@ __device__ inline osmos_i8 fq4_mma_u8s8_k32(Fq4A32 a, Fq4B32 b) {
   return osmos_i8{d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]};
 }
 
-// Exact 5-step binary-tree reduction matching wave_sum32 (xor 16 -> 8 -> 4 -> 2 -> 1) for a token held across
-// lanes with fixed q = lane & 3 and g = lane >> 2 in 0..7: rows {g, g+8, 16+g, 24+g}.
-__device__ inline float exact_tree_sum32_cuda(float r0, float r1, float r2, float r3) {
-  const float p0 = __fadd_rn(r0, r2);
-  const float p1 = __fadd_rn(r1, r3);
-  float v = __fadd_rn(p0, p1);
-  v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, 16));
-  v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
-  v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
-  return v;
+// Exact integer reduction across lanes with fixed q = lane & 3 and g = lane >> 2 in 0..7: rows {g, g+8, 16+g, 24+g}.
+__device__ inline int sum32_g_i32_cuda(int q0, int q1, int q2, int q3) {
+  int s = (q0 + q1) + (q2 + q3);
+  s += __shfl_xor_sync(0xFFFFFFFFu, s, 16);
+  s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+  s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+  return s;
+}
+
+__device__ inline bool any_nan32_g_cuda(float a, float b, float c, float d) {
+  uint32_t m = (uint32_t) (isnan(a) || isnan(b) || isnan(c) || isnan(d));
+  m |= __shfl_xor_sync(0xFFFFFFFFu, m, 16);
+  m |= __shfl_xor_sync(0xFFFFFFFFu, m, 8);
+  m |= __shfl_xor_sync(0xFFFFFFFFu, m, 4);
+  return m != 0u;
 }
 
 __device__ inline float max32_g_cuda(float a, float b, float c, float d) {
@@ -2134,14 +2134,11 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_sudot4_split_cuda(
   __syncthreads();
   if (wave == 0u) {
     const float v = sw_lds[lane];
-    const float amax = wave_max32(fabsf(v));
-    const float sx = amax > 0.0f ? amax / 127.0f : 0.0f;
-    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-    int qi = (int) rintf(v * inv);
-    if (qi > 127) qi = 127;
-    if (qi < -127) qi = -127;
-    oaq[(uint64_t) sub_idx * 32u + lane] = (int8_t) qi;
-    const float wsum = wave_sum32(v);
+    float sx;
+    int8_t qi;
+    quant_wave_i8(v, sx, qi);
+    oaq[(uint64_t) sub_idx * 32u + lane] = qi;
+    const float wsum = sx * (float) wave_sum32_i32((int) qi);
     if (lane == 0u) {
       oasx[sub_idx] = sx;
       oaxsum_part[sub_idx] = wsum;
@@ -2683,22 +2680,28 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split_cuda(
 #pragma unroll
       for (int e = 0; e < 4; e++) {
         const float r0 = sw[ia[e]], r1 = sw[ib[e]], r2 = sw1[ia[e]], r3 = sw1[ib[e]];
+        const bool has_nan = any_nan32_g_cuda(r0, r1, r2, r3);
         const float am = max32_g_cuda(r0, r1, r2, r3);
-        const float wsum = exact_tree_sum32_cuda(r0, r1, r2, r3);
+        float sx = am > 0.0f ? am / 127.0f : 0.0f;
+        const float inv_raw = am > 0.0f ? 127.0f / am : 0.0f;
+        const bool sub_ovf = !isfinite(inv_raw);
+        if (sub_ovf) sx = 0.0f;
+        const float inv = (has_nan || sub_ovf) ? 0.0f : inv_raw;
+        if (has_nan) sx = __builtin_nanf("");
+        auto qclip = [&](float v) -> int8_t {
+          int qi = inv > 0.0f ? (isfinite(v) ? (int) rintf(v * inv) : (v > 0.0f ? 127 : -127)) : 0;
+          if (qi > 127) qi = 127;
+          if (qi < -127) qi = -127;
+          return (int8_t) qi;
+        };
+        const int8_t q0 = qclip(r0), q1 = qclip(r1), q2 = qclip(r2), q3 = qclip(r3);
+        const float wsum = sx * (float) sum32_g_i32_cuda((int) q0, (int) q1, (int) q2, (int) q3);
         if (full_n || dt[e] < n_tok) {
-          const float sx = am > 0.0f ? am / 127.0f : 0.0f;
-          const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-          auto qclip = [&](float v) -> int8_t {
-            int qi = (int) rintf(v * inv);
-            if (qi > 127) qi = 127;
-            if (qi < -127) qi = -127;
-            return (int8_t) qi;
-          };
           int8_t* qdst = oaq + (uint64_t) dt[e] * out_cols + (uint64_t) sub_idx * 32u;
-          qdst[g_row] = qclip(r0);
-          qdst[8u + g_row] = qclip(r1);
-          qdst[16u + g_row] = qclip(r2);
-          qdst[24u + g_row] = qclip(r3);
+          qdst[g_row] = q0;
+          qdst[8u + g_row] = q1;
+          qdst[16u + g_row] = q2;
+          qdst[24u + g_row] = q3;
           if (g_row == 0u) {
             oasx[(uint64_t) dt[e] * out_ns + sub_idx] = sx;
             oaxsum_part[(uint64_t) dt[e] * out_ns + sub_idx] = wsum;
@@ -3232,20 +3235,26 @@ __global__ __launch_bounds__(384, 1) void fq4_gate_up_swiglu_tma_ws_cuda(
       const float r1 = silu_f(sh.e.gu[0][wc][rm0][rn][lane][ib]) * sh.e.gu[1][wc][rm0][rn][lane][ib];
       const float r2 = silu_f(sh.e.gu[0][wc][rm0 + 1][rn][lane][ia]) * sh.e.gu[1][wc][rm0 + 1][rn][lane][ia];
       const float r3 = silu_f(sh.e.gu[0][wc][rm0 + 1][rn][lane][ib]) * sh.e.gu[1][wc][rm0 + 1][rn][lane][ib];
+      const bool has_nan = any_nan32_g_cuda(r0, r1, r2, r3);
       const float am = max32_g_cuda(r0, r1, r2, r3);
-      const float wsum = exact_tree_sum32_cuda(r0, r1, r2, r3);
-      const float sx = am > 0.0f ? am / 127.0f : 0.0f;
-      const float inv = am > 0.0f ? 127.0f / am : 0.0f;
-      auto qclip = [&](float v) -> uint8_t {
-        int qi = (int) rintf(v * inv);
+      float sx = am > 0.0f ? am / 127.0f : 0.0f;
+      const float inv_raw = am > 0.0f ? 127.0f / am : 0.0f;
+      const bool sub_ovf = !isfinite(inv_raw);
+      if (sub_ovf) sx = 0.0f;
+      const float inv = (has_nan || sub_ovf) ? 0.0f : inv_raw;
+      if (has_nan) sx = __builtin_nanf("");
+      auto qclip = [&](float v) -> int8_t {
+        int qi = inv > 0.0f ? (isfinite(v) ? (int) rintf(v * inv) : (v > 0.0f ? 127 : -127)) : 0;
         if (qi > 127) qi = 127;
         if (qi < -127) qi = -127;
-        return (uint8_t) (int8_t) qi;
+        return (int8_t) qi;
       };
-      sh.e.qbuf[wave][q_col][g_row] = qclip(r0);
-      sh.e.qbuf[wave][q_col][8u + g_row] = qclip(r1);
-      sh.e.qbuf[wave][q_col][16u + g_row] = qclip(r2);
-      sh.e.qbuf[wave][q_col][24u + g_row] = qclip(r3);
+      const int8_t q0 = qclip(r0), q1 = qclip(r1), q2 = qclip(r2), q3 = qclip(r3);
+      const float wsum = sx * (float) sum32_g_i32_cuda((int) q0, (int) q1, (int) q2, (int) q3);
+      sh.e.qbuf[wave][q_col][g_row] = (uint8_t) q0;
+      sh.e.qbuf[wave][q_col][8u + g_row] = (uint8_t) q1;
+      sh.e.qbuf[wave][q_col][16u + g_row] = (uint8_t) q2;
+      sh.e.qbuf[wave][q_col][24u + g_row] = (uint8_t) q3;
       asm volatile("bar.warp.sync 0xffffffff;\n" ::: "memory");
       if (dte < n_tok) {
         uint32_t* qdst32 = (uint32_t*) (oaq + (uint64_t) dte * out_cols + (uint64_t) sub_idx * 32u);

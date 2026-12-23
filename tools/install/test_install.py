@@ -269,11 +269,11 @@ class Manifest(unittest.TestCase):
                          [f"m5-flash-{i}" for i in range(1, 9)] + ["picks-m5-flash", "m5-flash-dense-q5k", "m5-flash-mmproj-bf16"])
         mg = m["packs"]["muse-glimmer-1.5"]  # 0.33.0: Meta Muse-Glimmer-1.5-30B INT4-QAT + DFlash-2 (B=16) & ViT-G/14
         self.assertEqual((mg["shards"], mg["gpu_gib"], mg["table"], mg["picks"], mg["drafter"], mg["drafter_kind"],
-                          mg["overlay"], mg["mmproj"]),
+                          mg["overlay"], mg["mmproj"], mg.get("vision_tokens")),
                          (["muse-glimmer-1.5-q4k"], 25, None, None, ["muse-glimmer-1.5-dflash2"], "dflash2", None,
-                          "muse-glimmer-1.5-mmproj"))
+                          "muse-glimmer-1.5-mmproj", 4096))
         self.assertEqual(mg["settings"], {"max_context": 1048576, "max_tokens": 4096, "temperature": 1.0,
-                                          "top_p": 0.95, "top_k": 64})
+                                          "top_p": 0.95, "top_k": 64, "reasoning_effort": "high"})
         self.assertEqual((mg["rig"]["efforts"], mg["rig"]["effort"], mg["rig"]["aliases"]),
                          (["low", "medium", "high", "xhigh"], "high", ["muse", "muse-glimmer", "glimmer"]))
         self.assertEqual({m["files"][f]["repo"] for f in mg["shards"] + mg["drafter"] + [mg["mmproj"]]},
@@ -898,6 +898,24 @@ class Layout(unittest.TestCase):
             self.assertEqual(cfg_lv["vision"], {"mmproj": os.path.join(pack, "mmproj-BF16.gguf")})
             with self.assertRaisesRegex(layout.LayoutError, "no vision projector"):
                 layout.lay(m, "t", models, [have], False, False, None, vision=True)
+            # optional vision_tokens propagated into osmos.json's vision.tokens (Muse-Glimmer native 4096)
+            m["packs"]["q"]["vision_tokens"] = 4096
+            manifest.check(m)
+            cfg_vt = layout.read_config(layout.lay(m, "q", models, [have], False, False, None, vision=True))
+            self.assertEqual(cfg_vt["vision"], {"mmproj": os.path.join(pack, "mmproj-BF16.gguf"), "tokens": 4096})
+            bad_vt = json.loads(json.dumps(m))
+            bad_vt["packs"]["t"]["vision_tokens"] = 4096
+            with self.assertRaisesRegex(manifest.ManifestError, "vision_tokens without"):
+                manifest.check(bad_vt)
+            bad_vt2 = json.loads(json.dumps(m))
+            bad_vt2["packs"]["q"]["vision_tokens"] = 32
+            with self.assertRaisesRegex(manifest.ManifestError, "vision_tokens"):
+                manifest.check(bad_vt2)
+            bad_eff = json.loads(json.dumps(m))
+            bad_eff["packs"]["q"]["settings"]["reasoning_effort"] = "turbo"
+            with self.assertRaisesRegex(manifest.ManifestError, "reasoning_effort"):
+                manifest.check(bad_eff)
+            del m["packs"]["q"]["vision_tokens"]
             bad = json.loads(json.dumps(m))
             bad["packs"]["q"]["mmproj"] = "nope"
             with self.assertRaises(manifest.ManifestError):

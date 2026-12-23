@@ -34,8 +34,8 @@ static bool push_fmt(Config *c, char *argv[CONFIG_ARGS_MAX], int *n, const char 
   return push2(argv, n, flag, slot);
 }
 
-bool config_argv(Config *c, const char *engine, int eos, const char *answer_after, char *argv[CONFIG_ARGS_MAX],
-                 char err[OSMOS_ERR])
+bool config_argv(Config *c, const char *engine, int eos, int eos2, const char *answer_after,
+                 char *argv[CONFIG_ARGS_MAX], char err[OSMOS_ERR])
 {
   int n = 0;
   c->n_num = 0;
@@ -57,7 +57,8 @@ bool config_argv(Config *c, const char *engine, int eos, const char *answer_afte
     ok = push2(argv, &n, "--lsa", c->lsa);
   ok = ok && push_fmt(c, argv, &n, "--max-context", "%u", c->max_context);
   ok = ok && (budget > 0 ? push_fmt(c, argv, &n, "--budget", "%g", budget) : push2(argv, &n, "--budget", "auto"));
-  ok = ok && push_fmt(c, argv, &n, "--eos", "%d", eos);
+  ok = ok && (eos2 >= 0 && eos2 != eos ? push_fmt(c, argv, &n, "--eos", "%d,%d", eos, eos2)
+                                       : push_fmt(c, argv, &n, "--eos", "%d", eos));
   if (ok && answer_after)
     ok = push2(argv, &n, "--answer-after", (char *)answer_after);
   ok = ok && push_fmt(c, argv, &n, "--parallel", "%u", c->parallel);

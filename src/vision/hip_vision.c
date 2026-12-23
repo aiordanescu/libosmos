@@ -454,6 +454,21 @@ void osmos_vision_shape(const OsmosVision *v, uint32_t *patch, uint32_t *merge, 
   memcpy(std, v->s.std, sizeof v->s.std);
 }
 
+MmprojKind osmos_vision_kind(const OsmosVision *v) { return v ? v->s.kind : MMPROJ_KIND_QWEN3VL; }
+
+uint32_t osmos_vision_default_tokens(const OsmosVision *v)
+{
+  return v && v->s.kind == MMPROJ_KIND_MUSE ? 4096u : 1024u;
+}
+
+void osmos_vision_meta(const OsmosVision *v, uint32_t *pos_side, uint32_t *image_size)
+{
+  if (pos_side)
+    *pos_side = v ? v->s.pos_side : 0u;
+  if (image_size)
+    *image_size = v ? v->s.image_size : 0u;
+}
+
 void osmos_vision_embeds_free(OsmosVisionEmbeds *e)
 {
   if (!e)
@@ -690,7 +705,10 @@ bool osmos_vision_encode(OsmosVision *v, const uint8_t *bytes, size_t len, Osmos
              : v->s.kind == MMPROJ_KIND_MUSE
                  ? muse_resize(im->height, im->width, factor, v->o.max_pixels, &h, &w, err)
                  : qwen3vl_smart_resize(im->height, im->width, factor, v->o.min_pixels, v->o.max_pixels, &h, &w, err)) &&
-            resized_fits(v, h, w, err) && (sized = vision_image_resize(im, w, h, err)) && ensure_loaded(v, err);
+            resized_fits(v, h, w, err) &&
+            (sized = v->s.kind == MMPROJ_KIND_MUSE ? vision_image_resize_lanczos(im, w, h, err)
+                                                   : vision_image_resize(im, w, h, err)) &&
+            ensure_loaded(v, err);
   float *patches = ok ? (float *)v->pin : NULL;
   if (ok && v->s.kind == MMPROJ_KIND_MUSE)
   {

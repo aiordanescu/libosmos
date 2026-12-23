@@ -240,6 +240,8 @@ void api_chat(Api *a, Http *h)
     http_error(h, 400, err);
     return;
   }
+  if (rq.mode == CHAT_THINKING && !rq.level[0] && !rq.effort_value && a->reasoning_effort[0])
+    snprintf(rq.level, sizeof rq.level, "%s", a->reasoning_effort);
   ApiImages im;
   bool img_oom = false;
   size_t *img_order = NULL;

@@ -1589,6 +1589,7 @@
       "drafter_kind": "dflash2",
       "overlay": null,
       "mmproj": "muse-glimmer-1.5-mmproj",
+      "vision_tokens": 4096,
       "rig": {
         "id": "muse-glimmer-1.5",
         "max_tokens": 131072,
@@ -1611,7 +1612,8 @@
         "max_tokens": 4096,
         "temperature": 1.0,
         "top_p": 0.95,
-        "top_k": 64
+        "top_k": 64,
+        "reasoning_effort": "high"
       }
     },
     "nemochonk-nano-liberated": {

@@ -4584,7 +4584,7 @@ class MuseGlimmerApi(Served, unittest.TestCase):
     def test_0_stream_reasoning_and_user(self):
         self.ready()
         argv = self.log()[0].split()
-        self.assertEqual(argv[argv.index("--eos") + 1], ids("<|eot|>", MUSE))
+        self.assertEqual(argv[argv.index("--eos") + 1], ids("<|eot|>", MUSE) + "," + ids("<|end_of_text|>", MUSE))
         self.reply(" to=self<|message|>Thinking.<|eom|><|start|>assistant to=user<|message|>Paris.<|eot|>")
         ev = self.stream({"messages": [{"role": "user", "content": "Capital of France?"}], "reasoning_effort": "low"})
         deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
@@ -4771,6 +4771,71 @@ class MuseGlimmerApi(Served, unittest.TestCase):
         })
         self.assertEqual(r.status, 200, r.read() if r.status != 200 else "")
         self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], "ok")
+
+    def test_7_config_reasoning_effort_and_muse_vision_default(self):
+        # 1. Invalid osmos.json reasoning_effort for Muse ("none") refused upfront at --check / startup
+        with tempfile.TemporaryDirectory(prefix="osmos_muse_eff_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "p", "model": MUSE, "max_context": 4096, "reasoning_effort": "none"}, f)
+            r = subprocess.run([API, "--config", cfg, "--engine", FAKE, "--check"],
+                               capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("reasoning_effort", r.stderr)
+
+            # 2. Valid osmos.json reasoning_effort ("high") + legacy vision block without "tokens" -> 4096 advertised
+            with open(cfg, "w") as f:
+                json.dump({"pack": "p", "model": MUSE, "max_context": 4096, "no_guess": True,
+                           "reasoning_effort": "high",
+                           "vision": {"mmproj": "/nonexistent-mmproj.gguf", "max_bytes": 4096}}, f)
+            proc, port = start_api(cfg, d)
+            try:
+                open(os.path.join(d, "ready"), "w").close()
+                for _ in range(200):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("GET", "/health")
+                    st = c.getresponse().status
+                    c.close()
+                    if st == 200:
+                        break
+                    time.sleep(0.02)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/models")
+                models = json.loads(c.getresponse().read())
+                c.close()
+                self.assertEqual(models["data"][0]["osmos"]["vision"]["tokens"], 4096)
+
+                # Omitted reasoning_effort uses osmos.json default ("high" -> "Reasoning strength: 256")
+                for name, content in (("reply", ids(" to=user<|message|>ok<|eot|>", MUSE) + "\nstop"), ("pace", "0.001")):
+                    with open(os.path.join(d, name), "w") as f:
+                        f.write(content)
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": [{"role": "user", "content": "hi"}]}),
+                          headers={"Content-Type": "application/json"})
+                resp = c.getresponse()
+                self.assertEqual(resp.status, 200)
+                resp.read()
+                c.close()
+                with open(os.path.join(d, "log")) as f:
+                    gen1 = [l for l in f.read().splitlines() if l.startswith("GEN ")][-1].split()[-1]
+                self.assertIn(ids("Reasoning strength: 256", MUSE), gen1)
+
+                # Explicit per-request reasoning_effort ("low" -> "Reasoning strength: 8") overrides osmos.json default
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low"}),
+                          headers={"Content-Type": "application/json"})
+                resp = c.getresponse()
+                self.assertEqual(resp.status, 200)
+                resp.read()
+                c.close()
+                with open(os.path.join(d, "log")) as f:
+                    gen2 = [l for l in f.read().splitlines() if l.startswith("GEN ")][-1].split()[-1]
+                self.assertIn(ids("Reasoning strength: 8", MUSE), gen2)
+                self.assertNotIn(ids("Reasoning strength: 256", MUSE), gen2)
+            finally:
+                stop_api(proc)
 
 
 @unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek shard")

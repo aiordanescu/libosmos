@@ -239,6 +239,8 @@ typedef struct Api
   bool has_quant;
   QuantReport quant;
   int32_t eos;
+  int32_t eos2;
+  char reasoning_effort[16]; /* optional osmos.json default thinking effort when request omits reasoning_effort */
   unsigned parallel;
   size_t body_max;
   size_t tree_max;

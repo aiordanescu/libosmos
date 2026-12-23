@@ -11,6 +11,7 @@
 
 #include "osmos/err.h"
 #include "osmos/mem/ledger.h"
+#include "osmos/vision/mmproj.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -73,6 +74,12 @@ bool osmos_vision_encode_patches(OsmosVision *v, const float *patches, uint32_t 
    normalization (mean[3], std[3]) */
 void osmos_vision_shape(const OsmosVision *v, uint32_t *patch, uint32_t *merge, uint32_t *n_embd_v, float *mean,
                         float *std);
+/* the projector's architecture kind (Qwen3-VL / Pixtral / Muse-Glimmer) */
+MmprojKind osmos_vision_kind(const OsmosVision *v);
+/* projector's native default merged-token budget per image (4096 for Muse-Glimmer, 1024 for Qwen3-VL / Pixtral) */
+uint32_t osmos_vision_default_tokens(const OsmosVision *v);
+/* extra projector metadata for standalone tools (position-table side / sparse window size; native image_size) */
+void osmos_vision_meta(const OsmosVision *v, uint32_t *pos_side, uint32_t *image_size);
 
 #ifdef __cplusplus
 }

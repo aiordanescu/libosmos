@@ -64,12 +64,36 @@ static void decode_png(void)
       printf("  png %d channels: %s\n", ch, err), assert(0);
     assert(im->width == W && im->height == H);
     for (int i = 0; i < W * H; i++)
-      for (int c = 0; c < 3; c++) /* gray to all three; alpha dropped */
-        assert(im->rgb[i * 3 + c] == px[i * ch + (ch >= 3 ? c : 0)]);
+      for (int c = 0; c < 3; c++) /* gray to all three; alpha composited over white */
+      {
+        const uint32_t src = px[i * ch + (ch >= 3 ? c : 0)];
+        const uint32_t a = (ch == 2 || ch == 4) ? px[i * ch + (ch - 1)] : 255u;
+        const uint8_t want = a == 255u ? (uint8_t)src : (uint8_t)((src * a + 255u * (255u - a) + 127u) / 255u);
+        assert(im->rgb[i * 3 + c] == want);
+      }
     vision_image_destroy(im);
     free(b.b);
   }
-  printf("  png: gray, gray + alpha, RGB and RGBA to RGB8 exactly (alpha dropped, as PIL's convert(\"RGB\"))\n");
+  /* transparent RGBA PNG with black glyphs on (0,0,0,0) must composite to white background + black text */
+  {
+    uint8_t tr[4 * 4] = {
+        0, 0, 0, 0,       /* fully transparent black -> white (255,255,255) */
+        0, 0, 0, 255,     /* opaque black glyph -> black (0,0,0) */
+        0, 0, 0, 128,     /* half-transparent black -> gray (127,127,127) */
+        200, 100, 50, 255 /* opaque color -> unchanged */
+    };
+    Bytes b = png(2, 2, 4, tr, 1);
+    char err[OSMOS_ERR] = "";
+    VisionImage *im = vision_image_decode(b.b, b.len, 1000, err);
+    assert(im && im->width == 2 && im->height == 2);
+    assert(im->rgb[0] == 255 && im->rgb[1] == 255 && im->rgb[2] == 255);
+    assert(im->rgb[3] == 0 && im->rgb[4] == 0 && im->rgb[5] == 0);
+    assert(im->rgb[6] == 127 && im->rgb[7] == 127 && im->rgb[8] == 127);
+    assert(im->rgb[9] == 200 && im->rgb[10] == 100 && im->rgb[11] == 50);
+    vision_image_destroy(im);
+    free(b.b);
+  }
+  printf("  png: gray, gray + alpha, RGB and RGBA to RGB8 (alpha composited over white, opaque bit-exact)\n");
 }
 
 static void decode_jpeg(void)
@@ -156,6 +180,23 @@ static void resize(void)
   char err[OSMOS_ERR] = "";
   VisionImage *src = vision_image_create(8, 8, NULL, err);
   assert(src && !vision_image_resize(src, 0, 8, err) && strstr(err, "a side of 0"));
+  assert(!vision_image_resize_lanczos(src, 0, 8, err) && strstr(err, "a side of 0"));
+  /* Lanczos-3: preserves constant color exactly, handles same-size identity, downscale & upscale deterministically */
+  memset(src->rgb, 137, 8 * 8 * 3);
+  VisionImage *lc = vision_image_resize_lanczos(src, 5, 13, err);
+  assert(lc && lc->width == 5 && lc->height == 13);
+  for (int i = 0; i < 5 * 13 * 3; i++)
+    assert(lc->rgb[i] == 137);
+  vision_image_destroy(lc);
+  pattern(src);
+  VisionImage *lid = vision_image_resize_lanczos(src, 8, 8, err);
+  assert(lid && memcmp(lid->rgb, src->rgb, 8 * 8 * 3) == 0);
+  vision_image_destroy(lid);
+  VisionImage *ld1 = vision_image_resize_lanczos(src, 4, 6, err);
+  VisionImage *ld2 = vision_image_resize_lanczos(src, 4, 6, err);
+  assert(ld1 && ld2 && memcmp(ld1->rgb, ld2->rgb, 4 * 6 * 3) == 0);
+  vision_image_destroy(ld1);
+  vision_image_destroy(ld2);
   vision_image_destroy(src);
   /* thin image in pixtral_resize: clamping rh to factor must shrink rw so rh*rw <= max_pixels */
   {

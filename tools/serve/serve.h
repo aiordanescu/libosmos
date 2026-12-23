@@ -17,7 +17,7 @@
 #define SERVE_PATH_CAP PATH_MAX
 #define SERVE_GIB ((double)(1ull << 30))
 #define SERVE_READ_POINT 16384u /* tokens between a long read's points: what a cancel reads again, and a step at most */
-#define SERVE_IMG_BYTES_MAX (512ull << 20) /* default staged IMG float-row byte cap across all clients */
+#define SERVE_IMG_BYTES_MAX (1024ull << 20) /* default staged IMG float-row byte cap across all clients */
 
 static inline uint64_t serve_gib_to_bytes(double gib)
 {
