@@ -102,8 +102,8 @@ static bool attention(Lfm3Forward *f, const Lfm3Run *run, uint32_t runs, int l, 
     ok = joint1   ? mv_strided(qt, f->j_attn[l], q + 2 * kv + H, D, f->xn, D, 1, f->jo, q + 2 * kv + H, f->st)
          : joint  ? mv_joint(qt, f->j_attn[l], D, f->xn, D, n, aout, 4, f->st)
          : batch4 ? mm_batch(qt, D, ap, 4, n, f->st)
-                  : lfm3_mat2_16(f, L->q, q, f->qf, L->k, kv, f->kf, D, f->xn, n, read, xn16) &&
-                        lfm3_mat2_16(f, L->v, kv, f->vf, L->gate, H, f->g, D, f->xn, n, read, xn16);
+                  : lfm3_mat2_16(f, L->q, q, f->qf, L->gate, H, f->g, D, f->xn, n, read, xn16) &&
+                        lfm3_mat2_16(f, L->k, kv, f->kf, L->v, kv, f->vf, D, f->xn, n, read, xn16);
   }
   prof_mark(f, &f->prof.t_attn_qkv, &t0);
   const float *qn = lfm3_fv(f, L->q_norm), *kn = lfm3_fv(f, L->k_norm);

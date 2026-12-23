@@ -39,7 +39,8 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
       const MvOut outs[3] = {{f->dsa_q, HQ * HD, HQ * HD}, {f->dsa_k, HD, HD}, {f->dsa_v, HD, HD}};
       ok = mv_joint(m5_type(f, dt->q), j_dsa, D, x_in, D, n, outs, 3u, f->st);
     }
-    else if (m5_is_w4a4(f, dt->q) && !m5_is_w4a4(f, dt->k) && !m5_is_w4a4(f, dt->v))
+    else if (!m5_is_w4a4(f, dt->k) && !m5_is_w4a4(f, dt->v) &&
+             (m5_is_w4a4(f, dt->q) || (m5_type(f, dt->q) != m5_type(f, dt->k) && m5_type(f, dt->k) == m5_type(f, dt->v))))
       ok = m5_mat_on(f, dt->q, HQ * HD, f->dsa_q, x_in, D, n, read, &ready) &&
            m5_mat_pair(f, dt->k, HD, f->dsa_k, dt->v, HD, f->dsa_v, x_in, D, n, read, &ready);
     else
