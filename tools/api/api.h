@@ -182,14 +182,15 @@ typedef struct Http
   char host[256];        /* Host header value ("" if absent) */
   char auth[512];        /* Authorization header value ("" if absent) */
   char req_headers[512]; /* validated Access-Control-Request-Headers for CORS preflight */
-  char cors[512];        /* allowed origin's CORS response header lines */
+  char req_id[136];      /* validated client X-Request-Id or server-generated request id */
+  char cors[640];        /* allowed origin's CORS response header lines */
 } Http;
 
 typedef struct HttpHead
 {
   char *buf;
   size_t len, body_off, content_len;
-  bool chunked, cont, any_bytes, http10;
+  bool has_length, chunked, cont, any_bytes, http10;
   double deadline;
 } HttpHead;
 
@@ -260,6 +261,7 @@ typedef struct Api
   ApiVision vision;
   char api_key[API_KEY_MAX]; /* empty = auth disabled */
   char boot_tag[16];         /* base-36 startup timestamp tag for unique call/completion IDs */
+  _Atomic uint64_t next_req_id; /* monotonic request counter for X-Request-Id */
   long long started;
   /* network & active connection tracking (server.c) */
   bool loopback;

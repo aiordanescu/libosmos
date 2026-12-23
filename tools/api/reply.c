@@ -254,7 +254,8 @@ static double safe_f(double v) { return isfinite(v) && v >= 0.0 ? v : 0.0; }
 static void usage(JsonBuf *b, const Run *r, size_t prompt_n, size_t reasoning_tokens)
 {
   char t[640];
-  const size_t computed = prompt_n > r->reused ? prompt_n - r->reused : 0;
+  const unsigned cached = r->reused <= prompt_n ? r->reused : (unsigned)prompt_n;
+  const size_t computed = prompt_n - cached;
   const double pms = safe_f(r->prompt_ms), dms = safe_f(r->decode_ms);
   const double pps = pms > 0.0 ? safe_f(1e3 * (double)computed / pms) : 0.0;
   const double dps = dms > 0.0 ? safe_f(1e3 * (double)r->n / dms) : 0.0;
@@ -264,7 +265,7 @@ static void usage(JsonBuf *b, const Run *r, size_t prompt_n, size_t reasoning_to
            "\"completion_tokens_details\": {\"reasoning_tokens\": %zu}}, "
            "\"timings\": {\"prompt_n\": %zu, \"prompt_ms\": %.3f, \"prompt_per_second\": %.3f, "
            "\"predicted_n\": %zu, \"predicted_ms\": %.3f, \"predicted_per_second\": %.3f}",
-           prompt_n, r->n, prompt_n + r->n, r->reused, reasoning_tokens, prompt_n, pms, pps, r->n, dms, dps);
+           prompt_n, r->n, prompt_n + r->n, cached, reasoning_tokens, prompt_n, pms, pps, r->n, dms, dps);
   json_puts(b, t);
 }
 
@@ -308,15 +309,30 @@ void reply_stream_end(Answer *s, const Request *rq, const Run *r, const Json *m,
   }
   JsonBuf u = {0};
   if (rq->usage)
-    usage(&u, r, prompt_n, s->reasoning_tokens);
-  osmos_json(&u, &rq->loop, r, prompt_n);
-  if (u.oom)
   {
-    s->gone = s->oom = true;
-    http_stream_event(s->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
+    /* OpenAI streaming spec: finish_reason chunk first, then separate final chunk with choices:[] + usage */
+    answer_chunk(s, "{}", finish_of(r, m), "");
+    usage(&u, r, prompt_n, s->reasoning_tokens);
+    osmos_json(&u, &rq->loop, r, prompt_n);
+    if (u.oom)
+    {
+      s->gone = s->oom = true;
+      http_stream_event(s->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
+    }
+    else
+      answer_usage_chunk(s, u.p ? u.p : "");
   }
   else
-    answer_chunk(s, "{}", finish_of(r, m), u.p ? u.p : "");
+  {
+    osmos_json(&u, &rq->loop, r, prompt_n);
+    if (u.oom)
+    {
+      s->gone = s->oom = true;
+      http_stream_event(s->fd, API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1);
+    }
+    else
+      answer_chunk(s, "{}", finish_of(r, m), u.p ? u.p : "");
+  }
   free(u.p);
   if (!s->gone)
     s->gone = !http_stream_event(s->fd, "[DONE]", 6);
@@ -338,7 +354,8 @@ void reply_whole(Answer *s, const Run *r, const Json *m, size_t prompt_n)
       continue;
     json_puts(&b, ", "), json_dump_string(&b, m->key[k], m->klen[k]), json_puts(&b, ": "), json_dump(&b, v);
   }
-  json_puts(&b, "}, \"finish_reason\": "), json_dump_string(&b, finish_of(r, m), strlen(finish_of(r, m)));
+  json_puts(&b, "}, \"logprobs\": null, \"finish_reason\": "),
+      json_dump_string(&b, finish_of(r, m), strlen(finish_of(r, m)));
   json_puts(&b, "}]");
   usage(&b, r, prompt_n, s->reasoning_tokens);
   osmos_json(&b, s->loop, r, prompt_n);

@@ -389,6 +389,7 @@ void api_chat(Api *a, Http *h)
               .http = h,
               .keepalive_ms = a->keepalive_ms ? a->keepalive_ms : REPLY_KEEPALIVE_MS,
               .stream = rq.stream,
+              .include_usage = rq.usage,
               .model = a->model,
               .d = a->d,
               .created = (long long)time(NULL),
@@ -403,7 +404,7 @@ void api_chat(Api *a, Http *h)
   if (rq.stream)
     (void)answer_open_stream(&s, head);
   size_t seen = 0;
-  while (reply_more(a, r, &seen, &s) && !s.gone)
+  while (!s.gone && reply_more(a, r, &seen, &s))
     if (rq.stream)
       answer_advance(&s);
   if (s.gone)
@@ -443,8 +444,14 @@ void api_chat(Api *a, Http *h)
       reply_fail(h, rq.stream, r->err, NULL, NULL, NULL);
   }
   else if (!strcmp(r->finish, "cancel"))
-    reply_fail_at(h, 503, rq.stream, "the server stopped before the answer's end (osmos-api shutting down)", NULL,
-                  NULL, NULL, NULL, NULL);
+  {
+    if (rq.stream)
+      reply_fail_at(h, 503, true, "the server stopped before the answer's end (osmos-api shutting down)", NULL, NULL,
+                    NULL, NULL, NULL);
+    else
+      http_error_head(h, 503, "the server stopped before the answer's end (osmos-api shutting down)", NULL, NULL,
+                      API_RETRY_AFTER_BUSY_POOL);
+  }
   else
   {
     if (rq.stream)

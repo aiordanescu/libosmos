@@ -78,9 +78,14 @@ static const char *reason(int status)
 static int format_http_head(char *buf, size_t cap, const Http *h, int status, const char *type, size_t n,
                             const char *head)
 {
+  char rid[160] = "";
+  if (h->req_id[0])
+    snprintf(rid, sizeof rid, "X-Request-Id: %s\r\n", h->req_id);
   const int k = snprintf(buf, cap,
-                         "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n%s%s\r\n",
-                         status, reason(status), type, n, h->cors, head ? head : "");
+                         "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                         "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+                         "Connection: close\r\n%s%s%s\r\n",
+                         status, reason(status), type, n, rid, h->cors, head ? head : "");
   return k > 0 && (size_t)k < cap ? k : -1;
 }
 
@@ -93,7 +98,7 @@ bool http_send_h(const Http *h, int status, const char *type, const char *body, 
 {
   if (!strcmp(h->method, "HEAD"))
     return http_send_head(h, status, type, n, head);
-  char t[1536];
+  char t[2048];
   const int k = format_http_head(t, sizeof t, h, status, type, n, head);
   if (k < 0)
     return false;
@@ -103,7 +108,7 @@ bool http_send_h(const Http *h, int status, const char *type, const char *body, 
 
 bool http_send_head(const Http *h, int status, const char *type, size_t n, const char *head)
 {
-  char t[1536];
+  char t[2048];
   const int k = format_http_head(t, sizeof t, h, status, type, n, head);
   return k > 0 && send_all(h->fd, t, (size_t)k);
 }
@@ -122,21 +127,31 @@ void http_send_buf(const Http *h, const char *type, JsonBuf *b, bool head_only)
 
 bool http_preflight(const Http *h)
 {
-  char t[1536];
+  char t[2048], rid[160] = "";
+  if (h->req_id[0])
+    snprintf(rid, sizeof rid, "X-Request-Id: %s\r\n", h->req_id);
   const char *hdrs = h->req_headers[0] ? h->req_headers : "Content-Type, Authorization";
+  /* RFC 9110 §8.6: 204 No Content MUST NOT include a Content-Length header */
   const int k = snprintf(t, sizeof t,
-                         "HTTP/1.1 204 No Content\r\n%sAccess-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
+                         "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: %s\r\n"
+                         "Access-Control-Expose-Headers: " API_CORS_EXPOSE_HEADERS "\r\n"
+                         "Access-Control-Allow-Methods: GET, HEAD, POST, OPTIONS\r\n"
                          "Access-Control-Allow-Headers: %s\r\nAccess-Control-Max-Age: %d\r\n"
-                         "Content-Length: 0\r\nConnection: close\r\n\r\n",
-                         h->cors, hdrs, API_CORS_MAX_AGE_S);
+                         "Vary: Origin, Access-Control-Request-Headers\r\n%sConnection: close\r\n\r\n",
+                         h->origin, hdrs, API_CORS_MAX_AGE_S, rid);
   return k > 0 && (size_t)k < sizeof t && send_all(h->fd, t, (size_t)k);
 }
 
 bool http_stream_open_raw_h(const Http *h, const char *head, const char *first, size_t n)
 {
-  char t[1536];
-  const int k = snprintf(t, sizeof t, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                                      "Connection: close\r\n%s%s\r\n", h->cors, head ? head : "");
+  char t[2048], rid[160] = "";
+  if (h->req_id[0])
+    snprintf(rid, sizeof rid, "X-Request-Id: %s\r\n", h->req_id);
+  const int k = snprintf(t, sizeof t,
+                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+                         "Cache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\n"
+                         "X-Content-Type-Options: nosniff\r\nConnection: close\r\n%s%s%s\r\n",
+                         rid, h->cors, head ? head : "");
   if (k <= 0 || (size_t)k >= sizeof t)
     return false;
   struct iovec iov[2] = {{t, (size_t)k}, {(void *)first, n}};
@@ -165,10 +180,16 @@ void api_error_json(JsonBuf *b, int status, const char *message, const char *par
   json_puts(b, "{\"error\": {\"message\": ");
   json_dump_string(b, message, strlen(message));
   json_puts(b, status >= 500 ? ", \"type\": \"server_error\"" : ", \"type\": \"invalid_request_error\"");
+  json_puts(b, ", \"param\": ");
   if (param)
-    json_puts(b, ", \"param\": "), json_dump_string(b, param, strlen(param));
+    json_dump_string(b, param, strlen(param));
+  else
+    json_puts(b, "null");
+  json_puts(b, ", \"code\": ");
   if (code)
-    json_puts(b, ", \"code\": "), json_dump_string(b, code, strlen(code));
+    json_dump_string(b, code, strlen(code));
+  else
+    json_puts(b, "null");
   if (completion && eos)
   {
     const size_t n = api_strip_eos2(completion->p, completion->n, eos, eos2);

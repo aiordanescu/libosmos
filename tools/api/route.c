@@ -1,5 +1,7 @@
 /* HTTP policy enforcement (Host, Origin/CORS, constant-time Bearer auth) and pre-body route/method dispatch */
 #define _GNU_SOURCE
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,6 +105,8 @@ bool server_auth_ok(const Api *a, const Http *h)
   if (strncasecmp(h->auth, "Bearer ", 7) != 0)
     return false;
   const char *got = h->auth + 7;
+  while (*got == ' ')
+    got++; /* RFC 9110 §11.6.2 permits 1*SP between scheme and credentials */
   const size_t glen = strlen(got), klen = strlen(a->api_key);
   unsigned char gbuf[API_KEY_MAX];
   memset(gbuf, 0, sizeof gbuf);
@@ -159,6 +163,11 @@ void server_handle_conn(Api *a, Http *h)
     http_head_free(&rd);
     return; /* silent clean 0-byte EOF */
   }
+  if (!h->req_id[0])
+  {
+    const uint64_t seq = atomic_fetch_add_explicit(&a->next_req_id, 1, memory_order_relaxed) + 1;
+    snprintf(h->req_id, sizeof h->req_id, "req-%s%" PRIu64, a->boot_tag, seq);
+  }
   if (status)
   {
     http_error(h, status, err);
@@ -185,7 +194,7 @@ void server_handle_conn(Api *a, Http *h)
                           NULL, NULL, NULL);
     snprintf(h->cors, sizeof h->cors,
              "Access-Control-Allow-Origin: %s\r\n"
-             "Access-Control-Expose-Headers: x-osmos-loop, x-osmos-seed, x-osmos-prompt, x-should-retry\r\n"
+             "Access-Control-Expose-Headers: " API_CORS_EXPOSE_HEADERS "\r\n"
              "Vary: Origin\r\n",
              h->origin);
     if (!strcmp(h->method, "OPTIONS"))
@@ -244,6 +253,8 @@ void server_handle_conn(Api *a, Http *h)
   }
   if (!post)
     return refuse_early(h, &rd, 405, "method not allowed", NULL, NULL, "Allow: POST\r\n");
+  if (!rd.has_length && !rd.chunked)
+    return refuse_early(h, &rd, 411, "a POST without Content-Length", NULL, NULL, NULL);
   status = http_read_body(h, &rd, err);
   if (status)
   {

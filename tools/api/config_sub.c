@@ -160,7 +160,7 @@ bool config_ignore_fields(Config *c, const Json *v, char *err)
             ch == '-' || ch == '.'))
         return config_fail(err, "each a field name of letters, digits, '_', '-' or '.', or \"*\"", "ignore_fields");
     }
-    if (request_field_known(x->s))
+    if (request_field_known(x->s) && !request_field_passive(x->s))
       return config_fail(err, "a known field osmos-api handles (cannot be ignored by name)", "ignore_fields");
     memcpy(c->ignore.name[c->ignore.n++], x->s, x->len + 1);
   }

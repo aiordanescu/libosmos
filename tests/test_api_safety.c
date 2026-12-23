@@ -349,7 +349,7 @@ static void test_a9_request_hardening(void)
   }
 
   /* Unknown field refusal hints ignore_fields */
-  const char *unk = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"auto\"}";
+  const char *unk = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"bogus_field\":1}";
   j = json_parse(unk, strlen(unk), err);
   CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
   CHECK(strstr(err, "ignore_fields") != NULL);
@@ -2127,6 +2127,123 @@ static void test_0362_dialect_and_part_contracts(void)
   printf("  0.36.2 dialect headroom, shared content-part contract, eos2 error strip & effort_given ok\n");
 }
 
+static void test_0362_openai_compat_and_http(void)
+{
+  char err[OSMOS_ERR] = "";
+  const Dialect *dq = dialect_of("qwen4exp", NULL, NULL);
+  const Dialect *dds = dialect_of("deepseek41", NULL, NULL);
+  CHECK(dq && dds);
+  Request r;
+
+  /* 1. Standard OpenAI fields: service_tier, modalities, safety_identifier, prompt_cache_key, include_obfuscation */
+  const char *ok_reqs[] = {
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"auto\",\"modalities\":[\"text\"],"
+      "\"safety_identifier\":\"u_123\",\"prompt_cache_key\":\"k_1\","
+      "\"stream\":true,\"stream_options\":{\"include_usage\":true,\"include_obfuscation\":false}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"default\",\"modalities\":null,"
+      "\"safety_identifier\":null,\"prompt_cache_key\":null,"
+      "\"stream_options\":{\"include_obfuscation\":null}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"effort\":\"low\"}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"effort\":\"none\"}}",
+  };
+  for (size_t i = 0; i < sizeof ok_reqs / sizeof *ok_reqs; i++)
+  {
+    Json *j = json_parse(ok_reqs[i], strlen(ok_reqs[i]), err);
+    CHECK(j != NULL && request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
+    if (i == 2)
+      CHECK(r.mode == CHAT_THINKING && !strcmp(r.level, "low"));
+    if (i == 3)
+      CHECK(r.mode == CHAT_PLAIN);
+    request_free(&r);
+    json_free(j);
+  }
+  /* reasoning.effort maps to DeepSeek numeric effort too */
+  {
+    const char *s = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"effort\":\"low\"}}";
+    Json *j = json_parse(s, strlen(s), err);
+    CHECK(j != NULL && request_read(j, dds, false, false, 1.0, 1.0, 0, NULL, &r, err));
+    CHECK(r.mode == CHAT_THINKING && r.effort_given && r.effort == 50);
+    request_free(&r);
+    json_free(j);
+  }
+
+  /* 2. Fail-closed refusals on unsupported values/keys/conflicts */
+  const char *bad_reqs[] = {
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"flex\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":\"priority\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"service_tier\":1}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"modalities\":[\"text\",\"audio\"]}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"modalities\":[]}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"modalities\":\"text\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"safety_identifier\":42}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"prompt_cache_key\":true}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream_options\":{\"include_obfuscation\":true}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":\"high\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"effort\":\"high\",\"max_tokens\":100}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning\":{\"summary\":\"auto\"}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"low\",\"reasoning\":{\"effort\":\"high\"}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\"},\"reasoning\":{\"effort\":\"high\"}}",
+  };
+  for (size_t i = 0; i < sizeof bad_reqs / sizeof *bad_reqs; i++)
+  {
+    Json *j = json_parse(bad_reqs[i], strlen(bad_reqs[i]), err);
+    CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err));
+    json_free(j);
+  }
+
+  /* 3. Passive vs enforced field classification for ignore_fields upgrade safety */
+  CHECK(request_field_known("prompt_cache_key") && request_field_passive("prompt_cache_key"));
+  CHECK(request_field_known("safety_identifier") && request_field_passive("safety_identifier"));
+  CHECK(request_field_known("service_tier") && !request_field_passive("service_tier"));
+  CHECK(request_field_known("modalities") && !request_field_passive("modalities"));
+  CHECK(request_field_known("reasoning") && !request_field_passive("reasoning"));
+
+  /* 4. OpenAI 4-key error JSON envelope (always emits param and code, null when absent) */
+  {
+    JsonBuf out = {0};
+    api_error_json(&out, 400, "bad input", NULL, NULL, NULL, NULL, NULL);
+    CHECK(!out.oom);
+    Json *j = json_parse(out.p, out.n, err);
+    CHECK(j != NULL);
+    const Json *e = json_get(j, "error");
+    CHECK(e && json_get(e, "message") && json_get(e, "type") && json_get(e, "param")->type == JSON_NULL &&
+          json_get(e, "code")->type == JSON_NULL);
+    json_free(j), free(out.p);
+
+    Json *oom_j = json_parse(API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1, err);
+    CHECK(oom_j != NULL);
+    const Json *oe = json_get(oom_j, "error");
+    CHECK(oe && json_get(oe, "param")->type == JSON_NULL && json_get(oe, "code")->type == JSON_NULL);
+    json_free(oom_j);
+  }
+
+  /* 5. RFC 9110 §11.6.2 Authorization: Bearer with multiple spaces */
+  {
+    Api a = {0};
+    snprintf(a.api_key, sizeof a.api_key, "sk-test-key");
+    Http h = {0};
+    snprintf(h.auth, sizeof h.auth, "Bearer   sk-test-key");
+    CHECK(server_auth_ok(&a, &h));
+    snprintf(h.auth, sizeof h.auth, "Bearer   wrong-key");
+    CHECK(!server_auth_ok(&a, &h));
+  }
+
+  /* 6. X-Request-Id parsing: valid echoed, whitespace/oversized ignored */
+  {
+    Http h = {0};
+    HttpHead rd = {0};
+    const char *raw = "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: client-req_42.a\r\n\r\n";
+    CHECK(send_req_and_read_head(raw, &h, &rd, err, NULL, 0) == 0 && !strcmp(h.req_id, "client-req_42.a"));
+    http_head_free(&rd);
+
+    const char *bad_rid = "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Request-Id: bad id with space\r\n\r\n";
+    CHECK(send_req_and_read_head(bad_rid, &h, &rd, err, NULL, 0) == 0 && h.req_id[0] == '\0');
+    http_head_free(&rd);
+  }
+
+  printf("  0.36.2 OpenAI compat (fields, reasoning, error schema, Bearer SP, X-Request-Id) ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -2148,6 +2265,7 @@ int main(void)
   test_0370_dense_quant_config();
   test_0360_parser_and_api_sweep();
   test_0362_dialect_and_part_contracts();
+  test_0362_openai_compat_and_http();
   printf("[test_api_safety] ok\n");
   return 0;
 }

@@ -108,12 +108,15 @@ static bool build_chunk(Answer *s, const char *delta, const char *finish, const 
   if (!prepare_chunk(s))
     return false;
   json_puts(&s->scratch, delta);
-  json_puts(&s->scratch, ", \"finish_reason\": ");
+  json_puts(&s->scratch, ", \"logprobs\": null, \"finish_reason\": ");
   if (finish)
     json_dump_string(&s->scratch, finish, strlen(finish));
   else
     json_puts(&s->scratch, "null");
-  json_puts(&s->scratch, "}]"), json_puts(&s->scratch, extra), json_puts(&s->scratch, "}\n\n");
+  json_puts(&s->scratch, "}]");
+  if (s->include_usage)
+    json_puts(&s->scratch, ", \"usage\": null");
+  json_puts(&s->scratch, extra), json_puts(&s->scratch, "}\n\n");
   if (s->scratch.oom)
     return s->gone = s->oom = true, false;
   return true;
@@ -139,6 +142,25 @@ bool answer_chunk(Answer *s, const char *delta, const char *finish, const char *
   return build_chunk(s, delta, finish, extra) && emit_scratch(s);
 }
 
+bool answer_usage_chunk(Answer *s, const char *extra)
+{
+  if (s->gone || !s->stream)
+    return !s->gone;
+  s->scratch.n = 0;
+  s->scratch.oom = false;
+  json_puts(&s->scratch, "data: {\"id\": \"");
+  json_puts(&s->scratch, s->id);
+  json_puts(&s->scratch, "\", \"object\": \"chat.completion.chunk\"");
+  char t[64];
+  snprintf(t, sizeof t, ", \"created\": %lld, \"model\": ", s->created);
+  json_puts(&s->scratch, t);
+  json_dump_string(&s->scratch, s->model, strlen(s->model));
+  json_puts(&s->scratch, ", \"choices\": []");
+  json_puts(&s->scratch, extra);
+  json_puts(&s->scratch, "}\n\n");
+  return emit_scratch(s);
+}
+
 static void delta(Answer *s, const char *p, size_t n)
 {
   if (!n)
@@ -148,7 +170,10 @@ static void delta(Answer *s, const char *p, size_t n)
     return;
   json_puts(&s->scratch, s->phase == PHASE_REASONING ? "{\"reasoning_content\": " : "{\"content\": ");
   json_dump_string(&s->scratch, p, n);
-  json_puts(&s->scratch, "}, \"finish_reason\": null}]}\n\n");
+  json_puts(&s->scratch, "}, \"logprobs\": null, \"finish_reason\": null}]");
+  if (s->include_usage)
+    json_puts(&s->scratch, ", \"usage\": null");
+  json_puts(&s->scratch, "}\n\n");
   (void)emit_scratch(s);
 }
 

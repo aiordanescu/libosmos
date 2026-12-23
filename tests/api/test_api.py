@@ -317,8 +317,12 @@ class Api(Served, unittest.TestCase):
         self.assertNotIn("</think>", reasoning + content)
         fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
         self.assertEqual(fin[0]["choices"][0]["finish_reason"], "stop")
-        self.assertGreater(fin[0]["usage"]["prompt_tokens"], 0)
-        self.assertIn("predicted_per_second", fin[0]["timings"])
+        self.assertIsNone(fin[0]["choices"][0]["logprobs"])
+        self.assertIsNone(fin[0]["usage"])
+        # OpenAI streaming spec: stream_options.include_usage sends a separate final chunk with choices: []
+        self.assertEqual(ev[-1]["choices"], [])
+        self.assertGreater(ev[-1]["usage"]["prompt_tokens"], 0)
+        self.assertIn("predicted_per_second", ev[-1]["timings"])
         gen = [l for l in self.log() if l.startswith("GEN ")][-1].split()
         self.assertEqual(gen[1], "100")
         self.assertTrue(gen[-1].startswith(ids("<｜begin▁of▁sentence｜>")))
@@ -2398,7 +2402,8 @@ class Qwen4Api(Served, unittest.TestCase):
         deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
         self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "plan")
         self.assertEqual("".join(d.get("content", "") for d in deltas), "Answer via EOT.")
-        self.assertEqual(ev[-1]["choices"][0]["finish_reason"], "stop")
+        fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
+        self.assertEqual(fin[0]["choices"][0]["finish_reason"], "stop")
 
     def test_0b_config_effort_alias_is_the_dialects_word(self):
         # osmos.json's reasoning_effort takes the words a request does: an alias renders as the level it maps to
@@ -2873,7 +2878,8 @@ class Minicpm5Api(Served, unittest.TestCase):
         deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
         self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "add")
         self.assertEqual("".join(d.get("content", "") for d in deltas), "4")
-        self.assertEqual(ev[-1]["choices"][0]["finish_reason"], "stop")
+        fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
+        self.assertEqual(fin[0]["choices"][0]["finish_reason"], "stop")
         self.reply("no close think</s>")
         r = self.post({"messages": msgs})
         self.assertEqual(r.status, 500)
@@ -4656,7 +4662,8 @@ class MuseGlimmerApi(Served, unittest.TestCase):
         deltas = [e["choices"][0]["delta"] for e in ev if e["choices"]]
         self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "Thinking.")
         self.assertEqual("".join(d.get("content", "") for d in deltas), "Paris.")
-        self.assertEqual(ev[-1]["choices"][0]["finish_reason"], "stop")
+        fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
+        self.assertEqual(fin[0]["choices"][0]["finish_reason"], "stop")
 
     def test_1_stream_commentary_and_parallel_atem_tools(self):
         self.ready()
@@ -4692,7 +4699,8 @@ class MuseGlimmerApi(Served, unittest.TestCase):
         self.assertEqual(tcs[0]["function"]["name"], "search")
         self.assertEqual(json.loads(tcs[0]["function"]["arguments"]), {"q": "osmos", "limit": 3})
         self.assertEqual(json.loads(tcs[1]["function"]["arguments"]), {"q": "muse"})
-        self.assertEqual(ev[-1]["choices"][0]["finish_reason"], "tool_calls")
+        fin = [e for e in ev if e["choices"] and e["choices"][0]["finish_reason"]]
+        self.assertEqual(fin[0]["choices"][0]["finish_reason"], "tool_calls")
 
     def test_2_response_format_and_effort_refusals(self):
         self.ready()
@@ -4987,7 +4995,7 @@ class Mistral5Api(Served, unittest.TestCase):
                 {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"], "has_id": bool(tc.get("id"))}
                 for d in deltas for tc in d.get("tool_calls", [])
             ],
-            "finish_reason": ev[-1]["choices"][0]["finish_reason"],
+            "finish_reason": [e["choices"][0]["finish_reason"] for e in ev if e["choices"] and e["choices"][0]["finish_reason"]][0],
         }
         wm = whole["message"]
         want = {
@@ -5271,6 +5279,156 @@ class Audit0362ConfigEffortAndVisionDefaults(unittest.TestCase):
                     self.assertEqual(data["osmos"]["vision"]["tokens"], want_tok)
                 finally:
                     stop_api(proc)
+
+
+@unittest.skipUnless(os.path.exists(M5), "no Mistral 5 shard")
+class OpenAICompat0362(unittest.TestCase):
+    """0.36.2: OpenAI API compatibility & HTTP/SSE industry best practices"""
+
+    def test_0_headers_sse_usage_chunk_cors_and_fields(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_oai_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "p", "model": M5, "max_context": 4096}, f)
+            with open(os.path.join(d, "ready"), "w") as f:
+                f.write("")
+            with open(os.path.join(d, "pace"), "w") as f:
+                f.write("0.001")
+            proc, port = start_api(cfg, d, ["--allow-origin", "http://localhost:3000", "--api-key", "sk-oai-test"])
+            try:
+                for _ in range(200):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("GET", "/health")
+                    r = c.getresponse()
+                    st = r.status
+                    r.read()
+                    c.close()
+                    if st == 200:
+                        break
+                    time.sleep(0.02)
+
+                # 1. CORS preflight: 204 No Content MUST NOT send Content-Length (RFC 9110 §8.6), varies on A-C-R-H
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("OPTIONS", "/v1/chat/completions", headers={
+                    "Origin": "http://localhost:3000",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "Content-Type, Authorization, X-Request-Id",
+                })
+                r = c.getresponse()
+                r.read()
+                self.assertEqual(r.status, 204)
+                self.assertIsNone(r.getheader("Content-Length"))
+                self.assertIn("Access-Control-Request-Headers", r.getheader("Vary") or "")
+                self.assertTrue((r.getheader("X-Request-Id") or "").startswith("req-"))
+                c.close()
+
+                # 2. Precedence: POST /health without Content-Length -> 405 (not 411); POST /v1/chat/completions -> 411
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall(b"POST /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    raw = s.recv(4096).decode("utf-8", "replace")
+                self.assertTrue(raw.startswith("HTTP/1.1 405 "))
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer   sk-oai-test\r\n\r\n")
+                    raw = s.recv(4096).decode("utf-8", "replace")
+                self.assertTrue(raw.startswith("HTTP/1.1 411 "))
+
+                # 3. Error envelope always includes all 4 OpenAI keys + security headers + client X-Request-Id echo
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": [{"role": "user", "content": "hi"}], "service_tier": "flex"}),
+                          headers={"Content-Type": "application/json", "Authorization": "Bearer   sk-oai-test",
+                                   "X-Request-Id": "my-req-99", "Origin": "http://localhost:3000"})
+                r = c.getresponse()
+                eb = json.loads(r.read())
+                self.assertEqual(r.status, 400)
+                self.assertEqual(r.getheader("X-Request-Id"), "my-req-99")
+                self.assertEqual(r.getheader("Cache-Control"), "no-store")
+                self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+                expose = (r.getheader("Access-Control-Expose-Headers") or "").lower()
+                self.assertIn("retry-after", expose)
+                self.assertIn("x-request-id", expose)
+                self.assertEqual(set(eb["error"].keys()), {"message", "type", "param", "code"})
+                self.assertIsNone(eb["error"]["param"])
+                self.assertIsNone(eb["error"]["code"])
+                c.close()
+
+                # 4. Non-streaming completion: logprobs: null, standard OpenAI fields accepted
+                with open(os.path.join(d, "reply"), "w") as f:
+                    f.write(ids("Hi!</s>", M5) + "\nstop")
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({
+                              "messages": [{"role": "user", "content": "hi"}],
+                              "reasoning": {"effort": "none"},
+                              "service_tier": "auto",
+                              "modalities": ["text"],
+                              "safety_identifier": "user-hash-1",
+                              "prompt_cache_key": "sess-1",
+                          }),
+                          headers={"Content-Type": "application/json", "Authorization": "Bearer   sk-oai-test"})
+                r = c.getresponse()
+                body = json.loads(r.read())
+                self.assertEqual(r.status, 200)
+                self.assertIn("logprobs", body["choices"][0])
+                self.assertIsNone(body["choices"][0]["logprobs"])
+                self.assertTrue((r.getheader("X-Request-Id") or "").startswith("req-"))
+                c.close()
+
+                # 5. Streaming with include_usage + include_obfuscation: false -> proxy-safe SSE headers & separate usage chunk
+                with open(os.path.join(d, "reply"), "w") as f:
+                    f.write(ids("Hi!</s>", M5) + "\nstop")
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({
+                              "messages": [{"role": "user", "content": "hi"}],
+                              "reasoning": {"effort": "none"},
+                              "stream": True,
+                              "stream_options": {"include_usage": True, "include_obfuscation": False},
+                          }),
+                          headers={"Content-Type": "application/json", "Authorization": "Bearer sk-oai-test",
+                                   "X-Request-Id": "stream-req-1"})
+                r = c.getresponse()
+                raw_sse = r.read().decode("utf-8")
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.getheader("Content-Type"), "text/event-stream; charset=utf-8")
+                self.assertEqual(r.getheader("Cache-Control"), "no-cache, no-transform")
+                self.assertEqual(r.getheader("X-Accel-Buffering"), "no")
+                self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(r.getheader("X-Request-Id"), "stream-req-1")
+                evs = [e[len("data: "):] for e in raw_sse.split("\n\n") if e.startswith("data: ")]
+                self.assertEqual(evs[-1], "[DONE]")
+                chunks = [json.loads(e) for e in evs[:-1]]
+                self.assertGreaterEqual(len(chunks), 3)
+                for ch in chunks[:-1]:
+                    self.assertEqual(len(ch["choices"]), 1)
+                    self.assertIn("logprobs", ch["choices"][0])
+                    self.assertIsNone(ch["choices"][0]["logprobs"])
+                    self.assertIn("usage", ch)
+                    self.assertIsNone(ch["usage"])
+                self.assertEqual(chunks[-2]["choices"][0]["finish_reason"], "stop")
+                self.assertEqual(chunks[-1]["choices"], [])
+                self.assertGreater(chunks[-1]["usage"]["prompt_tokens"], 0)
+                self.assertIn("timings", chunks[-1])
+                self.assertIn("osmos", chunks[-1])
+                c.close()
+
+                # 6. Streaming WITHOUT include_usage -> no choices:[] chunk, no usage key, osmos on finish chunk
+                with open(os.path.join(d, "reply"), "w") as f:
+                    f.write(ids("Hi!</s>", M5) + "\nstop")
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("POST", "/v1/chat/completions",
+                          body=json.dumps({"messages": [{"role": "user", "content": "hi"}],
+                                           "reasoning": {"effort": "none"}, "stream": True}),
+                          headers={"Content-Type": "application/json", "Authorization": "Bearer sk-oai-test"})
+                r = c.getresponse()
+                evs = [e[len("data: "):] for e in r.read().decode("utf-8").split("\n\n") if e.startswith("data: ")]
+                chunks = [json.loads(e) for e in evs[:-1]]
+                self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+                self.assertNotIn("usage", chunks[-1])
+                self.assertIn("osmos", chunks[-1])
+                c.close()
+            finally:
+                stop_api(proc)
 
 
 if __name__ == "__main__":

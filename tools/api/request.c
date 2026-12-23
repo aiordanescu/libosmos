@@ -19,7 +19,12 @@
 const Json *request_effort(const Json *body)
 {
   const Json *eff = json_get(body, "reasoning_effort");
-  return eff && eff->type != JSON_NULL ? eff : json_get(json_get(body, "chat_template_kwargs"), "reasoning_effort");
+  if (eff && eff->type != JSON_NULL)
+    return eff;
+  const Json *kw = json_get(json_get(body, "chat_template_kwargs"), "reasoning_effort");
+  if (kw && kw->type != JSON_NULL)
+    return kw;
+  return json_get(json_get(body, "reasoning"), "effort");
 }
 
 static bool keys_allowed(const Json *obj, const char *parent, const char *const *allowed, size_t n_allowed, char *err)
@@ -144,9 +149,10 @@ static const char *const kFields[] = {
     "messages",          "temperature",          "top_p",       "top_k",         "min_p",        "seed",
     "stop",              "n",                    "presence_penalty", "frequency_penalty", "top_logprobs",
     "repetition_penalty", "logit_bias",          "logprobs",    "tools",         "tool_choice",
-    "thinking",          "reasoning_effort",     "chat_template_kwargs", "osmos", "max_tokens",
+    "thinking",          "reasoning_effort",     "reasoning",   "chat_template_kwargs", "osmos", "max_tokens",
     "max_completion_tokens", "stream",           "stream_options", "response_format", "model",
-    "user",              "parallel_tool_calls",  "metadata",    "store",
+    "user",              "safety_identifier",    "prompt_cache_key", "service_tier", "modalities",
+    "parallel_tool_calls", "metadata",           "store",
 };
 
 bool request_field_known(const char *name)
@@ -157,6 +163,14 @@ bool request_field_known(const char *name)
     if (!strcmp(name, kFields[k]))
       return true;
   return false;
+}
+
+bool request_field_passive(const char *name)
+{
+  if (!name)
+    return false;
+  return !strcmp(name, "user") || !strcmp(name, "metadata") || !strcmp(name, "safety_identifier") ||
+         !strcmp(name, "prompt_cache_key");
 }
 
 static void sanitize_key(const char *key, size_t klen, char out[API_IGNORE_NAME])
@@ -216,11 +230,24 @@ static bool fields_known(const Json *body, const ApiIgnore *ig, ApiIgnoreLog *ig
   if (store && store->type != JSON_NULL && store->type != JSON_FALSE)
     return osmos_fail(err, "store: osmos keeps no completions (false or absent)");
   const Json *model = json_get(body, "model"), *user = json_get(body, "user");
+  const Json *sid = json_get(body, "safety_identifier"), *pck = json_get(body, "prompt_cache_key");
+  const Json *tier = json_get(body, "service_tier"), *mod = json_get(body, "modalities");
   const Json *meta = json_get(body, "metadata"), *ptc = json_get(body, "parallel_tool_calls");
   if (model && model->type != JSON_NULL && (model->type != JSON_STRING || json_has_nul(model)))
     return osmos_fail(err, "model: a string");
   if (user && user->type != JSON_NULL && (user->type != JSON_STRING || json_has_nul(user)))
     return osmos_fail(err, "user: a string");
+  if (sid && sid->type != JSON_NULL && (sid->type != JSON_STRING || json_has_nul(sid)))
+    return osmos_fail(err, "safety_identifier: a string");
+  if (pck && pck->type != JSON_NULL && (pck->type != JSON_STRING || json_has_nul(pck)))
+    return osmos_fail(err, "prompt_cache_key: a string");
+  if (tier && tier->type != JSON_NULL &&
+      !(tier->type == JSON_STRING && (json_eq(tier->s, tier->len, "auto") || json_eq(tier->s, tier->len, "default"))))
+    return osmos_fail(err, "service_tier: auto or default only (other service tiers are not built)");
+  if (mod && mod->type != JSON_NULL &&
+      !(mod->type == JSON_ARRAY && mod->n == 1 && mod->item[0]->type == JSON_STRING &&
+        json_eq(mod->item[0]->s, mod->item[0]->len, "text")))
+    return osmos_fail(err, "modalities: text output only ([\"text\"] or absent)");
   if (meta && meta->type != JSON_NULL && meta->type != JSON_OBJECT)
     return osmos_fail(err, "metadata: an object");
   if (ptc && ptc->type != JSON_NULL && ptc->type != JSON_TRUE && ptc->type != JSON_FALSE)
@@ -291,6 +318,18 @@ static bool validate_thinking(const Json *body, const Dialect *d, Request *r, ch
                                         "preserved_thinking"};
   if (!keys_allowed(kw, "chat_template_kwargs", kKwKeys, 4, err))
     return false;
+  const Json *rs = json_get(body, "reasoning");
+  if (rs && rs->type != JSON_NULL && rs->type != JSON_OBJECT)
+    return osmos_fail(err, "reasoning: an object (e.g. {\"effort\": \"high\"})");
+  static const char *const kReasoningKeys[] = {"effort"};
+  if (!keys_allowed(rs, "reasoning", kReasoningKeys, 1, err))
+    return false;
+  const Json *re_top = json_get(body, "reasoning_effort");
+  const Json *re_kw = json_get(kw, "reasoning_effort");
+  const Json *re_obj = rs && rs->type == JSON_OBJECT ? json_get(rs, "effort") : NULL;
+  if (((re_top && re_top->type != JSON_NULL) || (re_kw && re_kw->type != JSON_NULL)) && re_obj &&
+      re_obj->type != JSON_NULL)
+    return osmos_fail(err, "conflict thinking settings: set reasoning_effort or reasoning.effort, not both");
   const Json *eff = request_effort(body);
   if (json_has_nul(eff))
     return osmos_fail(err, "reasoning_effort holds a NUL byte");
@@ -458,13 +497,17 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
     return request_free(r), osmos_fail(err, "stream: true or false");
   if (so && so->type != JSON_NULL && so->type != JSON_OBJECT)
     return request_free(r), osmos_fail(err, "stream_options: an object");
-  static const char *const kStreamOptKeys[] = {"include_usage"};
-  if (!keys_allowed(so, "stream_options", kStreamOptKeys, 1, err))
+  static const char *const kStreamOptKeys[] = {"include_usage", "include_obfuscation"};
+  if (!keys_allowed(so, "stream_options", kStreamOptKeys, 2, err))
     return request_free(r), false;
   r->stream = st && st->type == JSON_TRUE;
   const Json *iu = json_get(so, "include_usage");
   if (iu && iu->type != JSON_NULL && iu->type != JSON_TRUE && iu->type != JSON_FALSE)
     return request_free(r), osmos_fail(err, "stream_options.include_usage: true or false");
+  const Json *io = json_get(so, "include_obfuscation");
+  if (io && io->type != JSON_NULL && io->type != JSON_FALSE)
+    return request_free(r),
+           osmos_fail(err, "stream_options.include_obfuscation: stream obfuscation is not built (false or absent)");
   r->usage = iu && iu->type == JSON_TRUE;
   return true;
 }

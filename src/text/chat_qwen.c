@@ -6,6 +6,7 @@
 #include "chat_qwen_impl.h"
 #include "pretok.h"
 #include "osmos/err.h"
+#include "osmos/text/chat_part.h"
 
 /* the template's render (osmos/text/chat_qwen.h), its branches in its order; its refusals its own words */
 
@@ -81,7 +82,7 @@ static bool content(const Json *c, bool system, JsonBuf *t, char *err)
     if (it->type != JSON_OBJECT)
       return osmos_fail(err, "Unexpected item type in content.");
     const Json *type = json_get(it, "type");
-    if (json_get(it, "image") || json_get(it, "image_url") || is_jstr(type, "image"))
+    if (chat_part_is_image(it))
     {
       if (system)
         return osmos_fail(err, "System message cannot contain images.");

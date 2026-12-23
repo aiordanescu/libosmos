@@ -87,6 +87,7 @@ bool request_read(const Json *body, const struct Dialect *d, bool fill_orphans, 
                   char err[OSMOS_ERR]);
 void request_free(Request *r);
 bool request_field_known(const char *name);
+bool request_field_passive(const char *name);
 
 /* shared by the readers: the effort asked (reasoning_effort, else chat_template_kwargs'), the tools as OpenAI
    function tools (each in its {"type": "function", "function"} wrapper; NULL: none), and response_format schema */
