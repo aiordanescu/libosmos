@@ -69,7 +69,9 @@ static bool vision_of(Api *a, const Config *c, bool create_dir, char err[OSMOS_E
     return osmos_fail(err, "osmos.json: vision: this model's chat takes no images (no image placeholder)");
   v->on = true;
   snprintf(v->rows, sizeof v->rows, "%s", c->vision_mmproj[0] ? c->vision_mmproj : c->vision_rows);
-  v->tokens = c->vision_mmproj[0] ? (c->vision_tokens ? c->vision_tokens : API_VISION_TOKENS_DEFAULT) : 0;
+  const unsigned def_tok =
+      !strcmp(a->d->arch, "muse-glimmer") ? API_VISION_MUSE_TOKENS_DEFAULT : API_VISION_TOKENS_DEFAULT;
+  v->tokens = c->vision_mmproj[0] ? (c->vision_tokens ? c->vision_tokens : def_tok) : 0;
   v->max_images = c->vision_max_images > 0 && c->vision_max_images < GEN_IMAGES_MAX ? (unsigned)c->vision_max_images
                                                                                     : GEN_IMAGES_MAX;
   if (c->vision_max_bytes > (double)a->body_max)
@@ -260,6 +262,34 @@ int main(int argc, char **argv)
     rc = cli_die(err);
     goto cleanup;
   }
+  api.eos2 = api.d->eos2 ? tokenizer_find(api.tok, api.d->eos2) : -1;
+  if (api.eos2 == api.eos)
+    api.eos2 = -1;
+  if (c.reasoning_effort[0])
+  {
+    char probe[256];
+    JsonBuf pj = {0};
+    json_puts(&pj, "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"reasoning_effort\":");
+    json_dump_string(&pj, c.reasoning_effort, strlen(c.reasoning_effort));
+    json_puts(&pj, "}");
+    Json *jb = !pj.oom ? json_parse(pj.p, pj.n, err) : NULL;
+    free(pj.p);
+    Request prq = {0};
+    const bool eok = jb && request_read_with(jb, api.d, false, api.preserve_thinking, api.preserve_set, 0.0, 1.0, 0,
+                                             0.0, API_TREE_MAX, NULL, NULL, &prq, err);
+    const bool valid_eff = eok && prq.mode == CHAT_THINKING && prq.level[0];
+    if (valid_eff) /* the dialect's own word: an alias it maps (medium -> high) is not one its renderer takes */
+      snprintf(api.reasoning_effort, sizeof api.reasoning_effort, "%s", prq.level);
+    request_free(&prq);
+    json_free(jb);
+    if (!valid_eff)
+    {
+      snprintf(probe, sizeof probe, "osmos.json: reasoning_effort: %s",
+               err[0] ? err : "must be a valid thinking reasoning_effort for this model");
+      rc = cli_die(probe);
+      goto cleanup;
+    }
+  }
   if (!vision_of(&api, &c, !cli.want_check, err))
   {
     rc = cli_die(err);
@@ -272,7 +302,7 @@ int main(int argc, char **argv)
   }
   osmos_clear(err);
   char *args[CONFIG_ARGS_MAX];
-  if (!config_argv(&c, eng_bin, api.eos, api.d->answer_after, args, err))
+  if (!config_argv(&c, eng_bin, api.eos, api.eos2, api.d->answer_after, args, err))
   {
     rc = cli_die(err);
     goto cleanup;

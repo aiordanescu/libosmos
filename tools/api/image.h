@@ -14,6 +14,7 @@
 /* an image's own pixels at most unless osmos.json says fewer: 8192 x 8192 (192 MiB of RGB decoded) */
 #define API_IMAGE_PIXELS 67108864ull
 #define API_VISION_TOKENS_DEFAULT 1024u
+#define API_VISION_MUSE_TOKENS_DEFAULT 4096u
 #define API_VISION_TOKENS_MIN 64u
 #define API_VISION_TOKENS_MAX 16384u
 

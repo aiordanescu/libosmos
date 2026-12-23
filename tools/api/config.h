@@ -37,6 +37,7 @@ typedef struct Config
   bool profile;
   char drafter_feature[16];
   char rope_stages[256];
+  char reasoning_effort[16];
   double temperature, top_p, min_p;
   unsigned top_k;
   char npu[PATH_MAX];
@@ -66,5 +67,5 @@ typedef struct Config
 } Config;
 
 bool config_read(const char *path, Config *c, char err[OSMOS_ERR]);
-bool config_argv(Config *c, const char *engine, int eos, const char *answer_after, char *argv[CONFIG_ARGS_MAX],
-                 char err[OSMOS_ERR]);
+bool config_argv(Config *c, const char *engine, int eos, int eos2, const char *answer_after,
+                 char *argv[CONFIG_ARGS_MAX], char err[OSMOS_ERR]);

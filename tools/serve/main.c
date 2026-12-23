@@ -213,7 +213,7 @@ int main(int argc, char **argv)
     goto cleanup;
   }
   uint64_t enc_reserve = 0;
-  if (a.mmproj && !images_encoder(&sv.img.src, a.mmproj, a.vision_tokens, sv.ram_kept, fx.embd, &enc_reserve, err))
+  if (a.mmproj && !images_encoder(&sv.img.src, a.mmproj, &a.vision_tokens, sv.ram_kept, fx.embd, &enc_reserve, err))
   {
     rc = die(err);
     goto cleanup;

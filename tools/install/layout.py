@@ -384,6 +384,8 @@ def lay(m, pid, models, have, trust_size, abliterated, fetch, found=None, npu=Fa
         mm = os.path.join(out, os.path.basename(m["files"][pack["mmproj"]]["path"]))
         _link(src, mm)
         cfg["vision"] = {"mmproj": mm}
+        if pack.get("vision_tokens"):
+            cfg["vision"]["tokens"] = pack["vision_tokens"]
     cfg.update(pack["settings"])
     if q5k_dense and not (pack.get("dense_q5k") and not abliterated and not calib):
         cfg["dense_quant"] = "q5k"

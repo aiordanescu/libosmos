@@ -318,6 +318,11 @@ def check(m):
         for k in ("picks", "overlay", "dense_q5k", "dense_q8", "lsa", "engram", "mmproj", "dflash2"):
             if p.get(k) is not None:
                 _ref(m, pid, k, p[k])
+        if "vision_tokens" in p:
+            if not (type(p["vision_tokens"]) is int and 64 <= p["vision_tokens"] <= 16384):
+                raise ManifestError(f"pack {pid}: vision_tokens {p['vision_tokens']!r}: integer in 64 .. 16384")
+            if not p.get("mmproj"):
+                raise ManifestError(f"pack {pid}: vision_tokens without a vision projector (mmproj)")
         if "dflash2_feature" in p:
             if p["dflash2_feature"] not in DFLASH2_FEATURES:
                 raise ManifestError(f"pack {pid}: dflash2_feature {p['dflash2_feature']!r}: mean or hc_mixed")
@@ -352,6 +357,10 @@ def check(m):
         _rig(pid, p.get("rig"))
         if not isinstance(p.get("settings"), dict):
             raise ManifestError(f"pack {pid}: no settings")
+        if "reasoning_effort" in p["settings"]:
+            re_val = p["settings"]["reasoning_effort"]
+            if not isinstance(re_val, str) or re_val not in p["rig"]["efforts"]:
+                raise ManifestError(f"pack {pid}: settings reasoning_effort {re_val!r} is not among its rig efforts")
     return m
 
 

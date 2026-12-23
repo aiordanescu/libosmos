@@ -225,12 +225,31 @@ static void test_a9_config_hardening(void)
   CHECK(config_read(dir, &c, err));
   CHECK(c.max_context == 65536u && c.kv_tokens == 16384u);
   char *argv[CONFIG_ARGS_MAX];
-  CHECK(config_argv(&c, "/bin/true", 1, NULL, argv, err));
+  CHECK(config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
   bool saw_budget_12 = false;
   for (int i = 0; argv[i]; i++)
     if (!strcmp(argv[i], "--budget") && argv[i + 1] && !strcmp(argv[i + 1], "12"))
       saw_budget_12 = true;
   CHECK(saw_budget_12);
+  /* secondary eos2 forwarded as comma-separated --eos id1,id2 (and deduplicated when eos2 == eos) */
+  CHECK(config_argv(&c, "/bin/true", 200008, 200001, NULL, argv, err));
+  bool saw_eos2 = false;
+  for (int i = 0; argv[i]; i++)
+    if (!strcmp(argv[i], "--eos") && argv[i + 1] && !strcmp(argv[i + 1], "200008,200001"))
+      saw_eos2 = true;
+  CHECK(saw_eos2);
+  CHECK(config_argv(&c, "/bin/true", 200008, 200008, NULL, argv, err));
+  bool saw_eos1 = false;
+  for (int i = 0; argv[i]; i++)
+    if (!strcmp(argv[i], "--eos") && argv[i + 1] && !strcmp(argv[i + 1], "200008"))
+      saw_eos1 = true;
+  CHECK(saw_eos1);
+  /* optional osmos.json reasoning_effort default */
+  f = fopen(path, "w");
+  CHECK(f != NULL);
+  fputs("{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"reasoning_effort\":\"high\"}", f);
+  fclose(f);
+  CHECK(config_read(dir, &c, err) && !strcmp(c.reasoning_effort, "high"));
   unlink(path);
   rmdir(dir);
   printf("  A9 config_read NUL, duplicate, dir-resolve, k/m suffixes & drafted budget fallback ok\n");
@@ -1833,7 +1852,7 @@ static void test_0370_dense_quant_config(void)
     {
       CHECK(c.dense_quant == cases[i].want);
       char *argv[CONFIG_ARGS_MAX];
-      CHECK(config_argv(&c, "/bin/true", 2, NULL, argv, err));
+      CHECK(config_argv(&c, "/bin/true", 2, -1, NULL, argv, err));
       bool found_flag = false, found_calib = false;
       for (int k = 0; argv[k]; k++)
       {

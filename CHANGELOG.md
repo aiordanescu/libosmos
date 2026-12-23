@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.36.1]: Muse-Glimmer-1.5 Numerical Fidelity, Vision OCR & API Reliability Pass
+
+Targeted correctness and quality release for **Meta Muse-Glimmer-1.5-30B (`muse-glimmer-1.5`)** addressing W4A8 activation-quantization drift, high-resolution & transparent-PNG vision OCR, and OpenAI API long-context defaults while preserving strict **0-ULP determinism** (`plain == drafted`, `prefill == M=1 decode`, `S=1..8`, `rollback`/`mark`/`state`), zero speed regression, and zero leaked GPU bytes.
+
+### FQ4 `W4A8` Quantized `axsum` Cancellation & CUDA Safety (`kernels/fq4.hip`, `tests/gpu/test_fq4_gpu.hip`)
+
+- **27.9× lower W4A8 KLD via quantized sub-block sums (`kernels/fq4.hip`):**
+  - Previously, all 7 FQ4 activation quantizers computed `xsum` from unquantized FP32 activations (`sum(x)`), leaving the `−dmin_w · sum(e)` common-mode quantization error uncancelled against `d_w · sum(q_w · x_hat)` on asymmetric `Q4_K` weight blocks (`mean_KLD = 0.011213` on `W4A8 + F16 KV` vs `W4A16 + F16 KV`).
+  - Replaced `wave_sum32` / `exact_tree_sum32_pair` / `exact_tree_sum32_cuda` with exact associative quantized integer sub-block sums `sx * (float)sum32_i32(qi)` across all 7 HIP and CUDA quantizers (`quant_group256_gs32`, `quant_val_to_act`, `fq4_gate_up_swiglu_wmma`, `fq4_gate_up_swiglu_split`, `fq4_gate_up_swiglu_sudot4_split_cuda`, `fq4_gate_up_swiglu_split_cuda`, `fq4_gate_up_swiglu_tma_ws_cuda`), hoisting all warp shuffles above per-token bounds predicates and adding matching NaN/subnormal/Inf guards (`any_nan32_g_cuda` / `quant_wave_i8`) to the 3 CUDA fused SwiGLU paths.
+  - Added 0-ULP quantized-`xsum` invariant, FP32 reference RMSE (`< 0.004`), and NaN/subnormal `xsum` propagation checks in `tests/gpu/test_fq4_gpu.hip`.
+  - **Measured on AMD Strix Halo (`bin/gpu/test_mg_parity_gpu`, vs `W4A16 + F16 KV` golden):**
+    - **`W4A8 + F16 KV`:** `mean_KLD` `0.011213 →` **`0.000402`** (**27.9× lower**), `max_KLD` `0.051910 →` **`0.001842`** (**28.2× lower**), `top1 16/16`.
+    - **`W4A8 + Q8_0 KV` (`--kv-q8`):** `mean_KLD` `0.008964 →` **`0.000526`** (**17.0× lower**), `max_KLD` `0.070640 →` **`0.001546`** (**45.7× lower**), `top1 16/16`.
+    - **`W4A8 + Q4_1 KV` (default `23.1 GiB @ 1M`):** `mean_KLD` `0.012408 →` **`0.008196`**, `max_KLD` `0.062104 →` **`0.050936`** (`~95%` of remaining KLD is now `Q4_1` KV alone; `--kv-q8` / `"kv_q8": true` is near-lossless at `0.000526`).
+    - **Zero speed regression:** `session_bench.py --fast --plain` **`114.3 tok/s`** median decode (`31.0 s` wall, `8/8` parsed, `8/8` `drafted == plain` bit-exact; `14.6 tok/s` plain), `test_mg_parity_gpu` `M=16 verify 70.10 ms (228 tok/s)`, `M=128 prefill 204.7 ms (625 tok/s)`, `test_mg_dflash_gpu` `64.23 tok/s` (`4.38×`, `S=4` `144.69 agg tok/s`).
+
+- **Saved conversations are read again once (`include/osmos/gpu/fq4.h`, `src/mg/hip_mg_make.c`, `include/osmos/vision/vision.h`, `tools/serve/fit_hint.c`):** the `xsum` fix changes a Muse `W4A8` state's bits and the PNG / resize fixes change an image's rows, but neither was in a saved slot's identity, so a 0.36.0 slot was continued on (12,462 of 12,493 tokens reused) with the old error in its KV. Muse's identity now has `FQ4_ACT_NUMERICS`, and every `--vision` server's `OSMOS_VISION_PIXELS_VERSION`.
+
+### Muse Vision OCR Pipeline & Shared PNG Alpha Fixes (`src/vision/`, `kernels/vit.hip`, `tools/{serve,vision,api,install}/`)
+
+- **Native 4096-token Muse default (`include/osmos/vision/vision.h`, `src/vision/{hip_vision.c,cuda_vision_none.c}`, `tools/serve/{cli.c,vision.c,serve.h}`, `tools/api/{image.h,main.c}`, `tools/install/{packs.json,manifest.py,layout.py}`):**
+  - Previously, `osmos-serve` defaulted `--vision-tokens` to `1024` across all projectors, crushing dense high-resolution documents and charts to ~896 px on Muse's `patch=14, merge=2` ViT-G/14.
+  - Added `osmos_vision_default_tokens()` (`4096` for `MMPROJ_KIND_MUSE`, keeping `1024` for Qwen and Pixtral), wired omitted `--vision-tokens` (`0`) to it in `osmos-serve` and `/v1/models` in `osmos-api`, added `"vision_tokens": 4096` for `muse-glimmer-1.5` in `packs.json`, and raised the serve vision cache (`128 → 512 MiB`) and staging cap (`512 → 2048 MiB`) so 4096-token embeddings (`~104 MiB` each) stay cached.
+- **PNG alpha compositing over white (`src/vision/image_stb.c`, `tests/test_vision_image.c`):**
+  - PNGs are now decoded via 4-channel RGBA (covering RGBA, gray+alpha, and `tRNS` transparency) and alpha-composited over white `(c * a + 255 * (255 - a) + 127) / 255` before shrinking to RGB8; opaque pixels (`a == 255`) remain bit-exact and JPEGs stay 3-channel directly. Fixes black-text-on-transparent-PNG images across all vision packs (Qwen4, Mistral 5 Pixtral, Muse).
+- **Lanczos-3 resampling & exact 4-candidate Muse grid (`include/osmos/vision/image.h`, `src/vision/{resize.c,muse.c,hip_vision.c}`, `tests/{test_vision_image.c,test_mmproj_muse.c}`):**
+  - Added `vision_image_resize_lanczos()` matching Pillow / `llama.cpp` Lanczos-3 (`filter_support = 3.0`) for `MMPROJ_KIND_MUSE` while keeping `vision_image_resize()` (torchvision bicubic) bit-exact for Qwen4 and Pixtral.
+  - Replaced `muse_resize()` with Meta `transformers` / `llama.cpp` `muse_glimmer_grid_size` 4-candidate `(floor/ceil)` aspect-ratio-minimizing grid search with max-token tie-breaking.
+- **ViT high-token grid fix, standalone CLI & untyped image parts (`kernels/vit.hip`, `tools/vision/main.c`, `src/text/chat_muse.c`, `tests/gpu/test_vit_ops_gpu.hip`, `tests/test_chat_muse.c`):**
+  - Swapped `bias_act_vec_kernel` / `vit_bias_act` grid from `dim3(gx, rows)` (`blockIdx.y > 65535` failure at `--vision-tokens 16384` / `65536` patches) to `dim3(rows, gy)` and added an `n=65552` GPU regression test.
+  - Updated `tools/vision/main.c` (`osmos-vision`) to dispatch `MMPROJ_KIND_MUSE` / `MMPROJ_KIND_PIXTRAL` / `MMPROJ_KIND_QWEN3VL` with projector-native default pixel bounds.
+  - Aligned `src/text/chat_muse.c` with `tools/api/image.c` so content parts with omitted/null `"type"` and `"image_url"`/`"image"` render `MUSECHAT_IMAGE`.
+- **Live Halo OCR verification (`osmos-api`, out-of-the-box defaults with `vision.tokens` omitted):** `896_invoice` **3/3** (`4.6 s`), `2400_dense` **4/4** exact `Z9W4-V2K8` (`13.3 s`, previously `3/4` at `1024` tokens), `rgba_transparent` **2/2** exact `TRANSPARENT PNG TEST` + `ALPHA-7391-OMEGA` (`2.7 s`, previously `0/2` blank), `chart_4480` **2/2** (`4162` prompt tokens, `15.5 s`).
+
+### Muse API Stop Token & Default `reasoning_effort` (`tools/api/`, `tools/install/`, `tests/`)
+
+- **Secondary EOS forwarding (`tools/api/{api.h,config.h,config_argv.c,main.c}`):** `osmos-api` now resolves `Dialect.eos2` (`<|end_of_text|>` on Muse) and forwards `--eos <eos>,<eos2>` to `osmos-serve` so generation stops immediately when the model emits `<|end_of_text|>` instead of running until `max_tokens`.
+- **Pack-configurable `osmos.json` `"reasoning_effort"` default (`tools/api/{api.h,chat.c,config.h,config_read.c,main.c}`, `tools/install/{packs.json,manifest.py,test_install.py}`):**
+  - Added optional `osmos.json` `"reasoning_effort"` validated upfront at startup (`--check` / boot) against the loaded model's dialect and applied only when a thinking request omits both `reasoning_effort` and `effort`.
+  - The level kept is the dialect's own word: `"medium"` on Qwen4 / Mistral 5 is `"high"`, as in a request (the raw alias passed startup, then every request without an effort was a 400).
+  - Set `"reasoning_effort": "high"` (`Reasoning strength: 256`, matching `rig.effort`) in `muse-glimmer-1.5` pack settings: OpenAI clients that omit `reasoning_effort` with a `4096`-token completion budget previously fell back to Meta's template default `"xhigh"` (`512`) and exhausted all 4,096 tokens inside `to=self` (`finish_reason: "length"`, `content: ""`, `0/10` on 128K EN+ZH subtle needles); with `"high"` default, the exact same 128K `max_tokens=4096` sampled run finishes in `805` tokens (`finish_reason: "stop"`) at **`10/10` planted + `1/1` unplanted** (`276.9 s`; `medium`: `10/10` + `1/1` in `675` tokens; `low` greedy: `10/10` + `1/1` at both `128K` and `258K`). Callers requesting `"xhigh"`, `"medium"`, or `"low"` explicitly continue to override it per request.
+
 ## [0.36.0]: Engine-Wide Dynamic Dense Quantization & On-Device Activation Calibration
 
 Promotes `--q8-dense` and `--q5k-dense` from static, per-pack downloaded overlay GGUFs into an **engine-wide on-the-fly GPU dense quantization module** across all 8 Osmos model families (`lfm3`, `mc5`, `ink2`, `mg`, `q4x`, `m5`, `ds4`, `hy4`), paired with an **on-device activation calibrator** (`--calib <imatrix.gguf>`, `tools/bench/calibrate_dense.hip`, `tools/convert/calibrate_dense.py`) reading and writing 100% `llama.cpp`-compatible GGUF v3 importance matrices. Streaming chunk-by-chunk from disk directly into `Q8_0` or coalesced 16×256 tiled `QUANT_Q5_KR` eliminates multi-gigabyte overlay downloads while keeping each family's sensitive state-boundary projections in source precision, never up-quantizing weights already at or below target bpw, and maintaining strict **0-ULP determinism** (`plain == drafted`, `S=1 == S=4`, split-read invariance), **0 kernel register spills**, and **0 leaked GPU/pinned bytes**.

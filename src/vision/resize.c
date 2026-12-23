@@ -31,6 +31,19 @@ static double bicubic(double x)
   return 0.0;
 }
 
+static double sinc(double x)
+{
+  if (x == 0.0)
+    return 1.0;
+  const double px = x * 3.141592653589793238462643383279502884;
+  return sin(px) / px;
+}
+
+static double lanczos3(double x)
+{
+  return (x >= -3.0 && x < 3.0) ? sinc(x) * sinc(x / 3.0) : 0.0;
+}
+
 static void taps_free(Taps *t)
 {
   free(t->bounds);
@@ -38,12 +51,12 @@ static void taps_free(Taps *t)
   *t = (Taps){0};
 }
 
-/* each output pixel's input pixels and their weights: Pillow's, then int16 with as many fractional bits as the largest
-   weight allows (torchvision's), scaled back to kBits */
-static bool taps_make(int in, int out, Taps *t)
+/* each output pixel's input pixels and their weights: Pillow's separable resampling. bicubic uses torchvision's int16
+   weight quantization scaled back to kBits; lanczos uses Pillow / llama.cpp mtmd's full kBits precision */
+static bool taps_make(int in, int out, bool lanczos, Taps *t)
 {
   const double scale = (double)in / out, filterscale = scale < 1.0 ? 1.0 : scale;
-  const double support = 2.0 * filterscale;
+  const double support = (lanczos ? 3.0 : 2.0) * filterscale;
   const int ksize = (int)ceil(support) * 2 + 1;
   double *pre = calloc((size_t)out * ksize, sizeof *pre);
   *t = (Taps){ksize, malloc((size_t)out * 2 * sizeof(int)), malloc((size_t)out * ksize * sizeof(int32_t))};
@@ -62,7 +75,10 @@ static bool taps_make(int in, int out, Taps *t)
     xmax = (xmax > in ? in : xmax) - xmin;
     double ww = 0.0, *w = pre + (size_t)xx * ksize;
     for (int x = 0; x < xmax; x++)
-      ww += w[x] = bicubic((x + xmin - center + 0.5) * ss);
+    {
+      const double d = (x + xmin - center + 0.5) * ss;
+      ww += w[x] = lanczos ? lanczos3(d) : bicubic(d);
+    }
     for (int x = 0; x < xmax; x++)
       if (ww != 0.0)
         w[x] /= ww;
@@ -70,9 +86,13 @@ static bool taps_make(int in, int out, Taps *t)
       max = w[x] > max ? w[x] : max;
     t->bounds[xx * 2] = xmin, t->bounds[xx * 2 + 1] = xmax;
   }
-  int precision = 0;
-  while (precision < kBits && (int)(0.5 + max * (1 << (precision + 1))) < (1 << 15))
-    precision++;
+  int precision = kBits;
+  if (!lanczos)
+  {
+    precision = 0;
+    while (precision < kBits && (int)(0.5 + max * (1 << (precision + 1))) < (1 << 15))
+      precision++;
+  }
   const double fxp = ldexp(1.0, precision);
   for (size_t i = 0; i < (size_t)out * ksize; i++)
     t->weight[i] = (int32_t)(pre[i] * fxp + (pre[i] < 0 ? -0.5 : 0.5)) * (1 << (kBits - precision));
@@ -163,7 +183,8 @@ static void pass_v_rows(void *p, uint64_t r0, uint64_t r1)
   }
 }
 
-VisionImage *vision_image_resize(const VisionImage *src, uint32_t width, uint32_t height, char err[OSMOS_ERR])
+static VisionImage *resize_with(const VisionImage *src, uint32_t width, uint32_t height, bool lanczos,
+                                char err[OSMOS_ERR])
 {
   if (!src || !src->rgb)
   {
@@ -181,8 +202,8 @@ VisionImage *vision_image_resize(const VisionImage *src, uint32_t width, uint32_
   }
   Taps th = {0}, tv = {0};
   uint8_t *mid = horizontal && vertical ? malloc((size_t)width * src->height * 3) : NULL;
-  if ((horizontal && !taps_make((int)src->width, (int)width, &th)) ||
-      (vertical && !taps_make((int)src->height, (int)height, &tv)) || (horizontal && vertical && !mid))
+  if ((horizontal && !taps_make((int)src->width, (int)width, lanczos, &th)) ||
+      (vertical && !taps_make((int)src->height, (int)height, lanczos, &tv)) || (horizontal && vertical && !mid))
   {
     taps_free(&th), taps_free(&tv), free(mid);
     vision_image_destroy(dst);
@@ -206,4 +227,14 @@ VisionImage *vision_image_resize(const VisionImage *src, uint32_t width, uint32_
   }
   taps_free(&th), taps_free(&tv), free(mid);
   return dst;
+}
+
+VisionImage *vision_image_resize(const VisionImage *src, uint32_t width, uint32_t height, char err[OSMOS_ERR])
+{
+  return resize_with(src, width, height, false, err);
+}
+
+VisionImage *vision_image_resize_lanczos(const VisionImage *src, uint32_t width, uint32_t height, char err[OSMOS_ERR])
+{
+  return resize_with(src, width, height, true, err);
 }

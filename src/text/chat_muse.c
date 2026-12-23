@@ -26,7 +26,10 @@ static bool render_content(JsonBuf *out, const Json *content, const Json *bconte
     if (!p || p->type != JSON_OBJECT)
       return osmos_fail(err, "each content part must be an object");
     const Json *ty = json_get(bp, "type");
-    if (is_jstr(ty, "image") || is_jstr(ty, "input_image") || is_jstr(ty, "image_url"))
+    const Json *im = json_get(bp, "image"), *iu = json_get(bp, "image_url");
+    const bool untyped_img = (!ty || ty->type == JSON_NULL) &&
+                             ((im && im->type != JSON_NULL) || (iu && iu->type != JSON_NULL));
+    if (is_jstr(ty, "image") || is_jstr(ty, "input_image") || is_jstr(ty, "image_url") || untyped_img)
       json_puts(out, MUSECHAT_IMAGE);
     else if (is_jstr(ty, "video") || is_jstr(ty, "input_video") || is_jstr(ty, "video_url"))
       return osmos_fail(err, "a video: osmos reads text only (no vision placeholder rendered)");

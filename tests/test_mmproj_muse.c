@@ -130,11 +130,18 @@ static void test_host_helpers(void)
 {
   char err[OSMOS_ERR] = "";
   uint32_t h = 0, w = 0;
-  /* muse_resize: exact multiple kept, large image downscaled under max_pixels, small image clamped >= factor */
+  /* muse_resize: exact multiple kept, 4-candidate AR-minimizing grid, extreme AR clamped, small image >= factor */
   assert(muse_resize(448, 672, 28, 1024ull * 28 * 28, &h, &w, err));
   assert(h == 448 && w == 672);
   assert(muse_resize(2000, 1000, 28, 1024ull * 28 * 28, &h, &w, err));
   assert(h % 28 == 0 && w % 28 == 0 && (uint64_t)h * w <= 1024ull * 28 * 28 && h > w);
+  /* 2400x1600 @ 4096 tokens: 2400/28=85.71, 1600/28=57.14 -> ceil(85.71)=86, floor(57.14)=57? 86*57=4902 > 4096 ->
+     rescaled to sqrt(4096/1.5)=52.26 x 78.38 -> best AR candidate (52, 78) = 4056 tokens (exact 3:2 AR!) */
+  assert(muse_resize(1600, 2400, 28, 4096ull * 28 * 28, &h, &w, err));
+  assert(h == 52 * 28 && w == 78 * 28 && (uint64_t)(h / 28) * (w / 28) == 4056);
+  /* extreme thin banner 10000x20: must stay under max_pixels and >= factor */
+  assert(muse_resize(20, 10000, 28, 4096ull * 28 * 28, &h, &w, err));
+  assert(h >= 28 && w >= 28 && h % 28 == 0 && w % 28 == 0 && (uint64_t)h * w <= 4096ull * 28 * 28);
   assert(muse_resize(10, 10, 28, 1024ull * 28 * 28, &h, &w, err));
   assert(h == 28 && w == 28);
   assert(!muse_resize(0, 100, 28, 1024ull * 28 * 28, &h, &w, err));

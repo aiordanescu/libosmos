@@ -33,6 +33,8 @@ static uint64_t compute_identity(const MgForward *f)
   memcpy(&fb[4], &g->softcap, 4);
   h = fnv(fb, sizeof fb, h);
   h = fnv(g->is_swa, (size_t)g->n_layers * sizeof g->is_swa[0], h);
+  if (f->w4a8)
+    h = fnv_u64(FQ4_ACT_NUMERICS, h);
   if (f->dq_mode != OSMOS_DQ_NONE && (f->dq_stats.n_q5k || f->dq_stats.n_q8))
   {
     h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)f->dq_stats.n_q5k << 16) |
