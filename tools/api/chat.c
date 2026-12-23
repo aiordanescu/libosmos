@@ -240,8 +240,24 @@ void api_chat(Api *a, Http *h)
     http_error(h, 400, err);
     return;
   }
-  if (rq.mode == CHAT_THINKING && !rq.level[0] && !rq.effort_value && a->reasoning_effort[0])
-    snprintf(rq.level, sizeof rq.level, "%s", a->reasoning_effort);
+  if (rq.mode == CHAT_THINKING && !rq.effort_given && a->has_default_effort)
+  {
+    if (a->reasoning_effort[0] && !rq.level[0])
+      snprintf(rq.level, sizeof rq.level, "%s", a->reasoning_effort);
+    if (a->default_effort > 0)
+      rq.effort = a->default_effort;
+    if (a->default_effort_value && !rq.effort_value)
+    {
+      size_t rem = budget;
+      rq.effort_value = json_clone_within(a->default_effort_value, &rem, NULL);
+      if (!rq.effort_value)
+      {
+        http_error(h, 500, "out of memory");
+        request_free(&rq);
+        return;
+      }
+    }
+  }
   ApiImages im;
   bool img_oom = false;
   size_t *img_order = NULL;
@@ -412,23 +428,23 @@ void api_chat(Api *a, Http *h)
     if (strstr(r->err, "KV cache pool full") || strstr(r->err, "wait queue full"))
     {
       if (rq.stream)
-        reply_fail_at(h, 503, true, r->err, NULL, NULL, NULL, NULL);
+        reply_fail_at(h, 503, true, r->err, NULL, NULL, NULL, NULL, NULL);
       else
         http_error_head(h, 503, r->err, NULL, NULL, API_RETRY_AFTER_BUSY_POOL);
     }
     else if (strstr(r->err, "past the KV cache pool"))
     {
       if (rq.stream)
-        reply_fail_at(h, 400, true, r->err, "messages", "context_length_exceeded", NULL, NULL);
+        reply_fail_at(h, 400, true, r->err, "messages", "context_length_exceeded", NULL, NULL, NULL);
       else
         http_error_code(h, 400, r->err, "messages", "context_length_exceeded");
     }
     else
-      reply_fail(h, rq.stream, r->err, NULL, NULL);
+      reply_fail(h, rq.stream, r->err, NULL, NULL, NULL);
   }
   else if (!strcmp(r->finish, "cancel"))
     reply_fail_at(h, 503, rq.stream, "the server stopped before the answer's end (osmos-api shutting down)", NULL,
-                  NULL, NULL, NULL);
+                  NULL, NULL, NULL, NULL);
   else
   {
     if (rq.stream)
@@ -442,12 +458,12 @@ void api_chat(Api *a, Http *h)
       const char *shp = answer_shape_ptr(&s);
       const bool called = s.text.n && memmem(shp, s.text.n, a->d->calls_open, strlen(a->d->calls_open)) != NULL;
       snprintf(err, sizeof err, "the model's %s did not parse (%.200s)", called ? "tool call" : "answer", perr);
-      reply_fail(h, rq.stream, err, &s.text, a->d->eos);
+      reply_fail(h, rq.stream, err, &s.text, a->d->eos, a->d->eos2);
     }
     else if (!m)
     {
       engine_mark_error(&a->engine, r);
-      reply_fail(h, rq.stream, perr[0] ? perr : "out of memory", NULL, NULL);
+      reply_fail(h, rq.stream, perr[0] ? perr : "out of memory", NULL, NULL, NULL);
     }
     else
     {

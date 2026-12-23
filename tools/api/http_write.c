@@ -160,7 +160,7 @@ bool http_stream_comment_text(int fd, const char *text)
 bool http_stream_comment(int fd) { return http_stream_comment_text(fd, "keep-alive"); }
 
 void api_error_json(JsonBuf *b, int status, const char *message, const char *param, const char *code,
-                    const JsonBuf *completion, const char *eos)
+                    const JsonBuf *completion, const char *eos, const char *eos2)
 {
   json_puts(b, "{\"error\": {\"message\": ");
   json_dump_string(b, message, strlen(message));
@@ -171,7 +171,7 @@ void api_error_json(JsonBuf *b, int status, const char *message, const char *par
     json_puts(b, ", \"code\": "), json_dump_string(b, code, strlen(code));
   if (completion && eos)
   {
-    const size_t n = api_strip_eos(completion->p, completion->n, eos);
+    const size_t n = api_strip_eos2(completion->p, completion->n, eos, eos2);
     json_puts(b, ", \"completion\": "), json_dump_string(b, n ? completion->p : "", n);
   }
   json_puts(b, "}}");
@@ -188,7 +188,7 @@ bool http_error_head(const Http *h, int status, const char *message, const char 
                      const char *head)
 {
   JsonBuf b = {0};
-  api_error_json(&b, status, message, param, code, NULL, NULL);
+  api_error_json(&b, status, message, param, code, NULL, NULL, NULL);
   const bool ok = b.oom ? http_send_h(h, 500, "application/json", API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1, head)
                         : http_send_h(h, status, "application/json", b.p, b.n, head);
   free(b.p);

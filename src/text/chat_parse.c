@@ -8,8 +8,19 @@
 
 /* encoding.py's parse_message_from_completion_text and parse_tool_calls, step for step */
 
-/* (NULL-terminated) encoding.py's check of the reasoning, content, and DSML calls */
-const char *const chat_refused[] = {CHAT_BOS, CHAT_EOS, CHAT_THINK, CHAT_THINK_END, CHAT_DSML, NULL};
+/* (NULL-terminated) encoding.py's check + tokenizer role/pad/EOT control tokens */
+const char *const chat_refused[] = {CHAT_BOS,
+                                    CHAT_EOS,
+                                    CHAT_THINK,
+                                    CHAT_THINK_END,
+                                    CHAT_DSML,
+                                    "<｜▁pad▁｜>",
+                                    "<｜System｜>",
+                                    "<｜User｜>",
+                                    "<｜Assistant｜>",
+                                    "<|EOT|>",
+                                    "<｜latest_reminder｜>",
+                                    NULL};
 
 /* _read_until_stop: from i, the text before the earliest of the stops; *i past it; the stop's index or -1 (to the
    end) */

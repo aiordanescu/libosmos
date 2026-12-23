@@ -207,7 +207,7 @@ bool http_stream_event(int fd, const char *data, size_t n);
 bool http_stream_comment(int fd);
 bool http_stream_comment_text(int fd, const char *text);
 void api_error_json(JsonBuf *b, int status, const char *message, const char *param, const char *code,
-                    const JsonBuf *completion, const char *eos);
+                    const JsonBuf *completion, const char *eos, const char *eos2);
 bool http_error(const Http *h, int status, const char *message);
 bool http_error_code(const Http *h, int status, const char *message, const char *param, const char *code);
 bool http_error_head(const Http *h, int status, const char *message, const char *param, const char *code,
@@ -240,7 +240,10 @@ typedef struct Api
   QuantReport quant;
   int32_t eos;
   int32_t eos2;
-  char reasoning_effort[16]; /* optional osmos.json default thinking effort when request omits reasoning_effort */
+  bool has_default_effort;   /* true when osmos.json sets a default thinking reasoning_effort */
+  char reasoning_effort[16]; /* canonical level string (Qwen/Hy4/M5/Muse), or "" */
+  int default_effort;        /* DeepSeek effort budget (1..100), or 0 */
+  Json *default_effort_value; /* Inkling-2 effort value (owned), or NULL */
   unsigned parallel;
   size_t body_max;
   size_t tree_max;

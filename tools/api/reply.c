@@ -202,10 +202,10 @@ Json *reply_message(const Answer *s, const Request *rq, const char *boot_tag, lo
 }
 
 void reply_fail_at(const Http *h, int status, bool stream, const char *why, const char *param, const char *code,
-                   const JsonBuf *completion, const char *eos)
+                   const JsonBuf *completion, const char *eos, const char *eos2)
 {
   JsonBuf e = {0};
-  api_error_json(&e, status, why, param, code, completion, eos);
+  api_error_json(&e, status, why, param, code, completion, eos, eos2);
   if (e.oom)
   {
     if (stream)
@@ -221,9 +221,10 @@ void reply_fail_at(const Http *h, int status, bool stream, const char *why, cons
   free(e.p);
 }
 
-void reply_fail(const Http *h, bool stream, const char *why, const JsonBuf *completion, const char *eos)
+void reply_fail(const Http *h, bool stream, const char *why, const JsonBuf *completion, const char *eos,
+                const char *eos2)
 {
-  reply_fail_at(h, 500, stream, why, NULL, NULL, completion, eos);
+  reply_fail_at(h, 500, stream, why, NULL, NULL, completion, eos, eos2);
 }
 
 void reply_loop_head(char *out, size_t cap, const Answer *s)

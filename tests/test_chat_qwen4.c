@@ -140,6 +140,40 @@ int main(void)
     const char *p1 = strstr(rb.p, "first"), *p2 = strstr(rb.p, "second");
     assert(p1 && p2 && p1 < p2);
     free(rb.p), json_free(rm);
+
+    /* 0.36.2: input_image, untyped image_url, input_text, and q4chat_parse/loose <|endoftext|> secondary EOS */
+    const char *parts_s =
+        "[{\"role\":\"user\",\"content\":["
+        "{\"type\":\"input_text\",\"text\":\"see \"},"
+        "{\"type\":\"input_image\",\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}},"
+        "{\"image_url\":{\"url\":\"data:image/png;base64,AA==\"}},"
+        "{\"type\":\"text\",\"text\":\" end\",\"image_url\":{\"url\":\"ignored\"}}]}]";
+    Json *pm = json_parse(parts_s, strlen(parts_s), jerr);
+    rb = (JsonBuf){0};
+    assert(pm && q4chat_render(pm, NULL, CHAT_PLAIN, NULL, true, &rb, e2));
+    assert(strstr(rb.p, "see " QCHAT_IMAGE QCHAT_IMAGE " end") != NULL);
+    free(rb.p), json_free(pm);
+
+    const char *eot_ok = "think</think>done" Q4CHAT_EOS2;
+    rb = (JsonBuf){0};
+    assert(q4chat_parse(eot_ok, strlen(eot_ok), CHAT_THINKING, NULL, &rb, e2));
+    Json *pj = json_parse(rb.p, rb.n, jerr);
+    assert(pj && !strcmp(json_str(pj, "reasoning_content"), "think") && !strcmp(json_str(pj, "content"), "done"));
+    json_free(pj), free(rb.p);
+
+    const char *eot_mid = "hi" Q4CHAT_EOS2 "more" QCHAT_EOS;
+    rb = (JsonBuf){0};
+    assert(!q4chat_parse(eot_mid, strlen(eot_mid), CHAT_PLAIN, NULL, &rb, e2) && e2[0]);
+    free(rb.p);
+
+    const char *ctrl_bad[] = {"hi<tool_response>x" QCHAT_EOS, "hi<|audio_start|>x" QCHAT_EOS,
+                              "hi<|vision_pad|>x" QCHAT_EOS};
+    for (size_t i = 0; i < 3; i++)
+    {
+      rb = (JsonBuf){0};
+      assert(!q4chat_parse(ctrl_bad[i], strlen(ctrl_bad[i]), CHAT_PLAIN, NULL, &rb, e2) && e2[0]);
+      free(rb.p);
+    }
   }
   printf("  forged names, empty messages, NULL out, NUL role & string-arg validation ok\n");
   printf("[test_chat_qwen4] ok\n");

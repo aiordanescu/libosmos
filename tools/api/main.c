@@ -279,9 +279,17 @@ int main(int argc, char **argv)
     Request prq = {0};
     const bool eok = jb && request_read_with(jb, api.d, false, api.preserve_thinking, api.preserve_set, 0.0, 1.0, 0,
                                              0.0, API_TREE_MAX, NULL, NULL, &prq, err);
-    const bool valid_eff = eok && prq.mode == CHAT_THINKING && prq.level[0];
-    if (valid_eff) /* the dialect's own word: an alias it maps (medium -> high) is not one its renderer takes */
-      snprintf(api.reasoning_effort, sizeof api.reasoning_effort, "%s", prq.level);
+    const bool valid_eff = eok && prq.mode == CHAT_THINKING &&
+                           (prq.level[0] || prq.effort > 0 || prq.effort_value != NULL);
+    if (valid_eff) /* canonical dialect form across level (Qwen/M5/Muse/Hy4), numeric (DS4), and JSON (Ink2) */
+    {
+      api.has_default_effort = true;
+      if (prq.level[0])
+        snprintf(api.reasoning_effort, sizeof api.reasoning_effort, "%s", prq.level);
+      api.default_effort = prq.effort;
+      api.default_effort_value = prq.effort_value;
+      prq.effort_value = NULL;
+    }
     request_free(&prq);
     json_free(jb);
     if (!valid_eff)
@@ -380,6 +388,7 @@ cleanup:
   if (engine_up)
     engine_destroy(&api.engine);
   api_vision_cleanup(&api.vision);
+  json_free(api.default_effort_value);
   if (api.tok)
     tokenizer_destroy(api.tok);
   if (api.wake_rfd >= 0)

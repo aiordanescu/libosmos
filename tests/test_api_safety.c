@@ -543,7 +543,7 @@ static void test_a10_answer_hardening(void)
   s = (Answer){.fd = -1, .stream = false, .d = &over, .phase = PHASE_CONTENT, .begun = true};
   json_puts(&s.text, "hello world");
   answer_advance(&s);
-  CHECK(s.mc.nm <= 2 + DIALECT_REFUSED_MAX);
+  CHECK(s.mc.nm <= 3 + DIALECT_REFUSED_MAX);
   answer_free(&s);
 
   /* 0.32.0: a cut whose last bytes only begin an m5 block header ("[", "[THI") flushes them as text, as m5chat_loose
@@ -2031,6 +2031,102 @@ static void test_0360_parser_and_api_sweep(void)
   printf("  0.36.0 Muse eos2, multi-dialect loose/flush, ID-less fill_orphans, image reorder & audio-null ok\n");
 }
 
+/* 0.36.2: dialect refused-cap headroom, shared content-part contract, eos2 error strip, Q4/MC5 eos2 */
+static void test_0362_dialect_and_part_contracts(void)
+{
+  char err[OSMOS_ERR] = "";
+
+  /* 1. Every static dialect resolves with headroom <= DIALECT_REFUSED_MAX */
+  static const struct
+  {
+    const char *arch, *pre, *want_eos2;
+  } dialects[] = {
+      {"deepseek41", NULL, NULL},
+      {"qwen4exp", NULL, NULL},
+      {"qwen4exp", "qwen4", "<|endoftext|>"},
+      {"lfm3", NULL, NULL},
+      {"minicpm5_moe", NULL, "</s>"},
+      {"inkling2", NULL, NULL},
+      {"inkling2_loop", NULL, NULL},
+      {"mistral5", "tekken-num3", NULL},
+      {"muse-glimmer", "llama-bpe", "<|end_of_text|>"},
+  };
+  for (size_t i = 0; i < sizeof dialects / sizeof *dialects; i++)
+  {
+    const Dialect *d = dialect_of(dialects[i].arch, dialects[i].pre, NULL);
+    CHECK(d != NULL);
+    size_t nref = 0;
+    while (d->refused && d->refused[nref])
+      nref++;
+    CHECK(nref > 0 && nref <= DIALECT_REFUSED_MAX);
+    if (dialects[i].want_eos2)
+      CHECK(d->eos2 && !strcmp(d->eos2, dialects[i].want_eos2));
+    else
+      CHECK(d->eos2 == NULL);
+  }
+
+  /* 2. Shared chat_part_is_image contract: typed text with extra image_url key is NOT an image;
+        input_image and untyped {image_url:...} ARE images */
+  {
+    const char *png1 =
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    char req[1024];
+    snprintf(req, sizeof req,
+             "[{\"role\":\"user\",\"content\":["
+             "{\"type\":\"text\",\"text\":\"hi\",\"image_url\":{\"url\":\"bad\"}},"
+             "{\"type\":\"input_text\",\"text\":\" more\"},"
+             "{\"type\":\"input_image\",\"image_url\":{\"url\":\"%s\"}},"
+             "{\"image_url\":{\"url\":\"%s\"}}]}]",
+             png1, png1);
+    Json *ms = json_parse(req, strlen(req), err);
+    CHECK(ms != NULL);
+    ApiVision cfg = {.on = true, .max_images = 8, .max_bytes = 1 << 20, .max_pixels = 65536};
+    ApiImages im = {0};
+    bool oom = false;
+    CHECK(api_images_read_ex(&cfg, ms, &im, &oom, err) && im.n == 2);
+    api_images_free(&im);
+    json_free(ms);
+  }
+
+  /* 3. api_error_json strips both primary eos and alternate eos2 */
+  {
+    JsonBuf comp = {0}, out = {0};
+    json_puts(&comp, "bad call</s>");
+    api_error_json(&out, 500, "parse failed", NULL, NULL, &comp, "<|im_end|>", "</s>");
+    CHECK(!out.oom && strstr(out.p, "\"completion\": \"bad call\"") != NULL && !strstr(out.p, "</s>"));
+    free(comp.p), free(out.p);
+
+    comp = (JsonBuf){0}, out = (JsonBuf){0};
+    json_puts(&comp, "bad call<|endoftext|>");
+    api_error_json(&out, 500, "parse failed", NULL, NULL, &comp, "<|im_end|>", "<|endoftext|>");
+    CHECK(!out.oom && strstr(out.p, "\"completion\": \"bad call\"") != NULL && !strstr(out.p, "<|endoftext|>"));
+    free(comp.p), free(out.p);
+  }
+
+  /* 4. Request.effort_given tracks explicit vs omitted reasoning_effort for DS4 and Inkling-2 */
+  {
+    const Dialect *dds = dialect_of("deepseek41", NULL, NULL);
+    const Dialect *dink = dialect_of("inkling2", NULL, NULL);
+    CHECK(dds && dink);
+    const char *om = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    const char *ex = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"high\"}";
+    Json *jom = json_parse(om, strlen(om), err), *jex = json_parse(ex, strlen(ex), err);
+    Request r;
+    CHECK(request_read(jom, dds, false, false, 1.0, 1.0, 0, NULL, &r, err) && !r.effort_given && r.effort == 75);
+    request_free(&r);
+    CHECK(request_read(jex, dds, false, false, 1.0, 1.0, 0, NULL, &r, err) && r.effort_given && r.effort == 75);
+    request_free(&r);
+    CHECK(request_read(jom, dink, false, false, 1.0, 1.0, 0, NULL, &r, err) && !r.effort_given && !r.effort_value);
+    request_free(&r);
+    CHECK(request_read(jex, dink, false, false, 1.0, 1.0, 0, NULL, &r, err) && r.effort_given && r.effort_value);
+    request_free(&r);
+    json_free(jom), json_free(jex);
+  }
+
+  printf("  0.36.2 dialect headroom, shared content-part contract, eos2 error strip & effort_given ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -2051,6 +2147,7 @@ int main(void)
   test_0355_m5_api_hardening();
   test_0370_dense_quant_config();
   test_0360_parser_and_api_sweep();
+  test_0362_dialect_and_part_contracts();
   printf("[test_api_safety] ok\n");
   return 0;
 }

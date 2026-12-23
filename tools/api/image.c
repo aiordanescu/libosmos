@@ -14,20 +14,13 @@
 
 #include "api_util.h"
 #include "osmos/model/fnv.h"
+#include "osmos/text/chat_part.h"
 #include "osmos/vision/image.h"
 
 static bool is(const char *s, const char *lit) { return s && !strcmp(s, lit); }
 
-/* image part test: ignore JSON_NULL values on image / image_url keys (breaks SDKs that serialize null optionals) */
-static bool image_part(const Json *p)
-{
-  if (!p || p->type != JSON_OBJECT)
-    return false;
-  const char *type = json_str(p, "type");
-  const Json *im = json_get(p, "image"), *iu = json_get(p, "image_url");
-  return is(type, "image") || is(type, "image_url") || is(type, "input_image") || (im && im->type != JSON_NULL) ||
-         (iu && iu->type != JSON_NULL);
-}
+/* shared contract with chat renderers (chat_part.h) */
+static bool image_part(const Json *p) { return chat_part_is_image(p); }
 
 static const Json *url_of(const Json *p)
 {

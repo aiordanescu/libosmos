@@ -10,7 +10,8 @@
 const char *const m5chat_refused[] = {
     M5CHAT_BOS,      M5CHAT_EOS,         M5CHAT_INST,      M5CHAT_INST_END,     M5CHAT_SYS,    M5CHAT_SYS_END,
     M5CHAT_TOOLS,    M5CHAT_TOOLS_END,   M5CHAT_SETTINGS,  M5CHAT_SETTINGS_END, M5CHAT_RESULTS, M5CHAT_RESULTS_END,
-    "[TOOL_CONTENT]", M5CHAT_IMAGE_PAD,  "[IMG_BREAK]",    "[IMG_END]",         M5CHAT_THINK,  M5CHAT_ARGS,
+    "[TOOL_CONTENT]", M5CHAT_IMAGE_PAD,  "[IMG_BREAK]",    "[IMG_END]",         "<pad>",       "[PREFIX]",
+    "[MIDDLE]",      "[SUFFIX]",         "[AUDIO]",        "[BEGIN_AUDIO]",     M5CHAT_THINK,  M5CHAT_ARGS,
     M5CHAT_CALL_ID,  M5CHAT_CALLS,       NULL};
 
 long m5chat_header(const char *p, size_t n, M5chatBlock *kind)

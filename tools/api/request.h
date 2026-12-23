@@ -57,6 +57,7 @@ typedef struct Request
   const Json *branch_tools; /* the tools the template's choices read (NULL: tools) - the text's, for shape render */
   const Json *branch_response_format; /* un-defused response_format guide for shape render (NULL: response_format) */
   ChatMode mode;
+  bool effort_given;      /* true when the request itself passed a non-null reasoning_effort */
   int effort;             /* DeepSeek's reasoning budget */
   char level[16];         /* Qwen/Hy4's reasoning effort as asked ("": the template's default) */
   bool preserve;          /* preserve_thinking / preserved_thinking resolved value */

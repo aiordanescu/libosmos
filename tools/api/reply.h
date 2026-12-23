@@ -8,9 +8,10 @@
 #include "api.h"
 
 void reply_make_boot_tag(char out[16]);
-void reply_fail(const Http *h, bool stream, const char *why, const JsonBuf *completion, const char *eos);
+void reply_fail(const Http *h, bool stream, const char *why, const JsonBuf *completion, const char *eos,
+                const char *eos2);
 void reply_fail_at(const Http *h, int status, bool stream, const char *why, const char *param, const char *code,
-                   const JsonBuf *completion, const char *eos);
+                   const JsonBuf *completion, const char *eos, const char *eos2);
 void reply_loop_head(char *out, size_t cap, const Answer *s);
 Json *reply_message(const Answer *s, const Request *rq, const char *boot_tag, long long rid, bool *parsed,
                     char err[OSMOS_ERR]);

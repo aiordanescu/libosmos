@@ -316,6 +316,7 @@ static bool validate_thinking(const Json *body, const Dialect *d, Request *r, ch
   const bool forced_off = tt_dis || (et && et->type == JSON_FALSE);
   if (eff && eff->type != JSON_NULL)
   {
+    r->effort_given = true;
     if (effort_is_off(d, eff))
     {
       if (forced_on)

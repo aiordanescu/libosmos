@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "chat_m5_impl.h"
+#include "osmos/text/chat_part.h"
 
 void m5chat_agg_free(M5AggMsg *a, size_t n)
 {
@@ -132,7 +133,7 @@ static bool append_msg(M5AggMsg *agg, const Json *msg, const Json *bmsg, JsonBuf
       if (blk->type != JSON_OBJECT)
         return free(mt.p), osmos_fail(err, "each content chunk must be an object");
       const Json *ty = json_get(bblk, "type");
-      if (is_jstr(ty, "text"))
+      if (chat_part_is_text(bblk))
       {
         const Json *tx = json_get(blk, "text"), *btx = json_get(bblk, "text");
         if (!tx || tx->type != JSON_STRING)
@@ -153,7 +154,7 @@ static bool append_msg(M5AggMsg *agg, const Json *msg, const Json *bmsg, JsonBuf
         }
         if (!flush_texts(agg, tb, err))
           return free(mt.p), false;
-        if (is_jstr(ty, "image") || is_jstr(ty, "image_url"))
+        if (chat_part_is_image(bblk))
         {
           if (!push_chunk(agg, (M5Chunk){M5_CK_IMG, M5CHAT_IMAGE_PAD, strlen(M5CHAT_IMAGE_PAD), false, true}))
             return free(mt.p), osmos_fail(err, "out of memory");

@@ -206,6 +206,25 @@ int main(void)
     assert(cm && ichat_render(cm, NULL, NULL, &b, cerr) &&
            strstr(b.p, "<|message_tool|>get_weather<|content_text|>sunny<|end_message|>") != NULL);
     free(b.p), json_free(cm);
+
+    /* 0.36.2: untyped image_url refused (not silently swallowed as empty text), newly refused Ink2 control tokens */
+    const char *uimg = "[{\"role\":\"user\",\"content\":[{\"image_url\":{\"url\":\"x\"}}]}]";
+    cm = json_parse(uimg, strlen(uimg), err);
+    b = (JsonBuf){0};
+    assert(cm && !ichat_render(cm, NULL, NULL, &b, cerr) && cerr[0]);
+    free(b.p), json_free(cm);
+
+    const char *ink_bad[] = {
+        ICHAT_MODEL ICHAT_TEXT "a<|endoftext|>b" ICHAT_END ICHAT_EOS,
+        ICHAT_MODEL ICHAT_TEXT "a<|begin_of_text|>b" ICHAT_END ICHAT_EOS,
+        ICHAT_MODEL ICHAT_TEXT "a<|content_invoke_tool_text|>b" ICHAT_END ICHAT_EOS,
+    };
+    for (size_t i = 0; i < 3; i++)
+    {
+      b = (JsonBuf){0};
+      assert(!ichat_parse(ink_bad[i], strlen(ink_bad[i]), &b, cerr) && cerr[0]);
+      free(b.p);
+    }
   }
   printf("[test_chat_ink2] ok\n");
   return 0;

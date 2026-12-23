@@ -17,9 +17,10 @@
 
 /* the tokenizer's special tokens but <|im_end|> (the turn's end, checked apart); "/think" and "/no_think" left out: a
    path's text, never their tokens in a completion's text */
-const char *const mchat_refused[] = {"<|im_start|>", MCHAT_BOS, "</s>", "<tool_call>", "</tool_call>", "<|im_sep|>",
+const char *const mchat_refused[] = {"<|im_start|>", MCHAT_BOS, MCHAT_EOS2, "<tool_call>", "</tool_call>", "<|im_sep|>",
                                      "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<tool_response>",
-                                     "</tool_response>", "<unk>", "<|thought_begin|>", "<|thought_end|>",
+                                     "</tool_response>", "<tools>", "</tools>", "<arguments>", "</arguments>",
+                                     "<parameters>", "</parameters>", "<unk>", "<|thought_begin|>", "<|thought_end|>",
                                      "<|tool_call|>", "<|execute_start|>", "<|execute_end|>", NULL};
 
 /* name"> from rest: extract raw attribute span (name validity checked on real text after cspan_on) */
@@ -131,10 +132,15 @@ bool mchat_parse_shaped(const char *text, const char *shape, size_t len, ChatMod
   osmos_clear(err);
   if (!text || !shape || !out)
     return osmos_fail(err, "no completion or output");
-  const size_t en = strlen(MCHAT_EOS);
-  if (len < en || memcmp(shape + len - en, MCHAT_EOS, en))
-    return osmos_fail(err, "%s", "no end of turn (" MCHAT_EOS ")");
-  Span body = {shape, len - en}, reasoning = {"", 0};
+  const size_t en = strlen(MCHAT_EOS), en2 = strlen(MCHAT_EOS2);
+  size_t body_len = 0;
+  if (len >= en && !memcmp(shape + len - en, MCHAT_EOS, en))
+    body_len = len - en;
+  else if (len >= en2 && !memcmp(shape + len - en2, MCHAT_EOS2, en2))
+    body_len = len - en2;
+  else
+    return osmos_fail(err, "%s", "no end of turn (" MCHAT_EOS " or " MCHAT_EOS2 ")");
+  Span body = {shape, body_len}, reasoning = {"", 0};
   if (memmem(body.p, body.n, MCHAT_EOS, en) || !cspan_clean(body, mchat_refused))
     return osmos_fail(err, "a special token in the completion's text");
   if (mode == CHAT_THINKING && !cspan_upto(&body, "</think>", &reasoning))
@@ -174,9 +180,11 @@ void mchat_loose(const char *text, const char *shape, size_t len, ChatMode mode,
     out->oom = true;
     return;
   }
-  const size_t en = strlen(MCHAT_EOS);
+  const size_t en = strlen(MCHAT_EOS), en2 = strlen(MCHAT_EOS2);
   if (len >= en && !memcmp(shape + len - en, MCHAT_EOS, en))
     len -= en;
+  else if (len >= en2 && !memcmp(shape + len - en2, MCHAT_EOS2, en2))
+    len -= en2;
   Span body = {shape, len}, reasoning = {"", 0};
   bool think_closed = false;
   if (mode == CHAT_THINKING)
