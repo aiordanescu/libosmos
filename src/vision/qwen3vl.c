@@ -30,7 +30,21 @@ bool qwen3vl_smart_resize(uint32_t height, uint32_t width, uint32_t factor, uint
   if (hb < f || wb < f || hb > VISION_IMAGE_SIDE_MAX || wb > VISION_IMAGE_SIDE_MAX)
     return osmos_fail(err, "image %ux%u: no size within %llu .. %llu pixels", width, height,
                       (unsigned long long)min_pixels, (unsigned long long)max_pixels);
-  *h = (uint32_t)hb, *w = (uint32_t)wb;
+  uint64_t rh = (uint64_t)hb, rw = (uint64_t)wb;
+  /* Guard thin-aspect floor clamp & tight min==max upscale ceil from overshooting max_pixels */
+  while (rh * rw > max_pixels && (rh > factor || rw > factor))
+  {
+    if (rw >= rh && rw > factor)
+      rw -= factor;
+    else if (rh > factor)
+      rh -= factor;
+    else
+      break;
+  }
+  if (rh * rw > max_pixels)
+    return osmos_fail(err, "image %ux%u: no size within %llu .. %llu pixels", width, height,
+                      (unsigned long long)min_pixels, (unsigned long long)max_pixels);
+  *h = (uint32_t)rh, *w = (uint32_t)rw;
   return true;
 }
 

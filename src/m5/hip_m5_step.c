@@ -96,6 +96,8 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
     f->kv_full = false, f->rows = 0, f->kept_rows = 0, f->last_n_spans = 0;
   if (!f || !seqs || !lens || !tokens || !n_seqs || n_seqs > M5_MAX_RUNS)
     return osmos_fail(err, "m5: invalid step arguments or past M5_MAX_RUNS");
+  if (n_spans && !f->vision)
+    return osmos_fail(err, "m5: vision spans without vision enabled");
   if (n_spans && !spans)
     return osmos_fail(err, "m5: n_spans > 0 with NULL spans");
   if (!overflow_settle(&f->ovf, err))

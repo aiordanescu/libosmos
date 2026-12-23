@@ -69,8 +69,10 @@ static bool vision_of(Api *a, const Config *c, bool create_dir, char err[OSMOS_E
     return osmos_fail(err, "osmos.json: vision: this model's chat takes no images (no image placeholder)");
   v->on = true;
   snprintf(v->rows, sizeof v->rows, "%s", c->vision_mmproj[0] ? c->vision_mmproj : c->vision_rows);
-  const unsigned def_tok =
-      !strcmp(a->d->arch, "muse-glimmer") ? API_VISION_MUSE_TOKENS_DEFAULT : API_VISION_TOKENS_DEFAULT;
+  const MmprojKind vkind = !strcmp(a->d->arch, "muse-glimmer") ? MMPROJ_KIND_MUSE
+                           : !strcmp(a->d->arch, "mistral5")   ? MMPROJ_KIND_PIXTRAL
+                                                               : MMPROJ_KIND_QWEN3VL;
+  const unsigned def_tok = osmos_vision_default_tokens_for_kind(vkind);
   v->tokens = c->vision_mmproj[0] ? (c->vision_tokens ? c->vision_tokens : def_tok) : 0;
   v->max_images = c->vision_max_images > 0 && c->vision_max_images < GEN_IMAGES_MAX ? (unsigned)c->vision_max_images
                                                                                     : GEN_IMAGES_MAX;
@@ -277,9 +279,17 @@ int main(int argc, char **argv)
     Request prq = {0};
     const bool eok = jb && request_read_with(jb, api.d, false, api.preserve_thinking, api.preserve_set, 0.0, 1.0, 0,
                                              0.0, API_TREE_MAX, NULL, NULL, &prq, err);
-    const bool valid_eff = eok && prq.mode == CHAT_THINKING && prq.level[0];
-    if (valid_eff) /* the dialect's own word: an alias it maps (medium -> high) is not one its renderer takes */
-      snprintf(api.reasoning_effort, sizeof api.reasoning_effort, "%s", prq.level);
+    const bool valid_eff = eok && prq.mode == CHAT_THINKING &&
+                           (prq.level[0] || prq.effort > 0 || prq.effort_value != NULL);
+    if (valid_eff) /* canonical dialect form across level (Qwen/M5/Muse/Hy4), numeric (DS4), and JSON (Ink2) */
+    {
+      api.has_default_effort = true;
+      if (prq.level[0])
+        snprintf(api.reasoning_effort, sizeof api.reasoning_effort, "%s", prq.level);
+      api.default_effort = prq.effort;
+      api.default_effort_value = prq.effort_value;
+      prq.effort_value = NULL;
+    }
     request_free(&prq);
     json_free(jb);
     if (!valid_eff)
@@ -378,6 +388,7 @@ cleanup:
   if (engine_up)
     engine_destroy(&api.engine);
   api_vision_cleanup(&api.vision);
+  json_free(api.default_effort_value);
   if (api.tok)
     tokenizer_destroy(api.tok);
   if (api.wake_rfd >= 0)

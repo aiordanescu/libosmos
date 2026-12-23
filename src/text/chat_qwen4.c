@@ -5,6 +5,7 @@
 
 #include "chat_qwen_impl.h"
 #include "osmos/err.h"
+#include "osmos/text/chat_part.h"
 #include "osmos/text/chat_qwen4.h"
 
 /* Qwen4's chat encoder (osmos/text/chat_qwen4.h, encoding_qwen4.py):
@@ -71,13 +72,7 @@ static bool render_tools_block(JsonBuf *b, const Json *tools, char *err)
   return true;
 }
 
-static bool has_nonnull(const Json *o, const char *k)
-{
-  const Json *v = json_get(o, k);
-  return v && v->type != JSON_NULL;
-}
-
-static bool content_to(const Json *c, bool system, JsonBuf *t, char *err)
+static bool content_to(const Json *c, const Json *bc, bool system, JsonBuf *t, char *err)
 {
   if (!c || c->type == JSON_NULL)
     return true;
@@ -85,9 +80,10 @@ static bool content_to(const Json *c, bool system, JsonBuf *t, char *err)
     return json_put(t, c->s, c->len), true;
   if (c->type != JSON_ARRAY)
     return json_dump(t, c), true;
+  const size_t bn = bc && bc->type == JSON_ARRAY ? bc->n : 0;
   for (size_t i = 0; i < c->n; i++)
   {
-    const Json *it = c->item[i];
+    const Json *it = c->item[i], *bit = i < bn ? bc->item[i] : it;
     if (it->type == JSON_STRING)
     {
       json_put(t, it->s, it->len);
@@ -95,23 +91,24 @@ static bool content_to(const Json *c, bool system, JsonBuf *t, char *err)
     }
     if (it->type != JSON_OBJECT)
       return osmos_fail(err, "Unexpected item type in content.");
-    const Json *type = json_get(it, "type");
-    if (is_jstr(type, "image") || is_jstr(type, "image_url")) /* (by its type, as encoding_qwen4.py: any role's) */
+    const Json *type = json_get(bit, "type");
+    if (chat_part_is_image(bit)) /* shared contract with osmos-api image extraction (chat_part.h) */
     {
       json_puts(t, QCHAT_IMAGE);
       continue;
     }
-    if (is_jstr(type, "video") || is_jstr(type, "video_url") || has_nonnull(it, "video") ||
-        has_nonnull(it, "video_url"))
+    const bool untyped = !type || type->type == JSON_NULL;
+    if (is_jstr(type, "video") || is_jstr(type, "video_url") ||
+        (untyped && (chat_part_has_nonnull(bit, "video") || chat_part_has_nonnull(bit, "video_url"))))
       return osmos_fail(err, "%s",
                         system ? "System message cannot contain videos."
                                : "a video: osmos reads text only (no vision placeholder rendered)");
-    if (is_jstr(type, "audio") || is_jstr(type, "audio_url") || has_nonnull(it, "audio") ||
-        has_nonnull(it, "audio_url"))
+    if (is_jstr(type, "audio") || is_jstr(type, "audio_url") ||
+        (untyped && (chat_part_has_nonnull(bit, "audio") || chat_part_has_nonnull(bit, "audio_url"))))
       return osmos_fail(err, "%s",
                         system ? "System message cannot contain audio."
                                : "an audio: osmos reads text only (no audio placeholder rendered)");
-    if (!is_jstr(type, "text"))
+    if (!chat_part_is_text(bit))
       return osmos_fail(err, "Unexpected content part type.");
     const Json *text = json_get(it, "text");
     if (!text || text->type == JSON_NULL)
@@ -321,11 +318,11 @@ static bool render(const Json *ms, const Json *branch, const Json *tools, ChatMo
   bool ok = true;
   for (size_t i = 0; ok && i < ms->n; i++)
   {
-    const Json *m = ms->item[order[i]];
-    const Json *role = chat_role_of(branch->item[order[i]]);
+    const Json *m = ms->item[order[i]], *bm = branch->item[order[i]];
+    const Json *role = chat_role_of(bm);
     const bool is_sys = is_jstr(role, "system") || is_jstr(role, "developer");
     buf->n = 0;
-    if (!content_to(json_get(m, "content"), is_sys, buf, err))
+    if (!content_to(json_get(m, "content"), json_get(bm, "content"), is_sys, buf, err))
     {
       ok = false;
       break;

@@ -57,7 +57,7 @@ void osmos_vision_shape(const OsmosVision *v, uint32_t *patch, uint32_t *merge, 
 }
 
 MmprojKind osmos_vision_kind(const OsmosVision *v) { return (void)v, MMPROJ_KIND_QWEN3VL; }
-uint32_t osmos_vision_default_tokens(const OsmosVision *v) { return (void)v, 1024u; }
+uint32_t osmos_vision_default_tokens(const OsmosVision *v) { return (void)v, OSMOS_VISION_DEFAULT_TOKENS_QWEN3VL; }
 
 void osmos_vision_meta(const OsmosVision *v, uint32_t *pos_side, uint32_t *image_size)
 {

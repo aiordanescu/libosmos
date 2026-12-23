@@ -85,6 +85,11 @@ static void smart_resize(void)
   assert(!qwen3vl_smart_resize(64, 64, 32, 0, 0, &h, &w, err) && err[0]); /* max_pixels == 0 must fail closed */
   err[0] = 0;
   assert(!qwen3vl_smart_resize(17, 9000, 32, 65536, 16777216, &h, &w, err) && strstr(err, "aspect"));
+  /* Tight min==max upscale & thin-aspect floor clamp must never overshoot max_pixels */
+  assert(qwen3vl_smart_resize(48, 80, 32, 65536, 65536, &h, &w, err) && (uint64_t)h * w <= 65536 && h % 32 == 0 &&
+         w % 32 == 0);
+  assert(qwen3vl_smart_resize(100, 10000, 32, 65536, 65536, &h, &w, err) && (uint64_t)h * w <= 65536 && h % 32 == 0 &&
+         w % 32 == 0);
   printf("  smart_resize: %zu sizes transformers' (an aspect past 200 and a side of 0 refused)\n",
          sizeof kResize / sizeof *kResize);
 }

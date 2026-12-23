@@ -994,21 +994,19 @@ __global__ __launch_bounds__(64) void gdp_o_gate_norm_kernel(const float* o, con
 
 extern "C" bool m5_gdp_conv_silu(const M5GdpBatch* b, const float* qkv_in, const float* conv_w, uint32_t d_conv,
                                  uint32_t k_conv, float* qkv_out, void* stream) {
-  if (!b || !b->n_seqs || !b->tok_off || !b->tok_len || !b->pos0 || !b->n_slots || !b->conv_states || !qkv_in ||
-      !conv_w || !qkv_out || !d_conv || k_conv < 2u || k_conv > kMaxConv)
+  if (!b || !b->n_seqs || b->n_seqs > launches::kMaxGridY || !b->tok_off || !b->tok_len || !b->pos0 || !b->n_slots ||
+      !b->conv_states || !qkv_in || !conv_w || !qkv_out || !d_conv || k_conv < 2u || k_conv > kMaxConv)
     return false;
   const uint32_t gx = (d_conv + kConvThreads - 1u) / kConvThreads;
-  if (b->max_len > kConvChunk && b->n_seqs <= 65535u) {
+  if (b->max_len > kConvChunk && b->max_len <= launches::kMaxGridY * kConvChunk) {
     const uint32_t gy = (b->max_len + kConvChunk - 1u) / kConvChunk;
-    if (gy <= 65535u) {
-      if (k_conv == 4u)
-        gdp_conv_silu_chunk_kernel<4u><<<dim3(gx, gy, b->n_seqs), kConvThreads, 0, st(stream)>>>(
-            b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, k_conv, qkv_out);
-      else
-        gdp_conv_silu_chunk_kernel<0u><<<dim3(gx, gy, b->n_seqs), kConvThreads, 0, st(stream)>>>(
-            b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, k_conv, qkv_out);
-      return ok();
-    }
+    if (k_conv == 4u)
+      gdp_conv_silu_chunk_kernel<4u><<<dim3(gx, gy, b->n_seqs), kConvThreads, 0, st(stream)>>>(
+          b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, k_conv, qkv_out);
+    else
+      gdp_conv_silu_chunk_kernel<0u><<<dim3(gx, gy, b->n_seqs), kConvThreads, 0, st(stream)>>>(
+          b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, k_conv, qkv_out);
+    return ok();
   }
   gdp_conv_silu_kernel<<<dim3(gx, b->n_seqs), kConvThreads, 0, st(stream)>>>(
       b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, k_conv, qkv_out);
@@ -1027,8 +1025,8 @@ extern "C" bool m5_gdp_conv_norm_gates(const M5GdpBatch* b, const float* qkv_in,
     return false;
   const uint32_t gx = d_conv / 128u;
   const uint32_t mlen = b->max_len ? b->max_len : total_tokens;
+  if (mlen > launches::kMaxGridY * kConvChunk) return false;
   const uint32_t gy = (mlen + kConvChunk - 1u) / kConvChunk;
-  if (gy > 65535u) return false;
   gdp_conv_norm_p3_kernel<<<dim3(gx, gy, b->n_seqs), 32, 0, st(stream)>>>(
       b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, n_heads, qkv_out);
   if (!ok()) return false;
@@ -1041,9 +1039,9 @@ extern "C" bool m5_gdp_conv_norm_gates(const M5GdpBatch* b, const float* qkv_in,
 extern "C" bool m5_gdp_recur(const M5GdpBatch* b, const float* qkv, const float* decay_raw, const float* beta_raw,
                              const float* a_log, const float* dt_bias, float decay_min, uint32_t n_heads,
                              uint32_t k_dim, uint32_t v_dim, uint32_t n_hh, bool prenorm, float* out, void* stream) {
-  if (!b || !b->n_seqs || !b->tok_off || !b->tok_len || !b->pos0 || !b->n_slots || !b->ssm_states || !qkv ||
-      !decay_raw || !beta_raw || (!prenorm && (!a_log || !dt_bias || std::isnan(decay_min))) || !out || !n_heads ||
-      !n_hh || n_hh > kMaxHH)
+  if (!b || !b->n_seqs || b->n_seqs > launches::kMaxGridY || !b->tok_off || !b->tok_len || !b->pos0 || !b->n_slots ||
+      !b->ssm_states || !qkv || !decay_raw || !beta_raw || (!prenorm && (!a_log || !dt_bias || std::isnan(decay_min))) ||
+      !out || !n_heads || !n_hh || n_hh > kMaxHH)
     return false;
   if (k_dim != 128u || v_dim != 64u) return false;
   if (n_hh == 3u) {

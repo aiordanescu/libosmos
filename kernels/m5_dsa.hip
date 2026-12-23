@@ -102,7 +102,9 @@ __global__ __launch_bounds__(128) void dsa_kv_store_fp8_kernel(const uint32_t* s
       const float amax = block128_amax_nan(val, lds);
       float sc, qsc;
       ue8m0_from_amax(amax, 0.0f, &sc, &qsc);
-      row[part * 256u + g * 128u + tid] = f32_to_e4m3_byte(val * qsc);
+      const float scaled =
+          isnan(val) ? val : (isfinite(val) ? (val * qsc) : (val > 0.0f ? rnd::kFp8Max : -rnd::kFp8Max));
+      row[part * 256u + g * 128u + tid] = f32_to_e4m3_byte(scaled);
       if (tid == 0u) scales[part * 2u + g] = sc;
       __syncthreads();
     }
@@ -143,11 +145,14 @@ __global__ __launch_bounds__(256) void dsa_kv_store_q4_0_kernel(const uint32_t* 
       has_nan |= __shfl_xor(has_nan, off, 32);
       if (oa > amax || (oa == amax && ow < win)) amax = oa, vmax = ov, win = ow;
     }
-    const _Float16 dh = has_nan ? (_Float16) NAN : (_Float16) (vmax / -8.0f);
+    const float d_raw = vmax / -8.0f;
+    const float d_clamped = isfinite(amax) ? fminf(fmaxf(d_raw, -65504.0f), 65504.0f) : d_raw;
+    const _Float16 dh = has_nan ? (_Float16) NAN : (_Float16) d_clamped;
     const float d = (float) dh;
-    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
-    int qi = (int) floorf(x * id + 8.5f);
-    qi = qi < 0 ? 0 : (qi > 15 ? 15 : qi);
+    const float id = (d != 0.0f && isfinite(d)) ? (1.0f / d) : 0.0f;
+    const float qf =
+        isfinite(x) ? fminf(fmaxf(x * id + 8.5f, 0.0f), 15.0f) : ((x > 0.0f) == (d > 0.0f) ? 15.0f : 0.0f);
+    const int qi = (int) floorf(qf);
     const int qi_hi = __shfl_xor(qi, 1, 32);
     if ((lane & 1u) == 0u) row[part * 128u + blk * 16u + (lane >> 1)] = (uint8_t) (qi | (qi_hi << 4));
     if (lane == 0u) scales[part * 8u + blk] = dh;
@@ -175,7 +180,9 @@ __global__ __launch_bounds__(128) void dsa_ix_k_store_kernel(const uint32_t* seq
   ue8m0_from_amax(amax, kIxAmaxFloor, &sc, &qsc);
 
   uint8_t* row = ix_base + paged_off(pages, seq_of[t], pos_of[t], page_shift, page_stride, kIxRowBytes);
-  row[tid] = f32_to_e4m3_byte(normed * qsc);
+  const float scaled =
+      isnan(normed) ? normed : (isfinite(normed) ? (normed * qsc) : (normed > 0.0f ? rnd::kFp8Max : -rnd::kFp8Max));
+  row[tid] = f32_to_e4m3_byte(scaled);
   if (tid == 0u) *(float*) (row + 128u) = sc;
 }
 
@@ -190,7 +197,8 @@ __global__ __launch_bounds__(128) void dsa_ix_q_prep_kernel(const float* iq_raw,
   const float amax = block128_amax_nan(v, lds);
   float sc, qsc;
   ue8m0_from_amax(amax, kIxAmaxFloor, &sc, &qsc);
-  iq_deq[base + tid] = isnan(sc) ? __builtin_nanf("") : rnd::e4m3_value_finite(f32_to_e4m3_byte(v * qsc)) * sc;
+  const float scaled = isnan(v) ? v : (isfinite(v) ? (v * qsc) : (v > 0.0f ? rnd::kFp8Max : -rnd::kFp8Max));
+  iq_deq[base + tid] = isnan(sc) ? __builtin_nanf("") : rnd::e4m3_value_finite(f32_to_e4m3_byte(scaled)) * sc;
   if (tid == 0u) iw_scaled[(uint64_t) t * H + h] = iw_raw[(uint64_t) t * H + h] * w_scale;
 }
 
@@ -776,7 +784,7 @@ __global__ __launch_bounds__(256) void dsa_attn_split_kernel(const uint32_t* seq
       const float sc_dot = dot * scale;
       const float nm = fmaxf(m, sc_dot);
       const float alpha = m == -INFINITY ? 0.0f : expf(m - nm);
-      const float p = expf(sc_dot - nm);
+      const float p = sc_dot == -INFINITY ? 0.0f : expf(sc_dot - nm);
       l = fmaf(l, alpha, p);
 #pragma unroll
       for (uint32_t j = 0; j < kVecs; j++) {
@@ -842,6 +850,15 @@ constexpr uint32_t kWmAttnQRow = 256u + 8u;
 constexpr uint32_t kWmAttnKRow = 128u + 8u;
 constexpr uint32_t kWmAttnVTRow = 64u + 8u;
 constexpr uint32_t kWmAttnPRow = 64u + 8u;
+
+__device__ inline uint32_t f16x2_nonfinite_u(uint32_t u) {
+  return (uint32_t) (((u & 0x7C00u) == 0x7C00u) || ((u & 0x7C000000u) == 0x7C000000u));
+}
+__device__ inline bool f16x16_nonfinite(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f,
+                                        uint32_t g, uint32_t h) {
+  return (f16x2_nonfinite_u(a) | f16x2_nonfinite_u(b) | f16x2_nonfinite_u(c) | f16x2_nonfinite_u(d) |
+          f16x2_nonfinite_u(e) | f16x2_nonfinite_u(f) | f16x2_nonfinite_u(g) | f16x2_nonfinite_u(h)) != 0u;
+}
 
 __device__ __attribute__((noinline)) inline uint2 decode_fp8_x4_f16_slow(uint32_t b4, float sc) {
   _Float16 h[4] = {(_Float16) (rnd::e4m3_value_finite(b4 & 0xFFu) * sc),
@@ -991,6 +1008,7 @@ __global__ __launch_bounds__(kHQ * kTokPair * 8u, 2) void dsa_attn_wmma_kernel(
   const uint32_t row_bytes = kv_fmt_row_bytes(KV_FMT);
 
   osmos_f8 o_acc[4] = {};
+  bool kv_over = false;
 
   for (uint32_t k0 = 0u; k0 < n_keys_max; k0 += kWmAttnBK) {
     const uint32_t cnt_max = n_keys_max - k0 < kWmAttnBK ? (n_keys_max - k0) : kWmAttnBK;
@@ -1054,10 +1072,13 @@ __global__ __launch_bounds__(kHQ * kTokPair * 8u, 2) void dsa_attn_wmma_kernel(
               const uint2 a3 = decode_fp8_x4_f16_slow(k16.w, sk);
               lo8 = make_uint4(a0.x, a0.y, a1.x, a1.y);
               hi8 = make_uint4(a2.x, a2.y, a3.x, a3.y);
+              if (q_ovf)
+                kv_over |= f16x16_nonfinite(lo8.x, lo8.y, lo8.z, lo8.w, hi8.x, hi8.y, hi8.z, hi8.w);
             }
           } else if constexpr (KV_FMT == M5_KV_Q4_0) {
             const uint2 k8 = *(const uint2*) (kv_base + off + kh * 64u + d16 * 8u);
             const float dk = (float) sh_scale.q4d[kh * 4u + (d16 >> 1)][ki];
+            if (q_ovf) kv_over |= !(fabsf(dk) <= 8188.0f);
             lo8 = decode_q4_x8_f16(k8.x, dk);
             hi8 = decode_q4_x8_f16(k8.y, dk);
           } else {
@@ -1067,6 +1088,8 @@ __global__ __launch_bounds__(kHQ * kTokPair * 8u, 2) void dsa_attn_wmma_kernel(
                              bf16_x2_to_f16_x2(b0.w));
             hi8 = make_uint4(bf16_x2_to_f16_x2(b1.x), bf16_x2_to_f16_x2(b1.y), bf16_x2_to_f16_x2(b1.z),
                              bf16_x2_to_f16_x2(b1.w));
+            if (q_ovf)
+              kv_over |= f16x16_nonfinite(lo8.x, lo8.y, lo8.z, lo8.w, hi8.x, hi8.y, hi8.z, hi8.w);
           }
         }
         _Float16* dst = sh_kv.k + ki * kWmAttnKRow + d16 * 16u;
@@ -1125,7 +1148,7 @@ __global__ __launch_bounds__(kHQ * kTokPair * 8u, 2) void dsa_attn_wmma_kernel(
         __attribute__((aligned(16))) _Float16 ph[8];
 #pragma unroll
         for (uint32_t j = 0u; j < 8u; j++) {
-          const float p = (c0 + j < cnt) ? expf(sv[j] - m_new) : 0.0f;
+          const float p = (c0 + j < cnt && sv[j] != -INFINITY) ? expf(sv[j] - m_new) : 0.0f;
           tl += p;
           ph[j] = (_Float16) p;
         }
@@ -1189,10 +1212,13 @@ __global__ __launch_bounds__(kHQ * kTokPair * 8u, 2) void dsa_attn_wmma_kernel(
               const uint2 a3 = decode_fp8_x4_f16_slow(v16.w, sv);
               w[0] = a0.x, w[1] = a0.y, w[2] = a1.x, w[3] = a1.y;
               w[4] = a2.x, w[5] = a2.y, w[6] = a3.x, w[7] = a3.y;
+              if (q_ovf)
+                kv_over |= f16x16_nonfinite(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
             }
           } else if constexpr (KV_FMT == M5_KV_Q4_0) {
             const uint2 v8 = *(const uint2*) (kv_base + off + 128u + vh * 64u + d16 * 8u);
             const float dv = (float) sh_scale.q4d[8u + vh * 4u + (d16 >> 1)][ki];
+            if (q_ovf) kv_over |= !(fabsf(dv) <= 8188.0f);
             const uint4 lo = decode_q4_x8_f16(v8.x, dv), hi = decode_q4_x8_f16(v8.y, dv);
             w[0] = lo.x, w[1] = lo.y, w[2] = lo.z, w[3] = lo.w;
             w[4] = hi.x, w[5] = hi.y, w[6] = hi.z, w[7] = hi.w;
@@ -1203,6 +1229,8 @@ __global__ __launch_bounds__(kHQ * kTokPair * 8u, 2) void dsa_attn_wmma_kernel(
             w[2] = bf16_x2_to_f16_x2(b0.z), w[3] = bf16_x2_to_f16_x2(b0.w);
             w[4] = bf16_x2_to_f16_x2(b1.x), w[5] = bf16_x2_to_f16_x2(b1.y);
             w[6] = bf16_x2_to_f16_x2(b1.z), w[7] = bf16_x2_to_f16_x2(b1.w);
+            if (q_ovf)
+              kv_over |= f16x16_nonfinite(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
           }
         }
 #pragma unroll
@@ -1235,6 +1263,7 @@ __global__ __launch_bounds__(kHQ * kTokPair * 8u, 2) void dsa_attn_wmma_kernel(
     if (k0 + kWmAttnBK < n_keys_max) __syncthreads();
   }
 
+  if (kv_over && q_ovf) atomicOr(q_ovf, 1);
   // Final normalize by l and write F32 out + tiled f16 side output (single overflow atomicOr per thread!)
   const uint32_t my_t = (kTokPair == 2u) ? (t0 + wm) : t0;
   bool over = false;
@@ -1333,7 +1362,8 @@ extern "C" bool m5_dsa_ix_select(const M5DsaBatch* b, const float* iq_deq, const
     const uint32_t n_tiles = (max_ctx + 7u) >> 3;
     const uint32_t n_blks = n_tiles < kIxDecMaxBlks ? (n_tiles ? n_tiles : 1u) : kIxDecMaxBlks;
     const bool seq_grp = (ix_heads == 4u || ix_heads == 8u) && b->tok_off && b->tok_len && b->max_len > 1u &&
-                         b->n_seqs > 0u && b->n_seqs <= launches::kMaxGridY;
+                         b->max_len <= launches::kMaxGridY * kIxDecGrp && b->n_seqs > 0u &&
+                         b->n_seqs <= launches::kMaxGridY;
     if (seq_grp) {
       const dim3 g(n_blks, (b->max_len + kIxDecGrp - 1u) / kIxDecGrp, b->n_seqs);
       if (ix_heads == 4u)

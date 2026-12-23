@@ -10,9 +10,11 @@
 
 /* a completion's blocks read back (osmos/text/chat_ink2.h): the markers read in shape, the bytes taken from text */
 
-const char *const ichat_refused[] = {"<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_xml|>",
-                                     "<|content_tool_error|>", "<|content_image|>", ICHAT_MODEL, ICHAT_THINKING,
-                                     ICHAT_TEXT, ICHAT_CALL, NULL};
+const char *const ichat_refused[] = {"<|endoftext|>",         "<|begin_of_text|>",    "<|message_user|>",
+                                     "<|message_system|>",    "<|message_tool|>",     "<|content_xml|>",
+                                     "<|content_tool_error|>", "<|content_image|>",    "<|content_invoke_tool_text|>",
+                                     ICHAT_MODEL,             ICHAT_THINKING,         ICHAT_TEXT,
+                                     ICHAT_CALL,              NULL};
 
 long ichat_header(const char *p, size_t n, IchatBlock *kind)
 {

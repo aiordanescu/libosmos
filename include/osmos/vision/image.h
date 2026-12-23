@@ -39,7 +39,8 @@ vision_image_decode
   pixel is decoded (an untrusted file's work bounded by its claimed size; stb_image refuses a header past its own
   STBI_MAX_DIMENSIONS too). gray, gray + alpha, tRNS and RGBA PNG files are converted to RGB with alpha composited over
   white (preventing transparent black-text PNGs from turning solid black; opaque pixels are bit-exact); 16-bit PNGs to
-  8 bits (stb's shift). EXIF orientation is not applied (neither reference applies it to the pixels it is handed).
+  8 bits (stb's shift). JPEG APP1 EXIF orientation (values 2..8) is applied so rotated photos decode upright (orientation
+  1 or absent EXIF is a zero-copy no-op).
 
 vision_image_format
   by magic bytes alone; the name a refusal says ("image format webp: not supported (PNG and JPEG only)").

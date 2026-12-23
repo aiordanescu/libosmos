@@ -7,6 +7,7 @@
 #include "chat_muse_impl.h"
 #include "osmos/err.h"
 #include "osmos/text/chat_muse.h"
+#include "osmos/text/chat_part.h"
 
 static bool render_content(JsonBuf *out, const Json *content, const Json *bcontent, char err[OSMOS_ERR])
 {
@@ -26,14 +27,11 @@ static bool render_content(JsonBuf *out, const Json *content, const Json *bconte
     if (!p || p->type != JSON_OBJECT)
       return osmos_fail(err, "each content part must be an object");
     const Json *ty = json_get(bp, "type");
-    const Json *im = json_get(bp, "image"), *iu = json_get(bp, "image_url");
-    const bool untyped_img = (!ty || ty->type == JSON_NULL) &&
-                             ((im && im->type != JSON_NULL) || (iu && iu->type != JSON_NULL));
-    if (is_jstr(ty, "image") || is_jstr(ty, "input_image") || is_jstr(ty, "image_url") || untyped_img)
+    if (chat_part_is_image(bp))
       json_puts(out, MUSECHAT_IMAGE);
     else if (is_jstr(ty, "video") || is_jstr(ty, "input_video") || is_jstr(ty, "video_url"))
       return osmos_fail(err, "a video: osmos reads text only (no vision placeholder rendered)");
-    else if (is_jstr(ty, "text") || is_jstr(ty, "input_text") || is_jstr(ty, "output_text"))
+    else if (chat_part_is_text(bp) || is_jstr(ty, "output_text"))
     {
       const Json *tx = json_get(p, "text");
       if (tx && tx->type == JSON_STRING)

@@ -1057,8 +1057,8 @@ extern "C" bool q4x_ix_pick_runs(const Q4xIxPickRun* runs, uint32_t n_runs, uint
 
 extern "C" bool q4x_ix_q_ctrl(const Q4xIxQCtrl* ctrl, uint32_t heads, const Q4xRope* rope, const float* norm,
                               float eps, void* stream) {
-  if (!ctrl || !ctrl->n_runs || !ctrl->max_len || !ctrl->x || !ctrl->q || !ctrl->pos0 || !ctrl->off || !ctrl->len ||
-      !heads || !norm || !rope_ok(rope, false))
+  if (!ctrl || !ctrl->n_runs || ctrl->n_runs > launches::kMaxGridY || !ctrl->max_len || !ctrl->x || !ctrl->q ||
+      !ctrl->pos0 || !ctrl->off || !ctrl->len || !heads || !norm || !launches::eps_ok(eps) || !rope_ok(rope, false))
     return false;
   ix_q_ctrl_kernel<<<dim3(heads, launches::grid_y(ctrl->max_len), ctrl->n_runs), kDim, 0, st(stream)>>>(
       *ctrl, heads, *rope, norm, eps);
@@ -1067,9 +1067,10 @@ extern "C" bool q4x_ix_q_ctrl(const Q4xIxQCtrl* ctrl, uint32_t heads, const Q4xR
 
 extern "C" bool q4x_ix_pool_ctrl(const Q4xIxPoolCtrl* ctrl, uint32_t ratio, uint32_t ring_rows, const Q4xRope* rope,
                                  const float* norm, float eps, void* stream) {
-  if (!ctrl || !ctrl->n_runs || !ctrl->max_len || !ctrl->raw || !ctrl->pooled || !ctrl->rings || !ctrl->pos0 ||
-      !ctrl->off || !ctrl->len || !ctrl->pages || ratio < 2 || ring_rows < ratio - 1 || !norm ||
-      !page_ok(reinterpret_cast<const int32_t*>(1), ctrl->page_size, ratio) || !rope_ok(rope, false))
+  if (!ctrl || !ctrl->n_runs || ctrl->n_runs > launches::kMaxGridY || !ctrl->max_len || !ctrl->raw || !ctrl->pooled ||
+      !ctrl->rings || !ctrl->pos0 || !ctrl->off || !ctrl->len || !ctrl->pages || ratio < 2 || ring_rows < ratio - 1 ||
+      !norm || !launches::eps_ok(eps) || !page_ok(reinterpret_cast<const int32_t*>(1), ctrl->page_size, ratio) ||
+      !rope_ok(rope, false))
     return false;
   const hipStream_t s = st(stream);
   if (ctrl->max_len == 1u) {
@@ -1086,10 +1087,11 @@ extern "C" bool q4x_ix_pool_ctrl(const Q4xIxPoolCtrl* ctrl, uint32_t ratio, uint
 
 extern "C" bool q4x_ix_pick_ctrl(const Q4xIxPickCtrl* ctrl, uint32_t heads, uint32_t ratio, uint32_t blocks,
                                  float* scratch, uint64_t scratch_floats, void* stream) {
-  if (!ctrl || !ctrl->n_runs || !ctrl->n_tok || !ctrl->max_len || ctrl->max_len > kOneTok || !ctrl->nv_cap ||
-      !ctrl->q || !ctrl->pooled || !ctrl->sel || !ctrl->npick || !ctrl->pos0 || !ctrl->off || !ctrl->len ||
-      !ctrl->nv_last || !ctrl->score_off || !ctrl->pages || !scratch || !heads || heads > kMaxHeads || ratio < 2 ||
-      !blocks || !page_ok(reinterpret_cast<const int32_t*>(1), ctrl->page_size, ratio))
+  if (!ctrl || !ctrl->n_runs || ctrl->n_runs > launches::kMaxGridY || !ctrl->n_tok || !ctrl->max_len ||
+      ctrl->max_len > kOneTok || !ctrl->nv_cap || !ctrl->q || !ctrl->pooled || !ctrl->sel || !ctrl->npick ||
+      !ctrl->pos0 || !ctrl->off || !ctrl->len || !ctrl->nv_last || !ctrl->score_off || !ctrl->pages || !scratch ||
+      !heads || heads > kMaxHeads || ratio < 2 || !blocks ||
+      !page_ok(reinterpret_cast<const int32_t*>(1), ctrl->page_size, ratio))
     return false;
   const hipStream_t s = st(stream);
   ix_score_small_ctrl_kernel<<<dim3((ctrl->nv_cap + kOB - 1u) / kOB, ctrl->n_runs), 256, 0, s>>>(

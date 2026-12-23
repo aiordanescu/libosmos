@@ -251,6 +251,30 @@ int main(void)
     tcs = json_get(msg, "tool_calls");
     assert(tcs && tcs->n == 1 && !strcmp(json_str(json_get(tcs->item[0], "function"), "name"), "get_weather"));
     json_free(msg), free(b.p), json_free(tools);
+
+    /* 0.36.2: input_text accepted, trailing </s> secondary EOS accepted while mid-body </s> and <tools> refused */
+    assert(renders("[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}]", cerr));
+    const char *eos2_ok = "plan\n</think>\n\n42" MCHAT_EOS2;
+    b = (JsonBuf){0};
+    assert(mchat_parse(eos2_ok, strlen(eos2_ok), CHAT_THINKING, NULL, &b, cerr));
+    msg = json_parse(b.p, b.n, err);
+    assert(msg && !strcmp(json_str(msg, "reasoning_content"), "plan") && !strcmp(json_str(msg, "content"), "42"));
+    json_free(msg), free(b.p);
+
+    b = (JsonBuf){0};
+    mchat_loose(eos2_ok, eos2_ok, strlen(eos2_ok), CHAT_THINKING, NULL, &b);
+    msg = json_parse(b.p, b.n, err);
+    assert(msg && !strcmp(json_str(msg, "content"), "42"));
+    json_free(msg), free(b.p);
+
+    const char *mc5_bad[] = {"hi</s>more" MCHAT_EOS, "hi<tools>x" MCHAT_EOS, "hi<arguments>x" MCHAT_EOS,
+                             "hi<parameters>x" MCHAT_EOS};
+    for (size_t i = 0; i < 4; i++)
+    {
+      b = (JsonBuf){0};
+      assert(!mchat_parse(mc5_bad[i], strlen(mc5_bad[i]), CHAT_PLAIN, NULL, &b, cerr) && cerr[0]);
+      free(b.p);
+    }
   }
   printf("[test_chat_mc5] ok\n");
   return 0;

@@ -64,8 +64,8 @@ static inline bool qchat_emit_calls(JsonBuf *b, const Json *list, const char *fi
   return true;
 }
 
-/* single-pass Qwen/LFM3 completion parser parameterized by dialect refused-token table */
+/* single-pass Qwen/Qwen4/LFM3 completion parser parameterized by optional alternate EOS and dialect refused table */
 bool qchat_parse_with_refused(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
-                              const char *const *refused, JsonBuf *out, char err[OSMOS_ERR]);
+                              const char *eos2, const char *const *refused, JsonBuf *out, char err[OSMOS_ERR]);
 void qchat_loose_with_refused(const char *text, const char *shape, size_t len, ChatMode mode, const Json *tools,
-                              const char *const *refused, JsonBuf *out);
+                              const char *eos2, const char *const *refused, JsonBuf *out);

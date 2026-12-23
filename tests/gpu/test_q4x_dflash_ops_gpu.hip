@@ -360,6 +360,19 @@ static void topk() {
     CHECK(ops_softcap(dl2, (uint64_t) rows * vocab, 30.0f, nullptr));
     CHECK(q4x_top(dl2, vocab, rows, vocab, did_ref, dp_ref, nullptr));
     CHECK(host_of(dp_ref, rows) == p_cap_got);
+    // 0.36.2: all--INF logits on q4x_top_sum_given_max must match 0.0f across single-block & split-block (and never read uninitialized sc->bi)
+    {
+      std::vector<float> ninf((size_t) rows * vocab, -INFINITY), mv(rows, -INFINITY);
+      float *dn = dev_of(ninf), *dm = dev_of(mv), *dp_one = nullptr, *dp_spl = nullptr;
+      void* fresh_scr = nullptr;
+      CHECK(hipMalloc(&dp_one, rows * 4) == hipSuccess && hipMalloc(&dp_spl, rows * 4) == hipSuccess &&
+            hipMalloc(&fresh_scr, q4x_top_scratch(rows)) == hipSuccess);
+      CHECK(q4x_top_sum_given_max(dn, vocab, rows, vocab, dm, 1, 0.0f, dp_one, nullptr, nullptr));
+      CHECK(q4x_top_sum_given_max(dn, vocab, rows, vocab, dm, 1, 0.0f, dp_spl, fresh_scr, nullptr));
+      const std::vector<float> p_one = host_of(dp_one, rows), p_spl = host_of(dp_spl, rows);
+      for (uint32_t r = 0; r < rows; r++) CHECK(p_one[r] == 0.0f && p_spl[r] == 0.0f);
+      hipFree(dn), hipFree(dm), hipFree(dp_one), hipFree(dp_spl), hipFree(fresh_scr);
+    }
     hipFree(dl2), hipFree(dv_f), hipFree(di_f), hipFree(dp_ref), hipFree(dp_got), hipFree(did_ref), hipFree(scr);
   }
   CHECK(!q4x_df_topk(dl, rows, vocab, Q4X_DF_TOPK + 1, dv, di, nullptr));

@@ -6,8 +6,7 @@
 #include "osmos/text/chat_hy4.h"
 #include "request.h"
 
-#define DIALECT_REFUSED_MAX 20 /* the most refused texts a dialect names (Mistral-5's twenty, MiniCPM5's seventeen,
-                                  Hy4-flash's sixteen, Inkling's ten, DeepSeek's five, Qwen's three) */
+#define DIALECT_REFUSED_MAX 36 /* the most refused texts a dialect names (headroom above Mistral-5's 26 / MC5's 23) */
 
 /* the field a block-shaped dialect's next block streams into (its header hook's) */
 typedef enum DialectField

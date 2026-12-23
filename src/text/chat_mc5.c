@@ -5,6 +5,7 @@
 #include "chat_qwen_impl.h"
 #include "osmos/err.h"
 #include "osmos/text/chat_mc5.h"
+#include "osmos/text/chat_part.h"
 
 /* MiniCPM5's template's render (osmos/text/chat_mc5.h), its branches in its order */
 
@@ -32,7 +33,7 @@ static bool text_of(const Json *c, JsonBuf *joined, Span *s, bool *str, char *er
   for (size_t i = 0; i < c->n; i++)
   {
     const Json *p = c->item[i], *t = json_get(p, "text");
-    if (p->type != JSON_OBJECT || !is_jstr(json_get(p, "type"), "text") || !t || t->type != JSON_STRING)
+    if (p->type != JSON_OBJECT || !chat_part_is_text(p) || !t || t->type != JSON_STRING)
       return osmos_fail(err, "a content part not text: osmos reads text parts only (no image or other part)");
     json_put(joined, t->s, t->len);
   }

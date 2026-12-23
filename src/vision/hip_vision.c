@@ -458,7 +458,7 @@ MmprojKind osmos_vision_kind(const OsmosVision *v) { return v ? v->s.kind : MMPR
 
 uint32_t osmos_vision_default_tokens(const OsmosVision *v)
 {
-  return v && v->s.kind == MMPROJ_KIND_MUSE ? 4096u : 1024u;
+  return osmos_vision_default_tokens_for_kind(osmos_vision_kind(v));
 }
 
 void osmos_vision_meta(const OsmosVision *v, uint32_t *pos_side, uint32_t *image_size)

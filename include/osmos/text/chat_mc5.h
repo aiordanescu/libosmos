@@ -10,6 +10,7 @@
 
 #define MCHAT_BOS "<s>"
 #define MCHAT_EOS "<|im_end|>"
+#define MCHAT_EOS2 "</s>"
 #define MCHAT_CALL_OPEN "<function name=\""
 
 bool mchat_render(const Json *messages, const Json *tools, ChatMode mode, JsonBuf *out, char err[OSMOS_ERR]);

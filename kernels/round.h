@@ -44,6 +44,12 @@ __device__ inline float wave_amax(float m) {
   return m;
 }
 
+// Divide v by block scale s and clamp to [-lim, lim], preserving +/-Inf sign instead of Inf/Inf -> NaN -> -lim.
+__device__ inline float scaled_clamp(float v, float s, float lim) {
+  if (!isfinite(v)) return v > 0.0f ? lim : -lim;
+  return fminf(fmaxf(v / s, -lim), lim);
+}
+
 // act_quant's FP8 for a block of kFp8Block values, a lane each (the whole wave calls it): the block's power-of-two
 // scale from its max, each value to E4M3 at it
 __device__ inline float fp8_block(float v) {
@@ -51,7 +57,7 @@ __device__ inline float fp8_block(float v) {
   if (__any(isnan(v))) return __builtin_nanf("");
   const float amax = wave_amax(fabsf(v));
   const float s = exp2f(ceilf(log2f(fmaxf(amax, kFp8Floor) / kFp8Max)));
-  return e4m3(fminf(fmaxf(v / s, -kFp8Max), kFp8Max)) * s;
+  return e4m3(scaled_clamp(v, s, kFp8Max)) * s;
 }
 
 // the codes a rounded value is kept as (osmos/gpu/kvfmt.h): each the exact value round.h's rounding gave, and
@@ -146,7 +152,7 @@ __device__ inline float fp8_block_coded(float v, uint32_t& code, uint32_t& scale
   }
   const float amax = wave_amax(fabsf(v));
   const float s = exp2f(ceilf(log2f(fmaxf(amax, kFp8Floor) / kFp8Max)));
-  const float q = e4m3(fminf(fmaxf(v / s, -kFp8Max), kFp8Max));
+  const float q = e4m3(scaled_clamp(v, s, kFp8Max));
   code = e4m3_code(q), scale = ue8m0_code(s);
   return q * s;
 }

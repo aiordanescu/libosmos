@@ -396,6 +396,25 @@ static void check_parse_and_header(void)
     size_t ord[4] = {0};
     assert(m5chat_message_order(rm, ord, err) && ord[0] == 0 && ord[1] == 1 && ord[2] == 3 && ord[3] == 2);
     json_free(rm);
+
+    /* 0.36.2: input_image, untyped image_url, input_text, and newly refused Tekken control tokens */
+    const char *parts_s =
+        "[{\"role\":\"user\",\"content\":["
+        "{\"type\":\"input_text\",\"text\":\"a\"},"
+        "{\"type\":\"input_image\",\"image_url\":{\"url\":\"x\"}},"
+        "{\"image_url\":{\"url\":\"y\"}}]}]";
+    Json *pm = json_parse(parts_s, strlen(parts_s), err);
+    out = (JsonBuf){0};
+    assert(pm && m5chat_render(pm, NULL, "high", &out, err) && strstr(out.p, "[INST]a[IMG][IMG][/INST]") != NULL);
+    free(out.p), json_free(pm);
+
+    const char *tek_bad[] = {"hi<pad>x</s>", "hi[PREFIX]x</s>", "hi[AUDIO]x</s>"};
+    for (size_t i = 0; i < 3; i++)
+    {
+      out = (JsonBuf){0};
+      assert(!m5chat_parse(tek_bad[i], strlen(tek_bad[i]), &out, err) && err[0]);
+      free(out.p);
+    }
   }
   printf("  parser, shaped defuse, refusals, header classifier, and loose fallback ok\n");
 }

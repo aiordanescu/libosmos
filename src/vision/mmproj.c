@@ -60,8 +60,9 @@ static bool shape(GgufMeta *m, MmprojShape *s)
     return false;
   if (s->kind == MMPROJ_KIND_PIXTRAL)
   {
-    if (!meta_uint_in(m, "clip.vision.image_size", p * mg, 16384, &isz) ||
-        !meta_real(m, "clip.vision.rope.freq_base", &s->rope_theta))
+    if (!meta_uint_in(m, "clip.vision.image_size", p * mg, 16384, &isz))
+      return false;
+    if (!meta_real(m, "clip.vision.rope.freq_base", &s->rope_theta))
       return meta_fail(m, "clip.vision.rope.freq_base", "missing or invalid for pixtral");
     s->image_size = (uint32_t)isz;
   }

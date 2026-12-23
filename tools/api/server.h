@@ -16,6 +16,8 @@
 #define API_KEEPALIVE_MIN_MS 100
 #define API_KEEPALIVE_MAX_MS 600000
 #define API_CORS_MAX_AGE_S 600
+#define API_CORS_EXPOSE_HEADERS \
+  "x-osmos-loop, x-osmos-seed, x-osmos-prompt, x-should-retry, retry-after, x-request-id"
 #define API_RETRY_AFTER_BUSY "Retry-After: 1\r\n"        /* connection saturation */
 #define API_RETRY_AFTER_BUSY_POOL "Retry-After: 5\r\n"   /* KV pool / wait queue / image staging full */
 #define API_RETRY_AFTER_HEALTH_LOAD "Retry-After: 5\r\n" /* /health poll interval while loading */

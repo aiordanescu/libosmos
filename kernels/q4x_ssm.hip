@@ -1186,8 +1186,9 @@ extern "C" bool q4x_gated_norm(const float* x, const float* w, const float* z, u
 extern "C" bool q4x_ssm_prep_ctrl(const Q4xSsmPrepCtrl* ctrl, uint32_t k_heads, uint32_t v_heads, uint32_t dim,
                                   uint32_t taps, const float* conv_w, const float* dt, const float* a, float eps,
                                   uint32_t slots, void* stream) {
-  if (!ctrl || !ctrl->n_runs || !ctrl->x || !ctrl->y || !ctrl->qk || !ctrl->rings || !ctrl->off || !ctrl->len ||
-      !ctrl->cur || !k_heads || !v_heads || v_heads % k_heads || dim != kHead || taps != 4 || !conv_w || !slots ||
+  if (!ctrl || !ctrl->n_runs || ctrl->n_runs > launches::kMaxGridY || !ctrl->x || !ctrl->y || !ctrl->qk ||
+      !ctrl->rings || !ctrl->off || !ctrl->len || !ctrl->cur || !k_heads || !v_heads || v_heads % k_heads ||
+      dim != kHead || taps != 4 || !conv_w || !launches::eps_ok(eps) || !slots ||
       ((dt != nullptr) != (a != nullptr)) || 2ull * k_heads + v_heads > UINT32_MAX / kHead)
     return false;
   if (dt && (!ctrl->alpha || !ctrl->beta || !ctrl->g || !ctrl->b)) return false;
@@ -1202,9 +1203,10 @@ extern "C" bool q4x_ssm_prep_ctrl(const Q4xSsmPrepCtrl* ctrl, uint32_t k_heads, 
 
 extern "C" bool q4x_delta_fused_ctrl(const Q4xDeltaFusedCtrl* ctrl, uint32_t k_heads, uint32_t v_heads, uint32_t dim,
                                      float eps, uint32_t slots, const float* norm_w, const Q4xX16* side, void* stream) {
-  if (!ctrl || !ctrl->n_runs || !ctrl->n_tok || !ctrl->max_len || !ctrl->qkv || !ctrl->g || !ctrl->b || !ctrl->z ||
-      !ctrl->qk || !ctrl->out || !ctrl->rings || !ctrl->off || !ctrl->len || !ctrl->cur || !k_heads || !v_heads ||
-      v_heads % k_heads || dim != kHead || !slots || !norm_w || !side_ok(side))
+  if (!ctrl || !ctrl->n_runs || ctrl->n_runs > launches::kMaxGridY || !ctrl->n_tok || !ctrl->max_len || !ctrl->qkv ||
+      !ctrl->g || !ctrl->b || !ctrl->z || !ctrl->qk || !ctrl->out || !ctrl->rings || !ctrl->off || !ctrl->len ||
+      !ctrl->cur || !k_heads || !v_heads || v_heads % k_heads || dim != kHead || !launches::eps_ok(eps) || !slots ||
+      !norm_w || !side_ok(side))
     return false;
   if (side && side->x16 && side->cols != (uint64_t) v_heads * kHead) return false;
   const hipStream_t s = st(stream);

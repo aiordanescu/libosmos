@@ -1247,6 +1247,12 @@ __global__ __launch_bounds__(kAttnWaves * 32) void attn_kernel(const _Float16* _
   const uint32_t n16 = whole(n, kTile);
   if (qt * kTile >= n16) return;
   bool bad = false;
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const uint32_t row = qt * kTile + osmos_acc_row(j);
+    const float ls = l[osmos_slot(j)];
+    bad |= (row < n) && !(ls >= 0.0f && isfinite(ls));
+  }
   if ((hd & 7u) == 0 && ((uintptr_t) x16 & 15u) == 0) {
     // stage each 16x16 output tile through free wave-private LDS (lds.kp.ps[wave]) for coalesced uint4 stores
     _Float16* pw = lds.kp.ps[wave];

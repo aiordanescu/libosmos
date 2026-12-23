@@ -61,7 +61,8 @@ bool launch_split_many(const AttnCore& c, const AttnStep* steps, uint32_t n_step
     const uint32_t qlo = n_keys - n_tok, qhi = n_keys - 1;
     const uint32_t klo = d.window && qlo + 1 > d.window ? (qlo + 1 - d.window) / kFaTile * kFaTile : 0;
     const uint32_t u0 = (pos0 + klo) / kFaUnit, units = (pos0 + qhi) / kFaUnit - u0 + 1;
-    if ((uint64_t) units * n_tok * d.heads * (kFaHead + 2) > scratch_floats) return false;
+    if (d.kv_heads > 65535u || units > 65535u || (uint64_t) units * n_tok * d.heads * (kFaHead + 2) > scratch_floats)
+      return false;
     if (s.x16_row0 != grand_tok) pad_x16 = false;
     grand_tok += n_tok;
   }

@@ -12,7 +12,7 @@
 
 #define SERVE_INTERLEAVE_CHUNK_PAGES 4u /* 2048-tok prefill chunk cap when resident & decoding concurrently */
 #define SERVE_SHORT_STREAK_MAX 4        /* max consecutive SRPT / wait-backfill bypasses ahead of oldest request */
-#define SERVE_WAIT_BYTES_MAX (256ull << 20) /* default cap on queued Gen token/image bytes in Multi.wait */
+#define SERVE_WAIT_BYTES_MAX (512ull << 20) /* default cap on queued Gen token/image bytes in Multi.wait */
 
 enum
 {

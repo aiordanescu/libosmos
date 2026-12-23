@@ -60,6 +60,19 @@ static void qwen_loose(const Dialect *d, const Request *r, const char *text, con
   qchat_loose(text, shape, n, r->mode, r->tools, out);
 }
 
+static bool qwen4_parse(const Dialect *d, const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out,
+                        char err[OSMOS_ERR])
+{
+  (void)d;
+  return q4chat_parse_shaped(text, shape, n, r->mode, r->tools, out, err);
+}
+
+static void qwen4_loose(const Dialect *d, const Request *r, const char *text, const char *shape, size_t n, JsonBuf *out)
+{
+  (void)d;
+  q4chat_loose(text, shape, n, r->mode, r->tools, out);
+}
+
 static bool past_user(const Request *r)
 {
   const Json *ms = r->messages;
@@ -292,8 +305,8 @@ static const Dialect kDialects[] = {
      NULL},
     {"lfm3", LCHAT_EOS, NULL, QCHAT_THINK_END, QCHAT_CALL_OPEN, true, lchat_refused, request_lfm3, lfm3_render,
      lfm3_parse, qwen_drops, QCHAT_THINK_END, NULL, NULL, lfm3_loose, NULL, false, true, false, NULL, NULL, NULL},
-    {"minicpm5_moe", MCHAT_EOS, NULL, QCHAT_THINK_END, MCHAT_CALL_OPEN, true, mchat_refused, request_mc5, mc5_render,
-     mc5_parse, NULL, QCHAT_THINK_END, NULL, NULL, mc5_loose, NULL, false, false, false, NULL, NULL, NULL},
+    {"minicpm5_moe", MCHAT_EOS, MCHAT_EOS2, QCHAT_THINK_END, MCHAT_CALL_OPEN, true, mchat_refused, request_mc5,
+     mc5_render, mc5_parse, NULL, QCHAT_THINK_END, NULL, NULL, mc5_loose, NULL, false, false, false, NULL, NULL, NULL},
     {"inkling2", ICHAT_EOS, NULL, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render, ink2_parse,
      NULL, NULL, ink2_header, ICHAT_END, ink2_loose, NULL, false, false, false, NULL, NULL, NULL},
     {"inkling2_loop", ICHAT_EOS, NULL, ICHAT_END, ICHAT_CALL, false, ichat_refused, request_ink2, ink2_render,
@@ -306,11 +319,11 @@ static const Dialect kDialects[] = {
      true, MUSECHAT_IMAGE_PAD, NULL, NULL},
 };
 
-static const Dialect kQwen4Dialect = {"qwen4exp",     QCHAT_EOS,        NULL,
+static const Dialect kQwen4Dialect = {"qwen4exp",     QCHAT_EOS,        Q4CHAT_EOS2,
                                       QCHAT_THINK_END, QCHAT_CALL_OPEN,  true,
                                       qchat_refused,  request_qwen4,    qwen4_render,
-                                      qwen_parse,     qwen_drops,       QCHAT_THINK_END,
-                                      NULL,           NULL,             qwen_loose,
+                                      qwen4_parse,    qwen_drops,       QCHAT_THINK_END,
+                                      NULL,           NULL,             qwen4_loose,
                                       q4chat_message_order, true,       true,
                                       false,          QCHAT_IMAGE_PAD,  "off",
                                       NULL};

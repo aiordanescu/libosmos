@@ -31,6 +31,7 @@ typedef struct Answer
   const struct Http *http; /* connection (fd + allowed origin CORS headers) */
   uint32_t keepalive_ms;   /* SSE keep-alive comment interval when no bytes have been emitted */
   bool stream;
+  bool include_usage; /* stream_options.include_usage: null on content/finish chunks, final choices:[] usage chunk */
   const char *model;
   const Dialect *d; /* markers where streaming switches phase or stops */
   char id[48];
@@ -51,6 +52,7 @@ typedef struct Answer
   Phase cut;       /* phase DONE was reached in (a flush sends held bytes in this field) */
   bool begun;      /* phase has streamed text (until then a trimming dialect skips leading whitespace) */
   bool boundary;   /* block-shaped dialect: next bytes are a block header */
+  bool opened;     /* HTTP 200 SSE response headers have been written to fd */
   bool wrote_any;  /* set whenever bytes are written to fd (used by reply_more for keep-alive timer) */
   bool gone;       /* client closed connection or local OOM aborted the stream */
   bool oom;        /* local OOM caused gone (fail closed) */
@@ -70,6 +72,7 @@ static inline const char *answer_shape_ptr(const Answer *s)
 bool answer_take(Answer *s, const Tokenizer *t, int32_t id);
 bool answer_open_stream(Answer *s, const char *head);
 bool answer_chunk(Answer *s, const char *delta_json, const char *finish, const char *extra);
+bool answer_usage_chunk(Answer *s, const char *extra);
 void answer_advance(Answer *s);
 void answer_flush(Answer *s);
 void answer_free(Answer *s);

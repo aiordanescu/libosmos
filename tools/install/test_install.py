@@ -172,12 +172,16 @@ class Manifest(unittest.TestCase):
         # each Qwen4 pack's (laid out with --vision)
         f = m["files"]["qwen4-35b-mmproj-bf16"]
         self.assertEqual((f["repo"], f["path"], f["bytes"]), ("unsloth/Qwen4-35B-A3B-GGUF", "mmproj-BF16.gguf", 902822144))
-        self.assertEqual({pid: p["mmproj"] for pid, p in m["packs"].items() if p.get("mmproj")},
-                         {"qwen4-35b-a3b-q4": "qwen4-35b-mmproj-bf16", "qwen4-35b-a3b-fp8": "qwen4-35b-mmproj-bf16",
-                          "qwen4-35b-a3b-gsq-iq3xxs": "qwen4-35b-mmproj-bf16", "osmos35b": "qwen4-35b-mmproj-bf16",
-                          "nemochonk-nano": "m5-nano-mmproj-bf16", "nemochonk-nano-liberated": "m5-nano-lib-mmproj-bf16",
-                          "nemochonk-nano-liberated-q1": "m5-nano-lib-mmproj-bf16", "nemochonk-flash": "m5-flash-mmproj-bf16",
-                          "muse-glimmer-1.5": "muse-glimmer-1.5-mmproj"})
+        self.assertEqual({pid: (p["mmproj"], p.get("vision_tokens")) for pid, p in m["packs"].items() if p.get("mmproj")},
+                         {"qwen4-35b-a3b-q4": ("qwen4-35b-mmproj-bf16", 4096),
+                          "qwen4-35b-a3b-fp8": ("qwen4-35b-mmproj-bf16", 4096),
+                          "qwen4-35b-a3b-gsq-iq3xxs": ("qwen4-35b-mmproj-bf16", 4096),
+                          "osmos35b": ("qwen4-35b-mmproj-bf16", 4096),
+                          "nemochonk-nano": ("m5-nano-mmproj-bf16", 3025),
+                          "nemochonk-nano-liberated": ("m5-nano-lib-mmproj-bf16", 3025),
+                          "nemochonk-nano-liberated-q1": ("m5-nano-lib-mmproj-bf16", 3025),
+                          "nemochonk-flash": ("m5-flash-mmproj-bf16", 3025),
+                          "muse-glimmer-1.5": ("muse-glimmer-1.5-mmproj", 4096)})
         gsq = m["packs"]["qwen4-35b-a3b-gsq-iq3xxs"]  # ISTA-DASLab's GSQ-RCO IQ3_XXS: IQ1_M .. IQ3_S experts, the same Engram
         self.assertEqual((gsq["shards"], gsq["gpu_gib"], gsq["engram"], gsq["table"], gsq["drafter"], gsq["drafter_kind"], gsq["overlay"]),
                          (["qwen4-35b-gsq-iq3xxs-1"], 22, "qwen4-35b-engram-bf16", None, [], "inline", None))

@@ -68,6 +68,112 @@ void vision_image_destroy(VisionImage *im)
   free(im);
 }
 
+static uint16_t rd16(const uint8_t *p, bool le)
+{
+  return le ? (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)) : (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t rd32(const uint8_t *p, bool le)
+{
+  return le ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24))
+            : (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3]);
+}
+
+/* Parse JPEG APP1 Exif IFD0 Orientation tag (0x0112); returns 1 (identity) when absent or malformed. */
+static uint8_t jpeg_exif_orientation(const uint8_t *b, size_t len)
+{
+  if (!b || len < 4 || b[0] != 0xff || b[1] != 0xd8)
+    return 1;
+  size_t pos = 2;
+  while (pos + 2 <= len)
+  {
+    while (pos < len && b[pos] != 0xff) /* padding between segments: skipped, as Pillow and stb_image do */
+      pos++;
+    while (pos < len && b[pos] == 0xff)
+      pos++;
+    if (pos >= len)
+      break;
+    const uint8_t marker = b[pos++];
+    if (marker == 0xda || marker == 0xd9) /* SOS / EOI */
+      break;
+    if (marker == 0x00 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8))
+      continue;
+    if (pos + 2 > len)
+      break;
+    const uint16_t seglen = rd16(b + pos, false);
+    if (seglen < 2 || seglen > len - pos)
+      break;
+    const uint8_t *seg = b + pos + 2;
+    const size_t slen = (size_t)seglen - 2;
+    if (marker == 0xe1 && slen >= 14 && memcmp(seg, "Exif\0\0", 6) == 0)
+    {
+      const uint8_t *t = seg + 6;
+      const size_t tlen = slen - 6;
+      const bool le = t[0] == 'I' && t[1] == 'I';
+      const bool be = t[0] == 'M' && t[1] == 'M';
+      if ((le || be) && rd16(t + 2, le) == 42u)
+      {
+        const uint32_t ifd = rd32(t + 4, le);
+        if (ifd <= tlen && tlen - ifd >= 2)
+        {
+          uint16_t n = rd16(t + ifd, le);
+          if (n > 256u)
+            n = 256u;
+          for (uint16_t i = 0; i < n; i++)
+          {
+            const size_t eoff = (size_t)ifd + 2 + (size_t)i * 12;
+            if (eoff + 12 > tlen)
+              break;
+            if (rd16(t + eoff, le) == 0x0112u && rd16(t + eoff + 2, le) == 3u && rd32(t + eoff + 4, le) == 1u)
+            {
+              const uint16_t v = rd16(t + eoff + 8, le);
+              return (v >= 1u && v <= 8u) ? (uint8_t)v : 1u;
+            }
+          }
+        }
+      }
+      return 1;
+    }
+    pos += seglen;
+  }
+  return 1;
+}
+
+static uint8_t *apply_exif_orientation(uint8_t *rgb, uint32_t *w_io, uint32_t *h_io, uint8_t orient)
+{
+  if (orient <= 1 || orient > 8)
+    return rgb;
+  const uint32_t w = *w_io, h = *h_io;
+  const uint32_t dw = orient >= 5 ? h : w, dh = orient >= 5 ? w : h;
+  uint8_t *dst = malloc((size_t)dw * dh * 3);
+  if (!dst)
+    return NULL;
+  for (uint32_t y = 0; y < h; y++)
+  {
+    for (uint32_t x = 0; x < w; x++)
+    {
+      uint32_t dx = x, dy = y;
+      switch (orient)
+      {
+      case 2: dx = w - 1u - x, dy = y; break;
+      case 3: dx = w - 1u - x, dy = h - 1u - y; break;
+      case 4: dx = x, dy = h - 1u - y; break;
+      case 5: dx = y, dy = x; break;
+      case 6: dx = h - 1u - y, dy = x; break;
+      case 7: dx = h - 1u - y, dy = w - 1u - x; break;
+      case 8: dx = y, dy = w - 1u - x; break;
+      default: break;
+      }
+      const uint8_t *s = rgb + ((size_t)y * w + x) * 3;
+      uint8_t *d = dst + ((size_t)dy * dw + dx) * 3;
+      d[0] = s[0], d[1] = s[1], d[2] = s[2];
+    }
+  }
+  free(rgb);
+  *w_io = dw, *h_io = dh;
+  return dst;
+}
+
 VisionImage *vision_image_decode(const uint8_t *bytes, size_t len, uint64_t max_pixels, char err[OSMOS_ERR])
 {
   const char *fmt = vision_image_format(bytes, len);
@@ -104,6 +210,21 @@ VisionImage *vision_image_decode(const uint8_t *bytes, size_t len, uint64_t max_
   {
     osmos_fail(err, "image (%s): %s", fmt, why);
     return NULL;
+  }
+  if (strcmp(fmt, "jpeg") == 0)
+  {
+    const uint8_t orient = jpeg_exif_orientation(bytes, len);
+    if (orient > 1)
+    {
+      uint8_t *rot = apply_exif_orientation(rgb, &w, &h, orient);
+      if (!rot)
+      {
+        free(rgb);
+        osmos_fail(err, "image %ux%u: out of memory", w, h);
+        return NULL;
+      }
+      rgb = rot;
+    }
   }
   VisionImage *im = malloc(sizeof *im);
   if (!im)

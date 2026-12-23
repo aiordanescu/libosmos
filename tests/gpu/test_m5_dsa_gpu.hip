@@ -861,6 +861,34 @@ static void test_dsa_nan_and_guards() {
   CHECK(!m5_dsa_attn(&b, dQ + 1, nullptr, nullptr, HQ, HD, 16, M5_KV_FP8, true, dout, nullptr, datt_scr, nullptr));
   CHECK(!m5_dsa_ix_q_prep(diq, diw, 65536u, IX_H, IX_D, diq_deq, diw_sc, nullptr));
 
+  // 0.36.2: WMMA prefill K/V F16 overflow sets b.overflow across FP8, BF16, and Q4_0 KV formats
+  {
+    int32_t* dovf = d_up(std::vector<int32_t>{0});
+    std::vector<float> hq_ok(HQ * HD, 0.25f), hk_ok(HD, 0.5f), hv_ok(HD, 0.5f);
+    std::vector<float> hk_big(HD, 0.5f), hv_big(HD, 0.5f);
+    hk_big[7] = 1e5f;
+    hv_big[19] = 1e5f;
+    HIP_CHECK(hipMemcpy(dQ, hq_ok.data(), hq_ok.size() * 4, hipMemcpyHostToDevice));
+    for (M5KvFmt fmt : {M5_KV_FP8, M5_KV_BF16, M5_KV_Q4_0}) {
+      const uint32_t rb = m5_kv_row_bytes(fmt, HD);
+      M5DsaBatch b_kv = {1, 1, PAGE_SHIFT, (uint64_t) PAGE_TOKS * rb, IX_STRIDE, dkv, dix, dseq, dpos, dptrs, 0, 0,
+                         nullptr, nullptr, 0, dovf};
+      for (int big_v = 0; big_v < 2; big_v++) {
+        const auto& hk = big_v ? hk_ok : hk_big;
+        const auto& hv = big_v ? hv_big : hv_ok;
+        HIP_CHECK(hipMemcpy(dK, hk.data(), HD * 4, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(dV, hv.data(), HD * 4, hipMemcpyHostToDevice));
+        CHECK(m5_dsa_kv_store(&b_kv, dK, dV, HD, fmt, nullptr));
+        const int32_t z = 0;
+        HIP_CHECK(hipMemcpy(dovf, &z, 4, hipMemcpyHostToDevice));
+        CHECK(m5_dsa_attn(&b_kv, dQ, nullptr, nullptr, HQ, HD, 16, fmt, true, dout, nullptr, nullptr, nullptr));
+        HIP_CHECK(hipDeviceSynchronize());
+        CHECK(d_dn(dovf, 1)[0] != 0);
+      }
+    }
+    d_free(dovf);
+  }
+
   d_free(dkv); d_free(dix); d_free(dpg); d_free(dptrs); d_free(dseq); d_free(dpos);
   d_free(dK); d_free(dV); d_free(dik); d_free(dkw); d_free(dkb);
   d_free(diq); d_free(diw); d_free(diq_deq); d_free(diw_sc); d_free(dQ); d_free(dout);

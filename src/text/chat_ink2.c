@@ -5,6 +5,7 @@
 #include "chat_common.h"
 #include "osmos/err.h"
 #include "osmos/text/chat_ink2.h"
+#include "osmos/text/chat_part.h"
 #include "osmos/text/chat_qwen.h"
 
 /* Inkling-2's template render (osmos/text/chat_ink2.h): direct-dumped tools block, indexed call-id lookup,
@@ -229,7 +230,11 @@ static bool parts(const Json *content, const char *role, const JsonBuf *head, Js
     if (!is_obj(part))
       return osmos_fail(err, "a content part: a string or an object");
     const Json *type = json_get(part, "type");
-    if (!type || is_jstr(type, "text") || is_jstr(type, "input_text"))
+    if (chat_part_is_image(part))
+      return osmos_fail(err, "%s", strcmp(role, "user") && strcmp(role, "tool")
+                                       ? "Image content is only supported for user and tool messages"
+                                       : "an image part: this build reads text alone");
+    else if (!type || type->type == JSON_NULL || chat_part_is_text(part))
     {
       const Json *text = json_get(part, "text");
       if (is_str(text))
@@ -237,10 +242,6 @@ static bool parts(const Json *content, const char *role, const JsonBuf *head, Js
       else
         block(out, head, ICHAT_TEXT, "", 0);
     }
-    else if (is_jstr(type, "image") || is_jstr(type, "input_image") || is_jstr(type, "image_url"))
-      return osmos_fail(err, "%s", strcmp(role, "user") && strcmp(role, "tool")
-                                       ? "Image content is only supported for user and tool messages"
-                                       : "an image part: this build reads text alone");
     else if (is_jstr(type, "audio") || is_jstr(type, "input_audio") || is_jstr(type, "audio_url"))
       return osmos_fail(err, "Inkling 2 does not accept audio input");
     else if (is_str(type))

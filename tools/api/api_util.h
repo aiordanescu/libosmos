@@ -11,7 +11,8 @@
 #include <sys/socket.h>
 #include <time.h>
 
-#define API_OOM_ERROR_BODY "{\"error\": {\"message\": \"out of memory\", \"type\": \"server_error\"}}"
+#define API_OOM_ERROR_BODY \
+  "{\"error\": {\"message\": \"out of memory\", \"type\": \"server_error\", \"param\": null, \"code\": null}}"
 
 /* scrub sensitive memory in a way the compiler cannot dead-store-eliminate */
 static inline void api_scrub(void *p, size_t n)

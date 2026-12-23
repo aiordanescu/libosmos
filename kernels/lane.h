@@ -59,7 +59,10 @@ LANE_FN float lane_q8_inv(float amax)
   return isfinite(inv) ? inv : 0.0f;
 }
 LANE_FN float lane_q8_scale(float amax) { return amax / LANE_Q8_MAX; }
-LANE_FN int lane_q8_round(float x, float inv) { return (int)rintf(x * inv); }
+LANE_FN int lane_q8_round(float x, float inv)
+{
+  return isfinite(x) ? (int)rintf(x * inv) : isnan(x) ? 0 : (x > 0.0f ? 127 : -127);
+}
 /* whether an expert's three matrices all have the contract's decode on both sides - the CPU lane's too: the table's
    rows naming QTYPE_CPU_Q8 (qtype.h; the GPU's alone: QTYPE_Q8, q8_takes) */
 #define LANE_Q8_ROW(name, id, values, bytes, paths) || (t == (id) && ((paths) & QTYPE_CPU_Q8))
