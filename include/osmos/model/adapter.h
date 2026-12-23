@@ -73,6 +73,9 @@ typedef struct OsmosAdapter
 /* Parse half-open layer range "lo:hi" (0 <= lo < hi <= n_layers). */
 bool osmos_adapter_parse_layers(const char *spec, int n_layers, int *lo, int *hi, char err[OSMOS_ERR]);
 
+/* A site the family does not have (ffn_shexp without a shared expert, engram without an Engram) is refused by every
+   check below, not run as nothing. */
+
 /* Header-only validation (for osmos-api --check): verifies arch, adapter.type, strength, sites, tensor shapes, and
    optional model geometry / runtime overrides (n_embd/n_layers <= 0 or ov == NULL skip the corresponding check). */
 bool osmos_adapter_check_file_with(const char *path, const char *arch, int n_embd, int n_layers,

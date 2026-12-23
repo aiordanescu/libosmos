@@ -1759,6 +1759,26 @@ class AdapterLora(unittest.TestCase):
             with self.assertRaisesRegex(adapter_lora.AdapterError, "non-zero key slices"):
                 adapter_lora.convert(bad2, out, strength=1.0)
 
+    def test_each_familys_residual_writers_are_taken(self):
+        """the tensors a family's residual is written by, under the names its GGUF gives them: Mistral 5's routed
+        experts leave their latent by ffn_lat_up, the Engram's value is Qwen4's ple_value and DeepSeek's engram_wkv"""
+        rnd = random.Random(29)
+        u = self._unit([rnd.gauss(0, 1) for _ in range(self.WIDTH)])
+        for arch, bases, sites in (
+                ("mistral5", ["gdp_out", "ffn_lat_up", "ffn_down_shexp"], ("attn", "ffn")),
+                ("qwen4exp", ["ssm_out", "ffn_down_exps", "ple_value"], ("attn", "ffn", "engram")),
+                ("deepseek41", ["attn_output_b", "ffn_down_exps", "engram_wkv"], ("attn", "ffn", "engram"))):
+            with self.subTest(arch), tempfile.TemporaryDirectory() as d:
+                tensors = []
+                for b in bases:
+                    v = [0.0] * (4 * self.WIDTH) + u if b == "engram_wkv" else u
+                    tensors += [(f"blk.0.{b}.weight.lora_a", [16, 1], 0, self._f32([0.1] * 16)),
+                                (f"blk.0.{b}.weight.lora_b", [1, len(v)], 0, self._f32(v))]
+                lora = os.path.join(d, "lora.gguf")
+                gguf_tensors(lora, {"general.architecture": arch, "general.type": "adapter", "adapter.type": "lora"},
+                             tensors)
+                self.assertEqual(adapter_lora.convert(lora, os.path.join(d, "ad.gguf"))["sites"], sites)
+
     def test_multirank_per_layer_and_postnorm(self):
         with tempfile.TemporaryDirectory() as d:
             rnd = random.Random(23)

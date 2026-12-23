@@ -3,7 +3,7 @@ residual-direction adapter GGUF loaded by libosmos (--adapter: include/osmos/mod
 
 Supports all 8 Osmos families (muse-glimmer, deepseek41, mistral5, qwen4exp, minicpm5_moe, lfm3,
 hy_v4_flash, inkling2 / inkling2_loop), ranks 1..8, shared or per-layer directions, 3D routed-expert
-stacks (ffn_down_exps), Engram value-slice projections (engram_kv / ple_proj), and post-norm folding
+stacks (ffn_down_exps), Engram value-slice projections (engram_kv / engram_wkv / ple_value), and post-norm folding
 verification when a base model GGUF is supplied.
 
 Pure Python standard library with deterministic byte-for-byte output so generated adapters can be
@@ -49,11 +49,10 @@ _ATTN_BASES = {
     "ssm_out.weight",
     "shortconv.out_proj.weight",
     "gdp_out.weight",
-    "dsa_out.weight",
 }
-_FFN_BASES = {"ffn_down.weight", "ffn_down_exps.weight", "ffn_routed_up.weight"}
+_FFN_BASES = {"ffn_down.weight", "ffn_down_exps.weight", "ffn_routed_up.weight", "ffn_lat_up.weight"}
 _SHEXP_BASES = {"ffn_down_shexp.weight"}
-_ENGRAM_BASES = {"engram_kv.weight", "ple_proj.weight"}
+_ENGRAM_BASES = {"engram_kv.weight", "engram_wkv.weight", "ple_value.weight"}
 _BLK_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
 _CANON_SITES = ("embed", "attn", "ffn", "ffn_shexp", "engram")
 _DEFAULT_SITES = ("embed", "attn", "ffn")

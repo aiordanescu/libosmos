@@ -246,6 +246,37 @@ static bool inspect_tensors(const Gguf *g, int n_embd, int n_layers, uint32_t si
   return true;
 }
 
+/* the sites a family writes its residual at: any other named in a file is refused, never run as nothing */
+static uint32_t family_sites(const char *arch)
+{
+  static const struct
+  {
+    const char *arch;
+    uint32_t more; /* past embed, attn and ffn, every family's */
+  } tab[] = {
+      {"muse-glimmer", 0u},
+      {"lfm3", 0u},
+      {"inkling2", 0u},
+      {"inkling2_loop", 0u},
+      {"mistral5", OSMOS_ADAPTER_FFN_SHEXP},
+      {"minicpm5_moe", OSMOS_ADAPTER_FFN_SHEXP},
+      {"deepseek41", OSMOS_ADAPTER_FFN_SHEXP | OSMOS_ADAPTER_ENGRAM},
+      {"qwen4exp", OSMOS_ADAPTER_FFN_SHEXP | OSMOS_ADAPTER_ENGRAM},
+      {"hy_v4_flash", OSMOS_ADAPTER_FFN_SHEXP | OSMOS_ADAPTER_ENGRAM},
+  };
+  for (size_t i = 0; arch && i < sizeof tab / sizeof *tab; i++)
+    if (!strcmp(arch, tab[i].arch))
+      return OSMOS_ADAPTER_SITES_DEFAULT | tab[i].more;
+  return OSMOS_ADAPTER_SITES_DEFAULT;
+}
+
+static bool check_sites(const char *arch, uint32_t sites, char *err)
+{
+  const uint32_t none = sites & ~family_sites(arch);
+  return !none || osmos_fail(err, "adapter.sites: %s has no %s to project", arch ? arch : "(none)",
+                             none & OSMOS_ADAPTER_FFN_SHEXP ? "shared expert (ffn_shexp)" : "Engram (engram)");
+}
+
 static bool check_header_common(const Gguf *g, const char *arch, int n_embd, int n_layers, float *strength,
                                 uint32_t *sites, int *lo, int *hi, bool *per_layer, uint32_t *rank,
                                 const GgufTensor **t_main, const GgufTensor **t_emb, char *err)
@@ -259,6 +290,8 @@ static bool check_header_common(const Gguf *g, const char *arch, int n_embd, int
   if (!text_is(g, "adapter.type", KIND))
     return osmos_fail(err, "adapter.type: not \"" KIND "\"");
   if (!read_strength(g, strength, err) || !parse_sites(g, sites, err) || !read_layer_range(g, n_layers, *sites, lo, hi, err))
+    return false;
+  if (!check_sites(gguf_arch(g), *sites, err))
     return false;
   return inspect_tensors(g, n_embd, n_layers, *sites, per_layer, rank, t_main, t_emb, err);
 }

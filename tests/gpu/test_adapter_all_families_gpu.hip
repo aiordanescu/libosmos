@@ -50,7 +50,7 @@ static const FamilyCase kCases[] = {
      true},
     {"mc5", "/Models/osmos/minicpm5/MiniCPM5-15B-A2.5B-Q8_0.gguf", nullptr, OSMOS_ADAPTER_SITES_DEFAULT, false, true},
     {"ink2", "/Models/osmos/inkling-2-mini/Inkling-2-Mini-00001-of-00002.gguf", nullptr, OSMOS_ADAPTER_SITES_DEFAULT,
-     false, false},
+     false, true},
     {"q4x", "/Models/qwen4-35b-a3b-fp8/Qwen4-35B-A3B-FP8.gguf",
      "/Models/osmos/qwen4-35b-a3b/Qwen4-35B-A3B-engram-BF16.gguf_file",
      OSMOS_ADAPTER_SITES_DEFAULT | OSMOS_ADAPTER_ENGRAM, true, true},

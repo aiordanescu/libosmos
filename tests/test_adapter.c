@@ -368,9 +368,10 @@ static void test_extract_and_write_roundtrip(void)
   assert(stats[3].sv[1] > stats[3].sv[2] && stats[3].sv[2] > stats[3].sv[3]);
 
   /* Write shared rank-4 adapter and round-trip through osmos_adapter_check_file + osmos_adapter_open */
-  char p_shared[256], p_per[256];
+  char p_shared[256], p_per[256], p_site[256];
   snprintf(p_shared, sizeof p_shared, "%s/ext_shared.gguf", dir);
   snprintf(p_per, sizeof p_per, "%s/ext_perlayer.gguf", dir);
+  snprintf(p_site, sizeof p_site, "%s/ext_site.gguf", dir);
   const OsmosAdapterWriteSpec ws = {.arch = "deepseek41",
                                     .name = "extracted-test",
                                     .strength = 1.0f,
@@ -412,6 +413,30 @@ static void test_extract_and_write_roundtrip(void)
   assert(ap && ap->rank == R && ap->embed_block == 0 && ap->attn_block[2] != ap->attn_block[3]);
   osmos_adapter_destroy(ap);
 
+  /* A site the family has not: refused by --check and by the load alike, by name; one it has taken */
+  static const struct
+  {
+    const char *arch;
+    uint32_t site;
+    const char *why; /* NULL: taken */
+  } st[] = {{"lfm3", OSMOS_ADAPTER_FFN_SHEXP, "ffn_shexp"},         {"muse-glimmer", OSMOS_ADAPTER_FFN_SHEXP, "ffn_shexp"},
+            {"inkling2", OSMOS_ADAPTER_FFN_SHEXP, "ffn_shexp"},     {"inkling2_loop", OSMOS_ADAPTER_ENGRAM, "engram"},
+            {"mistral5", OSMOS_ADAPTER_ENGRAM, "engram"},           {"minicpm5_moe", OSMOS_ADAPTER_ENGRAM, "engram"},
+            {"mistral5", OSMOS_ADAPTER_FFN_SHEXP, NULL},            {"minicpm5_moe", OSMOS_ADAPTER_FFN_SHEXP, NULL},
+            {"deepseek41", OSMOS_ADAPTER_ENGRAM, NULL},             {"qwen4exp", OSMOS_ADAPTER_ENGRAM, NULL},
+            {"hy_v4_flash", OSMOS_ADAPTER_FFN_SHEXP | OSMOS_ADAPTER_ENGRAM, NULL}};
+  for (size_t i = 0; i < sizeof st / sizeof *st; i++)
+  {
+    OsmosAdapterWriteSpec wx = wp;
+    wx.arch = st[i].arch, wx.sites = OSMOS_ADAPTER_ATTN | st[i].site, wx.per_layer = false, wx.direction = basis;
+    assert(osmos_adapter_write(p_site, &wx, err));
+    OsmosAdapter *ax = osmos_adapter_open(p_site, st[i].arch, DIM, NL, NULL, err);
+    assert(!ax == !!st[i].why && (ax || strstr(err, st[i].why)));
+    osmos_adapter_destroy(ax);
+    err[0] = 0;
+    assert(osmos_adapter_check_file(p_site, st[i].arch, err) == !st[i].why && (!st[i].why || strstr(err, st[i].why)));
+  }
+
   /* Header-only check with model geometry & runtime overrides (osmos-api --check) */
   const OsmosAdapterOverride ok_ov = {.strength = 1.5f, .rank = 2u, .layers = "1:4"};
   assert(osmos_adapter_check_file_with(p_per, "qwen4exp", DIM, NL, &ok_ov, err));
@@ -447,7 +472,8 @@ int main(void)
   test_per_layer_and_refusals();
   test_extract_and_write_roundtrip();
   const char *const files[] = {"ds4_r1.gguf", "mg_norms.gguf", "mg_r4.gguf", "m5_perlayer.gguf", "bad_ortho.gguf",
-                               "bad_sites.gguf", "ext_shared.gguf", "ext_perlayer.gguf"};
+                               "bad_sites.gguf", "ext_shared.gguf", "ext_perlayer.gguf",
+                               "ext_site.gguf"};
   char path[600];
   for (size_t i = 0; i < sizeof files / sizeof *files; i++)
     snprintf(path, sizeof path, "%s/%s", dir, files[i]), unlink(path);

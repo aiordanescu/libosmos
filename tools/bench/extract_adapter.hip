@@ -430,8 +430,14 @@ int main(int argc, char** argv) {
   std::printf("\nSelected %s layer=%d (fisher=%.3f, ||d||=%.4f)\n", per_layer ? "per-layer (embed from" : "shared",
               best_l, stats[best_l].fisher, stats[best_l].mean_norm);
 
+  // the file's own architecture, as the engine's load compares it: a family runs more than one (Inkling's inkling2 and
+  // inkling2_loop)
+  Gguf* arch_g = gguf_header(model_path, err);
+  if (!arch_g || !gguf_arch(arch_g)) die(err);
+  const std::string arch = gguf_arch(arch_g);
+  gguf_destroy(arch_g);
   OsmosAdapterWriteSpec ws{};
-  ws.arch = fx.family;
+  ws.arch = arch.c_str();
   ws.name = name_str;
   ws.strength = strength;
   ws.sites = sites;
@@ -445,7 +451,7 @@ int main(int argc, char** argv) {
   ws.directions = per_layer ? basis.data() : nullptr;
   ws.embed_dir = (per_layer && (sites & OSMOS_ADAPTER_EMBED)) ? (basis.data() + (size_t) best_l * rank * D) : nullptr;
   if (!osmos_adapter_write(out_path, &ws, err)) die(err);
-  std::printf("Wrote adapter: %s (arch=%s, %s, rank=%u, layers=%d:%d, strength=%g)\n", out_path, fx.family,
+  std::printf("Wrote adapter: %s (arch=%s, %s, rank=%u, layers=%d:%d, strength=%g)\n", out_path, ws.arch,
               per_layer ? "per-layer" : "shared", rank, lo, hi, strength);
 
   if (verify && verify_n > 0) {
