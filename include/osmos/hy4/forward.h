@@ -12,6 +12,7 @@
 
 #include "osmos/hy4/weights.h"
 #include "osmos/gpu/kept.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/probe.h"
@@ -44,6 +45,8 @@ typedef struct Hy4Options
   bool int4_dense; /* with int4: the routed experts kept in source precision (--int4-dense); without it every one is
                      W4H32 or the build refused - the maths never depend on the budget */
   uint32_t kv_tokens; /* shared sparse-layer KV+groups pool capacity in tokens (0: max_ctx) */
+  OsmosDenseQuant dense_quant; /* opt-in dynamic GPU dense quantization (--q8-dense / --q5k-dense) */
+  const OsmosCalib *calib;     /* optional borrowed imatrix calibration weights for Q5_K */
 } Hy4Options;
 
 /* the weights to the GPU (every tensor but the Engram table, read from `fds`' files as the step needs its rows: the
@@ -61,6 +64,9 @@ uint32_t hy4_forward_kv_pages(const Hy4Forward *f);
 uint32_t hy4_forward_kv_used(const Hy4Forward *f);
 bool hy4_forward_kv_full(const Hy4Forward *f);
 void hy4_forward_kv_shuffle(Hy4Forward *f, uint64_t seed);
+struct OsmosCalibTap;
+void hy4_forward_dq_note(const Hy4Forward *f, char *out, size_t cap);
+bool hy4_calib_register(const Hy4Forward *f, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
 
 Hy4Seq *hy4_seq_create(Hy4Forward *f, char err[OSMOS_ERR]);
 void hy4_seq_destroy(Hy4Seq *s);

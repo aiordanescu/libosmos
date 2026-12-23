@@ -157,7 +157,30 @@ static bool repack_dense_w4a4(Ink2Forward *f, const bool *w4_want, char *err)
   return true;
 }
 
-/* Single-stage Q5_K -> Q5_KR repack over dense_dev (skips w->embed, W4H32 tensors, and non-16-row Q5_K tensors) */
+typedef struct Ink2DqCtx
+{
+  const Gguf *m;
+  const bool *dq_want;
+  const bool *w4_want;
+  bool int4;
+  OsmosDenseQuant mode;
+} Ink2DqCtx;
+
+static uint32_t ink2_dq_policy(const GgufTensor *t, void *arg)
+{
+  const Ink2DqCtx *c = arg;
+  if (!c || c->mode == OSMOS_DQ_NONE || !t || t->n_dims != 2)
+    return 0;
+  const size_t idx = (size_t)(t - c->m->tensors);
+  if (!c->dq_want[idx])
+    return 0;
+  if (c->int4 && c->w4_want[idx] && t->dims[0] <= UINT32_MAX && t->dims[1] <= UINT32_MAX &&
+      w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return 0;
+  return osmos_dq_target_type(c->mode, t->type, t->dims[1], t->dims[0]);
+}
+
+/* Single-stage Q5_K -> Q5_KR repack over dense_dev (skips w->embed, W4H32 tensors, DQ tensors, and non-16-row Q5_K tensors) */
 static bool repack_dense_q5k(Ink2Forward *f, const bool *want, char *err)
 {
   const Gguf *m = f->w->model;
@@ -165,7 +188,7 @@ static bool repack_dense_q5k(Ink2Forward *f, const bool *want, char *err)
   for (size_t i = 0; i < m->n_tensors; i++)
   {
     const GgufTensor *t = &m->tensors[i];
-    if (!want[i] || (f->w4_m && f->w4_m[i]) || t == f->w->embed || !ink2_repacks_q5k(t))
+    if (!want[i] || (f->w4_m && f->w4_m[i]) || (f->dq_m && f->dq_m[i]) || t == f->w->embed || !ink2_repacks_q5k(t))
       continue;
     if (!gpu_repack_q5k_one(f->ledger, m, f->dense_dev, t, &delta, f->st, err))
       return false;
@@ -230,10 +253,12 @@ bool ink2_upload(Ink2Forward *f, char *err)
   const uint32_t E = (uint32_t)g->n_experts;
   bool *want = calloc(m->n_tensors ? m->n_tensors : 1, sizeof *want);
   bool *w4_want = calloc(m->n_tensors ? m->n_tensors : 1, sizeof *w4_want);
-  if (!want || !w4_want)
-    return free(want), free(w4_want), osmos_fail(err, "out of memory");
+  bool *dq_want = calloc(m->n_tensors ? m->n_tensors : 1, sizeof *dq_want);
+  if (!want || !w4_want || !dq_want)
+    return free(want), free(w4_want), free(dq_want), osmos_fail(err, "out of memory");
   mark_raw(m, want, w->embed);
   mark_raw(m, want, w->output);
+  mark_raw(m, dq_want, w->output);
   for (int l = 0; l < g->n_layers; l++)
   {
     const Ink2Layer *L = &w->layer[l];
@@ -241,6 +266,9 @@ bool ink2_upload(Ink2Forward *f, char *err)
     mark_raw(m, want, L->rel), mark_raw(m, want, L->out), mark_raw(m, want, L->gate);
     mark_raw(m, want, L->sink), mark_raw(m, want, L->router);
     mark_raw(m, want, L->k_conv_proj), mark_raw(m, want, L->v_conv_proj);
+    /* Eligible for dynamic dense quant: q/k/v/out/gate + output (keep embed, router, rel, sink, conv_proj, ctrl_* in source precision) */
+    mark_raw(m, dq_want, L->q), mark_raw(m, dq_want, L->k), mark_raw(m, dq_want, L->v);
+    mark_raw(m, dq_want, L->out), mark_raw(m, dq_want, L->gate);
     /* Keep state-boundary projections (KV writers k/v, post-attention out, and loop ctrl_*) in source precision */
     mark_raw(m, w4_want, L->q), mark_raw(m, w4_want, L->rel), mark_raw(m, w4_want, L->gate);
     for (int c = 0; c < INK2_CTRLS; c++)
@@ -251,13 +279,20 @@ bool ink2_upload(Ink2Forward *f, char *err)
     }
   }
   RawMask rm = {m, want};
-  bool ok = gpu_upload_table(f->ledger, m, INK2_UPLOAD_PIECE, skip_non_raw, &rm, &f->dense_dev, err);
+  Ink2DqCtx dq_ctx = {m, dq_want, w4_want, f->int4, f->dq_mode};
+  const gpu_dq_policy pol = f->dq_mode != OSMOS_DQ_NONE ? ink2_dq_policy : NULL;
+  bool ok = gpu_upload_table_dq(f->ledger, m, INK2_UPLOAD_PIECE, skip_non_raw, &rm, pol, &dq_ctx, f->dq_calib, f->st,
+                                &f->dense_dev, &f->dq_m, &f->dq_stats, err);
   if (ok)
   {
-    f->dense_bytes = gpu_table_bytes(m, f->dense_dev, NULL);
+    f->dense_bytes = gpu_table_bytes_dq(m, f->dense_dev, NULL, f->dq_m);
+    if (f->dq_m)
+      for (size_t i = 0; i < m->n_tensors; i++)
+        if (f->dq_m[i])
+          w4_want[i] = false;
     ok = repack_dense_w4a4(f, w4_want, err) && repack_dense_q5k(f, want, err);
   }
-  free(want), free(w4_want);
+  free(want), free(w4_want), free(dq_want);
   if (!ok)
     return false;
 

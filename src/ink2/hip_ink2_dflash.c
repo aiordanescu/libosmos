@@ -25,7 +25,7 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
 {
   Ink2Forward *f = c;
   const GgufTensor *t = f->w->output;
-  const uint32_t type = ink2_type(t);
+  const uint32_t type = ink2_mat_type(f, t);
   const uint32_t C = (uint32_t)f->w->geo.n_embd, VR = (uint32_t)t->dims[1], V = f->vocab;
   const bool head_mm = ink2_mm_takes(f, type, VR, C);
   const bool need_slice = head_mm && (V % MM_TILE != 0);

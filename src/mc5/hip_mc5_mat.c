@@ -14,6 +14,8 @@ bool mc5_is_w4a4(const Mc5Forward *f, const GgufTensor *t)
 
 static bool repack_one_w4a4(Mc5Forward *f, const GgufTensor *t, char *err)
 {
+  if (!t || mc5_dq_type(f, t))
+    return true;
   return gpu_repack_w4a4_one(f->ledger, f->w->model, f->dev, f->w4_m, t, &f->w4_dense_delta, f->st, err);
 }
 
@@ -49,7 +51,8 @@ bool mc5_repack_w4a4(Mc5Forward *f, char *err)
 
 bool mc5_mm_takes(const Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols)
 {
-  return t && !mc5_is_w4a4(f, t) && mm_known(t->type) && mm_fits(t->type, rows, cols);
+  const uint32_t ty = t ? mc5_type(f, t) : 0u;
+  return t && !mc5_is_w4a4(f, t) && mm_known(ty) && mm_fits(ty, rows, cols);
 }
 
 bool mc5_attn_x16(const Mc5Forward *f, int l)
@@ -115,12 +118,13 @@ static bool mat_ready_on(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint
 {
   const GpuMatCtx c = mc5_mat_ctx(f, cols, n, st);
   const bool w4 = mc5_is_w4a4(f, t);
+  const uint32_t ty = w4 ? t->type : mc5_type(f, t);
   if (ready)
   {
     bool r = true;
-    return gpu_mat_on(&c, t->type, w4, mc5_dev(f, t), rows, cols, x, cols, n, y, rows, true, &r);
+    return gpu_mat_on(&c, ty, w4, mc5_dev(f, t), rows, cols, x, cols, n, y, rows, true, &r);
   }
-  return gpu_mat_one(&c, t->type, w4, mc5_dev(f, t), rows, cols, x, cols, n, y, rows, true);
+  return gpu_mat_one(&c, ty, w4, mc5_dev(f, t), rows, cols, x, cols, n, y, rows, true);
 }
 
 bool mc5_mat_ready_on(Mc5Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, const float *x, uint32_t n,
@@ -144,9 +148,10 @@ bool mc5_mat_pair_on(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float 
                      uint32_t rows1, float *y1, const float *x, uint32_t cols, uint32_t n, bool *ready, void *st)
 {
   const GpuMatCtx c = mc5_mat_ctx(f, cols, n, st);
-  return gpu_mat_pair(&c, t0->type, mc5_is_w4a4(f, t0), mc5_dev(f, t0), rows0, y0, rows0, t1 ? t1->type : 0u,
-                      t1 ? mc5_is_w4a4(f, t1) : false, t1 ? mc5_dev(f, t1) : NULL, rows1, y1, rows1, cols, x, cols, n,
-                      true, ready);
+  const bool w4_0 = mc5_is_w4a4(f, t0), w4_1 = t1 ? mc5_is_w4a4(f, t1) : false;
+  return gpu_mat_pair(&c, w4_0 ? t0->type : mc5_type(f, t0), w4_0, mc5_dev(f, t0), rows0, y0, rows0,
+                      t1 ? (w4_1 ? t1->type : mc5_type(f, t1)) : 0u, w4_1, t1 ? mc5_dev(f, t1) : NULL, rows1, y1,
+                      rows1, cols, x, cols, n, true, ready);
 }
 
 bool mc5_mat_pair(Mc5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
@@ -182,8 +187,8 @@ bool mc5_joints_make(Mc5Forward *f)
       continue; /* WMMA or W4A4 takes at least one; side path uses mc5_mat_pair_on / W4A4 matching !side */
     const GgufTensor *m[2] = {L->sh_gate, L->sh_up};
     const uint32_t mr[2] = {sh, sh};
-    if (!gpu_joint_build(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, NULL, m, mr, 2u, &f->j_ffn[l],
-                         f->joints, &f->n_joints))
+    if (!gpu_joint_build_dq(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, NULL, f->dq_m, m, mr, 2u,
+                            &f->j_ffn[l], f->joints, &f->n_joints))
       return false;
   }
   return true;

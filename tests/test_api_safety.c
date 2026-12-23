@@ -1802,6 +1802,55 @@ static void test_0355_m5_api_hardening(void)
   printf("  0.35.5 Mistral 5 loose call_* IDs, whitespace header parity & call_id loop matching ok\n");
 }
 
+static void test_0370_dense_quant_config(void)
+{
+  char dir[] = "/tmp/osmos-dq-api-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char cfgp[PATH_MAX], err[OSMOS_ERR] = "";
+  snprintf(cfgp, sizeof cfgp, "%s/osmos.json", dir);
+  const struct
+  {
+    const char *json;
+    bool ok;
+    OsmosDenseQuant want;
+    const char *want_flag;
+  } cases[] = {
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"dense_quant\":\"q8\"}", true, OSMOS_DQ_Q8,
+       "--q8-dense"},
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"dense_quant\":\"q5k\",\"calib\":\"im.gguf\"}", true,
+       OSMOS_DQ_Q5K, "--q5k-dense"},
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"dense_quant\":\"q4\"}", false, OSMOS_DQ_NONE, NULL},
+      {"{\"pack\":\"p\",\"model\":\"m.gguf\",\"max_context\":4096,\"calib\":\"im.gguf\"}", false, OSMOS_DQ_NONE, NULL},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; i++)
+  {
+    FILE *fp = fopen(cfgp, "wb");
+    CHECK(fp && fwrite(cases[i].json, 1, strlen(cases[i].json), fp) == strlen(cases[i].json) && fclose(fp) == 0);
+    Config c;
+    const bool r = config_read(cfgp, &c, err);
+    CHECK(r == cases[i].ok);
+    if (r)
+    {
+      CHECK(c.dense_quant == cases[i].want);
+      char *argv[CONFIG_ARGS_MAX];
+      CHECK(config_argv(&c, "/bin/true", 2, NULL, argv, err));
+      bool found_flag = false, found_calib = false;
+      for (int k = 0; argv[k]; k++)
+      {
+        if (!strcmp(argv[k], cases[i].want_flag))
+          found_flag = true;
+        if (!strcmp(argv[k], "--calib") && argv[k + 1] && strstr(argv[k + 1], "im.gguf"))
+          found_calib = true;
+      }
+      CHECK(found_flag);
+      CHECK(found_calib == (c.calib[0] != '\0'));
+    }
+  }
+  unlink(cfgp);
+  rmdir(dir);
+  printf("  0.37.0 dense_quant & calib config/argv validation ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -1820,6 +1869,7 @@ int main(void)
   test_0313_server_joinable_shutdown();
   test_0352_api_hardening();
   test_0355_m5_api_hardening();
+  test_0370_dense_quant_config();
   printf("[test_api_safety] ok\n");
   return 0;
 }

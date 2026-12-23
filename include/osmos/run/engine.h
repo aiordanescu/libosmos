@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "osmos/err.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
 
 #define OSMOS_MAX_BLOCK 16 /* a drafter's most drafts a round, any family's */
@@ -111,6 +112,8 @@ typedef struct OsmosOptions
   const char *devices;         /* multi-GPU device list ("auto" or "0,1,..."; NULL = single default GPU; Mistral 5's) */
   uint32_t lanes;              /* planned concurrent sequence lanes for VRAM reserve sizing (0: 1 lane) */
   int cpu_threads;             /* CPU offload worker threads for RAM-resident experts (0: off, GPU only) */
+  OsmosDenseQuant dense_quant; /* on-the-fly GPU dense quantization (--q8-dense / --q5k-dense, engine-wide) */
+  const char *calib;           /* optional GGUF imatrix path (--calib; requires dense_quant != OSMOS_DQ_NONE) */
 } OsmosOptions;
 
 /*
@@ -189,6 +192,7 @@ typedef struct OsmosStats
   float resident_frac;           /* expert cache pool room / live expert bytes (0..1; 1.0 when whole/non-streaming) */
   char recur[256];               /* the looped adapter as built (recur_line): "" without one, or at T = 1 */
   char devices_note[128];        /* multi-GPU stage layout summary ("" on single-GPU) */
+  char dense_quant[128];         /* dynamic dense quantization summary ("" when off) */
 } OsmosStats;
 
 OsmosModel *osmos_open(const OsmosFiles *files, char err[OSMOS_ERR]);
@@ -201,6 +205,12 @@ uint64_t osmos_identity(const Osmos *e);
 bool osmos_room(const Osmos *e, uint64_t *bytes);
 bool osmos_machine_room(uint64_t ram_kept, uint64_t *bytes);
 void osmos_stats(const Osmos *e, OsmosStats *s);
+
+/* On-device activation calibration: attach a zero-overhead observer to all resident 2-D linear weights, run
+   osmos_read() / osmos_batch() on calibration text, then save a llama.cpp-compatible GGUF v3 imatrix file. */
+bool osmos_calib_begin(Osmos *e, char err[OSMOS_ERR]);
+bool osmos_calib_save(Osmos *e, const char *path, uint32_t samples, size_t *n_written, char err[OSMOS_ERR]);
+void osmos_calib_end(Osmos *e);
 
 bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR]);
 bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, char err[OSMOS_ERR]);

@@ -197,8 +197,8 @@ static bool attention(Hy4Forward *f, const Hy4Run *run, uint32_t runs, uint32_t 
                    : hy4_mla_out(olat_buf, hy4_dev(f, L->v_b), gt, H, lat, vd, n, ao_buf, f->st));
   ok = ok && hy4_part_done(f, 13, &t);
   return ok && hy4_seen(f, "attn_out_x", l, ao_buf, (uint64_t)n * H * vd, false) &&
-         (out_mm ? mm_tokens_x16(L->out->type, hy4_dev(f, L->out), D, out_buf, D, NULL, 0, NULL, 0, H * vd, f->x16, n,
-                                 f->st)
+         (out_mm ? mm_tokens_x16(hy4_type(f, L->out), hy4_dev(f, L->out), D, out_buf, D, NULL, 0, NULL, 0, H * vd,
+                                 f->x16, n, f->st)
                  : hy4_mat(f, L->out, D, H * vd, ao_buf, n, out_buf, read)) &&
          hy4_rms_hc_post_dot(f->h, out_buf, NULL, hy4_fv(f, L->post_attn_norm), g->rms_eps, f->post, (uint32_t)g->hc, D,
                              n, f->fn_ffn[l], 2 * (uint32_t)g->hc, f->hcs, f->st) &&
@@ -237,8 +237,8 @@ static bool dense(Hy4Forward *f, uint32_t n, int l, bool read, bool on_xn, const
                                  f->st)
                 : ops_swiglu(ga, up, ff, INFINITY, NULL, n, f->dense_act, f->st)) &&
          hy4_seen(f, "ffn_down_x", l, f->dense_act, (uint64_t)n * ff, false) &&
-         (dn_mm ? mm_tokens_x16(L->ffn_down->type, hy4_dev(f, L->ffn_down), D, f->dense_out, D, NULL, 0, NULL, 0, ff,
-                                f->x16, n, f->st)
+         (dn_mm ? mm_tokens_x16(hy4_type(f, L->ffn_down), hy4_dev(f, L->ffn_down), D, f->dense_out, D, NULL, 0, NULL,
+                                0, ff, f->x16, n, f->st)
                 : hy4_mat(f, L->ffn_down, D, ff, f->dense_act, n, f->dense_out, read)) &&
          (next_fn ? hy4_rms_hc_post_dot(f->h, f->dense_out, NULL, hy4_fv(f, L->post_ffn_norm), g->rms_eps, f->post,
                                         (uint32_t)g->hc, D, n, next_fn, next_rows, f->hcs, f->st)

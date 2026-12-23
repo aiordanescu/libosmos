@@ -40,6 +40,11 @@ typedef struct GpuJoint
 bool gpu_joint_build(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev, bool *in_joint, const uint8_t *w4_mask,
                      const GgufTensor *const *ts, const uint32_t *rows, uint32_t k, GpuJoint *out, void **slot_arr,
                      uint32_t *n_slots);
+/* Like gpu_joint_build, honoring dynamic quantized effective types in optional `dq_type` (keeps QUANT_Q5_KR runs
+   unconcatenated as 1-member runs so tiled Q5_KR layouts remain intact). */
+bool gpu_joint_build_dq(GpuBufs *bufs, OsmosLedger *l, const Gguf *g, void **dev, bool *in_joint,
+                        const uint8_t *w4_mask, const uint32_t *dq_type, const GgufTensor *const *ts,
+                        const uint32_t *rows, uint32_t k, GpuJoint *out, void **slot_arr, uint32_t *n_slots);
 
 /* Run joint on 1 token into one contiguous flat output buffer `out` (member b lands at out + j->off[b]) */
 bool gpu_joint_flat(const GpuJoint *j, const W4a4Act *w4_act, uint32_t cols, const float *x, float *out, void *stream);

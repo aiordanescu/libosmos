@@ -179,6 +179,35 @@ bool fwd_vram_upload(void *dev, const void *host, uint64_t bytes, void *ctx)
   return !bytes || hipMemcpy(dev, host, bytes, hipMemcpyHostToDevice) == hipSuccess;
 }
 
+static bool dq_eligible(const Forward *f, const GgufTensor *t)
+{
+  const Weights *w = f->w;
+  if (!t || t->n_dims != 2 || t == w->embed)
+    return false;
+  if (f->is_primary && t == w->output)
+    return true;
+  /* Keep MLA KV writers (kv, comp_kv, comp_gate), sparse indexer (ix_k, ix_q_b, ix_proj), Engram, HC gates,
+     routers, 3-D grouped out_a, and early-layer shared experts (l < 2*n_layers/3, e.g. L0..26 on 40-layer DS4)
+     in source precision; quantize q_a, q_b, out_b, late-layer shared FFN (L27..39), and lm_head. */
+  const int sh_from = (w->geo.n_layers * 2) / 3;
+  for (int l = f->layer_lo; l < f->layer_hi; l++)
+  {
+    const LayerWeights *L = &w->layer[l];
+    if (t == L->q_a || t == L->q_b || t == L->out_b ||
+        (l >= sh_from && (t == L->sh_gate || t == L->sh_up || t == L->sh_down)))
+      return true;
+  }
+  return false;
+}
+
+static uint32_t dq_target_for(const Forward *f, const GgufTensor *t)
+{
+  uint32_t r, c;
+  if (f->dq_mode == OSMOS_DQ_NONE || !dq_eligible(f, t) || w4_repacks(f, t, &r, &c))
+    return 0u;
+  return osmos_dq_target_type(f->dq_mode, t->type, t->dims[1], t->dims[0]);
+}
+
 bool fwd_dense(Forward *f, char *err)
 {
   const Weights *w = f->w;
@@ -193,19 +222,29 @@ bool fwd_dense(Forward *f, char *err)
   PoolUnit *all = f->is_primary ? calloc((size_t)w->geo.n_layers * E, sizeof *all) : NULL;
   PoolUnit *res = calloc(n_res_max ? n_res_max : 1u, sizeof *res);
   const GgufTensor **t_res = calloc(n_res_max ? n_res_max : 1u, sizeof *t_res);
+  const GgufTensor **t_dq = calloc(n_res_max ? n_res_max : 1u, sizeof *t_dq);
+  uint32_t *t_dq_ty = calloc(n_res_max ? n_res_max : 1u, sizeof *t_dq_ty);
   f->tdev = calloc(weights_tensors(w), sizeof *f->tdev);
   f->ttype = calloc(weights_tensors(w), sizeof *f->ttype);
-  bool ok = (!f->is_primary || all) && res && t_res && f->tdev && f->ttype &&
+  bool ok = (!f->is_primary || all) && res && t_res && t_dq && t_dq_ty && f->tdev && f->ttype &&
             (!f->is_primary ||
              weights_experts(w, f->fds, all, (size_t)w->geo.n_layers * E) == (size_t)w->geo.n_layers * E);
   if (!ok)
   {
-    free(all), free(res), free(t_res);
+    free(all), free(res), free(t_res), free(t_dq), free(t_dq_ty);
     return osmos_fail(err, "out of memory, or the experts' units");
   }
-  size_t n_t = 0;
+  size_t n_t = 0, n_dq = 0;
   if (f->is_primary)
-    t_res[n_t++] = w->embed, t_res[n_t++] = w->output, t_res[n_t++] = w->output_norm;
+  {
+    t_res[n_t++] = w->embed;
+    const uint32_t oty = dq_target_for(f, w->output);
+    if (oty)
+      t_dq[n_dq] = w->output, t_dq_ty[n_dq++] = oty;
+    else
+      t_res[n_t++] = w->output;
+    t_res[n_t++] = w->output_norm;
+  }
   for (int l = f->layer_lo; l < f->layer_hi; l++)
   {
     const LayerWeights *L = &w->layer[l];
@@ -213,7 +252,13 @@ bool fwd_dense(Forward *f, char *err)
     for (size_t i = 0; i < TENSORS_A_LAYER; i++)
       if (t[i] && t[i] != L->eg_embd && t[i] != L->exp_gate && t[i] != L->exp_up && t[i] != L->exp_down &&
           t[i] != L->eg_q && t[i] != L->eg_k && t[i] != L->eg_gate)
-        t_res[n_t++] = t[i];
+      {
+        const uint32_t dqt = dq_target_for(f, t[i]);
+        if (dqt)
+          t_dq[n_dq] = t[i], t_dq_ty[n_dq++] = dqt;
+        else
+          t_res[n_t++] = t[i];
+      }
   }
   if (xstage_guess)
   {
@@ -254,7 +299,59 @@ bool fwd_dense(Forward *f, char *err)
     f->tdev[weights_tensor_index(w, t_res[i])] = dev[0];
   }
   ok = ok && (repack_all(f, t_res, n_t) || osmos_fail(err, "the Q5_K matrices' repack failed"));
-  free(res), free(t_res);
+  if (ok && n_dq > 0)
+  {
+    void *pin = NULL, *stage = NULL;
+    float *d_im = NULL;
+    uint32_t d_im_cap = 0;
+    if (ledger_host_malloc(f->ledger, &pin, GPU_READ_PIECE, 0) != hipSuccess ||
+        ledger_malloc(f->ledger, &stage, GPU_READ_PIECE) != hipSuccess)
+      ok = gpu_fail_alloc(f->ledger, err, "ds4: GPU memory refused (dynamic quant staging)");
+    for (size_t i = 0; ok && i < n_dq; i++)
+    {
+      const GgufTensor *t = t_dq[i];
+      const uint32_t target = t_dq_ty[i];
+      const float *im = (f->dq_calib && t->dims[0] <= UINT32_MAX)
+                            ? osmos_calib_lookup(f->dq_calib, t->name, (uint32_t)t->dims[0])
+                            : NULL;
+      void *dev = NULL;
+      const char *why = gpu_read_tensor_dq_fd(f->ledger, f->fds[t->file], t, target, im, &d_im, &d_im_cap, pin, stage,
+                                              GPU_READ_PIECE, NULL, &dev);
+      if (why)
+      {
+        if (dev)
+          (void)ledger_free(f->ledger, dev);
+        ok = osmos_fail(err, "%s: dynamic quantization failed (%s)", t->name, why);
+        break;
+      }
+      const uint64_t dst_b = osmos_dq_bytes(target, t->dims[1], t->dims[0]);
+      const size_t tidx = weights_tensor_index(w, t);
+      f->tdev[tidx] = (const uint8_t *)dev;
+      if (!gpu_bufs_adopt(&f->bufs, f->ledger, (void *)&f->tdev[tidx], dst_b))
+      {
+        f->tdev[tidx] = NULL;
+        (void)ledger_free(f->ledger, dev);
+        ok = osmos_fail(err, "out of memory (dynamic quant buffer table)");
+        break;
+      }
+      f->ttype[tidx] = target;
+      if (target == OSMOS_DQ_TYPE_Q5_KR || target == QTYPE_Q5_K)
+        f->dq_stats.n_q5k++;
+      else if (target == QTYPE_Q8_0)
+        f->dq_stats.n_q8++;
+      if (im)
+        f->dq_stats.calib_hits++;
+      f->dq_stats.delta_bytes += (int64_t)dst_b - (int64_t)t->bytes;
+    }
+    if (d_im)
+      (void)ledger_free(f->ledger, d_im);
+    if (stage)
+      (void)ledger_free(f->ledger, stage);
+    if (pin)
+      ledger_host_free(f->ledger, pin);
+  }
+  f->dq_calib = NULL;
+  free(res), free(t_res), free(t_dq), free(t_dq_ty);
   if (f->is_primary)
     f->units = all;
   return ok;

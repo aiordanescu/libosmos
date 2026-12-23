@@ -159,6 +159,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   /* the experts sized to the budget (budget auto's builds: 0 the first, the smallest - a byte, not Q4xOptions' 0, every
      expert resident) */
   /* (kv_bytes: the forward's to turn into tokens - a looped adapter's extra attention slots are a page's too) */
+  OsmosCalib *calib = NULL;
+  if (o->calib && !(calib = osmos_calib_open(o->calib, "qwen4exp", err)))
+    return e_destroy(e), NULL;
   const uint32_t step = osmos_step_tokens(o, Q4X_STEP_TOKENS);
   Q4xOptions qo = {.max_ctx = o->max_ctx,
                    .max_tokens = step,
@@ -178,11 +181,15 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                    .logit_rows = OSMOS_LOGIT_ROWS,
                    .int4 = o->int4,
                    .int4_dense = o->int4_dense,
-                   .lanes = o->lanes};
+                   .lanes = o->lanes,
+                   .dense_quant = o->dense_quant,
+                   .calib = calib};
   if (!osmos_resolve_devices(o->devices, q4x_total_need_est(m, o, e->mtp != NULL, inline_mtp), qo.devices,
                              &qo.n_devices, err))
-    return e_destroy(e), NULL;
-  if (!(e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err)))
+    return osmos_calib_destroy(calib), e_destroy(e), NULL;
+  e->f = q4x_forward_create_with(m->w, e->mtp, &qo, err);
+  osmos_calib_destroy(calib);
+  if (!e->f)
     return e_destroy(e), NULL;
   e->round_tokens =
       osmos_round_tokens_for(q4x_forward_whole(e->f), m->w->geo.n_experts, m->w->geo.n_used, OSMOS_LOGIT_ROWS, step);
@@ -201,6 +208,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->resident_frac = q4x_forward_resident_frac(f);
   snprintf(s->recur, sizeof s->recur, "%s", q4x_forward_recur_line(f));
   q4x_forward_extra_mem(f, &s->vram_held, &s->ram_held, &s->held, s->devices_note, sizeof s->devices_note);
+  q4x_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run, at their rows), Q4X_MAX_RUNS at a time; a
@@ -297,6 +305,11 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   return true;
 }
 
+static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  return q4x_calib_register(((const Eng *)p)->f, tap, err);
+}
+
 const OsmosFamily osmos_q4x = {
     "qwen4exp",
     /* its options (engine_impl.h) */
@@ -318,4 +331,5 @@ const OsmosFamily osmos_q4x = {
     s_draft_ready,
     e_step_spans, /* image rows (q4x_step_spans: interleaved M-RoPE on the attention and the QSA indexer) */
     e_seed_window, /* built drafter's window: DFlash2's sliding window (2048), or MTP's native_ctx */
+    e_calib_register,
 };

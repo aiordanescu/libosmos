@@ -208,6 +208,7 @@ bool ds4_mgpu_create_stages(Forward *f, const ForwardOptions *o, uint32_t kv_tok
     s->no_guess = f->no_guess, s->ahead_limit = f->ahead_limit, s->logit_rows = 0u;
     s->ram_kept = f->ram_kept;
     s->no_int8 = f->no_int8, s->int4 = f->int4, s->int4_dense = f->int4_dense;
+    s->dq_mode = f->dq_mode, s->dq_calib = o->calib, s->has_calib = f->has_calib, s->calib_id = f->calib_id;
     s->draft_depth = f->draft_depth;
     s->lane = f->lane, s->lane_threads = f->lane_threads, s->use_q8 = f->use_q8;
     s->pf.on = f->pf.on;

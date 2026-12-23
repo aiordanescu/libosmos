@@ -9,6 +9,7 @@
 
 #include "lfm3_impl.h"
 #include "osmos/err.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/quant.h"
 #include "osmos/gpu/upload.h"
@@ -20,12 +21,64 @@
 #define LFM3_ID_NPU_TAG 0x4e50553200000000ull  /* "NPU2" identity salt */
 #define LFM3_ID_W4A4_TAG 0x5734413400000001ull /* "W4A4" identity salt */
 
+static bool lfm3_w4_will_take(const Lfm3Forward *f, const GgufTensor *t)
+{
+  if (!f->want_int4 || !t || t->n_dims != 2 || t->dims[0] > UINT32_MAX || t->dims[1] > UINT32_MAX ||
+      !w4a4_takes(t->type, (uint32_t)t->dims[1], (uint32_t)t->dims[0]))
+    return false;
+  const Lfm3Geometry *g = &f->w->geo;
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const Lfm3Layer *L = &f->w->layer[l];
+    if (g->kind[l] == LFM3_CONV && t == L->in_proj)
+      return true;
+    if (g->kind[l] != LFM3_CONV && (t == L->q || t == L->gate))
+      return true;
+    if (t == L->ffn_gate || t == L->ffn_up || t == L->ffn_down)
+      return true;
+  }
+  return false;
+}
+
+static bool lfm3_dq_eligible(const Lfm3Forward *f, const GgufTensor *t)
+{
+  const Lfm3Weights *w = f->w;
+  const Lfm3Geometry *g = &w->geo;
+  if (!t || t->n_dims != 2 || t == w->embd)
+    return false;
+  for (int l = 0; l < g->n_layers; l++)
+  {
+    const Lfm3Layer *L = &w->layer[l];
+    if (g->kind[l] == LFM3_CONV && (t == L->in_proj || t == L->out_proj))
+      return true;
+    if (g->kind[l] != LFM3_CONV && (t == L->q || t == L->k || t == L->v || t == L->gate || t == L->out))
+      return true;
+    if (t == L->ffn_gate || t == L->ffn_up || t == L->ffn_down)
+      return true;
+  }
+  return false;
+}
+
+static uint32_t lfm3_dq_policy(const GgufTensor *t, void *arg)
+{
+  const Lfm3Forward *f = (const Lfm3Forward *)arg;
+  if (f->dq_mode == OSMOS_DQ_NONE || !lfm3_dq_eligible(f, t) || lfm3_w4_will_take(f, t))
+    return 0u;
+  return osmos_dq_target_type(f->dq_mode, t->type, t->dims[1], t->dims[0]);
+}
+
 static const void *join(Lfm3Forward *f, const GgufTensor *const *t, int k, bool *ok)
 {
-  for (int i = 0; i < k; i++)
-    if (!t[i] || !lfm3_dev(f, t[i]) || t[i]->type != t[0]->type)
+  if (k < 2 || !t[0] || !lfm3_dev(f, t[0]))
+    return NULL;
+  const uint32_t ty = lfm3_type(f, t[0]);
+  if (ty == QUANT_Q5_KR)
+    return NULL;
+  for (int i = 1; i < k; i++)
+    if (!t[i] || !lfm3_dev(f, t[i]) || lfm3_type(f, t[i]) != ty)
       return NULL;
-  void *buf = gpu_joint_concat(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, t, k, &f->joints[f->n_joints++]);
+  void *buf = gpu_joint_concat_dq(&f->bufs, f->ledger, f->w->model, f->dev, f->in_joint, f->dq_m, t, k,
+                                  &f->joints[f->n_joints++]);
   if (!buf)
     *ok = false;
   return buf;
@@ -34,7 +87,7 @@ static const void *join(Lfm3Forward *f, const GgufTensor *const *t, int k, bool 
 static bool repack_w4a4_one(Lfm3Forward *f, const GgufTensor *t, uint32_t rows, uint32_t cols, bool *repacked, char *err)
 {
   *repacked = false;
-  if (!t || !w4a4_takes(t->type, rows, cols))
+  if (!t || lfm3_dq_type(f, t) || !w4a4_takes(t->type, rows, cols))
     return true;
   const size_t idx = (size_t)(t - f->w->model->tensors);
   if (!f->dev[idx])
@@ -116,8 +169,9 @@ static bool joints(Lfm3Forward *f, char *err)
     const Lfm3Layer *L = &f->w->layer[l];
     const GgufTensor *ffn[2] = {L->ffn_gate, L->ffn_up}, *att[4] = {L->q, L->k, L->v, L->gate};
     /* Skip FFN joint concat only when fused mv_gate_up_swiglu handles ALL decode token counts (Q8_0 uses j_ffn at n=1..4) */
-    const bool skip_ffn_joint = L->ffn_gate && L->ffn_up && L->ffn_gate->type == L->ffn_up->type &&
-                                L->ffn_gate->type != QTYPE_Q8_0 && mv_gate_up_swiglu_ok(L->ffn_gate->type);
+    const uint32_t gt = L->ffn_gate ? lfm3_type(f, L->ffn_gate) : 0u;
+    const bool skip_ffn_joint =
+        L->ffn_gate && L->ffn_up && gt == lfm3_type(f, L->ffn_up) && gt != QTYPE_Q8_0 && mv_gate_up_swiglu_ok(gt);
     if (!skip_ffn_joint)
       f->j_ffn[l] = join(f, ffn, 2, &ok);
     if (ok && g->kind[l] != LFM3_CONV)
@@ -160,6 +214,52 @@ static bool head_q8(Lfm3Forward *f, char *err)
 {
   const GgufTensor *t = f->w->embd;
   const uint32_t V = (uint32_t)f->w->geo.n_vocab, D = (uint32_t)f->w->geo.n_embd;
+  if (f->dq_mode == OSMOS_DQ_Q5K)
+  {
+    const uint32_t target = osmos_dq_target_type(OSMOS_DQ_Q5K, t->type, V, D);
+    if (target == OSMOS_DQ_TYPE_Q5_KR || target == QTYPE_Q5_K)
+    {
+      const uint64_t q5_bytes = osmos_dq_bytes(target, V, D);
+      if (ledger_malloc(f->ledger, &f->head_q8, q5_bytes) != hipSuccess)
+        return gpu_fail_alloc(f->ledger, err, "the head's Q5_K copy not made (GPU memory)");
+      const float *im = f->dq_calib ? osmos_calib_lookup(f->dq_calib, t->name, D) : NULL;
+      float *d_im = NULL;
+      bool ok = true;
+      if (im)
+      {
+        if (ledger_malloc(f->ledger, (void **)&d_im, (uint64_t)D * sizeof(float)) != hipSuccess ||
+            hipMemcpyAsync(d_im, im, (uint64_t)D * sizeof(float), hipMemcpyHostToDevice, (hipStream_t)f->st) !=
+                hipSuccess)
+          ok = false;
+      }
+      if (ok)
+        ok = (target == OSMOS_DQ_TYPE_Q5_KR
+                  ? quant_pack_q5kr(t->type, lfm3_dev(f, t), V, D, d_im, f->head_q8, f->st)
+                  : quant_pack_q5k(t->type, lfm3_dev(f, t), V, D, d_im, f->head_q8, f->st)) &&
+             gpu_stream_drain(f->st);
+      if (d_im)
+        (void)ledger_free(f->ledger, d_im);
+      if (!ok)
+      {
+        (void)ledger_free(f->ledger, f->head_q8);
+        f->head_q8 = NULL;
+        return osmos_fail(err, "the head's Q5_K quantization failed");
+      }
+      if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->head_q8, q5_bytes))
+      {
+        (void)ledger_free(f->ledger, f->head_q8);
+        f->head_q8 = NULL;
+        return osmos_fail(err, "out of memory (tracking Q5_K head)");
+      }
+      f->head = f->head_q8, f->head_type = target;
+      f->dq_stats.n_q5k++;
+      if (im)
+        f->dq_stats.calib_hits++;
+      const uint64_t q8_ref = t->type == QTYPE_Q8_0 ? 0u : (uint64_t)V * q4x_kv_row_bytes(D);
+      f->dq_stats.delta_bytes += (int64_t)q5_bytes - (int64_t)q8_ref;
+      return true;
+    }
+  }
   if (t->type == QTYPE_Q8_0)
     return f->head = lfm3_dev(f, t), f->head_type = QTYPE_Q8_0, true;
   if (!gpu_q8_rows(f->ledger, t->type, lfm3_dev(f, t), t->bytes / V, V, D, &f->head_q8))
@@ -213,6 +313,14 @@ static uint64_t compute_identity(const Lfm3Forward *f)
     h = fnv_u64(LFM3_ID_NPU_TAG | NPU_DENSE_LFM3_COLS, h);
   if (f->int4)
     h = fnv_u64(LFM3_ID_W4A4_TAG, h);
+  if (f->dq_mode != OSMOS_DQ_NONE && (f->dq_stats.n_q5k || f->dq_stats.n_q8))
+  {
+    h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)f->dq_stats.n_q5k << 16) |
+                    f->dq_stats.n_q8,
+                h);
+    if (f->has_calib)
+      h = fnv_u64(f->calib_id, h);
+  }
   return h;
 }
 
@@ -233,7 +341,7 @@ static bool npu_make(Lfm3Forward *f, const Lfm3Options *o, char *err)
     return osmos_fail(err, "the NPU: invalid npu_share (must be 0 or in (0, 1))");
   if (g->n_embd != LFM3_NPU_D || g->n_ff != LFM3_NPU_FF)
     return osmos_fail(err, "the NPU: dense Q8_0 kernels are osmos1.7b's (2048 -> 7680)");
-  if (!f->w->layer[0].ffn_gate || f->w->layer[0].ffn_gate->type != QTYPE_Q8_0)
+  if (!f->w->layer[0].ffn_gate || lfm3_type(f, f->w->layer[0].ffn_gate) != QTYPE_Q8_0)
     return osmos_fail(err, "the NPU: dense Q8_0 kernels require Q8_0 model weights");
   const uint64_t n_ga = ((uint64_t)f->max_tokens + NPU_DENSE_TOKENS - 1) / NPU_DENSE_TOKENS * NPU_DENSE_TOKENS;
   const uint32_t slices = (uint32_t)(n_ga / NPU_DENSE_TOKENS);
@@ -247,13 +355,15 @@ static bool npu_make(Lfm3Forward *f, const Lfm3Options *o, char *err)
   for (int l = 0; l < g->n_layers; l++)
   {
     const Lfm3Layer *L = &f->w->layer[l];
+    const uint64_t gb = gpu_tensor_bytes_dq(L->ffn_gate, lfm3_dq_type(f, L->ffn_gate));
+    const uint64_t ub = gpu_tensor_bytes_dq(L->ffn_up, lfm3_dq_type(f, L->ffn_up));
     if (f->j_ffn[l])
     {
-      if (!npu_device(f->npu, (void *)f->j_ffn[l], L->ffn_gate->bytes + L->ffn_up->bytes, nerr))
+      if (!npu_device(f->npu, (void *)f->j_ffn[l], gb + ub, nerr))
         return osmos_fail(err, "%s", nerr);
     }
-    else if (!npu_device(f->npu, (void *)lfm3_dev(f, L->ffn_gate), L->ffn_gate->bytes, nerr) ||
-             !npu_device(f->npu, (void *)lfm3_dev(f, L->ffn_up), L->ffn_up->bytes, nerr))
+    else if (!npu_device(f->npu, (void *)lfm3_dev(f, L->ffn_gate), gb, nerr) ||
+             !npu_device(f->npu, (void *)lfm3_dev(f, L->ffn_up), ub, nerr))
       return osmos_fail(err, "%s", nerr);
   }
   f->npu_slices = slices;
@@ -317,6 +427,7 @@ void lfm3_forward_destroy(Lfm3Forward *f)
     (void)hipStreamDestroy((hipStream_t)f->st);
   gpu_free_table(f->ledger, f->w->model, f->dev, f->in_joint);
   free(f->in_joint);
+  free(f->dq_m);
   attn_core_destroy(f->attn[0]), attn_core_destroy(f->attn[1]);
   kv_pool_destroy(f->kv_pool);
   df_buffers_free(&f->d); /* before gpu_bufs_free (f->d borrows f->scratch) */
@@ -351,6 +462,9 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   f->prof.level = osmos_env_int("LFM3_PROFILE", 0, 0, 2);
 
   f->bf16_mm = w->layer[0].ffn_gate && w->layer[0].ffn_gate->type == QTYPE_BF16;
+  f->want_int4 = o->int4;
+  f->dq_mode = o->dense_quant, f->dq_calib = o->calib, f->has_calib = o->calib != NULL,
+  f->calib_id = o->calib ? o->calib->identity : 0ull;
   f->w = w, f->max_tokens = o->max_tokens, f->max_ctx = o->max_ctx, f->ledger = o->ledger, f->bufs.ledger = o->ledger;
   f->logit_rows = o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens;
   f->ring = (uint32_t)ring64;
@@ -381,13 +495,16 @@ Lfm3Forward *lfm3_forward_create(const Lfm3Weights *w, const Lfm3Options *o, cha
   ok = ok && lfm3_df_validate(f, o->dflash, &df_gw, &df_scratch, err);
   ok = ok && (hipStreamCreate((hipStream_t *)&f->st) == hipSuccess || osmos_fail(err, "the step's stream not made"));
   ok = ok && ((f->wait_ev = gpu_event_create()) != NULL || osmos_fail(err, "the step's wait event not made"));
-  ok = ok && gpu_upload_table(f->ledger, f->w->model, GPU_READ_PIECE, NULL, NULL, &f->dev, err);
+  ok = ok && gpu_upload_table_dq(f->ledger, f->w->model, GPU_READ_PIECE, NULL, NULL,
+                                 f->dq_mode != OSMOS_DQ_NONE ? lfm3_dq_policy : NULL, f, f->dq_calib, f->st, &f->dev,
+                                 &f->dq_m, &f->dq_stats, err);
   ok = ok && transpose_conv_weights(f, err) && repack_w4a4(f, o->int4, err) && joints(f, err) &&
        (!o->lsa || lfm3_lsa_load(f, o->lsa, err)) && lfm3_kv_pool_make(f, o->kv_tokens, err);
   if (ok)
     f->head = lfm3_dev(f, w->embd), f->head_type = w->embd->type;
   ok = ok && (o->head == LFM3_HEAD_FILE || o->head == LFM3_HEAD_Q8_0 || osmos_fail(err, "a head this build does not make")) &&
        (o->head == LFM3_HEAD_FILE || head_q8(f, err));
+  f->dq_calib = NULL;
   ok = ok && lfm3_bufs_make(f, o->dflash ? &df_gw : NULL, df_scratch, o->npu != NULL, err);
   ok = ok && lfm3_df_make(f, o->dflash, &df_gw, err);
   ok = ok && (!o->npu || npu_make(f, o, err));
@@ -424,4 +541,34 @@ void lfm3_forward_kv_shuffle(Lfm3Forward *f, uint64_t seed)
 {
   if (f && f->kv_pool)
     kv_pool_shuffle(f->kv_pool, seed);
+}
+
+void lfm3_forward_dq_note(const Lfm3Forward *f, char *out, size_t cap)
+{
+  if (!out || !cap)
+    return;
+  out[0] = '\0';
+  if (!f || f->dq_mode == OSMOS_DQ_NONE)
+    return;
+  osmos_dq_note(f->dq_mode, f->dq_stats.n_q5k, f->dq_stats.n_q8, f->dq_stats.delta_bytes, f->dq_stats.calib_hits,
+                f->has_calib, out, cap);
+}
+
+bool lfm3_calib_register(const Lfm3Forward *f, OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  if (!f || !tap)
+    return osmos_fail(err, "lfm3: invalid calibration register arguments");
+  const Lfm3Weights *w = f->w;
+  if (w->embd && f->head && w->embd->n_dims == 2 && w->embd->dims[0] <= UINT32_MAX)
+    if (!calib_tap_add_tensor(tap, w->embd->name, f->head, (uint32_t)w->embd->dims[0], err))
+      return false;
+  for (size_t i = 0; i < w->model->n_tensors; i++)
+  {
+    const GgufTensor *t = &w->model->tensors[i];
+    if (!f->dev || !f->dev[i] || t->n_dims != 2 || t == w->embd || t->dims[0] > UINT32_MAX)
+      continue;
+    if (!calib_tap_add_tensor(tap, t->name, f->dev[i], (uint32_t)t->dims[0], err))
+      return false;
+  }
+  return true;
 }

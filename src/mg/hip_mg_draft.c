@@ -208,16 +208,18 @@ static bool h_head_ready(void *c, const float *x, uint32_t xs, uint32_t n, float
     }
     return true;
   }
+  const uint32_t out_type = mg_type(f, t);
   const uint32_t v16 = V & ~15u, rem = V - v16;
-  const bool mm = a->br.std.mm && (t->type == QTYPE_BF16 || mm_known(t->type)) && mm_fits(t->type, v16, D);
+  const bool mm = a->br.std.mm && (out_type == QTYPE_BF16 || mm_known(out_type)) && mm_fits(out_type, v16, D);
   if (v16 && (!rem || !(V % 8)) && mm)
   {
     const uint8_t *w = mg_dev(f, t);
-    if (!mm_tokens(t->type, w, v16, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->x16, f->df_overflow, ready, f->st))
+    if (!mm_tokens(out_type, w, v16, logits, V, NULL, 0, NULL, 0, D, x, xs, n, f->x16, f->df_overflow, ready, f->st))
       return false;
-    return !rem || mv_strided(t->type, w + (uint64_t)v16 * (t->bytes / V), rem, D, x, xs, n, logits + v16, V, f->st);
+    return !rem || mv_strided(out_type, w + (uint64_t)v16 * (gpu_tensor_bytes_dq(t, out_type) / V), rem, D, x, xs, n,
+                              logits + v16, V, f->st);
   }
-  return mv_strided(t->type, mg_dev(f, t), V, D, x, xs, n, logits, V, f->st);
+  return mv_strided(out_type, mg_dev(f, t), V, D, x, xs, n, logits, V, f->st);
 }
 
 static bool h_head(void *c, const float *x, uint32_t xs, uint32_t n, float *logits)

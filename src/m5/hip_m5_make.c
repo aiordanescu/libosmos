@@ -11,6 +11,7 @@
 #include "osmos/cpu/q8.h"
 #include "osmos/err.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/mgpu.h"
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/upload.h"
@@ -50,6 +51,10 @@ void m5_stage_init_fields(M5Forward *f, const M5Weights *w, const M5Options *o, 
   f->logit_rows = primary ? (o->logit_rows && o->logit_rows < o->max_tokens ? o->logit_rows : o->max_tokens) : 0u;
   f->x16_tokens = o->max_tokens < MM_X16_ROWS_MAX ? o->max_tokens : MM_X16_ROWS_MAX;
   f->int4 = o->int4, f->int4_dense = o->int4_dense;
+  f->dq_mode = o->dense_quant;
+  f->dq_calib = o->calib;
+  f->has_calib = o->calib != NULL;
+  f->calib_id = o->calib ? o->calib->identity : 0ull;
   f->q8 = !o->no_int8 && q8_enabled();
   f->cpu_threads = o->cpu_threads;
   f->vision = primary && o->vision;
@@ -259,6 +264,19 @@ static uint64_t compute_identity(const M5Forward *f)
     h = fnv_u64(0x5734413400000001ull | (f->w4a4_experts ? 2ull : 0ull), h);
   if (f->kv_q4)
     h = fnv_u64(0x51344B5600000001ull, h);
+  if (f->dq_mode != OSMOS_DQ_NONE)
+  {
+    uint32_t nq5 = 0, nq8 = 0;
+    for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
+      if (f->stages[d])
+        nq5 += f->stages[d]->dq_stats.n_q5k, nq8 += f->stages[d]->dq_stats.n_q8;
+    if (nq5 || nq8)
+    {
+      h = fnv_u64(0x4451000000000000ull | ((uint64_t)f->dq_mode << 32) | ((uint64_t)nq5 << 16) | nq8, h);
+      if (f->has_calib)
+        h = fnv_u64(f->calib_id, h);
+    }
+  }
   return h;
 }
 
@@ -295,6 +313,8 @@ void m5_stage_destroy_body(M5Forward *f)
   if (f->w->overlay)
     gpu_free_table(f->ledger, f->w->overlay, f->ov_dev, f->in_joint_ov);
   free(f->in_joint), free(f->in_joint_ov), free(f->w4_m), free(f->w4_ov);
+  free(f->dq_m), free(f->dq_ov);
+  f->dq_m = NULL, f->dq_ov = NULL;
   kv_pool_destroy(f->kv_pool);
   gpu_bufs_free(&f->bufs);
   free(f->slot), free(f->last_tok), free(f->last_spans);
@@ -364,8 +384,8 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
             m5_resident_load(f, err) && m5_bufs_make(f, kvt, err);
   if (ok)
   {
-    const uint64_t raw_fixed = gpu_table_bytes(w->model, f->dev, f->in_joint) +
-                               (w->overlay ? gpu_table_bytes(w->overlay, f->ov_dev, f->in_joint_ov) : 0) +
+    const uint64_t raw_fixed = gpu_table_bytes_dq(w->model, f->dev, f->in_joint, f->dq_m) +
+                               (w->overlay ? gpu_table_bytes_dq(w->overlay, f->ov_dev, f->in_joint_ov, f->dq_ov) : 0) +
                                f->repack_extra + f->bufs.bytes;
     f->fixed_bytes = (uint64_t)((int64_t)raw_fixed + f->w4_dense_delta);
   }
@@ -494,6 +514,53 @@ void m5_forward_extra_mem(const M5Forward *f, uint64_t *vram, uint64_t *ram, uin
     st[d] = (MgpuStageMem){s ? s->device_id : 0, s ? s->layer_lo : 0, s ? s->layer_hi : 0, s ? s->ledger : NULL};
   }
   mgpu_extra_mem(st, ns, vram, ram, held, note, note_cap);
+}
+
+void m5_forward_dq_note(const M5Forward *f, char *out, size_t cap)
+{
+  if (!out || !cap)
+    return;
+  out[0] = '\0';
+  if (!f || f->dq_mode == OSMOS_DQ_NONE)
+    return;
+  uint32_t nq5 = 0, nq8 = 0, hits = 0;
+  int64_t delta = 0;
+  for (uint32_t d = 0; d < (f->n_stages ? f->n_stages : 1u); d++)
+    if (f->stages[d])
+    {
+      nq5 += f->stages[d]->dq_stats.n_q5k;
+      nq8 += f->stages[d]->dq_stats.n_q8;
+      hits += f->stages[d]->dq_stats.calib_hits;
+      delta += f->stages[d]->dq_stats.delta_bytes;
+    }
+  osmos_dq_note(f->dq_mode, nq5, nq8, delta, hits, f->has_calib, out, cap);
+}
+
+bool m5_calib_register(const M5Forward *f, OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  if (!f || !tap)
+    return osmos_fail(err, "m5: invalid calibration register arguments");
+  if (f->n_stages > 1u)
+    return osmos_fail(err, "m5: activation calibration requires a single GPU");
+  const M5Weights *w = f->w;
+  for (size_t i = 0; i < w->model->n_tensors; i++)
+  {
+    const GgufTensor *t = &w->model->tensors[i];
+    if (!f->dev || !f->dev[i] || t->n_dims != 2 || t == w->embed || t->dims[0] > UINT32_MAX)
+      continue;
+    if (!calib_tap_add_tensor(tap, t->name, f->dev[i], (uint32_t)t->dims[0], err))
+      return false;
+  }
+  if (w->overlay && f->ov_dev)
+    for (size_t i = 0; i < w->overlay->n_tensors; i++)
+    {
+      const GgufTensor *t = &w->overlay->tensors[i];
+      if (!f->ov_dev[i] || t->n_dims != 2 || t == w->embed || t->dims[0] > UINT32_MAX)
+        continue;
+      if (!calib_tap_add_tensor(tap, t->name, f->ov_dev[i], (uint32_t)t->dims[0], err))
+        return false;
+    }
+  return true;
 }
 
 const uint64_t *m5_forward_picks(const M5Forward *f)

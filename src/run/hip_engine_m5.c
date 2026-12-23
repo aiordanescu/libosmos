@@ -135,6 +135,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       return e_destroy(e), NULL;
   }
 
+  OsmosCalib *calib = NULL;
+  if (o->calib && !(calib = osmos_calib_open(o->calib, "mistral5", err)))
+    return e_destroy(e), NULL;
   const uint32_t step = osmos_step_tokens(o, M5_STEP_TOKENS);
   M5Options mo = {
       .max_ctx = o->max_ctx,
@@ -154,10 +157,14 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
       .kv_q4 = o->kv_q4,
       .lanes = o->lanes,
       .cpu_threads = o->cpu_threads,
+      .dense_quant = o->dense_quant,
+      .calib = calib,
   };
   if (!osmos_resolve_devices(o->devices, m5_total_need_est(m->w, o, inline_mtp), mo.devices, &mo.n_devices, err))
-    return e_destroy(e), NULL;
-  if (!(e->f = m5_forward_create_with(m->w, &mo, err)))
+    return osmos_calib_destroy(calib), e_destroy(e), NULL;
+  e->f = m5_forward_create_with(m->w, &mo, err);
+  osmos_calib_destroy(calib);
+  if (!e->f)
     return e_destroy(e), NULL;
 
   e->round_tokens = osmos_round_tokens_for(m5_forward_whole(e->f) || geo->n_moe <= 0, geo->n_experts, geo->n_used,
@@ -182,6 +189,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->kv_page_tokens = KV_PAGE_TOKENS;
   s->resident_frac = m5_forward_resident_frac(f);
   m5_forward_extra_mem(f, &s->vram_held, &s->ram_held, &s->held, s->devices_note, sizeof s->devices_note);
+  m5_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -242,6 +250,11 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   return true;
 }
 
+static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  return m5_calib_register(((const Eng *)p)->f, tap, err);
+}
+
 const OsmosFamily osmos_m5 = {
     "mistral5",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_DRAFT_DEPTH | OSMOS_TAKES_VISION |
@@ -281,4 +294,5 @@ const OsmosFamily osmos_m5 = {
     s_draft_ready,
     e_step_spans,
     e_seed_window,
+    e_calib_register,
 };

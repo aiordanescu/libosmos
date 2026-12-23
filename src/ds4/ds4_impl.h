@@ -30,6 +30,7 @@
 #include "osmos/gpu/npu_pack.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/ops.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/model/engram.h"
 #include "osmos/npu/npu.h"
@@ -337,6 +338,11 @@ struct Forward
   int lane_threads;
   bool no_int8; /* the experts' int8 decode off (ForwardOptions'; the lane's CPU half its own: lane_q8_types) */
   bool int4, int4_dense, w4a4_experts;
+  OsmosDenseQuant dq_mode;
+  const OsmosCalib *dq_calib; /* borrowed only during fwd_dense */
+  uint64_t calib_id;
+  bool has_calib;
+  GpuDqStats dq_stats;
   W4a4Experts w4_ex;
   uint8_t *w4_x_q, *w4_s2_q, *w4_moe_q;
   float *w4_x_sx, *w4_s2_sx, *w4_moe_sx;
@@ -503,7 +509,11 @@ static inline uint64_t fwd_bytes(const Forward *f, const GgufTensor *t)
   const uint32_t ty = fwd_type(f, t);
   if (ty == DS4_TYPE_W4A4)
     return w4a4_mat_bytes((uint32_t)t->dims[1], (uint32_t)t->dims[0]);
-  return ty == QUANT_Q5_KR ? t->bytes / QUANT_Q5_K_BYTES * QUANT_Q5_KR_BYTES_A_BLOCK : t->bytes;
+  if (ty == QUANT_Q5_KR && t->type == QUANT_Q5_K)
+    return t->bytes / QUANT_Q5_K_BYTES * QUANT_Q5_KR_BYTES_A_BLOCK;
+  if (ty != t->type)
+    return gpu_tensor_bytes_dq(t, ty);
+  return t->bytes;
 }
 
 void fwd_probe(const Forward *f, const char *step, int layer, int index, void *dev, uint64_t n, bool ints);

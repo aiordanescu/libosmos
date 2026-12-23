@@ -27,6 +27,7 @@
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/step_common.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/lfm3/forward.h"
 #include "osmos/lsa.h"
@@ -73,6 +74,13 @@ struct Lfm3Forward
   bool *in_joint;
   bool int4, all_ffn_w4a4;
   void **w4a4; /* repacked W4H32 buffers (owned in f->bufs); NULL if tensor stays in dev */
+  OsmosDenseQuant dq_mode;
+  const OsmosCalib *dq_calib;
+  uint64_t calib_id;
+  bool has_calib;
+  bool want_int4;
+  uint32_t *dq_m;
+  GpuDqStats dq_stats;
   void *x16;
   uint8_t *scratch;       /* single phase-aliased device scratch arena */
   uint64_t scratch_bytes;
@@ -193,6 +201,18 @@ static inline const float *lfm3_fv(const Lfm3Forward *f, const GgufTensor *t) { 
 static inline const void *lfm3_w4a4(const Lfm3Forward *f, const GgufTensor *t)
 {
   return f->w4a4 && t ? f->w4a4[t - f->w->model->tensors] : NULL;
+}
+static inline uint32_t lfm3_dq_type(const Lfm3Forward *f, const GgufTensor *t)
+{
+  return (f && f->dq_m && t && t >= f->w->model->tensors &&
+          (size_t)(t - f->w->model->tensors) < f->w->model->n_tensors)
+             ? f->dq_m[t - f->w->model->tensors]
+             : 0u;
+}
+static inline uint32_t lfm3_type(const Lfm3Forward *f, const GgufTensor *t)
+{
+  const uint32_t dqt = lfm3_dq_type(f, t);
+  return dqt ? dqt : t->type;
 }
 
 static inline uint32_t lfm3_conv_ring(const Lfm3Geometry *g)

@@ -160,6 +160,9 @@ void serve_cli_print_help(FILE *out)
         "  --int4                     Opt-in whole-engine W4A4 execution (RHT32 + iu4 WMMA); a MoE's routed\n"
         "                             experts too, refused when they do not fit\n"
         "  --int4-dense               --int4 with the routed experts kept in source precision\n"
+        "  --q8-dense                 On-the-fly GPU Q8_0 quantization of eligible dense projections (all families)\n"
+        "  --q5k-dense                On-the-fly GPU Q5_KR quantization of eligible dense projections (all families)\n"
+        "  --calib <imatrix.gguf>     Optional activation calibration GGUF imatrix (requires --q8-dense/--q5k-dense)\n"
         "  --rope-stages <f:s,...>    YaRN RoPE stages (from:factor,...)\n\n"
         "Context, batching & memory:\n"
         "  --max-context N[k|m]       Max sequence context (default 1048576, 1..16777216)\n"
@@ -212,6 +215,7 @@ void serve_cli_print_help(FILE *out)
 
 bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
 {
+  osmos_clear(err);
   memset(a, 0, sizeof *a);
   const char *max_ctx_s = NULL, *max_tok_s = NULL, *budget_s = NULL, *fill_s = NULL, *par_s = NULL;
   const char *kv_tok_s = NULL, *kv_gb_s = NULL, *eos_s = NULL, *share_s = NULL;
@@ -232,6 +236,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--no-int8", &a->no_int8},
       {"--int4", &a->int4},
       {"--int4-dense", &a->int4_dense},
+      {"--q8-dense", &a->q8_dense},
+      {"--q5k-dense", &a->q5k_dense},
       {"--no-draft-depth", &a->no_draft_depth},
       {"--profile", &a->profile},
       {"--stats", &a->stats},
@@ -261,7 +267,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--vision-rows", &a->vision_rows}, {"--vision", &a->mmproj},
       {"--vision-tokens", &vision_tok_s}, {"--fit-cache", &a->fit_cache},
       {"--drafter-feature", &a->drafter_feature}, {"--devices", &a->devices},
-      {"--cpu-threads", &cpu_threads_s},
+      {"--cpu-threads", &cpu_threads_s}, {"--calib", &a->calib},
   };
 
   for (int i = 1; i < argc; i++)
@@ -306,6 +312,10 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
     return osmos_fail(err, "--int4 and --int4-dense cannot be combined (--int4-dense is --int4 with source experts)");
   if ((a->int4 || a->int4_dense) && a->no_int8)
     return osmos_fail(err, "--int4 and --no-int8 cannot be combined");
+  if (a->q8_dense && a->q5k_dense)
+    return osmos_fail(err, "--q8-dense and --q5k-dense cannot be combined");
+  if (a->calib && !a->q8_dense && !a->q5k_dense)
+    return osmos_fail(err, "--calib requires --q8-dense or --q5k-dense");
   if (!serve_parse_u32(slot_cap_s, SERVE_SLOT_CAP_DEFAULT, 1, SERVE_SLOT_CAP_MAX, &a->sf.cap))
     return osmos_fail(err, "--slot-cap '%s': whole integer in 1..%u", slot_cap_s, SERVE_SLOT_CAP_MAX);
   if (!serve_parse_num(slot_gb_s, SERVE_SLOT_GB_DEFAULT, SERVE_SLOT_GB_MIN, SERVE_GIB_MAX, &a->sf.gb))

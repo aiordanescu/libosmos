@@ -360,8 +360,8 @@ bool m5_mgpu_create_stages(M5Forward *f, const M5Options *o, uint32_t kvt, const
                     m5_resident_load(s, err) && m5_bufs_make(s, kvt, err);
     if (!ok)
       return (void)hipSetDevice(f->device_id), false;
-    const uint64_t raw_fixed = gpu_table_bytes(f->w->model, s->dev, s->in_joint) +
-                               (f->w->overlay ? gpu_table_bytes(f->w->overlay, s->ov_dev, s->in_joint_ov) : 0) +
+    const uint64_t raw_fixed = gpu_table_bytes_dq(f->w->model, s->dev, s->in_joint, s->dq_m) +
+                               (f->w->overlay ? gpu_table_bytes_dq(f->w->overlay, s->ov_dev, s->in_joint_ov, s->dq_ov) : 0) +
                                s->repack_extra + s->bufs.bytes;
     s->fixed_bytes = (uint64_t)((int64_t)raw_fixed + s->w4_dense_delta);
   }

@@ -275,7 +275,7 @@ bool m5_moe_cpu_prefetch(M5Forward *f, const M5MoeTensors *mt, const float *rout
   const void *j_moe = layer_id >= 0 ? f->j_moe[g->moe_idx[layer_id]] : f->j_mtp_moe;
   const MvOut outs[2] = {{f->cpu_logit_r, E, E}, {f->cpu_rin_d, lat, lat}};
   const bool ok =
-      (j_moe ? mv_joint(mt->router->type, j_moe, D, x_sc, D, n, outs, 2u, f->st)
+      (j_moe ? mv_joint(m5_type(f, mt->router), j_moe, D, x_sc, D, n, outs, 2u, f->st)
              : m5_mat_pair(f, mt->router, E, f->cpu_logit_r, mt->lat_down, lat, f->cpu_rin_d, x_sc, D, n, false,
                            &sc_ready)) &&
       ops_router_scored(f->cpu_logit_r, router_bias, E, K, g->routed_scale, rscore, n, f->cpu_idx_d, f->cpu_wtok_d,
@@ -523,7 +523,7 @@ bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, 
     const void *j_moe = layer_id >= 0 ? f->j_moe[g->moe_idx[layer_id]] : f->j_mtp_moe;
     const MvOut outs[2] = {{f->logit_r, E, E}, {f->rin, lat, lat}};
     ok = ok && (apf && apf->active ? m5_mat_on(f, mt->lat_down, lat, f->rin, x_sc, D, n, read, &sc_ready)
-                : !read && j_moe   ? mv_joint(mt->router->type, j_moe, D, x_sc, D, n, outs, 2u, f->st)
+                : !read && j_moe   ? mv_joint(m5_type(f, mt->router), j_moe, D, x_sc, D, n, outs, 2u, f->st)
                                    : m5_mat_pair(f, mt->router, E, f->logit_r, mt->lat_down, lat, f->rin, x_sc, D, n,
                                                  read, &sc_ready));
     f->x16 = f->x16_moe;

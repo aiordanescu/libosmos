@@ -129,6 +129,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
   /* 6 MiB decode speculative cap: 6 of 12 readers saturate Gen4 NVMe on 1 MiB split guesses while 6 stay free for
      zero-head-of-line demand misses; automatically lifted to 0 during passing prompt visits (membrane_visit). */
   const uint64_t ahead_bytes = 6ull << 20;
+  OsmosCalib *calib = NULL;
+  if (o->calib && !(calib = osmos_calib_open(o->calib, "deepseek41", err)))
+    return e_destroy(e), NULL;
   /* whole: the lane (every engine's, all its experts on the GPU), the NPU, the drafter - the forward's own */
   ForwardOptions fo = {m->w->geo.n_layers,
                        o->max_ctx,
@@ -155,11 +158,15 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                        o->int4,
                        o->int4_dense,
                        {0},
-                       0};
+                       0,
+                       o->dense_quant,
+                       calib};
   if (!osmos_resolve_devices(o->devices, ds4_total_need_est(m, o, kv_tokens, page_b), fo.devices, &fo.n_devices, err))
-    return e_destroy(e), NULL;
+    return osmos_calib_destroy(calib), e_destroy(e), NULL;
   e->experts = (uint32_t)m->w->geo.n_experts;
-  if (!(e->f = forward_create_with(m->w, &fo, err)))
+  e->f = forward_create_with(m->w, &fo, err);
+  osmos_calib_destroy(calib);
+  if (!e->f)
     return e_destroy(e), NULL;
   e->d = forward_drafter(e->f); /* (borrowed: the forward's) */
   return e;
@@ -180,6 +187,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->resident_frac = forward_resident_frac(f);
   snprintf(s->recur, sizeof s->recur, "%s", forward_recur_line(f));
   forward_extra_mem(f, &s->vram_held, &s->ram_held, &s->held, s->devices_note, sizeof s->devices_note);
+  forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
 }
 
 static bool e_step(void *p, void *const *run, const uint32_t *len, uint32_t runs, const int32_t *tokens, bool read,
@@ -239,6 +247,11 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   return true;
 }
 
+static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  return forward_calib_register(((const Eng *)p)->f, tap, err);
+}
+
 const OsmosFamily osmos_ds4 = {
     "deepseek41",
     OSMOS_TAKES_BUDGET | OSMOS_TAKES_PICKS | OSMOS_TAKES_NO_GUESS | OSMOS_TAKES_DRAFTER | OSMOS_TAKES_NPU |
@@ -259,4 +272,5 @@ const OsmosFamily osmos_ds4 = {
     s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
     NULL, /* seed_window: facts.seed_window */
+    e_calib_register,
 };

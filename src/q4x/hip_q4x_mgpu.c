@@ -230,6 +230,10 @@ bool q4x_mgpu_create_stages(Q4xForward *f, const Q4xOptions *o, uint32_t kv_toke
     s->bf16_mm = f->bf16_mm;
     s->int4 = f->int4;
     s->int4_dense = f->int4_dense;
+    s->dq_mode = f->dq_mode;
+    s->dq_calib = o->calib;
+    s->has_calib = f->has_calib;
+    s->calib_id = f->calib_id;
     s->lanes = f->lanes;
     s->no_int8 = f->no_int8;
     s->vision = f->vision;
@@ -268,10 +272,12 @@ bool q4x_mgpu_create_stages(Q4xForward *f, const Q4xOptions *o, uint32_t kv_toke
                     (!w->overlay || q4x_upload_overlay(s->ledger, s, w->overlay, NULL, &s->ov_dev, err)) &&
                     q4x_buffers(s, err) && q4x_kv_pool_make(s, kv_tokens, err) &&
                     q4x_repack_w4a4(s, err) && q4x_repack_bf16r(s, err);
+    s->dq_calib = NULL;
     if (!ok)
       return (void)hipSetDevice(f->device_id), false;
-    const uint64_t raw_fixed = gpu_table_bytes(w->model, s->dev, NULL) +
-                               (w->overlay ? gpu_table_bytes(w->overlay, s->ov_dev, NULL) : 0) + s->bufs.bytes;
+    const uint64_t raw_fixed = gpu_table_bytes_dq(w->model, s->dev, NULL, s->dq_m) +
+                               (w->overlay ? gpu_table_bytes_dq(w->overlay, s->ov_dev, NULL, s->dq_ov) : 0) +
+                               s->bufs.bytes;
     s->fixed_bytes = (uint64_t)((int64_t)raw_fixed + s->w4_dense_delta);
   }
   (void)hipSetDevice(f->device_id);

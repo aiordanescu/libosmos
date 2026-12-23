@@ -7,6 +7,7 @@
 #include "ink2_impl.h"
 #include "osmos/err.h"
 #include "osmos/gpu/ink2_ops.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/model/qtype.h"
 #include "osmos/model/tensor.h"
 #include "osmos/run/gpu.h"
@@ -137,11 +138,12 @@ bool ink2_mtp_up(Ink2Forward *f, char *err)
          hipMemcpy(dcols, cols, (size_t)R * C * 4, hipMemcpyHostToDevice) == hipSuccess &&
          ledger_malloc(f->ledger, (void **)&db, (size_t)C * 4) == hipSuccess &&
          hipMemcpy(db, hb, (size_t)C * 4, hipMemcpyHostToDevice) == hipSuccess &&
-         ink2_mv(f->w->output, f->output, dcols, R, dt, f->st) &&
+         mv_strided(ink2_mat_type(f, f->w->output), f->output, VR, C, dcols, C, R, dt, VR, f->st) &&
          ink2_dalloc(f, &d->fold, (uint64_t)VR * R / QTYPE_Q8_0_VALUES * QTYPE_Q8_0_BYTES) &&
          ink2_transpose_q8_0(dt, R, VR, d->fold, f->st) &&
          ink2_dalloc(f, (void **)&d->fold_b, (uint64_t)VR * 4) &&
-         ink2_mv(f->w->output, f->output, db, 1, d->fold_b, f->st) && hipDeviceSynchronize() == hipSuccess;
+         mv_strided(ink2_mat_type(f, f->w->output), f->output, VR, C, db, C, 1, d->fold_b, VR, f->st) &&
+         hipDeviceSynchronize() == hipSuccess;
     if (!ok)
       (void)hipDeviceSynchronize();
   }

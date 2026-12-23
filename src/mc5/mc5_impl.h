@@ -15,6 +15,7 @@
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/step_common.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/mc5/forward.h"
 #include "osmos/mem/experts.h"
@@ -64,6 +65,12 @@ struct Mc5Forward
   bool whole, q8, int4, int4_dense, w4a4_experts;
   uint8_t *w4_m;
   int64_t w4_dense_delta;
+  OsmosDenseQuant dq_mode;
+  const OsmosCalib *dq_calib;
+  uint64_t calib_id;
+  bool has_calib;
+  uint32_t *dq_m;
+  GpuDqStats dq_stats;
   uint8_t *w4_q, *w4_hq, *w4_sq, *w4_shq;
   float *w4_sx, *w4_hsx, *w4_ssx, *w4_shsx;
   const void **exp_tab, **h_tab;
@@ -214,6 +221,18 @@ static inline const void *mc5_dev(const Mc5Forward *f, const GgufTensor *t)
   return f->dev[t - f->w->model->tensors];
 }
 static inline const float *mc5_fv(const Mc5Forward *f, const GgufTensor *t) { return (const float *)mc5_dev(f, t); }
+static inline uint32_t mc5_dq_type(const Mc5Forward *f, const GgufTensor *t)
+{
+  return (f && f->dq_m && t && t >= f->w->model->tensors &&
+          (size_t)(t - f->w->model->tensors) < f->w->model->n_tensors)
+             ? f->dq_m[t - f->w->model->tensors]
+             : 0u;
+}
+static inline uint32_t mc5_type(const Mc5Forward *f, const GgufTensor *t)
+{
+  const uint32_t dqt = mc5_dq_type(f, t);
+  return dqt ? dqt : t->type;
+}
 
 /* MC5_PROFILE=2: time the part just queued to a stream sync (both decode and prefill read steps) */
 static inline bool mc5_part(Mc5Forward *f, int k, double *t)

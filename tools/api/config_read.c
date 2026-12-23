@@ -177,6 +177,15 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
       return c->int4 = true, true;
     return v->type == JSON_STRING ? config_fail(err, "true, false or \"dense\"", k) : bool_field(v, &c->int4, false, k, err);
   }
+  if (!strcmp(k, "dense_quant"))
+  {
+    char s[16] = "";
+    if (!config_str_val(v, s, sizeof s, k, err) || !osmos_dq_parse(s, &c->dense_quant))
+      return config_fail(err, "\"q8\" or \"q5k\"", k);
+    return true;
+  }
+  if (!strcmp(k, "calib"))
+    return config_path_val(v, cfg_dir, c->calib, sizeof c->calib, false, k, err);
   if (!strcmp(k, "draft_depth"))
     return bool_field(v, &c->no_draft_depth, true, k, err);
   if (!strcmp(k, "stats"))
@@ -314,5 +323,7 @@ bool config_read(const char *path, Config *c, char err[OSMOS_ERR])
     return config_fail(err, "cannot be true when int8 is false", "int4");
   if (ok && c->int4 && c->npu[0])
     return config_fail(err, "cannot be combined with npu (W4A4 runs on the GPU alone)", "int4");
+  if (ok && c->calib[0] && c->dense_quant == OSMOS_DQ_NONE)
+    return config_fail(err, "requires dense_quant (\"q8\" or \"q5k\")", "calib");
   return ok;
 }

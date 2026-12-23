@@ -103,6 +103,9 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
     if (!kv_tokens_from_bytes(o->kv_bytes, page_b, &kv_tokens, err))
       return e_destroy(e), NULL;
   }
+  OsmosCalib *calib = NULL;
+  if (o->calib && !(calib = osmos_calib_open(o->calib, "lfm3", err)))
+    return e_destroy(e), NULL;
   const Lfm3Options ho = {.max_tokens = steps,
                           .max_ctx = o->max_ctx,
                           .logit_rows = LFM3_LOGIT_ROWS,
@@ -115,8 +118,12 @@ static void *e_create(const void *pm, const OsmosOptions *o, OsmosLedger *ledger
                           .npu = o->npu,
                           .npu_share = o->npu_share,
                           .kv_tokens = kv_tokens,
-                          .int4 = o->int4};
-  if (!(e->f = lfm3_forward_create(m->w, &ho, err)))
+                          .int4 = o->int4,
+                          .dense_quant = o->dense_quant,
+                          .calib = calib};
+  e->f = lfm3_forward_create(m->w, &ho, err);
+  osmos_calib_destroy(calib);
+  if (!e->f)
     return e_destroy(e), NULL;
   return e;
 }
@@ -129,6 +136,7 @@ static void e_stats(const void *p, OsmosStats *s)
   s->draft_passes = ((const Eng *)p)->draft_passes;
   s->kv_bytes = lfm3_forward_kv_bytes(f), s->kv_pages = lfm3_forward_kv_pages(f);
   s->kv_used = lfm3_forward_kv_used(f), s->kv_page_tokens = KV_PAGE_TOKENS;
+  lfm3_forward_dq_note(f, s->dense_quant, sizeof s->dense_quant);
 }
 
 /* the batch's sequences one step (each one's consecutive tokens a run), LFM3_MAX_RUNS at a time */
@@ -180,6 +188,11 @@ static bool s_draft_all(void *p, OsmosSeq *const *seqs, const int32_t *y, uint32
   return true;
 }
 
+static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[OSMOS_ERR])
+{
+  return lfm3_calib_register(((const Eng *)p)->f, tap, err);
+}
+
 const OsmosFamily osmos_lfm3 = {
     "lfm3",
     OSMOS_TAKES_DRAFTER | OSMOS_TAKES_ROPE_STAGES | OSMOS_TAKES_NPU | OSMOS_TAKES_INT4, /* its options (engine_impl.h) */
@@ -197,4 +210,5 @@ const OsmosFamily osmos_lfm3 = {
     s_draft_ready,
     NULL, /* no image rows (OSMOS_TAKES_VISION) */
     e_seed_window,
+    e_calib_register,
 };

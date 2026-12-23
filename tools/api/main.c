@@ -16,6 +16,7 @@
 #include "dialect.h"
 #include "osmos/err.h"
 #include "osmos/mem/kv_pool.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
 #include "osmos/version.h"
 #include "reply.h"
@@ -264,6 +265,11 @@ int main(int argc, char **argv)
     rc = cli_die(err);
     goto cleanup;
   }
+  if (c.calib[0] && !osmos_calib_check_file(c.calib, api.d->arch, err))
+  {
+    rc = cli_die(err);
+    goto cleanup;
+  }
   osmos_clear(err);
   char *args[CONFIG_ARGS_MAX];
   if (!config_argv(&c, eng_bin, api.eos, api.d->answer_after, args, err))
@@ -285,9 +291,9 @@ int main(int argc, char **argv)
   }
   if (cli.want_check)
   {
-    printf("ok: model=%s pack=%s dialect=%s ctx=%u parallel=%u max_body_mb=%zu vision=%s recur=%s engine=%s\n",
+    printf("ok: model=%s pack=%s dialect=%s ctx=%u parallel=%u max_body_mb=%zu vision=%s recur=%s dense_quant=%s engine=%s\n",
            api.model, api.pack, api.d->arch, c.max_context, c.parallel, api.body_max >> 20,
-           api.vision.on ? "on" : "off", api.recur[0] ? api.recur : "off", eng_bin);
+           api.vision.on ? "on" : "off", api.recur[0] ? api.recur : "off", osmos_dq_name(c.dense_quant), eng_bin);
     rc = 0;
     goto cleanup;
   }

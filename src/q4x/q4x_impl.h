@@ -8,6 +8,7 @@
 #include "osmos/gpu/ops.h"
 #include "osmos/gpu/attn_core.h"
 #include "osmos/gpu/q4x_ops.h"
+#include "osmos/gpu/upload.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/tier.h"
@@ -243,6 +244,12 @@ struct Q4xForward
   uint8_t *w4_m, *w4_ov; /* 1 per dense tensor repacked in place to W4H32 */
   int64_t w4_dense_delta; /* net byte delta from replacing raw dense tensors with W4H32 */
   W4a4Experts w4_ex; /* resident GPU W4H32 slabs for routed experts (owned, freed in destroy) */
+  OsmosDenseQuant dq_mode;
+  const OsmosCalib *dq_calib; /* borrowed only during resident upload */
+  uint64_t calib_id;
+  bool has_calib;
+  uint32_t *dq_m, *dq_ov;
+  GpuDqStats dq_stats;
   bool no_int8; /* the experts' int8 decode off (Q4xOptions') */
   bool q8_ok[Q4X_MAX_LAYERS]; /* cached static Q8 eligibility per layer (types + dims + table/membrane) */
   bool mtp_q8_ok, q8_any;     /* cached static Q8 eligibility for MTP layer and across model layers */
@@ -417,6 +424,8 @@ bool q4x_overflow_ok(Q4xForward *f, char *err);
 bool q4x_overflow_settle_all(Q4xForward *f, char *err);
 void q4x_overflow_reset_all(Q4xForward *f);
 const void *q4x_dev(const Q4xForward *f, const GgufTensor *t);
+uint32_t q4x_dq_type(const Q4xForward *f, const GgufTensor *t);
+uint32_t q4x_dq_target(const Q4xForward *f, const GgufTensor *t);
 uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t);
 bool q4x_is_w4a4(const Q4xForward *f, const GgufTensor *t);
 bool q4x_repack_w4a4(Q4xForward *f, char *err);
@@ -488,8 +497,8 @@ bool q4x_seq_alloc(Q4xSeq *s, void *p, uint64_t bytes);
 bool q4x_skip_model(const Q4xForward *f, const GgufTensor *t);
 bool q4x_skip_overlay(const Q4xForward *f, const GgufTensor *t, const GgufTensor *skip);
 bool q4x_skip_mtp(const GgufTensor *t);
-bool q4x_upload(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const Gguf *shadow, const GgufTensor *skip, void ***dev, char *err);
-bool q4x_upload_overlay(OsmosLedger *l, const Q4xForward *f, const Gguf *g, const GgufTensor *skip, void ***dev, char *err);
+bool q4x_upload(OsmosLedger *l, Q4xForward *f, const Gguf *g, const Gguf *shadow, const GgufTensor *skip, void ***dev, char *err);
+bool q4x_upload_overlay(OsmosLedger *l, Q4xForward *f, const Gguf *g, const GgufTensor *skip, void ***dev, char *err);
 bool q4x_upload_mtp(OsmosLedger *l, const Gguf *g, void ***dev, char *err);
 bool q4x_mtp_own_rows(Q4xForward *f, Q4xSeq *s, int32_t from);
 bool q4x_drain_streams(const Q4xForward *f);

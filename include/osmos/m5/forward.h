@@ -7,6 +7,7 @@
 
 #include "osmos/gpu/kept.h"
 #include "osmos/m5/weights.h"
+#include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/probe.h"
@@ -100,6 +101,8 @@ typedef struct M5Options
   uint32_t n_devices;
   uint32_t lanes;  /* planned concurrent sequence lanes for VRAM reserve sizing (0: 1 lane) */
   int cpu_threads; /* CPU offload worker threads for Tier-1 pinned-RAM experts (0: off, GPU only) */
+  OsmosDenseQuant dense_quant; /* opt-in dynamic GPU dense quantization (--q8-dense / --q5k-dense) */
+  const OsmosCalib *calib;     /* optional borrowed imatrix calibration weights for Q5_K */
 } M5Options;
 
 /* image rows replacing token embeddings at step tokens [t, t + n) (NoPE: no rotary grid needed) */
@@ -127,6 +130,9 @@ bool m5_forward_has_mtp(const M5Forward *f);
 uint32_t m5_forward_mtp_depth(const M5Forward *f);
 void m5_forward_extra_mem(const M5Forward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
                           size_t note_cap);
+struct OsmosCalibTap;
+void m5_forward_dq_note(const M5Forward *f, char *out, size_t cap);
+bool m5_calib_register(const M5Forward *f, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
 
 M5Seq *m5_seq_create(M5Forward *f, char err[OSMOS_ERR]);
 bool m5_seq_reset_to(M5Seq *s, char err[OSMOS_ERR]);

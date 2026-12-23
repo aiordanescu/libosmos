@@ -253,8 +253,14 @@ bool serve_fit_hint_path(char *out, size_t cap, const char *cache_dir, const cha
                            o->kv_tokens,              o->kv_bytes,    share_bits,          (uint64_t)o->no_guess,
                            (uint64_t)o->stream_ngram, (uint64_t)o->kv_q8, (uint64_t)o->profile, (uint64_t)o->no_int8,
                            (uint64_t)o->int4,         o->keep,            (uint64_t)o->vision,
-                           (uint64_t)o->int4_dense,   (uint64_t)o->kv_q4, (uint64_t)(o->cpu_threads > 0 ? o->cpu_threads : 0)};
+                           (uint64_t)o->int4_dense,   (uint64_t)o->kv_q4, (uint64_t)(o->cpu_threads > 0 ? o->cpu_threads : 0),
+                           (uint64_t)o->dense_quant};
   h = fnv(nums, sizeof nums, h);
+  if (o->calib && o->calib[0])
+  {
+    h = mix_canon_str(h, o->calib);
+    h = hash_path_depth(h, o->calib, 0, &ok);
+  }
   if (o->devices)
     h = mix_str(h, o->devices);
   if (o->recur)
