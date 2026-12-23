@@ -1,7 +1,7 @@
 #ifndef OSMOS_MODEL_ADAPTER_H
 #define OSMOS_MODEL_ADAPTER_H
 
-/* Engine-wide runtime residual-direction adapter (v0.36.0; generalized from Muse-Glimmer's --adapter).
+/* Engine-wide runtime residual-direction adapter (v0.37.0; generalized from Muse-Glimmer's --adapter).
    Projects out K (1..8) orthonormal residual directions at each active residual write site (embed, attn, ffn /
    ffn_shexp, engram) while leaving all base weights and overlays untouched. */
 

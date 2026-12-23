@@ -321,7 +321,7 @@ class Manifest(unittest.TestCase):
                          (["evo-1214-s-1", "evo-1214-s-2", "evo-1214-s-3", "evo-1214-s-4"], 26,
                           None, "engram-1214-mxfp8", "picks-evo-1214-s",
                           ["drafter-1214-bin", "drafter-1214-json"], None, "ds1214-liberated", "npu-ds"))
-        # 0.36.0: DeepSeek-1214 --liberated is a 20.8 KB runtime adapter (derived from AtomicChat's LoRA) on all 4 packs
+        # 0.37.0: DeepSeek-1214 --liberated is a 20.8 KB runtime adapter (derived from AtomicChat's LoRA) on all 4 packs
         # and composes cleanly alongside --q5k-dense
         ds_lib = m["files"]["ds1214-liberated"]
         self.assertEqual(ds_lib["derive"], {"with": "adapter_lora", "lora": "ds1214-lora", "strength": 1.2})
@@ -355,7 +355,7 @@ class Manifest(unittest.TestCase):
         self.assertEqual((q12["rig"]["id"], q12["rig"]["efforts"], q12["rig"]["effort"], q12["rig"]["aliases"]),
                          ("deepseek-1214-ud-q2", e12["rig"]["efforts"], e12["rig"]["effort"],
                           ["ds1214-q2", "ds1214-ud-q2"]))
-        for pid in ("osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214"):  # 0.30.2/0.31.2/0.36.0: shared Q5_K dense & runtime liberation adapter
+        for pid in ("osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214", "ud-q2_k_xl-1214"):  # 0.30.2/0.31.2/0.37.0: shared Q5_K dense & runtime liberation adapter
             self.assertEqual(m["packs"][pid]["dense_q5k"], "evo-1214-dense-q5k", pid)
             self.assertEqual(m["packs"][pid]["adapter"], "ds1214-liberated", pid)
         self.assertNotIn("engram-iq4_nl", m["files"])  # one Engram for every DeepSeek pack: none of its own

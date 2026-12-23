@@ -10127,7 +10127,7 @@ INT4 weights, which stay as published.
   at strength 1 no layer leaves more than 4e-8 of the residual along `r` (0.10 stock), and a prompt read whole, by 7 and by
   1 gives the same bits.
 
-### v0.36.0: Engine-Wide Runtime Liberation (`osmos/model/adapter.h`), Rank Overrides & On-Device Extractor (2026-12-22)
+### v0.37.0: Engine-Wide Runtime Liberation (`osmos/model/adapter.h`), Rank Overrides & On-Device Extractor (2026-12-22)
 
 Generalized PR #161's Muse-Glimmer runtime adapter into one shared engine-wide module across **all 8 model families**
 (`mg`, `ds4`, `m5`, `q4x`, `mc5`, `lfm3`, `hy4`, `ink2`):
