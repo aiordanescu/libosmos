@@ -21,7 +21,7 @@ Engine-wide deterministic performance and multi-agent concurrency pass targeting
 - **FQ4 W4A8 kernel & epilogue (`kernels/fq4.hip`):**
   - Coalesced `uint4` 16-byte global stores in `fq4_gate_up_swiglu_split`, moved `d0..dm1` scale loads inside `is_blk_end` for `RN == 2` (`134 → 120` VGPRs, `10 → 12` waves/SIMD, 0 spills), routed `(n > 64 && n <= 512)` in `fq4_gate_up_swiglu` to `fq4_gate_up_swiglu_split<2,4,16>` (`+20.4 tok/s` at `S=16`), and lowered `mg_qk_rope_kv_fast` threshold to `max_t * cnt >= 4u`.
 - **WMMA tile-aligned `B >= 15` multi-lane draft floor (`include/osmos/run/draft.h`, `tests/test_draft.c`):**
-  - Updated `draft_lane_cum_min_for()` for whole-resident `B >= 15` drafters (`S=1: 0.0`, `S=2..4: 0.001`, `S=5..8: 0.30`, `S>=9: 0.15`), lifting `drafted S=4` (`+6.0%`) and `drafted S=16` (`+10.4%` steady / `+8.6%` clean) at strict bit-identity.
+  - Updated `draft_lane_cum_min_for()` for whole-resident `B >= 15` drafters (`S=1: 0.0`, `S=2..4: 0.001` on unified APUs / `S=2: 0.001, S=3..8: 0.30` on discrete GPUs, `S=5..8: 0.30`, `S>=9: 0.15`), lifting Strix Halo `drafted S=4` (`+6.0%`) and `drafted S=16` (`+10.4%` steady / `+8.6%` clean) while preserving Blackwell `S=4` (`505.1 tok/s`, `+10.6%` over `0.001`) and lifting Blackwell `S=16` (`984.7 tok/s`, `+5.6%` steady / `+6.8%` clean) at strict bit-identity.
 
 ### NemoChonk Nano 95B-A7B (`kernels/{m5_gdp.hip,m5_ops.hip,mv.h,mv_m5.hip,q8.h,q8.hip,q8_codes.h,q8_m5.hip}`, `src/m5/`)
 

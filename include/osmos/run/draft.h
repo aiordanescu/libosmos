@@ -171,8 +171,9 @@ static inline uint32_t draft_rank_alloc(uint32_t n, const int *avail, const int 
 #define DRAFT_HEAVY_STREAM_FRAC 0.50f
 #define DRAFT_HEAVY_STREAM_CUM_MIN 0.45f
 /* B=16 whole-resident drafters (Muse-Glimmer DFlash-2): S=1 (16 rows) and S=2 (~14 rows at 1e-3) fit inside a single
-   16-row WMMA tile; S=3..4 fill a single BN=32 tile at 1e-3 (+6.0% S=4 steady); S=5..8 peak at 0.30 (fits inside
-   BN=64); S>=9 fill the 3-tile RN=2 BN=32 grid at 0.15 (+10.1% S=16 steady, +6.7% clean) */
+   16-row WMMA tile; on unified APUs (!discrete), S=3..4 fill a single BN=32 tile at 1e-3 (+6.0% S=4 steady), whereas
+   discrete GPUs (CUDA / RTX 5090) peak at 0.30 for S=3..8 (avoids doubling verify rows past cheap width at S=4);
+   S>=9 peak at 0.15 on both (+10.4% Strix Halo, +5.6% steady / +6.5% clean Blackwell) */
 #define DRAFT_WMMA_BLOCK_MIN 15u
 #define DRAFT_WMMA_S4_CUM_MIN 0.001f
 #define DRAFT_WMMA_S16_CUM_MIN 0.15f
@@ -190,13 +191,14 @@ static inline float draft_lane_cum_min(uint32_t lanes, bool whole, float residen
   return floor_ > base ? floor_ : base;
 }
 
-static inline float draft_lane_cum_min_for(uint32_t lanes, uint32_t block, bool whole, float resident_frac, float base)
+static inline float draft_lane_cum_min_for(uint32_t lanes, uint32_t block, bool whole, bool discrete,
+                                           float resident_frac, float base)
 {
   if (block >= DRAFT_WMMA_BLOCK_MIN && whole)
   {
     if (lanes <= 1)
       return 0.0f;
-    if (lanes <= 4)
+    if (lanes <= (discrete ? 2u : 4u))
       return DRAFT_WMMA_S4_CUM_MIN;
     if (lanes >= 9)
       return DRAFT_WMMA_S16_CUM_MIN;
