@@ -246,11 +246,12 @@ static void admit(Multi *m, const LaneMatch *lm, Gen *g, double saved_t0)
   ln->reused = ln->c->held.n;
 }
 
-/* admit waiting requests into IDLE lanes; pace to at most `max_admit` when actively decoding (0: unlimited) */
+/* admit waiting requests into IDLE lanes; pace synchronous disk slot loads to at most `max_admit` per decode round
+   (0: unlimited) while allowing fast in-memory IDLE admissions to coalesce into the next interleaved prefill batch */
 static void admit_waiting(Multi *m, int max_admit)
 {
-  int admitted = 0;
-  while (m->nwait && !m->fatal && !m->stdout_closed && (!max_admit || admitted < max_admit))
+  int io_admitted = 0;
+  while (m->nwait && !m->fatal && !m->stdout_closed && (!max_admit || io_admitted < max_admit))
   {
     if (!multi_count_state(m, IDLE))
       return;
@@ -274,7 +275,8 @@ static void admit_waiting(Multi *m, int max_admit)
         double saved_t0 = 0.0;
         Gen g = multi_wait_pop_front_t0(m, &saved_t0);
         admit(m, &lm, &g, saved_t0);
-        admitted++;
+        if (lm.slot_id >= 0)
+          io_admitted++;
         continue;
       }
     }
@@ -301,7 +303,8 @@ static void admit_waiting(Multi *m, int max_admit)
     const double saved_t0 = multi_wait_t0_at(m, picked_pos);
     multi_wait_remove_at(m, picked_pos);
     admit(m, &picked_lm, &g, saved_t0);
-    admitted++;
+    if (picked_lm.slot_id >= 0)
+      io_admitted++;
   }
 }
 

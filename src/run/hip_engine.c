@@ -142,7 +142,7 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
   return NULL;
 }
 
-#define OSMOS_SAMPLE_MAX 32
+#define OSMOS_SAMPLE_MAX 576
 
 Osmos *osmos_create(const OsmosModel *m, const OsmosOptions *o, char err[OSMOS_ERR])
 {
