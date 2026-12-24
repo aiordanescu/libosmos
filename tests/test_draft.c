@@ -113,10 +113,15 @@ int main(void)
   check(fabsf(draft_lane_cum_min(2, false, 0.33f, 0.1f) - 0.55f) < 1e-6f, "S=2 streamed floor 0.55");
   check(fabsf(draft_lane_cum_min(4, false, 0.33f, 0.1f) - 0.70f) < 1e-6f, "S=4 streamed floor 0.70");
   check(fabsf(draft_lane_cum_min(8, false, 0.85f, 0.1f) - 0.70f) < 1e-6f, "S=8 streamed floor 0.70");
-  /* draft_lane_cum_min_for: B>=15 whole WMMA tile floor at S=1 (0.0) and S=2 (0.001), fallback at S>=3 or streamed */
+  /* draft_lane_cum_min_for: B>=15 whole WMMA tile floor at S=1 (0.0), S=2..4 (0.001), S=5..8 (0.30), S>=9 (0.15) */
   check(fabsf(draft_lane_cum_min_for(1, 15, true, 1.0f, 0.1f) - 0.0f) < 1e-6f, "B=15 whole S=1 -> 0.0");
   check(fabsf(draft_lane_cum_min_for(2, 15, true, 1.0f, 0.1f) - 0.001f) < 1e-6f, "B=15 whole S=2 -> 0.001");
-  check(fabsf(draft_lane_cum_min_for(3, 15, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=15 whole S=3 -> 0.30");
+  check(fabsf(draft_lane_cum_min_for(3, 15, true, 1.0f, 0.1f) - 0.001f) < 1e-6f, "B=15 whole S=3 -> 0.001");
+  check(fabsf(draft_lane_cum_min_for(4, 15, true, 1.0f, 0.1f) - 0.001f) < 1e-6f, "B=15 whole S=4 -> 0.001");
+  check(fabsf(draft_lane_cum_min_for(5, 15, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=15 whole S=5 -> 0.30");
+  check(fabsf(draft_lane_cum_min_for(8, 15, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=15 whole S=8 -> 0.30");
+  check(fabsf(draft_lane_cum_min_for(9, 15, true, 1.0f, 0.1f) - 0.15f) < 1e-6f, "B=15 whole S=9 -> 0.15");
+  check(fabsf(draft_lane_cum_min_for(16, 15, true, 1.0f, 0.1f) - 0.15f) < 1e-6f, "B=15 whole S=16 -> 0.15");
   check(fabsf(draft_lane_cum_min_for(1, 15, false, 0.33f, 0.1f) - 0.45f) < 1e-6f, "B=15 streamed S=1 -> 0.45");
   check(fabsf(draft_lane_cum_min_for(2, 8, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=8 whole S=2 -> 0.30");
 
