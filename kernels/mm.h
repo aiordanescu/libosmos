@@ -54,7 +54,9 @@ constexpr int tile_sub_slab() {
 
 template <quant::Type T, class S, int CT>
 constexpr int tile_lds_halves() {
-  if constexpr (CT == 1 && (kRegAShape<T, S> || kBf16RegA<T> ||
+  // kRegAShape keeps the full slab LDS at CT == 1: sized to the partial sums alone, a one-token step measured slower on
+  // gfx1151 (plain decode, 1 stream: Qwen4 Q4_K_M -4%, MiniCPM5 -2%)
+  if constexpr (CT == 1 && (kBf16RegA<T> ||
                             (!osmos_cuda && T == quant::kNVFP4 && S::kSlab == quant::Block<T>::values)))
     return S::kPartHalves;
   constexpr int sl = tile_sub_slab<T, S, CT>();
