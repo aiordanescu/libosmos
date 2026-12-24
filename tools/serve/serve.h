@@ -85,8 +85,9 @@ void images_destroy(Images *s);
 typedef struct Server
 {
   Osmos *e;        /* the model's engine: its drafter when osmos_block is not 0 */
-  Slots *slots;    /* or NULL (--no-slots) */
-  bool slot_shared; /* opt-in (--slot-shared): checkpoint prefixes shared across conversations */
+  Slots *slots;         /* or NULL (--no-slots / --no-cache-prompt) */
+  bool slot_shared;     /* opt-in (--slot-shared): checkpoint prefixes shared across conversations */
+  bool no_cache_prompt; /* --no-cache-prompt: disable in-lane and slot prompt prefix reuse */
   uint32_t max_tokens, max_ctx;
   uint32_t round_tokens;   /* a decode step's most tokens: osmos_round_tokens after build */
   uint32_t read_batch_cap; /* max tokens in a multi-lane batched prefill when drafting (0: none) */
@@ -122,6 +123,7 @@ typedef struct Conv
   uint32_t share;      /* where this prompt leaves the conversation it shares most with: the read stops there
                           and the start is kept as one more (0: nowhere) */
   uint32_t prompt_len; /* held tokens computed with prompt math (held.n > prompt_len means decoded tokens appended) */
+  bool no_cache;       /* current/last request ran with cache=0: never reused or saved to Slots */
   const char *via;     /* held, rollback, prompt-point, user-point, slot, none */
   Point prompt;        /* last prompt's point, one token short of its end */
   Point user;          /* last user turn's point (GEN mark=, osmos-api's) */
@@ -158,6 +160,7 @@ void conv_set_aside(Conv *c, const Server *sv);
 void conv_keep_start(Conv *c, const Server *sv);
 void conv_share_with(Conv *c, const Server *sv, const int32_t *q, uint32_t m, const int32_t *p, uint32_t n);
 void conv_take_point(Conv *c, Point *pt, const char *what);
+void conv_take_point_back(Conv *c, Point *pt, uint32_t back, const char *what);
 uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t n);
 /* whether a rollback to its first k tokens takes prompt tokens with it, more than a drafted round's: another
    conversation's or an edit's, not its last prompt again */
@@ -176,6 +179,8 @@ bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32
                      uint32_t *row_out, char err[OSMOS_ERR]);
 
 /* build.c / multi.c */
+bool serve_auto_stream_ngram(uint64_t gpu0_room, uint64_t total_room, uint64_t weight_est, uint64_t engram_bytes,
+                             uint64_t base_kv_bytes, uint64_t lane_state_bytes, uint64_t budget_cap, bool multi_gpu);
 uint32_t serve_auto_kv_tokens(uint32_t max_ctx, int lanes, uint64_t start_room, uint64_t model_bytes,
                               uint64_t kv_page_bytes, uint64_t budget_cap, bool streams);
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR]);

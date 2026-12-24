@@ -115,6 +115,18 @@ bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS
   return s->e->fam->mark_save ? engine_named(s->e->fam, err, s->e->fam->mark_save(s->impl, out, bytes, err)) : oseq_save(s, out, bytes, err);
 }
 
+bool oseq_mark_save_back(const OsmosSeq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  if (!back)
+    return oseq_mark_save(s, out, bytes, err);
+  osmos_clear(err);
+  if (!s || !out)
+    return osmos_fail(err, "no sequence or buffer");
+  if (!s->e->fam->mark_save_back)
+    return engine_named(s->e->fam, err, osmos_fail(err, "mark_save_back unsupported for this family"));
+  return engine_named(s->e->fam, err, s->e->fam->mark_save_back(s->impl, back, out, bytes, err));
+}
+
 bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */

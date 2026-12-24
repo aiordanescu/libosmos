@@ -70,7 +70,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   const MgGeometry *geo = &m->w->geo;
   *facts = (OsmosFacts){"muse-glimmer", (uint32_t)geo->n_vocab, geo->native_ctx, MG_LOGIT_ROWS,
                         Q4X_DFLASH_WINDOW_MAX, false, 0, 0, false, true, (uint32_t)geo->n_embd, 0, 0, 0, 0, 0, 0,
-                        (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
+                        (uint32_t)geo->n_layers, (uint32_t)geo->n_embd, 0};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = mg_kv_page_bytes(geo, MG_KV_Q4_1);
   return m;
@@ -281,4 +281,6 @@ const OsmosFamily osmos_mg = {
     e_seed_window,
     e_calib_register,
     e_tap,
+    NULL,
+    NULL,
 };

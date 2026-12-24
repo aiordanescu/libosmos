@@ -158,7 +158,8 @@ void serve_cli_print_help(FILE *out)
         "  --adapter-layers lo:hi     Override adapter active layer range [lo, hi)\n"
         "  --lsa <maps>               Latent sparse attention maps (LFM3)\n"
         "  --keep N                   Keep top N experts/layer (requires --picks)\n"
-        "  --stream-ngram             Stream Qwen n-gram table from SSD\n"
+        "  --stream-ngram             Force streaming Qwen n-gram table from SSD (default: auto-resident when VRAM fits)\n"
+        "  --no-stream-ngram          Require Qwen n-gram table resident in VRAM (disable SSD fallback)\n"
         "  --no-guess                 Disable one-layer-ahead expert prefetch\n"
         "  --no-int8                  Disable int8 routed-expert decode path\n"
         "  --int4                     Opt-in whole-engine W4A4 execution (RHT32 + iu4 WMMA); a MoE's routed\n"
@@ -203,6 +204,7 @@ void serve_cli_print_help(FILE *out)
         "  --npu-share F              NPU share of layer pairs in (0, 1)\n\n"
         "Conversation slots & diagnostics:\n"
         "  --no-slots                 Disable RAM/disk conversation prefix cache\n"
+        "  --no-cache-prompt          Disable in-lane and slot prompt prefix reuse\n"
         "  --slot-shared              Checkpoint shared prefixes across chats/compactions (opt-in)\n"
         "  --slot-dir <dir>           Slot directory (default <model dir>/slots)\n"
         "  --slot-cap N               Max conversations in RAM (default 4)\n"
@@ -235,6 +237,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--version", &a->want_version},
       {"--no-guess", &a->no_guess},
       {"--stream-ngram", &a->stream_ngram},
+      {"--no-stream-ngram", &a->no_stream_ngram},
       {"--kv-q8", &a->kv_q8},
       {"--kv-q4", &a->kv_q4},
       {"--no-int8", &a->no_int8},
@@ -246,6 +249,7 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
       {"--profile", &a->profile},
       {"--stats", &a->stats},
       {"--no-slots", &a->no_slots},
+      {"--no-cache-prompt", &a->no_cache_prompt},
       {"--slot-shared", &a->sf.shared},
       {"--no-fit-hint", &a->no_fit_hint},
       {"--recur-prompt-split", &a->recur_prompt_split},
@@ -376,6 +380,8 @@ bool serve_cli_parse(int argc, char **argv, ServeArgs *a, char err[OSMOS_ERR])
   if (cd_ref && strcmp(cd_ref, "prev") && strcmp(cd_ref, "first"))
     return osmos_fail(err, "--recur-cd-ref '%s': expected 'prev' or 'first'", cd_ref);
   a->recur_cd_first = cd_ref && !strcmp(cd_ref, "first");
+  if (a->stream_ngram && a->no_stream_ngram)
+    return osmos_fail(err, "--stream-ngram and --no-stream-ngram are mutually exclusive");
   if (a->mmproj && a->vision_rows)
     return osmos_fail(err, "--vision and --vision-rows are mutually exclusive");
   a->vision_tokens = 0;

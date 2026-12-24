@@ -186,10 +186,9 @@ __global__ __launch_bounds__(kThreads) void conv_add_rms_kernel(const float* __r
   }
 }
 
-#if defined(__CUDACC__)
-// CUDA 1024-thread (4x256 parallel-load, zero-spill, 0-ULP bit-exact to 256-thread block_sum) wide conv+add+RMSNorm.
+// 1024-thread (4x256 parallel-load, zero-spill, 0-ULP bit-exact to 256-thread block_sum) wide conv+add+RMSNorm.
 template <bool X16, bool SKIP_ANCHOR>
-__global__ __launch_bounds__(1024, 1) void conv_add_rms_wide_cuda_kernel(
+__global__ __launch_bounds__(1024, 1) void conv_add_rms_wide_kernel(
     const float* __restrict__ x, uint32_t total, uint32_t out_rows, uint32_t block, uint32_t dim, uint32_t group,
     const float* __restrict__ base, const float* __restrict__ dyn, uint32_t dyn_stride, float* __restrict__ h,
     const float* __restrict__ w_next, float eps, float* __restrict__ xn, Q4xX16 side) {
@@ -269,7 +268,6 @@ __global__ __launch_bounds__(1024, 1) void conv_add_rms_wide_cuda_kernel(
     }
   }
 }
-#endif
 
 __global__ __launch_bounds__(kThreads) void ring_kernel(float* ring, uint32_t ring_rows, const float* x, uint32_t n,
                                                         uint32_t row, int32_t pos0) {
@@ -767,119 +765,11 @@ __device__ __forceinline__ void q4k_sub(const uint4& hdr, uint32_t g, float& d_o
   ndm_out = -quant::mul(quant::f16(dd >> 16), (float) mn);
 }
 
-#if !defined(__CUDACC__)
-constexpr uint32_t kSelWave = 32;
+// 16-warp (512-thread) coalesced candidate selector: 1 warp per candidate (k <= 16) bursts 512-byte coalesced
+// succ[cand] chunks into LDS/SMEM in parallel while threads 0..255 build ph[0..255], then lane 0 of each warp
+// accumulates in exact ascending i = 0..rank-1 order (0-ULP bit-exact, ~10x faster on BF16 rank=256).
 template <int CB>
-__global__ __launch_bounds__(kSelWave) void select_lanes_kernel(
-    const float* __restrict__ val, const int32_t* __restrict__ idx, uint32_t rows, uint32_t k,
-    const float* __restrict__ hp, uint32_t rank, const uint8_t* __restrict__ pred, const uint8_t* __restrict__ succ,
-    uint32_t vocab, const int32_t* __restrict__ anchors, int32_t anchor0, float post_softcap,
-    int32_t* __restrict__ path) {
-  __shared__ float ph[kSelStage];
-  const uint32_t ln = blockIdx.x, lane = threadIdx.x;
-  const uint64_t rb = CB == kCbBf16 ? (uint64_t) rank * 2u
-                      : CB == kCbQ4K ? (uint64_t) (rank / QTYPE_Q4_K_VALUES) * QTYPE_Q4_K_BYTES
-                                     : (uint64_t) (rank / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
-  const uint64_t row_off = (uint64_t) ln * rows;
-  const float* lval = val + row_off * k;
-  const int32_t* lidx = idx + row_off * k;
-  const float* lhp = hp + row_off * rank;
-  int32_t* lpath = path + row_off;
-  int32_t prev = anchors ? anchors[ln] : anchor0;
-  for (uint32_t j = 0; j < rows; j++) {
-    const bool prev_ok = prev >= 0 && (uint32_t) prev < vocab;
-    const int32_t cand = lane < k ? lidx[(uint64_t) j * k + lane] : -1;
-    const bool cand_ok = prev_ok && lane < k && cand >= 0 && (uint32_t) cand < vocab;
-    const uint8_t* p_row = prev_ok ? pred + (uint64_t) (uint32_t) prev * rb : nullptr;
-    const uint8_t* s_row = cand_ok ? succ + (uint64_t) (uint32_t) cand * rb : nullptr;
-    const float* hp_j = lhp + (uint64_t) j * rank;
-    float s = 0.0f;
-    if (prev_ok) {
-      for (uint32_t r0 = 0; r0 < rank; r0 += kSelStage) {
-        const uint32_t chunk = rank - r0 < kSelStage ? rank - r0 : kSelStage;
-        const uint32_t nblk = chunk / Q4X_KV_BLOCK;
-        if constexpr (CB == kCbQ4K) {
-          const uint8_t* pb = p_row + (uint64_t) (r0 / QTYPE_Q4_K_VALUES) * QTYPE_Q4_K_BYTES;
-          const uint4 hdr = *(const uint4*) pb;
-          for (uint32_t b = 0; b < 8u; b++) {
-            float d, ndm;
-            q4k_sub(hdr, b, d, ndm);
-            const int q = (int) ((pb[16u + (b >> 1) * 32u + lane] >> (4u * (b & 1u))) & 0x0Fu);
-            const uint32_t off = b * 32u;
-            ph[off + lane] = fmaf(d, (float) q, ndm) * hp_j[r0 + off + lane];
-          }
-        } else {
-          for (uint32_t b = 0; b < nblk; b++) {
-            const uint32_t off = b * Q4X_KV_BLOCK;
-            if constexpr (CB == kCbBf16) {
-              const float pv = __uint_as_float((uint32_t) ((const uint16_t*) p_row)[r0 + off + lane] << 16);
-              ph[off + lane] = pv * hp_j[r0 + off + lane];
-            } else {
-              const uint8_t* pb = p_row + (uint64_t) ((r0 + off) / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
-              const float ps = __half2float(*(const __half*) pb);
-              ph[off + lane] = (ps * (float) (int8_t) pb[2 + lane]) * hp_j[r0 + off + lane];
-            }
-          }
-        }
-        __syncthreads();
-        if (cand_ok) {
-          if constexpr (CB == kCbQ4K) {
-            const uint8_t* sb = s_row + (uint64_t) (r0 / QTYPE_Q4_K_VALUES) * QTYPE_Q4_K_BYTES;
-            const uint4 hdr = *(const uint4*) sb;
-            for (uint32_t b = 0; b < 8u; b++) {
-              float d, ndm;
-              q4k_sub(hdr, b, d, ndm);
-              const uint8_t* qs = sb + 16u + (b >> 1) * 32u;
-              const uint32_t sh4 = 4u * (b & 1u), off = b * 32u;
-#pragma unroll 8
-              for (uint32_t i = 0; i < 32u; i++)
-                s = s + ph[off + i] * fmaf(d, (float) ((qs[i] >> sh4) & 0x0Fu), ndm);
-            }
-          } else {
-            for (uint32_t b = 0; b < nblk; b++) {
-              const uint32_t off = b * Q4X_KV_BLOCK;
-              if constexpr (CB == kCbBf16) {
-                const uint16_t* sb = (const uint16_t*) s_row + r0 + off;
-#pragma unroll 8
-                for (uint32_t i = 0; i < Q4X_KV_BLOCK; i++)
-                  s = s + ph[off + i] * __uint_as_float((uint32_t) sb[i] << 16);
-              } else {
-                const uint8_t* sb = s_row + (uint64_t) ((r0 + off) / Q4X_KV_BLOCK) * Q4X_KV_BLOCK_BYTES;
-                const float ss = __half2float(*(const __half*) sb);
-#pragma unroll 8
-                for (uint32_t i = 0; i < Q4X_KV_BLOCK; i++)
-                  s = s + ph[off + i] * (ss * (float) (int8_t) sb[2 + i]);
-              }
-            }
-          }
-        }
-        __syncthreads();
-      }
-    }
-    float sc = -INFINITY;
-    int32_t best_c = INT32_MAX;
-    if (cand_ok) {
-      float v = lval[(uint64_t) j * k + lane] + s;
-      if (post_softcap > 0.0f) v = post_softcap * tanhf(v / post_softcap);
-      if (!isnan(v)) sc = v, best_c = (int32_t) lane;
-    }
-    // wave-wide best (highest finite/inf score, lowest candidate index on ties; INT32_MAX means no valid candidate)
-    for (int o = 16; o > 0; o >>= 1) {
-      const float os = __shfl_xor(sc, o, 32);
-      const int32_t oc = __shfl_xor(best_c, o, 32);
-      if (oc != INT32_MAX && (best_c == INT32_MAX || os > sc || (os == sc && oc < best_c))) sc = os, best_c = oc;
-    }
-    const int32_t pick = best_c != INT32_MAX ? lidx[(uint64_t) j * k + (uint32_t) best_c] : -1;
-    if (lane == 0) lpath[j] = pick;
-    prev = pick;
-  }
-}
-#else
-// CUDA 16-warp (512-thread) coalesced candidate selector: 1 warp per candidate (k <= 16) bursts 512-byte coalesced
-// succ[cand] chunks into SMEM in parallel while threads 0..255 build ph[0..255], then lane 0 of each warp accumulates
-// in exact ascending i = 0..rank-1 order (0-ULP bit-exact to select_lanes_kernel, ~10x faster on BF16 rank=256).
-template <int CB>
-__global__ __launch_bounds__(512) void select_lanes_cuda_kernel(
+__global__ __launch_bounds__(512) void select_lanes_kernel(
     const float* __restrict__ val, const int32_t* __restrict__ idx, uint32_t rows, uint32_t k,
     const float* __restrict__ hp, uint32_t rank, const uint8_t* __restrict__ pred, const uint8_t* __restrict__ succ,
     uint32_t vocab, const int32_t* __restrict__ anchors, int32_t anchor0, float post_softcap,
@@ -1014,7 +904,6 @@ __global__ __launch_bounds__(512) void select_lanes_cuda_kernel(
     prev = sh_pick;
   }
 }
-#endif
 
 template <bool X16, bool SKIP_ANCHOR>
 bool launch_conv_add_rms(uint32_t blocks, bool narrow, const float* x, uint32_t total, uint32_t out_rows,
@@ -1024,15 +913,9 @@ bool launch_conv_add_rms(uint32_t blocks, bool narrow, const float* x, uint32_t 
   if (narrow)
     conv_add_rms_kernel<X16, SKIP_ANCHOR, kConvRmsNarrow><<<blocks, kThreads, 0, s>>>(
         x, total, out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-  else {
-#if defined(__CUDACC__)
-    conv_add_rms_wide_cuda_kernel<X16, SKIP_ANCHOR><<<blocks, 1024, 0, s>>>(
+  else
+    conv_add_rms_wide_kernel<X16, SKIP_ANCHOR><<<blocks, 1024, 0, s>>>(
         x, total, out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-#else
-    conv_add_rms_kernel<X16, SKIP_ANCHOR, kConvRmsWide><<<blocks, kThreads, 0, s>>>(
-        x, total, out_rows, block, dim, group, base, dyn, dyn_stride, h, w_next, eps, xn, sd);
-#endif
-  }
   return ok();
 }
 
@@ -1290,15 +1173,9 @@ extern "C" bool q4x_df_select(const float* val, const int32_t* idx, uint32_t row
       rank % Q4X_KV_BLOCK || !vocab || anchor < 0 || (uint32_t) anchor >= vocab || !std::isfinite(post_softcap) ||
       !(post_softcap >= 0.0f))
     return false;
-#if defined(__CUDACC__)
-  select_lanes_cuda_kernel<kCbQ8><<<1, 512, 0, st(stream)>>>(val, idx, rows, k, hp, rank, (const uint8_t*) pred,
-                                                             (const uint8_t*) succ, vocab, nullptr, anchor,
-                                                             post_softcap, path);
-#else
-  select_lanes_kernel<kCbQ8><<<1, kSelWave, 0, st(stream)>>>(val, idx, rows, k, hp, rank, (const uint8_t*) pred,
-                                                             (const uint8_t*) succ, vocab, nullptr, anchor,
-                                                             post_softcap, path);
-#endif
+  select_lanes_kernel<kCbQ8><<<1, 512, 0, st(stream)>>>(val, idx, rows, k, hp, rank, (const uint8_t*) pred,
+                                                        (const uint8_t*) succ, vocab, nullptr, anchor, post_softcap,
+                                                        path);
   return ok();
 }
 
@@ -1310,37 +1187,20 @@ extern "C" bool q4x_df_select_lanes_typed(const float* val, const int32_t* idx, 
       k > Q4X_DF_TOPK || !rank || rank % Q4X_KV_BLOCK || !vocab || !std::isfinite(post_softcap) ||
       !(post_softcap >= 0.0f))
     return false;
-#if defined(__CUDACC__)
   if (cb_type == QTYPE_Q8_0)
-    select_lanes_cuda_kernel<kCbQ8><<<lanes, 512, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
-                                                                   (const uint8_t*) pred, (const uint8_t*) succ, vocab,
-                                                                   anchors, -1, post_softcap, path);
+    select_lanes_kernel<kCbQ8><<<lanes, 512, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
+                                                              (const uint8_t*) pred, (const uint8_t*) succ, vocab,
+                                                              anchors, -1, post_softcap, path);
   else if (cb_type == QTYPE_BF16)
-    select_lanes_cuda_kernel<kCbBf16><<<lanes, 512, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
-                                                                     (const uint8_t*) pred, (const uint8_t*) succ,
-                                                                     vocab, anchors, -1, post_softcap, path);
+    select_lanes_kernel<kCbBf16><<<lanes, 512, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
+                                                                (const uint8_t*) pred, (const uint8_t*) succ, vocab,
+                                                                anchors, -1, post_softcap, path);
   else if (cb_type == QTYPE_Q4_K && (rank % QTYPE_Q4_K_VALUES) == 0u)
-    select_lanes_cuda_kernel<kCbQ4K><<<lanes, 512, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
-                                                                    (const uint8_t*) pred, (const uint8_t*) succ,
-                                                                    vocab, anchors, -1, post_softcap, path);
+    select_lanes_kernel<kCbQ4K><<<lanes, 512, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
+                                                               (const uint8_t*) pred, (const uint8_t*) succ, vocab,
+                                                               anchors, -1, post_softcap, path);
   else
     return false;
-#else
-  if (cb_type == QTYPE_Q8_0)
-    select_lanes_kernel<kCbQ8><<<lanes, kSelWave, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
-                                                                   (const uint8_t*) pred, (const uint8_t*) succ, vocab,
-                                                                   anchors, -1, post_softcap, path);
-  else if (cb_type == QTYPE_BF16)
-    select_lanes_kernel<kCbBf16><<<lanes, kSelWave, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
-                                                                     (const uint8_t*) pred, (const uint8_t*) succ,
-                                                                     vocab, anchors, -1, post_softcap, path);
-  else if (cb_type == QTYPE_Q4_K && (rank % QTYPE_Q4_K_VALUES) == 0u)
-    select_lanes_kernel<kCbQ4K><<<lanes, kSelWave, 0, st(stream)>>>(val, idx, rows_per_lane, k, hp, rank,
-                                                                    (const uint8_t*) pred, (const uint8_t*) succ,
-                                                                    vocab, anchors, -1, post_softcap, path);
-  else
-    return false;
-#endif
   return ok();
 }
 

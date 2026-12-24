@@ -386,7 +386,7 @@ bool q4x_moe_shared(Q4xForward *f, const Q4xLayer *L, uint32_t n)
     return ok;
   }
   const Q4xX16 side_b = {b->x16b, b->overflow, sff, 0};
-  const Q4xX16 *sw_side = side_stream ? (sh_down_mm ? &side_b : NULL) : q4x_side(f, n, sff, &sd);
+  const Q4xX16 *sw_side = sh_down_mm ? (side_stream ? &side_b : q4x_side(f, n, sff, &sd)) : NULL;
   const bool need_shg = !sh_down_mm || (!side_stream && n > MM_MAX_TOKENS) ||
                         (f->recur && f->visit && recur_lora_on(f->recur, f->visit, Q4X_SITE_SH_DOWN));
   const bool ok = q4x_mat2(f, L->sh_gate, sff, b->shg, sff, L->sh_up, sff, b->shu, sff, D, b->mixed, D, n,

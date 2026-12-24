@@ -9,6 +9,7 @@
 #include "osmos/model/adapter.h"
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
+#include "osmos/model/qtype.h"
 #include "osmos/q4x/dflash.h"
 #include "osmos/q4x/dflash_llama.h"
 #include "osmos/q4x/forward.h"
@@ -77,7 +78,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
                         geo->native_ctx > 0 ? (uint32_t)geo->native_ctx : 0,
                         osmos_stream_round_tokens(geo->n_experts, geo->n_used), 0, true,
                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0,
-                        (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
+                        (uint32_t)geo->n_layers, (uint32_t)geo->n_embd, 0};
   facts->seed_window = facts->native_ctx; /* the MTP head's cache: every position seeded, as llama.cpp's process() */
   facts->vision = q4x_vision(geo, NULL), facts->embd = (uint32_t)geo->n_embd; /* (interleaved M-RoPE: image rows) */
   osmos_gguf_bytes(m->g, m->table, &facts->model_bytes, &facts->int4_bytes);
@@ -86,6 +87,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
     n_attn += !geo->recurrent[l];
   facts->kv_page_bytes = q4x_kv_page_bytes(geo, geo->has_mtp, n_attn);
   facts->lane_state_bytes = 600ull << 20; /* DeltaNet recurrent state + QSA per lane */
+  facts->engram_bytes = m->w->ple_table ? m->w->ple_table->bytes : 0;
   if (!facts->native_ctx)
     return osmos_fail(err, "qwen4exp.context_length: missing"), m_close(m), NULL;
   return m;
@@ -121,6 +123,8 @@ static uint64_t q4x_total_need_est(const Model *m, const OsmosOptions *o, bool h
   uint64_t raw_b = 0, w4_b = 0;
   osmos_gguf_bytes(m->g, m->table, &raw_b, &w4_b);
   uint64_t bytes = (o->int4 && !o->int4_dense && w4_b) ? w4_b : raw_b;
+  if (o->stream_ngram && m->w->ple_table && m->w->ple_table->bytes < bytes)
+    bytes -= m->w->ple_table->bytes;
   if (o->dense_quant != OSMOS_DQ_NONE)
   {
     const Q4xWeights *w = m->w;
@@ -158,6 +162,12 @@ static uint64_t q4x_total_need_est(const Model *m, const OsmosOptions *o, bool h
   bytes += (uint64_t)kv_pages_for(kvt, KV_PAGE_TOKENS) * q4x_kv_page_bytes(geo, has_mtp, n_attn);
   if (o->drafter && !inline_mtp)
     bytes += osmos_file_bytes(o->drafter);
+  if (has_mtp && geo->n_embd % QTYPE_Q4_0_VALUES == 0)
+  {
+    const uint64_t dv = (uint64_t)Q4X_MTP_VOCAB < (uint64_t)geo->n_vocab ? (uint64_t)Q4X_MTP_VOCAB
+                                                                         : (uint64_t)geo->n_vocab;
+    bytes += dv * ((uint64_t)geo->n_embd / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
+  }
   const uint32_t nl = o->lanes ? o->lanes : 1u;
   return bytes + (uint64_t)nl * (600ull << 20) + (2ull << 30);
 }
@@ -365,6 +375,11 @@ static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[
 }
 
 static void e_tap(void *p, OsmosTapFn fn, void *ctx) { q4x_forward_tap(((Eng *)p)->f, fn, ctx); }
+static bool e_can_mark_back(const void *p) { return q4x_forward_can_mark_back(((const Eng *)p)->f); }
+static bool s_mark_save_back(const void *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return q4x_seq_mark_save_back(s, back, out, bytes, err);
+}
 
 const OsmosFamily osmos_q4x = {
     "qwen4exp",
@@ -389,4 +404,6 @@ const OsmosFamily osmos_q4x = {
     e_seed_window, /* built drafter's window: DFlash2's sliding window (2048), or MTP's native_ctx */
     e_calib_register,
     e_tap,
+    e_can_mark_back,
+    s_mark_save_back,
 };

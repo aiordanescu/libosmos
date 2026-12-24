@@ -76,7 +76,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   /* seed_window: a DFlash2 drafter's context the prompt's last Q4X_DFLASH_WINDOW_MAX positions (its sliding window at
      most, the loader's check) - 0 would leave every prompt unseeded, a drafted turn refused */
   *facts = (OsmosFacts){"lfm3", (uint32_t)geo->n_vocab, geo->native_ctx, LFM3_LOGIT_ROWS, Q4X_DFLASH_WINDOW_MAX, false,
-                        0, 0, false, false, 0, 0, 0, 0, 0, 0, 0, (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
+                        0, 0, false, false, 0, 0, 0, 0, 0, 0, 0, (uint32_t)geo->n_layers, (uint32_t)geo->n_embd, 0};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = lfm3_kv_page_bytes(geo, m->lsa != NULL);
   return m;
@@ -248,4 +248,6 @@ const OsmosFamily osmos_lfm3 = {
     e_seed_window,
     e_calib_register,
     e_tap,
+    NULL,
+    NULL,
 };

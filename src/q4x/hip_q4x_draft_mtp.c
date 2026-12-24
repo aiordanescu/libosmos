@@ -166,7 +166,7 @@ static bool seed_chunk(Q4xForward *f, Q4xSeq *const *todo_s, const int32_t *todo
   ok = ok && hipMemcpyAsync(f->b.tok, f->b.pin_tok, total * 4, hipMemcpyHostToDevice, f->s0) == hipSuccess &&
        q4x_pin_sent(f) && head_emb(f, (uint32_t)total) && seed_rows(f, todo_s, todo_from, todo_to, ntodo) &&
        head_in(f, (uint32_t)total, m->hin, NULL) &&
-       q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, NULL, (uint32_t)total, false) &&
+       q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, NULL, (uint32_t)total, false, true) &&
        q4x_attention_kv(f, L, c, ntodo, (uint32_t)total);
   for (uint32_t i = 0; ok && i < ntodo; i++)
   {
@@ -335,14 +335,23 @@ static bool step(Q4xForward *f, Q4xSeq *const *s, const int32_t *tok, const int3
     c[i] = (Q4xCache){f->mkc_pool, f->mvc_pool, f->mixk_pool, s[i]->mixr, s[i]->kv.d_pages, pos[i], i, 1, NULL};
   memcpy(m->tok_host, tok, n * sizeof *tok);
   draft_tables(f, s, pos, n, c);
+  const bool use_mm_head = f->mtp_head && n > MV_MAX_TOKENS && n <= MM_MAX_TOKENS &&
+                           mm_known(f->mtp_head_type) && mm_fits(f->mtp_head_type, dv, D);
+  const bool head_x16 =
+      use_mm_head || (!f->mtp_head && n <= MM_MAX_TOKENS && q4x_mm_takes(f, f->w->output, dv, D, D, dv));
   const bool ok =
       q4x_embed_rows(f, m->tok_dev, n, m->emb) && head_in(f, n, hin, h_idx) &&
-      q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, false) &&
+      q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, false, true) &&
       q4x_attention(f, L, c, n, n) && /* each block's output into b.h in the next mixer's norm launch */
-      q4x_mix(f, L->hc_ffn_norm, L->hc_ffn_down, L->hc_ffn_up, L->hc_ffn_inject, n, true) &&
+      q4x_mix(f, L->hc_ffn_norm, L->hc_ffn_down, L->hc_ffn_up, L->hc_ffn_inject, n, true, true) &&
       q4x_moe_shared(f, L, n) && q4x_moe(f, L, n, NULL) &&
-      q4x_mix(f, mtp->head_norm, mtp->head_down, mtp->head_up, NULL, n, true) &&
-      q4x_mat(f, f->w->output, dv, D, b->mixed, D, n, m->logits, dv, n <= MM_MAX_TOKENS) && /* the head mixer's x16 */
+      q4x_mix(f, mtp->head_norm, mtp->head_down, mtp->head_up, NULL, n, true, head_x16) &&
+      (use_mm_head
+           ? mm_tokens(f->mtp_head_type, f->mtp_head, dv, m->logits, dv, NULL, 0, NULL, 0, D, b->mixed, D, n, b->x16,
+                       b->overflow, true, f->s0)
+       : f->mtp_head
+           ? mv_strided(f->mtp_head_type, f->mtp_head, dv, D, b->mixed, D, n, m->logits, dv, f->s0)
+           : q4x_mat(f, f->w->output, dv, D, b->mixed, D, n, m->logits, dv, head_x16)) &&
       q4x_top_fast(m->logits, dv, n, dv, m->id_dev, m->p_dev, m->top_part, f->s0) &&
       gpu_stream_wait(f->wait_ev, f->s0, true);
   if (!ok)
@@ -389,7 +398,9 @@ bool q4x_mtp_draft_all(Q4xForward *f, Q4xSeq *const *s, const int32_t *y, uint32
   int32_t tok[Q4X_MAX_RUNS], pos[Q4X_MAX_RUNS], id[Q4X_MAX_RUNS];
   float cum[Q4X_MAX_RUNS], p[Q4X_MAX_RUNS];
   DraftRound rd[Q4X_MAX_RUNS]; /* each drafting sequence's round so far (draft_depth_*) */
-  const DraftDepth depth = Q4X_MTP_DEPTH;
+  float row_cost = 0.0f, step_cost = 0.0f, gamma = 0.0f;
+  q4x_mtp_depth_costs(n, f->int4, f->mtp_head != NULL, &row_cost, &step_cost, &gamma);
+  const DraftDepth depth = {row_cost, step_cost, gamma};
   int32_t *const saved_ovf = f->b.overflow;
   f->b.overflow = f->df_overflow;
   bool ok = true, ovf_hit = false;

@@ -20,6 +20,7 @@
 struct Osmos
 {
   bool apart;
+  bool can_mark_back;
   uint32_t block;
 };
 
@@ -46,6 +47,7 @@ static int g_save_calls = 0;
 
 bool gpu_alive(void) { return true; }
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
+bool osmos_can_mark_back(const Osmos *e) { return e && e->can_mark_back; }
 uint32_t osmos_block(const Osmos *e) { return e ? e->block : 0; }
 
 bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
@@ -130,6 +132,22 @@ bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS
   memcpy(out, v, sizeof v);
   const int32_t need_lo = s->pos > g_window ? s->pos - g_window : 0;
   g_marks++, g_marks_full += s->dlo <= need_lo && s->dhi >= s->pos;
+  return true;
+}
+
+bool oseq_mark_save_back(const OsmosSeq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  if (!back)
+    return oseq_mark_save(s, out, bytes, err);
+  if (g_fail_mark_save)
+    return osmos_fail(err, "injected mark save fail");
+  assert(s && s->e && s->e->can_mark_back && (int32_t)back < s->pos);
+  assert(bytes == sizeof(int32_t) * 3);
+  const int32_t pos = s->pos - (int32_t)back;
+  int32_t v[3] = {pos, s->decoded_math ? 1 : 0, s->dec_from};
+  memcpy(out, v, sizeof v);
+  const int32_t need_lo = pos > g_window ? pos - g_window : 0;
+  g_marks++, g_marks_full += s->dlo <= need_lo && s->dhi == pos;
   return true;
 }
 
@@ -1026,9 +1044,114 @@ int main(void)
     /* a cut past the reach is no rollback */
     g_reach = 20;
     assert(!conv_drops_prompt(&r, 10));
+    /* 21) Conv.no_cache & Server.no_cache_prompt block conv_reach, conv_set_aside, and conv_continue reuse */
+    g_reach = 100;
+    assert(conv_restart(&r, &v20) && conv_continue(&r, &v20, a, 80) && conv_read(&r, &v20, G(a), 80, 80, 0, false, &row));
+    r.no_cache = true;
+    assert(conv_reach(&r, &v20, a, 80) == 0);
+    const uint32_t ram_before = slots_in_ram(s20);
+    conv_set_aside(&r, &v20);
+    assert(slots_in_ram(s20) == ram_before);
+    /* next normal request on the same lane must not reuse r's uncacheable state (may still load Slots if present) */
+    assert(conv_continue(&r, &v20, b, 80) && !r.no_cache && strcmp(r.via, "rollback") != 0 && strcmp(r.via, "held") != 0);
+    v20.no_cache_prompt = true;
+    assert(conv_reach(&r, &v20, b, 80) == 0);
+    v20.no_cache_prompt = false;
     conv_destroy(&r);
     g_reach = 0, eng.apart = true;
     slots_destroy(s20);
+  }
+
+  /* 22) osmos_can_mark_back eliminates the (n-1)+1 prefill split on reads_apart engines in solo & batched prefill
+         while preserving prompt mark position (n-1), full drafter window at n-1, final seed to n, and mark_load */
+  {
+    eng.apart = true, eng.can_mark_back = true;
+    Server v22 = sv;
+    v22.window = 32;
+    g_window = 32;
+    int32_t p22[120], q22[120];
+    for (int t = 0; t < 120; t++)
+      p22[t] = 70000 + t, q22[t] = 71000 + t;
+
+    /* solo conv_read: 1 osmos_read, mark saved at n-1 with full window, final seed to n, next turn loads prompt-point */
+    for (int with_mark = 0; with_mark < 2; with_mark++)
+    {
+      assert(conv_restart(&c, &v22) && conv_continue(&c, &v22, p22, 100));
+      g_plain_reads = 0, g_marks = 0, g_marks_full = 0;
+      assert(conv_read(&c, &v22, G(p22), 100, 100, with_mark ? 60 : 0, true, &row));
+      assert(g_plain_reads == (uint32_t)(1 + with_mark));
+      assert(c.prompt.n == 99 && c.held.n == 100 && row == (with_mark ? 39u : 99u));
+      assert(g_marks == 1 + with_mark && g_marks_full == g_marks);
+      assert(c.s->dhi == 100 && c.s->dlo <= 68);
+      append_decoded(&c, 79999);
+      assert(conv_continue(&c, &v22, p22, 120));
+      assert(c.held.n == 99 && !strcmp(c.via, "prompt-point") && !c.s->decoded_math);
+    }
+
+    /* solo conv_read with window == 0 and seed == true must NOT call oseq_seed at all */
+    v22.window = 0, g_window = 0;
+    assert(conv_restart(&c, &v22) && conv_continue(&c, &v22, p22, 40));
+    g_plain_reads = 0;
+    assert(conv_read(&c, &v22, G(p22), 40, 40, 0, true, &row));
+    assert(g_plain_reads == 1 && c.prompt.n == 39 && !c.s->seeded);
+
+    /* conv_read_batch: 2 finishing lanes in 1 osmos_read, full drafter window at n-1, final seed to n, scattered rows */
+    v22.window = 32, g_window = 32;
+    Conv b1, b2;
+    assert(conv_create(&b1, &v22) && conv_create(&b2, &v22));
+    Conv *two[2] = {&b1, &b2};
+    const Gen g1 = {.ids = p22, .n = 40, .spec = 1}, g2 = {.ids = q22, .n = 60, .spec = 1};
+    const Gen *const gs[2] = {&g1, &g2};
+    const uint32_t ks[2] = {40, 60};
+    uint32_t rows[2] = {0, 0};
+    g_plain_reads = 0, g_marks = 0, g_marks_full = 0;
+    assert(conv_read_batch(two, gs, ks, 2, &v22, rows, err));
+    assert(g_plain_reads == 1 && rows[0] == 39 && rows[1] == 99);
+    assert(b1.prompt.n == 39 && b2.prompt.n == 59 && g_marks == 2 && g_marks_full == 2);
+    assert(b1.s->dhi == 40 && b2.s->dhi == 60);
+
+    /* conv_read_batch with lane 0 already at n-1 (k==1) and lane 1 at 0 (k==60): still 1 osmos_read */
+    assert(conv_restart(&b1, &v22) && conv_restart(&b2, &v22));
+    assert(conv_read(&b1, &v22, &g1, 39, 40, 0, true, &row) && b1.held.n == 39 && b1.prompt.n == 39);
+    const uint32_t ks2[2] = {1, 60};
+    g_plain_reads = 0, g_marks = 0, g_marks_full = 0;
+    assert(conv_read_batch(two, gs, ks2, 2, &v22, rows, err));
+    assert(g_plain_reads == 1 && rows[0] == 0 && rows[1] == 60 && b1.prompt.n == 39 && b2.prompt.n == 59);
+    assert(g_marks == 1 && g_marks_full == 1 && b1.s->dhi == 40 && b2.s->dhi == 60);
+
+    conv_destroy(&b2);
+    conv_destroy(&b1);
+    eng.can_mark_back = false, g_window = 0;
+  }
+
+  /* 23) no_cache / no_cache_prompt skips (n-1)+1 split, prompt mark, and read point even without can_mark_back */
+  {
+    eng.apart = true, eng.can_mark_back = false;
+    int32_t p23[80], q23[80];
+    for (int t = 0; t < 80; t++)
+      p23[t] = 80000 + t, q23[t] = 81000 + t;
+    assert(conv_restart(&c, &sv));
+    c.read_every = 16;
+    c.no_cache = true;
+    g_plain_reads = 0, g_marks = 0;
+    assert(conv_read(&c, &sv, G(p23), 80, 80, 0, false, &row));
+    assert(g_plain_reads == 1 && g_marks == 0 && c.prompt.n == 0 && c.read.n == 0 && row == 79);
+
+    Server v23 = sv;
+    v23.no_cache_prompt = true;
+    Conv b1, b2;
+    assert(conv_create(&b1, &v23) && conv_create(&b2, &v23));
+    b1.read_every = 16, b2.read_every = 16;
+    Conv *two[2] = {&b1, &b2};
+    const Gen g1 = {.ids = p23, .n = 40}, g2 = {.ids = q23, .n = 40};
+    const Gen *const gs[2] = {&g1, &g2};
+    const uint32_t ks[2] = {40, 40};
+    uint32_t rows[2] = {0, 0};
+    g_plain_reads = 0, g_marks = 0;
+    assert(conv_read_batch(two, gs, ks, 2, &v23, rows, err));
+    assert(g_plain_reads == 1 && g_marks == 0 && b1.prompt.n == 0 && b2.prompt.n == 0 && rows[0] == 39 && rows[1] == 79);
+    conv_destroy(&b2);
+    conv_destroy(&b1);
   }
 
   conv_destroy(&c);

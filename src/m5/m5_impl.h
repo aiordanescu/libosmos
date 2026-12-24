@@ -6,6 +6,7 @@
 
 #include "osmos/cpu/lane.h"
 #include "osmos/gpu/bufs.h"
+#include "osmos/gpu/graph.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mm.h"
@@ -217,11 +218,11 @@ struct M5Forward
   void *tap_arg;
   GpuBufs bufs;
 
-  /* Per-stage CUDA Graph cache for decode (whole=yes, !read; dense ix_bucket=0 and power-of-2 sparse buckets) */
-#define M5_GRAPH_CAP 16
+  /* Per-stage GPU Graph cache for decode (whole=yes, !read; dense ix_bucket=0 and power-of-2 sparse buckets) */
+#define M5_GRAPH_CAP 64
   struct M5GraphEntry
   {
-    uint32_t k0, k1, k2, ix_bucket;
+    uint32_t k0, k1, k2, ix_bucket, hits;
     bool flag;
     void *exec; /* hipGraphExec_t */
   } graphs[M5_GRAPH_CAP], mtp_graphs[M5_GRAPH_CAP];
@@ -375,20 +376,60 @@ static inline bool m5_repacks_q5k(const M5Forward *f, const GgufTensor *t)
 }
 
 #ifdef OSMOS_HAS_CUDA_GRAPHS
-/* Lookup, capture-and-cache (FIFO eviction at M5_GRAPH_CAP), or launch a CUDA Graph on st.
+/* Lookup, warm-up gate, capture-and-cache (LRU eviction at M5_GRAPH_CAP), or launch a GPU Graph on st.
    On capture refusal, sets *graphs_off = true, clears hipGetLastError, sets *graphed = false, and returns true so
    the caller falls back cleanly to eager execution on the same step. */
 static inline bool m5_graph_exec(struct M5GraphEntry *cache, uint32_t *n_cache, bool *graphs_off, void *st,
-                                 struct M5GraphEntry key, bool (*capture)(void *ctx), void *ctx, bool *graphed)
+                                 struct M5GraphEntry key, uint32_t warm_need, bool (*capture)(void *ctx), void *ctx,
+                                 bool *graphed)
 {
   *graphed = false;
+  uint32_t hit = UINT32_MAX;
   for (uint32_t i = 0; i < *n_cache; i++)
     if (cache[i].k0 == key.k0 && cache[i].k1 == key.k1 && cache[i].k2 == key.k2 &&
         cache[i].ix_bucket == key.ix_bucket && cache[i].flag == key.flag)
     {
-      *graphed = true;
-      return hipGraphLaunch((hipGraphExec_t)cache[i].exec, (hipStream_t)st) == hipSuccess;
+      hit = i;
+      break;
     }
+  if (hit != UINT32_MAX)
+  {
+    struct M5GraphEntry e = cache[hit];
+    if (hit + 1u < *n_cache)
+      memmove(&cache[hit], &cache[hit + 1u], (*n_cache - 1u - hit) * sizeof cache[0]);
+    cache[*n_cache - 1u] = e;
+    hit = *n_cache - 1u;
+    if (cache[hit].exec)
+    {
+      *graphed = true;
+      return hipGraphLaunch((hipGraphExec_t)cache[hit].exec, (hipStream_t)st) == hipSuccess;
+    }
+    cache[hit].hits++;
+    if (cache[hit].hits < warm_need)
+      return true;
+  }
+  else if (warm_need > 1u)
+  {
+    if (*n_cache == M5_GRAPH_CAP)
+    {
+      uint32_t ev = 0u;
+      for (uint32_t i = 0; i < M5_GRAPH_CAP; i++)
+        if (!cache[i].exec)
+        {
+          ev = i;
+          break;
+        }
+      if (cache[ev].exec)
+        (void)hipGraphExecDestroy((hipGraphExec_t)cache[ev].exec);
+      if (ev + 1u < M5_GRAPH_CAP)
+        memmove(&cache[ev], &cache[ev + 1u], (M5_GRAPH_CAP - 1u - ev) * sizeof cache[0]);
+      (*n_cache)--;
+    }
+    key.hits = 1u;
+    key.exec = NULL;
+    cache[(*n_cache)++] = key;
+    return true;
+  }
   bool ok = false;
   if (hipStreamBeginCapture((hipStream_t)st, hipStreamCaptureModeThreadLocal) == hipSuccess)
   {
@@ -396,16 +437,33 @@ static inline bool m5_graph_exec(struct M5GraphEntry *cache, uint32_t *n_cache, 
     hipGraph_t gr = NULL;
     const hipError_t eend = hipStreamEndCapture((hipStream_t)st, &gr);
     hipGraphExec_t ge = NULL;
-    if (ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
+    if (ok && eend == hipSuccess && gr && osmos_graph_instantiate(&ge, gr) == hipSuccess)
     {
-      if (*n_cache == M5_GRAPH_CAP)
+      if (hit != UINT32_MAX)
       {
-        (void)hipGraphExecDestroy((hipGraphExec_t)cache[0].exec);
-        memmove(&cache[0], &cache[1], (M5_GRAPH_CAP - 1u) * sizeof cache[0]);
-        (*n_cache)--;
+        cache[hit].exec = (void *)ge;
       }
-      key.exec = (void *)ge;
-      cache[(*n_cache)++] = key;
+      else
+      {
+        if (*n_cache == M5_GRAPH_CAP)
+        {
+          uint32_t ev = 0u;
+          for (uint32_t i = 0; i < M5_GRAPH_CAP; i++)
+            if (!cache[i].exec)
+            {
+              ev = i;
+              break;
+            }
+          if (cache[ev].exec)
+            (void)hipGraphExecDestroy((hipGraphExec_t)cache[ev].exec);
+          if (ev + 1u < M5_GRAPH_CAP)
+            memmove(&cache[ev], &cache[ev + 1u], (M5_GRAPH_CAP - 1u - ev) * sizeof cache[0]);
+          (*n_cache)--;
+        }
+        key.hits = warm_need ? warm_need : 1u;
+        key.exec = (void *)ge;
+        cache[(*n_cache)++] = key;
+      }
       *graphed = true;
       ok = hipGraphLaunch(ge, (hipStream_t)st) == hipSuccess;
     }

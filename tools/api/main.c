@@ -151,6 +151,8 @@ static bool apply_cli_overrides(const ApiCli *cli, Config *c, Api *api)
       return cli_die("--keepalive-ms: a whole number of milliseconds, 100 to 600000"), false;
     api->keepalive_ms = (uint32_t)v;
   }
+  if (cli->no_cache_prompt)
+    c->no_cache_prompt = true;
   return true;
 }
 

@@ -655,18 +655,20 @@ __global__ __launch_bounds__(256) void fq4_wmma_blds_kernel(MultiSpec ms, uint32
                                                             const float* __restrict__ asx,
                                                             const float* __restrict__ axsum) {
   static_assert(RN % 2 == 0, "RN must be even for paired dual-FMA WMMA");
+  constexpr int BM = 128;
   constexpr int BN = RN * 16;
   constexpr int KS = GSTEP * 2;
   constexpr uint32_t kStagesPerBlk = kSubPerBlk / (uint32_t) GSTEP;
   constexpr uint32_t kNVec = (uint32_t) (BN * KS) / 256u;
   constexpr uint32_t kNSx = (uint32_t) (BN * GSTEP + 255u) / 256u;
+  static_assert((BN * KS) % 256 == 0 && BN <= 256, "BN * KS divisible by 256 and BN <= 256");
   __shared__ union {
     struct {
       int4 sB[2][KS][BN + 1];
       float sSx[2][GSTEP][BN + 1];
       float sXs[2][BN + 1];
     } k;
-    float out[16][128];  // 8 KB: 16 tokens x 128 rows for coalesced float4 global stores
+    float out[16][BM];  // 8 KB: 16 tokens x 128 rows for coalesced float4 global stores
   } sh;
 
   uint32_t bx = blockIdx.x, by = blockIdx.y;
@@ -725,13 +727,15 @@ __global__ __launch_bounds__(256) void fq4_wmma_blds_kernel(MultiSpec ms, uint32
       const uint8_t* wbase = wp + blk_off + g0 * 256u + lr * 16u;
 #pragma unroll
       for (uint32_t gi = 0; gi < (uint32_t) GSTEP; gi++) ww_all[gi] = *(const uint4*) (wbase + gi * 256u);
-      if (is_blk_end) {
-        const float4* dp4 = (const float4*) (wp + blk_off + 2048u + hf * 32u);
-        const float4* dmp4 = (const float4*) (wp + blk_off + 2112u + hf * 32u);
-        d0 = dp4[0];
-        d1 = dp4[1];
-        dm0 = dmp4[0];
-        dm1 = dmp4[1];
+      if constexpr (RN > 2) {
+        if (is_blk_end) {
+          const float4* dp4 = (const float4*) (wp + blk_off + 2048u + hf * 32u);
+          const float4* dmp4 = (const float4*) (wp + blk_off + 2112u + hf * 32u);
+          d0 = dp4[0];
+          d1 = dp4[1];
+          dm0 = dmp4[0];
+          dm1 = dmp4[1];
+        }
       }
     }
 
@@ -746,11 +750,9 @@ __global__ __launch_bounds__(256) void fq4_wmma_blds_kernel(MultiSpec ms, uint32
 #pragma unroll
       for (uint32_t k = 0; k < kNVec; k++) {
         const uint32_t idx = tid + k * 256u;
-        if (idx < (uint32_t) (BN * KS)) {
-          const uint32_t t_cta = idx / (uint32_t) KS, kk = idx % (uint32_t) KS, gt = tok_cta + t_cta;
-          p_xv[k] = (full_n || gt < n_tok) ? *(const int4*) (aq + (uint64_t) gt * cols + ncol0 + kk * 16u)
-                                           : make_int4(0, 0, 0, 0);
-        }
+        const uint32_t t_cta = idx / (uint32_t) KS, kk = idx % (uint32_t) KS, gt = tok_cta + t_cta;
+        p_xv[k] = (full_n || gt < n_tok) ? *(const int4*) (aq + (uint64_t) gt * cols + ncol0 + kk * 16u)
+                                         : make_int4(0, 0, 0, 0);
       }
 #pragma unroll
       for (uint32_t k = 0; k < kNSx; k++) {
@@ -776,7 +778,8 @@ __global__ __launch_bounds__(256) void fq4_wmma_blds_kernel(MultiSpec ms, uint32
                               (int) (ww.w & 0x0F0F0F0Fu), (int) ((ww.w >> 4) & 0x0F0F0F0Fu)};
 #pragma unroll
         for (int rn = 0; rn < RN; rn += 2) {
-          const uint32_t tc0 = (uint32_t) rn * kTile + lr, tc1 = (uint32_t) (rn + 1) * kTile + lr;
+          const uint32_t tc0 = (uint32_t) rn * kTile + lr;
+          const uint32_t tc1 = (uint32_t) (rn + 1) * kTile + lr;
           const int4 b00 = sh.k.sB[cur][gi * 2u][tc0], b01 = sh.k.sB[cur][gi * 2u + 1u][tc0];
           const int4 b10 = sh.k.sB[cur][gi * 2u][tc1], b11 = sh.k.sB[cur][gi * 2u + 1u][tc1];
           const osmos_i4 bf00 = {b00.x, b00.y, b00.z, b00.w}, bf01 = {b01.x, b01.y, b01.z, b01.w};
@@ -802,6 +805,11 @@ __global__ __launch_bounds__(256) void fq4_wmma_blds_kernel(MultiSpec ms, uint32
       }
 
       if (is_blk_end) {
+        if constexpr (RN == 2) {
+          const float4* dp4 = (const float4*) (wp + blk_off + 2048u + hf * 32u);
+          const float4* dmp4 = (const float4*) (wp + blk_off + 2112u + hf * 32u);
+          d0 = dp4[0], d1 = dp4[1], dm0 = dmp4[0], dm1 = dmp4[1];
+        }
         const float dv[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
         const float dmv[8] = {dm0.x, dm0.y, dm0.z, dm0.w, dm1.x, dm1.y, dm1.z, dm1.w};
         float xsum_v[RN];
@@ -848,15 +856,14 @@ __global__ __launch_bounds__(256) void fq4_wmma_blds_kernel(MultiSpec ms, uint32
   if (coal_ok) {
     float* y = ms.y[si0];
     const uint32_t ys = ms.ys[si0], cta_r0 = ltile0 * kTile;
-    const uint32_t cta_tiles =
-        (ms.tile_end[si0] - bx * 8u) < 8u ? (ms.tile_end[si0] - bx * 8u) : 8u;
+    const uint32_t cta_tiles = (ms.tile_end[si0] - bx * 8u) < 8u ? (ms.tile_end[si0] - bx * 8u) : 8u;
     const uint32_t vec4_rows = (cta_tiles * kTile) >> 2;
     __syncthreads();
 #pragma unroll 1
     for (int rn = 0; rn < RN; rn++) {
       if (si == si0) {
 #pragma unroll
-        for (int j = 0; j < 8; j++) sh.out[lr][wave * 16u + (uint32_t) (2 * j) + hf] = acc[rn][j];
+        for (int j = 0; j < 8; j++) sh.out[lr][wave * kTile + (uint32_t) (2 * j) + hf] = acc[rn][j];
       }
       __syncthreads();
 #pragma unroll
@@ -1131,19 +1138,20 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_wmma(
 }
 
 // 1-pass Split-Wave Gate+Up+SwiGLU (waves 0..3 gate, waves 4..7 up, 64 output rows/CTA, double-buffered FIFO sB,
-// <= 19 KB union LDS, 0 spills, 39.2 TOPS prefill, 0-ULP bit-exact): writes per-32-row wsum to oaxsum_part,
+// <= 19 KB union LDS, 0 spills, coalesced uint4 epilogue, 0-ULP bit-exact): writes per-32-row wsum to oaxsum_part,
 // reduced in exact order 0..7 by sum8_xsum_kernel into oaxsum.
 template <int RN, int GSTEP, int SWIZ>
 __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split(
     const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, uint32_t in_nb, uint32_t out_nb, uint32_t n_tok,
     const int8_t* __restrict__ iaq, const float* __restrict__ iasx, const float* __restrict__ iaxsum,
     int8_t* __restrict__ oaq, float* __restrict__ oasx, float* __restrict__ oaxsum_part) {
-  static_assert(RN % 2 == 0, "RN must be even");
+  static_assert(RN % 2 == 0, "RN must be even for paired dual-FMA WMMA");
   constexpr int BN = RN * 16;
   constexpr int KS = GSTEP * 2;
   constexpr uint32_t kStagesPerBlk = kSubPerBlk / (uint32_t) GSTEP;
   constexpr uint32_t kNVec = (uint32_t) (BN * KS) / 256u;
-  constexpr uint32_t kNSx = (uint32_t) (BN * GSTEP + 255u) / 256u;
+  constexpr uint32_t kNSx = (uint32_t) (BN * GSTEP + 255) / 256u;
+  static_assert((BN * KS) % 256 == 0 && BN <= 256, "BN * KS divisible by 256 and BN <= 256");
   __shared__ union {
     struct {
       int4 sB[2][KS][BN + 1];
@@ -1205,13 +1213,15 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split(
     const uint8_t* wbase = wp + blk_off + g0 * 256u + lr * 16u;
 #pragma unroll
     for (uint32_t gi = 0; gi < (uint32_t) GSTEP; gi++) ww_all[gi] = *(const uint4*) (wbase + gi * 256u);
-    if (is_blk_end) {
-      const float4* dp4 = (const float4*) (wp + blk_off + 2048u + hf * 32u);
-      const float4* dmp4 = (const float4*) (wp + blk_off + 2112u + hf * 32u);
-      d0 = dp4[0];
-      d1 = dp4[1];
-      dm0 = dmp4[0];
-      dm1 = dmp4[1];
+    if constexpr (RN > 2) {
+      if (is_blk_end) {
+        const float4* dp4 = (const float4*) (wp + blk_off + 2048u + hf * 32u);
+        const float4* dmp4 = (const float4*) (wp + blk_off + 2112u + hf * 32u);
+        d0 = dp4[0];
+        d1 = dp4[1];
+        dm0 = dmp4[0];
+        dm1 = dmp4[1];
+      }
     }
 
     int4 p_xv[kNVec];
@@ -1224,11 +1234,9 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split(
 #pragma unroll
       for (uint32_t k = 0; k < kNVec; k++) {
         const uint32_t idx = tid + k * 256u;
-        if (idx < (uint32_t) (BN * KS)) {
-          const uint32_t t_cta = idx / (uint32_t) KS, kk = idx % (uint32_t) KS, gt = tok_cta + t_cta;
-          p_xv[k] = (full_n || gt < n_tok) ? *(const int4*) (iaq + (uint64_t) gt * in_cols + ncol0 + kk * 16u)
-                                           : make_int4(0, 0, 0, 0);
-        }
+        const uint32_t t_cta = idx / (uint32_t) KS, kk = idx % (uint32_t) KS, gt = tok_cta + t_cta;
+        p_xv[k] = (full_n || gt < n_tok) ? *(const int4*) (iaq + (uint64_t) gt * in_cols + ncol0 + kk * 16u)
+                                         : make_int4(0, 0, 0, 0);
       }
 #pragma unroll
       for (uint32_t k = 0; k < kNSx; k++) {
@@ -1253,7 +1261,8 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split(
                             (int) (ww.w & 0x0F0F0F0Fu), (int) ((ww.w >> 4) & 0x0F0F0F0Fu)};
 #pragma unroll
       for (int rn = 0; rn < RN; rn += 2) {
-        const uint32_t tc0 = (uint32_t) rn * kTile + lr, tc1 = (uint32_t) (rn + 1) * kTile + lr;
+        const uint32_t tc0 = (uint32_t) rn * kTile + lr;
+        const uint32_t tc1 = (uint32_t) (rn + 1) * kTile + lr;
         const int4 b00 = sh.k.sB[cur][gi * 2u][tc0], b01 = sh.k.sB[cur][gi * 2u + 1u][tc0];
         const int4 b10 = sh.k.sB[cur][gi * 2u][tc1], b11 = sh.k.sB[cur][gi * 2u + 1u][tc1];
         const osmos_i4 bf00 = {b00.x, b00.y, b00.z, b00.w}, bf01 = {b01.x, b01.y, b01.z, b01.w};
@@ -1279,6 +1288,11 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split(
     }
 
     if (is_blk_end) {
+      if constexpr (RN == 2) {
+        const float4* dp4 = (const float4*) (wp + blk_off + 2048u + hf * 32u);
+        const float4* dmp4 = (const float4*) (wp + blk_off + 2112u + hf * 32u);
+        d0 = dp4[0], d1 = dp4[1], dm0 = dmp4[0], dm1 = dmp4[1];
+      }
       const float dv[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
       const float dmv[8] = {dm0.x, dm0.y, dm0.z, dm0.w, dm1.x, dm1.y, dm1.z, dm1.w};
       float xsum_v[RN];
@@ -1355,6 +1369,7 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split(
       const bool row_ok = full_n || gt < n_tok;
       int8_t* qdst = row_ok ? (oaq + (uint64_t) gt * out_cols + (uint64_t) sub_idx * 32u) : nullptr;
       int qsum_half = 0;
+      uint32_t p0_lo = 0u, p0_hi = 0u, p1_lo = 0u, p1_hi = 0u;
 #pragma unroll
       for (int j = 0; j < 8; j++) {
         int q0 = inv > 0.0f ? (isfinite(sw[j]) ? (int) rintf(sw[j] * inv) : (sw[j] > 0.0f ? 127 : -127)) : 0;
@@ -1364,10 +1379,23 @@ __global__ __launch_bounds__(256) void fq4_gate_up_swiglu_split(
         if (q1 > 127) q1 = 127;
         if (q1 < -127) q1 = -127;
         qsum_half += q0 + q1;
-        if (qdst) {
-          qdst[2 * j + hf] = (int8_t) q0;
-          qdst[16 + 2 * j + hf] = (int8_t) q1;
+        const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) q0, b1 = (uint32_t) (uint8_t) (int8_t) q1;
+        if (j < 4) {
+          p0_lo |= b0 << (j * 8);
+          p1_lo |= b1 << (j * 8);
+        } else {
+          p0_hi |= b0 << ((j - 4) * 8);
+          p1_hi |= b1 << ((j - 4) * 8);
         }
+      }
+      const uint32_t peer_lo = osmos_shfl_xor_u32(hf ? p0_lo : p1_lo, 16);
+      const uint32_t peer_hi = osmos_shfl_xor_u32(hf ? p0_hi : p1_hi, 16);
+      if (qdst) {
+        const uint32_t ev_lo = hf ? peer_lo : p0_lo, od_lo = hf ? p1_lo : peer_lo;
+        const uint32_t ev_hi = hf ? peer_hi : p0_hi, od_hi = hf ? p1_hi : peer_hi;
+        *(uint4*) (qdst + hf * 16u) =
+            make_uint4(osmos_perm(od_lo, ev_lo, 0x05010400u), osmos_perm(od_lo, ev_lo, 0x07030602u),
+                       osmos_perm(od_hi, ev_hi, 0x05010400u), osmos_perm(od_hi, ev_hi, 0x07030602u));
       }
       const int qsum = qsum_half + (int) osmos_shfl_xor_u32((uint32_t) qsum_half, 16);
       const float wsum = sx * (float) qsum;
@@ -3465,10 +3493,10 @@ static bool dispatch_fq4(const MultiSpec& ms, uint32_t total_tiles, uint32_t nb,
     fq4_wmma_blds_kernel<2, 4, 8><<<g, 256, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
     return ok();
   }
-  const uint32_t nt_blks = (n + 63u) / 64u;
-  if (nt_blks > launches::kMaxGridY) return false;
-  const dim3 g((total_tiles + 7u) / 8u, nt_blks);
-  fq4_wmma_blds_kernel<4, 4, 8><<<g, 256, 0, s>>>(ms, nb, n, act->q, act->sx, act->xsum);
+  const uint32_t nt64 = (n + 63u) / 64u;
+  if (nt64 > launches::kMaxGridY) return false;
+  fq4_wmma_blds_kernel<4, 4, 8><<<dim3((total_tiles + 7u) / 8u, nt64), 256, 0, s>>>(
+      ms, nb, n, act->q, act->sx, act->xsum);
   return ok();
 #endif
 }
@@ -3653,7 +3681,7 @@ extern "C" bool fq4_gate_up_swiglu(const void* wg, const void* wu, uint32_t rows
   if (out_act->part) {
     const uint64_t tot = (uint64_t) n * ob;
     if (!launches::grid_ok(tot)) return false;
-    if (n <= 32u) {
+    if (n <= 32u || (n > 64u && n <= 512u)) {
       const uint32_t nt_blks = (n + 31u) / 32u;
       if (nt_blks > launches::kMaxGridY) return false;
       fq4_gate_up_swiglu_split<2, 4, 16><<<dim3(ob * 4u, nt_blks), 256, 0, st(stream)>>>(
@@ -3703,7 +3731,7 @@ extern "C" bool mg_qk_rope_kv_runs(const MgKvRun* runs, uint32_t n_runs, uint32_
       if (b.r[i].n_tok > max_t) max_t = b.r[i].n_tok;
     }
     if (!max_t) continue;
-    if (max_t >= 8u) {
+    if (max_t * cnt >= 4u) {
       mg_qk_rope_kv_fast_kernel<<<dim3(max_t, cnt), 256, 0, st(stream)>>>(
           b, heads, kv_heads, wq, wk, eps, is_swa, freq, kv_fmt, ring_slots, page_shift);
     } else {

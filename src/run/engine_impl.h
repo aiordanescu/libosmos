@@ -131,6 +131,10 @@ typedef struct OsmosFamily
   bool (*calib_register)(const void *eng, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
   /* optional per-layer residual tap (NULL disables; zero overhead when unset) */
   void (*tap)(void *eng, OsmosTapFn fn, void *ctx);
+  /* optional rollback-ring mark save (osmos_can_mark_back / oseq_mark_save_back): saves a mark `back` tokens behind
+     s->pos without splitting a prompt read at n - 1 (NULL: unsupported, falls back to the (n - 1) + 1 read split) */
+  bool (*can_mark_back)(const void *eng);
+  bool (*mark_save_back)(const void *seq, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 } OsmosFamily;
 
 /* a sequence's family half (a family's batch reads its sequences' through it) */

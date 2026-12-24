@@ -8,6 +8,41 @@
 #include "serve.h"
 
 #define SERVE_AUTO_KV_SPARE_DIV 2u /* split surplus room 50/50 between shared KV pool and OS/Slots/scratch headroom */
+#define SERVE_ENGRAM_MARGIN (4u * FIT_HEADROOM) /* buffers, activations, MTP head, workspace, safety margin */
+#define SERVE_ENGRAM_GPU0_EXTRA (12ull << 30)   /* stage-0 fixed weights/KV/MTP headroom on multi-GPU */
+
+/* Deterministic resident-vs-streamed Engram policy when neither --stream-ngram nor --no-stream-ngram is given:
+   keep Qwen4's Engram table resident in GPU 0 VRAM (0-ULP bit-identical to SSD streaming, ~1 ms GPU gather, no cold
+   NVMe faults) whenever hardware capacity comfortably holds weights + Engram + base KV + lane states + margin;
+   otherwise stream from SSD (e.g. <= 64 GiB systems or multi-GPU cards whose GPU 0 cannot hold the table). */
+bool serve_auto_stream_ngram(uint64_t gpu0_room, uint64_t total_room, uint64_t weight_est, uint64_t engram_bytes,
+                             uint64_t base_kv_bytes, uint64_t lane_state_bytes, uint64_t budget_cap, bool multi_gpu)
+{
+  if (!engram_bytes)
+    return false;
+  if (budget_cap > 0 && budget_cap < weight_est)
+    return true;
+  if (multi_gpu)
+  {
+    const uint64_t gpu0_min =
+        engram_bytes <= UINT64_MAX - SERVE_ENGRAM_GPU0_EXTRA ? engram_bytes + SERVE_ENGRAM_GPU0_EXTRA : UINT64_MAX;
+    if (gpu0_room < gpu0_min)
+      return true;
+  }
+  if (!total_room)
+    return true;
+  uint64_t need = weight_est;
+  if (need > UINT64_MAX - base_kv_bytes)
+    return true;
+  need += base_kv_bytes;
+  if (need > UINT64_MAX - lane_state_bytes)
+    return true;
+  need += lane_state_bytes;
+  if (need > UINT64_MAX - SERVE_ENGRAM_MARGIN)
+    return true;
+  need += SERVE_ENGRAM_MARGIN;
+  return total_room < need;
+}
 
 uint32_t serve_auto_kv_tokens(uint32_t max_ctx, int lanes, uint64_t start_room, uint64_t model_bytes,
                               uint64_t kv_page_bytes, uint64_t budget_cap, bool streams)

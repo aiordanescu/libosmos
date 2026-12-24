@@ -152,7 +152,7 @@ static const char *const kFields[] = {
     "thinking",          "reasoning_effort",     "reasoning",   "chat_template_kwargs", "osmos", "max_tokens",
     "max_completion_tokens", "stream",           "stream_options", "response_format", "model",
     "user",              "safety_identifier",    "prompt_cache_key", "service_tier", "modalities",
-    "parallel_tool_calls", "metadata",           "store",
+    "parallel_tool_calls", "metadata",           "store",       "cache_prompt",
 };
 
 bool request_field_known(const char *name)
@@ -521,6 +521,10 @@ bool request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bo
     return request_free(r),
            osmos_fail(err, "stream_options.include_obfuscation: stream obfuscation is not built (false or absent)");
   r->usage = iu && iu->type == JSON_TRUE;
+  const Json *cp = json_get(body, "cache_prompt");
+  if (cp && cp->type != JSON_NULL && cp->type != JSON_TRUE && cp->type != JSON_FALSE)
+    return request_free(r), osmos_fail(err, "cache_prompt: true or false");
+  r->no_cache = cp && cp->type == JSON_FALSE;
   return true;
 }
 

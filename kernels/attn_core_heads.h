@@ -2619,7 +2619,7 @@ inline bool attn(const float* q, const void* kc, const void* vc, uint32_t n_tok,
 // Multi-sequence batched decode/verify for ATTN_BLOCK_HEADS (HD == Q4X_HEAD_DIM): each flattened token carries its own
 // q, cache (kc, vc), QSA picks, gate, output and optional x16 side output, producing fa_kernel + fa_merge_kernel's
 // exact bits in 2 launches instead of 2 * n_steps.
-constexpr uint32_t kManyTokMax = 16;
+constexpr uint32_t kManyTokMax = 32;
 
 struct ManyTok {
   const float* q;
@@ -2748,6 +2748,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   const float scale = d.scaling;
   for (uint32_t s = 0; s < n_steps; s++) {
     const AttnStep& stp = steps[s];
+    if (stp.n_tok > kManyTokMax) continue;
     const AttnKeys& k = stp.keys;
     const bool has_pick = k.sel != nullptr;
     const uint64_t picked = has_pick ? (uint64_t) d.ratio * k.stride + d.ratio - 1 : 0;
@@ -2776,6 +2777,17 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   for (uint32_t s = 0; s < n_steps; s++) {
     const AttnStep& stp = steps[s];
     const AttnKeys& k = stp.keys;
+    if (stp.n_tok > kManyTokMax) {
+      if (!flush()) return false;
+      const AttnShape sh = {span, d.window, d.slots};
+      const Q4xPick pick = {k.sel, k.npick, d.ratio, k.stride};
+      const Q4xX16 side = {stp.x16, stp.overflow, d.heads * d.dv, stp.x16_row0};
+      if (!attn<Q4X_HEAD_DIM>(stp.q, k.k, k.v, stp.n_tok, d.heads, d.kv_heads, stp.pos0, scale, stp.gate,
+                              k.sel ? &pick : nullptr, sh, scratch, stp.out, stp.x16 ? &side : nullptr, (void*) stream,
+                              k.block_table, page_shift))
+        return false;
+      continue;
+    }
     const bool has_pick = k.sel != nullptr;
     const uint64_t picked = has_pick ? (uint64_t) d.ratio * k.stride + d.ratio - 1 : 0;
     for (uint32_t t = 0; t < stp.n_tok; t++) {

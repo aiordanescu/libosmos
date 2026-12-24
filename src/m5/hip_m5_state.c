@@ -209,6 +209,39 @@ bool m5_seq_mark_save(const M5Seq *s, void *out, uint64_t bytes, char err[OSMOS_
   return state_seq_mark_save(&ops, s, out, bytes, err);
 }
 
+bool m5_seq_mark_save_back(const M5Seq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  if (!back)
+    return m5_seq_mark_save(s, out, bytes, err);
+  osmos_clear(err);
+  if (!s || !out)
+    return osmos_fail(err, "no sequence, or no mark buffer");
+  if (s->broken)
+    return osmos_fail(err, "a sequence after a failed step (its state part written): no mark of it");
+  if (s->pos <= 0 || back > s->back || back >= (uint32_t)s->pos)
+    return osmos_fail(err, "m5: mark_save_back past rollback reach");
+  const M5Forward *f = s->f;
+  const int32_t pos = s->pos - (int32_t)back;
+  const int32_t mtp_pos = s->mtp_pos <= pos - 1 ? s->mtp_pos : pos - 1;
+  int32_t mtp_pend_pos = s->mtp_pend_pos;
+  if (f->has_mtp && mtp_pend_pos >= pos)
+  {
+    if (s->mtp_pend_slot[(uint32_t)(pos - 1) % M5_RING_SLOTS] != pos - 1)
+      return osmos_fail(err, "m5: MTP pending state past mark target");
+    mtp_pend_pos = pos - 1;
+  }
+  const uint32_t mtp_ready = (f->has_mtp && pos > 0 && mtp_pos == pos - 1 && mtp_pend_pos == pos - 1) ? 1u : 0u;
+  const M5StateHeader h = {M5_MARK_MAGIC, M5_MARK_VER, m5_identity(f), pos, mtp_pos, mtp_pend_pos, mtp_ready};
+  StatePart p[STATE_SEQ_MAX_PARTS];
+  const int n = m5_s_parts(s, &h, true, false, p, STATE_SEQ_MAX_PARTS);
+  if (n < 0 || n > STATE_SEQ_MAX_PARTS || bytes != state_parts_bytes(sizeof h, p, n))
+    return osmos_fail(err, "a mark's room not its size");
+  if (!m5_s_drain(s))
+    return osmos_fail(err, "a GPU call failed (before the mark's save)");
+  const char *why = state_parts_mark_save(&h, sizeof h, p, n, out, bytes, f->st);
+  return !why || osmos_fail(err, "%s", why);
+}
+
 bool m5_seq_mark_load(M5Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
 {
   const StateSeqOps ops = m5_s_ops(s);

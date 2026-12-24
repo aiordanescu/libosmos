@@ -621,8 +621,14 @@ bool m5_mgpu_step(M5Forward *f, const M5Run *run, uint32_t n_seqs, uint32_t n, u
     if (stage_graph)
     {
       M5StageCapCtx cap = {cur, n_seqs, n, graph_pos, graph_max_len, on_x};
+#ifdef __HIP_PLATFORM_AMD__
+      const uint32_t warm_need = (n > n_seqs && n_seqs > 1u) ? 3u : 2u;
+#else
+      const uint32_t warm_need = 1u;
+#endif
       ok = m5_graph_exec(cur->graphs, &cur->n_graphs, &cur->graphs_off, cur->st,
-                         (struct M5GraphEntry){n_seqs, n, 0, ix_bucket, false, NULL}, m5_stage_capture, &cap, &graphed);
+                         (struct M5GraphEntry){n_seqs, n, 0, ix_bucket, 0u, false, NULL}, warm_need, m5_stage_capture,
+                         &cap, &graphed);
       if (!graphed)
         *on_x = on_x0;
     }

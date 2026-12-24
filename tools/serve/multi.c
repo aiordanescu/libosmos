@@ -177,6 +177,7 @@ bool multi_emit_pending(Multi *m, Lane *ln)
 static bool pick_lane(const Multi *m, const Gen *g, LaneMatch *out)
 {
   *out = (LaneMatch){-1, 0, -1, 0};
+  const bool no_cache = m->sv->no_cache_prompt || g->no_cache;
   int best = -1, empty = -1, lru = -1;
   uint32_t reach = 0;
   for (int i = 0; i < m->n; i++)
@@ -189,7 +190,7 @@ static bool pick_lane(const Multi *m, const Gen *g, LaneMatch *out)
       if (empty < 0)
         empty = i;
     }
-    else if (ln->c->held.n > reach)
+    else if (!no_cache && ln->c->held.n > reach)
     {
       const uint32_t r = conv_reach(ln->c, m->sv, g->ids, g->n);
       if (r > reach)
@@ -201,7 +202,8 @@ static bool pick_lane(const Multi *m, const Gen *g, LaneMatch *out)
   if (lru < 0)
     return false;
   uint32_t slot_len = 0;
-  const int64_t sid = (m->sv->slots && g->n > 1) ? slots_find(m->sv->slots, g->ids, g->n - 1, reach, &slot_len) : -1;
+  const int64_t sid =
+      (!no_cache && m->sv->slots && g->n > 1) ? slots_find(m->sv->slots, g->ids, g->n - 1, reach, &slot_len) : -1;
   /* an empty lane rather than a rollback over a conversation Slots would not keep */
   const Conv *bc = best >= 0 ? m->lane[best].c : NULL;
   const bool loses = bc && conv_drops_prompt(bc, reach) && !slots_keeps(m->sv->slots, bc->held.n);
@@ -225,18 +227,35 @@ static void admit(Multi *m, const LaneMatch *lm, Gen *g, double saved_t0)
   ln->t0 = saved_t0 > 0.0 ? saved_t0 : now;
   ln->t1 = now, ln->used = ++m->clock;
   ln->limit = g->max_new > 0 ? g->max_new : (long long)m->sv->max_ctx - g->n;
-  if (!conv_continue_match(ln->c, m->sv, g->ids, g->n, true, lm->slot_id, lm->slot_len))
+  const bool no_cache = m->sv->no_cache_prompt || g->no_cache;
+  if (no_cache)
   {
-    lane_fail(m, ln);
-    return;
+    conv_set_aside(ln->c, m->sv);
+    ln->c->via = "none";
+    if (!conv_restart(ln->c, m->sv))
+    {
+      lane_fail(m, ln);
+      return;
+    }
+    ln->c->no_cache = true;
   }
-  for (int k = 0; k < m->n; k++)
+  else
   {
-    const Lane *o = &m->lane[k];
-    if (k != lm->lane && o->st == READING)
-      conv_share_with(ln->c, m->sv, o->g.ids, o->g.n, g->ids, g->n);
-    else if (k != lm->lane)
-      conv_share_with(ln->c, m->sv, o->c->held.v, o->c->held.n, g->ids, g->n);
+    if (!conv_continue_match(ln->c, m->sv, g->ids, g->n, true, lm->slot_id, lm->slot_len))
+    {
+      lane_fail(m, ln);
+      return;
+    }
+    for (int k = 0; k < m->n; k++)
+    {
+      const Lane *o = &m->lane[k];
+      if (k == lm->lane || o->c->no_cache)
+        continue;
+      if (o->st == READING)
+        conv_share_with(ln->c, m->sv, o->g.ids, o->g.n, g->ids, g->n);
+      else
+        conv_share_with(ln->c, m->sv, o->c->held.v, o->c->held.n, g->ids, g->n);
+    }
   }
   if (!conv_prompt(ln->c, m->sv, g->n, g->mark))
   {
@@ -246,11 +265,12 @@ static void admit(Multi *m, const LaneMatch *lm, Gen *g, double saved_t0)
   ln->reused = ln->c->held.n;
 }
 
-/* admit waiting requests into IDLE lanes; pace to at most `max_admit` when actively decoding (0: unlimited) */
+/* admit waiting requests into IDLE lanes; pace synchronous disk slot loads to at most `max_admit` per decode round
+   (0: unlimited) while allowing fast in-memory IDLE admissions to coalesce into the next interleaved prefill batch */
 static void admit_waiting(Multi *m, int max_admit)
 {
-  int admitted = 0;
-  while (m->nwait && !m->fatal && !m->stdout_closed && (!max_admit || admitted < max_admit))
+  int io_admitted = 0;
+  while (m->nwait && !m->fatal && !m->stdout_closed && (!max_admit || io_admitted < max_admit))
   {
     if (!multi_count_state(m, IDLE))
       return;
@@ -274,7 +294,8 @@ static void admit_waiting(Multi *m, int max_admit)
         double saved_t0 = 0.0;
         Gen g = multi_wait_pop_front_t0(m, &saved_t0);
         admit(m, &lm, &g, saved_t0);
-        admitted++;
+        if (lm.slot_id >= 0)
+          io_admitted++;
         continue;
       }
     }
@@ -301,7 +322,8 @@ static void admit_waiting(Multi *m, int max_admit)
     const double saved_t0 = multi_wait_t0_at(m, picked_pos);
     multi_wait_remove_at(m, picked_pos);
     admit(m, &picked_lm, &g, saved_t0);
-    admitted++;
+    if (picked_lm.slot_id >= 0)
+      io_admitted++;
   }
 }
 

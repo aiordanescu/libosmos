@@ -326,8 +326,8 @@ void api_chat(Api *a, Http *h)
   }
   const Sampling samp = {rq.temperature, rq.top_p, rq.min_p, rq.seed, rq.top_k};
   Run *r = !ids ? NULL
-           : pre ? (engine_gen(&a->engine, pre, ids, n, rq.max_tokens, mark, &samp, spans, im.n), pre)
-                 : engine_run(&a->engine, ids, n, rq.max_tokens, mark, &samp, err);
+           : pre ? (engine_gen(&a->engine, pre, ids, n, rq.max_tokens, mark, rq.no_cache, &samp, spans, im.n), pre)
+                 : engine_run(&a->engine, ids, n, rq.max_tokens, mark, rq.no_cache, &samp, err);
   const uint64_t phash = r && rq.loop.has_assistant ? prompt_hash_ids(ids, n, &samp, spans, im.n) : 0;
   if (ids && !r)
   {

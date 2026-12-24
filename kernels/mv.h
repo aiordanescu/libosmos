@@ -3,6 +3,7 @@
 // same sequence of fmaf whatever R, U and NT - they only change what is in flight - so its bits are too.
 #pragma once
 #include <cmath>
+#include "m5_act.h"
 #include "quant.h"
 
 namespace mv {
@@ -20,6 +21,23 @@ struct PlainOut {
     __device__ inline void put(uint32_t t, float v) const { p[(uint64_t) t * ys] = v; }
   };
   __device__ inline Row at(uint32_t row) const { return {y + row, ys}; }
+};
+
+struct Crelu2Out {
+  float* __restrict__ y;
+  uint32_t ys;
+  float clamp_scale;
+  float inv_clamp;
+  struct Row {
+    float* p;
+    uint32_t ys;
+    float clamp_scale;
+    float inv_clamp;
+    __device__ inline void put(uint32_t t, float v) const {
+      p[(uint64_t) t * ys] = m5act::clamped_relu2(v, clamp_scale, inv_clamp);
+    }
+  };
+  __device__ inline Row at(uint32_t row) const { return {y + row, ys, clamp_scale, inv_clamp}; }
 };
 
 struct JointOut {
@@ -756,7 +774,7 @@ __device__ inline __attribute__((always_inline)) void rows_of_out(const uint8_t*
 #pragma unroll
   for (int q = 0; q < R; q++) {
     const bool valid = row0 + q < rows;
-    const auto dst = (lane == 0 && valid) ? out.at(row0 + q) : typename Out::Row{nullptr, 0};
+    const auto dst = (lane == 0 && valid) ? out.at(row0 + q) : typename Out::Row{};
 #pragma unroll
     for (int t = 0; t < NT; t++) {
       float s = acc[q][t];
@@ -784,6 +802,12 @@ template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock>
 __global__ __launch_bounds__(kWave* WPB) void joint_kernel(const uint8_t* __restrict__ w, uint32_t rows, uint32_t cols,
                                                             const float* __restrict__ x, uint32_t xs, JointOut out) {
   rows_of_out<T, NT, R, U, WPB, JointOut>(w, rows, cols, x, xs, out);
+}
+
+template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock>
+__global__ __launch_bounds__(kWave* WPB) void crelu2_kernel(const uint8_t* __restrict__ w, uint32_t rows, uint32_t cols,
+                                                             const float* __restrict__ x, uint32_t xs, Crelu2Out out) {
+  rows_of_out<T, NT, R, U, WPB, Crelu2Out>(w, rows, cols, x, xs, out);
 }
 
 // many tokens at once (a prompt's): a wave R rows of NW tokens, the block's 8 waves 8 R rows of the same NW tokens,
@@ -945,7 +969,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
   for (int q = 0; q < R; q++) {
     const bool valid = row0 + q < rows;
-    const auto dst = (lane == 0 && valid) ? out.at(row0 + q) : typename Out::Row{nullptr, 0};
+    const auto dst = (lane == 0 && valid) ? out.at(row0 + q) : typename Out::Row{};
 #pragma unroll
     for (int t = 0; t < NW; t++) {
       float m = acc[q][t];
@@ -970,6 +994,15 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_joint_kernel(const
                                                                             uint32_t xs, uint32_t n_tok, JointOut out) {
   __shared__ float4 xl[NW][2][kWave];
   wide_body<T, R, NW, JointOut>(w, rows, cols, x, xs, n_tok, out, xl);
+}
+
+template <quant::Type T, int R, int NW>
+__global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_crelu2_kernel(const uint8_t* __restrict__ w,
+                                                                             uint32_t rows, uint32_t cols,
+                                                                             const float* __restrict__ x, uint32_t xs,
+                                                                             uint32_t n_tok, Crelu2Out out) {
+  __shared__ float4 xl[NW][2][kWave];
+  wide_body<T, R, NW, Crelu2Out>(w, rows, cols, x, xs, n_tok, out, xl);
 }
 
 // a prompt's matrix of at most R rows (the mixers' inject, the shared expert's gate): wide_kernel's 8 waves a block
@@ -1090,6 +1123,18 @@ bool wide_joint_launch(const void* w, uint32_t rows, uint32_t cols, const float*
   return hipGetLastError() == hipSuccess;
 }
 
+template <quant::Type T, int R, int NW>
+bool wide_crelu2_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+                        const Crelu2Out& out, hipStream_t s) {
+  const uint64_t per_block = (uint64_t) kWavesPerBlock * R;
+  const uint64_t gx = ((uint64_t) rows + per_block - 1u) / per_block;
+  const uint64_t gy = ((uint64_t) n_tok + NW - 1u) / NW;
+  if (!gx || gx > 0xffffffffull || !gy || gy > 65535u) return false;
+  wide_crelu2_kernel<T, R, NW><<<dim3((uint32_t) gx, (uint32_t) gy), kWave * kWavesPerBlock, 0, s>>>(
+      (const uint8_t*) w, rows, cols, x, xs, n_tok, out);
+  return hipGetLastError() == hipSuccess;
+}
+
 // n matrices of the same shape and type at once (blockIdx.y the matrix): matrix m's w from the table, its x at
 // x + (m / x_div) * x_mat (x_mat 0: one x for all), its y at y + m * rows; each row the sums of rows_of, so the bits
 // of kernel's
@@ -1150,6 +1195,16 @@ bool joint_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, u
   const uint64_t gx = ((uint64_t) rows + per_block - 1u) / per_block;
   if (!gx || gx > 0xffffffffull) return false;
   joint_kernel<T, NT, R, U, WPB><<<(uint32_t) gx, kWave * WPB, 0, s>>>((const uint8_t*) w, rows, cols, x, xs, out);
+  return hipGetLastError() == hipSuccess;
+}
+
+template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock>
+bool crelu2_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, const Crelu2Out& out,
+                   hipStream_t s) {
+  const uint64_t per_block = (uint64_t) WPB * R;
+  const uint64_t gx = ((uint64_t) rows + per_block - 1u) / per_block;
+  if (!gx || gx > 0xffffffffull) return false;
+  crelu2_kernel<T, NT, R, U, WPB><<<(uint32_t) gx, kWave * WPB, 0, s>>>((const uint8_t*) w, rows, cols, x, xs, out);
   return hipGetLastError() == hipSuccess;
 }
 

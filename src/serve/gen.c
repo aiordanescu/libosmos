@@ -22,6 +22,7 @@ enum
   KEY_TOPK = 1u << 6,
   KEY_IMG = 1u << 7,
   KEY_MINP = 1u << 8,
+  KEY_CACHE = 1u << 9,
 };
 
 /* s a whole unsigned number at most max: digits alone to its end (no sign, no space, no trailing byte) */
@@ -246,6 +247,8 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
     }
     else if (!strcmp(tok, "mark"))
       bit = KEY_MARK, ok = !(seen & bit) && whole(x, UINT32_MAX, &v), g->mark = ok ? (uint32_t)v : g->mark;
+    else if (!strcmp(tok, "cache"))
+      bit = KEY_CACHE, ok = !(seen & bit) && whole(x, 1, &v), g->no_cache = ok ? (v == 0) : g->no_cache;
     else if (!strcmp(tok, "temp"))
       bit = KEY_TEMP, ok = !(seen & bit) && real(x, &g->samp.temperature);
     else if (!strcmp(tok, "top_p"))
@@ -260,7 +263,9 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
       bit = KEY_IMG, ok = !(seen & bit) && images(eq + 1, g);
     else
       return scan_rid_rest(save, g), gen_free(g),
-             snprintf(why, wn, "the key '%s' is not this engine's (rid, spec, mark, temp, top_p, top_k, min_p, seed, img)", tok),
+             snprintf(why, wn,
+                      "the key '%s' is not this engine's (rid, spec, mark, cache, temp, top_p, top_k, min_p, seed, img)",
+                      tok),
              false;
     if (!ok)
     {

@@ -16,6 +16,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/calib_tap.h"
 #include "osmos/gpu/fq4.h"
+#include "osmos/gpu/graph.h"
 #include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/step_common.h"
@@ -33,7 +34,10 @@
 #define MG_X16_ROWS_MAX 4096u
 #define MG_PARTS 8
 #define MG_GRAPH_MAX_TOK 256u
-#define MG_GRAPH_CAP 16u
+#define MG_GRAPH_CAP 64u
+#define MG_GRAPH_WARM_CAP 32u
+#define MG_GRAPH_WARM_DEC 2u
+#define MG_GRAPH_WARM_VER 4u
 
 /* Compact per-step control block synced once before CUDA Graph replay (~4.8 KB H2D). */
 typedef struct MgStepCtrl
@@ -59,6 +63,12 @@ typedef struct MgGraphEntry
   uint32_t runs, n, len_bucket, swa_ch, glob_ch;
   void *exec; /* hipGraphExec_t */
 } MgGraphEntry;
+
+typedef struct MgGraphWarm
+{
+  MgGraphShape shape;
+  uint32_t hits;
+} MgGraphWarm;
 
 struct MgForward
 {
@@ -117,9 +127,10 @@ struct MgForward
   int32_t *overflow, *pin_flags; /* coherent mapped [2] */
   OverflowFlag ovf;
   int32_t *tok, *pin_tok; /* coherent mapped [max_tokens] */
-  MgStepCtrl *pin_ctrl, *dev_ctrl; /* CUDA Graph per-step control table (VRAM mirror on discrete GPU) */
+  MgStepCtrl *pin_ctrl, *dev_ctrl; /* GPU Graph per-step control table (VRAM mirror on discrete GPU) */
   MgGraphEntry graphs[MG_GRAPH_CAP];
-  uint32_t n_graphs;
+  MgGraphWarm graph_warm[MG_GRAPH_WARM_CAP];
+  uint32_t n_graphs, n_graph_warm;
   bool graphs_off;
   float *logits, *pin_logits;
   int32_t *slot, *ids, *pin_ids;

@@ -113,7 +113,7 @@ static uint64_t primary_fixed_bytes(const Q4xForward *f, uint32_t kv_pages)
     const Q4xSeqBytes sb = q4x_seq_bytes(g);
     const uint64_t kv_slab = (uint64_t)kv_pages * KV_PAGE_TOKENS * sb.kv_row;
     const uint64_t ix_slab = (uint64_t)kv_pages * (KV_PAGE_TOKENS / (uint32_t)g->ix_ratio) * sb.ix_block;
-    b += 2u * kv_slab + ix_slab + (128ull << 20);
+    b += 2u * kv_slab + ix_slab + q4x_mtp_head_bytes(f) + (128ull << 20);
     if (f->mtp->model != w->model)
     {
       for (size_t i = 0; i < f->mtp->model->n_tensors; i++)

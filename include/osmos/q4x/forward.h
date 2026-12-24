@@ -20,21 +20,47 @@
 #define Q4X_MAX_BACK 8
 /* the MTP head's most drafts a round */
 #define Q4X_MTP_BLOCK 8
-/* the MTP head's draft scored over the vocabulary's first ids alone (BPE's order: the frequent first). a draft is a
-   proposal: the answer's bits are the verify step's, whatever the drafts */
-#define Q4X_MTP_VOCAB 65536
+/* the MTP head's draft scored over the vocabulary's first ids alone (BPE's order: the frequent first, matching
+   Q4X_DF_VOCAB's 96K English/code shortlist). a draft is a proposal: the answer's bits are the verify step's */
+#define Q4X_MTP_VOCAB 98304
 /* DFlash2's shortlist: 96K rows (2.53x smaller than Qwen4's 248K vocab) recovers full-vocab English/code acceptance
    that falls in [65536, 98304) while cutting LM head + topk/softmax latency */
 #define Q4X_DF_VOCAB 98304
 /* the MTP head's drafts a round by their cost (draft_depth_*, osmos/run/draft.h; Q4xOptions' no_draft_depth: the
    floors alone): a verified draft's row and a head step, each a part of a one-token step, and the head's calibration
-   (a draft taken at confidence c ^ gamma) - Qwen4-35B-A3B's and Qwen3.8-Flash-Next's measured means (row 0.108 / 0.125
-   and 0.078 / 0.118 at a short and a 32K context, step 0.057 / 0.059 and 0.049 / 0.051, gamma 1.3 and 1.7: DESIGN.md,
-   "the MTP head's depth by cost") */
+   (a draft taken at confidence c ^ gamma) - measured on Qwen4-35B-A3B-FP8 (default and --int4) with Q4_0 96K shortlist
+   head (step 1.34 ms vs 2.06 ms BF16R) and per-lane verify fanout buckets (<=4, <=8, >8 lanes; keeping 1..4 lanes on
+   the same bucket preserves exact oseq_draft == oseq_draft_all parity up to 4 concurrent sequences) */
 #define Q4X_MTP_DEPTH {Q4X_MTP_ROW, Q4X_MTP_STEP, Q4X_MTP_GAMMA}
-#define Q4X_MTP_ROW 0.11f
-#define Q4X_MTP_STEP 0.054f
-#define Q4X_MTP_GAMMA 1.5f
+#define Q4X_MTP_ROW 0.10f
+#define Q4X_MTP_STEP 0.042f
+#define Q4X_MTP_GAMMA 1.4f
+#define Q4X_MTP_LANES {4u, 8u}
+#define Q4X_MTP_ROW_FP8 {0.10f, 0.13f, 0.16f}
+#define Q4X_MTP_ROW_INT4 {0.10f, 0.13f, 0.16f}
+#define Q4X_MTP_STEP_FP8_Q4 0.042f
+#define Q4X_MTP_STEP_FP8_RAW 0.064f
+#define Q4X_MTP_STEP_INT4_Q4 0.059f
+#define Q4X_MTP_STEP_INT4_RAW 0.090f
+#define Q4X_MTP_GAMMA_FP8 1.4f
+#define Q4X_MTP_GAMMA_INT4 1.9f
+
+static inline void q4x_mtp_depth_costs(uint32_t n_lanes, bool is_int4, bool q4_head, float *row_out, float *step_out,
+                                       float *gamma_out)
+{
+  static const uint32_t lanes[] = Q4X_MTP_LANES;
+  static const float row_fp8[] = Q4X_MTP_ROW_FP8, row_int4[] = Q4X_MTP_ROW_INT4;
+  size_t bucket = 0;
+  while (bucket < sizeof lanes / sizeof *lanes && n_lanes > lanes[bucket])
+    bucket++;
+  if (row_out)
+    *row_out = is_int4 ? row_int4[bucket] : row_fp8[bucket];
+  if (step_out)
+    *step_out = is_int4 ? (q4_head ? Q4X_MTP_STEP_INT4_Q4 : Q4X_MTP_STEP_INT4_RAW)
+                        : (q4_head ? Q4X_MTP_STEP_FP8_Q4 : Q4X_MTP_STEP_FP8_RAW);
+  if (gamma_out)
+    *gamma_out = is_int4 ? Q4X_MTP_GAMMA_INT4 : Q4X_MTP_GAMMA_FP8;
+}
 #define Q4X_MAX_TAPS 8 /* Q4xOptions' tap layers at most */
 
 typedef struct Q4xForward Q4xForward;
@@ -105,6 +131,7 @@ uint32_t q4x_forward_kv_used(const Q4xForward *f);
 const char *q4x_forward_recur_line(const Q4xForward *f); /* the looped adapter's load line (recur_line), "" none */
 void q4x_forward_adapter_note(const Q4xForward *f, char *out, size_t cap);
 bool q4x_forward_kv_full(const Q4xForward *f);
+bool q4x_forward_can_mark_back(const Q4xForward *f);
 void q4x_forward_kv_shuffle(Q4xForward *f, uint32_t seed);
 bool q4x_forward_whole(const Q4xForward *f);
 float q4x_forward_resident_frac(const Q4xForward *f);
@@ -134,6 +161,7 @@ bool q4x_seq_save_to(const Q4xSeq *s, StateSink sink, void *ctx, char err[OSMOS_
 bool q4x_seq_load_from(Q4xSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
 uint64_t q4x_seq_mark_bytes(const Q4xSeq *s);
 bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
+bool q4x_seq_mark_save_back(const Q4xSeq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
 
 #define Q4X_MAX_RUNS 64 /* a step's sequences at most (q4x_step) */

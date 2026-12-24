@@ -457,13 +457,49 @@ __global__ __launch_bounds__(kThreads) void clamped_relu2_x16_rows_kernel(const 
   *(uint4*) (x16 + frag_off) = *(const uint4*) h;
 }
 
-// ---- LayerNorm ----
+// ---- LayerNorm (register-cached single DRAM read for D <= RegCols * 256, exact 0-ULP reduction order) ----
 
+template <uint32_t RegCols>
 __global__ __launch_bounds__(kThreads) void layernorm_kernel(const float* x, const float* w, const float* b, float eps,
                                                              uint32_t D, bool bf16_round, float* y, Q4xX16 side) {
   __shared__ float lds[kThreads];
   const uint32_t t = blockIdx.x, tid = threadIdx.x;
   const float* row = x + (uint64_t) t * D;
+  if (D <= RegCols * kThreads) {
+    float reg[RegCols];
+    float sum = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < RegCols; j++) {
+      const uint32_t d = tid + j * kThreads;
+      if (d < D) {
+        const float rv = row[d];
+        reg[j] = rv;
+        sum += rv;
+      }
+    }
+    const float mean = block_sum<kThreads>(sum, lds) / (float) D;
+    float var_s = 0.0f;
+#pragma unroll
+    for (uint32_t j = 0; j < RegCols; j++) {
+      const uint32_t d = tid + j * kThreads;
+      if (d < D) {
+        const float diff = reg[j] - mean;
+        var_s = fmaf(diff, diff, var_s);
+      }
+    }
+    const float inv = rsqrtf(block_sum<kThreads>(var_s, lds) / (float) D + eps);
+#pragma unroll
+    for (uint32_t j = 0; j < RegCols; j++) {
+      const uint32_t d = tid + j * kThreads;
+      if (d < D) {
+        float v = fmaf((reg[j] - mean) * inv, w[d], b[d]);
+        if (bf16_round) v = rnd::bf16_round(v);
+        if (y) y[(uint64_t) t * D + d] = v;
+        x16_side_rc(side, t, d, v);
+      }
+    }
+    return;
+  }
   float sum = 0.0f;
   for (uint32_t d = tid; d < D; d += kThreads) sum += row[d];
   const float mean = block_sum<kThreads>(sum, lds) / (float) D;
@@ -787,7 +823,10 @@ extern "C" bool m5_layernorm(const float* x, const float* w, const float* b, flo
                              bool bf16_round, float* y, const Q4xX16* side, void* stream) {
   if (!x || !w || !b || !launches::eps_ok(eps) || !n || !dim || (!y && (!side || !side->x16)) || !side_ok(side))
     return false;
-  layernorm_kernel<<<n, kThreads, 0, st(stream)>>>(x, w, b, eps, dim, bf16_round, y, side_of(side));
+  if (dim <= kRegColsSmall * kThreads)
+    layernorm_kernel<kRegColsSmall><<<n, kThreads, 0, st(stream)>>>(x, w, b, eps, dim, bf16_round, y, side_of(side));
+  else
+    layernorm_kernel<kRegColsWide><<<n, kThreads, 0, st(stream)>>>(x, w, b, eps, dim, bf16_round, y, side_of(side));
   return ok();
 }
 

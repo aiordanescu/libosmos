@@ -144,6 +144,7 @@ bool launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_
   // BF16 on gfx1151 (cold-DRAM sweep, 0-ULP exact): NT=1 U=8 for >= 2048-col large matrices (and 2048-col rows);
   // NT=3..4 large tall matrices: U=4 for cols <= 4096 (-20.8% on 19616x3072 NT=4), R=2 U=1 for cols > 4096 (-3.5% on 36864x5632).
   if constexpr (T == quant::kBF16) {
+    if (rows <= 128u) return call_nt<T, NT, 1, k.u, 1>(w, rows, cols, x, xs, out, s);
     if constexpr (NT == 1) {
       if (cols == kWideCols || (cols >= kWideCols && (uint64_t) rows * cols >= kQ8Wide))
         return call_nt<T, NT, 1, 8>(w, rows, cols, x, xs, out, s);

@@ -86,7 +86,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
                          ctx && ctx->type == GGUF_UINT32 ? (uint32_t)ctx->v.u : 0,
                          osmos_stream_round_tokens(geo->n_experts, geo->n_used), (uint32_t)geo->window, true,
                          (uint32_t)geo->n_experts, (uint32_t)geo->n_used, true, false, 0, 0, 0, 0, 0, 0, 0,
-                         (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
+                         (uint32_t)geo->n_layers, (uint32_t)geo->n_embd, 0};
   osmos_gguf_bytes(m->g, m->table, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = ds4_kv_page_bytes(geo);
   facts->lane_state_bytes = 512ull << 20;
@@ -320,4 +320,6 @@ const OsmosFamily osmos_ds4 = {
     NULL, /* seed_window: facts.seed_window */
     e_calib_register,
     e_tap,
+    NULL,
+    NULL,
 };

@@ -122,6 +122,10 @@ int main(void)
     free(short_buf);
     assert(!parses("FOO 4 1", &g, why));
     assert(!parses("GEN 4 spec=0 spec=1 1", &g, why));
+    assert(parses("GEN 4 cache=0 1,2", &g, why) && g.no_cache);
+    assert(parses("GEN 4 cache=1 1,2", &g, why) && !g.no_cache);
+    assert(!parses("GEN 4 cache=2 1,2", &g, why));
+    assert(!parses("GEN 4 cache=0 cache=1 1,2", &g, why));
     assert(!parses("GEN 4 rid=5 rid=6 1", &g, why) && g.has_rid && g.rid == 5);
     assert(!parses("GEN 4 rid=5 rid=bad 1", &g, why) && g.has_rid && g.rid == 5);
     assert(!parses("GEN 4 temp=0.5 temp=0.7 1", &g, why));

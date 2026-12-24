@@ -140,6 +140,8 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
   const uint64_t mtp_kv_row = (uint64_t)m5_kv_row_bytes(f->mtp_kv_fmt, (uint32_t)g->head_dim);
   bool ok = true;
   uint32_t kv_seq = 0, off = 0;
+  M5TailCopy seed_cp[M5_TAIL_BATCH_MAX];
+  uint32_t n_seed_cp = 0;
   for (uint32_t i = 0; ok && i < ntodo; i++)
   {
     M5Seq *s = todo[i];
@@ -166,13 +168,21 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
     {
       /* h_{ps-1}: the ring's row when it holds ps - 1, else zero (the gap above) */
       const bool held = s->mtp_pend_pos == ps - 1 && s->mtp_pend_slot[(uint32_t)(ps - 1) % M5_RING_SLOTS] == ps - 1;
-      ok = (held ? m5_d2d(dst, mtp_slot_ptr(s, ps - 1), D * M5_F, f->st)
-                 : hipMemsetAsync(dst, 0, D * M5_F, (hipStream_t)f->st) == hipSuccess);
+      if (held)
+      {
+        seed_cp[n_seed_cp++] = (M5TailCopy){dst, mtp_slot_ptr(s, ps - 1)};
+        if (n_seed_cp == M5_TAIL_BATCH_MAX)
+          ok = m5_copy_rows(seed_cp, n_seed_cp, (uint32_t)D, f->st), n_seed_cp = 0;
+      }
+      else
+        ok = hipMemsetAsync(dst, 0, D * M5_F, (hipStream_t)f->st) == hipSuccess;
       if (ok && cnt > 1u)
         ok = m5_d2d(dst + D, step_h, (uint64_t)(cnt - 1u) * D * M5_F, f->st);
     }
     off += cnt, kv_seq++;
   }
+  if (ok && n_seed_cp > 0)
+    ok = m5_copy_rows(seed_cp, n_seed_cp, (uint32_t)D, f->st);
   const bool read = f->last_read;
   bool launched = (off > 0);
   if (ok && off > 0)

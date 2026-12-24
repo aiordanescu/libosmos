@@ -316,6 +316,8 @@ MgForward *mg_forward_create(const MgWeights *w, const MgOptions *o, char err[OS
   f->has_calib = o->calib != NULL;
   f->calib_hash = o->calib ? o->calib->identity : 0;
   f->pf.on = osmos_env_int("MG_PROFILE", 0, 0, 2);
+  /* On unified APUs (68 ms dense steps), HIP graph capture (~30 ms) outweighs <0.5 ms launch savings; keep discrete */
+  f->graphs_off = (f->ledger && !ledger_is_discrete(f->ledger)) || osmos_env_int("OSMOS_NO_GRAPHS", 0, 0, 1) != 0;
   const uint32_t pad_ring = o->max_tokens > MG_MAX_BACK ? o->max_tokens : MG_MAX_BACK;
   f->swa_ring = (uint32_t)g->window + pad_ring;
 
