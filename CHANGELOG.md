@@ -1,5 +1,65 @@
 # Changelog
 
+## [0.37.1]: Engine-Wide Deterministic Performance & Multi-Agent Concurrency Sweep
+
+Engine-wide deterministic performance and multi-agent concurrency pass targeting shared HIP matmul/quant kernels, **Muse-Glimmer 1.5 (`mg`)**, **NemoChonk Nano 95B-A7B (`m5`)**, **Qwen4-35B-A3B (`q4x`)**, and **`osmos-serve`** multi-lane scheduling on AMD Strix Halo (`gfx1151`, ROCm 7.2) while preserving strict **0-ULP determinism** (`plain == drafted`, `S=1 == S=2..16`, `--against v0.37.0` bit-exact), **0 new kernel register spills** (and eliminating two pre-existing spills), and **0 leaked GPU/pinned/host bytes**.
+
+### Shared HIP Kernels & Portable Graph Wrapper (`include/osmos/gpu/graph.h`, `kernels/{mm.h,mm.hip,mm_group.h,mv.hip,q4x_dflash.hip,round.h}`)
+
+- **Dense & grouped HIP matmul optimizations (`kernels/mm.h`, `kernels/mm.hip`, `kernels/mm_group.h`, `kernels/mv.hip`):**
+  - Eliminated dead `34.8 KiB` LDS allocation in `tile_lds_halves<T, S, 1>()` for `kRegAShape` (`kQ8_0`, `kQ6_K`, `kQ5_K`, `kQ4_K`, `kIQ4_XS`, etc.) and `kNVFP4` (allocating only `2 KiB` reduction LDS for `3–4×` higher CTA occupancy).
+  - Added register-direct streaming `kBf16RegA` for `kBF16R` on HIP `CT == 1` (issues all `G=8` 128-bit weight loads per slab in flight while streaming decode → `lane_other_half` → WMMA with `2 KiB` LDS vs `34.8 KiB`, 0 spills, 12 waves/SIMD).
+  - Added HIP `BN=128` (`gemm_kernel<T, S, 2, 2, 2, 4, false>`) dispatch for `kBF16`/`kBF16R` at `65 <= n <= 128 && gx*gy >= 20u` (keeps quantized types on `CT=4`, adding `+10 tok/s` on `Qwen4-FP8` `drafted S=16` with zero regression on `MG` `S=8`/`S=16`), disabled `PipeB=true` for `kBF16`/`kBF16R` (eliminating a pre-existing `11`-VGPR / `48 B` spill), enabled HIP `fp8_128_slab_to_lds` in both `mm.h` and `mm_group.h`, fused single-gather `bx[G]` across `wg`/`wu` in `group_swiglu_kernel` at `CT == 1`, enabled `group_gemm_swiglu_kernel<1,1,4,2>` on HIP for `max_cnt > 16`, and enabled `WPB=1` in `mv.hip` for `kBF16 && rows <= 128u`.
+- **Unified DFlash2 kernels & branchless E4M3 (`kernels/q4x_dflash.hip`, `kernels/round.h`):**
+  - Unified 512-thread `select_lanes_kernel` and 1024-thread `conv_add_rms_wide_kernel` across HIP and CUDA (`-140 LOC`), and made HIP `e4m3_value` branchless (`0`-ULP exact).
+- **Portable GPU graph helper (`include/osmos/gpu/graph.h`):**
+  - Added `osmos_graph_instantiate()` wrapping ROCm's 5-argument and CUDA's 2-argument `hipGraphInstantiate` signatures, upgraded `mg` and `m5` to 64-entry LRU graph caches with warmup gates and raised `Q4X_GRAPH_MAX_LEN` (`8 → 9`), active on discrete GPUs (`ledger_is_discrete`) and disabled on unified APUs where ROCm 7.2 graph instantiation and barriers regress multi-lane decode.
+
+### Muse-Glimmer 1.5 (`kernels/fq4.hip`, `include/osmos/run/draft.h`, `src/mg/`, `tests/test_draft.c`)
+
+- **FQ4 W4A8 kernel & epilogue (`kernels/fq4.hip`):**
+  - Coalesced `uint4` 16-byte global stores in `fq4_gate_up_swiglu_split`, moved `d0..dm1` scale loads inside `is_blk_end` for `RN == 2` (`134 → 120` VGPRs, `10 → 12` waves/SIMD, 0 spills), routed `(n > 64 && n <= 512)` in `fq4_gate_up_swiglu` to `fq4_gate_up_swiglu_split<2,4,16>` (`+20.4 tok/s` at `S=16`), and lowered `mg_qk_rope_kv_fast` threshold to `max_t * cnt >= 4u`.
+- **WMMA tile-aligned `B >= 15` multi-lane draft floor (`include/osmos/run/draft.h`, `tests/test_draft.c`):**
+  - Updated `draft_lane_cum_min_for()` for whole-resident `B >= 15` drafters (`S=1: 0.0`, `S=2..4: 0.001`, `S=5..8: 0.30`, `S>=9: 0.15`), lifting `drafted S=4` (`+6.0%`) and `drafted S=16` (`+10.4%` steady / `+8.6%` clean) at strict bit-identity.
+
+### NemoChonk Nano 95B-A7B (`kernels/{m5_gdp.hip,m5_ops.hip,mv.h,mv_m5.hip,q8.h,q8.hip,q8_codes.h,q8_m5.hip}`, `src/m5/`)
+
+- **Fused MoE & dense CReLU2 kernels (`kernels/{q8_m5.hip,mv_m5.hip,mv.h,q8.h,q8.hip,q8_codes.h}`, `src/m5/{hip_m5_moe.c,hip_m5_layer.c}`):**
+  - Added fused `q8_group_crelu2_q8` (eliminates up to `371 MB/step` F32 `eg_u` DRAM traffic and 29 activation launches/step across GPU and CPU-offload routed MoE), fused decode `mv_strided_crelu2` (`Crelu2Out`, eliminates 33 `clamped_relu2_f4_kernel` launches/step at `0`-ULP), `combine<quant::kMXFP4>` single-scale multiply, `USE_SH_XR` + `P_OVERRIDE = 1` (`cm > 8`) + `group_tok_multi_32_kernel` (0 spills across all 15 quant types), and skipped 28 per-layer host event spin-waits in `m5_moe_run` for `n >= 512`.
+- **Zero-spill GDP & register-cached LayerNorm (`kernels/{m5_gdp.hip,m5_ops.hip}`, `src/m5/{hip_m5_mtp.c,hip_m5_mtp_seed.c}`):**
+  - Eliminated a pre-existing `48 B/lane` scratch spill in `gdp_conv_norm_p3_kernel` (`68` VGPRs, `16` waves/SIMD, 0 spills) and fused `gdp_gates_inplace` into its extra block (eliminating 32 launches/step); optimized `gdp_recur_split_p3_kernel<8, true>` with consumer-side `osmos_readfirstlane` and LDS-before-prefetch (`124 → 119` VGPRs, `10 → 12` waves/SIMD, 0 spills); added register-cached single-read `layernorm_kernel<RegCols>`; batched per-lane MTP copies into `m5_copy_rows`.
+
+### Qwen4-35B-A3B (`kernels/{q4x_ssm.hip,attn_core_heads.h}`, `src/q4x/`)
+
+- **Single-wave 0-barrier GDN recurrence & batched attention (`kernels/{q4x_ssm.hip,attn_core_heads.h}`, `src/q4x/hip_q4x_layers.c`):**
+  - Enabled single-wave 0-barrier VOPD dual-issue `delta_runs_kernel<8, N>` and `delta_split8_ctrl_kernel` on HIP across all `max_tok >= 2` verify and prefill runs with coalesced `q4x_gated_norm` on contiguous batches (eliminating up to 450 launches/step at `S=16`), gated `fuse_norm` on `max_tok <= 8`, widened `attn_q4x::kManyTokMax` (`16 → 32`), and routed long steps (`n_tok > 32`) in `attn_q4x::run_many()` directly to `attn<Q4X_HEAD_DIM>()` (eliminating 5,100+ launches on multi-stream batched prefill at `0`-ULP).
+
+### Serving & Multi-Agent Concurrency (`src/run/hip_engine.c`, `tools/serve/{stdin_reader.c,multi.c}`)
+
+- **Burst coalescing, single-sync sampling & disk-only admission pacing:**
+  - Added non-blocking `stdin_has_complete_line()` + `PendingGen` burst coalescing in `reader_thread` (`tools/serve/stdin_reader.c`), flushing immediately-available sibling `GEN` lines together into `PRIO_LINE` before `PRIO_TURN` fires (`22/22` deterministic first-pair prefill batching across `M5`, `Q4X`, and `MG`, cutting `M5` `plain S=2` `fmax` by `−16.0%` with zero sleep and zero added `S=1` latency).
+  - Raised `OSMOS_SAMPLE_MAX` (`32 → 576`) in `src/run/hip_engine.c` to avoid multi-chunk GPU syncs during large multi-lane sampled verify rounds (0 extra scratch VRAM).
+  - Updated `admit_waiting()` (`tools/serve/multi.c`) to pace only synchronous disk slot-loads (`slot_id >= 0`) per decode round so fast in-memory `IDLE` admissions coalesce into the next interleaved prefill batch.
+
+### Benchmarks & Verification (AMD Strix Halo `gfx1151`, 128 GB, ROCm 7.2, `--against v0.37.0`)
+
+All `decode_bench.py` runs (`prompt_len=2048`, `decode=128`, `ctx=32768`) verified **100% bit-exact** against `v0.37.0` baselines (`plain == drafted`, `S=1 == S=2..16`):
+
+- **Muse-Glimmer-1.5-30B-INT4-Q4_K (`mg` + DFlash-2, `S=1/2/4/8/16`):**
+  - `plain` steady: `14.64 / 29.51 / 57.69 (+0.49%) / 110.68 / 206.83 (+0.22%) tok/s`.
+  - `drafted` steady: `60.66 → 60.77 (+0.18%)`, `117.75 → 117.15`, `207.25 → 219.58 (+5.95%)`, `265.88 → 264.20` (`dur 3.60s vs 3.61s`), **`277.59 → 306.45 (+10.40%)`** (`clean 265.68 → 288.54, +8.60%`).
+- **NemoChonk-Nano-95B `--q8-dense` (`m5` + inline MTP, `S=1/2/4/8`):**
+  - `plain` steady: `32.38 → 32.55 (+0.52%)`, `55.08 → 54.96` (`clean 55.14 → 55.17`, **`fmax 2.32s → 1.95s, −16.0%`**), `89.15 → 89.96 (+0.91%)`, `121.85 → 123.24 (+1.14%)`.
+  - `drafted` steady: `55.67 → 55.92 (+0.46%)`, `81.17 → 81.94 (+0.96%)`, **`113.31 → 114.95 (+1.45%, fmax 4.71s → 4.40s −6.6%)`**, **`147.44 → 149.03 (+1.08%, fmax 9.47s → 9.23s −2.5%)`**.
+- **Qwen4-35B-A3B-FP8 (`q4x` + streamed Engram + inline MTP, `S=1/2/4/8/16`):**
+  - `plain` steady: `30.84 → 30.96 (+0.38%)`, `51.61 → 52.29 (+1.34%)`, `82.17 → 83.16 (+1.20%)`, `125.79 → 127.30 (+1.21%)`, `189.72 → 190.29 (+0.30%)`.
+  - `drafted` steady: `69.24 → 69.84 (+0.87%)`, `105.86 → 107.76 (+1.80%)`, `164.40 → 167.22 (+1.71%)`, `243.60 → 246.65 (+1.25%, clean +2.08%)`, **`314.78 → 325.24 (+3.32%, clean 292.47 → 298.49 +2.06%)`**.
+- **Multi-agent `agent_bench.py --fast --plain` parity:**
+  - `Qwen4-FP8` (`8 agents × 3 turns`): `24/24` turns, `16/16` in-place continuation, `10.6 s` drafted (`mean TTFT 0.90 s`) vs `14.5 s` plain, **24/24 bit-exact**.
+  - `NemoChonk-Nano --q8-dense` (`4 agents × 3 turns`): `12/12` turns, `8/8` in-place continuation, `9.0 s` drafted (`mean TTFT 0.88 s`) vs `11.2 s` plain, **12/12 bit-exact**.
+  - `Muse-Glimmer-1.5` (`4 agents × 3 turns`): `12/12` turns, `8/8` in-place continuation, `10.4 s` drafted (`mean TTFT 1.71 s`) vs `17.7 s` plain, **12/12 bit-exact**.
+- **Tests & Audit:** `make tests` (0 warnings, including `test_draft` and `test_serve_safety`), isolated **ASan/LSan/UBSan** (0 leaks/UB), isolated **TSan** (0 data races), `test_api.py` (`277/277`), `test_install.py` (`122/122`), `make gpu-build` + 15 GPU tests (`test_mm_gpu`, `test_mv_gpu`, `test_fq4_gpu`, `test_quant_gpu`, `test_q8_gpu`, `test_q8_experts_gpu`, `test_q8_fuse_gpu`, `test_q4x_dflash_ops_gpu`, `test_q4x_delta_split_gpu`, `test_q4x_ctrl_gpu`, `test_m5_ops_gpu`, `test_m5_dsa_gpu`, `test_m5_parity_gpu`, `test_mg_parity_gpu`, and `test_engine_ledger_gpu` reporting `0` leaked GPU/pinned bytes across all packs), and `-Rpass-analysis=kernel-resource-usage` across all 19 kernel TUs (`0` new VGPR/SGPR/scratch spills).
+
 ## [0.37.0]: Engine-Wide Runtime Liberation (`--adapter`), Multi-Rank Overrides & On-Device Direction Extractor
 
 Introduces an **engine-wide runtime residual-direction adapter module** across **all 8 Osmos model families** (`mg`, `ds4`, `m5`, `q4x`, `mc5`, `lfm3`, `hy4`, `ink2`), generalizing [@aiordanescu](https://github.com/aiordanescu)'s runtime liberation work for Muse-Glimmer-1.5 (PR [#161](https://github.com/mrsirg97-rgb/libosmos/pull/161)) and building on [@aiordanescu](https://github.com/aiordanescu)'s DeepSeek-1214 liberation tooling and benchmark fixes (PR [#157](https://github.com/mrsirg97-rgb/libosmos/pull/157)). Adds multi-rank orthonormal subspace projection (`rank 1..8`), shared and per-layer directions, runtime `--adapter-strength` / `--adapter-rank` / `--adapter-layers` overrides, a universal pure-Python LoRA-to-adapter converter (`tools/install/adapter_lora.py`), and an on-device GPU direction extractor (`tools/convert/extract_adapter.py` + `tools/bench/extract_adapter.hip` via `osmos_tap()`). Upgrades all four DeepSeek-V4.1-Flash-1214 installer packs to a **20.8 KB** runtime `--liberated` adapter (replacing PR [#157](https://github.com/mrsirg97-rgb/libosmos/pull/157)'s 4.85 GB overlay with **28% lower KL**, **+0.66 pp higher top-1**, `~3%` of plain decode (`17.9 → 17.4 tok/s`, agent session; `1–3%` across all families), and clean composition with `--q5k-dense` and `--int4`/`--int4-dense`), while maintaining strict **0-ULP determinism**, **0 kernel register spills**, and **0 leaked GPU bytes**.
