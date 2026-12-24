@@ -1,8 +1,14 @@
 # libosmos
 
-A local LLM inference engine written from scratch in C, HIP, and CUDA for **AMD Strix Halo (128 GB)** and **NVIDIA Blackwell / CUDA GPUs**. No Python, rocBLAS, or cuBLAS in the serving path.
+**Run big models on your own machine, fast, and get the same answer every time.**
 
-Run 1.7B–768B models up to 1M context, including multiple concurrent coding agents, behind one OpenAI-compatible HTTP server (`osmos-api`). Every output is **0-ULP bit-exact** across 1–16 concurrent streams, plain or speculatively drafted.
+libosmos is a local LLM engine written from scratch in C, HIP, and CUDA for **AMD Strix Halo (128 GB)** and **NVIDIA Blackwell / CUDA GPUs**. It's for curious people with one good machine who want to see how far it can go: from a 1.7B helper that fits almost anywhere to a 768B model streamed off your SSD, with up to 1M tokens of context.
+
+It speaks the OpenAI API, so the chat apps and coding agents you already use can point at it, several at a time if you like. There is no Python, rocBLAS, or cuBLAS in the serving path.
+
+**Speed never changes the answer.** On the same machine with the same settings, you get exactly the same tokens whether you run one chat or sixteen agents, with speculative drafting on or off. We call that **0-ULP bit-exact**: not "close enough", but identical down to the last bit. You'll see the term a lot below.
+
+New here? Follow the [quick start](#quick-start). Want the numbers first? Jump to [performance](#performance). Curious how it's built? Read [how it works](#how-it-works).
 
 ---
 
@@ -12,7 +18,7 @@ Run 1.7B–768B models up to 1M context, including multiple concurrent coding ag
 
 **AMD Strix Halo (128 GB, Linux, ROCm / HIP 7.15+):**
 
-Unlock ~113 GiB of unified memory for the GPU (Linux defaults to a lower TTM cap), then reboot once:
+Linux only lets the GPU use part of your memory by default. This raises the limit (the TTM cap) to about 113 GiB, so the big models fit. Run it, then reboot once:
 
 ```sh
 echo 'options ttm pages_limit=29637704' | sudo tee /etc/modprobe.d/ttm.conf
@@ -20,7 +26,7 @@ echo 'options ttm pages_limit=29637704' | sudo tee /etc/modprobe.d/ttm.conf
 
 > Avoid ROCm 7.2 / HIP 7.2 (triggers false `f16` range overflows). Keep the machine raised in open air; sustained runs on a warm desk can throttle the GPU to ~925 MHz instead of ~2.6 GHz.
 
-Clone and run the environment check (ROCm, TTM limit, `O_DIRECT`, power profile, disk):
+Then clone the repo and let the doctor look your machine over. It checks ROCm, the memory limit, `O_DIRECT`, the power profile, and disk:
 
 ```sh
 git clone --recursive https://github.com/mrsirg97-rgb/libosmos.git
@@ -29,6 +35,8 @@ python3 tools/install/osmos_install.py --doctor
 ```
 
 **NVIDIA Blackwell / CUDA (`sm_120`, CUDA 13.0 + Clang 20+):**
+
+Pick a `<pack>` from the next step, then:
 
 ```sh
 git clone --recursive https://github.com/mrsirg97-rgb/libosmos.git
@@ -40,17 +48,26 @@ python3 tools/install/osmos_install.py <pack> --no-build
 
 ### 2. Install a model and start serving
 
-The installer compiles the engine, downloads a SHA-256-verified pack, writes its `osmos.json` defaults, and starts `osmos-api` on `http://127.0.0.1:8091`:
+A *pack* is a model plus the settings we measured to work well with it. Not sure which one to pick?
+
+- **Just trying it out:** `osmos1.7b-q4` is a 1.3 GB download.
+- **Strix Halo, 128 GB:** `nemochonk-nano --q8-dense`, a 95B model that fits entirely in memory.
+- **One 32 GB GPU:** `muse-glimmer-1.5`, a dense 30B model with vision.
+
+The installer compiles the engine, downloads the pack and checks its SHA-256, writes sensible defaults to `osmos.json`, and starts the server on `http://127.0.0.1:8091`:
 
 ```sh
 # See all available packs, sizes, and variants
 python3 tools/install/osmos_install.py --list
 
-# Install and serve a pack
+# Install and serve a small one first
+python3 tools/install/osmos_install.py osmos1.7b-q4 --serve
+
+# Then go bigger
 python3 tools/install/osmos_install.py nemochonk-nano --q8-dense --serve
 ```
 
-Main starting points by size and hardware (all packs support `--serve`, `--vision` where available, `--have <dir>` to reuse local GGUFs, and `--rig`):
+Here are the main packs, roughly smallest to largest (all of them support `--serve`, `--vision` where available, `--have <dir>` to reuse local GGUFs, and `--rig`):
 
 | Pack | Model | Size | Context | Good for |
 | --- | --- | ---: | ---: | --- |
@@ -67,7 +84,7 @@ Run `python3 tools/install/osmos_install.py --list` for the full catalog (includ
 
 ### 3. Connect your client
 
-`osmos-api` serves an OpenAI-compatible API at `http://127.0.0.1:8091/v1` (OpenCode, Cline, Roo Code, Aider, Continue, Open WebUI, [rig](https://github.com/mrsirg97-rgb/rig), or any OpenAI SDK):
+That's it, you have a local model running. Point any OpenAI-compatible app at it (OpenCode, Cline, Roo Code, Aider, Continue, Open WebUI, [rig](https://github.com/mrsirg97-rgb/rig), or any OpenAI SDK):
 
 - **Base URL:** `http://127.0.0.1:8091/v1`
 - **API Key:** `local` *(not required on localhost)*
@@ -82,32 +99,6 @@ curl http://127.0.0.1:8091/v1/chat/completions \
 ```
 
 Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`. For browser UIs or remote LAN access, pass `--allow-origin <origin>` and `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`).
-
-### 4. Slot sharing, dynamic overlays & runtime liberation
-
-Three features worth turning on right away:
-
-- **Multi-agent slot sharing:** set `"parallel": 8` and `"slots": {"shared": true}` in `osmos.json` (or `--slot-shared` on `osmos-serve`). All streams share one paged KV pool, and once two agents or compacted chats share a system prompt + tool definitions, the engine checkpoints that prefix so later turns skip re-reading it from token 0.
-- **Dynamic dense overlays & W4A4 (`--q8-dense`, `--q5k-dense`, `--int4`):** quantize eligible high-precision dense weights on GPU at load across any pack with zero extra weight downloads (sensitive state-boundary projections stay lossless). Optionally pair `--q5k-dense` with an on-device imatrix (`--calib`), or pass `--int4` / `--int4-dense` for faster W4A4 decode and up to 1.8× lower VRAM:
-  ```sh
-  # On-the-fly Q8_0 or Q5_KR dense quantization (works on any pack)
-  python3 tools/install/osmos_install.py qwen4-35b-a3b-fp8 --q5k-dense --serve
-
-  # Optional: calibrate a llama.cpp-compatible imatrix in seconds on GPU
-  make -j16 calibrate-dense
-  python3 tools/convert/calibrate_dense.py --model <first-shard.gguf> --out imatrix.gguf
-  python3 tools/install/osmos_install.py qwen4-35b-a3b-fp8 --q5k-dense --calib imatrix.gguf --serve
-  ```
-- **Runtime liberation (`--liberated` / `--adapter`):** apply compact rank-`1..8` residual-direction adapters at runtime across all 8 model families without modifying or re-quantizing base shards (composes cleanly with `--q8-dense`, `--q5k-dense`, and `--int4`):
-  ```sh
-  # Use a pack's built-in liberated adapter (e.g. 20.8 KB on DeepSeek-1214, 27 KB on Muse-Glimmer)
-  python3 tools/install/osmos_install.py osmos-evo-1214-s --q5k-dense --liberated --serve
-
-  # Or extract a fresh adapter on-device for any model, or convert a LoRA GGUF
-  python3 tools/convert/extract_adapter.py <first-shard.gguf> my-adapter.gguf --rank 4
-  python3 tools/install/adapter_lora.py <lora.gguf> my-adapter.gguf --model <first-shard.gguf>
-  ```
-  Tune strength, active rank, or layer range live in `osmos.json` (`adapter`, `adapter_strength`, `adapter_rank`, `adapter_layers`).
 
 <details>
 <summary><code>osmos-api</code> CLI flags &amp; <code>osmos.json</code> reference</summary>
@@ -140,17 +131,54 @@ Key `osmos.json` fields (relative paths resolve beside `osmos.json`):
 
 ## How it works
 
+Most of the speed comes from doing less work: reading less from memory, sharing each pass over the weights between streams, and never reading the same prompt twice if we can help it. The short version:
+
 - **Pure C11, HIP, and CUDA:** Custom GPU kernels replace rocBLAS/hipBLASLt/cuBLAS on the hot path, and a strict memory ledger tracks every GPU allocation so the engine fails closed cleanly instead of OOMing.
 - **0-ULP bit-exactness:** Fixed accumulation orders and overflow guards keep outputs bit-identical across batch sizes (`1–16` streams), plain vs speculative drafting, and single- vs multi-GPU execution.
 - **Tiered NVMe/RAM/VRAM streaming:** Models larger than RAM (125–502 GB) keep their hottest MoE experts resident by activation frequency while cold experts and large Engram tables stream over `O_DIRECT` NVMe with priority preemption, speculative prefetch, and GPU lookahead, without cache state ever depending on SSD timing.
 - **Batched speculative drafting & 1M paged KV:** All active lanes draft together (DSpark, DFlash2, inline MTP, DFly2) and share one dynamically paged KV pool running each model family's native long-context attention (sparse MLA, hybrid SWA + global NoPE, Gated DeltaProduct + Lightning Indexer, DeltaNet/SSM, D-LSA).
 - **Two-process serving & prefix slots:** `osmos-api` (OpenAI HTTP/SSE frontend) drives `osmos-serve` (GPU worker) with shortest-remaining-first chunked prefill and RAM/NVMe conversation prefix slots so concurrent coding agents skip re-reading shared prompts.
 
-See [DESIGN.md](DESIGN.md) for architecture and kernel details.
+For the full story, see [DESIGN.md](DESIGN.md).
+
+---
+
+## Going further
+
+Once you're up and running, these three are worth a look:
+
+- **Multi-agent slot sharing:** set `"parallel": 8` and `"slots": {"shared": true}` in `osmos.json` (or `--slot-shared` on `osmos-serve`). All streams share one paged KV pool, and once two agents or compacted chats share a system prompt + tool definitions, the engine checkpoints that prefix so later turns skip re-reading it from token 0.
+- **Dynamic dense overlays & W4A4 (`--q8-dense`, `--q5k-dense`, `--int4`):** quantize eligible high-precision dense weights on GPU at load across any pack with zero extra weight downloads (sensitive state-boundary projections stay lossless). Optionally pair `--q5k-dense` with an on-device imatrix (`--calib`), or pass `--int4` / `--int4-dense` for faster W4A4 decode and up to 1.8× lower VRAM:
+  ```sh
+  # On-the-fly Q8_0 or Q5_KR dense quantization (works on any pack)
+  python3 tools/install/osmos_install.py qwen4-35b-a3b-fp8 --q5k-dense --serve
+
+  # Optional: calibrate a llama.cpp-compatible imatrix in seconds on GPU
+  make -j16 calibrate-dense
+  python3 tools/convert/calibrate_dense.py --model <first-shard.gguf> --out imatrix.gguf
+  python3 tools/install/osmos_install.py qwen4-35b-a3b-fp8 --q5k-dense --calib imatrix.gguf --serve
+  ```
+- **Runtime liberation (`--liberated` / `--adapter`):** apply compact rank-`1..8` residual-direction adapters at runtime across all 8 model families without modifying or re-quantizing base shards (composes cleanly with `--q8-dense`, `--q5k-dense`, and `--int4`):
+  ```sh
+  # Use a pack's built-in liberated adapter (e.g. 20.8 KB on DeepSeek-1214, 27 KB on Muse-Glimmer)
+  python3 tools/install/osmos_install.py osmos-evo-1214-s --q5k-dense --liberated --serve
+
+  # Or extract a fresh adapter on-device for any model, or convert a LoRA GGUF
+  python3 tools/convert/extract_adapter.py <first-shard.gguf> my-adapter.gguf --rank 4
+  python3 tools/install/adapter_lora.py <lora.gguf> my-adapter.gguf --model <first-shard.gguf>
+  ```
+  Tune strength, active rank, or layer range live in `osmos.json` (`adapter`, `adapter_strength`, `adapter_rank`, `adapter_layers`).
 
 ---
 
 ## Performance
+
+A few numbers to set expectations:
+
+- **Strix Halo, one coding session:** the 95B `nemochonk-nano --q8-dense` writes about 60 tok/s, and the 768B `osmos-evo-1214-s --q5k-dense` about 39 tok/s while streaming from the SSD.
+- **One RTX 5090, eight streams at once:** `qwen4-35b-a3b-fp8 --int4` reaches about 1,125 tok/s in total.
+
+Speeds with drafting depend on the text: code and structured output run faster than free-form prose. The charts show the overall picture, and the full tables are folded underneath.
 
 All runs are hash-verified with **0 token diffs** across stream counts (`S=1..16`), plain vs drafted, and multi-GPU splits. Full per-release benchmark logs live in [CHANGELOG.md](CHANGELOG.md).
 
@@ -341,6 +369,8 @@ python3 tools/docs/make_charts.py      # regenerate docs/charts/*.png
 ---
 
 ## Docs, credits & license
+
+libosmos stands on a lot of other people's work, from the labs that release open weights to the projects below. Thank you. Bug reports, benchmarks from your own machine, and pull requests are all welcome; start with [CONTRIBUTING.md](CONTRIBUTING.md).
 
 - **Docs:** [DESIGN.md](DESIGN.md) · [CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 - **Upstream libraries & models:** [libevt](https://github.com/mrsirg97-rgb/libevt), [Project Maya](https://github.com/mw00/project-maya), [llama.cpp](https://github.com/ggml-org/llama.cpp), [vLLM](https://github.com/vllm-project/vllm), [Talus](https://github.com/nsbradley88/talus-public), [STBLarge](https://github.com/joyzhang14-14/STBLarge), [stb_image](https://github.com/nothings/stb), [Meta](https://huggingface.co/meta-models), [DeepSeek](https://huggingface.co/deepseek-ai), [Mistral AI](https://huggingface.co/mistralai), [Qwen](https://huggingface.co/Qwen), [OpenBMB](https://huggingface.co/openbmb), [Thinking Machines](https://huggingface.co/thinkingmachines), [Liquid AI](https://huggingface.co/LiquidAI), [Tencent](https://huggingface.co/tencent) / [AngelSlim](https://huggingface.co/AngelSlim), [RadixArk](https://huggingface.co/RadixArk), [unsloth](https://huggingface.co/unsloth), [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), [PG-19](https://huggingface.co/datasets/deepmind/pg19).
