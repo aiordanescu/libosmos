@@ -561,7 +561,7 @@ bool launch_gemm(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipS
   const uint32_t gx = (rows + BM - 1) / BM, gy = m.w[1] ? 2u : 1u, gz = (n + BN - 1) / BN;
   // a grid of at most kLowGridBlocks (e.g. hc_down 256x8192) leaves CUs idle whatever its registers: its x16 loads
   // double-buffered (PipeB) to hide their latency; wider grids keep the single-buffered loop and its occupancy
-  if constexpr (!osmos_cuda) {
+  if constexpr (!osmos_cuda && T != quant::kBF16 && T != quant::kBF16R) {
     if (gx * gy * gz <= kLowGridBlocks) {
       mm::gemm_kernel<T, S, P::Rm, P::Rn, P::Wr, P::Wc, true>
           <<<dim3(gx, gy, gz), 256, 0, s>>>(
@@ -594,7 +594,19 @@ bool launch(const Mats& m, uint32_t cols, const void* x16, uint32_t n, hipStream
         const uint32_t gblks = ((rows + BM - 1u) / BM) * (m.w[1] ? 2u : 1u) * ((n + BN - 1u) / BN);
         if (gblks < 96u && n <= 256u) return launch_shape<T, 4, S>(m, cols, x16, n, s);
 #else
-        if (n <= 128u) return launch_shape<T, 4, S>(m, cols, x16, n, s);
+        if (n <= 128u) {
+          if constexpr (T == quant::kBF16 || T == quant::kBF16R) {
+            const uint32_t rows = m.rows[0] > m.rows[1] ? m.rows[0] : m.rows[1];
+            const uint32_t gx = (rows + 63u) / 64u, gy = m.w[1] ? 2u : 1u;
+            if (gx * gy >= 20u) {
+              mm::gemm_kernel<T, S, 2, 2, 2, 4, false><<<dim3(gx, gy, 1u), 256, 0, s>>>(
+                  (const uint8_t*) m.w[0], (const uint8_t*) m.w[1], m.rows[0], m.rows[1], cols, (const _Float16*) x16,
+                  n, m.y[0], m.y[1], m.ys[0], m.ys[1]);
+              return hipGetLastError() == hipSuccess;
+            }
+          }
+          return launch_shape<T, 4, S>(m, cols, x16, n, s);
+        }
 #endif
         return launch_gemm<T, S>(m, cols, x16, n, s);
       }
@@ -1172,8 +1184,7 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
             gidx, scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
     return hipGetLastError() == hipSuccess;
   }
-#if defined(__CUDACC__)
-  if (max_cnt > mm::kTile || n_mat >= 16u) {
+  if (max_cnt > mm::kTile || (osmos_cuda && n_mat >= 16u)) {
     constexpr uint32_t BM = mm::kTile * 1 * 4, BN = mm::kTile * 1 * 2;
     mm::group_gemm_swiglu_kernel<T, S, 1, 1, 4, 2, INK2>
         <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
@@ -1181,7 +1192,6 @@ bool group_swiglu_launch_shape(const void* const* wg, const void* const* wu, con
             gidx, scale, su_scale, yoff, lim, ucap, (_Float16*) xe16, overflow);
     return hipGetLastError() == hipSuccess;
   }
-#endif
   const uint32_t ct = col_tiles<T>(max_cnt);
   const uint32_t z = (max_cnt + mm::kTile * ct - 1) / (mm::kTile * ct);
   switch (ct) {

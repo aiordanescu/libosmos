@@ -34,6 +34,19 @@ struct Shape {
   static constexpr int kLdsHalves = kSlabHalves > kPartHalves ? kSlabHalves : kPartHalves;
 };
 
+// one column tile (a decode's 1-16 tokens): each lane decodes its row of WMMA's A operand itself (lane l: row l % 16;
+// lanes 0-15 a step's even chunk, 16-31 its odd, the halves traded across the lane halves), no LDS between the
+// decode and the WMMA - the same f16 in the same places, so the same sums. the types where it beat the slab through
+// LDS; Q6_K's short rows (64-value slabs) and the rest keep the LDS's
+template <quant::Type T>
+constexpr bool kRegA = !osmos_cuda && (T == quant::kQ5_K || T == quant::kQ5_KR || T == quant::kQ6_K || T == quant::kQ8_0 ||
+                       T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kQ4_K || T == quant::kQ5_1);
+template <quant::Type T, class S>
+constexpr bool kRegAShape = kRegA<T> && !(T == quant::kQ6_K && S::kSlab < 128);
+
+template <quant::Type T>
+constexpr bool kBf16RegA = !osmos_cuda && T == quant::kBF16R;
+
 template <quant::Type T, class S, int CT>
 constexpr int tile_sub_slab() {
   return (osmos_cuda && CT == 1 && S::kSlab == 128 && T != quant::kFP8_128) ? 64 : S::kSlab;
@@ -41,6 +54,9 @@ constexpr int tile_sub_slab() {
 
 template <quant::Type T, class S, int CT>
 constexpr int tile_lds_halves() {
+  if constexpr (CT == 1 && (kRegAShape<T, S> || kBf16RegA<T> ||
+                            (!osmos_cuda && T == quant::kNVFP4 && S::kSlab == quant::Block<T>::values)))
+    return S::kPartHalves;
   constexpr int sl = tile_sub_slab<T, S, CT>();
   constexpr int sh = S::kWaves * kTile * (sl + kPad);
   return sh > S::kPartHalves ? sh : S::kPartHalves;
@@ -51,16 +67,6 @@ constexpr int tile_lds_halves() {
 // sums is the same either way: the same bits
 template <int G, int CT>
 constexpr bool kPipe = CT > 1 && G <= 2;
-
-// one column tile (a decode's 1-16 tokens): each lane decodes its row of WMMA's A operand itself (lane l: row l % 16;
-// lanes 0-15 a step's even chunk, 16-31 its odd, the halves traded across the lane halves), no LDS between the
-// decode and the WMMA - the same f16 in the same places, so the same sums. the types where it beat the slab through
-// LDS; Q6_K's short rows (64-value slabs) and the rest keep the LDS's
-template <quant::Type T>
-constexpr bool kRegA = !osmos_cuda && (T == quant::kQ5_K || T == quant::kQ5_KR || T == quant::kQ6_K || T == quant::kQ8_0 ||
-                       T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kQ4_K || T == quant::kQ5_1);
-template <quant::Type T, class S>
-constexpr bool kRegAShape = kRegA<T> && !(T == quant::kQ6_K && S::kSlab < 128);
 __device__ inline h8 lane_other_half(h8 v) {  // lane l ^ 16's 8 halves
   typedef uint32_t u4 __attribute__((ext_vector_type(4)));
   const u4 w = __builtin_bit_cast(u4, v);
@@ -200,6 +206,38 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       }
       osmos_wave_barrier();
     }
+  } else if constexpr (CT == 1 && kBf16RegA<T>) {
+    // Register-direct streaming BF16/BF16R on HIP CT==1: issues all G 128-bit weight loads per slab in flight (256 B
+    // contiguous per row across lanes col & col+16), streams decode -> lane_other_half -> WMMA with zero weight LDS
+    // (2 KB reduction LDS vs 34.8 KB -> 3-4x CTA occupancy, 0 spills, 0-ULP identical to tile).
+    for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
+      int kk;
+      const uint4* base = (const uint4*) quant::at<T>(w, row0 + col, cols, k0 / quant::kChunk, &kk);
+      uint4 raw[G];
+#pragma unroll
+      for (int g = 0; g < G; g++) raw[g] = base[2 * g + half];
+#pragma unroll
+      for (int g = 0; g < G; g++) {
+        const uint32_t u[4] = {raw[g].x, raw[g].y, raw[g].z, raw[g].w};
+        h8 mine;
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          float f0 = __uint_as_float((u[i] & 0xFFFFu) << 16);
+          float f1 = __uint_as_float(u[i] & 0xFFFF0000u);
+          osmos_keep(f0);
+          osmos_keep(f1);
+          mine[2 * i] = (_Float16) f0;
+          mine[2 * i + 1] = (_Float16) f1;
+        }
+        const h8 theirs = lane_other_half(mine);
+        h16 ag;
+#pragma unroll
+        for (int j = 0; j < quant::kChunk; j++)
+          ag[j] = half ? theirs[j] : mine[j], ag[quant::kChunk + j] = half ? mine[j] : theirs[j];
+        const osmos_fb bg = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
+        acc[0] = osmos_mma(ag, bg, acc[0]);
+      }
+    }
   } else if constexpr (CT == 1 && kRegAShape<T, S>) {  // the A operand straight from the decode (kRegA)
     for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
       h16 a[G];
@@ -216,9 +254,9 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       for (int g = 0; g < G; g++) bx[g] = osmos_load_b(xb[0] + (uint64_t) (k0 / kTile + g) * kFrag);
       for (int g = 0; g < G; g++) acc[0] = osmos_mma(a[g], bx[g], acc[0]);
     }
-  } else if constexpr (osmos_cuda && CT == 1 && T == quant::kFP8_128 && SL == 128) {
-    // Full 128-col preloaded 2-row burst for FP8_128 on CUDA CT==1: issues all 18 loads across rows r0 & r1 before any
-    // branch (eliminates 2x serialized PCIe round-trips on pinned-RAM experts, 17.4 KB SMEM for 4-wave down -> 0-ULP).
+  } else if constexpr (CT == 1 && T == quant::kFP8_128 && SL == 128) {
+    // Full 128-col preloaded 2-row burst for FP8_128 CT==1: issues all 18 loads across rows r0 & r1 before any
+    // branch (eliminates 2x serialized loads, 17.4 KB LDS for 4-wave down -> 0-ULP).
     for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {
       quant::fp8_128_slab_to_lds(w, row0, cols, k0, lane, lds, S::kRowLds);
       osmos_wave_barrier();
@@ -230,9 +268,9 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       }
       osmos_wave_barrier();
     }
-  } else if constexpr (osmos_cuda && CT == 1 && SL == 128) {
-    // Stream 128-col slabs as two 64-col sub-slabs on CUDA CT==1: cuts LDS 35.8 KB -> 18.4 KB (2x CTA occupancy on
-    // sm_120), keeps NR=4 full-block runs & coalesced 68B+ bursts, and eliminates a[8]+bx[8] stack spills (0-ULP).
+  } else if constexpr (tile_sub_slab<T, S, CT>() == 64 && SL == 128) {
+    // Stream 128-col slabs as two 64-col sub-slabs on CT==1: cuts LDS 34.8 KB -> 18.4 KB (2-3x CTA occupancy on
+    // gfx1151/sm_120), keeps NR=4 full-block runs & coalesced 128B bursts, and eliminates a[8]+bx[8] pressure (0-ULP).
     constexpr int kSub = 64, kSubRowLds = kSub + kPad, kSubCpr = kSub / quant::kChunk;
     _Float16* slds = lds_all + wave * kTile * kSubRowLds;
     for (uint32_t k0 = wave * SL; k0 < cols; k0 += S::kWaves * SL) {

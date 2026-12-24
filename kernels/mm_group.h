@@ -572,8 +572,8 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
   {
     _Float16* lds = lds_all + wave * kTile * S::kRowLds;
     constexpr int CPR = SL / quant::kChunk, NR = run_chunks<T, CPR, S::kLane>();
-    auto run_slab = [&](const uint8_t* w, uint32_t k0, f8 (&acc)[CT]) osmos_cuda_inline {
-      if constexpr (osmos_cuda && T == quant::kFP8_128 && SL == 128 && NR == 4 && S::kLane / NR == 2) {
+    auto decode_to_lds = [&](const uint8_t* w, uint32_t k0) osmos_cuda_inline {
+      if constexpr (T == quant::kFP8_128 && SL == 128 && NR == 4 && S::kLane / NR == 2) {
         quant::fp8_128_slab_to_lds(w, row0, cols, k0, lane, lds, S::kRowLds);
       } else {
 #pragma unroll
@@ -587,23 +587,54 @@ __global__ __launch_bounds__(kWave* S::kWaves) void group_swiglu_kernel(
         }
       }
       osmos_wave_barrier();
-      osmos_fa a[G];
-#pragma unroll
-      for (int g = 0; g < G; g++) a[g] = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
-      osmos_wave_barrier();
-#pragma unroll
-      for (int ct = 0; ct < CT; ct++)
-        if (CT == 1 || ct < tiles) {
-          osmos_fb bx[G];
-#pragma unroll
-          for (int g = 0; g < G; g++) bx[g] = load_b_gather(xb0[ct], xb1[ct], (uint64_t) (k0 / kTile + g) * kFrag);
-#pragma unroll
-          for (int g = 0; g < G; g++) acc[ct] = osmos_mma(a[g], bx[g], acc[ct]);
-        }
     };
     for (uint32_t k0 = wave * SL; k0 < cols; k0 += W * SL) {
-      run_slab(wg, k0, acc_g);
-      run_slab(wu, k0, acc_u);
+      if constexpr (CT == 1) {
+        osmos_fb bx[G];
+        decode_to_lds(wg, k0);
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          const osmos_fa ag = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
+          bx[g] = load_b_gather(xb0[0], xb1[0], (uint64_t) (k0 / kTile + g) * kFrag);
+          acc_g[0] = osmos_mma(ag, bx[g], acc_g[0]);
+        }
+        osmos_wave_barrier();
+        decode_to_lds(wu, k0);
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          const osmos_fa au = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
+          acc_u[0] = osmos_mma(au, bx[g], acc_u[0]);
+        }
+        osmos_wave_barrier();
+      } else {
+        decode_to_lds(wg, k0);
+        osmos_fa a[G];
+#pragma unroll
+        for (int g = 0; g < G; g++) a[g] = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
+        osmos_wave_barrier();
+#pragma unroll
+        for (int ct = 0; ct < CT; ct++)
+          if (ct < tiles) {
+            osmos_fb bx[G];
+#pragma unroll
+            for (int g = 0; g < G; g++) bx[g] = load_b_gather(xb0[ct], xb1[ct], (uint64_t) (k0 / kTile + g) * kFrag);
+#pragma unroll
+            for (int g = 0; g < G; g++) acc_g[ct] = osmos_mma(a[g], bx[g], acc_g[ct]);
+          }
+        decode_to_lds(wu, k0);
+#pragma unroll
+        for (int g = 0; g < G; g++) a[g] = osmos_load_a_lds(lds + g * kTile, S::kRowLds);
+        osmos_wave_barrier();
+#pragma unroll
+        for (int ct = 0; ct < CT; ct++)
+          if (ct < tiles) {
+            osmos_fb bx[G];
+#pragma unroll
+            for (int g = 0; g < G; g++) bx[g] = load_b_gather(xb0[ct], xb1[ct], (uint64_t) (k0 / kTile + g) * kFrag);
+#pragma unroll
+            for (int g = 0; g < G; g++) acc_u[ct] = osmos_mma(a[g], bx[g], acc_u[ct]);
+          }
+      }
     }
   }
   float* part_g = (float*) lds_all;
