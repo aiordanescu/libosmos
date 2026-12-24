@@ -179,7 +179,7 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
   if (!strcmp(k, "no_guess"))
     return bool_field(v, &c->no_guess, false, k, err);
   if (!strcmp(k, "stream_ngram"))
-    return bool_field(v, &c->stream_ngram, false, k, err);
+    return bool_field(v, &c->stream_ngram, false, k, err) && (c->stream_ngram_set = true);
   if (!strcmp(k, "kv_q8"))
     return bool_field(v, &c->kv_q8, false, k, err);
   if (!strcmp(k, "kv_q4"))

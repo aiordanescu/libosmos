@@ -107,11 +107,31 @@ static bool layer_part(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int
   bool ok = true;
   if (pending && (l == g->ple_layer || f->probe))
     ok = q4x_inj_wait(f) && q4x_hc_combine(b->h, b->out, b->inj, n, hc, D, inv, f->s0), pending = false;
+  bool attn_x16;
+  if (g->recurrent[l])
+  {
+    const uint32_t vh = (uint32_t)g->ssm_v_heads, in = (uint32_t)g->ssm_inner;
+    const uint32_t ch = 2u * (uint32_t)g->ssm_groups * (uint32_t)g->ssm_state + in;
+    attn_x16 = q4x_mm_takes(f, L->qkv, ch, D, D, ch) || q4x_mm_takes(f, L->gate, in, D, D, in) ||
+               q4x_mm_takes(f, L->alpha, vh, D, D, vh) || q4x_mm_takes(f, L->beta, vh, D, D, vh);
+  }
+  else
+  {
+    const uint32_t q = (uint32_t)g->n_heads * (uint32_t)g->head_dim;
+    const uint32_t kv = (uint32_t)g->n_kv_heads * (uint32_t)g->head_dim;
+    const uint32_t ixq = (uint32_t)g->ix_heads * Q4X_IX_DIM;
+    attn_x16 = q4x_mm_takes(f, L->q, 2 * q, D, D, 2 * q) || q4x_mm_takes(f, L->k, kv, D, D, kv) ||
+               q4x_mm_takes(f, L->v, kv, D, D, kv) || q4x_mm_takes(f, L->ix_k, Q4X_IX_DIM, D, D, Q4X_IX_DIM) ||
+               q4x_mm_takes(f, L->ix_q, ixq, D, D, ixq);
+  }
+  const uint32_t sff = (uint32_t)g->ff_shexp, E = (uint32_t)g->n_experts;
+  const bool ffn_x16 = q4x_mm_takes(f, L->sh_gate, sff, D, D, sff) || q4x_mm_takes(f, L->sh_up, sff, D, D, sff) ||
+                       (n <= Q4X_SIDE_STEP && (q4x_mm_takes(f, L->router, E, D, D, E) || !f->w4a4_experts));
   return ok && (l != g->ple_layer || q4x_ple(f, r, runs, l, n)) &&
-         q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, pending) &&
+         q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, pending, attn_x16) &&
          q4x_tap_mixed(f, l, k0, n) && (g->recurrent[l] ? q4x_deltanet(f, r, runs, l, slot, n) : q4x_attention(f, L, c, runs, n)) &&
          osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, b->out, n, D, f->s0) &&
-         q4x_mix(f, L->hc_ffn_norm, L->hc_ffn_down, L->hc_ffn_up, L->hc_ffn_inject, n, true) &&
+         q4x_mix(f, L->hc_ffn_norm, L->hc_ffn_down, L->hc_ffn_up, L->hc_ffn_inject, n, true, ffn_x16) &&
          q4x_moe_shared(f, L, n);
 }
 
@@ -378,14 +398,17 @@ static const char *tables(Q4xForward *f, Q4xRun *r, uint32_t runs, const Q4xSpan
 static bool end_mix_span(Q4xForward *f, uint32_t k0, uint32_t k, bool pending)
 {
   const Q4xWeights *w = f->w;
+  const Q4xGeometry *g = &w->geo;
+  const bool out_x16 = q4x_mm_takes(f, w->output, (uint32_t)g->n_vocab, (uint32_t)g->n_embd, (uint32_t)g->n_embd,
+                                    (uint32_t)g->n_vocab);
   if (!k0 && k <= MM_MAX_TOKENS)
-    return q4x_mix(f, w->out_hc_norm, w->out_hc_down, w->out_hc_up, NULL, k, pending);
+    return q4x_mix(f, w->out_hc_norm, w->out_hc_down, w->out_hc_up, NULL, k, pending, out_x16);
   for (uint32_t off = 0; off < k; off += MM_MAX_TOKENS)
   {
     const uint32_t m = k - off < MM_MAX_TOKENS ? k - off : MM_MAX_TOKENS;
     Q4xBuf saved;
     q4x_sub_rows_begin(f, k0 + off, &saved);
-    const bool ok = q4x_mix(f, w->out_hc_norm, w->out_hc_down, w->out_hc_up, NULL, m, pending);
+    const bool ok = q4x_mix(f, w->out_hc_norm, w->out_hc_down, w->out_hc_up, NULL, m, pending, out_x16);
     q4x_sub_end(f, &saved);
     if (!ok)
       return false;
@@ -589,8 +612,33 @@ bool q4x_graph_stage(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, 
     f->gs = &gs;
     const bool body_ok = stage_body(f, r, runs, n, start_l, end_l, pending_in, with_tail, err);
     f->gs = NULL;
+    if (!body_ok)
+    {
+      hipStreamCaptureStatus st2 = hipStreamCaptureStatusNone;
+      if (hipStreamIsCapturing(f->s2, &st2) == hipSuccess && st2 != hipStreamCaptureStatusNone)
+      {
+        (void)hipEventRecord(f->e_out, f->s2);
+        (void)hipStreamWaitEvent(f->s0, f->e_out, 0);
+      }
+    }
     hipGraph_t gr = NULL;
     const hipError_t eend = hipStreamEndCapture(f->s0, &gr);
+    if (eend != hipSuccess)
+    {
+      hipStreamCaptureStatus st2 = hipStreamCaptureStatusNone, st0 = hipStreamCaptureStatusNone;
+      if (hipStreamIsCapturing(f->s2, &st2) == hipSuccess && st2 != hipStreamCaptureStatusNone)
+      {
+        (void)hipEventRecord(f->e_out, f->s2);
+        (void)hipStreamWaitEvent(f->s0, f->e_out, 0);
+      }
+      if (hipStreamIsCapturing(f->s0, &st0) == hipSuccess && st0 != hipStreamCaptureStatusNone)
+      {
+        hipGraph_t gr2 = NULL;
+        (void)hipStreamEndCapture(f->s0, &gr2);
+        if (gr2)
+          (void)hipGraphDestroy(gr2);
+      }
+    }
     hipGraphExec_t ge = NULL;
     if (body_ok && eend == hipSuccess && gr && osmos_graph_instantiate(&ge, gr) == hipSuccess)
     {

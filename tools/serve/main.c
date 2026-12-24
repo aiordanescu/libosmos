@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "cli.h"
 #include "fit_hint.h"
@@ -146,6 +147,73 @@ static uint64_t kv_vram_room(const char *devices, uint64_t ram_kept, uint64_t en
   return tot > reserve ? tot - reserve : 0;
 }
 
+/* Static hardware memory room (deterministic across restarts, independent of transient OS page cache) on GPU 0 and
+   across selected GPUs for Qwen4's auto resident-vs-streamed Engram placement. */
+static void engram_hw_room(const char *devices, uint64_t ram_kept, uint64_t enc_reserve, uint64_t weight_est,
+                           uint64_t lane_state_total, uint64_t *gpu0_room, uint64_t *total_room, bool *multi_gpu)
+{
+  *gpu0_room = 0, *total_room = 0, *multi_gpu = false;
+  const int ng = gpu_device_count();
+  if (ng <= 0)
+    return;
+  int devs[OSMOS_MAX_GPUS] = {0};
+  uint32_t nd = 0;
+  bool is_auto = false;
+  char derr[OSMOS_ERR] = "";
+  const bool has_devs = devices && devices[0] && mem_parse_devices(devices, ng, devs, &nd, &is_auto, derr);
+  int primary = 0;
+  if (has_devs && nd > 0)
+    primary = devs[0];
+  else if (has_devs && is_auto)
+  {
+    double best_bw = -1.0;
+    for (int d = 0; d < ng; d++)
+    {
+      GpuDeviceInfo di;
+      if (gpu_device_info(d, &di) && di.bw_gbps > best_bw)
+        best_bw = di.bw_gbps, primary = d;
+    }
+  }
+  GpuDeviceInfo info;
+  if (!gpu_device_info(primary, &info))
+    return;
+  if (info.integrated)
+  {
+    const long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGESIZE);
+    const uint64_t phys = (pages > 0 && psz > 0) ? (uint64_t)pages * (uint64_t)psz : 0;
+    const uint64_t kept = sat_add_u64(ram_kept, enc_reserve);
+    const uint64_t ram_cap = phys > kept ? phys - kept : 0;
+    const uint64_t cap = (info.total_bytes && info.total_bytes < ram_cap) ? info.total_bytes : ram_cap;
+    *gpu0_room = cap, *total_room = cap, *multi_gpu = false;
+    return;
+  }
+  uint64_t g0 = info.total_bytes > enc_reserve ? info.total_bytes - enc_reserve : 0;
+  uint64_t tot = g0;
+  uint32_t used_nd = 1;
+  if (has_devs)
+  {
+    const uint64_t need = sat_add_u64(sat_add_u64(weight_est, lane_state_total), sat_add_u64(enc_reserve, 2u * FIT_HEADROOM));
+    if (is_auto && !gpu_auto_devices(need, devs, OSMOS_MAX_GPUS, &nd))
+      nd = 0;
+    if (nd > 0)
+    {
+      uint64_t sum = 0;
+      for (uint32_t i = 0; i < nd; i++)
+      {
+        GpuDeviceInfo di;
+        if (!gpu_device_info(devs[i], &di))
+          continue;
+        if (i == 0)
+          g0 = di.total_bytes > enc_reserve ? di.total_bytes - enc_reserve : 0;
+        sum = sat_add_u64(sum, di.total_bytes);
+      }
+      if (sum > enc_reserve)
+        tot = sum - enc_reserve, used_nd = nd;
+    }
+  }
+  *gpu0_room = g0, *total_room = tot, *multi_gpu = used_nd > 1u;
+}
+
 int main(int argc, char **argv)
 {
   /* setvbuf BEFORE any stdio output (C11 7.21.5.6); ignore SIGPIPE so closed stdout never aborts slot flush */
@@ -222,18 +290,54 @@ int main(int argc, char **argv)
   sv.embd = fx.embd, sv.round_tokens = fx.round_tokens, sv.window = fx.seed_window;
   sv.read_batch_cap = fx.read_batch_cap;
   const uint64_t build_fill = sat_add_u64(sv.ram_kept, enc_reserve);
+  const uint64_t kv_page_b = (a.kv_q4 && fx.kv_q4_page_bytes) ? fx.kv_q4_page_bytes : fx.kv_page_bytes;
   uint64_t weight_est = (a.int4 && !a.int4_dense && fx.int4_bytes) ? fx.int4_bytes : fx.model_bytes;
-  if (a.stream_ngram && a.engram)
+  bool stream_ngram = a.stream_ngram;
+  if (!a.stream_ngram && !a.no_stream_ngram && fx.engram_bytes)
   {
-    struct stat st;
-    if (stat(a.engram, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size < weight_est)
-      weight_est -= (uint64_t)st.st_size;
+    const uint64_t nl = (uint64_t)(a.lanes > 0 ? a.lanes : 1);
+    const uint64_t lane_tot =
+        fx.lane_state_bytes && nl > UINT64_MAX / fx.lane_state_bytes ? UINT64_MAX : nl * fx.lane_state_bytes;
+    uint64_t base_kv = 0;
+    if (a.kv_bytes)
+      base_kv = a.kv_bytes;
+    else if (kv_page_b)
+    {
+      const uint64_t min_tok = nl * KV_PAGE_TOKENS;
+      const uint64_t kv_tok = a.kv_tokens ? a.kv_tokens : (sv.max_ctx >= min_tok ? sv.max_ctx : min_tok);
+      const uint64_t pages = kv_pages_for(kv_tok, KV_PAGE_TOKENS);
+      base_kv = pages > UINT64_MAX / kv_page_b ? UINT64_MAX : pages * kv_page_b;
+    }
+    uint64_t gpu0_room = 0, total_room = 0;
+    bool multi_gpu = false;
+    engram_hw_room(a.devices, sv.ram_kept, enc_reserve, weight_est, lane_tot, &gpu0_room, &total_room, &multi_gpu);
+    stream_ngram = serve_auto_stream_ngram(gpu0_room, total_room, weight_est, fx.engram_bytes, base_kv, lane_tot,
+                                           a.budget_bytes, multi_gpu);
+    if (stream_ngram)
+      out("NOTE engram: %.2f GiB table streamed from SSD (auto: %.2f GiB room; pass --no-stream-ngram to require "
+          "resident)\n",
+          (double)fx.engram_bytes / SERVE_GIB, (double)(multi_gpu ? gpu0_room : total_room) / SERVE_GIB);
+    else
+      out("NOTE engram: %.2f GiB table resident in VRAM (auto: %.2f GiB room; pass --stream-ngram to stream from "
+          "SSD)\n",
+          (double)fx.engram_bytes / SERVE_GIB, (double)total_room / SERVE_GIB);
+  }
+  if (stream_ngram)
+  {
+    uint64_t eng_b = fx.engram_bytes;
+    if (!eng_b && a.engram)
+    {
+      struct stat st;
+      if (stat(a.engram, &st) == 0 && st.st_size > 0)
+        eng_b = (uint64_t)st.st_size;
+    }
+    if (eng_b && eng_b < weight_est)
+      weight_est -= eng_b;
   }
   const uint64_t start_room =
       (!a.kv_bytes && !a.kv_tokens && a.lanes > 1)
           ? kv_vram_room(a.devices, sv.ram_kept, enc_reserve, a.lanes, fx.lane_state_bytes, weight_est)
           : 0;
-  const uint64_t kv_page_b = (a.kv_q4 && fx.kv_q4_page_bytes) ? fx.kv_q4_page_bytes : fx.kv_page_bytes;
   const uint32_t auto_kv = serve_auto_kv_tokens(sv.max_ctx, a.lanes, start_room, weight_est, kv_page_b,
                                                 a.budget_bytes, fx.streams);
   const OsmosOptions o = {.max_ctx = sv.max_ctx,
@@ -245,7 +349,7 @@ int main(int argc, char **argv)
                           .drafter_feature = a.drafter_feature,
                           .fill_set = true,
                           .fill = build_fill,
-                          .stream_ngram = a.stream_ngram,
+                          .stream_ngram = stream_ngram,
                           .npu = a.npu,
                           .npu_share = a.npu_share,
                           .kv_q8 = a.kv_q8,

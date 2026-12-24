@@ -138,12 +138,13 @@ bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, 
   if (!k)
     return osmos_fail(c->err, "empty prompt read"), false;
   const bool apart = osmos_reads_apart(sv->e);
+  const bool cache = !(c->no_cache || sv->no_cache_prompt);
   if (mark && mark < n - 1 && mark == c->prompt.n && mark != c->user.n)
   {
     const Point t = c->user;
     c->user = c->prompt, c->prompt = t, c->prompt.n = 0;
   }
-  if (apart && n > 1 && c->held.n == n - 1 && c->prompt.n != n - 1)
+  if (apart && cache && n > 1 && c->held.n == n - 1 && c->prompt.n != n - 1)
     conv_take_point(c, &c->prompt, "prompt's");
   const uint32_t end = c->held.n + k;
   uint32_t len = 0, at_end;
@@ -161,26 +162,45 @@ bool conv_read(Conv *c, const Server *sv, const Gen *g, uint32_t k, uint32_t n, 
     if (!oseq_prompt(c->s, conv_prompt_end(c, n, mark)))
       return osmos_fail(c->err, "the prompt's end not past its mark"), false;
   }
-  if (apart && n - 1 > c->held.n && n - 1 <= end)
+  const bool need_prompt = apart && cache && n > 1 && n - 1 > c->held.n && n - 1 <= end;
+  if (need_prompt && end == n && osmos_can_mark_back(sv->e))
   {
-    len = n - 1 - c->held.n;
-    if (!read_piece(c, sv, g, len, at_end, seed))
+    const uint32_t at0 = c->held.n;
+    len = end - at0;
+    if (!read_piece(c, sv, g, len, at_end, false))
       return false;
-    conv_take_point(c, &c->prompt, "prompt's");
+    const uint32_t back = sv->window ? sv->window + 1 : 0;
+    const uint32_t lo = at_end > back && at_end - back > at0 ? at_end - back : at0;
+    if (seed && lo < n - 1 && !oseq_seed(c->s, (int32_t)lo, (int32_t)(n - 1), c->err))
+      return false;
+    conv_take_point_back(c, &c->prompt, 1, "prompt's");
+    if (seed && lo < n && !oseq_seed(c->s, (int32_t)(n - 1), (int32_t)n, c->err))
+      return false;
   }
-  if (c->held.n < end)
+  else
   {
-    len = end - c->held.n;
-    if (!read_piece(c, sv, g, len, at_end, seed))
-      return false;
+    if (need_prompt)
+    {
+      len = n - 1 - c->held.n;
+      if (!read_piece(c, sv, g, len, at_end, seed))
+        return false;
+      conv_take_point(c, &c->prompt, "prompt's");
+    }
+    if (c->held.n < end)
+    {
+      len = end - c->held.n;
+      if (!read_piece(c, sv, g, len, at_end, seed))
+        return false;
+    }
   }
   *row = len - 1;
-  conv_read_point(c, n);
+  if (cache)
+    conv_read_point(c, n);
   return true;
 }
 
 static bool batch_phase(Conv **cs, const Gen *const *gs, const uint32_t *lens, uint32_t nb, const Server *sv,
-                        bool record_rows, uint32_t *row_out, char err[OSMOS_ERR])
+                        bool record_rows, const bool *mark_back, uint32_t *row_out, char err[OSMOS_ERR])
 {
   uint32_t total = 0;
   for (uint32_t i = 0; i < nb; i++)
@@ -224,9 +244,10 @@ static bool batch_phase(Conv **cs, const Gen *const *gs, const uint32_t *lens, u
   scr->read_seqs[0] = NULL;
   if (!ok)
     return false;
-  OsmosSeq *seed_s[OSMOS_MAX_RUNS];
-  int32_t seed_lo[OSMOS_MAX_RUNS], seed_hi[OSMOS_MAX_RUNS];
-  uint32_t ns = 0;
+  OsmosSeq *seed1_s[OSMOS_MAX_RUNS], *seed2_s[OSMOS_MAX_RUNS];
+  int32_t seed1_lo[OSMOS_MAX_RUNS], seed1_hi[OSMOS_MAX_RUNS];
+  int32_t seed2_lo[OSMOS_MAX_RUNS], seed2_hi[OSMOS_MAX_RUNS];
+  uint32_t ns1 = 0, ns2 = 0;
   const uint32_t back = sv->window ? sv->window + 1 : 0;
   for (uint32_t i = 0; i < nb; i++)
   {
@@ -238,10 +259,23 @@ static bool batch_phase(Conv **cs, const Gen *const *gs, const uint32_t *lens, u
       return osmos_fail(err, "out of memory"), false;
     cs[i]->prompt_len = cs[i]->held.n;
     const uint32_t lo = stop > back && stop - back > at0[i] ? stop - back : at0[i];
-    if (gs[i]->spec && lo < at0[i] + k)
-      seed_s[ns] = cs[i]->s, seed_lo[ns] = (int32_t)lo, seed_hi[ns] = (int32_t)(at0[i] + k), ns++;
+    if (gs[i]->spec)
+    {
+      const bool mb = mark_back && mark_back[i];
+      const uint32_t hi1 = mb ? gs[i]->n - 1 : at0[i] + k;
+      if (lo < hi1)
+        seed1_s[ns1] = cs[i]->s, seed1_lo[ns1] = (int32_t)lo, seed1_hi[ns1] = (int32_t)hi1, ns1++;
+      if (mb && lo < gs[i]->n)
+        seed2_s[ns2] = cs[i]->s, seed2_lo[ns2] = (int32_t)(gs[i]->n - 1), seed2_hi[ns2] = (int32_t)gs[i]->n, ns2++;
+    }
   }
-  return !ns || oseq_seed_all(seed_s, seed_lo, seed_hi, ns, err);
+  if (ns1 && !oseq_seed_all(seed1_s, seed1_lo, seed1_hi, ns1, err))
+    return false;
+  if (mark_back)
+    for (uint32_t i = 0; i < nb; i++)
+      if (mark_back[i])
+        conv_take_point_back(cs[i], &cs[i]->prompt, 1, "prompt's");
+  return !ns2 || oseq_seed_all(seed2_s, seed2_lo, seed2_hi, ns2, err);
 }
 
 bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32_t nb, const Server *sv,
@@ -252,13 +286,31 @@ bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32
   for (uint32_t i = 0; i < nb; i++)
     row_out[i] = UINT32_MAX;
   if (!osmos_reads_apart(sv->e))
-    return batch_phase(cs, gs, ks, nb, sv, true, row_out, err);
+    return batch_phase(cs, gs, ks, nb, sv, true, NULL, row_out, err);
+  bool cache[OSMOS_MAX_RUNS] = {false}, mark_back[OSMOS_MAX_RUNS] = {false};
+  bool any_mark_split = false;
+  for (uint32_t i = 0; i < nb; i++)
+  {
+    const uint32_t held = cs[i]->held.n, n = gs[i]->n, end = held + ks[i];
+    cache[i] = !(cs[i]->no_cache || sv->no_cache_prompt);
+    if (cache[i] && n > 1 && held == n - 1 && cs[i]->prompt.n != n - 1)
+      conv_take_point(cs[i], &cs[i]->prompt, "prompt's");
+    if (cache[i] && end == n && n > 1 && held < n - 1)
+      mark_back[i] = true, any_mark_split = true;
+  }
+  if (!any_mark_split || osmos_can_mark_back(sv->e))
+  {
+    if (!batch_phase(cs, gs, ks, nb, sv, true, any_mark_split ? mark_back : NULL, row_out, err))
+      return false;
+    for (uint32_t i = 0; i < nb; i++)
+      if (cache[i])
+        conv_read_point(cs[i], gs[i]->n);
+    return true;
+  }
   uint32_t k1[OSMOS_MAX_RUNS] = {0}, k2[OSMOS_MAX_RUNS] = {0};
   for (uint32_t i = 0; i < nb; i++)
   {
     const uint32_t held = cs[i]->held.n, n = gs[i]->n, end = held + ks[i];
-    if (n > 1 && held == n - 1 && cs[i]->prompt.n != n - 1)
-      conv_take_point(cs[i], &cs[i]->prompt, "prompt's");
     if (end == n && n > 1)
     {
       k1[i] = held < n - 1 ? (n - 1) - held : 0;
@@ -269,12 +321,13 @@ bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32
     else
       k1[i] = ks[i];
   }
-  if (!batch_phase(cs, gs, k1, nb, sv, false, row_out, err))
+  if (!batch_phase(cs, gs, k1, nb, sv, false, NULL, row_out, err))
     return false;
   for (uint32_t i = 0; i < nb; i++)
-    if (k2[i] && gs[i]->n > 1 && cs[i]->held.n == gs[i]->n - 1 && cs[i]->prompt.n != gs[i]->n - 1)
+    if (cache[i] && k2[i] && gs[i]->n > 1 && cs[i]->held.n == gs[i]->n - 1 && cs[i]->prompt.n != gs[i]->n - 1)
       conv_take_point(cs[i], &cs[i]->prompt, "prompt's");
   for (uint32_t i = 0; i < nb; i++)
-    conv_read_point(cs[i], gs[i]->n);
-  return batch_phase(cs, gs, k2, nb, sv, true, row_out, err);
+    if (cache[i])
+      conv_read_point(cs[i], gs[i]->n);
+  return batch_phase(cs, gs, k2, nb, sv, true, NULL, row_out, err);
 }

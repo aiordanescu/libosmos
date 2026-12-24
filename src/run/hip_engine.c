@@ -391,6 +391,11 @@ bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, ui
 
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
 
+bool osmos_can_mark_back(const Osmos *e)
+{
+  return e && e->fam->mark_save_back && (!e->fam->can_mark_back || e->fam->can_mark_back(e->impl));
+}
+
 bool osmos_whole(const Osmos *e) { return e && (e->fam->whole ? e->fam->whole(e->impl) : !e->streams); }
 
 bool osmos_discrete(const Osmos *e) { return e && ledger_is_discrete(e->ledger); }

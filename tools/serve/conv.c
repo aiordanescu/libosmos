@@ -28,9 +28,11 @@ bool conv_restart(Conv *c, const Server *sv)
   return oseq_reset(c->s, c->err);
 }
 
-void conv_take_point(Conv *c, Point *pt, const char *what)
+void conv_take_point_back(Conv *c, Point *pt, uint32_t back, const char *what)
 {
   pt->n = 0;
+  if (back && back >= c->held.n)
+    return;
   const uint64_t bytes = oseq_mark_bytes(c->s);
   if (bytes > pt->cap)
   {
@@ -44,11 +46,15 @@ void conv_take_point(Conv *c, Point *pt, const char *what)
     pt->buf = q, pt->cap = bytes;
   }
   char err[OSMOS_ERR] = "";
-  if (oseq_mark_save(c->s, pt->buf, bytes, err))
-    pt->bytes = bytes, pt->n = c->held.n;
+  const bool ok = back ? oseq_mark_save_back(c->s, back, pt->buf, bytes, err)
+                       : oseq_mark_save(c->s, pt->buf, bytes, err);
+  if (ok)
+    pt->bytes = bytes, pt->n = c->held.n - back;
   else
     out("NOTE a conversation's %s point not kept (%s)\n", what, err);
 }
+
+void conv_take_point(Conv *c, Point *pt, const char *what) { conv_take_point_back(c, pt, 0, what); }
 
 static void drop_past(Conv *c, uint32_t n)
 {

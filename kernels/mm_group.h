@@ -174,6 +174,27 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
   constexpr int NR = !kRuns<T> ? 1 : CPR % 4 == 0 && (BM * SP * CPR / 4) % 256 == 0 && T != quant::kQ4_K ? 4
                     : CPR % 2 == 0 && (BM * SP * CPR / 2) % 256 == 0 ? 2 : 1;
   constexpr int RUNS = BM * SP * CPR / NR / 256;  // a thread's runs a stage
+  constexpr bool kRawSplit = (NR > 1) && (ONE_BUF ? quant::RawRun<T, NR>::kSplitOneBuf : quant::RawRun<T, NR>::kSplit);
+  auto load_raw_runs = [&](int p, int q, int ns, quant::RawRun<T, NR>* out) osmos_cuda_inline {
+#pragma unroll
+    for (int c = 0; c < RUNS; c++) {
+      const int u = threadIdx.x + 256 * c, r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
+      const int ck = (e % (CPR / NR)) * NR;
+      if (i < ns) {
+        const uint32_t k0 = ((uint32_t) p + (uint32_t) (q + i) * W) * SL;
+        const uint32_t row = row0 + r < rows ? row0 + r : rows - 1;
+        int kk;
+        out[c].load(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk);
+      }
+    }
+  };
+  auto decode_raw_runs = [&](int ns, const quant::RawRun<T, NR>* in, h8 (*out)[NR]) osmos_cuda_inline {
+#pragma unroll
+    for (int c = 0; c < RUNS; c++) {
+      const int u = threadIdx.x + 256 * c, e = u % (SP * CPR / NR), i = e / (CPR / NR);
+      if (i < ns) in[c].decode(out[c]);
+    }
+  };
   auto decode_runs = [&](int p, int q, int ns, h8 (*out)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
@@ -239,7 +260,13 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
 #pragma unroll
     for (int j = 0; j < RN; j++) acc[i][j] = f8{};
   int p = 0, q = 0, ns = in_part(0) < SP ? in_part(0) : SP, cur = 0;
-  if constexpr (NR > 1) {
+  if constexpr (kRawSplit) {
+    quant::RawRun<T, NR> rv[RUNS];
+    load_raw_runs(p, q, ns, rv);
+    h8 v[RUNS][NR];
+    decode_raw_runs(ns, rv, v);
+    put_runs(lds2[0], ns, v);
+  } else if constexpr (NR > 1) {
     h8 v[RUNS][NR];
     decode_runs(p, q, ns, v);
     put_runs(lds2[0], ns, v);
@@ -255,9 +282,11 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
     const int np = more_p ? p : p + 1, nq = more_p ? q + ns : 0;
     const bool next = np < nparts;
     const int left = next ? in_part(np) - nq : 0, nns = left < SP ? left : SP;
-    h8 v[NR > 1 ? RUNS : SP][NR > 1 ? NR : CH];
+    quant::RawRun<T, NR> rv[kRawSplit ? RUNS : 1];
+    h8 v[(NR > 1 && !kRawSplit) ? RUNS : (NR > 1 ? 1 : SP)][(NR > 1 && !kRawSplit) ? NR : (NR > 1 ? 1 : CH)];
     if (next) {
-      if constexpr (NR > 1) decode_runs(np, nq, nns, v);
+      if constexpr (kRawSplit) load_raw_runs(np, nq, nns, rv);
+      else if constexpr (NR > 1) decode_runs(np, nq, nns, v);
       else decode(np, nq, nns, v);
     }
     const _Float16* lds = lds2[ONE_BUF ? 0 : cur];
@@ -311,9 +340,16 @@ __global__ osmos_launch_256_2 void group_gemm_kernel(const uint8_t* const* __res
         }
     }
     if (!next) break;
-    if constexpr (ONE_BUF) __syncthreads();  // single-buffered: wait for WMMAs to finish reading lds2[0] before refill
-    if constexpr (NR > 1) put_runs(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, v);  // the other buffer: read last before the barrier ending
-    else put(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, v);                         // the stage before
+    if constexpr (kRawSplit) {
+      h8 vr[RUNS][NR];
+      decode_raw_runs(nns, rv, vr);
+      if constexpr (ONE_BUF) __syncthreads();  // single-buffered: wait for WMMAs to finish reading lds2[0] before refill
+      put_runs(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, vr);
+    } else {
+      if constexpr (ONE_BUF) __syncthreads();  // single-buffered: wait for WMMAs to finish reading lds2[0] before refill
+      if constexpr (NR > 1) put_runs(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, v);  // the other buffer: read last before the barrier ending
+      else put(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, v);                         // the stage before
+    }
     __syncthreads();
     if constexpr (!ONE_BUF) cur ^= 1;
     p = np, q = nq, ns = nns;
@@ -1039,6 +1075,27 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
   constexpr int NR = !kRuns<T> ? 1 : CPR % 4 == 0 && (BM * SP * CPR / 4) % 256 == 0 && T != quant::kQ4_K ? 4
                     : CPR % 2 == 0 && (BM * SP * CPR / 2) % 256 == 0 ? 2 : 1;
   constexpr int RUNS = BM * SP * CPR / NR / 256;
+  constexpr bool kRawSplit = (NR > 1) && (ONE_BUF ? quant::RawRun<T, NR>::kSplitOneBuf : quant::RawRun<T, NR>::kSplit);
+  auto load_raw_runs = [&](int p, int q, int ns, quant::RawRun<T, NR>* out) osmos_cuda_inline {
+#pragma unroll
+    for (int c = 0; c < RUNS; c++) {
+      const int u = threadIdx.x + 256 * c, r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
+      const int ck = (e % (CPR / NR)) * NR;
+      if (i < ns) {
+        const uint32_t k0 = ((uint32_t) p + (uint32_t) (q + i) * W) * SL;
+        const uint32_t row = row0 + r < rows ? row0 + r : rows - 1;
+        int kk;
+        out[c].load(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk);
+      }
+    }
+  };
+  auto decode_raw_runs = [&](int ns, const quant::RawRun<T, NR>* in, h8 (*out)[NR]) osmos_cuda_inline {
+#pragma unroll
+    for (int c = 0; c < RUNS; c++) {
+      const int u = threadIdx.x + 256 * c, e = u % (SP * CPR / NR), i = e / (CPR / NR);
+      if (i < ns) in[c].decode(out[c]);
+    }
+  };
   auto decode_runs = [&](int p, int q, int ns, h8 (*out)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
@@ -1104,7 +1161,13 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
 #pragma unroll
     for (int j = 0; j < RN; j++) acc[i][j] = f8{};
   int p = 0, q = 0, ns = in_part(0) < SP ? in_part(0) : SP, cur = 0;
-  if constexpr (NR > 1) {
+  if constexpr (kRawSplit) {
+    quant::RawRun<T, NR> rv[RUNS];
+    load_raw_runs(p, q, ns, rv);
+    h8 v[RUNS][NR];
+    decode_raw_runs(ns, rv, v);
+    put_runs(lds2[0], ns, v);
+  } else if constexpr (NR > 1) {
     h8 v[RUNS][NR];
     decode_runs(p, q, ns, v);
     put_runs(lds2[0], ns, v);
@@ -1119,9 +1182,11 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
     const int np = more_p ? p : p + 1, nq = more_p ? q + ns : 0;
     const bool next = np < nparts;
     const int left = next ? in_part(np) - nq : 0, nns = left < SP ? left : SP;
-    h8 v[NR > 1 ? RUNS : SP][NR > 1 ? NR : CH];
+    quant::RawRun<T, NR> rv[kRawSplit ? RUNS : 1];
+    h8 v[(NR > 1 && !kRawSplit) ? RUNS : (NR > 1 ? 1 : SP)][(NR > 1 && !kRawSplit) ? NR : (NR > 1 ? 1 : CH)];
     if (next) {
-      if constexpr (NR > 1) decode_runs(np, nq, nns, v);
+      if constexpr (kRawSplit) load_raw_runs(np, nq, nns, rv);
+      else if constexpr (NR > 1) decode_runs(np, nq, nns, v);
       else decode(np, nq, nns, v);
     }
     const _Float16* lds = lds2[ONE_BUF ? 0 : cur];
@@ -1178,9 +1243,16 @@ __global__ osmos_launch_256_2 void group_gemm_crelu2_kernel(
         }
     }
     if (!next) break;
-    if constexpr (ONE_BUF) __syncthreads();
-    if constexpr (NR > 1) put_runs(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, v);
-    else put(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, v);
+    if constexpr (kRawSplit) {
+      h8 vr[RUNS][NR];
+      decode_raw_runs(nns, rv, vr);
+      if constexpr (ONE_BUF) __syncthreads();
+      put_runs(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, vr);
+    } else {
+      if constexpr (ONE_BUF) __syncthreads();
+      if constexpr (NR > 1) put_runs(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, v);
+      else put(lds2[ONE_BUF ? 0 : (cur ^ 1)], nns, v);
+    }
     __syncthreads();
     if constexpr (!ONE_BUF) cur ^= 1;
     p = np, q = nq, ns = nns;

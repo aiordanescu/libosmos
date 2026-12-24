@@ -76,8 +76,8 @@ bool config_argv(Config *c, const char *engine, int eos, int eos2, const char *a
     ok = push_fmt(c, argv, &n, "--max-tokens", "%u", c->max_tokens);
   if (ok && c->no_guess)
     ok = push(argv, &n, "--no-guess");
-  if (ok && c->stream_ngram)
-    ok = push(argv, &n, "--stream-ngram");
+  if (ok && c->stream_ngram_set)
+    ok = push(argv, &n, c->stream_ngram ? "--stream-ngram" : "--no-stream-ngram");
   if (ok && c->kv_q8)
     ok = push(argv, &n, "--kv-q8");
   if (ok && c->kv_q4)

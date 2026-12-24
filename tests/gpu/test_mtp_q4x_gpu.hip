@@ -152,9 +152,39 @@ static void restored(Osmos* e, const std::vector<int32_t>& ids) {
   CHECK(osmos_batch(e, ss.data(), ids.data() + 120, 40, err) && oseq_seed(m, kPrompt, kPrompt + 40, err));
   CHECK(oseq_mark_load(m, mk.data(), mk.size(), err));
   CHECK(oseq_draft(m, y, 0.0f, 0.0f, got, gc, err) == k && !std::memcmp(got, ref, k * 4) && !std::memcmp(gc, rc, k * 4));
+  // 0.37.1: osmos_can_mark_back + oseq_mark_save_back(1) on single osmos_read(kPrompt) > MROPE_RING
+  CHECK(osmos_can_mark_back(e));
+  CHECK(oseq_reset(m, err));
+  std::vector<OsmosSeq*> s_all(kPrompt, m);
+  int32_t y_read = -1, y_back = -1, d_read[OSMOS_MAX_BLOCK] = {};
+  float c_read[OSMOS_MAX_BLOCK] = {};
+  // Reference 2-step split: osmos_read(kPrompt - 1) -> seed -> mark_save -> osmos_read(1) -> seed
+  CHECK(osmos_read(e, s_all.data(), ids.data(), kPrompt - 1, err) && oseq_seed(m, 0, kPrompt - 1, err));
+  std::vector<uint8_t> mk_ref(oseq_mark_bytes(m));
+  CHECK(oseq_mark_save(m, mk_ref.data(), mk_ref.size(), err));
+  CHECK(osmos_read(e, &m, &ids[kPrompt - 1], 1, err) && osmos_greedy(e, 0, 1, &y_read, err));
+  CHECK(oseq_seed(m, kPrompt - 1, kPrompt, err));
+  const int k_read = oseq_draft(m, y_read, 0.0f, 0.0f, d_read, c_read, err);
+  CHECK(k_read > 0);
+  // Single-read path: osmos_read(kPrompt) -> seed(0, kPrompt - 1) -> mark_save_back(1) -> seed(kPrompt - 1, kPrompt)
+  CHECK(oseq_reset(m, err));
+  CHECK(osmos_read(e, s_all.data(), ids.data(), kPrompt, err) && osmos_greedy(e, kPrompt - 1, 1, &y_back, err) &&
+        y_back == y_read);
+  CHECK(oseq_seed(m, 0, kPrompt - 1, err));
+  std::vector<uint8_t> mk_back(oseq_mark_bytes(m));
+  CHECK(oseq_mark_save_back(m, 1u, mk_back.data(), mk_back.size(), err));
+  CHECK(oseq_seed(m, kPrompt - 1, kPrompt, err));
+  CHECK(oseq_draft(m, y_read, 0.0f, 0.0f, got, gc, err) == k_read && !std::memcmp(got, d_read, k_read * 4) &&
+        !std::memcmp(gc, c_read, k_read * 4));
+  CHECK(osmos_batch(e, ss.data(), ids.data() + 120, 40, err) && oseq_seed(m, kPrompt, kPrompt + 40, err));
+  CHECK(oseq_mark_load(m, mk_back.data(), mk_back.size(), err) && oseq_position(m) == kPrompt - 1);
+  CHECK(osmos_read(e, &m, &ids[kPrompt - 1], 1, err) && osmos_greedy(e, 0, 1, &y_back, err) && y_back == y_read);
+  CHECK(oseq_seed(m, kPrompt - 1, kPrompt, err));
+  CHECK(oseq_draft(m, y_read, 0.0f, 0.0f, got, gc, err) == k_read && !std::memcmp(got, d_read, k_read * 4) &&
+        !std::memcmp(gc, c_read, k_read * 4));
   oseq_destroy(m);
-  std::printf("  the head's %d drafts after a state taken back into another conversation's sequence, and after a "
-              "mark gone back to: the bits of the conversation never set aside\n", k);
+  std::printf("  the head's %d drafts after a state taken back into another conversation's sequence, after a "
+              "mark gone back to, and after mark_save_back(1): the bits of the conversation never set aside\n", k);
 }
 
 // 0.22.0: a prompt seeded from its last rows alone (serve seeds a long prompt's last window) drafts the same bits

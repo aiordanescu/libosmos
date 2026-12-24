@@ -211,6 +211,58 @@ bool q4x_repack_bf16r(Q4xForward *f, char *err)
   return true;
 }
 
+static bool q4x_mtp_head_eligible(const Q4xForward *f, uint32_t *out_ty, uint32_t *dv_out)
+{
+  if (!f || !f->is_primary || !f->mtp || !f->w || !f->w->output)
+    return false;
+  const Q4xGeometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
+  if (!D || !V || D % QTYPE_Q4_0_VALUES != 0)
+    return false;
+  const uint32_t dqt = f->dq_m || f->dq_ov ? q4x_dq_type(f, f->w->output) : q4x_dq_target(f, f->w->output);
+  const uint32_t ty = dqt ? dqt : f->w->output->type;
+  /* Quantize wide row-major output heads (BF16/F16/Q8_0/Q6_K) to Q4_0 for 3.5x faster MTP drafting; leave already
+     compact (Q4/IQ4/Q5_KR) heads in place. */
+  if (ty != QTYPE_BF16 && ty != QTYPE_F16 && ty != QTYPE_Q8_0 && ty != QTYPE_Q6_K)
+    return false;
+  if (!quant_known(ty))
+    return false;
+  if (out_ty)
+    *out_ty = ty;
+  if (dv_out)
+    *dv_out = Q4X_MTP_VOCAB < V ? Q4X_MTP_VOCAB : V;
+  return true;
+}
+
+uint64_t q4x_mtp_head_bytes(const Q4xForward *f)
+{
+  uint32_t dv = 0;
+  if (!q4x_mtp_head_eligible(f, NULL, &dv))
+    return 0;
+  return (uint64_t)dv * (uint64_t)((uint32_t)f->w->geo.n_embd / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
+}
+
+/* Optional quantized shortlist draft-only lm_head (Q4_0: 108 MiB @ 96K, 3.5x faster MTP head, 0-ULP lossless verify);
+   must run BEFORE q4x_repack_bf16r while w->output is still row-major. */
+bool q4x_build_mtp_head(Q4xForward *f, char *err)
+{
+  uint32_t out_ty = 0, dv = 0;
+  if (!q4x_mtp_head_eligible(f, &out_ty, &dv))
+    return true;
+  const Q4xGeometry *g = &f->w->geo;
+  const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
+  const uint32_t dqt = q4x_dq_type(f, f->w->output);
+  const uint64_t rb = gpu_tensor_bytes_dq(f->w->output, dqt) / (uint64_t)V;
+  const uint64_t bytes = (uint64_t)dv * (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
+  if (!gpu_q4_rows(f->ledger, out_ty, q4x_dev(f, f->w->output), rb, dv, D, &f->mtp_head))
+    return osmos_fail(err, "GPU memory refused (the MTP head's shortlist)");
+  if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->mtp_head, bytes))
+    return ledger_free(f->ledger, f->mtp_head), f->mtp_head = NULL,
+           osmos_fail(err, "out of memory (the MTP head's shortlist)");
+  f->mtp_head_type = QTYPE_Q4_0;
+  return true;
+}
+
 bool q4x_is_w4a4(const Q4xForward *f, const GgufTensor *t)
 {
   if (!f || !t || !f->int4 || !f->w)

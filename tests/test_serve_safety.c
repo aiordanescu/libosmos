@@ -93,6 +93,7 @@ bool gpu_alive(void) { return g_mock_gpu_alive; }
 bool gpu_sleep_on_waits(void) { return true; }
 bool gpu_identity(char *out, size_t cap) { return snprintf(out, cap, "mock-gpu|gfx1151|107374182400") > 0; }
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
+bool osmos_can_mark_back(const Osmos *e) { return (void)e, false; }
 bool osmos_whole(const Osmos *e) { return (void)e, true; }
 bool osmos_discrete(const Osmos *e) { return e && e->discrete; }
 uint32_t osmos_block(const Osmos *e) { return e ? e->block : 0; }
@@ -257,6 +258,17 @@ bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS
   if (bytes < sizeof(int32_t))
     return false;
   memcpy(out, &s->pos, sizeof(int32_t));
+  return true;
+}
+
+bool oseq_mark_save_back(const OsmosSeq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  if (!back)
+    return oseq_mark_save(s, out, bytes, err);
+  if (!s || bytes < sizeof(int32_t) || (int32_t)back >= s->pos)
+    return osmos_fail(err, "mark_save_back out of range");
+  const int32_t pos = s->pos - (int32_t)back;
+  memcpy(out, &pos, sizeof(int32_t));
   return true;
 }
 
@@ -564,6 +576,7 @@ static void test_cli(void)
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--no-int8", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4-dense", "--no-int8", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--int4-dense", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--stream-ngram", "--no-stream-ngram", NULL},
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {
@@ -2006,6 +2019,47 @@ static void test_no_cache_prompt(void)
   printf("  no-cache-prompt (CLI, GEN cache=0, server-wide --no-cache-prompt) ok\n");
 }
 
+static void test_auto_stream_ngram(void)
+{
+  ServeArgs a;
+  char err[OSMOS_ERR] = "";
+  char *res_argv[] = {"osmos-serve", "--model", "/m.gguf", "--no-stream-ngram"};
+  assert(serve_cli_parse(4, res_argv, &a, err) && a.no_stream_ngram && !a.stream_ngram);
+
+  const uint64_t GiB = 1ull << 30;
+  const uint64_t eng = 39u * GiB;
+  const uint64_t kv1m = 13u * GiB;
+  const uint64_t kv256k = 3u * GiB;
+  const uint64_t lane1 = 600ull << 20;
+  const uint64_t lane8 = 8u * lane1;
+  const uint64_t lane16 = 16u * lane1;
+
+  /* no engram -> never stream */
+  assert(!serve_auto_stream_ngram(24u * GiB, 24u * GiB, 20u * GiB, 0, kv1m, lane1, 0, false));
+  /* 128 GiB Strix Halo (~113 GiB room): FP8 1M ctx @ 8 or 16 lanes & INT4/Q4 all stay resident */
+  assert(!serve_auto_stream_ngram(113u * GiB, 113u * GiB, 77u * GiB, eng, kv1m, lane8, 0, false));
+  assert(!serve_auto_stream_ngram(113u * GiB, 113u * GiB, 77u * GiB, eng, kv1m, lane16, 0, false));
+  assert(!serve_auto_stream_ngram(113u * GiB, 113u * GiB, 61u * GiB, eng, kv1m, lane16, 0, false));
+  /* 96 GiB Blackwell (~95 GiB room): Q4/INT4 @ 8 lanes resident; FP8 @ 1 lane resident; FP8 @ 8 lanes 1M auto-streams,
+     while FP8 @ 8 lanes 256K stays resident */
+  assert(!serve_auto_stream_ngram(95u * GiB, 95u * GiB, 61u * GiB, eng, kv1m, lane8, 0, false));
+  assert(!serve_auto_stream_ngram(95u * GiB, 95u * GiB, 77u * GiB, eng, kv1m, lane1, 0, false));
+  assert(serve_auto_stream_ngram(95u * GiB, 95u * GiB, 77u * GiB, eng, kv1m, lane8, 0, false));
+  assert(!serve_auto_stream_ngram(95u * GiB, 95u * GiB, 77u * GiB, eng, kv256k, lane8, 0, false));
+  /* <= 64 GiB systems (64 GiB Strix Halo ~55 GiB, 48 GiB, 32 GiB 5090): always auto-stream */
+  assert(serve_auto_stream_ngram(55u * GiB, 55u * GiB, 56u * GiB, eng, kv1m, lane1, 0, false));
+  assert(serve_auto_stream_ngram(31u * GiB, 31u * GiB, 56u * GiB, eng, kv1m, lane1, 0, false));
+  /* Multi-GPU: 2x 32 GiB (gpu0=31 GiB < 39+12) auto-streams; 2x 96 GiB (gpu0=95 GiB, tot=190 GiB) stays resident */
+  assert(serve_auto_stream_ngram(31u * GiB, 120u * GiB, 77u * GiB, eng, kv1m, lane8, 0, true));
+  assert(!serve_auto_stream_ngram(95u * GiB, 190u * GiB, 77u * GiB, eng, kv1m, lane16, 0, true));
+  /* Explicit small --budget below total weights forces streaming */
+  assert(serve_auto_stream_ngram(113u * GiB, 113u * GiB, 77u * GiB, eng, kv1m, lane1, 40u * GiB, false));
+  /* Overflow / zero room fail closed to streaming */
+  assert(serve_auto_stream_ngram(0, 0, 77u * GiB, eng, kv1m, lane1, 0, false));
+  assert(serve_auto_stream_ngram(UINT64_MAX, UINT64_MAX, UINT64_MAX - 10, eng, kv1m, lane1, 0, false));
+  printf("  auto stream_ngram (CLI --no-stream-ngram + deterministic VRAM policy) ok\n");
+}
+
 int main(void)
 {
   signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
@@ -2016,6 +2070,7 @@ int main(void)
   test_cli_dense_quant();
   test_adapter_cli_overrides();
   test_no_cache_prompt();
+  test_auto_stream_ngram();
   test_fit_hint();
   test_images_rows();
   test_multi_and_round();

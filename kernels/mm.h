@@ -450,6 +450,30 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
     const uint32_t rem = (slabs - 1u - s) / (uint32_t) W + 1u;
     return rem < (uint32_t) SP ? (int) rem : SP;
   };
+  constexpr bool kRawSplit = !PipeB && (NR > 1) && quant::RawRun<T, NR>::kSplit;
+  auto load_raw_runs = [&](uint32_t s0, int step, quant::RawRun<T, NR>* out) osmos_cuda_inline {
+#pragma unroll
+    for (int c = 0; c < RUNS; c++) {
+      const int idx = threadIdx.x + 256 * c;
+      const int sp = SP == 1 ? 0 : idx / R_SLAB;
+      if (SP > 1 && sp >= step) continue;
+      const int u = SP == 1 ? idx : idx % R_SLAB;
+      const int r = u / (CPR / NR), ck = (u % (CPR / NR)) * NR;
+      const uint32_t row = row0 + r < row_end ? row0 + r : row_end - 1;
+      const uint32_t k0 = (s0 + (uint32_t) sp * W) * SL;
+      int kk;
+      out[c].load(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk);
+    }
+  };
+  auto decode_raw_runs = [&](int step, const quant::RawRun<T, NR>* in, h8 (*out)[NR]) osmos_cuda_inline {
+#pragma unroll
+    for (int c = 0; c < RUNS; c++) {
+      const int idx = threadIdx.x + 256 * c;
+      const int sp = SP == 1 ? 0 : idx / R_SLAB;
+      if (SP > 1 && sp >= step) continue;
+      in[c].decode(out[c]);
+    }
+  };
   auto decode_runs = [&](uint32_t s0, int step, h8 (*out)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
@@ -509,7 +533,13 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
 #pragma unroll
     for (int j = 0; j < RN; j++) acc[i][j] = f8{};
   int cur_step = stage_len(0);
-  if constexpr (NR > 1) {
+  if constexpr (kRawSplit) {
+    quant::RawRun<T, NR> rv[RUNS];
+    load_raw_runs(0, cur_step, rv);
+    h8 v[RUNS][NR];
+    decode_raw_runs(cur_step, rv, v);
+    put_runs(lds2[0], cur_step, v);
+  } else if constexpr (NR > 1) {
     h8 v[RUNS][NR];
     decode_runs(0, cur_step, v);
     put_runs(lds2[0], cur_step, v);
@@ -528,10 +558,12 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
     const uint32_t nsl = more_p ? next_in_p : (uint32_t) np;
     const bool next = np < nparts;
     const int nxt_step = next ? stage_len(nsl) : 0;
-    h8 v_run[NR > 1 ? RUNS : 1][NR > 1 ? NR : 1];
+    quant::RawRun<T, NR> rv[kRawSplit ? RUNS : 1];
+    h8 v_run[(NR > 1 && !kRawSplit) ? RUNS : 1][(NR > 1 && !kRawSplit) ? NR : 1];
     h8 v_one[NR > 1 ? 1 : SP][NR > 1 ? 1 : CH];
     if (next) {
-      if constexpr (NR > 1) decode_runs(nsl, nxt_step, v_run);
+      if constexpr (kRawSplit) load_raw_runs(nsl, nxt_step, rv);
+      else if constexpr (NR > 1) decode_runs(nsl, nxt_step, v_run);
       else decode(nsl, nxt_step, v_one);
     }
 #pragma unroll
@@ -597,8 +629,15 @@ __device__ __attribute__((always_inline)) inline void gemm_body(
         }
     }
     if (!next) break;
-    if constexpr (NR > 1) put_runs(lds2[cur ^ 1], nxt_step, v_run);
-    else put(lds2[cur ^ 1], nxt_step, v_one);  // the other buffer: read last before the barrier ending the slab before
+    if constexpr (kRawSplit) {
+      h8 v[RUNS][NR];
+      decode_raw_runs(nxt_step, rv, v);
+      put_runs(lds2[cur ^ 1], nxt_step, v);
+    } else if constexpr (NR > 1) {
+      put_runs(lds2[cur ^ 1], nxt_step, v_run);
+    } else {
+      put(lds2[cur ^ 1], nxt_step, v_one);  // the other buffer: read last before the barrier ending the slab before
+    }
     __syncthreads();
     cur ^= 1, p = np, sl = nsl, cur_step = nxt_step;
   }
@@ -643,7 +682,7 @@ __global__ __launch_bounds__(256) void gemm_kernel(const uint8_t* __restrict__ w
   f8 run[RM][RN];
   gemm_body<T, S, RM, RN, WR, WC, true, PipeB>(w, row0, rows, cols, xb, live, wr, lds2, run);
   const uint32_t slabs = cols / SL;
-  if constexpr (osmos_cuda || T == quant::kBF16 || T == quant::kBF16R) {
+  if constexpr (!PipeB || osmos_cuda || T == quant::kBF16 || T == quant::kBF16R) {
     constexpr int kEpiStride = kTile + 1;
     static_assert(8 * kTile * kEpiStride * sizeof(float) <= sizeof(lds2), "lds2 fits per-wave 16x17 float tile");
     __syncthreads();
@@ -1559,7 +1598,7 @@ __global__ __launch_bounds__(256) void gemm_gated_mean_kernel(const uint8_t* __r
             if (t < n) {
               const float* xp = gm.xn + ((uint64_t) t * gm.hc + s) * gm.dim + d;
 #if defined(__HIP__)
-              const float xv = __builtin_nontemporal_load(xp);
+              const float xv = n > 512u ? __builtin_nontemporal_load(xp) : *xp;
 #else
               const float xv = *xp;
 #endif

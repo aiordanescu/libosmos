@@ -281,6 +281,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
       weights += f->df->model->tensors[i].bytes;
   if (w->layer[w->geo.ple_layer].ple_conv->type != QTYPE_F32)
     weights += gguf_values(w->layer[w->geo.ple_layer].ple_conv) * F;
+  weights += q4x_mtp_head_bytes(f);
   const uint32_t attn_slots = q4x_attn_slots(f);
   const uint64_t kv_est = q4x_kv_pool_bytes(&w->geo, mtp != NULL, attn_slots, kv_tokens);
   if (!q4x_room_left_past(f, weights + kv_est, "the forward", err))
@@ -293,7 +294,7 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
       (mtp && ((mtp->model != w->model && !q4x_upload_mtp(f->ledger, mtp->model, &f->mtp_dev, err)) ||
                !q4x_mtp_buffers(f, err))) ||
       (f->df && (!q4x_upload(f->ledger, NULL, f->df->model, NULL, NULL, &f->df_dev, err) || !q4x_df_buffers(f, err))) ||
-      !q4x_repack_w4a4(f, err) || !q4x_repack_bf16r(f, err))
+      !q4x_repack_w4a4(f, err) || !q4x_build_mtp_head(f, err) || !q4x_repack_bf16r(f, err))
     return f->dq_calib = NULL, q4x_forward_destroy(f), NULL;
   f->dq_calib = NULL;
   /* the fixed part, counted (experts_plan's): the tables read, the records' buffers (incl. kv_pool) and recur - not

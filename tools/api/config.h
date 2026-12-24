@@ -26,6 +26,7 @@ typedef struct Config
   bool fill_orphans;
   bool preserve_set;
   bool preserve_thinking;
+  bool stream_ngram_set;
   bool stream_ngram;
   bool kv_q8;
   bool kv_q4;

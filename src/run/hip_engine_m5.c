@@ -12,6 +12,7 @@
 #include "osmos/model/adapter.h"
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/gguf.h"
+#include "osmos/model/qtype.h"
 #include "osmos/gpu/w4a4.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
@@ -73,7 +74,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   const uint32_t sr = geo->n_moe > 0 ? osmos_stream_round_tokens(geo->n_experts, geo->n_used) : OSMOS_LOGIT_ROWS;
   *facts = (OsmosFacts){"mistral5", (uint32_t)geo->n_vocab, ctx, sr, 0, geo->n_moe > 0, (uint32_t)geo->n_experts,
                         (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0, (uint32_t)geo->n_layers,
-                        (uint32_t)geo->n_embd};
+                        (uint32_t)geo->n_embd, 0};
   facts->seed_window = ctx;
   facts->vision = true, facts->embd = (uint32_t)geo->n_embd;
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
@@ -166,6 +167,11 @@ static uint64_t m5_total_need_est(const M5Weights *w, const OsmosOptions *o, boo
   const uint32_t kvt = o->kv_tokens ? o->kv_tokens : o->max_ctx;
   const uint32_t kv_pages = kv_pages_for(kvt, KV_PAGE_TOKENS);
   b += (uint64_t)kv_pages * m5_kv_page_bytes_fmt(g, inline_mtp, o->kv_q4);
+  if (inline_mtp && g->mtp_layers > 0 && g->n_embd % QTYPE_Q4_0_VALUES == 0)
+  {
+    const uint64_t dv = (uint64_t)M5_MTP_VOCAB < (uint64_t)g->n_vocab ? (uint64_t)M5_MTP_VOCAB : (uint64_t)g->n_vocab;
+    b += dv * ((uint64_t)g->n_embd / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
+  }
   const uint32_t nl = o->lanes ? o->lanes : 1u;
   b += (uint64_t)nl * (512ull << 20) + (1536ull << 20);
   return b;
@@ -319,6 +325,11 @@ static bool e_calib_register(const void *p, struct OsmosCalibTap *tap, char err[
 }
 
 static void e_tap(void *p, OsmosTapFn fn, void *ctx) { m5_forward_tap(((Eng *)p)->f, fn, ctx); }
+static bool e_can_mark_back(const void *p) { return (void)p, true; }
+static bool s_mark_save_back(const void *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  return m5_seq_mark_save_back(s, back, out, bytes, err);
+}
 
 const OsmosFamily osmos_m5 = {
     "mistral5",
@@ -361,4 +372,6 @@ const OsmosFamily osmos_m5 = {
     e_seed_window,
     e_calib_register,
     e_tap,
+    e_can_mark_back,
+    s_mark_save_back,
 };

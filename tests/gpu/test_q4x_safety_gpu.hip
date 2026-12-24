@@ -482,6 +482,28 @@ static void check_dflash_mark_ring() {
   CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err));
   CHECK(q_mk->df.lo == 64 && q_mk->df.pos == 64);
 
+  // 0.37.1: osmos_can_mark_back + oseq_mark_save_back(1) with DFlash2 (P=128 > MROPE_RING)
+  CHECK(osmos_can_mark_back(e));
+  CHECK(oseq_reset(s_mk, err));
+  CHECK(osmos_read(e, svec_mk.data(), prompt.data(), P, err) && oseq_seed(s_mk, 0, (int32_t)(P - 1), err));
+  CHECK(oseq_mark_save_back(s_mk, 1u, mk.data(), mk.size(), err));
+  CHECK(oseq_seed(s_mk, (int32_t)(P - 1), (int32_t)P, err));
+  CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_mk, &c_mk, &n_mk, err));
+  CHECK(n_mk == n_ref && std::memcmp(d_ref, d_mk, (size_t)n_ref * 4) == 0 &&
+        std::memcmp(c_ref, c_mk, (size_t)n_ref * 4) == 0);
+  for (int i = 0; i < 4; i++) {
+    const int32_t at = oseq_position(s_mk);
+    CHECK(osmos_batch(e, &s_mk, &cur, 1, err) && oseq_seed(s_mk, at, at + 1, err));
+  }
+  CHECK(oseq_mark_load(s_mk, mk.data(), mk.size(), err) && oseq_position(s_mk) == (int32_t)(P - 1));
+  CHECK(q_mk->df.lo == 0 && q_mk->df.pos == (int32_t)(P - 1) && oseq_draft_ready(s_mk));
+  int32_t y_re = -1;
+  CHECK(osmos_read(e, &s_mk, &prompt[P - 1], 1, err) && osmos_greedy(e, 0, 1, &y_re, err) && y_re == y0);
+  CHECK(oseq_seed(s_mk, (int32_t)(P - 1), (int32_t)P, err));
+  CHECK(oseq_draft_all(&s_mk, &y0, 1, 0.0f, 0.0f, &d_mk, &c_mk, &n_mk, err));
+  CHECK(n_mk == n_ref && std::memcmp(d_ref, d_mk, (size_t)n_ref * 4) == 0 &&
+        std::memcmp(c_ref, c_mk, (size_t)n_ref * 4) == 0);
+
   // Commit 4: DFlash2 upfront validation (lanes==0, dup seq, bad y keep counts untouched) + async overflow isolation
   {
     Q4xForward* qf = q_mk->f;

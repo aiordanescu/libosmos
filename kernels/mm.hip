@@ -274,12 +274,12 @@ bool group_rm(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t
 }
 
 template <quant::Type T, class S = typename Tuned<T>::S, int RM = kGroupGemmRm, int RN = kGroupGemmRn,
-          int WR = kGroupGemmWr, int WC = kGroupGemmWc>
+          int WR = kGroupGemmWr, int WC = kGroupGemmWc, bool ONE_BUF = false>
 bool group_gemm(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32_t max_cnt, uint32_t rows,
                 uint32_t cols, const void* x16, const uint32_t* xoff, uint32_t xts, float* y, const uint32_t* yoff,
                 uint32_t ys, hipStream_t s) {
   constexpr uint32_t BM = mm::kTile * RM * WR, BN = mm::kTile * RN * WC;
-  if constexpr (T == quant::kQ8_0 && S::kSlab == 128) {
+  if constexpr (!ONE_BUF && T == quant::kQ8_0 && S::kSlab == 128) {
     if (cols <= 1024) {
       mm::group_gemm_kernel<T, S, RM, RN, WR, WC, true>
           <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>((const uint8_t* const*) w, cnt, rows, cols,
@@ -287,7 +287,7 @@ bool group_gemm(const void* const* w, const int32_t* cnt, uint32_t n_mat, uint32
       return hipGetLastError() == hipSuccess;
     }
   }
-  mm::group_gemm_kernel<T, S, RM, RN, WR, WC>
+  mm::group_gemm_kernel<T, S, RM, RN, WR, WC, ONE_BUF>
       <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>((const uint8_t* const*) w, cnt, rows, cols,
                                                                       (const _Float16*) x16, xoff, xts, y, yoff, ys);
   return hipGetLastError() == hipSuccess;
@@ -357,8 +357,16 @@ bool group_launch_shape(const void* const* w, const int32_t* cnt, uint32_t n_mat
     if constexpr (GroupPlan<T>::kGemmMid) {
       if (gemm && max_cnt > 2 * mm::kTile)
         return group_gemm<T, S, 2, 1, 2, 4>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
-      if (gemm && (max_cnt > mm::kTile || (!mm::kOneTile<T> && n_mat >= 16u)))
+      if (gemm && max_cnt > mm::kTile)
         return group_gemm<T, S, 1, 1, 4, 2>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+      if (gemm && !mm::kOneTile<T> && n_mat >= 16u) {
+#if !defined(__CUDACC__)
+        if (rows % (mm::kTile * 8) == 0)
+          return group_gemm<T, S, 1, 1, 8, 1, (S::kSlab > 64)>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y,
+                                                               yoff, ys, s);
+#endif
+        return group_gemm<T, S, 1, 1, 4, 2>(w, cnt, n_mat, max_cnt, rows, cols, x16, xoff, xts, y, yoff, ys, s);
+      }
     }
   }
   switch (col_tiles<T>(max_cnt)) {
@@ -1250,7 +1258,25 @@ bool group_crelu2_launch_shape(const void* const* wu, const int32_t* cnt, uint32
             inv_clamp, (_Float16*) xe16, overflow);
     return hipGetLastError() == hipSuccess;
   }
-  if (max_cnt > mm::kTile || n_mat >= 16u) {
+  if (max_cnt > mm::kTile) {
+    constexpr uint32_t BM = mm::kTile * 1 * 4, BN = mm::kTile * 1 * 2;
+    mm::group_gemm_crelu2_kernel<T, S, 1, 1, 4, 2, false>
+        <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+            (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx, scale, yoff, clamp_scale,
+            inv_clamp, (_Float16*) xe16, overflow);
+    return hipGetLastError() == hipSuccess;
+  }
+  if (n_mat >= 16u) {
+#if !defined(__CUDACC__)
+    if (rows % (mm::kTile * 8) == 0) {
+      constexpr uint32_t BM = mm::kTile * 1 * 8, BN = mm::kTile * 1 * 1;
+      mm::group_gemm_crelu2_kernel<T, S, 1, 1, 8, 1, (S::kSlab > 64)>
+          <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(
+              (const uint8_t* const*) wu, cnt, rows, cols, (const _Float16*) x16, xoff, gidx, scale, yoff, clamp_scale,
+              inv_clamp, (_Float16*) xe16, overflow);
+      return hipGetLastError() == hipSuccess;
+    }
+#endif
     constexpr uint32_t BM = mm::kTile * 1 * 4, BN = mm::kTile * 1 * 2;
     mm::group_gemm_crelu2_kernel<T, S, 1, 1, 4, 2, false>
         <<<dim3(rows / BM, n_mat, (max_cnt + BN - 1) / BN), 256, 0, s>>>(

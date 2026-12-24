@@ -256,12 +256,12 @@ static bool inject_of(Q4xForward *f, const GgufTensor *inject, uint64_t row0, ui
    F32 (b.gate, hc n_embd a token) neither written nor read back - from the silu's f16 at x16 (NULL: the two calls,
    the up from b.lo). the same bits either way */
 static bool up_mean(Q4xForward *f, const GgufTensor *up, uint32_t n, uint32_t hc, uint32_t D, uint32_t r,
-                    const void *x16)
+                    const void *x16, bool need_x16)
 {
   Q4xBuf *b = &f->b;
   const uint32_t hd = hc * D;
   Q4xX16 sd;
-  const Q4xX16 *ms = q4x_side(f, n, D, &sd);
+  const Q4xX16 *ms = need_x16 ? q4x_side(f, n, D, &sd) : NULL;
   if (x16 && q4x_mm_takes(f, up, hd, r, r, hd) &&
       mm_run_gated_mean(TY(up), q4x_dev(f, up), hc, D, r, x16, n, b->xn, b->mixed, ms ? ms->x16 : NULL,
                         ms ? ms->row0 : 0, b->overflow, f->st))
@@ -276,22 +276,23 @@ static bool up_mean(Q4xForward *f, const GgufTensor *up, uint32_t n, uint32_t hc
    the routed experts' f16, theirs only after the mixer in the stream's order (a step past Q4X_SIDE_STEP is one
    stream's), so no memory more: a buffer of its own can tip a big step past the GPU's memory */
 static bool down_up(Q4xForward *f, const GgufTensor *down, const GgufTensor *up, uint32_t n, uint32_t hc, uint32_t D,
-                    uint32_t r, bool ready)
+                    uint32_t r, bool ready, bool need_x16)
 {
   Q4xBuf *b = &f->b;
   const uint32_t hd = hc * D;
   const float scale = 1.0f / (float)hc;
-  if (ready && n <= MM_SILU_MAX_TOKENS && q4x_mm_takes(f, down, r, hd, hd, r) && q4x_mm_takes(f, up, hd, r, r, hd) &&
+  const bool up_mm = ready && q4x_mm_takes(f, up, hd, r, r, hd);
+  if (ready && n <= MM_SILU_MAX_TOKENS && q4x_mm_takes(f, down, r, hd, hd, r) && up_mm &&
       mm_run_silu(TY(down), q4x_dev(f, down), r, hd, b->x16, n, b->lo, r, scale, b->x16b, b->overflow, f->st))
-    return up_mean(f, up, n, hc, D, r, b->x16b);
+    return up_mean(f, up, n, hc, D, r, b->x16b, need_x16);
   const Q4xX16 sx = {b->xe16, b->overflow, r, 0}; /* the silu's f16 for up_mean: b.x16 the mixer's input meanwhile */
   return q4x_mat(f, down, r, hd, b->xn, hd, n, b->lo, r, ready) &&
-         q4x_scale_silu(b->lo, (uint64_t)n * r, scale, ready ? &sx : NULL, f->s0) &&
-         up_mean(f, up, n, hc, D, r, ready ? b->xe16 : NULL);
+         q4x_scale_silu(b->lo, (uint64_t)n * r, scale, up_mm ? &sx : NULL, f->s0) &&
+         up_mean(f, up, n, hc, D, r, up_mm ? b->xe16 : NULL, need_x16);
 }
 
 bool q4x_mix(Q4xForward *f, const GgufTensor *norm, const GgufTensor *down, const GgufTensor *up,
-             const GgufTensor *inject, uint32_t n, bool combine)
+             const GgufTensor *inject, uint32_t n, bool combine, bool need_x16)
 {
   const Q4xGeometry *g = &f->w->geo;
   Q4xBuf *b = &f->b;
@@ -299,22 +300,24 @@ bool q4x_mix(Q4xForward *f, const GgufTensor *norm, const GgufTensor *down, cons
   Q4xX16 sd;
   /* each op's output its f16 too (side): the matmul after it ready; b.x16 then the mixed input's, for the block's */
   const bool ready = n <= MM_MAX_TOKENS;
+  const bool down_mm = ready && q4x_mm_takes(f, down, r, hd, hd, r);
   if (!q4x_inj_wait(f)) /* the last inject done: b.inj read here, b.xn written */
     return false;
   /* a prompt's step (past Q4X_SIDE_STEP, where s2 stops and n blocks saturate all CUs): the norm and its inject one
      launch (q4x_hc_norm_inject_t: xn not read back, mv's bits) where the inject is F32, BF16 or Q8_0. smaller steps
      keep the two (4*n parallel blocks for the norm, inject overlapped on s2) */
   const uint64_t inj_row0 = inject && inject == down ? r : 0; /* fused hc_*_down_inject: [down (r); inject (hc)] */
+  const Q4xX16 *dsd = down_mm ? q4x_side(f, n, hd, &sd) : NULL;
   if (n > Q4X_SIDE_STEP && inject &&
       (TY(inject) == QTYPE_F32 || TY(inject) == QTYPE_Q8_0 || TY(inject) == QTYPE_BF16) && inject->dims[0] == hd &&
       inject->dims[1] >= inj_row0 + hc &&
-      q4x_hc_norm_inject_t(b->h, b->out, b->inj, n, hc, D, 1.0f / (float)hc, q4x_fv(f, norm), g->rms_eps, b->xn,
-                           q4x_side(f, n, hd, &sd), TY(inject), dev_at(f, inject, inj_row0), b->inj, combine, f->s0))
-    return down_up(f, down, up, n, hc, D, r, ready);
+      q4x_hc_norm_inject_t(b->h, b->out, b->inj, n, hc, D, 1.0f / (float)hc, q4x_fv(f, norm), g->rms_eps, b->xn, dsd,
+                           TY(inject), dev_at(f, inject, inj_row0), b->inj, combine, f->s0))
+    return down_up(f, down, up, n, hc, D, r, ready, need_x16);
   return (combine ? q4x_hc_combine_norm(b->h, b->out, b->inj, n, hc, D, 1.0f / (float)hc, q4x_fv(f, norm), g->rms_eps,
-                                        b->xn, q4x_side(f, n, hd, &sd), f->s0)
-                  : q4x_hc_norm(b->h, q4x_fv(f, norm), n, hc, D, g->rms_eps, b->xn, q4x_side(f, n, hd, &sd), f->s0)) &&
-         (!inject || inject_of(f, inject, inj_row0, n, hc, hd)) && down_up(f, down, up, n, hc, D, r, ready);
+                                        b->xn, dsd, f->s0)
+                  : q4x_hc_norm(b->h, q4x_fv(f, norm), n, hc, D, g->rms_eps, b->xn, dsd, f->s0)) &&
+         (!inject || inject_of(f, inject, inj_row0, n, hc, hd)) && down_up(f, down, up, n, hc, D, r, ready, need_x16);
 }
 
 bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot, uint32_t n)
@@ -376,7 +379,10 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
          q4x_lora(f, Q4X_SITE_LIN_QKV, b->mixed, D, n, b->qkv, ch) &&
          q4x_lora(f, Q4X_SITE_LIN_Z, b->mixed, D, n, b->z, in);
   }
-  const bool fuse_norm = dim == Q4X_SSM_STATE && max_tok <= 8;
+  const bool out_mm = ready && q4x_mm_takes(f, L->ssm_out, D, in, in, D);
+  const Q4xX16 *out_sd = out_mm ? q4x_side(f, n, in, &sd) : NULL;
+  const bool drop_fo = out_sd != NULL && (!f->recur || !f->visit);
+  const bool fuse_norm = f->gs != NULL || (dim == Q4X_SSM_STATE && max_tok <= 8);
   if (f->gs)
   {
     const Q4xSsmPrepCtrl pc = {b->qkv, prep_gates ? b->al : NULL, prep_gates ? b->be : NULL, b->cv, b->qkn,
@@ -389,8 +395,7 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
                            prep_gates ? q4x_fv(f, L->dt) : NULL, prep_gates ? q4x_fv(f, L->a) : NULL, g->rms_eps,
                            Q4X_SLOTS, f->s0) &&
          (!side_gates || hipStreamWaitEvent(f->s0, f->e_gates, 0) == hipSuccess) &&
-         q4x_delta_fused_ctrl(&dc, kh, vh, dim, g->rms_eps, Q4X_SLOTS, q4x_fv(f, L->ssm_norm),
-                              q4x_side(f, n, in, &sd), f->s0);
+         q4x_delta_fused_ctrl(&dc, kh, vh, dim, g->rms_eps, Q4X_SLOTS, q4x_fv(f, L->ssm_norm), out_sd, f->s0);
   }
   else if (fused_prep)
   {
@@ -414,8 +419,7 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
                            Q4X_SLOTS, f->s0) &&
          (!side_gates || hipStreamWaitEvent(f->s0, f->e_gates, 0) == hipSuccess) && /* the gates done */
          q4x_delta_fused_runs(dr, runs, kh, vh, dim, g->rms_eps, Q4X_SLOTS, true,
-                              fuse_norm ? q4x_fv(f, L->ssm_norm) : NULL, fuse_norm ? q4x_side(f, n, in, &sd) : NULL,
-                              f->s0);
+                              fuse_norm ? q4x_fv(f, L->ssm_norm) : NULL, fuse_norm ? out_sd : NULL, f->s0);
   }
   else if (fuse_norm)
   {
@@ -431,8 +435,8 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
     }
     ok = ok && q4x_conv_runs(cr, runs, ch, (uint32_t)g->ssm_conv, 1, q4x_fv(f, L->conv), Q4X_SLOTS, f->s0) &&
          (!side_gates || hipStreamWaitEvent(f->s0, f->e_gates, 0) == hipSuccess) && /* the gates done */
-         q4x_delta_fused_runs(dr, runs, kh, vh, dim, g->rms_eps, Q4X_SLOTS, false, q4x_fv(f, L->ssm_norm),
-                              q4x_side(f, n, in, &sd), f->s0);
+         q4x_delta_fused_runs(dr, runs, kh, vh, dim, g->rms_eps, Q4X_SLOTS, false, q4x_fv(f, L->ssm_norm), out_sd,
+                              f->s0);
   }
   else
   {
@@ -450,11 +454,10 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
          (!side_gates || hipStreamWaitEvent(f->s0, f->e_gates, 0) == hipSuccess) && /* the gates done */
          q4x_delta_runs(dr, runs, kh, vh, dim, g->rms_eps, Q4X_SLOTS, f->s0);
   }
-  const bool drop_fo = ready && (!f->recur || !f->visit) && q4x_mm_takes(f, L->ssm_out, D, in, in, D);
   return ok &&
          (fuse_norm ||
           q4x_gated_norm(b->ro, q4x_fv(f, L->ssm_norm), b->z, n, vh, (uint32_t)g->ssm_state, g->rms_eps,
-                         drop_fo ? NULL : b->fo, q4x_side(f, n, in, &sd), f->s0)) &&
+                         drop_fo ? NULL : b->fo, out_sd, f->s0)) &&
          q4x_mat(f, L->ssm_out, D, in, b->fo, in, n, b->out, D, ready) &&
          q4x_lora(f, Q4X_SITE_LIN_OUT, b->fo, in, n, b->out, D);
 }

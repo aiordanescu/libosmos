@@ -1341,7 +1341,7 @@
       }
     },
     "qwen4-35b-a3b-q4": {
-      "title": "Qwen4-35B-A3B UD-Q4_K_M (fast; was qwen4-35b-a3b) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
+      "title": "Qwen4-35B-A3B UD-Q4_K_M (fast; was qwen4-35b-a3b) with lossless BF16 Engram (auto-resident / SSD-streamed) and inline MTP drafter, 1M native context",
       "quality": {
         "wiki_kld": 0.0338
       },
@@ -1383,7 +1383,6 @@
       "settings": {
         "max_context": 1048576,
         "max_tokens": 4096,
-        "stream_ngram": true,
         "preserve_thinking": true,
         "temperature": 1.0,
         "top_p": 0.95,
@@ -1391,7 +1390,7 @@
       }
     },
     "qwen4-35b-a3b-gsq-iq3xxs": {
-      "title": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS (ISTA-DASLab, 3.25 bpw: 100.2% of BF16 on its card's five benchmarks) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
+      "title": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS (ISTA-DASLab, 3.25 bpw: 100.2% of BF16 on its card's five benchmarks) with lossless BF16 Engram (auto-resident / SSD-streamed) and inline MTP drafter, 1M native context",
       "shards": [
         "qwen4-35b-gsq-iq3xxs-1"
       ],
@@ -1429,7 +1428,6 @@
       "settings": {
         "max_context": 1048576,
         "max_tokens": 4096,
-        "stream_ngram": true,
         "preserve_thinking": true,
         "temperature": 1.0,
         "top_p": 0.95,
@@ -1437,7 +1435,7 @@
       }
     },
     "qwen4-35b-a3b-fp8": {
-      "title": "Qwen4-35B-A3B-FP8 (lossless FP8_128 experts + BF16 dense) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
+      "title": "Qwen4-35B-A3B-FP8 (lossless FP8_128 experts + BF16 dense) with lossless BF16 Engram (auto-resident / SSD-streamed) and inline MTP drafter, 1M native context",
       "quality": {
         "wiki_kld": 0.0
       },
@@ -1478,7 +1476,6 @@
       "settings": {
         "max_context": 1048576,
         "max_tokens": 4096,
-        "stream_ngram": true,
         "preserve_thinking": true,
         "temperature": 1.0,
         "top_p": 0.95,
@@ -1486,7 +1483,7 @@
       }
     },
     "osmos35b": {
-      "title": "osmos35b (Q2_0-QAT experts, 6 FP8_128 layers, Q8_0 dense; liberated + v-r20 + EI2 post-trained Qwen4-35B-A3B) with lossless BF16 Engram (SSD-streamed) and inline MTP drafter, 1M native context",
+      "title": "osmos35b (Q2_0-QAT experts, 6 FP8_128 layers, Q8_0 dense; liberated + v-r20 + EI2 post-trained Qwen4-35B-A3B) with lossless BF16 Engram (auto-resident / SSD-streamed) and inline MTP drafter, 1M native context",
       "shards": [
         "osmos35b-q2_0-qat-q8_0"
       ],
@@ -1524,7 +1521,6 @@
       "settings": {
         "max_context": 1048576,
         "max_tokens": 4096,
-        "stream_ngram": true,
         "preserve_thinking": true,
         "temperature": 1.0,
         "top_p": 0.95,

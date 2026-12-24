@@ -160,6 +160,7 @@ void conv_set_aside(Conv *c, const Server *sv);
 void conv_keep_start(Conv *c, const Server *sv);
 void conv_share_with(Conv *c, const Server *sv, const int32_t *q, uint32_t m, const int32_t *p, uint32_t n);
 void conv_take_point(Conv *c, Point *pt, const char *what);
+void conv_take_point_back(Conv *c, Point *pt, uint32_t back, const char *what);
 uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t n);
 /* whether a rollback to its first k tokens takes prompt tokens with it, more than a drafted round's: another
    conversation's or an edit's, not its last prompt again */
@@ -178,6 +179,8 @@ bool conv_read_batch(Conv **cs, const Gen *const *gs, const uint32_t *ks, uint32
                      uint32_t *row_out, char err[OSMOS_ERR]);
 
 /* build.c / multi.c */
+bool serve_auto_stream_ngram(uint64_t gpu0_room, uint64_t total_room, uint64_t weight_est, uint64_t engram_bytes,
+                             uint64_t base_kv_bytes, uint64_t lane_state_bytes, uint64_t budget_cap, bool multi_gpu);
 uint32_t serve_auto_kv_tokens(uint32_t max_ctx, int lanes, uint64_t start_room, uint64_t model_bytes,
                               uint64_t kv_page_bytes, uint64_t budget_cap, bool streams);
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR]);

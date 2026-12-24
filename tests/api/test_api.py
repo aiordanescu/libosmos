@@ -1337,6 +1337,36 @@ class StreamNgram(Served, unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("stream_ngram", r.stderr)
 
+    def test_2_false_and_omitted(self):
+        for val, expect_flag in ((False, "--no-stream-ngram"), (None, None)):
+            with tempfile.TemporaryDirectory(prefix="osmos_sng_") as d:
+                cfg = os.path.join(d, "osmos.json")
+                obj = {"pack": "test", "model": QWEN, "max_context": 4096}
+                if val is not None:
+                    obj["stream_ngram"] = val
+                with open(cfg, "w") as f:
+                    json.dump(obj, f)
+                code, p, _ = serve_once(cfg)
+                self.assertIsNone(code, p if isinstance(p, str) else "")
+                log_path = os.path.join(d, "log")
+                try:
+                    for _ in range(100):
+                        if os.path.exists(log_path):
+                            with open(log_path) as lf:
+                                if "\n" in lf.read():
+                                    break
+                        time.sleep(0.05)
+                    with open(log_path) as lf:
+                        args = lf.read().splitlines()[0].split()
+                finally:
+                    stop_api(p)
+                if expect_flag:
+                    self.assertIn(expect_flag, args)
+                    self.assertNotIn("--stream-ngram", args)
+                else:
+                    self.assertNotIn("--stream-ngram", args)
+                    self.assertNotIn("--no-stream-ngram", args)
+
 
 @unittest.skipUnless(whole(MODEL_WHOLE), "not every DeepSeek shard")
 class EngramConfig(unittest.TestCase):

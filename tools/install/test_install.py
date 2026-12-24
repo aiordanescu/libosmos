@@ -151,7 +151,7 @@ class Manifest(unittest.TestCase):
             self.assertEqual((c["rig"]["efforts"], c["rig"]["effort"]), (["none", "high"], "high"), pid)  # on / off
         self.assertEqual((m["files"]["minicpm5-dspark"]["repo"], m["files"]["minicpm5-dspark"]["path"]),
                          ("openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF", "MiniCPM5-15B-A2.5B-DSpark.gguf"))
-        q4_settings = {"max_context": 1048576, "max_tokens": 4096, "stream_ngram": True,
+        q4_settings = {"max_context": 1048576, "max_tokens": 4096,
                        "preserve_thinking": True, "temperature": 1.0, "top_p": 0.95, "top_k": 20}
         q4 = m["packs"]["qwen4-35b-a3b-q4"]  # 0.24.0; 0.25.1: renamed -q4, UD-Q4_K_M + streamed BF16 Engram + inline MTP
         self.assertEqual((q4["shards"], q4["engram"], q4["table"], q4["drafter"], q4["drafter_kind"], q4["overlay"]),
