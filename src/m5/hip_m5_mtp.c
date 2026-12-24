@@ -132,6 +132,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
   }
   bool ok = true;
   float *in_h = f->mtp_in_h, *out_h = f->mtp_out_h;
+  M5TailCopy init_cp[M5_MAX_RUNS];
   for (uint32_t i = 0; i < n_seqs; i++)
   {
     M5Seq *s = seqs[i];
@@ -146,10 +147,12 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     {
       who[na] = i, as[na] = s, tok[na] = y[i], pos[na] = s->mtp_pos, cum[na] = 1.0f, rd[na] = draft_round_start();
       const float *pend = s->mtp_pend_h + (uint64_t)((uint32_t)s->mtp_pend_pos % M5_RING_SLOTS) * D;
-      ok = ok && m5_d2d(in_h + (uint64_t)na * D, pend, (uint64_t)D * M5_F, f->st);
+      init_cp[na] = (M5TailCopy){in_h + (uint64_t)na * D, pend};
       na++;
     }
   }
+  if (ok && na > 0)
+    ok = m5_copy_rows(init_cp, na, D, f->st);
 
   while (ok && na > 0)
   {
@@ -176,8 +179,14 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     if (mtp_graph)
     {
       M5MtpCapCtx cap = {f, na, graph_pos, dv, D, in_h, out_h};
+#ifdef __HIP_PLATFORM_AMD__
+      const uint32_t warm_need = 2u;
+#else
+      const uint32_t warm_need = 1u;
+#endif
       ok = m5_graph_exec(f->mtp_graphs, &f->n_mtp_graphs, &f->graphs_off, f->st,
-                         (struct M5GraphEntry){na, 0, 0, ix_bucket, swapped, NULL}, m5_mtp_capture, &cap, &graphed);
+                         (struct M5GraphEntry){na, 0, 0, ix_bucket, 0u, swapped, NULL}, warm_need, m5_mtp_capture,
+                         &cap, &graphed);
     }
     if (!graphed)
 #endif
@@ -226,10 +235,12 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
       float *tmp = in_h;
       in_h = out_h, out_h = tmp;
     }
-    else
+    else if (kept > 0)
     {
-      for (uint32_t k = 0; ok && k < kept; k++)
-        ok = m5_d2d(in_h + (uint64_t)k * D, out_h + (uint64_t)src_idx[k] * D, (uint64_t)D * M5_F, f->st);
+      M5TailCopy comp_cp[M5_MAX_RUNS];
+      for (uint32_t k = 0; k < kept; k++)
+        comp_cp[k] = (M5TailCopy){in_h + (uint64_t)k * D, out_h + (uint64_t)src_idx[k] * D};
+      ok = ok && m5_copy_rows(comp_cp, kept, D, f->st);
     }
     na = kept;
   }

@@ -345,6 +345,9 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
       ok = mm_tokens_clamped_relu2_x16(upt, m5_dev(f, L->ffn_up), FF, D, f->h_out, n, g->clamp_scale, f->ff_u,
                                        f->overflow, f->st) &&
            mm_tokens_x16(dnt, m5_dev(f, L->ffn_down), D, f->ff_o, D, NULL, 0, NULL, 0, FF, f->ff_u, n, f->st);
+    else if (ok && !read && !f->probe && !m5_is_w4a4(f, L->ffn_up) && mv_strided_crelu2_ok(upt))
+      ok = mv_strided_crelu2(upt, m5_dev(f, L->ffn_up), FF, D, f->xn, D, n, g->clamp_scale, f->ff_a, FF, f->st) &&
+           m5_mat(f, L->ffn_down, D, FF, f->ff_a, n, f->ff_o, false);
     else if (ok)
     {
       f->x16 = in_side ? (void *)f->h_out : f->x16_dense;

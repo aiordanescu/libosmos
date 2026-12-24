@@ -232,9 +232,14 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   if (use_graph)
   {
     M5StepCapCtx cap = {f, n_seqs, n, kept, graph_pos, graph_max_len, V, D, graph_head, &on_x, err};
+#ifdef __HIP_PLATFORM_AMD__
+    const uint32_t warm_need = (n > n_seqs && n_seqs > 1u) ? 3u : 2u;
+#else
+    const uint32_t warm_need = 1u;
+#endif
     ok = m5_graph_exec(f->graphs, &f->n_graphs, &f->graphs_off, f->st,
-                       (struct M5GraphEntry){n_seqs, n, kept, ix_bucket, graph_head, NULL}, m5_step_capture, &cap,
-                       &graphed);
+                       (struct M5GraphEntry){n_seqs, n, kept, ix_bucket, 0u, graph_head, NULL}, warm_need,
+                       m5_step_capture, &cap, &graphed);
     if (!graphed)
     {
       if (err)

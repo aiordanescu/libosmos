@@ -205,10 +205,14 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
     {
       const uint32_t max_e = f->whole ? route_tok_max_entries(nk, E, chunk) : 0u;
       const int32_t *h_cnt = f->whole ? NULL : f->moe_sc.h_rcnt;
+      const bool fused_crelu = !f->probe && q8_group_crelu2_q8_ok(mt->exp_up->type, ffe, lat);
       return ok && (fused_route || pre || q8_round(rin, n, lat, lat, f->xq, f->xqd, f->st)) &&
-             q8_group_by_count(mt->exp_up->type, dt.wg, h_cnt, dt.cnt, dt.xrow, dt.gidx, dt.ne, chunk, max_e, f->whole,
-                               ffe, lat, f->xq, f->xqd, f->eg_u, ffe, f->st) &&
-             m5_clamped_relu2_q8(f->eg_u, nk, ffe, ffe, g->clamp_scale, dt.wsel, f->hq, f->hqd, f->st) &&
+             (fused_crelu
+                  ? q8_group_crelu2_q8(mt->exp_up->type, dt.wg, h_cnt, dt.cnt, dt.xrow, dt.gidx, dt.ne, chunk, max_e,
+                                       f->whole, ffe, lat, f->xq, f->xqd, g->clamp_scale, dt.wsel, f->hq, f->hqd, f->st)
+                  : (q8_group_by_count(mt->exp_up->type, dt.wg, h_cnt, dt.cnt, dt.xrow, dt.gidx, dt.ne, chunk, max_e,
+                                       f->whole, ffe, lat, f->xq, f->xqd, f->eg_u, ffe, f->st) &&
+                     m5_clamped_relu2_q8(f->eg_u, nk, ffe, ffe, g->clamp_scale, dt.wsel, f->hq, f->hqd, f->st))) &&
              q8_group_by_count(mt->exp_down->type, dt.wu, h_cnt, dt.cnt, dt.xrow, NULL, dt.ne, chunk, max_e, f->whole,
                                lat, ffe, f->hq, f->hqd, f->eg_y, lat, f->st);
     }
@@ -417,10 +421,14 @@ static bool m5_moe_cpu_decode(M5Forward *f, const M5MoeTensors *mt, const float 
   ok = ok && hipMemcpyAsync(td, th, sizeof(M5CpuGpuTab), hipMemcpyHostToDevice, (hipStream_t)f->st) == hipSuccess;
   if (ng > 0)
   {
+    const bool fused_crelu = q8_group_crelu2_q8_ok(mt->exp_up->type, ffe, lat);
     ok = ok &&
-         q8_group_by_count(mt->exp_up->type, td->wg, th->cnt, td->cnt, td->xrow, td->gidx, ng, chunk, 0u, false, ffe,
-                           lat, f->cpu_xq_d, f->cpu_xqd_d, f->eg_u, ffe, f->st) &&
-         m5_clamped_relu2_q8(f->eg_u, n_gpu, ffe, ffe, g->clamp_scale, td->wsel, f->hq, f->hqd, f->st) &&
+         (fused_crelu
+              ? q8_group_crelu2_q8(mt->exp_up->type, td->wg, th->cnt, td->cnt, td->xrow, td->gidx, ng, chunk, 0u, false,
+                                   ffe, lat, f->cpu_xq_d, f->cpu_xqd_d, g->clamp_scale, td->wsel, f->hq, f->hqd, f->st)
+              : (q8_group_by_count(mt->exp_up->type, td->wg, th->cnt, td->cnt, td->xrow, td->gidx, ng, chunk, 0u, false,
+                                   ffe, lat, f->cpu_xq_d, f->cpu_xqd_d, f->eg_u, ffe, f->st) &&
+                 m5_clamped_relu2_q8(f->eg_u, n_gpu, ffe, ffe, g->clamp_scale, td->wsel, f->hq, f->hqd, f->st))) &&
          q8_group_by_count(mt->exp_down->type, td->wu, th->cnt, td->cnt, td->xrow, NULL, ng, chunk, 0u, false, lat, ffe,
                            f->hq, f->hqd, f->eg_y, lat, f->st);
   }
@@ -451,6 +459,9 @@ static bool shared_run(M5Forward *f, const M5MoeTensors *mt, uint32_t n, bool re
              w4a4_mat(m5_dev(f, mt->sh_down), D, sh, &mid_act, n, out_sh, D, f->st);
     }
   }
+  if (!read && !f->probe && !m5_is_w4a4(f, mt->sh_up) && mv_strided_crelu2_ok(sut))
+    return mv_strided_crelu2(sut, m5_dev(f, mt->sh_up), sh, D, x_ffn, D, n, g->clamp_scale, f->sh_a, sh, f->st) &&
+           m5_mat(f, mt->sh_down, D, sh, f->sh_a, n, out_sh, false);
   const bool sh_dn_side = read && n <= f->x16_tokens && m5_mm_known(sdt) && mm_fits(sdt, D, sh);
   const bool sh_fused = on_ffn && sh_dn_side && n > MM_BATCH_TOKENS && !f->probe && mm_clamped_relu2_x16_ok(sut, sh, D);
   if (sh_fused)
@@ -495,9 +506,12 @@ bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, 
   }
   else if (f->whole && fused_up && n > MM_BATCH_TOKENS && !f->probe && (on_sc || sc_x16_b <= (uint64_t)nk * ffe * M5_F))
   {
+    /* For large prefills (n >= 512), skip the per-layer host spin-wait on run_live_h (28 sync stalls/prefill):
+       moe_tiles.h zeros unused cnt slots up to bd.count[r], so whole_exp_mm can launch straight on bd.count! */
+    const bool sync_live = n < 512u;
     Q4xExpertBounds bd;
     Q4xExpertTiles et;
-    if (!carve_whole_tiles(f, moe_slot, nk, E, f->run_live_d, &bd, &et))
+    if (!carve_whole_tiles(f, moe_slot, nk, E, sync_live ? f->run_live_d : NULL, &bd, &et))
       return false;
     const OpsScore rscore = g->router_logit_bias ? OPS_SCORE_SIGMOID_LOGIT_BIAS : OPS_SCORE_SIGMOID;
     bool sc_ready = on_sc;
@@ -505,15 +519,19 @@ bool m5_moe_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, 
     ok = m5_mat_pair(f, mt->router, E, f->logit_r, mt->lat_down, lat, f->rin, x_sc, D, n, read, &sc_ready) &&
          ops_router_scored(f->logit_r, router_bias, E, K, g->routed_scale, rscore, n, f->idx, f->wtok, f->st) &&
          q4x_expert_tiles(f->idx, nk, K, E, lat, ffe, &et, f->st) &&
-         hipEventRecord((hipEvent_t)f->wait_ev, (hipStream_t)f->st) == hipSuccess;
+         (!sync_live || hipEventRecord((hipEvent_t)f->wait_ev, (hipStream_t)f->st) == hipSuccess);
     f->x16 = f->x16_moe;
     ok = ok && shared_run(f, mt, n, read, x_ffn, on_ffn, out_sh) &&
-         mm_x16_whole(f->rin, lat, n, lat, f->x16_moe, f->overflow, f->st) && gpu_event_wait(f->wait_ev, true);
+         mm_x16_whole(f->rin, lat, n, lat, f->x16_moe, f->overflow, f->st) &&
+         (!sync_live || gpu_event_wait(f->wait_ev, true));
     uint32_t live[Q4X_TILE_RUNS];
-    const volatile uint32_t *rl = f->run_live_h;
-    for (uint32_t r = 0; ok && r < Q4X_TILE_RUNS; r++)
-      live[r] = rl[r] < bd.count[r] ? rl[r] : bd.count[r];
-    ok = ok && whole_exp_mm(f, mt, &bd, &et, live, nk, f->rin, true);
+    if (sync_live)
+    {
+      const volatile uint32_t *rl = f->run_live_h;
+      for (uint32_t r = 0; ok && r < Q4X_TILE_RUNS; r++)
+        live[r] = rl[r] < bd.count[r] ? rl[r] : bd.count[r];
+    }
+    ok = ok && whole_exp_mm(f, mt, &bd, &et, sync_live ? live : bd.count, nk, f->rin, true);
   }
   else
   {

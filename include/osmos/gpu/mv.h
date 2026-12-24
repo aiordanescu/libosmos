@@ -33,6 +33,10 @@ bool mv_joint(uint32_t type, const void *w, uint32_t cols, const float *x, uint3
 bool mv_gate_up_swiglu_ok(uint32_t type);
 bool mv_gate_up_swiglu(uint32_t type, const void *wg, const void *wu, uint32_t rows, uint32_t cols, const float *x,
                        uint32_t x_stride, uint32_t n_tok, float *y, uint32_t y_stride, void *stream);
+/* fused single-matrix decode matvec + clamped squared-ReLU (0-ULP identical to mv_strided + m5_clamped_relu2) */
+bool mv_strided_crelu2_ok(uint32_t type);
+bool mv_strided_crelu2(uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t x_stride,
+                       uint32_t n_tok, float clamp_scale, float *y, uint32_t y_stride, void *stream);
 
 #endif
 

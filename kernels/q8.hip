@@ -120,7 +120,7 @@ bool by_tokens(const void* const* w, const int32_t* cnt, const int32_t* xrow, co
       const uint32_t per_block = q8::kWavesPerBlock * 2u;
       const int32_t hi = (int32_t) max_cnt;
       constexpr int w8 = T == quant::kQ8_0 ? 16 : 12;
-      constexpr int w16 = T == quant::kQ8_0 ? 12 : 8;
+      constexpr int w16 = T == quant::kQ8_0 ? 12 : (T == quant::kIQ1_M ? 6 : 8);
       const auto gx = (rows + per_block - 1) / per_block;
       const auto lim = [&](uint32_t lo) {
         const uint32_t m = n / lo;
@@ -146,6 +146,44 @@ bool by_tokens(const void* const* w, const int32_t* cnt, const int32_t* xrow, co
             (const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys, 0, hi);
       } else {
         q8::group_tok_multi_16_kernel<T, 16, w16><<<dim3(gx, cap), q8::kWave * q8::kWavesPerBlock, 0, s>>>(
+            (const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys, 0, hi);
+      }
+      return hipGetLastError() == hipSuccess;
+    }
+  }
+  if constexpr (q8::kFused32<T>) {
+    if (exact && LANE_Q8_LANES(cols) == 32) {
+      const uint32_t cap = by_count && max_entries && max_entries < n ? max_entries : n;
+      if (max_cnt == 1) return launch<T, 1, 32>(w, cnt, xrow, xin, cap, rows, cols, q, d, y, ys, 0, 1, s);
+      const uint32_t per_block = q8::kWavesPerBlock;
+      const int32_t hi = (int32_t) max_cnt;
+      constexpr int w8 = T == quant::kQ8_0 ? 16 : 12;
+      constexpr int w16 = T == quant::kQ8_0 ? 12 : (T == quant::kIQ1_M ? 6 : 8);
+      const auto gx = (rows + per_block - 1) / per_block;
+      const auto lim = [&](uint32_t lo) {
+        const uint32_t m = n / lo;
+        return m < cap ? m : cap;
+      };
+      if (max_cnt <= 4) {
+        q8::group_tok_multi_32_kernel<T, 4, 16><<<dim3(gx, cap), q8::kWave * q8::kWavesPerBlock, 0, s>>>(
+            (const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys, 0, hi);
+      } else if (by_count && w16 < 12) {
+        q8::group_tok_multi_32_kernel<T, 4, 16><<<dim3(gx, cap), q8::kWave * q8::kWavesPerBlock, 0, s>>>(
+            (const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys, 0, 4);
+        if (hipGetLastError() != hipSuccess) return false;
+        if (n >= 5) {
+          q8::group_tok_multi_32_kernel<T, 8, w8><<<dim3(gx, lim(5)), q8::kWave * q8::kWavesPerBlock, 0, s>>>(
+              (const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys, 4, hi < 8 ? hi : 8);
+          if (hipGetLastError() != hipSuccess) return false;
+        }
+        if (max_cnt > 8 && n >= 9)
+          q8::group_tok_multi_32_kernel<T, 16, w16><<<dim3(gx, lim(9)), q8::kWave * q8::kWavesPerBlock, 0, s>>>(
+              (const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys, 8, hi);
+      } else if (max_cnt <= 8) {
+        q8::group_tok_multi_32_kernel<T, 8, w8><<<dim3(gx, cap), q8::kWave * q8::kWavesPerBlock, 0, s>>>(
+            (const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys, 0, hi);
+      } else {
+        q8::group_tok_multi_32_kernel<T, 16, w16><<<dim3(gx, cap), q8::kWave * q8::kWavesPerBlock, 0, s>>>(
             (const uint8_t* const*) w, cnt, xrow, xin, rows, cols, q, d, y, ys, 0, hi);
       }
       return hipGetLastError() == hipSuccess;

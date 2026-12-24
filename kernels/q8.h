@@ -1,6 +1,7 @@
 // the lane's experts over int8 inputs (kernels/lane.h's contract; include/osmos/gpu/q8.h): group/gate_up kernels
 // over q8_codes.h's per-block int8 decoders.
 #pragma once
+#include "m5_act.h"
 #include "q8_codes.h"
 #include "q8_round.h"
 
@@ -64,16 +65,16 @@ template <quant::Type T, int NT>
 constexpr int kGateUpWaves =
     NT <= 2 ? kFullWaves : (NT <= 8 ? (kQuarters<T> && NT >= 4 ? 8 : 12) : (kQuarters<T> ? 6 : 8));
 
-// Shared single-matrix int8 matvec body over L lanes/row (used by both group_tok_kernel and group_tok_multi_16_kernel)
-template <quant::Type T, int NT, int L, int P_OVERRIDE = 0>
+// Shared single-matrix int8 matvec body over L lanes/row (used by group_tok_kernel, multi_16, multi_32)
+template <quant::Type T, int NT, int L, int P_OVERRIDE = 0, bool USE_SH_XR = false>
 __device__ inline __attribute__((always_inline)) void group_tok_body(
     const uint8_t* __restrict__ rb, uint32_t row, uint32_t rows, uint32_t cols, uint32_t nblk, uint32_t r0, int32_t cm,
     const int32_t* __restrict__ xin, const int8_t* __restrict__ q, const float* __restrict__ d, float* __restrict__ y,
-    uint32_t ys) {
+    uint32_t ys, const uint32_t* sh_xr = nullptr) {
   constexpr int P = P_OVERRIDE ? P_OVERRIDE : (NT < 4 ? NT : 4);
   const int ll = (threadIdx.x & (kWave - 1)) & (L - 1);
-  uint32_t xr[NT];
-  in_rows<NT>(xin, r0, (uint32_t) cm, xr);
+  uint32_t xr[USE_SH_XR ? 1 : NT];
+  if constexpr (!USE_SH_XR) in_rows<NT>(xin, r0, (uint32_t) cm, xr);
   float acc[NT];
 #pragma unroll
   for (int t = 0; t < NT; t++) acc[t] = 0.0f;
@@ -87,9 +88,10 @@ __device__ inline __attribute__((always_inline)) void group_tok_body(
 #pragma unroll
       for (int i = 0; i < P; i++) {
         if (t0 + i < NT) {
-          const int4* xp = (const int4*) (q + (uint64_t) xr[t0 + i] * cols + (uint64_t) s * LANE_Q8_VALUES);
+          const uint32_t xri = USE_SH_XR ? sh_xr[t0 + i] : xr[t0 + i];
+          const int4* xp = (const int4*) (q + (uint64_t) xri * cols + (uint64_t) s * LANE_Q8_VALUES);
           a[i] = xp[0], b[i] = xp[1];
-          xd[i] = d[(uint64_t) xr[t0 + i] * nblk + s];
+          xd[i] = d[(uint64_t) xri * nblk + s];
         }
       }
 #pragma unroll
@@ -197,7 +199,7 @@ void gate_up_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const*
       h[(uint64_t) (r0 + t) * hs + row] = activate(act_kind, ag[t], au[t], act, r0 + t);
 }
 
-// L=16 multi-count single-launch down kernel (MAX_NT in {4, 8, 16})
+// L=16 multi-count single-launch down/up kernel (MAX_NT in {4, 8, 16}; sh_xr eliminates SGPR spills at MAX_NT=16)
 template <quant::Type T, int MAX_NT, int WAVES_EU>
 __global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(WAVES_EU)
 void group_tok_multi_16_kernel(const uint8_t* const* __restrict__ w, const int32_t* __restrict__ cnt,
@@ -205,27 +207,218 @@ void group_tok_multi_16_kernel(const uint8_t* const* __restrict__ w, const int32
                                uint32_t cols, const int8_t* __restrict__ q, const float* __restrict__ d,
                                float* __restrict__ y, uint32_t ys, int32_t lo, int32_t hi) {
   static_assert(MAX_NT >= 4, "group_tok_multi_16_kernel: MAX_NT >= 4");
+  constexpr bool kShXr = MAX_NT > 8;
   const uint32_t m = blockIdx.y;
   const int32_t cm = cnt[m];
   if (cm <= lo || cm > hi) return;
+  __shared__ uint32_t sh_xr[kShXr ? MAX_NT : 1];
   const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
   const uint32_t row = (blockIdx.x * kWavesPerBlock + wave) * 2u + (lane >> 4);
   const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
   const uint8_t* rb = w[m] + (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
+  const uint32_t* xr_ptr = kShXr ? sh_xr : nullptr;
+  if constexpr (kShXr) {
+    if (threadIdx.x < (uint32_t) MAX_NT) {
+      const uint32_t r = r0 + (threadIdx.x < (uint32_t) cm ? threadIdx.x : (uint32_t) cm - 1u);
+      sh_xr[threadIdx.x] = xin ? (uint32_t) xin[r] : r;
+    }
+    __syncthreads();
+  }
   if (cm == 1) {
-    group_tok_body<T, 1, 16>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+    group_tok_body<T, 1, 16, 0, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
   } else if (cm == 2) {
-    group_tok_body<T, 2, 16>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+    group_tok_body<T, 2, 16, 0, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
   } else if (cm <= 4 || MAX_NT <= 4) {
-    group_tok_body<T, 4, 16>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+    group_tok_body<T, 4, 16, 0, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
   } else if constexpr (MAX_NT > 4) {
     if (cm <= 8 || MAX_NT <= 8) {
-      group_tok_body<T, 8, 16, 2>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+      group_tok_body<T, 8, 16, 2, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
     } else if constexpr (MAX_NT > 8) {
       if (cm <= 12)
-        group_tok_body<T, 12, 16, 2>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+        group_tok_body<T, 12, 16, 1, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
       else
-        group_tok_body<T, 16, 16, 2>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys);
+        group_tok_body<T, 16, 16, 1, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
+    }
+  }
+}
+
+// L=32 multi-count single-launch down/up kernel (MAX_NT in {4, 8, 16}; collapses 4-6 launches/layer to 1-2)
+template <quant::Type T, int MAX_NT, int WAVES_EU>
+__global__ __launch_bounds__(kWave* kWavesPerBlock) osmos_waves_per_eu(WAVES_EU)
+void group_tok_multi_32_kernel(const uint8_t* const* __restrict__ w, const int32_t* __restrict__ cnt,
+                               const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin, uint32_t rows,
+                               uint32_t cols, const int8_t* __restrict__ q, const float* __restrict__ d,
+                               float* __restrict__ y, uint32_t ys, int32_t lo, int32_t hi) {
+  static_assert(MAX_NT >= 4, "group_tok_multi_32_kernel: MAX_NT >= 4");
+  constexpr bool kShXr = MAX_NT > 8;
+  const uint32_t m = blockIdx.y;
+  const int32_t cm = cnt[m];
+  if (cm <= lo || cm > hi) return;
+  __shared__ uint32_t sh_xr[kShXr ? MAX_NT : 1];
+  const int wave = threadIdx.x >> 5;
+  const uint32_t row = blockIdx.x * kWavesPerBlock + (uint32_t) wave;
+  const uint32_t nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
+  const uint8_t* rb = w[m] + (uint64_t) (row < rows ? row : 0) * row_bytes<T>(cols);
+  const uint32_t* xr_ptr = kShXr ? sh_xr : nullptr;
+  if constexpr (kShXr) {
+    if (threadIdx.x < (uint32_t) MAX_NT) {
+      const uint32_t r = r0 + (threadIdx.x < (uint32_t) cm ? threadIdx.x : (uint32_t) cm - 1u);
+      sh_xr[threadIdx.x] = xin ? (uint32_t) xin[r] : r;
+    }
+    __syncthreads();
+  }
+  if (cm == 1) {
+    group_tok_body<T, 1, 32, 0, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
+  } else if (cm == 2) {
+    group_tok_body<T, 2, 32, 0, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
+  } else if (cm <= 4 || MAX_NT <= 4) {
+    group_tok_body<T, 4, 32, 0, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
+  } else if constexpr (MAX_NT > 4) {
+    if (cm <= 8 || MAX_NT <= 8) {
+      group_tok_body<T, 8, 32, 2, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
+    } else if constexpr (MAX_NT > 8) {
+      if (cm <= 12)
+        group_tok_body<T, 12, 32, 1, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
+      else
+        group_tok_body<T, 16, 32, 1, kShXr>(rb, row, rows, cols, nblk, r0, cm, xin, q, d, y, ys, xr_ptr);
+    }
+  }
+}
+
+// L=16 single-matrix fused exp_up + clamped_relu2 * scale + LDS Q8_0 round (2-part MoE e.g. m5):
+// 0-ULP bit-identical to q8_group_by_count + m5_clamped_relu2_q8, eliminating F32 eg_u DRAM round-trip & launch.
+template <quant::Type T, int NT, int P_OVERRIDE = 0, int WAVES = kFusedWaves, bool USE_SH_XR = false>
+__device__ inline __attribute__((always_inline)) void up_crelu2_fused_body_16(
+    const uint8_t* __restrict__ w_m, uint32_t row0, uint32_t rows, uint32_t cols, uint32_t nblk, uint32_t r0,
+    int32_t cm, const int32_t* __restrict__ xin, const int8_t* __restrict__ q, const float* __restrict__ d,
+    float clamp_scale, float inv_clamp, const float* __restrict__ scale, int8_t* __restrict__ hq,
+    float* __restrict__ hqd, float (*lds_h)[32], const uint32_t* sh_xr = nullptr) {
+  static_assert(WAVES == 16 || WAVES == 8, "up_crelu2_fused_body_16: WAVES in {8, 16}");
+  constexpr int kPasses = 16 / WAVES;
+  constexpr int P = P_OVERRIDE ? P_OVERRIDE : (NT < 4 ? NT : 4);
+  const int lane = threadIdx.x & 31, ll = lane & 15, wave = threadIdx.x >> 5;
+  const uint64_t rbytes = row_bytes<T>(cols);
+  uint32_t xr[USE_SH_XR ? 1 : NT];
+  if constexpr (!USE_SH_XR) in_rows<NT>(xin, r0, (uint32_t) cm, xr);
+#if defined(__CUDACC__)
+#pragma unroll 1
+#else
+#pragma unroll
+#endif
+  for (int p = 0; p < kPasses; p++) {
+    const uint32_t local_row = (uint32_t) ((p * WAVES + wave) * 2) + (uint32_t) (lane >> 4);
+    const uint32_t row = row0 + local_row;
+    const uint8_t* rb = w_m + (uint64_t) (row < rows ? row : 0u) * rbytes;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; t++) acc[t] = 0.0f;
+    for (uint32_t s = ll; s < nblk; s += 16) {
+      Codes c;
+      codes<T>(rb + (s / kBlocksPer<T>) * quant::Block<T>::bytes, (int) (s % kBlocksPer<T>), c);
+#pragma unroll
+      for (int t0 = 0; t0 < NT; t0 += P) {
+        int4 a[P], b[P];
+        float xd[P];
+#pragma unroll
+        for (int i = 0; i < P; i++) {
+          if (t0 + i < NT) {
+            const uint32_t xri = USE_SH_XR ? sh_xr[t0 + i] : xr[t0 + i];
+            const int4* xp = (const int4*) (q + (uint64_t) xri * cols + (uint64_t) s * LANE_Q8_VALUES);
+            a[i] = xp[0], b[i] = xp[1];
+            xd[i] = d[(uint64_t) xri * nblk + s];
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < P; i++) {
+          if (t0 + i < NT) {
+            const int x[kWords] = {a[i].x, a[i].y, a[i].z, a[i].w, b[i].x, b[i].y, b[i].z, b[i].w};
+            acc[t0 + i] = fmaf(xd[i], block_sum<T>(c, x), acc[t0 + i]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; t++) {
+      float v = acc[t];
+      for (int o = 8; o > 0; o >>= 1) v += __shfl_xor(v, o, kWave);
+      if (ll == 0 && row < rows && t < cm) {
+        float yv = m5act::clamped_relu2(v, clamp_scale, inv_clamp);
+        if (scale) yv *= scale[r0 + (uint32_t) t];
+        lds_h[t][local_row] = yv;
+      }
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int p = 0; p < kPasses; p++) {
+    const int tw = p * WAVES + wave;
+    if (tw < cm && tw < NT)
+      round_wave(lds_h[tw][lane], lane, hq + (uint64_t) (r0 + tw) * rows + blockIdx.x * LANE_Q8_VALUES,
+                 hqd + (uint64_t) (r0 + tw) * (rows / LANE_Q8_VALUES) + blockIdx.x);
+  }
+}
+
+template <quant::Type T>
+__global__ __launch_bounds__(kWave* kFusedWaves) osmos_waves_per_eu(16)
+void up_crelu2_fused_16_kernel(const uint8_t* const* __restrict__ w, const int32_t* __restrict__ cnt,
+                               const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin, uint32_t rows,
+                               uint32_t cols, const int8_t* __restrict__ q, const float* __restrict__ d,
+                               float clamp_scale, float inv_clamp, const float* __restrict__ scale,
+                               int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
+  const uint32_t m = blockIdx.y;
+  const int32_t cm = cnt[m];
+  if (cm <= lo || cm > hi) return;
+  __shared__ float lds_h[1][32];
+  const uint32_t row0 = blockIdx.x * 32u, nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
+  up_crelu2_fused_body_16<T, 1, 0, kFusedWaves>(w[m], row0, rows, cols, nblk, r0, cm, xin, q, d, clamp_scale, inv_clamp,
+                                                scale, hq, hqd, lds_h);
+}
+
+template <quant::Type T, int MAX_NT, int WAVES_EU>
+__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>) osmos_waves_per_eu(WAVES_EU)
+void up_crelu2_multi_16_kernel(const uint8_t* const* __restrict__ w, const int32_t* __restrict__ cnt,
+                               const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin, uint32_t rows,
+                               uint32_t cols, const int8_t* __restrict__ q, const float* __restrict__ d,
+                               float clamp_scale, float inv_clamp, const float* __restrict__ scale,
+                               int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
+  static_assert(MAX_NT >= 4, "up_crelu2_multi_16_kernel: MAX_NT >= 4");
+  constexpr int W = kMultiFusedWaves<MAX_NT>;
+  constexpr bool kShXr = MAX_NT > 4;
+  const uint32_t m = blockIdx.y;
+  const int32_t cm = cnt[m];
+  if (cm <= lo || cm > hi) return;
+  __shared__ float lds_h[MAX_NT][32];
+  __shared__ uint32_t sh_xr[kShXr ? MAX_NT : 1];
+  const uint32_t row0 = blockIdx.x * 32u, nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
+  const uint8_t* w_m = w[m];
+  const uint32_t* xr_ptr = kShXr ? sh_xr : nullptr;
+  if constexpr (kShXr) {
+    if (threadIdx.x < (uint32_t) MAX_NT) {
+      const uint32_t r = r0 + (threadIdx.x < (uint32_t) cm ? threadIdx.x : (uint32_t) cm - 1u);
+      sh_xr[threadIdx.x] = xin ? (uint32_t) xin[r] : r;
+    }
+    __syncthreads();
+  }
+  if (cm == 1) {
+    up_crelu2_fused_body_16<T, 1, 0, W, kShXr>(w_m, row0, rows, cols, nblk, r0, cm, xin, q, d, clamp_scale, inv_clamp,
+                                               scale, hq, hqd, lds_h, xr_ptr);
+  } else if (cm == 2) {
+    up_crelu2_fused_body_16<T, 2, 0, W, kShXr>(w_m, row0, rows, cols, nblk, r0, cm, xin, q, d, clamp_scale, inv_clamp,
+                                               scale, hq, hqd, lds_h, xr_ptr);
+  } else if (cm <= 4 || MAX_NT <= 4) {
+    up_crelu2_fused_body_16<T, 4, 0, W, kShXr>(w_m, row0, rows, cols, nblk, r0, cm, xin, q, d, clamp_scale, inv_clamp,
+                                               scale, hq, hqd, lds_h, xr_ptr);
+  } else if constexpr (MAX_NT > 4) {
+    if (cm <= 8 || MAX_NT <= 8) {
+      up_crelu2_fused_body_16<T, 8, 2, W, kShXr>(w_m, row0, rows, cols, nblk, r0, cm, xin, q, d, clamp_scale, inv_clamp,
+                                                 scale, hq, hqd, lds_h, xr_ptr);
+    } else if constexpr (MAX_NT > 8) {
+      if (cm <= 12)
+        up_crelu2_fused_body_16<T, 12, 2, W, kShXr>(w_m, row0, rows, cols, nblk, r0, cm, xin, q, d, clamp_scale,
+                                                    inv_clamp, scale, hq, hqd, lds_h, xr_ptr);
+      else
+        up_crelu2_fused_body_16<T, 16, 2, W, kShXr>(w_m, row0, rows, cols, nblk, r0, cm, xin, q, d, clamp_scale,
+                                                    inv_clamp, scale, hq, hqd, lds_h, xr_ptr);
     }
   }
 }
