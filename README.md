@@ -50,7 +50,7 @@ python3 tools/install/osmos_install.py --list
 python3 tools/install/osmos_install.py nemochonk-nano --q8-dense --serve
 ```
 
-Here are the main starting points by size and hardware (all packs support `--serve`):
+Main starting points by size and hardware (all packs support `--serve`, `--vision` where available, `--have <dir>` to reuse local GGUFs, and `--rig`):
 
 | Pack | Model | Size | Context | Good for |
 | --- | --- | ---: | ---: | --- |
@@ -63,20 +63,11 @@ Here are the main starting points by size and hardware (all packs support `--ser
 | `nemochonk-nano --q8-dense` | NemoChonk-Nano 95B (Mistral 5) | 61.6 GB | 1M | Best all-resident 95B on Strix Halo / 2×5090 |
 | `osmos-evo-1214-s --q5k-dense` | DeepSeek-V4.1-1214 768B | 336 GB | 1M | Flagship 768B streamed from NVMe (also `ud-iq1_m-1214`, `osmos-evo-1214`, `ud-q2_k_xl-1214`) |
 
-Run `python3 tools/install/osmos_install.py --list` for the full catalog (including `nemochonk-flash` 422B, `osmos-evo-inkling` 158 GB, and liberated variants). For a 100% lossless 502 GB DeepSeek-V4.1-1214 pack from upstream safetensors, see `tools/convert/ds4_lossless_gguf.py`.
-
-**Common installer flags:**
-- `--q8-dense` / `--q5k-dense`: quantize high-precision dense weights on GPU at load across any pack (0 GB extra download), keeping sensitive state-boundary projections lossless. Pair with `--calib <imatrix.gguf>` (`tools/convert/calibrate_dense.py`) for calibrated `Q5_KR`.
-- `--int4` / `--int4-dense`: opt-in W4A4 GPU repacking for faster decode and up to 1.8× lower VRAM (`--int4-dense` leaves routed experts in source precision on large MoEs).
-- `--vision`: enable native GPU image input on Qwen4, Mistral 5, and Muse-Glimmer packs.
-- `--liberated`: apply a compact runtime residual-direction adapter (or overlay) without modifying base shards; works across all 8 families via `--adapter`, `tools/install/adapter_lora.py`, or on-device extraction with `tools/convert/extract_adapter.py`.
-- `--dflash2` / `--recur` / `--npu`: opt-in DFlash2 drafter (Qwen4), recurrent-depth adapters, or XDNA 2 NPU prompt assist.
-- `--have <dir>`: reuse GGUF files you already have on disk (matched by SHA-256).
-- `--rig`: register the pack in [rig](https://github.com/mrsirg97-rgb/rig) (`--upgrade`, `--rollback`, `--versions`, `--prune`).
+Run `python3 tools/install/osmos_install.py --list` for the full catalog (including `nemochonk-flash` 422B, `osmos-evo-inkling` 158 GB, `--dflash2`, `--recur`, and `--npu`). For a 100% lossless 502 GB DeepSeek-V4.1-1214 pack from upstream safetensors, see `tools/convert/ds4_lossless_gguf.py`.
 
 ### 3. Connect your client
 
-`osmos-api` exposes an OpenAI-compatible API at `http://127.0.0.1:8091/v1` (works with OpenCode, Cline, Roo Code, Aider, Continue, Open WebUI, [rig](https://github.com/mrsirg97-rgb/rig), and any OpenAI SDK):
+`osmos-api` serves an OpenAI-compatible API at `http://127.0.0.1:8091/v1` (OpenCode, Cline, Roo Code, Aider, Continue, Open WebUI, [rig](https://github.com/mrsirg97-rgb/rig), or any OpenAI SDK):
 
 - **Base URL:** `http://127.0.0.1:8091/v1`
 - **API Key:** `local` *(not required on localhost)*
@@ -90,11 +81,33 @@ curl http://127.0.0.1:8091/v1/chat/completions \
   -d '{"model":"osmos-nemochonk-nano","messages":[{"role":"user","content":"Write a Python fibonacci function."}]}'
 ```
 
-Useful everyday options:
-- **Restart or validate a pack:** `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`
-- **Multiple concurrent agents:** set `"parallel": 4` (or `8`/`16`) in `osmos.json`; all streams share one paged KV pool. Add `"slots": {"shared": true}` to checkpoint shared system-prompt + tool prefixes across agents and compacted turns.
-- **LAN / browser access:** pass `--allow-origin http://localhost:3000` for CORS, and `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`) for remote access.
-- **Custom model ID / strict SDKs:** set `"served_name"` and `"ignore_fields"` (or `["*"]`) in `osmos.json`.
+Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`. For browser UIs or remote LAN access, pass `--allow-origin <origin>` and `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`).
+
+### 4. Slot sharing, dynamic overlays & runtime liberation
+
+Three features worth turning on right away:
+
+- **Multi-agent slot sharing:** set `"parallel": 8` and `"slots": {"shared": true}` in `osmos.json` (or `--slot-shared` on `osmos-serve`). All streams share one paged KV pool, and once two agents or compacted chats share a system prompt + tool definitions, the engine checkpoints that prefix so later turns skip re-reading it from token 0.
+- **Dynamic dense overlays & W4A4 (`--q8-dense`, `--q5k-dense`, `--int4`):** quantize eligible high-precision dense weights on GPU at load across any pack with zero extra weight downloads (sensitive state-boundary projections stay lossless). Optionally pair `--q5k-dense` with an on-device imatrix (`--calib`), or pass `--int4` / `--int4-dense` for faster W4A4 decode and up to 1.8× lower VRAM:
+  ```sh
+  # On-the-fly Q8_0 or Q5_KR dense quantization (works on any pack)
+  python3 tools/install/osmos_install.py qwen4-35b-a3b-fp8 --q5k-dense --serve
+
+  # Optional: calibrate a llama.cpp-compatible imatrix in seconds on GPU
+  make -j16 calibrate-dense
+  python3 tools/convert/calibrate_dense.py --model <first-shard.gguf> --out imatrix.gguf
+  python3 tools/install/osmos_install.py qwen4-35b-a3b-fp8 --q5k-dense --calib imatrix.gguf --serve
+  ```
+- **Runtime liberation (`--liberated` / `--adapter`):** apply compact rank-`1..8` residual-direction adapters at runtime across all 8 model families without modifying or re-quantizing base shards (composes cleanly with `--q8-dense`, `--q5k-dense`, and `--int4`):
+  ```sh
+  # Use a pack's built-in liberated adapter (e.g. 20.8 KB on DeepSeek-1214, 27 KB on Muse-Glimmer)
+  python3 tools/install/osmos_install.py osmos-evo-1214-s --q5k-dense --liberated --serve
+
+  # Or extract a fresh adapter on-device for any model, or convert a LoRA GGUF
+  python3 tools/convert/extract_adapter.py <first-shard.gguf> my-adapter.gguf --rank 4
+  python3 tools/install/adapter_lora.py <lora.gguf> my-adapter.gguf --model <first-shard.gguf>
+  ```
+  Tune strength, active rank, or layer range live in `osmos.json` (`adapter`, `adapter_strength`, `adapter_rank`, `adapter_layers`).
 
 <details>
 <summary><code>osmos-api</code> CLI flags &amp; <code>osmos.json</code> reference</summary>
@@ -124,6 +137,18 @@ Key `osmos.json` fields (relative paths resolve beside `osmos.json`):
 
 ---
 
+## How it works
+
+- **Pure C11, HIP, and CUDA:** Custom GPU kernels replace rocBLAS/hipBLASLt/cuBLAS on the hot path, and a strict memory ledger tracks every GPU allocation so the engine fails closed cleanly instead of OOMing.
+- **0-ULP bit-exactness:** Fixed accumulation orders and overflow guards keep outputs bit-identical across batch sizes (`1–16` streams), plain vs speculative drafting, and single- vs multi-GPU execution.
+- **Tiered NVMe/RAM/VRAM streaming:** Models larger than RAM (125–502 GB) keep their hottest MoE experts resident by activation frequency while cold experts and large Engram tables stream over `O_DIRECT` NVMe with priority preemption, speculative prefetch, and GPU lookahead, without cache state ever depending on SSD timing.
+- **Batched speculative drafting & 1M paged KV:** All active lanes draft together (DSpark, DFlash2, inline MTP, DFly2) and share one dynamically paged KV pool running each model family's native long-context attention (sparse MLA, hybrid SWA + global NoPE, Gated DeltaProduct + Lightning Indexer, DeltaNet/SSM, D-LSA).
+- **Two-process serving & prefix slots:** `osmos-api` (OpenAI HTTP/SSE frontend) drives `osmos-serve` (GPU worker) with shortest-remaining-first chunked prefill and RAM/NVMe conversation prefix slots so concurrent coding agents skip re-reading shared prompts.
+
+See [DESIGN.md](DESIGN.md) for architecture and kernel details.
+
+---
+
 ## Performance
 
 All runs are hash-verified with **0 token diffs** across stream counts (`S=1..16`), plain vs drafted, and multi-GPU splits. Full per-release benchmark logs live in [CHANGELOG.md](CHANGELOG.md).
@@ -132,34 +157,16 @@ All runs are hash-verified with **0 token diffs** across stream counts (`S=1..16
 
 Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X, PCIe 4.0 NVMe, `performance` profile).
 
+#### Multi-stream decode (`1` vs `4` vs `8` streams)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/multi_stream_scaling-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/charts/multi_stream_scaling-light.png">
   <img alt="Multi-Stream Decode Scaling: 1 vs 4 vs 8 Concurrent Streams" src="docs/charts/multi_stream_scaling-light.png">
 </picture>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/session_speed-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/charts/session_speed-light.png">
-  <img alt="Single-Stream Coding Session Decode Speed" src="docs/charts/session_speed-light.png">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/depth_scaling-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/charts/depth_scaling-light.png">
-  <img alt="Context-Depth Scaling: Prompt Processing and Plain Decode Speed from 4K to 1M" src="docs/charts/depth_scaling-light.png">
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/quality_eval-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/charts/quality_eval-light.png">
-  <img alt="Coding, Math, and Tool-Calling Quality at Shipped Defaults" src="docs/charts/quality_eval-light.png">
-</picture>
-
 <details>
-<summary>Strix Halo benchmark tables (decode scaling, coding session, 4×8 agents, context depth, quality)</summary>
-
-#### Multi-stream decode (`decode_bench.py`, 2K prompt / 128 decode)
+<summary>Multi-stream decode table (<code>decode_bench.py</code>, 2K prompt / 128 decode)</summary>
 
 | Pack | Plain: `1 / 2 / 4 / 8` streams | Drafted: `1 / 2 / 4 / 8` streams |
 | --- | ---: | ---: |
@@ -180,7 +187,30 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `ud-q2_k_xl-1214` *(768B)* | 11.8 / 18.3 / 27.8 / **32.6 tok/s** | 16.0 / 23.5 / 30.9 / **31.2 tok/s** |
 | `nemochonk-flash --q5k-dense` *(422B)* | 8.6 / 11.3 / **12.7 tok/s** *(S=1/2/4)* | 9.6 / 11.0 / **11.6 tok/s** *(S=1/2/4)* |
 
-#### Coding session replay, prefill depth & quality highlights
+</details>
+
+#### Coding session, context depth & quality
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/session_speed-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/session_speed-light.png">
+  <img alt="Single-Stream Coding Session Decode Speed" src="docs/charts/session_speed-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/depth_scaling-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/depth_scaling-light.png">
+  <img alt="Context-Depth Scaling: Prompt Processing and Plain Decode Speed from 4K to 1M" src="docs/charts/depth_scaling-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/quality_eval-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/quality_eval-light.png">
+  <img alt="Coding, Math, and Tool-Calling Quality at Shipped Defaults" src="docs/charts/quality_eval-light.png">
+</picture>
+
+<details>
+<summary>Coding session, prefill depth (4K → 1M), and quality eval tables</summary>
 
 | Pack | Session decode (drafted / plain) | Prefill (`4K / 128K / max`) | HumanEval-164 · GSM8K-100 | 1M / max needle recall |
 | --- | ---: | ---: | ---: | ---: |
@@ -207,22 +237,16 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 
 Measured on **1× & 2× RTX 5090** (`sm_120`, 32 GB GDDR7 each, CUDA 13.0 + Clang 20, Threadripper 7960X, 96 GB DDR5-6400, Samsung 990 PRO). Multi-GPU pipeline split and CPU expert offload (`--devices 0,1`, `--cpu-threads <N>`) produce bit-identical outputs to single-GPU runs.
 
+#### Multi-stream decode (`1` vs `4` vs `8` streams)
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/blackwell_scaling-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="docs/charts/blackwell_scaling-light.png">
   <img alt="NVIDIA Blackwell (1x & 2x RTX 5090) Multi-Stream Decode Scaling" src="docs/charts/blackwell_scaling-light.png">
 </picture>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/blackwell_session-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/charts/blackwell_session-light.png">
-  <img alt="NVIDIA Blackwell (1x & 2x RTX 5090) Coding Session Replay Speed" src="docs/charts/blackwell_session-light.png">
-</picture>
-
 <details>
-<summary>Blackwell benchmark tables (decode scaling, coding session, 4×8 concurrent agents)</summary>
-
-#### Multi-stream decode (`decode_bench.py`, 2K prompt / 128 decode)
+<summary>Blackwell multi-stream decode table (<code>decode_bench.py</code>, 2K prompt / 128 decode)</summary>
 
 | Pack · Config | GPUs | Plain: `1 / 2 / 4 / 8` streams | Drafted: `1 / 2 / 4 / 8` streams |
 | --- | --- | ---: | ---: |
@@ -239,7 +263,18 @@ Measured on **1× & 2× RTX 5090** (`sm_120`, 32 GB GDDR7 each, CUDA 13.0 + Clan
 | `osmos-evo-1214-s --q5k-dense` *(768B, 24T)* | 1×5090 | 27.3 / 36.6 / **45.0 tok/s** *(S=1/2/4)* | 28.7 / 39.5 / **48.7 tok/s** *(S=1/2/4)* |
 | `ud-q2_k_xl-1214 --q5k-dense` *(768B, 24T)* | 2×5090 | 21.7 / 32.3 / **42.3 tok/s** *(S=1/2/4)* | 26.3 / 34.1 / **44.2 tok/s** *(S=1/2/4)* |
 
-#### Coding session replay (`session_bench.py --fast`) & 4×8 concurrent agents (`agent_bench.py`)
+</details>
+
+#### Coding session replay & 4×8 concurrent agents
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/blackwell_session-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/charts/blackwell_session-light.png">
+  <img alt="NVIDIA Blackwell (1x & 2x RTX 5090) Coding Session Replay Speed" src="docs/charts/blackwell_session-light.png">
+</picture>
+
+<details>
+<summary>Blackwell coding session (<code>session_bench.py --fast</code>) &amp; 4×8 concurrent agents (<code>agent_bench.py</code>) table</summary>
 
 | Pack · Config | GPUs | Session median (drafted / plain) | 4×8 Agents wall | 4×8 TTFT `p50 / p95` |
 | --- | --- | ---: | ---: | ---: |
@@ -255,18 +290,6 @@ Measured on **1× & 2× RTX 5090** (`sm_120`, 32 GB GDDR7 each, CUDA 13.0 + Clan
 | `ud-q2_k_xl-1214 --q5k-dense` *(768B, 24T)* | 2×5090 | **30.4 tok/s** | **504.8 s** | 7.99 / 50.52 s |
 
 </details>
-
----
-
-## How it works
-
-- **Pure C11, HIP, and CUDA:** Custom GPU kernels replace rocBLAS/hipBLASLt/cuBLAS on the hot path, and a strict memory ledger tracks every GPU allocation so the engine fails closed cleanly instead of OOMing.
-- **0-ULP bit-exactness:** Fixed accumulation orders and overflow guards keep outputs bit-identical across batch sizes (`1–16` streams), plain vs speculative drafting, and single- vs multi-GPU execution.
-- **Tiered NVMe/RAM/VRAM streaming:** Models larger than RAM (125–502 GB) keep their hottest MoE experts resident by activation frequency while cold experts and large Engram tables stream over `O_DIRECT` NVMe with priority preemption, speculative prefetch, and GPU lookahead, without cache state ever depending on SSD timing.
-- **Batched speculative drafting & 1M paged KV:** All active lanes draft together (DSpark, DFlash2, inline MTP, DFly2) and share one dynamically paged KV pool running each model family's native long-context attention (sparse MLA, hybrid SWA + global NoPE, Gated DeltaProduct + Lightning Indexer, DeltaNet/SSM, D-LSA).
-- **Two-process serving & prefix slots:** `osmos-api` (OpenAI HTTP/SSE frontend) drives `osmos-serve` (GPU worker) with shortest-remaining-first chunked prefill and RAM/NVMe conversation prefix slots so concurrent coding agents skip re-reading shared prompts.
-
-See [DESIGN.md](DESIGN.md) for architecture and kernel details.
 
 ---
 
