@@ -1026,6 +1026,19 @@ int main(void)
     /* a cut past the reach is no rollback */
     g_reach = 20;
     assert(!conv_drops_prompt(&r, 10));
+    /* 21) Conv.no_cache & Server.no_cache_prompt block conv_reach, conv_set_aside, and conv_continue reuse */
+    g_reach = 100;
+    assert(conv_restart(&r, &v20) && conv_continue(&r, &v20, a, 80) && conv_read(&r, &v20, G(a), 80, 80, 0, false, &row));
+    r.no_cache = true;
+    assert(conv_reach(&r, &v20, a, 80) == 0);
+    const uint32_t ram_before = slots_in_ram(s20);
+    conv_set_aside(&r, &v20);
+    assert(slots_in_ram(s20) == ram_before);
+    /* next normal request on the same lane must not reuse r's uncacheable state (may still load Slots if present) */
+    assert(conv_continue(&r, &v20, b, 80) && !r.no_cache && strcmp(r.via, "rollback") != 0 && strcmp(r.via, "held") != 0);
+    v20.no_cache_prompt = true;
+    assert(conv_reach(&r, &v20, b, 80) == 0);
+    v20.no_cache_prompt = false;
     conv_destroy(&r);
     g_reach = 0, eng.apart = true;
     slots_destroy(s20);

@@ -1063,7 +1063,7 @@ typedef struct GenThreadArg
 static void *gen_writer_thread(void *arg)
 {
   GenThreadArg *g = arg;
-  engine_gen(g->e, g->r, g->ids, g->n, 10, 0, NULL, NULL, 0);
+  engine_gen(g->e, g->r, g->ids, g->n, 10, 0, false, NULL, NULL, 0);
   return NULL;
 }
 
@@ -2313,6 +2313,60 @@ static void test_0370_adapter_config(void)
   printf("  0.37.0 adapter config overrides & argv forwarding ok\n");
 }
 
+static void test_0371_cache_prompt(void)
+{
+  char err[OSMOS_ERR] = "";
+  const Dialect *dq = dialect_of("qwen4exp", NULL, NULL);
+  CHECK(dq != NULL);
+  Request r;
+
+  /* 1. Per-request cache_prompt: false / true / null / bad type */
+  const char *f_json = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"cache_prompt\":false}";
+  Json *j = json_parse(f_json, strlen(f_json), err);
+  CHECK(j != NULL && request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err) && r.no_cache);
+  request_free(&r), json_free(j);
+
+  const char *t_json = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"cache_prompt\":true}";
+  j = json_parse(t_json, strlen(t_json), err);
+  CHECK(j != NULL && request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err) && !r.no_cache);
+  request_free(&r), json_free(j);
+
+  const char *n_json = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"cache_prompt\":null}";
+  j = json_parse(n_json, strlen(n_json), err);
+  CHECK(j != NULL && request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err) && !r.no_cache);
+  request_free(&r), json_free(j);
+
+  const char *bad_json = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"cache_prompt\":\"no\"}";
+  j = json_parse(bad_json, strlen(bad_json), err);
+  CHECK(j != NULL && !request_read(j, dq, false, true, 0.0, 1.0, 0, NULL, &r, err) && strstr(err, "cache_prompt"));
+  json_free(j);
+
+  /* 2. osmos.json cache_prompt: false -> --no-cache-prompt in config_argv; CLI --no-cache-prompt */
+  char dir[] = "/tmp/osmos-api-cp-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+  char path[PATH_MAX];
+  snprintf(path, sizeof path, "%s/cp.json", dir);
+  FILE *f = fopen(path, "w");
+  CHECK(f != NULL);
+  fputs("{\"pack\":\"p\",\"model\":\"/m.gguf\",\"max_context\":4096,\"cache_prompt\":false}", f);
+  fclose(f);
+  Config c;
+  CHECK(config_read(path, &c, err) && c.no_cache_prompt);
+  char *argv[CONFIG_ARGS_MAX];
+  CHECK(config_argv(&c, "/bin/true", 1, -1, NULL, argv, err));
+  bool saw_nc = false;
+  for (int i = 0; argv[i]; i++)
+    if (!strcmp(argv[i], "--no-cache-prompt"))
+      saw_nc = true;
+  CHECK(saw_nc);
+  unlink(path), rmdir(dir);
+
+  ApiCli cli;
+  char *cli_argv[] = {"osmos-api", "--config", "/tmp/c.json", "--no-cache-prompt"};
+  CHECK(cli_parse(4, cli_argv, &cli) && cli.no_cache_prompt);
+  printf("  0.37.1 cache_prompt request, config, CLI & argv forwarding ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -2336,6 +2390,7 @@ int main(void)
   test_0362_dialect_and_part_contracts();
   test_0362_openai_compat_and_http();
   test_0370_adapter_config();
+  test_0371_cache_prompt();
   printf("[test_api_safety] ok\n");
   return 0;
 }

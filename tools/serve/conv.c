@@ -24,7 +24,7 @@ void conv_destroy(Conv *c)
 bool conv_restart(Conv *c, const Server *sv)
 {
   (void)sv;
-  c->held.n = 0, c->prompt.n = 0, c->user.n = 0, c->read.n = 0, c->prompt_len = 0, c->share = 0;
+  c->held.n = 0, c->prompt.n = 0, c->user.n = 0, c->read.n = 0, c->prompt_len = 0, c->share = 0, c->no_cache = false;
   return oseq_reset(c->s, c->err);
 }
 
@@ -164,7 +164,7 @@ void conv_keep_start(Conv *c, const Server *sv)
 
 void conv_set_aside(Conv *c, const Server *sv)
 {
-  if (!sv->slots || !c->held.n)
+  if (!sv->slots || !c->held.n || c->no_cache || sv->no_cache_prompt)
     return;
   /* a cancelled read's point is all of prompt math: kept whole, not from an earlier point (conv_prompt has the
      engine refuse an end too near it) */
@@ -216,6 +216,8 @@ bool conv_drops_prompt(const Conv *c, uint32_t k)
 
 uint32_t conv_reach(const Conv *c, const Server *sv, const int32_t *p, uint32_t n)
 {
+  if (c->no_cache || sv->no_cache_prompt)
+    return 0;
   uint32_t held_n = c->held.n;
   if (osmos_reads_apart(sv->e) && c->held.n > c->prompt_len)
     held_n = c->prompt.n ? c->prompt.n : (c->user.n <= c->prompt_len ? c->user.n : 0);
@@ -263,13 +265,13 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
      and double oseq_mark_load when branching to c->user) */
   const bool apart = osmos_reads_apart(sv->e);
   /* a prompt that agrees past the lane's own prompt goes on into its reply: its next turn, no start two share */
-  uint32_t k_share = n > 1 ? common(&c->held, p, n - 1) : 0;
+  uint32_t k_share = (!c->no_cache && n > 1) ? common(&c->held, p, n - 1) : 0;
   if (k_share > c->prompt_len)
     k_share = 0;
   const bool need_back = apart && c->held.n > c->prompt_len;
-  uint32_t held_n = c->held.n;
+  uint32_t held_n = c->no_cache ? 0 : c->held.n;
   Point *back_pt = NULL;
-  if (need_back)
+  if (held_n && need_back)
   {
     if (c->prompt.n)
       back_pt = &c->prompt, held_n = c->prompt.n;
@@ -283,7 +285,9 @@ bool conv_continue_match(Conv *c, const Server *sv, const int32_t *p, uint32_t n
   enum { LOC_NONE, LOC_HELD, LOC_ROLL, LOC_POINT } loc = LOC_NONE;
   Point *pt = NULL;
   uint32_t local = 0;
-  if (k == held_n && k)
+  if (c->no_cache)
+    ;
+  else if (k == held_n && k)
   {
     if (back_pt)
       loc = LOC_POINT, pt = back_pt, local = held_n;

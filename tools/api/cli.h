@@ -7,7 +7,7 @@
 
 typedef struct ApiCli
 {
-  bool want_tokenize, want_version, want_help, want_check;
+  bool want_tokenize, want_version, want_help, want_check, no_cache_prompt;
   const char *cfg_path, *model_path, *engine_arg, *port_file;
   const char *host, *port_arg, *ctx_arg;
   const char *kv_tok_arg, *kv_gb_arg, *ka_arg, *body_mb_arg;

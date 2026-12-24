@@ -3726,7 +3726,7 @@ class IgnoreFields(Served, unittest.TestCase):
 
     def test_2_others_refused(self):
         self.ready()
-        for extra in ({"cache_prompt": True}, {"max_thinking_token": 1}):  # (a misspelt one too)
+        for extra in ({"cache_persist": False}, {"max_thinking_token": 1}):  # (a misspelt one too)
             r = self.post({"messages": self.ask, **extra})
             self.assertEqual(r.status, 400, extra)
             self.assertIn(next(iter(extra)), json.loads(r.read())["error"]["message"])
@@ -5573,6 +5573,33 @@ class AdapterCheck(unittest.TestCase):
             for cfg_dict in cases:
                 r = self._run_check(cfg_dict)
                 self.assertNotEqual(r.returncode, 0, f"expected refusal for {cfg_dict}")
+
+
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class CachePromptApi(Served, unittest.TestCase):
+    """Per-request cache_prompt: false emits GEN cache=0; osmos.json cache_prompt: false forwards --no-cache-prompt."""
+    model = QWEN4
+    settings = {"cache_prompt": False}
+    ask = [{"role": "user", "content": "2+2?"}]
+
+    def test_0_argv_and_per_request(self):
+        self.ready()
+        with open(os.path.join(self.dir, "log")) as lf:
+            argv_lines = [l for l in lf.read().splitlines() if l.startswith("ARGV ")]
+        self.assertTrue(argv_lines and "--no-cache-prompt" in argv_lines[0].split())
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "max_tokens": 20, "cache_prompt": False})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertIn("cache=0", self.last_gen())
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "max_tokens": 20, "cache_prompt": True})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertNotIn("cache=0", self.last_gen())
+        r = self.post({"messages": self.ask, "max_tokens": 20, "cache_prompt": "no"})
+        self.assertEqual(r.status, 400)
+        self.assertIn("cache_prompt", json.loads(r.read())["error"]["message"])
 
 
 if __name__ == "__main__":

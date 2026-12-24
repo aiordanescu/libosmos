@@ -40,6 +40,7 @@ Engine-wide deterministic performance and multi-agent concurrency pass targeting
   - Added non-blocking `stdin_has_complete_line()` + `PendingGen` burst coalescing in `reader_thread` (`tools/serve/stdin_reader.c`), flushing immediately-available sibling `GEN` lines together into `PRIO_LINE` before `PRIO_TURN` fires (`22/22` deterministic first-pair prefill batching across `M5`, `Q4X`, and `MG`, cutting `M5` `plain S=2` `fmax` by `−16.0%` with zero sleep and zero added `S=1` latency).
   - Raised `OSMOS_SAMPLE_MAX` (`32 → 576`) in `src/run/hip_engine.c` to avoid multi-chunk GPU syncs during large multi-lane sampled verify rounds (0 extra scratch VRAM).
   - Updated `admit_waiting()` (`tools/serve/multi.c`) to pace only synchronous disk slot-loads (`slot_id >= 0`) per decode round so fast in-memory `IDLE` admissions coalesce into the next interleaved prefill batch.
+  - Added opt-in cold-prompt controls: per-request `"cache_prompt": false` (`GEN cache=0`), `osmos.json` `"cache_prompt": false`, and `--no-cache-prompt` on `osmos-api` / `osmos-serve` so benchmarks and stateless requests bypass both in-lane prefix rollback and Slots read/write without affecting default multi-turn reuse; also advance streaming SSE deltas per token inside `reply_more()` (`tools/api/reply.c`) so single-step `B=16` DFlash-2 bursts stream token-by-token instead of collapsing into one chunk.
 
 ### Benchmarks & Verification (AMD Strix Halo `gfx1151`, 128 GB, ROCm 7.2, `--against v0.37.0`)
 

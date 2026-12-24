@@ -123,6 +123,7 @@ Three features worth turning on right away:
 | `--api-key <key>` | Require `Authorization: Bearer <key>` (also reads `OSMOS_API_KEY`) |
 | `--allow-origin <origin>` | Allow CORS origin (repeatable up to 16) |
 | `--keepalive-ms <100..600000>` | SSE keep-alive interval in ms (default `15000`) |
+| `--no-cache-prompt` | Disable in-lane and slot prompt prefix reuse (also `"cache_prompt": false` in `osmos.json` or per request) |
 | `--check` | Validate config, GGUF, tokenizer, vision, and engine binary without loading weights |
 | `--engine <path>` | Override path to `osmos-serve` binary |
 | `--tokenize --model <gguf>` | Tokenize stdin to comma-separated token IDs |
@@ -130,7 +131,7 @@ Three features worth turning on right away:
 Key `osmos.json` fields (relative paths resolve beside `osmos.json`):
 - **Required:** `pack`, `model`, `max_context`
 - **Serving:** `served_name`, `parallel` (`1..64`), `max_tokens`, `max_body_mb` (`1..128`), `ignore_fields`, `fill_orphans`, `preserve_thinking`, `reasoning_effort`, `temperature`, `top_p`, `top_k`, `min_p`
-- **Memory & KV:** `budget_gib`, `drafted_budget_gib`, `fill_gib`, `kv_tokens`, `kv_gb`, `kv_q8`, `kv_q4`, `devices` (`"0,1"` / `"auto"`), `cpu_threads`, `slots` (`keep`, `shared`, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`)
+- **Memory & KV:** `budget_gib`, `drafted_budget_gib`, `fill_gib`, `kv_tokens`, `kv_gb`, `kv_q8`, `kv_q4`, `devices` (`"0,1"` / `"auto"`), `cpu_threads`, `cache_prompt`, `slots` (`keep`, `shared`, `dir`, `cap`, `gb`, `ram_gb`, `min`, `days`)
 - **Add-ons:** `drafter` (`"inline"` or path), `drafter_feature` (`"mean"` \| `"hc_mixed"`), `draft_depth`, `engram`, `overlay`, `adapter` (`adapter_strength`, `adapter_rank`, `adapter_layers`), `picks`, `keep`, `lsa`, `rope_stages`, `int8`, `int4` (`true` or `"dense"`), `dense_quant` (`"q8"` \| `"q5k"`), `calib`, `no_guess`, `stream_ngram`, `npu`, `npu_share`, `recur` (`path`, `passes`, `cd`, `cd_ref`, `prompt_split`), `vision` (`mmproj` or `rows`, `tokens`, `max_images`, `max_bytes`, `max_pixels`, `fetch_urls`)
 
 </details>

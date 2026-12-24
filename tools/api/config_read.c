@@ -174,6 +174,8 @@ static bool field(Config *c, const char *cfg_dir, const char *k, const Json *v, 
     return bool_field(v, &c->preserve_thinking, false, k, err) && (c->preserve_set = true);
   if (!strcmp(k, "fill_orphans"))
     return bool_field(v, &c->fill_orphans, false, k, err);
+  if (!strcmp(k, "cache_prompt"))
+    return bool_field(v, &c->no_cache_prompt, true, k, err);
   if (!strcmp(k, "no_guess"))
     return bool_field(v, &c->no_guess, false, k, err);
   if (!strcmp(k, "stream_ngram"))

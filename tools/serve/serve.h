@@ -85,8 +85,9 @@ void images_destroy(Images *s);
 typedef struct Server
 {
   Osmos *e;        /* the model's engine: its drafter when osmos_block is not 0 */
-  Slots *slots;    /* or NULL (--no-slots) */
-  bool slot_shared; /* opt-in (--slot-shared): checkpoint prefixes shared across conversations */
+  Slots *slots;         /* or NULL (--no-slots / --no-cache-prompt) */
+  bool slot_shared;     /* opt-in (--slot-shared): checkpoint prefixes shared across conversations */
+  bool no_cache_prompt; /* --no-cache-prompt: disable in-lane and slot prompt prefix reuse */
   uint32_t max_tokens, max_ctx;
   uint32_t round_tokens;   /* a decode step's most tokens: osmos_round_tokens after build */
   uint32_t read_batch_cap; /* max tokens in a multi-lane batched prefill when drafting (0: none) */
@@ -122,6 +123,7 @@ typedef struct Conv
   uint32_t share;      /* where this prompt leaves the conversation it shares most with: the read stops there
                           and the start is kept as one more (0: nowhere) */
   uint32_t prompt_len; /* held tokens computed with prompt math (held.n > prompt_len means decoded tokens appended) */
+  bool no_cache;       /* current/last request ran with cache=0: never reused or saved to Slots */
   const char *via;     /* held, rollback, prompt-point, user-point, slot, none */
   Point prompt;        /* last prompt's point, one token short of its end */
   Point user;          /* last user turn's point (GEN mark=, osmos-api's) */

@@ -290,6 +290,7 @@ int main(int argc, char **argv)
     goto cleanup;
   }
   sv.whole = osmos_whole(sv.e), sv.discrete = osmos_discrete(sv.e);
+  sv.no_cache_prompt = a.no_cache_prompt;
   sv.round_tokens = osmos_round_tokens(sv.e);
   sv.window = osmos_seed_window(sv.e);
   if ((uint32_t)a.lanes > sv.round_tokens)
@@ -335,7 +336,7 @@ int main(int argc, char **argv)
     goto cleanup;
   }
   const uint64_t mid = osmos_identity(sv.e);
-  if (!a.no_slots && !open_slots(&sv, a.model, &a.sf, vid ? fnv(&vid, sizeof vid, mid) : mid, err))
+  if (!a.no_slots && !a.no_cache_prompt && !open_slots(&sv, a.model, &a.sf, vid ? fnv(&vid, sizeof vid, mid) : mid, err))
   {
     rc = die(err);
     goto cleanup;

@@ -80,8 +80,8 @@ bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned g
   return ok;
 }
 
-void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
-                const GenImg *img, size_t k)
+void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, bool no_cache,
+                const Sampling *s, const GenImg *img, size_t k)
 {
   pthread_mutex_lock(&r->mu);
   r->gen_sent = true;
@@ -94,6 +94,8 @@ void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_ne
   bool fmt_ok = appendf(msg, cap, &w, "GEN %u rid=%lld spec=%d ", max_new, r->rid, e->spec ? 1 : 0);
   if (fmt_ok && mark)
     fmt_ok = appendf(msg, cap, &w, "mark=%u ", mark);
+  if (fmt_ok && no_cache)
+    fmt_ok = appendf(msg, cap, &w, "cache=0 ");
   if (fmt_ok && s && s->temperature > 0)
   {
     fmt_ok = appendf(msg, cap, &w, "temp=%.9g top_p=%.9g seed=%llu ", s->temperature, s->top_p, s->seed);
@@ -116,12 +118,12 @@ void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_ne
     engine_end(e, r, "error", fmt_ok ? "the engine's input closed" : "GEN message buffer overflow");
 }
 
-Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
-                char err[OSMOS_ERR])
+Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, bool no_cache,
+                const Sampling *s, char err[OSMOS_ERR])
 {
   Run *r = engine_open(e, err);
   if (r)
-    engine_gen(e, r, ids, n, max_new, mark, s, NULL, 0);
+    engine_gen(e, r, ids, n, max_new, mark, no_cache, s, NULL, 0);
   return r;
 }
 

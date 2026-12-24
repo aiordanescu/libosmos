@@ -891,6 +891,7 @@ static void *pipe_driver_thread(void *arg)
 
 static Slots *g_session_slots;      /* the store run_session's lanes share (NULL: none) */
 static bool g_session_slot_shared; /* opt-in --slot-shared for run_session */
+static bool g_session_no_cache;    /* opt-in --no-cache-prompt for run_session */
 
 static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *rows_dir, const char *in_bytes,
                                size_t in_len, const char *after_marker, const char *after_bytes, int want_dones,
@@ -900,6 +901,7 @@ static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *r
   sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64;
   sv.whole = true, sv.discrete = eng->discrete, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
   sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots, sv.slot_shared = g_session_slot_shared;
+  sv.no_cache_prompt = g_session_no_cache;
   if (rows_dir)
   {
     char ierr[OSMOS_ERR] = "";
@@ -1943,6 +1945,67 @@ static void test_adapter_cli_overrides(void)
   assert(!serve_cli_parse(7, bad_lay, &a, err));
 }
 
+static void test_no_cache_prompt(void)
+{
+  ServeArgs a;
+  char err[OSMOS_ERR] = "";
+  char *nc_argv[] = {"osmos-serve", "--model", "/m.gguf", "--no-cache-prompt"};
+  assert(serve_cli_parse(4, nc_argv, &a, err) && a.no_cache_prompt);
+
+  /* 1) per-request cache=0 on a 1-lane deep-reach engine (Muse-Glimmer warmup -> 4K scenario) and with Slots:
+        rid=1 warms the lane, rid=2 (cache=0) starts completely cold (reused=0) and is not saved to Slots,
+        rid=3 (normal, same prompt as rid=2) cannot reuse rid=2's uncacheable state */
+  {
+    SlotsOptions so = {NULL, 4, 1 << 20, 0, 16, 0, 42, false};
+    g_session_slots = slots_create(&so, err);
+    assert(g_session_slots);
+    g_seq_reach = 2048;
+    Osmos eng = {.kv_pages = 16, .kv_page_tokens = 512, .next_tok = 7};
+    char first[4096], rest[8192];
+    size_t nf = 0, nr = 0;
+    nf += (size_t)snprintf(first, sizeof first, "GEN 1 rid=1 ");
+    for (int t = 0; t < 200; t++)
+      nf += (size_t)snprintf(first + nf, sizeof first - nf, "%s%d", t ? "," : "", t < 138 ? 5 + t : 1000 + t);
+    nf += (size_t)snprintf(first + nf, sizeof first - nf, "\n");
+    nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "GEN 1 rid=2 cache=0 ");
+    for (int t = 0; t < 200; t++)
+      nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "%s%d", t ? "," : "", t < 138 ? 5 + t : 2000 + t);
+    nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "\nGEN 1 rid=3 ");
+    for (int t = 0; t < 200; t++)
+      nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "%s%d", t ? "," : "", t < 138 ? 5 + t : 2000 + t);
+    nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "\n");
+    int rc = -1;
+    char *o = run_session_after(&eng, 1, true, NULL, first, nf, "DONE 1 ", rest, 3, 0, &rc, NULL);
+    assert(rc == 0 && reused_of(o, 1) == 0 && reused_of(o, 2) == 0 && reused_of(o, 3) == 0);
+    /* rid=1 (normal, 200 prompt + 1 decoded tok=7) was still saved to Slots when evicted by rid=2;
+       rid=2 (cache=0) was NOT saved to Slots */
+    uint32_t slen = 0;
+    int32_t p1[201], p2[201];
+    for (int t = 0; t < 200; t++)
+      p1[t] = t < 138 ? 5 + t : 1000 + t, p2[t] = t < 138 ? 5 + t : 2000 + t;
+    p1[200] = 7, p2[200] = 7;
+    assert(slots_find(g_session_slots, p1, 201, 0, &slen) >= 0 && slen >= 200);
+    assert(slots_find(g_session_slots, p2, 201, 0, &slen) < 0);
+    free(o);
+    slots_destroy(g_session_slots);
+    g_session_slots = NULL, g_seq_reach = OSMOS_MAX_BLOCK;
+  }
+
+  /* 2) server-wide --no-cache-prompt forces reused=0 on all requests even on identical prompts */
+  {
+    g_session_no_cache = true;
+    g_seq_reach = 2048;
+    Osmos eng = {.kv_pages = 16, .kv_page_tokens = 512, .next_tok = 7};
+    const char *in = "GEN 1 rid=1 5,6,7,8,9,10\nGEN 1 rid=2 5,6,7,8,9,10\n";
+    int rc = -1;
+    char *o = run_session_after(&eng, 1, true, NULL, in, strlen(in), NULL, NULL, 2, 0, &rc, NULL);
+    assert(rc == 0 && reused_of(o, 1) == 0 && reused_of(o, 2) == 0);
+    free(o);
+    g_session_no_cache = false, g_seq_reach = OSMOS_MAX_BLOCK;
+  }
+  printf("  no-cache-prompt (CLI, GEN cache=0, server-wide --no-cache-prompt) ok\n");
+}
+
 int main(void)
 {
   signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
@@ -1952,6 +2015,7 @@ int main(void)
   test_cli();
   test_cli_dense_quant();
   test_adapter_cli_overrides();
+  test_no_cache_prompt();
   test_fit_hint();
   test_images_rows();
   test_multi_and_round();

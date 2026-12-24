@@ -114,8 +114,16 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
   if (count && !tok)
     return s->gone = s->oom = true, false;
   for (size_t i = 0; i < count; i++)
+  {
     if (!answer_take(s, a->tok, tok[i]))
       return (tok != stk ? free(tok) : (void)0), s->gone = s->oom = true, false;
+    if (s->stream && !s->gone)
+    {
+      answer_advance(s);
+      if (s->gone)
+        break;
+    }
+  }
   if (tok != stk)
     free(tok);
   *seen = to;

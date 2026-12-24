@@ -1,7 +1,7 @@
 #ifndef OSMOS_SERVE_GEN_H
 #define OSMOS_SERVE_GEN_H
-/* osmos-serve's GEN line: GEN <max_new> [rid= spec= mark= temp= top_p= top_k= seed= img=] <id,id,...> - every number
-   its field's whole: digits to its end, no sign where none belongs, within its range; a float finite */
+/* osmos-serve's GEN line: GEN <max_new> [rid= spec= mark= cache= temp= top_p= top_k= seed= img=] <id,id,...> - every
+   number its field's whole: digits to its end, no sign where none belongs, within its range; a float finite */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -27,7 +27,8 @@ typedef struct Gen
 {
   long long max_new, rid;
   bool has_rid;
-  int spec;     /* spec=0 / 1, or -1 (not given): as the server was started */
+  int spec;      /* spec=0 / 1, or -1 (not given): as the server was started */
+  bool no_cache; /* cache=0: skip in-lane and slot prefix reuse and do not save to Slots */
   int32_t *ids; /* malloc'd (gen_free) */
   uint32_t n;
   uint32_t mark;      /* mark=: a point besides the prompt's (Conv.user), 0 none */

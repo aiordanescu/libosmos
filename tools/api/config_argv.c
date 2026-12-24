@@ -108,6 +108,8 @@ bool config_argv(Config *c, const char *engine, int eos, int eos2, const char *a
     ok = push(argv, &n, "--stats");
   if (ok && c->slots_off)
     ok = push(argv, &n, "--no-slots");
+  if (ok && c->no_cache_prompt)
+    ok = push(argv, &n, "--no-cache-prompt");
   if (ok && c->slot_shared)
     ok = push(argv, &n, "--slot-shared");
   if (ok && c->slot_dir[0])

@@ -52,6 +52,7 @@ typedef struct Config
   unsigned kv_tokens;
   double kv_gb;
   bool slots_off;
+  bool no_cache_prompt;
   bool slot_shared;
   bool slot_ram_gb_set, slot_days_set;
   char slot_dir[PATH_MAX];
