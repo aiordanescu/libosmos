@@ -742,8 +742,14 @@ static void test_gdp_chunked() {
     const uint32_t rows16 = (len + 15u) & ~15u;
     float *dqkv_in = d_up(qkv_in), *dconv_w = d_up(conv_w), *dalog = d_up(a_log), *ddtb = d_up(dt_bias),
           *dz = d_up(z_in), *dow = d_up(o_w);
-    float *dqkv_ref = d_alloc<float>(len * d_conv), *dqkv_chk = d_alloc<float>(256u * d_conv);
-    float *do_ref = d_alloc<float>(len * HV), *do_chk = d_alloc<float>(256u * HV);
+    const uint32_t chk_rows =
+#if defined(__CUDACC__)
+        len;
+#else
+        256u;
+#endif
+    float *dqkv_ref = d_alloc<float>(len * d_conv), *dqkv_chk = d_alloc<float>(chk_rows * d_conv);
+    float *do_ref = d_alloc<float>(len * HV), *do_chk = d_alloc<float>(chk_rows * HV);
     float *dog_ref = d_alloc<float>(len * HV), *dog_chk = d_alloc<float>(len * HV);
     float *ddec_r = d_alloc<float>(len * H), *dbet_r = d_alloc<float>(len * H * P);
     float *ddec_c = d_alloc<float>(len * H), *dbet_c = d_alloc<float>(len * H * P);

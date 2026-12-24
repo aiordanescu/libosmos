@@ -112,8 +112,9 @@ bool m5_gdp_recur(const M5GdpBatch *b, const float *qkv, const float *decay_raw,
 bool m5_gdp_o_gate_norm(const float *o, const float *z, const float *w, float eps, uint32_t n, uint32_t n_heads,
                         uint32_t v_dim, float *out, const Q4xX16 *side, void *stream);
 
-/* Chunked single-sequence prefill GDP: runs conv_norm_gates + recur + o_gate_norm in MALL-resident token slices
-   (reusing qkv_out[0..chunk-1] and o_scr[0..chunk-1] with 1-slot SSM ring handoff between non-final slices). 0-ULP. */
+/* Chunked single-sequence prefill GDP: on HIP runs conv_norm_gates + recur + o_gate_norm in MALL-resident 256-token
+   slices (reusing qkv_out[0..255] and o_scr[0..255] with 1-slot SSM ring handoff between non-final slices); on CUDA
+   runs unchunked across all total_tokens rows (callers must supply full total_tokens-row qkv_out and o_scr). 0-ULP. */
 bool m5_gdp_prefill_chunked(const M5GdpBatch *b, const float *qkv_in, const float *conv_w, uint32_t d_conv,
                             uint32_t k_conv, float *qkv_out, const float *db_packed, float *decay_out, float *beta_out,
                             const float *a_log, const float *dt_bias, float decay_min, uint32_t n_heads, uint32_t k_dim,

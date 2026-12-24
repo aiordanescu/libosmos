@@ -3237,11 +3237,17 @@ class Metrics(Served, unittest.TestCase):
         c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
         resp = c.getresponse()
         self.assertEqual(resp.status, 200)
-        # read until the held content chunk arrives so all n3 tokens are emitted and request is active on engine
+        # read until the held content arrives so all n3 tokens are emitted and request is active on engine
+        # (accumulate across SSE events: per-token streaming splits multi-token words like byte-tokenized "hold")
         seen_hold = False
+        got_content = ""
         for _ in range(100):
             line = resp.readline().decode("utf-8")
-            if "hold" in line:
+            if line.startswith("data: ") and line[6:].strip().startswith("{"):
+                ch = json.loads(line[6:]).get("choices", [])
+                if ch:
+                    got_content += ch[0].get("delta", {}).get("content") or ""
+            if "hold" in got_content:
                 seen_hold = True
                 break
         self.assertTrue(seen_hold)

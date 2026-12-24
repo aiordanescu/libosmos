@@ -337,19 +337,21 @@ static bool step(Q4xForward *f, Q4xSeq *const *s, const int32_t *tok, const int3
   draft_tables(f, s, pos, n, c);
   const bool use_mm_head = f->mtp_head && n > MV_MAX_TOKENS && n <= MM_MAX_TOKENS &&
                            mm_known(f->mtp_head_type) && mm_fits(f->mtp_head_type, dv, D);
+  const bool head_x16 =
+      use_mm_head || (!f->mtp_head && n <= MM_MAX_TOKENS && q4x_mm_takes(f, f->w->output, dv, D, D, dv));
   const bool ok =
       q4x_embed_rows(f, m->tok_dev, n, m->emb) && head_in(f, n, hin, h_idx) &&
       q4x_mix(f, L->hc_attn_norm, L->hc_attn_down, L->hc_attn_up, L->hc_attn_inject, n, false, true) &&
       q4x_attention(f, L, c, n, n) && /* each block's output into b.h in the next mixer's norm launch */
       q4x_mix(f, L->hc_ffn_norm, L->hc_ffn_down, L->hc_ffn_up, L->hc_ffn_inject, n, true, true) &&
       q4x_moe_shared(f, L, n) && q4x_moe(f, L, n, NULL) &&
-      q4x_mix(f, mtp->head_norm, mtp->head_down, mtp->head_up, NULL, n, true, true) &&
+      q4x_mix(f, mtp->head_norm, mtp->head_down, mtp->head_up, NULL, n, true, head_x16) &&
       (use_mm_head
            ? mm_tokens(f->mtp_head_type, f->mtp_head, dv, m->logits, dv, NULL, 0, NULL, 0, D, b->mixed, D, n, b->x16,
                        b->overflow, true, f->s0)
        : f->mtp_head
            ? mv_strided(f->mtp_head_type, f->mtp_head, dv, D, b->mixed, D, n, m->logits, dv, f->s0)
-           : q4x_mat(f, f->w->output, dv, D, b->mixed, D, n, m->logits, dv, n <= MM_MAX_TOKENS)) &&
+           : q4x_mat(f, f->w->output, dv, D, b->mixed, D, n, m->logits, dv, head_x16)) &&
       q4x_top_fast(m->logits, dv, n, dv, m->id_dev, m->p_dev, m->top_part, f->s0) &&
       gpu_stream_wait(f->wait_ev, f->s0, true);
   if (!ok)
