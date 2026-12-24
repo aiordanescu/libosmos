@@ -241,28 +241,29 @@ static bool stdin_has_complete_line(StdinBuf *in)
   }
   if (!(pfds[0].revents & POLLIN))
     return false;
-  const size_t rem = in->len - in->pos;
+  const size_t rem = (in->pos < in->len && in->len <= sizeof in->data) ? in->len - in->pos : 0;
   if (rem && in->pos)
     memmove(in->data, in->data + in->pos, rem);
   in->pos = 0, in->len = rem;
-  if (in->len < sizeof in->data)
+  if (rem >= sizeof in->data)
+    return false;
+  char *const dst = in->data + rem;
+  const size_t room = sizeof in->data - rem;
+  ssize_t k;
+  do
+    k = read(in->fd, dst, room);
+  while (k < 0 && errno == EINTR);
+  if (k < 0)
   {
-    ssize_t k;
-    do
-      k = read(in->fd, in->data + in->len, sizeof in->data - in->len);
-    while (k < 0 && errno == EINTR);
-    if (k < 0)
-    {
-      in->io_err = true;
-      return false;
-    }
-    if (k == 0)
-    {
-      in->eof = true;
-      return false;
-    }
-    in->len += (size_t)k;
+    in->io_err = true;
+    return false;
   }
+  if (k == 0)
+  {
+    in->eof = true;
+    return false;
+  }
+  in->len = rem + (size_t)k;
   return memchr(in->data, '\n', in->len) != NULL;
 }
 
