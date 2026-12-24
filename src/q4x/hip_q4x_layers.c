@@ -376,7 +376,7 @@ bool q4x_deltanet(Q4xForward *f, const Q4xRun *r, uint32_t runs, int l, int slot
          q4x_lora(f, Q4X_SITE_LIN_QKV, b->mixed, D, n, b->qkv, ch) &&
          q4x_lora(f, Q4X_SITE_LIN_Z, b->mixed, D, n, b->z, in);
   }
-  const bool fuse_norm = dim == Q4X_SSM_STATE && (runs >= 4 || max_tok <= 8);
+  const bool fuse_norm = dim == Q4X_SSM_STATE && max_tok <= 8;
   if (f->gs)
   {
     const Q4xSsmPrepCtrl pc = {b->qkv, prep_gates ? b->al : NULL, prep_gates ? b->be : NULL, b->cv, b->qkn,

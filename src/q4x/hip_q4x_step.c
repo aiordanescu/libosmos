@@ -463,7 +463,7 @@ bool q4x_graph_stage(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, 
   const uint64_t ix_scr = q4x_ix_scratch(f->max_ctx, ratio);
   if (any_sparse && score_used > ix_scr)
     return true;
-  const uint32_t len_bucket = max_len == 1u ? 1u : (max_len <= 4u ? 4u : 8u);
+  const uint32_t len_bucket = max_len == 1u ? 1u : (max_len <= 4u ? 4u : Q4X_GRAPH_MAX_LEN);
   uint32_t ix_nv_cap = 0u;
   bool ix_chunked = false;
   if (any_sparse)
@@ -592,7 +592,7 @@ bool q4x_graph_stage(Q4xForward *f, const Q4xRun *r, uint32_t runs, uint32_t n, 
     hipGraph_t gr = NULL;
     const hipError_t eend = hipStreamEndCapture(f->s0, &gr);
     hipGraphExec_t ge = NULL;
-    if (body_ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
+    if (body_ok && eend == hipSuccess && gr && osmos_graph_instantiate(&ge, gr) == hipSuccess)
     {
       if (f->n_graphs == Q4X_GRAPH_CAP)
       {

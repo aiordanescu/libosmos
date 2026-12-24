@@ -3,6 +3,7 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include "osmos/gpu/graph.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/npu_pack.h"
 #include "osmos/gpu/ops.h"
@@ -100,7 +101,7 @@ typedef DfBuf Q4xDfBuf; /* the drafter's buffers: the DFlash2 core's (dflash_cor
 #define Q4X_SIDE_STEP 64 /* a step this small or smaller: the second stream (decode, multi-lane verify) */
 #define Q4X_GRAPH_MAX_RUNS 16u
 #define Q4X_GRAPH_MAX_TOK Q4X_SIDE_STEP
-#define Q4X_GRAPH_MAX_LEN 8u
+#define Q4X_GRAPH_MAX_LEN 9u
 #define Q4X_GRAPH_CAP 64u
 #define Q4X_GRAPH_WARM_CAP 32u
 /* Break-even capture amortization (measured ~4 ms capture vs ~0.4 ms/replay -> ~10 replays):

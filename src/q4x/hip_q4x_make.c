@@ -171,6 +171,8 @@ Q4xForward *q4x_forward_create_with(const Q4xWeights *w, const Q4xMtp *mtp, cons
   f->draft_depth = !o->no_draft_depth;
   f->vision = o->vision;
   f->ledger = o->ledger;
+  if (f->ledger && !ledger_is_discrete(f->ledger))
+    f->graphs_off = true;
   f->device_id = dev0;
   f->layer_lo = 0;
   f->layer_hi = w->geo.n_layers;
