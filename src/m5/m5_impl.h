@@ -8,9 +8,11 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/graph.h"
 #include "osmos/gpu/m5_ops.h"
+#include "osmos/gpu/m5_fuse.h"
 #include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mm.h"
 #include "osmos/gpu/moe_stage_gpu.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/quant.h"
 #include "osmos/gpu/step_common.h"
@@ -67,6 +69,26 @@ typedef struct M5MtpF32
   const float *ix_q_norm_w, *ix_q_norm_b, *ix_k_norm_w, *ix_k_norm_b;
   const float *sc_norm, *router_bias, *lat_norm;
 } M5MtpF32;
+
+/* A decode's routed experts, of at most MV_MAX_TOKENS rows: apart from the phases' arena, as they are live beside the
+   mixer's (base NULL: not made) */
+typedef struct M5FewBufs
+{
+  uint8_t *base;
+  float *logit, *rin, *wsel, *xqd, *hqd, *eg_y;
+  int32_t *gidx, *sidx, *cnt, *xrow;
+  void **wptr;
+  int8_t *xq, *hq;
+} M5FewBufs;
+
+/* What a MoE block's mixer takes along in its launches, and what it leaves for the experts' */
+typedef struct M5Ride
+{
+  MvSlab in;        /* router + lat_down: beside the mixer's inputs */
+  M5RouteFew route; /* beside the mixer's next launch */
+  MvSlab out;       /* the mixer's output projection, left by the mixer for the experts' up */
+  MvOut in_to[2], out_to[1];
+} M5Ride;
 
 struct M5Forward
 {
@@ -180,6 +202,10 @@ struct M5Forward
   void *x16_moe, *xe16, *x16_mtp;
   uint8_t *moe_dev;
   uint64_t moe_dev_cap;
+
+  /* A decode's MoE beside its mixer (hip_m5_fuse.c) */
+  M5FewBufs few;
+  M5Ride *ride; /* the running block's (NULL: its launches are apart) */
 
   /* Phase: MTP input/residual & top-1 confidence readback */
   float *mtp_h, *mtp_e, *mtp_cat, *mtp_x, *mtp_tmp;
@@ -537,6 +563,13 @@ typedef struct M5MoePrefetch
   uint32_t guess_k;
   MoeRoute rt;
 } M5MoePrefetch;
+
+/* A decode's merged launches (hip_m5_fuse.c; DESIGN.md, "the decode step's launches") */
+bool m5_few_make(M5Forward *f);
+bool m5_ride_make(M5Forward *f, int l, uint32_t n, bool read, M5Ride *r);
+bool m5_inputs(M5Forward *f, const MvSlab *a, const MvSlab *b, uint32_t n);
+bool m5_ride_route(M5Forward *f, uint32_t n);
+bool m5_ride_moe(M5Forward *f, int l, uint32_t n, const float *mix_out);
 
 /* Streamed next-MoE-layer prompt read-ahead (hip_m5_ahead.c) */
 bool m5_ahead_queue(M5Forward *f, int layer_id, uint32_t n, uint32_t *gk_out);

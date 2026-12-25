@@ -346,6 +346,8 @@ bool m5_bufs_make(M5Forward *f, uint32_t kv_tokens, char *err)
 bool m5_stream_bufs_make(M5Forward *f, char *err)
 {
   const M5Geometry *g = &f->w->geo;
+  if (!m5_few_make(f))
+    return fail_alloc(f, err, "m5: GPU memory refused (a decode's expert buffers)");
   if (f->whole || !f->n_moe_slots)
     return true;
   const uint64_t n = f->max_tokens, K = (uint64_t)g->n_used;

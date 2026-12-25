@@ -101,6 +101,8 @@ static const Pack kPacks[] = {
      false, false, nullptr, true, "/Models/osmos/qwen4-35b-a3b/Qwen4-35B-A3B-engram-BF16.gguf_file"},
     {"inkling-2-mini-int4", "/Models/inkling2-mini/osmos/ink2-mini-00001-of-00002.gguf", nullptr,
      "/Models/inkling2-mini/osmos/ink2-mini-dflash2-q8.gguf", false, false, nullptr, false, false, nullptr, true},
+    // and as it is: a decode's experts beside its mixer (hip_m5_fuse.c), their buffers made once the experts are placed
+    {"nemochonk-nano", "/Models/nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf", nullptr, "inline", false},
     {"nemochonk-nano-int4", "/Models/nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf", nullptr, "inline", false,
      false, nullptr, false, false, nullptr, true},
 };
