@@ -20,7 +20,7 @@
 
 - **A decode step's word scores through a Q4_0 copy and a proven bound** (the idea is Crucible's): the 816 MiB Q8_0 head is read exactly only for the ids that can still be picked, and a pick is the full head's, bit for bit. One row 3.69 -> 2.00 ms on `gfx1151`; plain answers run 5-6% faster and drafted ones 3-4%, with the same tokens.
 - For greedy and for sampling with a `min_p` (a temperature and `min_p` up to `T ln(1 / min_p)` = 6), 1 to 8 rows a step, one unified GPU with the `--q8-dense` head and every expert in memory. Everything else keeps the full head: no `min_p`, a refused end token, `osmos_logits`, prompt reads, a BF16 or `--int4` head, SSD streaming, discrete and several GPUs.
-- 458 MiB more GPU memory, taken only when the experts leave it.
+- 26 MiB more GPU memory where the draft head is loaded (its Q4_0 rows are the copy), 458 without one, taken only when the experts leave it.
 - `KeptView` has a `need`: a reader of kept rows says how far under the greatest score it reads (`kept_margin`), before its first launch. Families without one are unchanged.
 
 ## [0.37.1]: Engine-Wide Deterministic Performance & Multi-Agent Concurrency Sweep
