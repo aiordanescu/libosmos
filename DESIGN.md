@@ -10302,9 +10302,15 @@ all scored.
 - **Where it applies.** A decode step of 1 to 8 kept rows on one unified GPU, every expert resident, the head Q8_0, no probe,
   tap or calibration, a margin up to `M5_HEAD_MARGIN_MAX` (6). Everything else keeps the full head in the step: prompt
   reads, a BF16 or `--int4` head, SSD streaming, several GPUs, discrete GPUs (their graphs hold the head).
-- **Memory.** Q4_0 copy 432 MiB, bounds 26 MiB, through the ledger, made in 47 ms once the experts are placed and only in what
-  the budget leaves: it never costs an expert its place. `mtp_head` is the same matrix's first 131,072 rows in the same layout
-  (`gpu_q4_rows`): built from this copy's prefix it would cost nothing. Left apart while its size is being worked on.
+- **Memory.** On unified memory the draft head (above) is the same matrix's every row in Q4_0: it is the copy, and screening
+  adds the bounds, 26 MiB, and 64 KiB of picks. Without a draft head a copy of its own, 432 MiB. All through the ledger,
+  made once the experts are placed and only in what the budget leaves: it never costs an expert its place.
+- **The draft head's picks.** Seeding wants, for every band of 32 ids, the one a kept row liked best, and a screened row is
+  -inf nearly everywhere. The screening's wave reads the copy's 32 scores before it writes over them, so it leaves their
+  greatest's place (`M5Head.best`, `bands_pick`'s own rule) and seeding copies it: no launch more. A row read whole gives
+  its picks by `bands_pick` as before. A row nobody read is scored whole when it is seeded; in the release check's
+  answers that is 0 of 2,766 seeded rows. The copy's order in a band is not always the Q8_0 row's, so a draft can
+  differ from an unscreened build's; an answer cannot.
 
 **How many ids are left** (3,226 head inputs dumped from 14 real answers, `T` 1 and `min_p` 0.005 the sampled ones; 1,024
 of them, `headbench`): greedy median 15, p90 234, p99 2,736, mean 173; `min_p` median 166, p90 7,006, p99 86,332, mean
@@ -10347,3 +10353,15 @@ Every greedy answer is v0.37.1's, and every sampled one at the same seed (`min_p
   high.
   `test_m5_parity_gpu` 9a: one step's rows read greedy, sampled and whole in any order, with a mask's gaps and after a seeding.
 - **NVIDIA.** The kernels compile for `sm_120`; the path is not taken there (discrete) and was not run.
+- **With the band draft head** (above), both parts together against v0.37.1, tok/s, every answer v0.37.1's:
+
+  | | v0.37.1 | band head alone | with the screened head |
+  |---|---:|---:|---:|
+  | nine prompts of 200 tokens, greedy: tok/s, tokens a round | 49.76, 1.978 | 52.21, 2.018 | 53.87, 2.016 (+8.3 %) |
+  | the same sampled, seeds 1-3 | 46.75, 1.833 | 47.97, 1.842 | 49.15, 1.842 (+5.1 %) |
+  | release check, code / prose / list | 55.26 / 47.57 / 59.54 | 61.77 / 47.11 / 61.19 | 64.33 / 49.15 / 63.37 |
+  | the same without drafts | 34.2 | | 36.1 |
+  | `decode_bench`, drafted, 1 / 2 / 4 conversations | 39.7 / 64.8 / 97.2 | 41.2 / 68.1 / 100.9 | 42.8 / 70.8 / 102.8 |
+
+  The tokens a round show the copy's picks draft as well as the Q8_0 rows'. `M5_MTP_STEP_Q8` and `M5_MTP_ROW_Q8` are the
+  band head's: the one-token step is now ~1.6 ms shorter, and they were not measured again.
