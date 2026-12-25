@@ -24,10 +24,26 @@ bool mv_group_tok(uint32_t type, const void *const *w, const int32_t *cnt, const
                   void *stream);
 bool mv_strided(uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t x_stride,
                 uint32_t n_tok, float *y, uint32_t y_stride, void *stream);
+/* whether mv_joint takes the type (a row-major one) */
+bool mv_joint_ok(uint32_t type);
 /* concatenated matrices of one type and cols on the same x in one launch, each written to its own y buffer:
    exact bits of calling mv_strided on each slice alone */
 bool mv_joint(uint32_t type, const void *w, uint32_t cols, const float *x, uint32_t x_stride, uint32_t n_tok,
               const MvOut *out, uint32_t n_out, void *stream);
+/* 2 or 3 joint slabs, each of its own type, cols and x, in one launch: the bits of mv_joint on each */
+#define MV_SLABS_MAX 3
+typedef struct MvSlab
+{
+  uint32_t type;
+  uint32_t cols;
+  const void *w;    /* the slab's matrices concatenated, as mv_joint's */
+  const float *x;
+  uint32_t xs;      /* row stride of x (>= cols) */
+  uint32_t n_out;
+  const MvOut *out;
+} MvSlab;
+bool mv_slabs_ok(const MvSlab *s, uint32_t n, uint32_t n_tok);
+bool mv_slabs(const MvSlab *s, uint32_t n, uint32_t n_tok, void *stream);
 /* fused gate + up + SwiGLU (silu(wg x) * (wu x)) on the same x in one launch:
    exact 0-ULP bits of mv_strided(wg) + mv_strided(wu) + ops_swiglu(lim = INFINITY) */
 bool mv_gate_up_swiglu_ok(uint32_t type);
@@ -65,6 +81,12 @@ mv_group_tok
   floats apart), into y's rows from xrow[m] (ys apart) - an expert read once for the tokens that picked it. each row
   mv_run's sums: a token's bits are those it takes alone. `w`, `cnt`, `xrow` on the device; x's rows past a matrix's are
   read, not used (rows up to xrow[m] + max_cnt must be readable). the routed experts' types and Q8_0, MXFP4.
+
+mv_slabs
+  independent projections as successive block ranges of one grid (a mixer's inputs beside the router's; DESIGN.md, "the
+  decode step's launches"): s[0] the large one, Q8_0 or MXFP8, the others BF16. no slab may read what another writes.
+  mv_slabs_ok: whether this build has the kernel for these types and n_tok (1 .. MV_MAX_TOKENS); false on CUDA and while
+  a calibration tap is set. mv_slabs is false, nothing queued, where mv_slabs_ok is, and for what mv_joint refuses.
 
 mv_strided
   mv_run with token t's x at x + t * x_stride and its y at y + t * y_stride (a slice of a wider row: the attention's

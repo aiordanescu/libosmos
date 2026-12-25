@@ -175,7 +175,7 @@ Once you're up and running, these three are worth a look:
 
 A few numbers to set expectations:
 
-- **Strix Halo, one coding session:** the 95B `nemochonk-nano --q8-dense` writes about 60 tok/s, and the 768B `osmos-evo-1214-s --q5k-dense` about 39 tok/s while streaming from the SSD.
+- **Strix Halo, one coding session:** the 95B `nemochonk-nano --q8-dense` writes about 67 tok/s, and the 768B `osmos-evo-1214-s --q5k-dense` about 39 tok/s while streaming from the SSD.
 - **One RTX 5090, eight streams at once:** `qwen4-35b-a3b-fp8 --int4` reaches about 1,125 tok/s in total.
 
 Speeds with drafting depend on the text: code and structured output run faster than free-form prose. The charts show the overall picture, and the full tables are folded underneath.
@@ -207,9 +207,11 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `qwen4-35b-a3b-q4` | 48.3 / 80.1 / 128.7 / **193.0 tok/s** | 100.5 / 143.0 / 219.6 / **295.3 tok/s** |
 | `qwen4-35b-a3b-fp8` *(v0.37.1)* | 31.0 / 52.3 / 83.2 / **127.3 tok/s** *(190.3 S=16)* | 69.8 / 107.8 / 167.2 / **246.7 tok/s** *(325.2 S=16)* |
 | `muse-glimmer-1.5` *(30B dense, v0.37.1)* | 14.6 / 29.5 / 57.7 / **110.7 tok/s** *(206.8 S=16)* | 60.8 / 117.2 / 219.6 / **264.2 tok/s** *(306.5 S=16)* |
+| `nemochonk-nano-liberated-q1 --q8-dense` *(v0.37.2)* | 39.0 / 68.5 / 113.4 / **153.6 tok/s** | 81.6 / 113.2 / 143.5 / **174.4 tok/s** |
 | `nemochonk-nano-liberated-q1 --q5k-dense` | 43.5 / 73.0 / 118.8 / **135.2 tok/s** *(176.3 S=16)* | 53.8 / 113.7 / 131.3 / **156.0 tok/s** *(181.5 S=16)* |
 | `nemochonk-nano --int4` | 35.5 / 57.5 / 91.0 / **132.5 tok/s** *(172.1 S=16)* | 54.9 / 85.9 / 115.5 / **154.0 tok/s** *(198.8 S=16)* |
-| `nemochonk-nano --q8-dense` *(v0.37.1)* | 32.6 / 55.0 / 90.0 / **123.2 tok/s** | 55.9 / 81.9 / 115.0 / **149.0 tok/s** |
+| `nemochonk-nano --q8-dense` *(v0.37.2)* | 37.5 / 63.7 / 100.7 / **133.3 tok/s** | 66.9 / 96.5 / 125.2 / **154.0 tok/s** |
+| `nemochonk-nano` *(lossless BF16, v0.37.2)* | 29.8 / 51.3 / 85.5 / **116.7 tok/s** | 57.2 / 82.3 / 112.2 / **137.1 tok/s** |
 | `inkling-2-mini` | 29.2 / 42.2 / 58.7 / **82.0 tok/s** | 35.2 / 51.5 / 73.9 / **99.4 tok/s** |
 | `osmos-evo-1214-s --q5k-dense` *(768B)* | 19.0 / 31.9 / 48.9 / **64.6 tok/s** | 30.3 / 42.8 / 53.6 / **70.3 tok/s** |
 | `ud-iq1_m-1214` *(768B)* | 16.7 / 27.9 / 43.7 / **60.8 tok/s** | 27.6 / 39.2 / 48.8 / **65.1 tok/s** |

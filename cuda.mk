@@ -33,7 +33,8 @@ CUDA_TESTS ?= test_kvfmt_gpu test_mv_gpu test_mv_f32_wide_gpu test_mm_gpu test_q
 	test_attn_gpu test_attn_dec16_gpu test_mg_attn_gpu test_fq4_gpu test_select_gpu test_argmax_gpu \
 	test_fuse_gpu test_copy_gpu test_gated_mean_gpu test_wait_gpu test_q4x_attn_gpu test_q4x_deltanet_gpu \
 	test_q4x_conv_sum_gpu test_q4x_qsa_gpu test_lsa_gpu test_mm_fp4_gpu test_lfm3_rope_gpu test_w4a4_gpu \
-	test_m5_ops_gpu test_m5_dsa_gpu test_ledger_discrete_gpu test_gpu_info_cuda_gpu test_ds4_stage_ring_gpu \
+	test_m5_ops_gpu test_m5_dsa_gpu test_bands_gpu test_m5_head_gpu test_m5_fuse_gpu \
+	test_ledger_discrete_gpu test_gpu_info_cuda_gpu test_ds4_stage_ring_gpu \
 	test_q4x_ctrl_gpu test_mgpu_pipe_gpu test_adapter_gpu test_adapter_all_families_gpu
 CUDA_TEST_BINS := $(patsubst %,$(BIN_DIR)/cuda/%,$(CUDA_TESTS))
 CUDA_SERVE := $(BIN_DIR)/cuda/osmos-serve

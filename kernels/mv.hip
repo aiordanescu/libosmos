@@ -298,9 +298,12 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
       }
     }
     if constexpr (T == quant::kQ4_0) {
-      if (n_tok > 16 && n_tok <= 24 && rows < cols)
-        return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
-      return call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      switch (pick_wide_opt(n_tok)) {
+        case 24: return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        case 20: return call_wide<T, kWideBf_20.r, kWideBf_20.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        case 16: return call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
+        default: return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
+      }
     }
     if (use_wide16(n_tok)) return call_wide<T, kWide16.r, kWide16.nw>(w, rows, cols, x, xs, n_tok, out, s);
     return call_wide<T, kWide12.r, kWide12.nw>(w, rows, cols, x, xs, n_tok, out, s);
@@ -593,7 +596,7 @@ bool swiglu_by_tokens(const void* wg, const void* wu, uint32_t rows, uint32_t co
 
 }  // namespace
 
-extern "C" bool mv_gate_up_swiglu_ok(uint32_t type) {
+extern "C" bool mv_joint_ok(uint32_t type) {
   switch (type) {
 #define CASE(T) case quant::T: return true;
     MV_JOINT_TYPES(CASE)
@@ -601,6 +604,8 @@ extern "C" bool mv_gate_up_swiglu_ok(uint32_t type) {
     default: return false;
   }
 }
+
+extern "C" bool mv_gate_up_swiglu_ok(uint32_t type) { return mv_joint_ok(type); }
 
 extern "C" bool mv_gate_up_swiglu(uint32_t type, const void* wg, const void* wu, uint32_t rows, uint32_t cols,
                                   const float* x, uint32_t xs, uint32_t n_tok, float* y, uint32_t ys, void* stream) {

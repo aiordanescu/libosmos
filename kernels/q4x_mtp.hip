@@ -4,6 +4,7 @@
 
 #include "block.h"
 #include "launch.h"
+#include "top.h"
 #include "x16side.h"
 
 extern "C" {
@@ -29,33 +30,15 @@ struct alignas(16) TopRowScratch {
 };
 
 
-// a thread's logits strided: the greatest (the lowest id among equals), the block's; then exp(x - max) summed a
-// thread, then the block's tree
 __global__ __launch_bounds__(kTopThreads) void top_kernel(const float* logits, uint32_t n, uint32_t stride,
                                                           int32_t* id, float* p) {
   __shared__ float lds[kTopThreads];
-  const float* l = logits + (uint64_t) blockIdx.x * stride;
   __shared__ int ldi[kTopThreads];
-  float bv = -INFINITY;
-  int bi = INT_MAX;
-  for (uint32_t i = threadIdx.x; i < n; i += kTopThreads)
-    if (l[i] > bv) bv = l[i], bi = (int) i;
-  const int best = block_argmax<kTopThreads>(&bv, bi, lds, ldi);
-  const int out_id = best == INT_MAX ? -1 : best;
-  if (!p) {
-    if (!threadIdx.x && id) id[blockIdx.x] = out_id;
-    return;
-  }
-  float sum = 0;
-  for (uint32_t i = threadIdx.x; i < n; i += kTopThreads) {
-    const float li = l[i];
-    sum += li == -INFINITY ? 0.0f : expf(li - bv);
-  }
-  sum = block_sum<kTopThreads>(sum, lds);
-  if (!threadIdx.x) {
-    if (id) id[blockIdx.x] = out_id;
-    p[blockIdx.x] = (out_id < 0 && sum == 0.0f) ? 0.0f : 1.0f / sum;
-  }
+  float pr = 0.0f;
+  const int best = top::row<kTopThreads>(logits + (uint64_t) blockIdx.x * stride, n, p != nullptr, &pr, lds, ldi);
+  if (threadIdx.x) return;
+  if (id) id[blockIdx.x] = best;
+  if (p) p[blockIdx.x] = pr;
 }
 
 __global__ __launch_bounds__(kThreads) void top_max_part_kernel(const float* __restrict__ logits, uint32_t n,

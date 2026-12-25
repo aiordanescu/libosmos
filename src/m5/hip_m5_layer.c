@@ -18,7 +18,7 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
   /* 1. Main MQA Q, K, V + indexer K (always stored so future tokens > topk have full indexer history!) */
   bool ready = on_x;
   const void *j_dsa = layer_id >= 0 ? f->j_dsa[g->dsa_idx[layer_id]] : f->j_mtp_dsa;
-  bool ok;
+  bool ok, ix_in = false; /* ix_in: ix_k went with q, k, v */
   if (f->int4 && m5_is_w4a4(f, dt->q) && m5_is_w4a4(f, dt->k) && m5_is_w4a4(f, dt->v))
   {
     const W4a4Act act = {f->w4_q, f->w4_sx, D, n};
@@ -38,7 +38,11 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
     if (!read && j_dsa)
     {
       const MvOut outs[3] = {{f->dsa_q, HQ * HD, HQ * HD}, {f->dsa_k, HD, HD}, {f->dsa_v, HD, HD}};
-      ok = mv_joint(m5_type(f, dt->q), j_dsa, D, x_in, D, n, outs, 3u, f->st);
+      const MvOut ix_out = {f->dsa_ik, ID, ID};
+      const MvSlab qkv = {m5_type(f, dt->q), D, j_dsa, x_in, D, 3u, outs};
+      const MvSlab ixk = {m5_type(f, dt->ix_k), D, m5_dev(f, dt->ix_k), x_in, D, 1u, &ix_out};
+      ix_in = m5_merges(f) && !m5_is_w4a4(f, dt->ix_k) && ixk.type == QTYPE_BF16;
+      ok = m5_inputs(f, &qkv, ix_in ? &ixk : &(MvSlab){0}, n);
     }
     else if (!m5_is_w4a4(f, dt->k) && !m5_is_w4a4(f, dt->v) &&
              (m5_is_w4a4(f, dt->q) || (m5_type(f, dt->q) != m5_type(f, dt->k) && m5_type(f, dt->k) == m5_type(f, dt->v))))
@@ -47,9 +51,10 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
     else
       ok = m5_mat_pair(f, dt->q, HQ * HD, f->dsa_q, dt->k, HD, f->dsa_k, x_in, D, n, read, &ready) &&
            m5_mat_on(f, dt->v, HD, f->dsa_v, x_in, D, n, read, &ready);
-    ok = ok && m5_mat_on(f, dt->ix_k, ID, f->dsa_ik, x_in, D, n, read, &ready);
+    ok = ok && (ix_in || m5_mat_on(f, dt->ix_k, ID, f->dsa_ik, x_in, D, n, read, &ready));
   }
   f->x16 = f->x16_dsa;
+  ok = ok && m5_ride_route(f, n);
   const M5DsaBatch db = {.n_seqs = n_seqs, .n_tokens = n, .page_shift = KV_PAGE_SHIFT, .kv_page_stride = kv_page_stride,
                          .ix_page_stride = f->ix_page_stride, .kv_base = kv_base, .ix_base = ix_base,
                          .seq_of = f->seq_of, .pos_of = f->pos_of, .pages = f->d_pages, .min_pos = min_pos,
@@ -127,7 +132,7 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
     }
   }
   ok = ok && m5_seen(f, "dsa_ao", layer_id, f->dsa_ao, (uint64_t)n * HQ * HD, false) &&
-       m5_mat_on(f, dt->out, D, out, f->dsa_ao, HQ * HD, n, read, &ao_ready);
+       (f->ride || m5_mat_on(f, dt->out, D, out, f->dsa_ao, HQ * HD, n, read, &ao_ready));
   return ok;
 }
 
@@ -168,7 +173,16 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
                            {f->gdp_z, HV, HV},
                            {f->gdp_decay, H, H},
                            {f->gdp_beta, H * P, H * P}};
-    ok = mv_joint(m5_type(f, L->gdp_qkv), f->j_gdp[gi], D, f->xn, D, n, outs, 4u, f->st);
+    const MvSlab in = {m5_type(f, L->gdp_qkv), D, f->j_gdp[gi], f->xn, D, 4u, outs};
+    ok = m5_inputs(f, &in, &(MvSlab){0}, n);
+  }
+  else if (!read && f->j_gdp_qo[gi] && f->j_gdp_db[gi])
+  {
+    const MvOut qo_outs[2] = {{f->gdp_qkv_in, f->d_conv, f->d_conv}, {f->gdp_z, HV, HV}};
+    const MvOut db_outs[2] = {{f->gdp_decay, H, H}, {f->gdp_beta, H * P, H * P}};
+    const MvSlab qo = {m5_type(f, L->gdp_qkv), D, f->j_gdp_qo[gi], f->xn, D, 2u, qo_outs};
+    const MvSlab db = {m5_type(f, L->gdp_decay), D, f->j_gdp_db[gi], f->xn, D, 2u, db_outs};
+    ok = m5_inputs(f, &qo, &db, n);
   }
   else
   {
@@ -204,8 +218,16 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
   bool og_ready = og_side;
   const bool prenorm = gdp_prenorm_ok(f);
   const bool chunk_gdp = prenorm && read && n_seqs == 1u && n > 256u;
+  const bool scan =
+      !read && !f->probe && m5_merges(f) && m5_gdp_scan_ok(n, f->d_conv, (uint32_t)g->gdp_conv, H, K, V, P);
+  const M5GdpScan gs = {f->gdp_qkv_in, F->gdp_qkv_conv, F->gdp_a_log, F->gdp_dt_bias, f->gdp_z, F->gdp_o_norm,
+                        f->gdp_qkv_out, f->gdp_decay, f->gdp_beta, f->gdp_o, f->gdp_og, f->d_conv, H,
+                        g->gdp_decay_min, g->rms_eps};
+  if (ok && !scan)
+    ok = m5_ride_route(f, n);
   ok = ok &&
-       (chunk_gdp
+       (scan ? m5_gdp_scan(&gb, &gs, n, f->ride ? &f->ride->route : NULL, f->st)
+        : chunk_gdp
             ? m5_gdp_prefill_chunked(&gb, f->gdp_qkv_in, F->gdp_qkv_conv, f->d_conv, (uint32_t)g->gdp_conv,
                                      f->gdp_qkv_out, db_packed ? f->gdp_og : NULL, f->gdp_decay, f->gdp_beta,
                                      F->gdp_a_log, F->gdp_dt_bias, g->gdp_decay_min, H, K, V, P, f->gdp_z,
@@ -222,7 +244,7 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
                m5_gdp_o_gate_norm(f->gdp_o, f->gdp_z, F->gdp_o_norm, g->rms_eps, n, H, V,
                                   (og_side && !f->probe) ? NULL : f->gdp_og, og_side ? &s_og : NULL, f->st))) &&
        m5_seen(f, "gdp_og", l, f->gdp_og, (uint64_t)n * HV, false) &&
-       m5_mat_on(f, L->gdp_out, D, f->gdp_out, f->gdp_og, HV, n, read, &og_ready);
+       (f->ride || m5_mat_on(f, L->gdp_out, D, f->gdp_out, f->gdp_og, HV, n, read, &og_ready));
   return ok;
 }
 
@@ -314,12 +336,20 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
       !m5_moe_cpu_prefetch(f, &L->moe, F->router_bias, (uint32_t)g->moe_idx[l] - f->moe_slot_base, l, n, f->x_sc, &pf))
     return false;
 
-  /* 1. Run mixer (GDP or DSA) on pre-prepared f->xn */
+  /* 1. Run mixer (GDP or DSA) on pre-prepared f->xn; ride: with the block's experts, its output projection left to them */
+  M5Ride ride;
+  f->ride = m5_ride_make(f, l, n, read, &ride) ? &ride : NULL;
   float *mix_out = is_gdp ? f->gdp_out : f->dsa_out;
   bool ok = is_gdp ? gdp_run(f, l, n_seqs, n, max_len, *on_x, read)
                    : m5_dsa_run(f, &L->dsa, F->ix_q_norm_w, F->ix_q_norm_b, F->ix_k_norm_w, F->ix_k_norm_b,
                                 f->kv_pool_dev[g->dsa_idx[l]], f->ix_pool_dev[g->dsa_idx[l]], f->kv_page_stride,
                                 f->kv_fmt, n_seqs, n, min_pos, max_pos, max_len, f->xn, *on_x, read, f->dsa_out, l);
+  if (f->ride)
+  {
+    ok = ok && m5_ride_moe(f, l, n, mix_out);
+    f->ride = NULL;
+    return ok && write_next(f, l, n, read, f->out_moe, f->sh_o, F->ffn_res_write, F->ffn_res_ret, on_x);
+  }
   ok = ok && osmos_adapter_gpu_apply(&f->ad, OSMOS_SITE_ATTN, l, mix_out, n, D, f->st);
   if (!ok)
     return false;

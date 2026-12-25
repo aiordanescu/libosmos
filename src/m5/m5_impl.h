@@ -5,11 +5,15 @@
 #include <string.h>
 
 #include "osmos/cpu/lane.h"
+#include "osmos/gpu/bands.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/graph.h"
+#include "osmos/gpu/m5_head.h"
 #include "osmos/gpu/m5_ops.h"
+#include "osmos/gpu/m5_fuse.h"
 #include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/quant.h"
@@ -68,6 +72,35 @@ typedef struct M5MtpF32
   const float *sc_norm, *router_bias, *lat_norm;
 } M5MtpF32;
 
+/* A decode's routed experts, of at most MV_MAX_TOKENS rows: apart from the phases' arena, as they are live beside the
+   mixer's (base NULL: not made) */
+typedef struct M5FewBufs
+{
+  uint8_t *base;
+  float *logit, *rin, *wsel, *xqd, *hqd, *eg_y;
+  int32_t *gidx, *sidx, *cnt, *xrow;
+  void **wptr;
+  int8_t *xq, *hq;
+} M5FewBufs;
+
+/* What a MoE block's mixer takes along in its launches, and what it leaves for the experts' */
+typedef struct M5Ride
+{
+  MvSlab in;        /* router + lat_down: beside the mixer's inputs */
+  M5RouteFew route; /* beside the mixer's next launch */
+  MvSlab out;       /* the mixer's output projection, left by the mixer for the experts' up */
+  MvOut in_to[2], out_to[1];
+} M5Ride;
+
+/* the target head by need (hip_m5_head.c): its Q4_0 copy and bounds (NULL: every row the full head's, in the step) */
+typedef struct M5Head
+{
+  void *q4, *slab, *bounds, *scratch; /* q4: mtp_head itself when that is every row (mtp_bands) */
+  uint8_t *best;               /* [M5_HEAD_MAX_ROWS][V / BANDS_IDS] a screened row's picks (mtp_bands, else NULL) */
+  uint32_t rows;               /* the last step's kept rows left to their readers, or 0 */
+  float have[M5_HEAD_MAX_ROWS]; /* a row's scores so far: HEAD_NONE, HEAD_ROUGH, the margin it is exact to (inf: all) */
+} M5Head;
+
 struct M5Forward
 {
   OsmosLedger *ledger;
@@ -76,7 +109,7 @@ struct M5Forward
   uint32_t d_conv;        /* GDP conv channels: H*K + H*P*K + H*P*V = 11264 */
   uint32_t ix_chunk;      /* max tokens per m5_dsa_ix_select chunk */
   uint32_t attn_chunk;    /* max tokens per m5_dsa_attn chunk (caps split-K scratch <= M5_ATTN_SCR_CAP_BYTES) */
-  bool whole, q8, kv_full, has_mtp, draft_depth, vision, kv_q4;
+  bool whole, q8, kv_full, has_mtp, draft_depth, vision, kv_q4, is_discrete;
   M5KvFmt kv_fmt, mtp_kv_fmt;
   bool int4, int4_dense, w4a4_experts;
   uint8_t *w4_m, *w4_ov;
@@ -105,8 +138,11 @@ struct M5Forward
   void *j_dsa[M5_MAX_LAYERS]; /* concatenated [q, k, v] (indexed by dsa_idx) */
   void *j_moe[M5_MAX_LAYERS]; /* concatenated [router, lat_down] when same qtype (indexed by moe_idx) */
   void *j_mtp_dsa, *j_mtp_moe;
-  void *mtp_head;         /* quantized shortlist lm_head [M5_MTP_VOCAB, D] for draft-only proposal */
+  void *mtp_head;         /* quantized draft-only lm_head: [mtp_prefix, D], or every row with mtp_bands */
+  uint32_t mtp_prefix;    /* the draft row: the first mtp_prefix ids, */
+  uint32_t mtp_bands;     /* then one candidate a band past them (osmos/gpu/bands.h; 0: none) */
   uint32_t mtp_head_type; /* QTYPE_Q4_0 or QTYPE_Q8_0 (0 = use full w->output) */
+  M5Head head;
   M5LayerF32 lf[M5_MAX_LAYERS];
   M5MtpF32 mf;
   const float *out_norm_f, *out_res_read_f;
@@ -180,6 +216,10 @@ struct M5Forward
   void *x16_moe, *xe16, *x16_mtp;
   uint8_t *moe_dev;
   uint64_t moe_dev_cap;
+
+  /* A decode's MoE beside its mixer (hip_m5_fuse.c) */
+  M5FewBufs few;
+  M5Ride *ride; /* the running block's (NULL: its launches are apart) */
 
   /* Phase: MTP input/residual & top-1 confidence readback */
   float *mtp_h, *mtp_e, *mtp_cat, *mtp_x, *mtp_tmp;
@@ -267,7 +307,7 @@ struct M5Seq
   KvSeqPages kv;
   int32_t pos;          /* committed trunk token count (0 = empty; last token at pos - 1) */
   int32_t mtp_pos;      /* committed MTP KV slot count (synchronized to pos - 1 by m5_mtp_seed_all) */
-  int32_t mtp_pend_pos; /* trunk position whose hidden state sits in mtp_pend_h (-1 = none) */
+  int32_t mtp_pend_pos; /* trunk position whose hidden state sits in mtp_pend (-1 = none) */
   int32_t mtp_seed_from;
   uint64_t mtp_seed_step;
   uint64_t step_id;   /* f->step_id of the last step that included this sequence */
@@ -279,8 +319,9 @@ struct M5Seq
   uint8_t *conv_slab, *ssm_slab;
   float *conv_st[M5_MAX_LAYERS]; /* indexed by gdp_idx [0..n_gdp-1]: [M5_RING_SLOTS][d_conv][k_conv-1] */
   float *ssm_st[M5_MAX_LAYERS];  /* indexed by gdp_idx [0..n_gdp-1]: [M5_RING_SLOTS][H][V][K] */
-  float *mtp_pend_h;             /* [M5_RING_SLOTS][D] ring of trunk post-norm hiddens at pos % M5_RING_SLOTS */
-  int32_t mtp_pend_slot[M5_RING_SLOTS]; /* trunk position stored in each mtp_pend_h ring slot (-1 = empty) */
+  uint8_t *mtp_pend; /* [M5_RING_SLOTS][m5_mtp_slot_bytes] ring at pos % M5_RING_SLOTS: a position's trunk post-norm
+                        hidden [D], then its logits' picks [mtp_bands] */
+  int32_t mtp_pend_slot[M5_RING_SLOTS]; /* trunk position stored in each mtp_pend ring slot (-1 = empty) */
   struct M5Seq *stage_seq[OSMOS_MAX_GPUS]; /* stage_seq[0] = self; secondary GPU stages' sequence state */
   uint32_t kv_synced;            /* secondary stage: pages already synced to kv.d_pages */
 };
@@ -296,6 +337,19 @@ typedef struct M5Run
   M5Seq *s;
   uint32_t off, len;
 } M5Run;
+
+static inline uint64_t m5_mtp_slot_bytes(const M5Forward *f)
+{
+  return (uint64_t)f->w->geo.n_embd * M5_F + (((uint64_t)f->mtp_bands + 15u) & ~15ull); /* 16: the row copies' float4s */
+}
+static inline float *m5_mtp_slot_h(const M5Seq *s, int32_t pos)
+{
+  return (float *)(s->mtp_pend + (uint64_t)((uint32_t)pos % M5_RING_SLOTS) * m5_mtp_slot_bytes(s->f));
+}
+static inline uint8_t *m5_mtp_slot_at(const M5Seq *s, int32_t pos)
+{
+  return (uint8_t *)(m5_mtp_slot_h(s, pos) + s->f->w->geo.n_embd);
+}
 
 static inline bool m5_d2d(void *dst, const void *src, uint64_t bytes, void *st)
 {
@@ -530,6 +584,15 @@ bool m5_mat_on(M5Forward *f, const GgufTensor *t, uint32_t rows, float *y, const
 bool m5_mat_pair(M5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
                  float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready);
 
+/* Target head by need (hip_m5_head.c): the copy, made once the experts are placed and only in what the budget leaves;
+   a decode step's rows left to their readers (false: score them now); KeptView's need */
+bool m5_head_make(M5Forward *f, uint64_t budget, char *err);
+bool m5_head_defer(M5Forward *f, uint32_t kept, bool read);
+bool m5_head_need(void *ctx, uint32_t slot, uint32_t n, float margin);
+/* where kept row `slot`'s draft picks come from: *y its scores, or *best the picks its screening made (a screened row's own
+   scores are mostly -inf). a row nobody read is scored whole first */
+bool m5_head_picks(M5Forward *f, uint32_t slot, const float **y, const uint8_t **best);
+
 typedef struct M5MoePrefetch
 {
   bool active;
@@ -537,6 +600,14 @@ typedef struct M5MoePrefetch
   uint32_t guess_k;
   MoeRoute rt;
 } M5MoePrefetch;
+
+/* A decode's merged launches (hip_m5_fuse.c; DESIGN.md, "the decode step's launches") */
+bool m5_merges(const M5Forward *f);
+bool m5_few_make(M5Forward *f);
+bool m5_ride_make(M5Forward *f, int l, uint32_t n, bool read, M5Ride *r);
+bool m5_inputs(M5Forward *f, const MvSlab *a, const MvSlab *b, uint32_t n);
+bool m5_ride_route(M5Forward *f, uint32_t n);
+bool m5_ride_moe(M5Forward *f, int l, uint32_t n, const float *mix_out);
 
 /* Streamed next-MoE-layer prompt read-ahead (hip_m5_ahead.c) */
 bool m5_ahead_queue(M5Forward *f, int layer_id, uint32_t n, uint32_t *gk_out);

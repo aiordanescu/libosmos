@@ -130,8 +130,7 @@ static int m5_s_parts(const void *seq, const void *head, bool is_mark, bool for_
   {
     if (n + 1 > cap)
       return -1;
-    p[n++] = state_part(s->mtp_pend_h + (uint64_t)((uint32_t)h->mtp_pend_pos % M5_RING_SLOTS) * (uint64_t)g->n_embd,
-                        (uint64_t)g->n_embd * M5_F);
+    p[n++] = state_part(m5_mtp_slot_h(s, h->mtp_pend_pos), (uint64_t)g->n_embd * M5_F + f->mtp_bands);
   }
   return n;
 }

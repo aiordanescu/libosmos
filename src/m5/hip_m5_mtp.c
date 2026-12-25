@@ -45,11 +45,24 @@ static bool mtp_block(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t max_po
          ops_rms_add_rms(f->mtp_x, f->sh_o, NULL, F->output_norm, g->rms_eps, D, n, h_out, f->st);
 }
 
+/* each lane's draft row from its hidden, its greatest id and that id's probability; `at` a lane's picks (mtp_bands) */
+static bool mtp_pick(M5Forward *f, uint32_t na, const float *h, const uint8_t *const *at)
+{
+  const uint32_t D = (uint32_t)f->w->geo.n_embd, V = (uint32_t)f->w->geo.n_vocab, dv = f->mtp_prefix;
+  const uint32_t ys = dv + f->mtp_bands;
+  const bool ok = f->mtp_head ? mv_strided(f->mtp_head_type, f->mtp_head, dv, D, h, D, na, f->logits, ys, f->st)
+                              : m5_mat(f, f->w->output, dv, D, h, na, f->logits, false);
+  if (f->mtp_bands)
+    return ok && bands_score_q4(f->mtp_head, V, D, dv, at, h, D, na, f->logits + dv, ys, f->st) &&
+           bands_top(f->logits, ys, V, dv, at, na, f->mtp_id_dev, f->mtp_p_dev, f->st);
+  return ok && q4x_top_fast(f->logits, dv, na, dv, f->mtp_id_dev, f->mtp_p_dev, f->mtp_top_scr, f->st);
+}
+
 #ifdef OSMOS_HAS_CUDA_GRAPHS
 typedef struct M5MtpCapCtx
 {
   M5Forward *f;
-  uint32_t na, graph_pos, dv, D;
+  uint32_t na, graph_pos;
   const float *in_h;
   float *out_h;
 } M5MtpCapCtx;
@@ -57,12 +70,7 @@ typedef struct M5MtpCapCtx
 static bool m5_mtp_capture(void *arg)
 {
   M5MtpCapCtx *c = arg;
-  return mtp_block(c->f, c->na, c->na, c->graph_pos, c->in_h, c->out_h) &&
-         (c->f->mtp_head
-              ? mv_strided(c->f->mtp_head_type, c->f->mtp_head, c->dv, c->D, c->out_h, c->D, c->na, c->f->logits, c->dv,
-                           c->f->st)
-              : m5_mat(c->f, c->f->w->output, c->dv, c->D, c->out_h, c->na, c->f->logits, false)) &&
-         q4x_top_fast(c->f->logits, c->dv, c->na, c->dv, c->f->mtp_id_dev, c->f->mtp_p_dev, c->f->mtp_top_scr, c->f->st);
+  return mtp_block(c->f, c->na, c->na, c->graph_pos, c->in_h, c->out_h) && mtp_pick(c->f, c->na, c->out_h, NULL);
 }
 #endif
 
@@ -72,7 +80,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
 {
   osmos_clear(err);
   if (f)
-    f->kv_full = false, f->rows = 0, f->kept_rows = 0;
+    f->kv_full = false, f->rows = 0, f->kept_rows = 0, f->head.rows = 0;
   if (!f || !f->has_mtp || !seqs || !y || !counts || !n_seqs || n_seqs > M5_MAX_RUNS || n_seqs > f->logit_rows ||
       (max_depth && (!drafts || !conf || stride < max_depth)))
     return osmos_fail(err, "m5_mtp_draft_all: invalid arguments or MTP disabled");
@@ -80,12 +88,11 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     return false;
 
   const M5Geometry *g = &f->w->geo;
-  const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
-  const uint32_t dv = M5_MTP_VOCAB < V ? M5_MTP_VOCAB : V; /* Tekken v15 BPE-frequency shortlist (0-ULP lossless) */
+  const uint32_t D = (uint32_t)g->n_embd;
   const uint32_t cap_d = max_depth < f->mtp_depth ? max_depth : f->mtp_depth;
   /* deterministic lane-scaled verify & draft cost (APU gfx1151 vs discrete Blackwell sm_120 curves) */
   const bool quant_dense = m5_type(f, f->w->output) != QTYPE_BF16;
-  const bool discrete = f->ledger && ledger_is_discrete(f->ledger);
+  const bool discrete = f->is_discrete;
   float row_cost = 0.0f, step_cost = 0.0f;
   const bool heavy_cpu = f->cpu != NULL && f->cpu_frac >= M5_CPU_OFFLOAD_MIN_FRAC;
   m5_mtp_depth_costs(n_seqs, discrete, f->n_stages ? f->n_stages : 1u, f->int4, quant_dense, heavy_cpu, &row_cost,
@@ -105,6 +112,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
   M5Seq *as[M5_MAX_RUNS];
   uint32_t who[M5_MAX_RUNS], limit[M5_MAX_RUNS], na = 0;
   int32_t tok[M5_MAX_RUNS], pos[M5_MAX_RUNS];
+  const uint8_t *at[M5_MAX_RUNS];
   float cum[M5_MAX_RUNS];
   DraftRound rd[M5_MAX_RUNS];
   KvSeqPages *r_sp[M5_MAX_RUNS];
@@ -146,8 +154,8 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     if (limit[i] > 0)
     {
       who[na] = i, as[na] = s, tok[na] = y[i], pos[na] = s->mtp_pos, cum[na] = 1.0f, rd[na] = draft_round_start();
-      const float *pend = s->mtp_pend_h + (uint64_t)((uint32_t)s->mtp_pend_pos % M5_RING_SLOTS) * D;
-      init_cp[na] = (M5TailCopy){in_h + (uint64_t)na * D, pend};
+      init_cp[na] = (M5TailCopy){in_h + (uint64_t)na * D, m5_mtp_slot_h(s, s->mtp_pend_pos)};
+      at[na] = m5_mtp_slot_at(s, s->mtp_pend_pos);
       na++;
     }
   }
@@ -174,11 +182,12 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
         ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
     const bool swapped = (in_h != f->mtp_in_h);
     const bool mtp_graph =
-        ok && !f->graphs_off && !g_osmos_calib_tap && f->whole && !f->probe && !f->cpu && na <= M5_MAX_RUNS;
+        ok && !f->graphs_off && !g_osmos_calib_tap && f->whole && !f->probe && !f->cpu && na <= M5_MAX_RUNS &&
+        !f->mtp_bands; /* a captured graph's lanes would keep one sequence's picks */
     bool graphed = false;
     if (mtp_graph)
     {
-      M5MtpCapCtx cap = {f, na, graph_pos, dv, D, in_h, out_h};
+      M5MtpCapCtx cap = {f, na, graph_pos, in_h, out_h};
 #ifdef __HIP_PLATFORM_AMD__
       const uint32_t warm_need = 2u;
 #else
@@ -191,10 +200,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
     if (!graphed)
 #endif
     {
-      ok = ok && mtp_block(f, na, na, max_pos, in_h, out_h) &&
-           (f->mtp_head ? mv_strided(f->mtp_head_type, f->mtp_head, dv, D, out_h, D, na, f->logits, dv, f->st)
-                        : m5_mat(f, f->w->output, dv, D, out_h, na, f->logits, false)) &&
-           q4x_top_fast(f->logits, dv, na, dv, f->mtp_id_dev, f->mtp_p_dev, f->mtp_top_scr, f->st);
+      ok = ok && mtp_block(f, na, na, max_pos, in_h, out_h) && mtp_pick(f, na, out_h, at);
     }
     /* wait even when a launch failed (as step_impl does): the membrane's holds end only once the stream drained */
     bool drained = gpu_stream_wait(f->wait_ev, f->st, true);
@@ -218,7 +224,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
       const uint32_t i = who[j];
       const int32_t id = f->mtp_id_host[j];
       const float p = f->mtp_p_host[j];
-      if (id < 0 || id >= (int32_t)dv || !draft_accept(p, conf_min, cum_min, &cum[j]) ||
+      if (id < 0 || id >= g->n_vocab || !draft_accept(p, conf_min, cum_min, &cum[j]) ||
           (f->draft_depth && !draft_depth_keep(&depth_cfg, p, &rd[j])))
         continue;
       drafts[(uint64_t)i * stride + (uint32_t)counts[i]] = id;
@@ -228,7 +234,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
         continue;
       src_idx[kept] = j;
       who[kept] = i, as[kept] = as[j], tok[kept] = id, pos[kept] = pos[j] + 1, cum[kept] = cum[j], rd[kept] = rd[j],
-      kept++;
+      at[kept] = at[j], kept++;
     }
     if (kept == na)
     {

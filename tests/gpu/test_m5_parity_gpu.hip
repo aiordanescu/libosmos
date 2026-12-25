@@ -10,9 +10,13 @@
 #include <vector>
 
 extern "C" {
+#include "osmos/gpu/kept.h"
+#include "osmos/gpu/ops.h"
 #include "osmos/m5/forward.h"
 #include "osmos/m5/weights.h"
+#include "osmos/mem/ledger.h"
 #include "osmos/model/gguf.h"
+#include "osmos/run/fit.h"
 }
 
 #define CHECK(cond)                                                              \
@@ -187,6 +191,15 @@ int main() {
   opts.kv_tokens = 4096;
   opts.no_draft_depth = true;
   opts.no_int8 = getenv("OSMOS_M5_NO_INT8") != nullptr;
+  const char* dense = getenv("OSMOS_M5_DENSE");  // "q8", "q5k": the dense matrices rounded at upload
+  if (dense) opts.dense_quant = !strcmp(dense, "q5k") ? OSMOS_DQ_Q5K : OSMOS_DQ_Q8;
+  const bool rounded = ov || dense;
+  const uint32_t head = opts.dense_quant == OSMOS_DQ_Q8 ? (uint32_t) QTYPE_Q8_0 : (uint32_t) w->output->type;
+  const bool screened = opts.dense_quant != OSMOS_DQ_Q5K && (head == QTYPE_Q8_0 || head == QTYPE_BF16);
+  // a screened head's build as the server's, with a ledger: without one a step is a captured graph, its head whole
+  OsmosLedger* ledger = screened ? ledger_create(FIT_RAM_FREE, err) : nullptr;
+  CHECK(!screened || ledger);
+  opts.ledger = ledger;
   M5Forward* f = m5_forward_create_with(w, &opts, err);
   if (!f) { fprintf(stderr, "m5_forward_create_with failed: %s\n", err); return 1; }
   printf("Loaded m5: %.2f GiB total (whole=%d, resident=%.1f%%, has_mtp=%d, depth=%u%s)\n",
@@ -198,7 +211,7 @@ int main() {
   CHECK(s != nullptr);
 
   // 1. Prefill (6 tokens) + verify all 5 block checkpoints
-  ProbeCtx pctx = {&g, g.n_prompt, 0, ov ? 0.990 : 0.999};
+  ProbeCtx pctx = {&g, g.n_prompt, 0, rounded ? 0.990 : 0.999};
   m5_forward_probe(f, ckpt_probe, &pctx);
   uint32_t plen = g.n_prompt;
   CHECK(m5_step(f, &s, &plen, 1, g.prompt_ids.data(), nullptr, err));
@@ -217,8 +230,9 @@ int main() {
   CHECK(m5_greedy(f, g.n_prompt - 1, 1, &top1, err));
   printf("Prefill: h_cos=%.6f logits_cos=%.6f top1=%d (golden=%d, logit=%.3f vs %.3f)\n",
          h_cos, l_cos, top1, g.decode_ids[0], plg_copy[top1], g.prefill_logits[g.decode_ids[0]]);
-  const double min_h_cos = ov ? 0.985 : (opts.no_int8 ? 0.9999 : 0.995);
-  const double min_l_cos = ov ? 0.990 : (opts.no_int8 ? 0.9999 : 0.998);
+  const bool q5k = opts.dense_quant == OSMOS_DQ_Q5K;  // against the BF16 golden: 0.965 and 0.966 at the least
+  const double min_h_cos = q5k ? 0.95 : rounded ? 0.985 : (opts.no_int8 ? 0.9999 : 0.995);
+  const double min_l_cos = q5k ? 0.95 : rounded ? 0.990 : (opts.no_int8 ? 0.9999 : 0.998);
   CHECK(h_cos > min_h_cos && l_cos > min_l_cos && top1 == g.decode_ids[0]);
 
   // 2. Test 3-step inline MoE MTP right after prefill!
@@ -263,7 +277,7 @@ int main() {
                                g.decode_logits[step].begin());
     printf("Decode %u: tok=%d -> next=%d (golden=%d) h_cos=%.6f l_cos=%.6f\n",
            step, cur, nxt, g_nxt, dh_cos, dl_cos);
-    if (ov && nxt != g_nxt) {
+    if (rounded && nxt != g_nxt) {
       float margin = g.decode_logits[step][g_nxt] - g.decode_logits[step][nxt];
       CHECK(dh_cos > min_h_cos && dl_cos > min_l_cos && margin < 0.5f);
     } else {
@@ -272,7 +286,7 @@ int main() {
     if (step == 0) step0_logits.assign(lg, lg + g.vocab);
     if (step + 1 == g.n_decode) pos10_lg.assign(lg, lg + g.vocab);
     dec_toks.push_back(cur);
-    cur = ov ? g_nxt : nxt;
+    cur = rounded ? g_nxt : nxt;
   }
 
   // 4. 0-ULP prefill(6) == token-by-token(1 x 6)!
@@ -441,6 +455,80 @@ int main() {
     for (size_t i = 0; i < plain_out.size(); i++) CHECK(spec_out[i] == plain_out[i]);
     printf("PASS 0-ULP speculative MTP verify == plain decode (%zu tokens, accepted %d/%d drafts)\n",
            spec_out.size(), total_acc, total_dr);
+  }
+
+  // 9a. The head left to its readers: greedy, sampled and whole rows of one step, in any order, a mask's gaps and a
+  // seeding between the step and the read - each what the whole rows of the same step give
+  {
+    const uint32_t V = g.vocab;
+    uint32_t l6 = 6, l5 = 5;
+    const int32_t five[5] = {top1, dec_toks[0], dec_toks[1], dec_toks[2], dec_toks[3]};
+    float* dfull = nullptr;
+    int32_t* did = nullptr;
+    void *am = nullptr, *ss = nullptr;
+    CHECK(hipMalloc(&dfull, (size_t) 5 * V * 4) == hipSuccess && hipMalloc(&did, 5 * 4) == hipSuccess &&
+          hipMalloc(&am, ops_argmax_scratch(5)) == hipSuccess && hipMalloc(&ss, ops_sample_scratch(5)) == hipSuccess);
+    CHECK(m5_seq_reset_to(s3, err) && m5_step(f, &s3, &l6, 1, g.prompt_ids.data(), nullptr, err));
+    auto again = [&](const bool* keep) {
+      CHECK(m5_seq_position(s3) == 6 || m5_seq_rollback(s3, 5));
+      CHECK(m5_step_mode(f, &s3, &l5, 1, five, nullptr, 0, keep, false, err));
+    };
+    std::vector<float> full;
+    again(nullptr);
+    for (uint32_t r = 0; r < 5; r++) {
+      const float* lg = m5_logits(f, r);
+      CHECK(lg != nullptr);
+      full.insert(full.end(), lg, lg + V);
+    }
+    CHECK(hipMemcpy(dfull, full.data(), full.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    const float u[5] = {0.11f, 0.93f, 0.5f, 0.99f, 0.3f}, margin = kept_margin(1.0f, 0.005f);
+    auto picks = [&](const float* y, uint32_t n, bool sampled, const float* us) {
+      std::vector<int32_t> id(n);
+      CHECK((sampled ? ops_sample_batch(y, V, n, V, 1.0f, 1.0f, 0, 0.005f, us, did, ss, m5_stream(f))
+                     : ops_argmax(y, V, n, V, did, am, m5_stream(f))) && hipStreamSynchronize((hipStream_t) m5_stream(f)) == hipSuccess);
+      CHECK(hipMemcpy(id.data(), did, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      return id;
+    };
+    auto dropped = [&](const float* row) {
+      std::vector<float> h(V);
+      CHECK(hipMemcpy(h.data(), row, (size_t) V * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      return (size_t) std::count(h.begin(), h.end(), -INFINITY);
+    };
+    const std::vector<int32_t> top = picks(dfull, 5, false, nullptr), drawn = picks(dfull, 5, true, u);
+    auto greedy = [&](uint32_t r, uint32_t n) {
+      int32_t id[5];
+      CHECK(m5_greedy(f, r, n, id, err));
+      for (uint32_t i = 0; i < n; i++) CHECK(id[i] == top[r + i]);
+    };
+    auto draw = [&](uint32_t r, uint32_t n) {
+      const KeptView k = m5_kept(f);
+      CHECK(kept_need(&k, r, n, margin));
+      const std::vector<int32_t> id = picks(kept_row(&k, r), n, true, u + r);
+      for (uint32_t i = 0; i < n; i++) CHECK(id[i] == drawn[r + i]);
+    };
+    auto whole = [&](uint32_t r) { check_bit_exact(m5_logits(f, r), &full[(size_t) r * V], V, "a row read whole"); };
+    again(nullptr);
+    greedy(0, 2);
+    const KeptView k = m5_kept(f);
+    const size_t gone = dropped(kept_row(&k, 0));
+    const bool screens = screened && !ledger_is_discrete(ledger);  // a discrete GPU keeps the whole head
+    CHECK(screens ? gone > V / 2 : gone == 0);
+    draw(2, 2), whole(4);              // one step's rows, a reader each
+    draw(0, 1), greedy(2, 2), whole(1), whole(3), whole(0), whole(2);
+    again(nullptr);
+    draw(0, 5), greedy(0, 5), draw(0, 5);
+    again(nullptr);
+    whole(3), greedy(0, 5), draw(0, 5);
+    CHECK(m5_seq_reset_to(s3, err) && m5_step(f, &s3, &l6, 1, g.prompt_ids.data(), nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s3, 0, 6, err));
+    const bool gaps[5] = {true, false, true, true, false};
+    again(gaps);
+    greedy(2, 1);
+    CHECK(m5_mtp_seed_seq(f, s3, 6, 11, err));  // the scratch the kept rows were gathered in, written over
+    draw(3, 1), whole(0), whole(3), whole(2);
+    CHECK(!m5_logits(f, 1) && !m5_logits(f, 4));
+    CHECK(hipFree(dfull) == hipSuccess && hipFree(did) == hipSuccess && hipFree(am) == hipSuccess && hipFree(ss) == hipSuccess);
+    printf("PASS 0-ULP rows by need (greedy, sampled, whole; %zu of %u scores never made)\n", gone, V);
   }
 
   // 9b. 0.34.2 Q1/Q2/Q7: MTP rollback-after-seed 0-ULP parity, spec=0->spec=1 fail-closed guard, & adversarial state/mark headers!
@@ -627,6 +715,7 @@ int main() {
     m5_forward_destroy(fs);
   }
 
+  ledger_destroy(ledger);
   m5_weights_destroy(w);
   if (ov) gguf_destroy(ov);
   gguf_destroy(gg);

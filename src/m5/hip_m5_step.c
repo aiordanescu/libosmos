@@ -1,5 +1,6 @@
 /* Mistral 5 forward step, vision embedding spans, kept logits & greedy pick (osmos/m5/forward.h) */
 #include <hip/hip_runtime_api.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -16,8 +17,11 @@
 
 static bool kept_settle(void *ctx)
 {
-  const M5Forward *f = ctx;
-  return gpu_stream_wait(f->wait_ev, f->st, true);
+  M5Forward *f = ctx;
+  const bool ok = gpu_stream_wait(f->wait_ev, f->st, true);
+  if (ok)
+    f->stream_idle = true;
+  return ok;
 }
 
 static bool embed_with_spans(M5Forward *f, uint32_t n, const M5Span *spans, uint32_t n_spans, char *err)
@@ -94,7 +98,7 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
 {
   osmos_clear(err);
   if (f)
-    f->kv_full = false, f->rows = 0, f->kept_rows = 0, f->last_n_spans = 0;
+    f->kv_full = false, f->rows = 0, f->kept_rows = 0, f->last_n_spans = 0, f->head.rows = 0;
   if (!f || !seqs || !lens || !tokens || !n_seqs || n_seqs > M5_MAX_RUNS)
     return osmos_fail(err, "m5: invalid step arguments or past M5_MAX_RUNS");
   if (n_spans && !f->vision)
@@ -226,8 +230,8 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   const uint32_t graph_pos =
       ix_bucket ? (ix_bucket - 1u) : (g->ix_topk > 0 ? (uint32_t)g->ix_topk - 1u : 0u);
   const uint32_t graph_max_len = n - n_seqs + 1u;
-  const bool use_graph = ok && !graphed && !f->graphs_off && !g_osmos_calib_tap && f->whole && !read && !n_spans &&
-                         !f->probe && !f->tap && !f->cpu && dense_kept;
+  const bool use_graph = ok && !graphed && !f->graphs_off && !f->head.q4 && !g_osmos_calib_tap && f->whole && !read &&
+                         !n_spans && !f->probe && !f->tap && !f->cpu && dense_kept;
   const bool graph_head = use_graph && f->n_stages == 1u;
   if (use_graph)
   {
@@ -271,8 +275,9 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
     if (ok && clean_flags)
       ok = m5_seen(f, "head_x", -1, f->h_out, (uint64_t)n * D, false);
 
-    /* 4. Output LM head for kept rows (skipped when a secondary stage already flagged overflow or router fault) */
-    if (ok && kept && clean_flags)
+    /* 4. Output LM head for kept rows (skipped when a secondary stage already flagged overflow or router fault), or
+       left to their readers (hip_m5_head.c) */
+    if (ok && kept && clean_flags && !m5_head_defer(f, kept, read))
     {
       f->x16 = f->x16_head;
       const float *h_src = dense_kept ? f->h_out : kept_gather_device(f->h_out, D, f->slot, n, kept, f->hx, f->st);
@@ -295,6 +300,7 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   const int32_t fault = ok ? f->pin_flags[1] : 0;
   if (!ok || over || fault)
   {
+    f->head.rows = 0;
     char rerr[OSMOS_ERR] = "";
     bool all_drained = drained;
     if (f->n_stages > 1u)
@@ -378,7 +384,7 @@ KeptView m5_kept(const M5Forward *f)
   KeptView k = {0};
   if (f)
     k = (KeptView){f->slot, f->rows, f->logits, (uint32_t)f->w->geo.n_vocab, f->ids, f->argmax, f->st, f->pin_ids,
-                   kept_settle, (void *)f};
+                   kept_settle, (void *)f, m5_head_need};
   return k;
 }
 
@@ -389,6 +395,9 @@ const float *m5_logits(const M5Forward *f, uint32_t row)
   const uint32_t V = (uint32_t)f->w->geo.n_vocab;
   M5Forward *fm = (M5Forward *)f;
   if (!kept_ensure_pin_logits(&fm->bufs, fm->ledger, &fm->pin_logits, &fm->fixed_bytes, fm->logit_rows, V, NULL))
+    return NULL;
+  const KeptView k = m5_kept(f);
+  if (!kept_need(&k, row, 1u, INFINITY) || !kept_settle(fm))
     return NULL;
   const int32_t sl = f->slot[row];
   float *dst = f->pin_logits + (uint64_t)sl * V;

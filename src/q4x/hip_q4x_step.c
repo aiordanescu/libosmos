@@ -937,7 +937,7 @@ void q4x_kept_view(const Q4xForward *f, KeptView *k)
   *k = (KeptView){0};
   if (f) /* (the picks' scratch: b->tok is always max_tokens * 4 and free between steps) */
     *k = (KeptView){f->b.slot, f->max_tokens, f->b.logits, (uint32_t)f->w->geo.n_vocab, f->b.tok, f->b.top_part, f->s0,
-                    f->b.pin_ids, q4x_kept_settle, (void *)f};
+                    f->b.pin_ids, q4x_kept_settle, (void *)f, NULL};
 }
 
 bool q4x_kept(const Q4xForward *f, uint32_t row)

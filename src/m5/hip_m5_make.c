@@ -66,6 +66,13 @@ void m5_stage_init_fields(M5Forward *f, const M5Weights *w, const M5Options *o, 
   f->has_calib = o->calib != NULL;
   f->calib_id = o->calib ? o->calib->identity : 0ull;
   f->q8 = !o->no_int8 && q8_enabled();
+  if (ledger)
+    f->is_discrete = ledger_is_discrete(ledger);
+  else
+  {
+    GpuDeviceInfo info;
+    f->is_discrete = gpu_device_info(dev, &info) && !info.integrated;
+  }
   /* On unified APUs (ROCm HSA AQL queues), eager dispatch already overlaps on coherent host-mapped queues while
      hipGraphInstantiate (~30-50 ms per verify shape) and graph node barriers regress multi-lane decode (-1.4% to -3.5%).
      Keep the 64-entry LRU graph cache active for discrete GPUs (PCIe launch latency). */
@@ -253,6 +260,8 @@ static uint64_t compute_identity(const M5Forward *f)
   h = fnv_u64((uint64_t)g->gdp_qk_heads, h), h = fnv_u64((uint64_t)g->gdp_qk_dim, h);
   h = fnv_u64((uint64_t)g->gdp_v_dim, h), h = fnv_u64((uint64_t)g->gdp_conv, h);
   h = fnv_u64((uint64_t)g->gdp_householder, h), h = fnv_u64((uint64_t)f->has_mtp, h);
+  if (f->mtp_bands) /* the ring's row (hip_m5_state.c) carries its picks */
+    h = fnv_u64(((uint64_t)f->mtp_prefix << 32) | f->mtp_bands, h);
   uint32_t dmin_bits = 0;
   memcpy(&dmin_bits, &g->gdp_decay_min, 4);
   h = fnv_u64((uint64_t)dmin_bits, h);
@@ -464,6 +473,9 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
       ok = m5_stage_setup_experts(st, sb, o->picks, err) && m5_stream_bufs_make(st, err);
       if (ok)
         st->fixed_bytes += (st->bufs.bytes - bufs_before) + st->ex.w4.bytes;
+      const uint64_t head_before = st->bufs.bytes;
+      ok = ok && m5_head_make(st, sb, err);
+      st->fixed_bytes += st->bufs.bytes - head_before;
     }
     if (n_stages > 1u)
       (void)hipSetDevice(f->device_id);
