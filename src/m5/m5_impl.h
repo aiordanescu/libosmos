@@ -10,6 +10,7 @@
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mat_dispatch.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/mv.h"
 #include "osmos/gpu/moe_stage_gpu.h"
 #include "osmos/gpu/overflow.h"
 #include "osmos/gpu/quant.h"
@@ -68,6 +69,14 @@ typedef struct M5MtpF32
   const float *sc_norm, *router_bias, *lat_norm;
 } M5MtpF32;
 
+/* the target head by need (hip_m5_head.c): its Q4_0 copy and bounds (NULL: every row the full head's, in the step) */
+typedef struct M5Head
+{
+  void *q4, *bounds, *scratch;
+  uint32_t rows;             /* the last step's kept rows left to their readers, or 0 */
+  float have[MV_MAX_TOKENS]; /* a row's scores so far: HEAD_NONE, HEAD_ROUGH, the margin it is exact to (inf: all) */
+} M5Head;
+
 struct M5Forward
 {
   OsmosLedger *ledger;
@@ -107,6 +116,7 @@ struct M5Forward
   void *j_mtp_dsa, *j_mtp_moe;
   void *mtp_head;         /* quantized shortlist lm_head [M5_MTP_VOCAB, D] for draft-only proposal */
   uint32_t mtp_head_type; /* QTYPE_Q4_0 or QTYPE_Q8_0 (0 = use full w->output) */
+  M5Head head;
   M5LayerF32 lf[M5_MAX_LAYERS];
   M5MtpF32 mf;
   const float *out_norm_f, *out_res_read_f;
@@ -529,6 +539,12 @@ bool m5_mat_on(M5Forward *f, const GgufTensor *t, uint32_t rows, float *y, const
                bool read, bool *ready);
 bool m5_mat_pair(M5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, const GgufTensor *t1, uint32_t rows1,
                  float *y1, const float *x, uint32_t cols, uint32_t n, bool read, bool *ready);
+
+/* Target head by need (hip_m5_head.c): the copy, made once the experts are placed and only in what the budget leaves;
+   a decode step's rows left to their readers (false: score them now); KeptView's need */
+bool m5_head_make(M5Forward *f, uint64_t budget, char *err);
+bool m5_head_defer(M5Forward *f, uint32_t kept, bool read);
+bool m5_head_need(void *ctx, uint32_t slot, uint32_t n, float margin);
 
 typedef struct M5MoePrefetch
 {

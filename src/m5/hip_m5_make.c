@@ -464,6 +464,9 @@ M5Forward *m5_forward_create_with(const M5Weights *w, const M5Options *o, char e
       ok = m5_stage_setup_experts(st, sb, o->picks, err) && m5_stream_bufs_make(st, err);
       if (ok)
         st->fixed_bytes += (st->bufs.bytes - bufs_before) + st->ex.w4.bytes;
+      const uint64_t head_before = st->bufs.bytes;
+      ok = ok && m5_head_make(st, sb, err);
+      st->fixed_bytes += st->bufs.bytes - head_before;
     }
     if (n_stages > 1u)
       (void)hipSetDevice(f->device_id);
