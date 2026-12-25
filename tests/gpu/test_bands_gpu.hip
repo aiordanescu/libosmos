@@ -1,6 +1,6 @@
 // the draft head's bands (osmos/gpu/bands.h): the picks against the host's argmax a band (ties, NaN, -inf, no row), the
 // scores bit for bit the same rows of the full Q4_0 head's mv_strided for 1 .. 8 rows, the pick and its probability bit
-// for bit q4x_top's on the same row. needs a gfx1151; skipped (77) without one.
+// for bit q4x_top's on the same row. needs a GPU; skipped (77) without one.
 #include <cmath>
 #include <limits>
 #include <random>

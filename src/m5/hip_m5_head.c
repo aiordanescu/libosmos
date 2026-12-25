@@ -19,7 +19,7 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
   const GgufTensor *t = f->w->output;
   const uint32_t D = (uint32_t)f->w->geo.n_embd, V = (uint32_t)f->w->geo.n_vocab;
   const uint32_t ty = m5_type(f, t);
-  if (f->n_stages != 1u || !f->whole || f->is_discrete || !m5_head_shape(ty, V, D))
+  if (f->n_stages != 1u || !f->whole || !m5_merges(f) || !f->graphs_off || !m5_head_shape(ty, V, D))
     return true;
   const uint64_t q4 = (uint64_t)V * (D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES, bounds = m5_head_bound_bytes(V, D);
   const uint64_t scratch = m5_head_scratch(M5_HEAD_MAX_ROWS), built = f->fixed_bytes + f->pinned_bytes;

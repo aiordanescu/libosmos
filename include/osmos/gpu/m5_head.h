@@ -32,9 +32,9 @@ m5_head_bound_bytes, m5_head_bounds
   both sums' F32 rounding in it. queued on stream; made once a matrix.
 
 m5_head_scratch, m5_head_screen
-  y [rows][V], mv_strided's scores of x [rows][cols] through q4 (1 .. 8 rows), rewritten in place: an id whose bound
-  is within margin of the row's greatest score has mv_strided's own Q8_0 score, its bits - whatever the rows beside
-  it - and every other id -inf. so every score at most margin under the greatest is there; a NaN score is never
+  y [rows][V], mv_strided's scores of x [rows][cols] through q4 (1 .. M5_HEAD_MAX_ROWS rows), rewritten in place: an id
+  whose bound is within margin of the row's greatest score has mv_strided's own exact score, its bits - whatever the
+  rows beside it - and every other id -inf. so every score at most margin under the greatest is there; a NaN score is never
   dropped (an input or a row that is not finite is not bounded: its ids are all scored). kept, or NULL: [rows] the
   ids scored added to it. best, or NULL: [rows][V / 32] the place in every 32 ids of q4's greatest score, as
   bands_pick picks (osmos/gpu/bands.h), before it is written over. false: nothing or part of it queued - an argument missing, a margin under 0 or NaN, a shape

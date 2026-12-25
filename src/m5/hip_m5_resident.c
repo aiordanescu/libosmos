@@ -411,7 +411,7 @@ static bool build_mtp_head(M5Forward *f, char *err)
   const uint32_t dqt = m5_dq_type(f, f->w->output);
   if (dqt != QUANT_Q5_KR && !quant_known(dqt ? dqt : f->w->output->type))
     return true;
-  const uint32_t bands = !f->is_discrete ? bands_count(V, M5_MTP_PREFIX) : 0u;
+  const uint32_t bands = m5_merges(f) ? bands_count(V, M5_MTP_PREFIX) : 0u;
   const bool want_bands = bands && (bands % (uint32_t)M5_F == 0u);
   const uint32_t dv = want_bands ? V : f->mtp_prefix;
   if (dqt == QUANT_Q5_KR)

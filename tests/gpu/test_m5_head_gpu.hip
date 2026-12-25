@@ -374,7 +374,18 @@ static void margins() {
   }
   CHECK(kept_margin(1.0f, 0.0f) == INFINITY && kept_margin(NAN, 0.5f) == INFINITY && kept_margin(1.0f, NAN) == INFINITY &&
         kept_margin(1.0f, 1e-42f) == INFINITY && kept_margin(0.0f, 0.5f) == INFINITY);
-  std::printf("  kept_margin: 2000000 draws under min_p past it; no bound without a min_p\n");
+  // kept_need: multi-row asks must reject non-contiguous or unkept slots before invoking the settle callback
+  int32_t slots[4] = {0, 1, 3, -1};
+  int called = 0;
+  KeptView kv = {};
+  kv.slot = slots, kv.rows = 4, kv.settle_ctx = &called;
+  kv.need = [](void* ctx, uint32_t slot0, uint32_t n, float margin) -> bool {
+    *(int*) ctx += (int) (slot0 + n + (margin == 0.0f ? 1 : 0));
+    return true;
+  };
+  CHECK(!kept_need(&kv, 0, 3, 0.0f) && !kept_need(&kv, 2, 2, 0.0f) && !kept_need(&kv, 3, 1, 0.0f) && called == 0);
+  CHECK(kept_need(&kv, 0, 2, 0.0f) && called == 3);
+  std::printf("  kept_margin + kept_need: 2000000 draws under min_p past it; non-contiguous slots refused\n");
 }
 
 int main() {
