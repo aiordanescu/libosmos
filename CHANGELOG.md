@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### NemoChonk Nano: a cheaper draft step (`include/osmos/gpu/bands.h`, `kernels/{bands.hip,top.h}`, `src/m5/`)
+
+- **The MTP draft head reads 69 MB in place of 226 on unified memory:** the first 32,768 ids and one candidate for every 32 ids past them, the one the target's last row liked best (the idea is Crucible's). A draft step is 1.12 ms in place of 1.75 on `gfx1151`; drafted answers run 3-5% faster at one conversation, with the same tokens. Ids past 131,072 can now be drafted.
+- The draft head is 226 MB larger, and a conversation saved by an earlier build on unified memory is read again once. Discrete GPUs keep the 131,072-id head.
+- `M5_MTP_STEP_Q8` re-measured for the new step (0.065 -> 0.037).
+
 ## [0.37.1]: Engine-Wide Deterministic Performance & Multi-Agent Concurrency Sweep
 
 Engine-wide deterministic performance and multi-agent concurrency pass targeting shared HIP matmul/quant kernels, **Muse-Glimmer 1.5 (`mg`)**, **NemoChonk Nano 95B-A7B (`m5`)**, **Qwen4-35B-A3B (`q4x`)**, and **`osmos-serve`** multi-lane scheduling on AMD Strix Halo (`gfx1151`, ROCm 7.2) while preserving strict **0-ULP determinism** (`plain == drafted`, `S=1 == S=2..16`, `--against v0.37.0` bit-exact), **0 new kernel register spills** (and eliminating two pre-existing spills), and **0 leaked GPU/pinned/host bytes**.

@@ -25,11 +25,19 @@ static bool zero_paged(void *slab, const int32_t *pages, uint64_t row_bytes, uin
   return true;
 }
 
-static float *mtp_slot_ptr(const M5Seq *s, int32_t pos)
+/* a step's row's logits while they are still the step's (a draft writes over them): NULL when none were kept */
+static const float *kept_logits(const M5Forward *f, uint32_t row)
 {
-  const uint64_t D = (uint64_t)s->f->w->geo.n_embd;
-  return s->mtp_pend_h + (uint64_t)((uint32_t)pos % M5_RING_SLOTS) * D;
+  return row < f->rows && f->slot[row] >= 0 ? f->logits + (uint64_t)f->slot[row] * (uint64_t)f->w->geo.n_vocab : NULL;
 }
+
+/* n positions' ring rows: the hiddens copied, the draft head's picks made from their logits */
+static bool save_tail(M5Forward *f, const M5TailCopy *h, const BandsPick *pick, uint32_t n)
+{
+  return m5_copy_rows(h, n, (uint32_t)f->w->geo.n_embd, f->st) &&
+         (!f->mtp_bands || bands_pick(pick, n, (uint32_t)f->w->geo.n_vocab, f->mtp_prefix, f->st));
+}
+_Static_assert(M5_TAIL_BATCH_MAX <= BANDS_MAX_ROWS, "a tail batch's picks in one launch");
 
 /* Overwrite seeded token embeddings in f->mtp_tmp with the last step's vision rows (matching mtp.py) */
 static bool apply_seed_spans(M5Forward *f, M5Seq *const *seqs, const int32_t *pstart, const int32_t *to, uint32_t ntodo)
@@ -170,7 +178,7 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
       const bool held = s->mtp_pend_pos == ps - 1 && s->mtp_pend_slot[(uint32_t)(ps - 1) % M5_RING_SLOTS] == ps - 1;
       if (held)
       {
-        seed_cp[n_seed_cp++] = (M5TailCopy){dst, mtp_slot_ptr(s, ps - 1)};
+        seed_cp[n_seed_cp++] = (M5TailCopy){dst, m5_mtp_slot_h(s, ps - 1)};
         if (n_seed_cp == M5_TAIL_BATCH_MAX)
           ok = m5_copy_rows(seed_cp, n_seed_cp, (uint32_t)D, f->st), n_seed_cp = 0;
       }
@@ -187,8 +195,9 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
   bool launched = (off > 0);
   if (ok && off > 0)
     ok = m5_ctrl_sync(f) && mtp_seed_kv(f, todo, t_ps, t_to, ntodo, kv_seq, off, read);
-  /* Save up to M5_RING_SLOTS tail trunk hiddens into each sequence's mtp_pend_h ring in batched GPU launches */
+  /* Save up to M5_RING_SLOTS tail trunk hiddens into each sequence's ring in batched GPU launches */
   M5TailCopy tail_batch[M5_TAIL_BATCH_MAX];
+  BandsPick tail_pick[M5_TAIL_BATCH_MAX];
   uint32_t n_tail = 0;
   for (uint32_t i = 0; ok && i < ntodo; i++)
   {
@@ -197,18 +206,19 @@ bool m5_mtp_seed_all(M5Forward *f, M5Seq *const *seqs, const int32_t *from, cons
     const int32_t tail_lo = tail_end - (int32_t)M5_RING_SLOTS > t_from[i] ? tail_end - (int32_t)M5_RING_SLOTS : t_from[i];
     for (int32_t p = tail_lo; ok && p < tail_end; p++)
     {
-      const uint32_t row_at = (uint32_t)(p - s->step_pos0);
-      tail_batch[n_tail++] = (M5TailCopy){mtp_slot_ptr(s, p), f->h_out + (uint64_t)(s->step_off + row_at) * D};
+      const uint32_t row = s->step_off + (uint32_t)(p - s->step_pos0);
+      tail_pick[n_tail] = (BandsPick){kept_logits(f, row), m5_mtp_slot_at(s, p)};
+      tail_batch[n_tail++] = (M5TailCopy){m5_mtp_slot_h(s, p), f->h_out + (uint64_t)row * D};
       if (n_tail == M5_TAIL_BATCH_MAX)
       {
-        ok = m5_copy_rows(tail_batch, n_tail, (uint32_t)D, f->st);
+        ok = save_tail(f, tail_batch, tail_pick, n_tail);
         launched = true, n_tail = 0;
       }
     }
   }
   if (ok && n_tail > 0)
   {
-    ok = m5_copy_rows(tail_batch, n_tail, (uint32_t)D, f->st);
+    ok = save_tail(f, tail_batch, tail_pick, n_tail);
     launched = true;
   }
   if (launched)
