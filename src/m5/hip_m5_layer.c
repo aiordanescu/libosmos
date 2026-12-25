@@ -41,7 +41,7 @@ bool m5_dsa_run(M5Forward *f, const M5DsaTensors *dt, const float *ix_qnw, const
       const MvOut ix_out = {f->dsa_ik, ID, ID};
       const MvSlab qkv = {m5_type(f, dt->q), D, j_dsa, x_in, D, 3u, outs};
       const MvSlab ixk = {m5_type(f, dt->ix_k), D, m5_dev(f, dt->ix_k), x_in, D, 1u, &ix_out};
-      ix_in = !m5_is_w4a4(f, dt->ix_k) && ixk.type == QTYPE_BF16;
+      ix_in = m5_merges(f) && !m5_is_w4a4(f, dt->ix_k) && ixk.type == QTYPE_BF16;
       ok = m5_inputs(f, &qkv, ix_in ? &ixk : &(MvSlab){0}, n);
     }
     else if (!m5_is_w4a4(f, dt->k) && !m5_is_w4a4(f, dt->v) &&
@@ -218,7 +218,8 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
   bool og_ready = og_side;
   const bool prenorm = gdp_prenorm_ok(f);
   const bool chunk_gdp = prenorm && read && n_seqs == 1u && n > 256u;
-  const bool scan = !read && !f->probe && m5_gdp_scan_ok(n, f->d_conv, (uint32_t)g->gdp_conv, H, K, V, P);
+  const bool scan =
+      !read && !f->probe && m5_merges(f) && m5_gdp_scan_ok(n, f->d_conv, (uint32_t)g->gdp_conv, H, K, V, P);
   const M5GdpScan gs = {f->gdp_qkv_in, F->gdp_qkv_conv, F->gdp_a_log, F->gdp_dt_bias, f->gdp_z, F->gdp_o_norm,
                         f->gdp_qkv_out, f->gdp_decay, f->gdp_beta, f->gdp_o, f->gdp_og, f->d_conv, H,
                         g->gdp_decay_min, g->rms_eps};

@@ -565,6 +565,7 @@ typedef struct M5MoePrefetch
 } M5MoePrefetch;
 
 /* A decode's merged launches (hip_m5_fuse.c; DESIGN.md, "the decode step's launches") */
+bool m5_merges(const M5Forward *f);
 bool m5_few_make(M5Forward *f);
 bool m5_ride_make(M5Forward *f, int l, uint32_t n, bool read, M5Ride *r);
 bool m5_inputs(M5Forward *f, const MvSlab *a, const MvSlab *b, uint32_t n);

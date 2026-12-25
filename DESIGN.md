@@ -10207,8 +10207,10 @@ the routed experts', which start from `x_sc`, ready since the block before. So a
   while the mixer runs has its own allocation (`M5FewBufs`, 8 rows, 0.7 MiB). `h_out` and the overflow flag are the prompt
   path's; a decode's merged launches touch neither. `x_sc` is read in launch 1 only and written in 7.
 - **Conditions.** Asked once, before a block's first launch (`m5_ride_make`): not a prompt's read, 1 to 8 rows, experts
-  whole on the GPU, no CPU offload, probe, tap, adapter or `--int4`, and every merged kernel has the types. Else the experts
-  run in launches of their own after the mixer; its inputs and scan are still merged at 1 to 8 rows (the scan not for a probe). The calibration tap and CUDA refuse every merged kernel.
+  whole on the GPU, no probe, tap, adapter or `--int4`, and every merged kernel has the types. Else the experts run in
+  launches of their own after the mixer; its inputs and scan are still merged at 1 to 8 rows (the scan not for a probe).
+  The calibration tap has the projections apart. A discrete GPU (so CPU offload and several GPUs) and CUDA run every
+  launch as before (`m5_merges`): none was here to measure on.
 - **Registers.** A kernel has the registers of its worst branch, so the larger body of a pair must keep its waves an EU:
   the experts' kernels stay at 16 (96 VGPRs) and the projection beside them unrolls less to fit. No kernel spills.
 - **Credit.** Crucible (Apache-2.0) runs this model with the router beside the mixer's inputs, the routing beside its scan

@@ -8,11 +8,21 @@
 #include "osmos/gpu/q8.h"
 #include "osmos/gpu/route.h"
 
+/* measured on unified memory only: a discrete GPU (CPU offload, several GPUs) and CUDA run every launch apart */
+bool m5_merges(const M5Forward *f)
+{
+#ifdef __HIP_PLATFORM_AMD__
+  return !ledger_is_discrete(f->ledger);
+#else
+  return (void)f, false;
+#endif
+}
+
 bool m5_few_make(M5Forward *f)
 {
   const M5Geometry *g = &f->w->geo;
   M5FewBufs *b = &f->few;
-  if (!f->n_moe_slots || !f->whole || !f->q8 || f->int4 || f->cpu_frac > 0.0f)
+  if (!m5_merges(f) || !f->n_moe_slots || !f->whole || !f->q8 || f->int4 || f->cpu_frac > 0.0f)
     return true;
   const uint64_t n = MV_MAX_TOKENS, nk = n * (uint64_t)g->n_used, L = (uint64_t)g->latent_dim, ffe = (uint64_t)g->ff_exp;
   const GpuArenaSlice s[] = {
@@ -125,7 +135,7 @@ bool m5_inputs(M5Forward *f, const MvSlab *a, const MvSlab *b, uint32_t n)
     s[k++] = *b;
   if (f->ride)
     s[k++] = f->ride->in;
-  if (mv_slabs_ok(s, k, n))
+  if (m5_merges(f) && mv_slabs_ok(s, k, n))
     return mv_slabs(s, k, n, f->st);
   for (uint32_t i = 0; i < k; i++)
     if (!apart(&s[i], n, f->st))
