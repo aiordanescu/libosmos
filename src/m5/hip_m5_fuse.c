@@ -1,7 +1,7 @@
 /* Mistral 5: a decode's merged launches (DESIGN.md, "the decode step's launches"). a MoE block's experts ride with its
    mixer: router and lat_down beside the mixer's inputs, the routing beside its recurrence, the experts' up beside its
    output, their down beside the wide residual, their gather beside the shared expert's up. every condition is asked
-   before the block's first launch, so a block is wholly this or wholly the separate launches: same rows, same bits */
+   before the block's first launch: its experts ride whole or run after the mixer, the same bits either way */
 #include "m5_impl.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/mv.h"
