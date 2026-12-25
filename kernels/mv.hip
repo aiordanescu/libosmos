@@ -298,7 +298,7 @@ bool by_tokens(const void* w, uint32_t rows, uint32_t cols, const float* x, uint
       }
     }
     if constexpr (T == quant::kQ4_0) {
-      if (n_tok > 16 && n_tok <= 24 && rows < cols)
+      if (n_tok > 16 && n_tok <= 24)
         return call_wide<T, kWideQ8_24.r, kWideQ8_24.nw>(w, rows, cols, x, xs, n_tok, out, s);
       return call_wide<T, kWideQ8_16.r, kWideQ8_16.nw>(w, rows, cols, x, xs, n_tok, out, s);
     }

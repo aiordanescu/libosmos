@@ -8,6 +8,7 @@
 #include "osmos/gpu/bands.h"
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/graph.h"
+#include "osmos/gpu/m5_head.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/m5_fuse.h"
 #include "osmos/gpu/mat_dispatch.h"
@@ -95,9 +96,9 @@ typedef struct M5Ride
 typedef struct M5Head
 {
   void *q4, *slab, *bounds, *scratch; /* q4: mtp_head itself when that is every row (mtp_bands) */
-  uint8_t *best;               /* [MV_MAX_TOKENS][V / BANDS_IDS] a screened row's picks (mtp_bands, else NULL) */
-  uint32_t rows;             /* the last step's kept rows left to their readers, or 0 */
-  float have[MV_MAX_TOKENS]; /* a row's scores so far: HEAD_NONE, HEAD_ROUGH, the margin it is exact to (inf: all) */
+  uint8_t *best;               /* [M5_HEAD_MAX_ROWS][V / BANDS_IDS] a screened row's picks (mtp_bands, else NULL) */
+  uint32_t rows;               /* the last step's kept rows left to their readers, or 0 */
+  float have[M5_HEAD_MAX_ROWS]; /* a row's scores so far: HEAD_NONE, HEAD_ROUGH, the margin it is exact to (inf: all) */
 } M5Head;
 
 struct M5Forward

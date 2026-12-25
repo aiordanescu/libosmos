@@ -71,7 +71,7 @@ struct Head {
     if (!dw) dw = gpu<Block>(w.size()), q4 = gpu<uint8_t>((size_t) V * D / B * 18), bounds = gpu<uint8_t>(m5_head_bound_bytes(V, D));
     up(dw, w);
     CHECK(quant_dequant(QTYPE_Q8_0, dw, (uint64_t) V * D, f, nullptr) && quant_pack_q4_0(f, (uint64_t) V * D, q4, nullptr));
-    CHECK(m5_head_bounds(dw, q4, V, D, bounds, nullptr) && hipDeviceSynchronize() == hipSuccess && hipFree(f) == hipSuccess);
+    CHECK(m5_head_bounds(QTYPE_Q8_0, dw, q4, V, D, bounds, nullptr) && hipDeviceSynchronize() == hipSuccess && hipFree(f) == hipSuccess);
   }
   std::vector<float> copy_row(uint32_t i) {
     float* f = gpu<float>(D);
@@ -111,7 +111,7 @@ static void check(Head& h, const char* what, const std::vector<float>& x, uint32
       BandsPick pk[kRows];
       for (uint32_t i = 0; i < k; i++) pk[i] = {y + (size_t) i * V, at + (size_t) i * bands};
       CHECK(mv_strided(QTYPE_Q4_0, h.q4, V, D, xr, D, k, y, V, nullptr) && bands_pick(pk, k, V, BANDS_IDS, nullptr) &&
-            m5_head_screen(h.dw, h.bounds, V, D, xr, k, margin, y, scr, kept, best, nullptr) &&
+            m5_head_screen(QTYPE_Q8_0, h.dw, h.bounds, V, D, xr, k, margin, y, scr, kept, best, nullptr) &&
             hipDeviceSynchronize() == hipSuccess);
       const std::vector<uint8_t> hb = down(best, (size_t) k * V / BANDS_IDS), ha = down(at, (size_t) k * bands);
       for (uint32_t i = 0; i < k; i++)
@@ -263,13 +263,93 @@ static void plain(uint32_t V, uint32_t D) {
     up(y, rough);
     BandsPick pk = {y, at};
     CHECK(bands_pick(&pk, 1, V, BANDS_IDS, nullptr));
-    CHECK(m5_head_screen(h.dw, h.bounds, V, D, dx, 1, 0.0f, y, scr, nullptr, best, nullptr) &&
+    CHECK(m5_head_screen(QTYPE_Q8_0, h.dw, h.bounds, V, D, dx, 1, 0.0f, y, scr, nullptr, best, nullptr) &&
           hipDeviceSynchronize() == hipSuccess);
     const std::vector<uint8_t> hb = down(best, V / BANDS_IDS), ha = down(at, bands);
     CHECK(hb[1] == 0 && ha[0] == 0);
-    CHECK(!m5_head_screen(h.dw, h.bounds, V, D, dx + 1, 1, 0.0f, y, scr, nullptr, best, nullptr));  // misaligned x
+    CHECK(!m5_head_screen(QTYPE_Q8_0, h.dw, h.bounds, V, D, dx + 1, 1, 0.0f, y, scr, nullptr, best, nullptr));  // misaligned x
     for (void* q : {(void*) dx, (void*) y, scr, (void*) best, (void*) at}) CHECK(hipFree(q) == hipSuccess);
   }
+}
+
+// BF16 head screening + multi-tile (> 8 rows, up to M5_HEAD_MAX_ROWS = 24) bit-exactness against mv_strided(BF16)
+static void check_bf16_and_wide(uint32_t V, uint32_t D) {
+  auto f2bf = [](float v) -> uint16_t {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+  };
+  auto bf2f = [](uint16_t b) -> float {
+    uint32_t u = (uint32_t) b << 16;
+    float v;
+    std::memcpy(&v, &u, 4);
+    return v;
+  };
+  std::vector<uint16_t> w((size_t) V * D);
+  for (uint16_t& v : w) v = f2bf(0.02f * uniform());
+  for (uint32_t j = 0; j < D; j++) w[(size_t) (V - 1) * D + j] = w[(size_t) (V / 2) * D + j] = w[(size_t) 17 * D + j];
+  uint16_t* dw = gpu<uint16_t>(w.size());
+  uint8_t* q4 = gpu<uint8_t>((size_t) V * D / B * 18);
+  uint8_t* bounds = gpu<uint8_t>(m5_head_bound_bytes(V, D));
+  float* tmp = gpu<float>((size_t) V * D);
+  up(dw, w);
+  CHECK(quant_dequant(QTYPE_BF16, dw, (uint64_t) V * D, tmp, nullptr) &&
+        quant_pack_q4_0(tmp, (uint64_t) V * D, q4, nullptr) &&
+        m5_head_bounds(QTYPE_BF16, dw, q4, V, D, bounds, nullptr) && hipDeviceSynchronize() == hipSuccess &&
+        hipFree(tmp) == hipSuccess);
+
+  const uint32_t kWide = M5_HEAD_MAX_ROWS;
+  std::vector<float> x((size_t) kWide * D);
+  const uint32_t like[6] = {17, 1, V - 2, V / 4, 4097, 17};  // repeated winners test cross-row weight sharing!
+  for (uint32_t r = 0; r < kWide; r++) {
+    const uint32_t id = like[r % 6];
+    for (uint32_t j = 0; j < D; j++)
+      x[(size_t) r * D + j] = 200.0f * bf2f(w[(size_t) id * D + j]) / (0.02f * 0.02f * D) * 0.3f + 0.02f * uniform();
+  }
+  float *dx = gpu<float>(x.size()), *full = gpu<float>((size_t) kWide * V), *y = gpu<float>((size_t) kWide * V);
+  void *scr = gpu<uint8_t>(m5_head_scratch(kWide)), *am = gpu<uint8_t>(ops_argmax_scratch(kWide)),
+       *ss = gpu<uint8_t>(ops_sample_scratch(kWide));
+  int32_t* ids = gpu<int32_t>(kWide);
+  uint32_t* kept = gpu<uint32_t>(kWide);
+  uint8_t* best = gpu<uint8_t>((size_t) kWide * V / BANDS_IDS);
+  up(dx, x);
+  const uint32_t sizes[] = {1, 2, 4, 8, 9, 12, 16, 20, 24};
+  for (uint32_t n : sizes) {
+    CHECK(mv_strided(QTYPE_BF16, dw, V, D, dx, D, n, full, V, nullptr) && hipDeviceSynchronize() == hipSuccess);
+    const std::vector<float> f = down(full, (size_t) n * V);
+    for (int m = -1; m < 2; m++) {
+      const Sampling* s = m < 0 ? nullptr : &kSampled[m];
+      const float margin = s ? kept_margin(s->t, s->min_p) : 0.0f;
+      CHECK(hipMemset(kept, 0, n * 4) == hipSuccess);
+      CHECK(mv_strided(QTYPE_Q4_0, q4, V, D, dx, D, n, y, V, nullptr) &&
+            m5_head_screen(QTYPE_BF16, dw, bounds, V, D, dx, n, margin, y, scr, kept, best, nullptr) &&
+            hipDeviceSynchronize() == hipSuccess);
+      const std::vector<float> g = down(y, (size_t) n * V);
+      for (uint32_t i = 0; i < n; i++) {
+        float top = -INFINITY;
+        for (uint32_t j = 0; j < V; j++) top = fmaxf(top, f[(size_t) i * V + j]);
+        for (uint32_t j = 0; j < V; j++) {
+          const float a = f[(size_t) i * V + j], b = g[(size_t) i * V + j];
+          const bool same = !std::memcmp(&a, &b, 4) || (a != a && b != b);
+          CHECK(same || (b == -INFINITY && (double) a < (double) top - (double) margin));
+        }
+      }
+      float u[M5_HEAD_MAX_ROWS];
+      for (uint32_t i = 0; i < n; i++) u[i] = ops_draw_uniform(19, i);
+      std::vector<int32_t> p0, p1;
+      CHECK((s ? ops_sample_batch(full, V, n, V, s->t, s->top_p, s->top_k, s->min_p, u, ids, ss, nullptr)
+               : ops_argmax(full, V, n, V, ids, am, nullptr)) && hipDeviceSynchronize() == hipSuccess);
+      p0 = down(ids, n);
+      CHECK((s ? ops_sample_batch(y, V, n, V, s->t, s->top_p, s->top_k, s->min_p, u, ids, ss, nullptr)
+               : ops_argmax(y, V, n, V, ids, am, nullptr)) && hipDeviceSynchronize() == hipSuccess);
+      p1 = down(ids, n);
+      CHECK(p0 == p1);
+    }
+  }
+  for (void* p : {(void*) dw, (void*) q4, (void*) bounds, (void*) dx, (void*) full, (void*) y, scr, am, ss, (void*) ids, (void*) kept, (void*) best})
+    CHECK(hipFree(p) == hipSuccess);
+  std::printf("  BF16 + multi-row (1..24 rows, shared winners): exact scores, greedy and sampled picks\n");
 }
 
 // every score under zero (a common direction in the rows, x against it), one row of a norm far past the rest
@@ -305,15 +385,17 @@ int main() {
     return 77;
   }
   margins();
-  CHECK(m5_head_shape(QTYPE_Q8_0, 262144, 3072) && !m5_head_shape(QTYPE_Q4_0, 262144, 3072) &&
-        !m5_head_shape(QTYPE_Q8_0, 262144 + 32, 3072) && !m5_head_shape(QTYPE_Q8_0, 262144, 4096) &&
-        !m5_head_shape(QTYPE_Q8_0, 0, 3072) && !m5_head_shape(QTYPE_Q8_0, 262144, 3072 - 32));
+  CHECK(m5_head_shape(QTYPE_Q8_0, 262144, 3072) && m5_head_shape(QTYPE_BF16, 262144, 3072) &&
+        !m5_head_shape(QTYPE_Q4_0, 262144, 3072) && !m5_head_shape(QTYPE_Q8_0, 262144 + 32, 3072) &&
+        !m5_head_shape(QTYPE_Q8_0, 262144, 4096) && !m5_head_shape(QTYPE_Q8_0, 0, 3072) &&
+        !m5_head_shape(QTYPE_Q8_0, 262144, 3072 - 32));
   edge(16384, 3072, 0.0);
   edge(8192, 1024, 0.0);
   edge(16384, 3072, kept_margin(1.0f, 0.005f));
   cancel(16384, 3072);
   plain(16384, 3072);
   negative(8192, 2048);
+  check_bf16_and_wide(16384, 3072);
   std::printf("[test_m5_head_gpu] ok\n");
   return 0;
 }

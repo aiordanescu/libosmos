@@ -22,10 +22,10 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
   if (f->n_stages != 1u || !f->whole || f->is_discrete || !m5_head_shape(ty, V, D))
     return true;
   const uint64_t q4 = (uint64_t)V * (D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES, bounds = m5_head_bound_bytes(V, D);
-  const uint64_t scratch = m5_head_scratch(MV_MAX_TOKENS), built = f->fixed_bytes + f->pinned_bytes;
+  const uint64_t scratch = m5_head_scratch(M5_HEAD_MAX_ROWS), built = f->fixed_bytes + f->pinned_bytes;
   const bool shared = f->mtp_bands && f->mtp_head && f->mtp_head_type == QTYPE_Q4_0; /* gpu_q4_rows of the same rows */
   const uint64_t w_row = gpu_tensor_bytes_dq(t, m5_dq_type(f, t)) / V; /* the device's row, not the file's (--q8-dense) */
-  const uint64_t best = f->mtp_bands ? (uint64_t)MV_MAX_TOKENS * (V / BANDS_IDS) : 0u;
+  const uint64_t best = f->mtp_bands ? (uint64_t)M5_HEAD_MAX_ROWS * (V / BANDS_IDS) : 0u;
   M5Head *h = &f->head;
   const GpuArenaSlice slices[] = {
       {&h->bounds, bounds},
@@ -53,7 +53,7 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
     return osmos_clear(err), true; /* tight budget: fall back to full head */
   }
   gpu_arena_carve(slab, 0, slices, sizeof slices / sizeof *slices);
-  if (!m5_head_bounds(m5_dev(f, t), q4_use, V, D, h->bounds, f->st) || !gpu_stream_drain(f->st))
+  if (!m5_head_bounds(ty, m5_dev(f, t), q4_use, V, D, h->bounds, f->st) || !gpu_stream_drain(f->st))
   {
     (void)ledger_free(f->ledger, slab);
     if (q4_own)
@@ -83,7 +83,7 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
 bool m5_head_defer(M5Forward *f, uint32_t kept, bool read)
 {
   M5Head *h = &f->head;
-  if (!h->q4 || read || kept > MV_MAX_TOKENS || f->probe || f->tap || g_osmos_calib_tap)
+  if (!h->q4 || read || kept > M5_HEAD_MAX_ROWS || f->probe || f->tap || g_osmos_calib_tap)
     return false;
   h->rows = kept;
   for (uint32_t i = 0; i < kept; i++)
@@ -128,8 +128,8 @@ bool m5_head_need(void *ctx, uint32_t slot, uint32_t n, float margin)
   else if (full)
     ok = ok && m5_mat(f, f->w->output, V, D, x + (uint64_t)slot * D, n, f->logits + (uint64_t)slot * V, false);
   if (!full)
-    ok = ok && m5_head_screen(m5_dev(f, f->w->output), h->bounds, V, D, x + (uint64_t)slot * D, n, margin,
-                              f->logits + (uint64_t)slot * V, h->scratch, NULL,
+    ok = ok && m5_head_screen(m5_type(f, f->w->output), m5_dev(f, f->w->output), h->bounds, V, D, x + (uint64_t)slot * D,
+                              n, margin, f->logits + (uint64_t)slot * V, h->scratch, NULL,
                               h->best ? h->best + (uint64_t)slot * (V / BANDS_IDS) : NULL, f->st);
   for (uint32_t i = slot; i < slot + n; i++)
     h->have[i] = full ? INFINITY : margin;
