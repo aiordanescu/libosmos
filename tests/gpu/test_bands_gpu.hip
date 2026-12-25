@@ -115,6 +115,27 @@ int main() {
   }
   std::printf("  picks of a draft row: q4x_top's bits, as token ids\n");
 
+  // out-of-range band places (e.g. corrupt state payload with at[b] >= 32) must mask to [0, 31] without OOB GPU read
+  {
+    std::vector<uint8_t> dirty = hat;
+    dirty[kBands - 1] = 0xFFu;
+    dirty[0] = 35u;
+    uint8_t* ddirty = up(dirty);
+    const uint8_t* dat[1] = {ddirty};
+    CHECK(mv_strided(QTYPE_Q4_0, dw, kPrefix, kCols, dx, kCols, 1, y, kDraft, nullptr));
+    CHECK(bands_score_q4(dw, kV, kCols, kPrefix, dat, dx, kCols, 1, y + kPrefix, kDraft, nullptr));
+    std::vector<float> yd = down(y, kDraft);
+    CHECK(std::memcmp(&yd[kPrefix], &hf[kPrefix + (35u & 31u)], 4) == 0);
+    CHECK(std::memcmp(&yd[kDraft - 1], &hf[kPrefix + (kBands - 1) * BANDS_IDS + (0xFFu & 31u)], 4) == 0);
+    yd[kDraft - 1] = 400.0f;
+    CHECK(hipMemcpy(y, yd.data(), kDraft * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(bands_top(y, kDraft, kV, kPrefix, dat, 1, id, p, nullptr));
+    const std::vector<int32_t> id_d = down(id, 1);
+    CHECK(id_d[0] == (int32_t) (kPrefix + (kBands - 1) * BANDS_IDS + 31u));
+    CHECK(hipFree(ddirty) == hipSuccess);
+  }
+  std::printf("  dirty band places (at[b] >= 32): masked safely without OOB read\n");
+
   // refusals: nothing queued
   CHECK(!bands_pick(pk, 0, kV, kPrefix, nullptr) && !bands_pick(pk, BANDS_MAX_ROWS + 1, kV, kPrefix, nullptr));
   CHECK(!bands_pick(pk, 1, kV, kV, nullptr) && !bands_pick(nullptr, 1, kV, kPrefix, nullptr));

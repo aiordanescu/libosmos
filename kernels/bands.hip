@@ -49,7 +49,7 @@ __global__ __launch_bounds__(kThreads) void score_q4_kernel(const uint8_t* __res
   constexpr quant::Type T = quant::kQ4_0;
   const uint32_t b = band_of(), t = blockIdx.y, lane = threadIdx.x % 32u;
   if (b >= bands) return;
-  const uint32_t rid[1] = {prefix + b * BANDS_IDS + places.at[t][b]};
+  const uint32_t rid[1] = {prefix + b * BANDS_IDS + ((uint32_t) places.at[t][b] & (BANDS_IDS - 1u))};
   const uint8_t* base[1] = {quant::row_base<T>(w, rid[0], cols)};
   const float* xt = x + (uint64_t) t * xs;
   const uint32_t chunks = cols / quant::kChunk, whole = chunks / (32u * kInFlight) * (32u * kInFlight);

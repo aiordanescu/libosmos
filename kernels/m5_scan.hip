@@ -104,7 +104,7 @@ extern "C" bool m5_route_few_ok(const M5RouteFew* r) {
 extern "C" bool m5_gdp_scan_ok(uint32_t n_tok, uint32_t d_conv, uint32_t k_conv, uint32_t n_heads, uint32_t k_dim,
                                uint32_t v_dim, uint32_t n_hh) {
 #if defined(__CUDACC__)
-  return false;
+  return (void) n_tok, (void) d_conv, (void) k_conv, (void) n_heads, (void) k_dim, (void) v_dim, (void) n_hh, false;
 #else
   return n_tok && n_tok <= M5_SCAN_MAX_TOKENS && k_conv == 4u && k_dim == K && v_dim == V && n_hh == P && n_heads &&
          d_conv == n_heads * (K + P * K + P * V) && !(d_conv & 127u);

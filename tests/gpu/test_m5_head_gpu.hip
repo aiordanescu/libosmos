@@ -251,6 +251,25 @@ static void plain(uint32_t V, uint32_t D) {
   h.row(V / 5)[1].d = (_Float16) NAN, h.row(V / 5 + 1)[0].d = (_Float16) INFINITY;
   h.load();
   check_all(h, "NaN and infinite weights", x);
+  // NaN at lane 0 beside -inf at lane 1..31 in rough scores: rescore's `best` must match bands_pick (lane 0)
+  {
+    const uint32_t bands = bands_count(V, BANDS_IDS);
+    float *dx = gpu<float>(D), *y = gpu<float>(V);
+    void* scr = gpu<uint8_t>(m5_head_scratch(1));
+    uint8_t *best = gpu<uint8_t>(V / BANDS_IDS), *at = gpu<uint8_t>(bands);
+    std::vector<float> rough(V, -INFINITY);
+    rough[BANDS_IDS + 0] = NAN;  // lane 0 NaN, lanes 1..31 -inf
+    up(dx, std::vector<float>(x.begin(), x.begin() + D));
+    up(y, rough);
+    BandsPick pk = {y, at};
+    CHECK(bands_pick(&pk, 1, V, BANDS_IDS, nullptr));
+    CHECK(m5_head_screen(h.dw, h.bounds, V, D, dx, 1, 0.0f, y, scr, nullptr, best, nullptr) &&
+          hipDeviceSynchronize() == hipSuccess);
+    const std::vector<uint8_t> hb = down(best, V / BANDS_IDS), ha = down(at, bands);
+    CHECK(hb[1] == 0 && ha[0] == 0);
+    CHECK(!m5_head_screen(h.dw, h.bounds, V, D, dx + 1, 1, 0.0f, y, scr, nullptr, best, nullptr));  // misaligned x
+    for (void* q : {(void*) dx, (void*) y, scr, (void*) best, (void*) at}) CHECK(hipFree(q) == hipSuccess);
+  }
 }
 
 // every score under zero (a common direction in the rows, x against it), one row of a norm far past the rest

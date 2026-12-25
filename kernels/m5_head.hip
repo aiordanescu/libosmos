@@ -23,8 +23,8 @@ constexpr uint32_t kBlockChunks = M5_HEAD_BLOCK / quant::kChunk;
 // scores together by gamma(101) (|w| + |q|) |x| < 1.21e-5 |w| |x| + 6.1e-6 |e| |x|. The norms' own sums round as
 // often: both allowances are taken wider than that by half again
 constexpr float kNormUp = 1.0001f, kRoundUp = 2.0e-5f;
-// added to each norm: covers squares and products under F32's normal range (their sum under 2^-137)
-constexpr float kTiny = 0x1p-60f;
+// added to each norm: covers squares and products under F32's normal range (including under FTZ)
+constexpr float kTiny = 0x1p-56f;
 // a norm past this is not bounded (its sums could overflow): infinite, so its ids are all scored exactly
 constexpr float kHuge = 1e15f;
 
@@ -156,7 +156,8 @@ __global__ __launch_bounds__(kThreads) void rescore_kernel(const uint8_t* __rest
   const float rough = row[i], cut = s->cut;
   const float2 radius = b.radius[i];
   if (best) {
-    const uint32_t top = __ballot(rough == wave_max(rough));  // (none: all NaN)
+    const float rv = rough > -INFINITY ? rough : -INFINITY;
+    const uint32_t top = __ballot(rv == wave_max(rv));
     if (!lane) best[((uint64_t) r * V + i) / kWave] = (uint8_t) (top ? __ffs(top) - 1 : 0);
   }
   bool in = !(fmaf(s->norm, radius.x, rough) < cut);
@@ -208,7 +209,8 @@ extern "C" bool m5_head_bounds(const void* w, const void* q4, uint32_t V, uint32
 extern "C" bool m5_head_screen(const void* w, const void* bounds, uint32_t V, uint32_t cols, const float* x,
                                uint32_t rows, float margin, float* y, void* scratch, uint32_t* kept, uint8_t* best,
                                void* stream) {
-  if (!w || !bounds || !x || !y || !scratch || !rows || !(margin >= 0.0f) || !m5_head_shape(QTYPE_Q8_0, V, cols))
+  if (!w || !bounds || !x || !launches::a16(x) || !y || !scratch || !rows || rows > 65535u || !(margin >= 0.0f) ||
+      !m5_head_shape(QTYPE_Q8_0, V, cols))
     return false;
   Row* side = (Row*) scratch;
   float* peaks = (float*) (side + rows);

@@ -17,8 +17,11 @@
 
 static bool kept_settle(void *ctx)
 {
-  const M5Forward *f = ctx;
-  return gpu_stream_wait(f->wait_ev, f->st, true);
+  M5Forward *f = ctx;
+  const bool ok = gpu_stream_wait(f->wait_ev, f->st, true);
+  if (ok)
+    f->stream_idle = true;
+  return ok;
 }
 
 static bool embed_with_spans(M5Forward *f, uint32_t n, const M5Span *spans, uint32_t n_spans, char *err)
@@ -297,6 +300,7 @@ static bool step_impl(M5Forward *f, M5Seq *const *seqs, const uint32_t *lens, ui
   const int32_t fault = ok ? f->pin_flags[1] : 0;
   if (!ok || over || fault)
   {
+    f->head.rows = 0;
     char rerr[OSMOS_ERR] = "";
     bool all_drained = drained;
     if (f->n_stages > 1u)

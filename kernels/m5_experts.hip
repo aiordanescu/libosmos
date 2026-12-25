@@ -157,6 +157,10 @@ Experts experts_of(const M5Experts* e, uint32_t a_row) {
 // the entries that can hold a row, and those of 5 rows and more among them (the tables are by count, the most first)
 uint32_t entries(const M5Experts* e) { return e->max_entries && e->max_entries < e->n ? e->max_entries : e->n; }
 bool many(const M5Experts* e) { return e->max_cnt > kFew && e->n > kFew; }
+uint32_t many_entries(const M5Experts* e) {
+  const uint32_t m = e->n / (kFew + 1u), cap = entries(e);
+  return m < cap ? m : cap;
+}
 
 }  // namespace
 #endif
@@ -165,8 +169,8 @@ extern "C" bool m5_experts_up_slab_ok(const M5Experts* e, const MvSlab* s, uint3
 #if defined(__CUDACC__)
   return (void) e, (void) s, (void) n_tok, false;
 #else
-  return experts_ok(e, 16) && !(e->rows % LANE_Q8_VALUES) && s && up_slab_wins(s->type, n_tok) && e->max_cnt <= n_tok &&
-         !g_osmos_calib_tap;
+  return experts_ok(e, 16) && !(e->rows % LANE_Q8_VALUES) && s && s->cols && !(s->cols % quant::kQ32) &&
+         up_slab_wins(s->type, n_tok) && e->max_cnt <= n_tok && !g_osmos_calib_tap;
 #endif
 }
 
@@ -203,7 +207,7 @@ extern "C" bool m5_experts_up_slab(const M5Experts* e, float clamp_scale, const 
                                  : go(nt, std::integral_constant<quant::Type, kMXFP8>{});
   });
   if (!ok || !many(e)) return ok;
-  q8::up_crelu2_multi_16_kernel<kMXFP4, 8, 12><<<dim3(x.a_row, e->n / (kFew + 1u)), q8::kWave * kUpWaves, 0, st>>>(
+  q8::up_crelu2_multi_16_kernel<kMXFP4, 8, 12><<<dim3(x.a_row, many_entries(e)), q8::kWave * kUpWaves, 0, st>>>(
       x.w, x.cnt, x.xrow, x.xin, x.rows, x.cols, x.q, x.d, clamp_scale, inv, scale, hq, hqd, kFew, (int32_t) e->max_cnt);
   return launches::ok();
 #endif
@@ -237,8 +241,9 @@ extern "C" bool m5_experts_down_wide(const M5Experts* e, float* y, uint32_t ys, 
     down_wide_kernel<1><<<grid, q8::kWave * kDownWaves, 0, st>>>(x, y, ys, w);
   else
     down_wide_kernel<kFew><<<grid, q8::kWave * kDownWaves, 0, st>>>(x, y, ys, w);
-  if (!launches::ok() || !many(e)) return launches::ok();
-  q8::group_tok_multi_32_kernel<kMXFP4, 8, 12><<<dim3(x.a_row, e->n / (kFew + 1u)), q8::kWave * kDownWaves, 0, st>>>(
+  const bool ok = launches::ok();
+  if (!ok || !many(e)) return ok;
+  q8::group_tok_multi_32_kernel<kMXFP4, 8, 12><<<dim3(x.a_row, many_entries(e)), q8::kWave * kDownWaves, 0, st>>>(
       x.w, x.cnt, x.xrow, x.xin, x.rows, x.cols, x.q, x.d, y, ys, kFew, (int32_t) e->max_cnt);
   return launches::ok();
 #endif

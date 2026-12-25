@@ -66,6 +66,13 @@ void m5_stage_init_fields(M5Forward *f, const M5Weights *w, const M5Options *o, 
   f->has_calib = o->calib != NULL;
   f->calib_id = o->calib ? o->calib->identity : 0ull;
   f->q8 = !o->no_int8 && q8_enabled();
+  if (ledger)
+    f->is_discrete = ledger_is_discrete(ledger);
+  else
+  {
+    GpuDeviceInfo info;
+    f->is_discrete = gpu_device_info(dev, &info) && !info.integrated;
+  }
   /* On unified APUs (ROCm HSA AQL queues), eager dispatch already overlaps on coherent host-mapped queues while
      hipGraphInstantiate (~30-50 ms per verify shape) and graph node barriers regress multi-lane decode (-1.4% to -3.5%).
      Keep the 64-entry LRU graph cache active for discrete GPUs (PCIe launch latency). */

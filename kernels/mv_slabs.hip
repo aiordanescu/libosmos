@@ -41,6 +41,8 @@ extern "C" bool mv_slabs_ok(const MvSlab* s, uint32_t n, uint32_t n_tok) {
   return (void) s, (void) n, (void) n_tok, false;
 #else
   if (!s || n < 2 || n > MV_SLABS_MAX || !n_tok || n_tok > MV_MAX_TOKENS) return false;
+  for (uint32_t i = 0; i < n; i++)
+    if (!s[i].cols || s[i].cols % quant::kQ32) return false;
   for (uint32_t i = 1; i < n; i++)
     if (s[i].type != QTYPE_BF16) return false;
   if (__builtin_expect(g_osmos_calib_tap != nullptr, 0)) return false;  // it reads x a matrix at a time: mv_joint's

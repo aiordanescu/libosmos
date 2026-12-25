@@ -12,7 +12,7 @@
 bool m5_merges(const M5Forward *f)
 {
 #ifdef __HIP_PLATFORM_AMD__
-  return !ledger_is_discrete(f->ledger);
+  return !f->is_discrete;
 #else
   return (void)f, false;
 #endif

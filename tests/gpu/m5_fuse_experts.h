@@ -36,6 +36,12 @@ static void test_experts() {
                                r.xq.p, r.xqd.p, 1.7f, r.wsel.p, hqa.p, hda.p, nullptr));
       CHECK(mv_joint(ty, sw, HV, xo.p, HV, nt, la, 2, nullptr));
       const M5Experts eu = {QTYPE_MXFP4, wup, r.cnt.p, r.xrow.p, r.gidx.p, nk, chunk, cap, FF, LAT, r.xq.p, r.xqd.p};
+      if (nt == NT && (v & 1)) {
+        // verify deterministic cnt >= 5 coverage so the 2nd launch (many(e)) in up_slab & down_wide is exercised
+        std::vector<int32_t> hcnt(nk);
+        CHECK(hipMemcpy(hcnt.data(), r.cnt.p, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hcnt[0] >= 5);
+      }
       const bool takes = v & 2 ? nt >= 2 && nt <= 4 : nt <= 6;
       CHECK(m5_experts_up_slab_ok(&eu, &slab, nt) == takes);
       CHECK(m5_experts_up_slab(&eu, 1.7f, r.wsel.p, hqb.p, hdb.p, &slab, nt, nullptr) == takes);

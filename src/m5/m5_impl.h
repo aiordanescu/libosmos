@@ -94,7 +94,7 @@ typedef struct M5Ride
 /* the target head by need (hip_m5_head.c): its Q4_0 copy and bounds (NULL: every row the full head's, in the step) */
 typedef struct M5Head
 {
-  void *q4, *bounds, *scratch; /* q4: mtp_head itself when that is every row (mtp_bands) */
+  void *q4, *slab, *bounds, *scratch; /* q4: mtp_head itself when that is every row (mtp_bands) */
   uint8_t *best;               /* [MV_MAX_TOKENS][V / BANDS_IDS] a screened row's picks (mtp_bands, else NULL) */
   uint32_t rows;             /* the last step's kept rows left to their readers, or 0 */
   float have[MV_MAX_TOKENS]; /* a row's scores so far: HEAD_NONE, HEAD_ROUGH, the margin it is exact to (inf: all) */
@@ -108,7 +108,7 @@ struct M5Forward
   uint32_t d_conv;        /* GDP conv channels: H*K + H*P*K + H*P*V = 11264 */
   uint32_t ix_chunk;      /* max tokens per m5_dsa_ix_select chunk */
   uint32_t attn_chunk;    /* max tokens per m5_dsa_attn chunk (caps split-K scratch <= M5_ATTN_SCR_CAP_BYTES) */
-  bool whole, q8, kv_full, has_mtp, draft_depth, vision, kv_q4;
+  bool whole, q8, kv_full, has_mtp, draft_depth, vision, kv_q4, is_discrete;
   M5KvFmt kv_fmt, mtp_kv_fmt;
   bool int4, int4_dense, w4a4_experts;
   uint8_t *w4_m, *w4_ov;
