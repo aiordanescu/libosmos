@@ -436,7 +436,7 @@ static const float *row_of(const Osmos *e, uint32_t row)
 {
   const KeptView k = kept_of(e);
   const float *dev = kept_row(&k, row);
-  if (!dev || (k.settle && !k.settle(k.settle_ctx)))
+  if (!dev || !kept_need(&k, row, 1, INFINITY) || (k.settle && !k.settle(k.settle_ctx)))
     return NULL;
   return dev;
 }
@@ -469,7 +469,7 @@ bool osmos_greedy_except(Osmos *e, uint32_t row, const int32_t *except, uint32_t
   const float *dev = kept_row(&k, row);
   if (!dev)
     return osmos_fail(err, "the row's logits not kept");
-  if (!sample_wait(&k, (hipStream_t)k.stream) ||
+  if (!kept_need(&k, row, 1, INFINITY) || !sample_wait(&k, (hipStream_t)k.stream) ||
       hipMemcpy(e->row, dev, (size_t)e->vocab * sizeof *e->row, hipMemcpyDeviceToHost) != hipSuccess)
     return osmos_fail(err, "a GPU call failed (a row's logits)");
   *id = answer_best(e->row, e->vocab, except, n);
@@ -522,6 +522,15 @@ static bool kept_contiguous(const Osmos *e, uint32_t row0, uint32_t rows, KeptVi
   return true;
 }
 
+/* the rows' view, their scores as far as s draws from them */
+static bool kept_drawable(const Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, KeptView *k,
+                          char err[OSMOS_ERR])
+{
+  return sampling_valid(s, err) && kept_contiguous(e, row0, rows, k, err) &&
+         (kept_need(k, row0, rows, kept_margin(s->temperature, s->min_p)) ||
+          osmos_fail(err, "a GPU call failed (the rows' scores)"));
+}
+
 bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampling *s, uint64_t pos0, int32_t *ids,
                         char err[OSMOS_ERR])
 {
@@ -533,7 +542,7 @@ bool osmos_sample_batch(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampl
   if (!e || !ids || !rows)
     return osmos_fail(err, "no engine or rows");
   KeptView k;
-  if (!kept_contiguous(e, row0, rows, &k, err))
+  if (!kept_drawable(e, row0, rows, s, &k, err))
     return false;
   return draw_batch_u(e, k.logits + (uint64_t)k.slot[row0] * k.V, rows, k.V, &k, s, NULL, NULL, pos0, ids, err);
 }
@@ -549,7 +558,7 @@ bool osmos_sample_rows(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampli
   if (!e || !seeds || !pos || !ids || !rows)
     return osmos_fail(err, "no engine, seeds, positions, or rows");
   KeptView k;
-  if (!kept_contiguous(e, row0, rows, &k, err))
+  if (!kept_drawable(e, row0, rows, s, &k, err))
     return false;
   return draw_batch_u(e, k.logits + (uint64_t)k.slot[row0] * k.V, rows, k.V, &k, s, seeds, pos, 0, ids, err);
 }
@@ -573,7 +582,8 @@ bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_
   const size_t bytes = (size_t)e->vocab * sizeof *e->drow;
   static const float ninf = -__builtin_inff();
   const hipStream_t st = (hipStream_t)k.stream;
-  if (hipMemcpyAsync(e->drow, dev, bytes, hipMemcpyDeviceToDevice, st) != hipSuccess)
+  if (!kept_need(&k, row, 1, INFINITY) ||
+      hipMemcpyAsync(e->drow, dev, bytes, hipMemcpyDeviceToDevice, st) != hipSuccess)
     return osmos_fail(err, "a GPU call failed (a row's copy)");
   for (uint32_t i = 0; i < n; i++)
     if (except[i] >= 0 && (uint32_t)except[i] < e->vocab &&
