@@ -6,7 +6,7 @@
 
 - A target step of 1 to 8 rows runs each MoE block's experts in the same launches as its GDP or sparse attention: 559
   launches to 303 on a plain step, the same bits. Strix Halo, one conversation: plain 34.2 to 36.1 tok/s (+5.5%), drafted
-  code 55.26 to 58.66 (+6.2%), prose 47.57 to 50.57 (+6.3%), list 59.54 to 62.89 (+5.6%). No new register spills.
+  code 55.26 to 58.63 (+6.1%), prose 47.57 to 50.50 (+6.2%), list 59.54 to 63.01 (+5.8%). No new register spills.
 - SSD streaming, adapters and `--int4` keep the experts apart and merge the mixer's own launches; prompts, more than 8 rows,
   discrete GPUs (CPU offload, several GPUs) and CUDA run every launch as before.
 
