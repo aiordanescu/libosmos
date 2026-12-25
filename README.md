@@ -13,7 +13,7 @@ New here? Follow the [quick start](#quick-start). Want the numbers first? Jump t
 > ### This fork: what it adds to upstream libosmos
 >
 > [aiordanescu/libosmos](https://github.com/aiordanescu/libosmos) branch **`strix`** tracks upstream
-> [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) tag `v0.37.1` (`ec56a641`).
+> [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) `v0.37.2` (`6dd128d6`).
 > Our Strix Halo runs one model at a time on port 8081. Muse-Glimmer-1.5-30B uses W4A8,
 > DFlash-2, vision and the `--liberated` adapter. Qwen4-35B-A3B uses stock GSQ-RCO IQ3_XXS, inline MTP and vision.
 > Both use one lane and 1M context. DeepSeek-V4.1-Flash-1214 uses `osmos-evo-1214-s`,
@@ -24,9 +24,8 @@ New here? Follow the [quick start](#quick-start). Want the numbers first? Jump t
 > | Feature | What it does | Measured (Strix Halo) | Upstream |
 > |---|---|---|---|
 > | Nemotron-Labs-Cascade-3-30B-A3B (experimental) | NVIDIA's Mamba-2, attention and MoE model (18.9 GB) in [its own engine process](tools/cascade3/README.md), started by `osmos-api`: chats, tools, sampling, one conversation at a time. Not one of our stacks | 279-token prompt: first token 0.55 s, then 53 tok/s; 131,084 tokens read in 423 s | [#155](https://github.com/mrsirg97-rgb/libosmos/pull/155), in review |
-> | NemoChonk Nano decodes faster | On one Strix Halo GPU, no setting: the experts run in the same GPU launches as the attention beside them, the drafter's word head reads 69 MB instead of 226, and the main word head reads exactly only the ids that could be picked (ideas from [Crucible](https://github.com/jaedync/crucible-strix-halo), none of its code). Our Nano stack runs it | same tokens; drafted code / prose / list 55 / 48 / 60 > 69 / 53 / 67 tok/s, sampled answers +15%, without drafts 34 > 38 | [#172](https://github.com/mrsirg97-rgb/libosmos/pull/172), in review |
 >
-> Upstream now (were this fork's rows): `--liberated` for DeepSeek-1214 (#157) and Muse-Glimmer (#161), generalized to every family as a runtime adapter
+> Upstream now (were this fork's rows): NemoChonk Nano's faster decode (#172) in v0.37.2, which also takes it to the lossless and IQ1_M packs; `--liberated` for DeepSeek-1214 (#157) and Muse-Glimmer (#161), generalized to every family as a runtime adapter
 > (#166, `--adapter`) in v0.37.0; a cancelled long read that goes on from its last kept state (#163) in v0.35.4; the start two chats share kept as its own saved conversation (#159, #160;
 > opt-in there, `--slot-shared`, and on for our DeepSeek stack) in v0.35.2; Qwen4's DFlash2 drafter (#123) and a DFlash2 drafter beside a looped core
 > (#124) in v0.29.1; IQ3_S and the `qwen4-35b-a3b-gsq-iq3xxs` pack (#119) in v0.28.1; Qwen's 2026-12-07 MTP head
@@ -199,7 +198,7 @@ Once you're up and running, these three are worth a look:
 
 A few numbers to set expectations:
 
-- **Strix Halo, one coding session:** the 95B `nemochonk-nano --q8-dense` writes about 60 tok/s, and the 768B `osmos-evo-1214-s --q5k-dense` about 39 tok/s while streaming from the SSD.
+- **Strix Halo, one coding session:** the 95B `nemochonk-nano --q8-dense` writes about 67 tok/s, and the 768B `osmos-evo-1214-s --q5k-dense` about 39 tok/s while streaming from the SSD.
 - **One RTX 5090, eight streams at once:** `qwen4-35b-a3b-fp8 --int4` reaches about 1,125 tok/s in total.
 
 Speeds with drafting depend on the text: code and structured output run faster than free-form prose. The charts show the overall picture, and the full tables are folded underneath.
@@ -231,9 +230,11 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `qwen4-35b-a3b-q4` | 48.3 / 80.1 / 128.7 / **193.0 tok/s** | 100.5 / 143.0 / 219.6 / **295.3 tok/s** |
 | `qwen4-35b-a3b-fp8` *(v0.37.1)* | 31.0 / 52.3 / 83.2 / **127.3 tok/s** *(190.3 S=16)* | 69.8 / 107.8 / 167.2 / **246.7 tok/s** *(325.2 S=16)* |
 | `muse-glimmer-1.5` *(30B dense, v0.37.1)* | 14.6 / 29.5 / 57.7 / **110.7 tok/s** *(206.8 S=16)* | 60.8 / 117.2 / 219.6 / **264.2 tok/s** *(306.5 S=16)* |
+| `nemochonk-nano-liberated-q1 --q8-dense` *(v0.37.2)* | 39.0 / 68.5 / 113.4 / **153.6 tok/s** | 81.6 / 113.2 / 143.5 / **174.4 tok/s** |
 | `nemochonk-nano-liberated-q1 --q5k-dense` | 43.5 / 73.0 / 118.8 / **135.2 tok/s** *(176.3 S=16)* | 53.8 / 113.7 / 131.3 / **156.0 tok/s** *(181.5 S=16)* |
 | `nemochonk-nano --int4` | 35.5 / 57.5 / 91.0 / **132.5 tok/s** *(172.1 S=16)* | 54.9 / 85.9 / 115.5 / **154.0 tok/s** *(198.8 S=16)* |
-| `nemochonk-nano --q8-dense` *(v0.37.1)* | 32.6 / 55.0 / 90.0 / **123.2 tok/s** | 55.9 / 81.9 / 115.0 / **149.0 tok/s** |
+| `nemochonk-nano --q8-dense` *(v0.37.2)* | 37.5 / 63.7 / 100.7 / **133.3 tok/s** | 66.9 / 96.5 / 125.2 / **154.0 tok/s** |
+| `nemochonk-nano` *(lossless BF16, v0.37.2)* | 29.8 / 51.3 / 85.5 / **116.7 tok/s** | 57.2 / 82.3 / 112.2 / **137.1 tok/s** |
 | `inkling-2-mini` | 29.2 / 42.2 / 58.7 / **82.0 tok/s** | 35.2 / 51.5 / 73.9 / **99.4 tok/s** |
 | `osmos-evo-1214-s --q5k-dense` *(768B)* | 19.0 / 31.9 / 48.9 / **64.6 tok/s** | 30.3 / 42.8 / 53.6 / **70.3 tok/s** |
 | `ud-iq1_m-1214` *(768B)* | 16.7 / 27.9 / 43.7 / **60.8 tok/s** | 27.6 / 39.2 / 48.8 / **65.1 tok/s** |

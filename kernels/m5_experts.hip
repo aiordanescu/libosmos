@@ -20,6 +20,8 @@ extern "C" {
 namespace {
 
 using quant::kBF16;
+using quant::kIQ1_M;
+using quant::kIQ2_XS;
 using quant::kMXFP4;
 using quant::kMXFP8;
 
@@ -52,7 +54,7 @@ constexpr bool up_slab_wins(uint32_t type, uint32_t n_tok) {
   return type == QTYPE_BF16 ? n_tok >= 1u && n_tok <= 6u : type == QTYPE_MXFP8 && n_tok >= 2u && n_tok <= 4u;
 }
 
-template <int MAX_NT, quant::Type TS, int NT, int R, int U>
+template <quant::Type TE, int MAX_NT, quant::Type TS, int NT, int R, int U>
 __global__ __launch_bounds__(q8::kWave* kUpWaves) osmos_waves_per_eu(16) void up_slab_kernel(
     Experts e, float clamp, float inv, const float* scale, int8_t* hq, float* hqd, slabs::Slab s, Mix mix) {
   uint32_t at;
@@ -67,11 +69,11 @@ __global__ __launch_bounds__(q8::kWave* kUpWaves) osmos_waves_per_eu(16) void up
   __shared__ float lds_h[MAX_NT][32];
   const uint32_t r0 = (uint32_t) e.xrow[m];
   if constexpr (MAX_NT == 1)
-    q8::up_crelu2_fused_body_16<kMXFP4, 1, 0, kUpWaves>(e.w[m], row0, e.rows, e.cols, nblk, r0, cm, e.xin, e.q, e.d,
-                                                        clamp, inv, scale, hq, hqd, lds_h);
+    q8::up_crelu2_fused_body_16<TE, 1, 0, kUpWaves>(e.w[m], row0, e.rows, e.cols, nblk, r0, cm, e.xin, e.q, e.d, clamp,
+                                                    inv, scale, hq, hqd, lds_h);
   else
-    q8::up_crelu2_multi_body_16<kMXFP4, MAX_NT>(e.w[m], row0, e.rows, e.cols, nblk, r0, cm, e.xin, e.q, e.d, clamp, inv,
-                                                scale, hq, hqd, lds_h, nullptr);
+    q8::up_crelu2_multi_body_16<TE, MAX_NT>(e.w[m], row0, e.rows, e.cols, nblk, r0, cm, e.xin, e.q, e.d, clamp, inv,
+                                            scale, hq, hqd, lds_h, nullptr);
 }
 
 struct Wide {
@@ -85,7 +87,7 @@ constexpr uint32_t kStreams = 3, kWideVecs = 3;  // Nano's: a thread at most 3 f
 constexpr uint32_t kWideDim = kWideVecs * 4u * m5norm::kThreads;
 static_assert(m5norm::kThreads == q8::kWave * kDownWaves, "one block size a grid");
 
-template <int MAX_NT>
+template <quant::Type TE, int MAX_NT>
 __global__ __launch_bounds__(q8::kWave* kDownWaves) osmos_waves_per_eu(16) void down_wide_kernel(Experts e, float* y,
                                                                                                 uint32_t ys, Wide a) {
   uint32_t b = blockIdx.x;
@@ -103,14 +105,14 @@ __global__ __launch_bounds__(q8::kWave* kDownWaves) osmos_waves_per_eu(16) void 
   const int32_t cm = e.cnt[m];
   if (cm <= 0 || cm > MAX_NT) return;
   const uint32_t r0 = (uint32_t) e.xrow[m];
-  const uint8_t* rb = e.w[m] + (uint64_t) (row < e.rows ? row : 0u) * q8::row_bytes<kMXFP4>(e.cols);
+  const uint8_t* rb = e.w[m] + (uint64_t) (row < e.rows ? row : 0u) * q8::row_bytes<TE>(e.cols);
   if (cm == 1)
-    q8::group_tok_body<kMXFP4, 1, 32>(rb, row, e.rows, e.cols, nblk, r0, cm, e.xin, e.q, e.d, y, ys);
+    q8::group_tok_body<TE, 1, 32>(rb, row, e.rows, e.cols, nblk, r0, cm, e.xin, e.q, e.d, y, ys);
   else if constexpr (MAX_NT > 1) {
     if (cm == 2)
-      q8::group_tok_body<kMXFP4, 2, 32>(rb, row, e.rows, e.cols, nblk, r0, cm, e.xin, e.q, e.d, y, ys);
+      q8::group_tok_body<TE, 2, 32>(rb, row, e.rows, e.cols, nblk, r0, cm, e.xin, e.q, e.d, y, ys);
     else
-      q8::group_tok_body<kMXFP4, 4, 32>(rb, row, e.rows, e.cols, nblk, r0, cm, e.xin, e.q, e.d, y, ys);
+      q8::group_tok_body<TE, 4, 32>(rb, row, e.rows, e.cols, nblk, r0, cm, e.xin, e.q, e.d, y, ys);
   }
 }
 
@@ -146,9 +148,23 @@ bool with_tokens(uint32_t n_tok, F&& f) {
   return false;
 }
 
+bool expert_type_ok(uint32_t t, uint32_t cols) {
+  if (t == QTYPE_MXFP4) return !(cols % quant::Block<kMXFP4>::values);
+  if (t == QTYPE_IQ1_M) return !(cols % quant::Block<kIQ1_M>::values);
+  if (t == QTYPE_IQ2_XS) return !(cols % quant::Block<kIQ2_XS>::values);
+  return false;
+}
+template <class F>
+bool with_expert_type(uint32_t type, F&& f) {
+  if (type == QTYPE_MXFP4) return f(std::integral_constant<quant::Type, kMXFP4>{});
+  if (type == QTYPE_IQ1_M) return f(std::integral_constant<quant::Type, kIQ1_M>{});
+  if (type == QTYPE_IQ2_XS) return f(std::integral_constant<quant::Type, kIQ2_XS>{});
+  return false;
+}
+
 bool experts_ok(const M5Experts* e, uint32_t lanes) {
-  return e && e->type == QTYPE_MXFP4 && e->w && e->cnt && e->xrow && e->q && e->d && e->n && e->n <= MV_MAX_GROUP &&
-         e->max_cnt && e->max_cnt <= MV_MAX_TOKENS && e->rows && e->cols && !(e->cols % LANE_Q8_VALUES) &&
+  return e && e->cols && expert_type_ok(e->type, e->cols) && e->w && e->cnt && e->xrow && e->q && e->d && e->n &&
+         e->n <= MV_MAX_GROUP && e->max_cnt && e->max_cnt <= MV_MAX_TOKENS && e->rows && !(e->cols % LANE_Q8_VALUES) &&
          LANE_Q8_LANES(e->cols) == lanes;
 }
 Experts experts_of(const M5Experts* e, uint32_t a_row) {
@@ -157,6 +173,10 @@ Experts experts_of(const M5Experts* e, uint32_t a_row) {
 // the entries that can hold a row, and those of 5 rows and more among them (the tables are by count, the most first)
 uint32_t entries(const M5Experts* e) { return e->max_entries && e->max_entries < e->n ? e->max_entries : e->n; }
 bool many(const M5Experts* e) { return e->max_cnt > kFew && e->n > kFew; }
+uint32_t many_entries(const M5Experts* e) {
+  const uint32_t m = e->n / (kFew + 1u), cap = entries(e);
+  return m < cap ? m : cap;
+}
 
 }  // namespace
 #endif
@@ -165,8 +185,8 @@ extern "C" bool m5_experts_up_slab_ok(const M5Experts* e, const MvSlab* s, uint3
 #if defined(__CUDACC__)
   return (void) e, (void) s, (void) n_tok, false;
 #else
-  return experts_ok(e, 16) && !(e->rows % LANE_Q8_VALUES) && s && up_slab_wins(s->type, n_tok) && e->max_cnt <= n_tok &&
-         !g_osmos_calib_tap;
+  return experts_ok(e, 16) && !(e->rows % LANE_Q8_VALUES) && s && s->cols && !(s->cols % quant::kQ32) &&
+         up_slab_wins(s->type, n_tok) && e->max_cnt <= n_tok && !g_osmos_calib_tap;
 #endif
 }
 
@@ -183,29 +203,32 @@ extern "C" bool m5_experts_up_slab(const M5Experts* e, float clamp_scale, const 
   const Experts x = experts_of(e, e->rows / LANE_Q8_VALUES);
   const float inv = 1.0f / clamp_scale;
   const uint32_t blocks = entries(e) * x.a_row;
-  const auto go = [&](auto nt, auto type) {
-    constexpr int NT = decltype(nt)::value;
-    constexpr quant::Type T = decltype(type)::value;
-    if constexpr (up_slab_wins((uint32_t) T, NT)) {
-      constexpr int U = T == kMXFP8 || NT > 3 ? 1 : NT == 1 ? 4 : 2;  // no more fit the 96 VGPRs of 16 waves
-      Mix mix;
-      mix.blocks = (k.rows + kUpWaves - 1u) / kUpWaves;
-      // spread over the blocks sure to have work: at least one token's picks (entries / n_tok)
-      mix.every = blocks / n_tok / mix.blocks + 1u;
-      up_slab_kernel<(NT == 1 ? 1 : kFew), T, NT, 1, U><<<blocks + mix.blocks, q8::kWave * kUpWaves, 0, st>>>(
-          x, clamp_scale, inv, scale, hq, hqd, k, mix);
-      return launches::ok();
-    }
-    return false;
-  };
-  const bool ok = with_tokens(n_tok, [&](auto nt) {
-    return s->type == QTYPE_BF16 ? go(nt, std::integral_constant<quant::Type, kBF16>{})
-                                 : go(nt, std::integral_constant<quant::Type, kMXFP8>{});
+  return with_expert_type(e->type, [&](auto et) {
+    constexpr quant::Type TE = decltype(et)::value;
+    const auto go = [&](auto nt, auto type) {
+      constexpr int NT = decltype(nt)::value;
+      constexpr quant::Type T = decltype(type)::value;
+      if constexpr (up_slab_wins((uint32_t) T, NT)) {
+        constexpr int U = T == kMXFP8 || NT > 3 ? 1 : NT == 1 ? 4 : 2;  // no more fit the 96 VGPRs of 16 waves
+        Mix mix;
+        mix.blocks = (k.rows + kUpWaves - 1u) / kUpWaves;
+        // spread over the blocks sure to have work: at least one token's picks (entries / n_tok)
+        mix.every = blocks / n_tok / mix.blocks + 1u;
+        up_slab_kernel<TE, (NT == 1 ? 1 : kFew), T, NT, 1, U><<<blocks + mix.blocks, q8::kWave * kUpWaves, 0, st>>>(
+            x, clamp_scale, inv, scale, hq, hqd, k, mix);
+        return launches::ok();
+      }
+      return false;
+    };
+    const bool ok = with_tokens(n_tok, [&](auto nt) {
+      return s->type == QTYPE_BF16 ? go(nt, std::integral_constant<quant::Type, kBF16>{})
+                                   : go(nt, std::integral_constant<quant::Type, kMXFP8>{});
+    });
+    if (!ok || !many(e)) return ok;
+    q8::up_crelu2_multi_16_kernel<TE, 8, 12><<<dim3(x.a_row, many_entries(e)), q8::kWave * kUpWaves, 0, st>>>(
+        x.w, x.cnt, x.xrow, x.xin, x.rows, x.cols, x.q, x.d, clamp_scale, inv, scale, hq, hqd, kFew, (int32_t) e->max_cnt);
+    return launches::ok();
   });
-  if (!ok || !many(e)) return ok;
-  q8::up_crelu2_multi_16_kernel<kMXFP4, 8, 12><<<dim3(x.a_row, e->n / (kFew + 1u)), q8::kWave * kUpWaves, 0, st>>>(
-      x.w, x.cnt, x.xrow, x.xin, x.rows, x.cols, x.q, x.d, clamp_scale, inv, scale, hq, hqd, kFew, (int32_t) e->max_cnt);
-  return launches::ok();
 #endif
 }
 
@@ -233,14 +256,18 @@ extern "C" bool m5_experts_down_wide(const M5Experts* e, float* y, uint32_t ys, 
   const Wide w = {a->R, a->u, a->extra_u, a->write, a->ret, a->read, a->gamma, a->out, a->dim, n_tok,
                   a->max_forget, a->eps};
   const uint32_t grid = n_tok + entries(e) * x.a_row;
-  if (e->max_cnt == 1)
-    down_wide_kernel<1><<<grid, q8::kWave * kDownWaves, 0, st>>>(x, y, ys, w);
-  else
-    down_wide_kernel<kFew><<<grid, q8::kWave * kDownWaves, 0, st>>>(x, y, ys, w);
-  if (!launches::ok() || !many(e)) return launches::ok();
-  q8::group_tok_multi_32_kernel<kMXFP4, 8, 12><<<dim3(x.a_row, e->n / (kFew + 1u)), q8::kWave * kDownWaves, 0, st>>>(
-      x.w, x.cnt, x.xrow, x.xin, x.rows, x.cols, x.q, x.d, y, ys, kFew, (int32_t) e->max_cnt);
-  return launches::ok();
+  return with_expert_type(e->type, [&](auto et) {
+    constexpr quant::Type TE = decltype(et)::value;
+    if (e->max_cnt == 1)
+      down_wide_kernel<TE, 1><<<grid, q8::kWave * kDownWaves, 0, st>>>(x, y, ys, w);
+    else
+      down_wide_kernel<TE, kFew><<<grid, q8::kWave * kDownWaves, 0, st>>>(x, y, ys, w);
+    const bool ok = launches::ok();
+    if (!ok || !many(e)) return ok;
+    q8::group_tok_multi_32_kernel<TE, 8, 12><<<dim3(x.a_row, many_entries(e)), q8::kWave * kDownWaves, 0, st>>>(
+        x.w, x.cnt, x.xrow, x.xin, x.rows, x.cols, x.q, x.d, y, ys, kFew, (int32_t) e->max_cnt);
+    return launches::ok();
+  });
 #endif
 }
 

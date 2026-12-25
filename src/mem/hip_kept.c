@@ -16,7 +16,14 @@ const float *kept_row(const KeptView *k, uint32_t row)
 
 bool kept_need(const KeptView *k, uint32_t row0, uint32_t n, float margin)
 {
-  return !k->need || k->need(k->settle_ctx, (uint32_t)k->slot[row0], n, margin);
+  if (!k || !k->need)
+    return k != NULL;
+  if (!n || !k->slot || row0 >= k->rows || n > k->rows - row0 || k->slot[row0] < 0)
+    return false;
+  for (uint32_t r = 1; r < n; r++)
+    if (k->slot[row0 + r] != k->slot[row0] + (int32_t)r)
+      return false;
+  return k->need(k->settle_ctx, (uint32_t)k->slot[row0], n, margin);
 }
 
 /* the sampler keeps expf((x - m) / T) >= min_p: x >= m - T ln(1 / min_p) but for its three roundings, each under

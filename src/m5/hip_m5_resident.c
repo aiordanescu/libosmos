@@ -411,19 +411,27 @@ static bool build_mtp_head(M5Forward *f, char *err)
   const uint32_t dqt = m5_dq_type(f, f->w->output);
   if (dqt != QUANT_Q5_KR && !quant_known(dqt ? dqt : f->w->output->type))
     return true;
-  if (!(f->ledger && ledger_is_discrete(f->ledger)) && (f->mtp_bands = bands_count(V, M5_MTP_PREFIX)))
-    f->mtp_prefix = M5_MTP_PREFIX;
-  const uint32_t dv = f->mtp_bands ? V : f->mtp_prefix;
+  const uint32_t bands = m5_merges(f) ? bands_count(V, M5_MTP_PREFIX) : 0u;
+  const bool want_bands = bands && (bands % (uint32_t)M5_F == 0u);
+  const uint32_t dv = want_bands ? V : f->mtp_prefix;
   if (dqt == QUANT_Q5_KR)
-    return build_mtp_head_from_file(f, dv, D, err);
-  const uint32_t out_ty = dqt ? dqt : f->w->output->type;
-  const uint64_t rb = gpu_tensor_bytes_dq(f->w->output, dqt) / (uint64_t)V;
-  const uint64_t bytes = (uint64_t)dv * (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
-  if (!gpu_q4_rows(f->ledger, out_ty, m5_dev(f, f->w->output), rb, dv, D, &f->mtp_head))
-    return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (MTP draft head)");
-  if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->mtp_head, bytes))
-    return ledger_free(f->ledger, f->mtp_head), f->mtp_head = NULL, osmos_fail(err, "out of memory (MTP draft head)");
-  f->mtp_head_type = QTYPE_Q4_0;
+  {
+    if (!build_mtp_head_from_file(f, dv, D, err))
+      return false;
+  }
+  else
+  {
+    const uint32_t out_ty = dqt ? dqt : f->w->output->type;
+    const uint64_t rb = gpu_tensor_bytes_dq(f->w->output, dqt) / (uint64_t)V;
+    const uint64_t bytes = (uint64_t)dv * (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
+    if (!gpu_q4_rows(f->ledger, out_ty, m5_dev(f, f->w->output), rb, dv, D, &f->mtp_head))
+      return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (MTP draft head)");
+    if (!gpu_bufs_adopt(&f->bufs, f->ledger, &f->mtp_head, bytes))
+      return ledger_free(f->ledger, f->mtp_head), f->mtp_head = NULL, osmos_fail(err, "out of memory (MTP draft head)");
+    f->mtp_head_type = QTYPE_Q4_0;
+  }
+  if (want_bands && f->mtp_head && f->mtp_head_type == QTYPE_Q4_0)
+    f->mtp_bands = bands, f->mtp_prefix = M5_MTP_PREFIX;
   return true;
 }
 

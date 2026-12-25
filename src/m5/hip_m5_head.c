@@ -18,37 +18,74 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
 {
   const GgufTensor *t = f->w->output;
   const uint32_t D = (uint32_t)f->w->geo.n_embd, V = (uint32_t)f->w->geo.n_vocab;
-  if (f->n_stages != 1u || !f->whole || (f->ledger && ledger_is_discrete(f->ledger)) || !m5_head_shape(m5_type(f, t), V, D))
+  const uint32_t ty = m5_type(f, t);
+  if (f->n_stages != 1u || !f->whole || !m5_merges(f) || !f->graphs_off || !m5_head_shape(ty, V, D))
     return true;
   const uint64_t q4 = (uint64_t)V * (D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES, bounds = m5_head_bound_bytes(V, D);
-  const uint64_t scratch = m5_head_scratch(MV_MAX_TOKENS), built = f->fixed_bytes + f->pinned_bytes;
+  const uint64_t scratch = m5_head_scratch(M5_HEAD_MAX_ROWS), built = f->fixed_bytes + f->pinned_bytes;
   const bool shared = f->mtp_bands && f->mtp_head && f->mtp_head_type == QTYPE_Q4_0; /* gpu_q4_rows of the same rows */
   const uint64_t w_row = gpu_tensor_bytes_dq(t, m5_dq_type(f, t)) / V; /* the device's row, not the file's (--q8-dense) */
-  const uint64_t best = f->mtp_bands ? (uint64_t)MV_MAX_TOKENS * (V / BANDS_IDS) : 0u;
-  if (built + (shared ? 0u : q4) + bounds + scratch + best > budget)
-    return true; /* the experts' memory first: the full head needs no copy */
+  const uint64_t best = f->mtp_bands ? (uint64_t)M5_HEAD_MAX_ROWS * (V / BANDS_IDS) : 0u;
   M5Head *h = &f->head;
-  if (shared)
-    h->q4 = f->mtp_head;
-  else
+  const GpuArenaSlice slices[] = {
+      {&h->bounds, bounds},
+      {&h->scratch, scratch},
+      {(void **)&h->best, best},
+  };
+  const uint64_t slab_b = gpu_arena_align(gpu_arena_bytes(0, slices, sizeof slices / sizeof *slices));
+  const uint64_t tmp_b = shared ? 0u : 4096ull * D * M5_F; /* gpu_q4_rows temporary F32 dequant chunk */
+  const uint64_t need = (shared ? 0u : q4) + (tmp_b > slab_b ? tmp_b : slab_b);
+  if (built + need > budget)
+    return true; /* the experts' memory first: the full head needs no copy */
+
+  void *q4_own = NULL, *slab = NULL;
+  void *q4_use = shared ? f->mtp_head : NULL;
+  if (!shared)
   {
-    void *copy = NULL;
-    if (!gpu_q4_rows(f->ledger, QTYPE_Q8_0, m5_dev(f, t), w_row, V, D, &copy))
-      return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (the head's Q4_0 copy)");
-    h->q4 = copy;
-    if (!gpu_bufs_adopt(&f->bufs, f->ledger, &h->q4, q4))
-      return ledger_free(f->ledger, copy), h->q4 = NULL, osmos_fail(err, "out of memory (the head's Q4_0 copy)");
+    if (!gpu_q4_rows(f->ledger, ty, m5_dev(f, t), w_row, V, D, &q4_own))
+      return osmos_clear(err), true; /* tight budget: fall back to full head */
+    q4_use = q4_own;
   }
-  return (m5_alloc(&f->bufs, &h->bounds, bounds) && m5_alloc(&f->bufs, &h->scratch, scratch) &&
-          (!best || m5_alloc(&f->bufs, &h->best, best)) &&
-          m5_head_bounds(m5_dev(f, t), h->q4, V, D, h->bounds, f->st) && gpu_stream_drain(f->st)) ||
-         gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (the head's bounds)");
+  if (ledger_malloc(f->ledger, &slab, slab_b) != hipSuccess)
+  {
+    if (q4_own)
+      (void)ledger_free(f->ledger, q4_own);
+    return osmos_clear(err), true; /* tight budget: fall back to full head */
+  }
+  gpu_arena_carve(slab, 0, slices, sizeof slices / sizeof *slices);
+  if (!m5_head_bounds(ty, m5_dev(f, t), q4_use, V, D, h->bounds, f->st) || !gpu_stream_drain(f->st))
+  {
+    (void)ledger_free(f->ledger, slab);
+    if (q4_own)
+      (void)ledger_free(f->ledger, q4_own);
+    *h = (M5Head){0};
+    return osmos_fail(err, "m5: GPU call failed building head bounds");
+  }
+  h->q4 = q4_use, h->slab = slab;
+  if (q4_own && !gpu_bufs_adopt(&f->bufs, f->ledger, &h->q4, q4))
+  {
+    (void)ledger_free(f->ledger, q4_own);
+    (void)ledger_free(f->ledger, slab);
+    *h = (M5Head){0};
+    return osmos_fail(err, "out of memory (the head's Q4_0 copy)");
+  }
+  if (!gpu_bufs_adopt(&f->bufs, f->ledger, &h->slab, slab_b))
+  {
+    (void)ledger_free(f->ledger, slab);
+    h->slab = NULL, h->bounds = NULL, h->scratch = NULL, h->best = NULL;
+    if (shared)
+      h->q4 = NULL;
+    return osmos_fail(err, "out of memory (the head's bounds)");
+  }
+  return true;
 }
 
 bool m5_head_defer(M5Forward *f, uint32_t kept, bool read)
 {
   M5Head *h = &f->head;
-  if (!h->q4 || read || kept > MV_MAX_TOKENS || f->probe || f->tap || g_osmos_calib_tap)
+  /* Q4_0 wide_kernel beats full Q8_0 up to 12 rows (3.37 vs 3.99 ms) and full BF16 up to 24 rows (6.12 vs 9.26 ms) */
+  const uint32_t cap = m5_type(f, f->w->output) == QTYPE_BF16 ? M5_HEAD_MAX_ROWS : 12u;
+  if (!h->q4 || read || kept > cap || f->probe || f->tap || g_osmos_calib_tap)
     return false;
   h->rows = kept;
   for (uint32_t i = 0; i < kept; i++)
@@ -79,6 +116,7 @@ bool m5_head_need(void *ctx, uint32_t slot, uint32_t n, float margin)
   if (have)
     return true;
   const uint32_t D = (uint32_t)f->w->geo.n_embd, V = (uint32_t)f->w->geo.n_vocab;
+  f->stream_idle = false;
   const float *x = head_in(f);
   bool ok = x != NULL;
   const bool full = isinf(margin) || !rough; /* (screened under a lesser margin: its rough scores are gone) */
@@ -92,8 +130,8 @@ bool m5_head_need(void *ctx, uint32_t slot, uint32_t n, float margin)
   else if (full)
     ok = ok && m5_mat(f, f->w->output, V, D, x + (uint64_t)slot * D, n, f->logits + (uint64_t)slot * V, false);
   if (!full)
-    ok = ok && m5_head_screen(m5_dev(f, f->w->output), h->bounds, V, D, x + (uint64_t)slot * D, n, margin,
-                              f->logits + (uint64_t)slot * V, h->scratch, NULL,
+    ok = ok && m5_head_screen(m5_type(f, f->w->output), m5_dev(f, f->w->output), h->bounds, V, D, x + (uint64_t)slot * D,
+                              n, margin, f->logits + (uint64_t)slot * V, h->scratch, NULL,
                               h->best ? h->best + (uint64_t)slot * (V / BANDS_IDS) : NULL, f->st);
   for (uint32_t i = slot; i < slot + n; i++)
     h->have[i] = full ? INFINITY : margin;

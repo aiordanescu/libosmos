@@ -80,7 +80,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
 {
   osmos_clear(err);
   if (f)
-    f->kv_full = false, f->rows = 0, f->kept_rows = 0;
+    f->kv_full = false, f->rows = 0, f->kept_rows = 0, f->head.rows = 0;
   if (!f || !f->has_mtp || !seqs || !y || !counts || !n_seqs || n_seqs > M5_MAX_RUNS || n_seqs > f->logit_rows ||
       (max_depth && (!drafts || !conf || stride < max_depth)))
     return osmos_fail(err, "m5_mtp_draft_all: invalid arguments or MTP disabled");
@@ -92,7 +92,7 @@ bool m5_mtp_draft_all(M5Forward *f, M5Seq *const *seqs, const int32_t *y, uint32
   const uint32_t cap_d = max_depth < f->mtp_depth ? max_depth : f->mtp_depth;
   /* deterministic lane-scaled verify & draft cost (APU gfx1151 vs discrete Blackwell sm_120 curves) */
   const bool quant_dense = m5_type(f, f->w->output) != QTYPE_BF16;
-  const bool discrete = f->ledger && ledger_is_discrete(f->ledger);
+  const bool discrete = f->is_discrete;
   float row_cost = 0.0f, step_cost = 0.0f;
   const bool heavy_cpu = f->cpu != NULL && f->cpu_frac >= M5_CPU_OFFLOAD_MIN_FRAC;
   m5_mtp_depth_costs(n_seqs, discrete, f->n_stages ? f->n_stages : 1u, f->int4, quant_dense, heavy_cpu, &row_cost,

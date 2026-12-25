@@ -106,7 +106,7 @@ static void test_scan() {
       CHECK(m5_gdp_o_gate_norm(a.o.p, z.p, nw.p, 1e-5f, nt, H, V, a.og.p, nullptr, nullptr));
       const M5GdpScan g = {qkv_in.p, conv_w.p, a_log.p, dtb.p, z.p, nw.p, b.qkv.p, b.dec.p, b.beta.p, b.o.p, b.og.p,
                            C, H, -9.0f, 1e-5f};
-      CHECK(m5_gdp_scan_ok(nt, C, 4, H, K, V, P) && !m5_gdp_scan_ok(9, C, 4, H, K, V, P));
+      CHECK(m5_gdp_scan_ok(nt, C, 4, H, K, V, P) && !m5_gdp_scan_ok(M5_SCAN_MAX_TOKENS + 1, C, 4, H, K, V, P));
       if (trial % 4 == 3) {
         CHECK(m5_gdp_scan(&bb, &g, nt, nullptr, nullptr));
       } else {
@@ -125,5 +125,43 @@ static void test_scan() {
       for (uint32_t s = 0; s < ns; s++)
         same(*a.conv[s], *b.conv[s], "scan conv ring", nt), same(*a.ssm[s], *b.ssm[s], "scan ssm ring", nt);
     }
-  printf("  m5_gdp_scan: 1..8 rows, 1..4 sequences, with and without a router: the separate launches' bits\n");
+  // verify multi-stream verify batches > 8 tokens (nt = 12, 16, 20; router NULL) match separate launches bit-exact
+  for (uint32_t nt : {12u, 16u, 20u}) {
+    const uint32_t ns = nt == 12u ? 4u : 8u;
+    std::vector<uint32_t> off(ns), len(ns, 1u);
+    for (uint32_t i = ns; i < nt; i++) len[i % ns]++;
+    for (uint32_t s = 1; s < ns; s++) off[s] = off[s - 1] + len[s - 1];
+    std::vector<int32_t> pos(ns, 17);
+    std::vector<Dev<float>*> ca, sa, cb, sb;
+    std::vector<float*> pca_v, psa_v, pcb_v, psb_v;
+    for (uint32_t s = 0; s < ns; s++) {
+      const auto c0 = floats((size_t) SL * C * 3), s0 = floats((size_t) SL * H * V * K, -0.1f, 0.1f);
+      ca.push_back(new Dev<float>(c0)); sa.push_back(new Dev<float>(s0));
+      cb.push_back(new Dev<float>(c0)); sb.push_back(new Dev<float>(s0));
+      pca_v.push_back(ca.back()->p); psa_v.push_back(sa.back()->p);
+      pcb_v.push_back(cb.back()->p); psb_v.push_back(sb.back()->p);
+    }
+    Dev<uint32_t> d_off(off), d_len(len);
+    Dev<int32_t> d_pos(pos);
+    Dev<float*> pca(pca_v), psa(psa_v), pcb(pcb_v), psb(psb_v);
+    Dev<float> qkv_in(floats((size_t) nt * C)), z(floats((size_t) nt * H * V));
+    const auto dec0 = floats((size_t) nt * H), beta0 = floats((size_t) nt * H * P);
+    Dev<float> qa(nt * C), da(dec0), ba_(beta0), oa(nt * H * V), oga(nt * H * V);
+    Dev<float> qb(nt * C), db(dec0), bb_(beta0), ob(nt * H * V), ogb(nt * H * V);
+    const M5GdpBatch mba = {ns, d_off.p, d_len.p, d_pos.p, SL, pca.p, psa.p, 4u};
+    M5GdpBatch mbb = mba;
+    mbb.conv_states = pcb.p, mbb.ssm_states = psb.p;
+    CHECK(m5_gdp_conv_norm_gates(&mba, qkv_in.p, conv_w.p, C, 4, qa.p, nullptr, da.p, ba_.p, a_log.p, dtb.p, -9.0f, H, K, V, P, nt, nullptr));
+    CHECK(m5_gdp_recur(&mba, qa.p, da.p, ba_.p, a_log.p, dtb.p, -9.0f, H, K, V, P, true, oa.p, nullptr));
+    CHECK(m5_gdp_o_gate_norm(oa.p, z.p, nw.p, 1e-5f, nt, H, V, oga.p, nullptr, nullptr));
+    const M5GdpScan g = {qkv_in.p, conv_w.p, a_log.p, dtb.p, z.p, nw.p, qb.p, db.p, bb_.p, ob.p, ogb.p, C, H, -9.0f, 1e-5f};
+    CHECK(m5_gdp_scan_ok(nt, C, 4, H, K, V, P) && m5_gdp_scan(&mbb, &g, nt, nullptr, nullptr) && hipDeviceSynchronize() == hipSuccess);
+    same(qa, qb, "scan wide qkv", nt), same(da, db, "scan wide decay", nt), same(ba_, bb_, "scan wide beta", nt);
+    same(oa, ob, "scan wide o", nt), same(oga, ogb, "scan wide og", nt);
+    for (uint32_t s = 0; s < ns; s++) {
+      same(*ca[s], *cb[s], "scan wide conv", nt), same(*sa[s], *sb[s], "scan wide ssm", nt);
+      delete ca[s]; delete sa[s]; delete cb[s]; delete sb[s];
+    }
+  }
+  printf("  m5_gdp_scan: 1..8 rows (+ router) and 12..20 rows (verify): the separate launches' bits\n");
 }

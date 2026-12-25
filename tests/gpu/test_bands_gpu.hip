@@ -1,6 +1,6 @@
 // the draft head's bands (osmos/gpu/bands.h): the picks against the host's argmax a band (ties, NaN, -inf, no row), the
 // scores bit for bit the same rows of the full Q4_0 head's mv_strided for 1 .. 8 rows, the pick and its probability bit
-// for bit q4x_top's on the same row. needs a gfx1151; skipped (77) without one.
+// for bit q4x_top's on the same row. needs a GPU; skipped (77) without one.
 #include <cmath>
 #include <limits>
 #include <random>
@@ -114,6 +114,27 @@ int main() {
     if (n > 3) CHECK(hi[1] >= (int32_t) kPrefix && hi[2] >= (int32_t) (kV - BANDS_IDS) && hi[3] == 5);
   }
   std::printf("  picks of a draft row: q4x_top's bits, as token ids\n");
+
+  // out-of-range band places (e.g. corrupt state payload with at[b] >= 32) must mask to [0, 31] without OOB GPU read
+  {
+    std::vector<uint8_t> dirty = hat;
+    dirty[kBands - 1] = 0xFFu;
+    dirty[0] = 35u;
+    uint8_t* ddirty = up(dirty);
+    const uint8_t* dat[1] = {ddirty};
+    CHECK(mv_strided(QTYPE_Q4_0, dw, kPrefix, kCols, dx, kCols, 1, y, kDraft, nullptr));
+    CHECK(bands_score_q4(dw, kV, kCols, kPrefix, dat, dx, kCols, 1, y + kPrefix, kDraft, nullptr));
+    std::vector<float> yd = down(y, kDraft);
+    CHECK(std::memcmp(&yd[kPrefix], &hf[kPrefix + (35u & 31u)], 4) == 0);
+    CHECK(std::memcmp(&yd[kDraft - 1], &hf[kPrefix + (kBands - 1) * BANDS_IDS + (0xFFu & 31u)], 4) == 0);
+    yd[kDraft - 1] = 400.0f;
+    CHECK(hipMemcpy(y, yd.data(), kDraft * 4, hipMemcpyHostToDevice) == hipSuccess);
+    CHECK(bands_top(y, kDraft, kV, kPrefix, dat, 1, id, p, nullptr));
+    const std::vector<int32_t> id_d = down(id, 1);
+    CHECK(id_d[0] == (int32_t) (kPrefix + (kBands - 1) * BANDS_IDS + 31u));
+    CHECK(hipFree(ddirty) == hipSuccess);
+  }
+  std::printf("  dirty band places (at[b] >= 32): masked safely without OOB read\n");
 
   // refusals: nothing queued
   CHECK(!bands_pick(pk, 0, kV, kPrefix, nullptr) && !bands_pick(pk, BANDS_MAX_ROWS + 1, kV, kPrefix, nullptr));

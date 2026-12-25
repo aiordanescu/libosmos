@@ -21,7 +21,7 @@ static inline uint32_t bands_count(uint32_t V, uint32_t prefix)
 
 /* the id of entry i of a draft row: the prefix's ids, then one a band */
 #define BANDS_ID(i, prefix, at) \
-  ((i) < (prefix) ? (i) : (prefix) + ((i) - (prefix)) * BANDS_IDS + (uint32_t)(at)[(i) - (prefix)])
+  ((i) < (prefix) ? (i) : (prefix) + ((i) - (prefix)) * BANDS_IDS + ((uint32_t)(at)[(i) - (prefix)] & (BANDS_IDS - 1u)))
 
 bool bands_pick(const BandsPick *rows, uint32_t n, uint32_t V, uint32_t prefix, void *stream);
 bool bands_score_q4(const void *w, uint32_t V, uint32_t cols, uint32_t prefix, const uint8_t *const *at, const float *x,

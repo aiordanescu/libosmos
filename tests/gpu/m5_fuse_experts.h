@@ -36,6 +36,12 @@ static void test_experts() {
                                r.xq.p, r.xqd.p, 1.7f, r.wsel.p, hqa.p, hda.p, nullptr));
       CHECK(mv_joint(ty, sw, HV, xo.p, HV, nt, la, 2, nullptr));
       const M5Experts eu = {QTYPE_MXFP4, wup, r.cnt.p, r.xrow.p, r.gidx.p, nk, chunk, cap, FF, LAT, r.xq.p, r.xqd.p};
+      if (nt == NT && (v & 1)) {
+        // verify deterministic cnt >= 5 coverage so the 2nd launch (many(e)) in up_slab & down_wide is exercised
+        std::vector<int32_t> hcnt(nk);
+        CHECK(hipMemcpy(hcnt.data(), r.cnt.p, nk * 4, hipMemcpyDeviceToHost) == hipSuccess);
+        CHECK(hcnt[0] >= 5);
+      }
       const bool takes = v & 2 ? nt >= 2 && nt <= 4 : nt <= 6;
       CHECK(m5_experts_up_slab_ok(&eu, &slab, nt) == takes);
       CHECK(m5_experts_up_slab(&eu, 1.7f, r.wsel.p, hqb.p, hdb.p, &slab, nt, nullptr) == takes);
@@ -70,5 +76,44 @@ static void test_experts() {
       CHECK(!m5_experts_up_slab_ok(&bad, &slab, nt) && !m5_experts_down_wide_ok(&bad, &w, nt));
       CHECK(!m5_crelu2_gather_ok(QTYPE_BF16, D, &g, nt) && !m5_experts_up_slab_ok(&eu, &slab, 9));
     }
-  printf("  m5_experts_up_slab / _down_wide, m5_crelu2_gather: 1..8 rows, shared and single picks: the separate bits\n");
+  // also verify IQ1_M and IQ2_XS expert types (nemochonk-nano-liberated-q1)
+  for (uint32_t ety : {QTYPE_IQ1_M, QTYPE_IQ2_XS}) {
+    Dev<uint8_t> eup(weights(ety, (uint64_t) MATS * FF, LAT)), edn(weights(ety, (uint64_t) MATS * LAT, FF));
+    RouterIn ri(true, false);
+    std::vector<const void*> t(3 * E);
+    for (uint32_t e = 0; e < E; e++) {
+      t[e] = eup.p + (e % MATS) * (eup.n / MATS), t[E + e] = edn.p + (e % MATS) * (edn.n / MATS), t[2 * E + e] = eup.p;
+    }
+    CHECK(hipMemcpy(ri.tab.p, t.data(), t.size() * sizeof(void*), hipMemcpyHostToDevice) == hipSuccess);
+    for (uint32_t nt : {1u, 4u, 8u}) {
+      const uint32_t nk = nt * K, chunk = q8_decode_chunk(nt), cap = route_tok_max_entries(nk, E, chunk);
+      Routed r;
+      ri.apart(r, nt, OPS_SCORE_SIGMOID_LOGIT_BIAS);
+      Dev<int8_t> hqa((size_t) nk * FF), hqb((size_t) nk * FF);
+      Dev<float> hda((size_t) nk * FF / 32), hdb((size_t) nk * FF / 32);
+      Dev<float> oa((size_t) nt * D), ob((size_t) nt * D);
+      const MvOut la = {oa.p, D, D}, lb = {ob.p, D, D};
+      const MvSlab slab = {QTYPE_BF16, HV, bf.p, xo.p, HV, 1, &lb};
+      CHECK(q8_group_crelu2_q8(ety, r.wptr.p, nullptr, r.cnt.p, r.xrow.p, r.gidx.p, nk, chunk, cap, true, FF, LAT,
+                               r.xq.p, r.xqd.p, 1.7f, r.wsel.p, hqa.p, hda.p, nullptr));
+      CHECK(mv_joint(QTYPE_BF16, bf.p, HV, xo.p, HV, nt, &la, 1, nullptr));
+      const M5Experts eu = {ety, r.wptr.p, r.cnt.p, r.xrow.p, r.gidx.p, nk, chunk, cap, FF, LAT, r.xq.p, r.xqd.p};
+      if (nt <= 6u) {
+        CHECK(m5_experts_up_slab_ok(&eu, &slab, nt) && m5_experts_up_slab(&eu, 1.7f, r.wsel.p, hqb.p, hdb.p, &slab, nt, nullptr));
+        CHECK(hipDeviceSynchronize() == hipSuccess);
+        same(hqa, hqb, "iq experts up: hq", nt), same(hda, hdb, "iq experts up: hqd", nt), same(oa, ob, "iq experts up: slab", nt);
+      }
+      Dev<float> ya((size_t) nk * LAT), yb((size_t) nk * LAT), Ra(R0), Rb(R0), na((size_t) NT * D), nb((size_t) NT * D);
+      CHECK(q8_group_by_count(ety, r.wptr.p + nk, nullptr, r.cnt.p, r.xrow.p, nullptr, nk, chunk, cap, true, LAT, FF,
+                              hqa.p, hda.p, ya.p, LAT, nullptr));
+      CHECK(m5_wide_write_read_norm(Ra.p, xs.p, nullptr, wl.p, rl.p, 0.3f, rd.p, gamma.p, nullptr, nullptr, 1e-5f, nt, S, D,
+                                    na.p, nullptr, nullptr, nullptr, nullptr));
+      const M5Experts ed = {ety, r.wptr.p + nk, r.cnt.p, r.xrow.p, nullptr, nk, chunk, cap, LAT, FF, hqa.p, hda.p};
+      const M5Wide w = {Rb.p, xs.p, nullptr, wl.p, rl.p, 0.3f, rd.p, gamma.p, 1e-5f, S, D, nb.p};
+      CHECK(m5_experts_down_wide_ok(&ed, &w, nt) && m5_experts_down_wide(&ed, yb.p, LAT, &w, nt, nullptr));
+      CHECK(hipDeviceSynchronize() == hipSuccess);
+      same(ya, yb, "iq experts down: y", nt), same(Ra, Rb, "iq experts down: R", nt), same(na, nb, "iq experts down: norm", nt);
+    }
+  }
+  printf("  m5_experts_up_slab / _down_wide (MXFP4/IQ1_M/IQ2_XS), m5_crelu2_gather: 1..8 rows: the separate bits\n");
 }

@@ -193,10 +193,12 @@ int main() {
   opts.no_int8 = getenv("OSMOS_M5_NO_INT8") != nullptr;
   const char* dense = getenv("OSMOS_M5_DENSE");  // "q8", "q5k": the dense matrices rounded at upload
   if (dense) opts.dense_quant = !strcmp(dense, "q5k") ? OSMOS_DQ_Q5K : OSMOS_DQ_Q8;
-  const bool rounded = ov || dense, q8_head = w->output->type == QTYPE_Q8_0 || opts.dense_quant == OSMOS_DQ_Q8;
-  // a Q8_0 head's build as the server's, with a ledger: without one a step is a captured graph, its head whole
-  OsmosLedger* ledger = q8_head ? ledger_create(FIT_RAM_FREE, err) : nullptr;
-  CHECK(!q8_head || ledger);
+  const bool rounded = ov || dense;
+  const uint32_t head = opts.dense_quant == OSMOS_DQ_Q8 ? (uint32_t) QTYPE_Q8_0 : (uint32_t) w->output->type;
+  const bool screened = opts.dense_quant != OSMOS_DQ_Q5K && (head == QTYPE_Q8_0 || head == QTYPE_BF16);
+  // a screened head's build as the server's, with a ledger: without one a step is a captured graph, its head whole
+  OsmosLedger* ledger = screened ? ledger_create(FIT_RAM_FREE, err) : nullptr;
+  CHECK(!screened || ledger);
   opts.ledger = ledger;
   M5Forward* f = m5_forward_create_with(w, &opts, err);
   if (!f) { fprintf(stderr, "m5_forward_create_with failed: %s\n", err); return 1; }
@@ -509,7 +511,7 @@ int main() {
     greedy(0, 2);
     const KeptView k = m5_kept(f);
     const size_t gone = dropped(kept_row(&k, 0));
-    const bool screens = q8_head && !ledger_is_discrete(ledger);  // a discrete GPU keeps the whole head
+    const bool screens = screened && !ledger_is_discrete(ledger);  // a discrete GPU keeps the whole head
     CHECK(screens ? gone > V / 2 : gone == 0);
     draw(2, 2), whole(4);              // one step's rows, a reader each
     draw(0, 1), greedy(2, 2), whole(1), whole(3), whole(0), whole(2);
