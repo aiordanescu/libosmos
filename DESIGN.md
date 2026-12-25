@@ -10463,3 +10463,29 @@ The merged launches, the band draft head and the screened target head in one bui
   (`joined()`, `test_m5_parity_gpu` with `OSMOS_M5_DENSE=q5k`). With `--q8-dense` and no drafter the head's copy was read at
   the file's row size, not the device's: a GPU fault at load (`test_engine_ledger_gpu nemochonk-nano-q8-dense`). `--q5k-dense`
   and `--q8-dense` give v0.37.1's hashes.
+
+### v0.37.2 follow-up: lossless BF16 screening, cross-row rescore, 16 KB scan & IQ1_M/IQ2_XS riding experts (measured, 2026-12-25)
+
+Follow-up hardening and Strix Halo (`gfx1151`) optimization pass on top of PR #172:
+
+- **Lossless `BF16` target-head screening & 8-row tiled rescore (`kernels/m5_head.hip`, `src/m5/hip_m5_head.c`):**
+  Templated `m5_head_bounds` / `m5_head_screen` on `quant::Type T` (`kQ8_0`, `kBF16`). Because lossless `BF16` already holds
+  the 432 MiB `Q4_0` `f->mtp_head` for contextual bands, target screening adds only `+26 MiB` of bounds (`55.13 → 55.15 GiB`)
+  and skips `>99%` of the 1.54 GiB `BF16` head. Added tiled 8-row `rescore_multi_kernel<T>` (`0` spills, `96/100` VGPRs,
+  3,136 B LDS) so multi-row batches read `b.radius`, `b.block`, and surviving target rows once per 8-row tile, and raised
+  `M5_HEAD_MAX_ROWS` to `24` (with `m5_head_defer` capped at `12` rows for `Q8_0` and `24` rows for `BF16`, matching
+  measured `Q4_0` `pick_wide_opt` vs `Q8_0`/`BF16` crossover).
+- **Merged grids & draft bands (`kernels/{mv_slabs.hip,m5_scan.hip,mv.hip,bands.hip,m5_experts.hip}`):**
+  Added `QTYPE_BF16` as `s[0]` in `mv_slabs.hip` (`{1,2,8}` at `nt=1`, `{1,2,4}` at `nt=2..4`, `{1,1,2}` at `nt=5..8`),
+  fusing all 28 lossless `BF16` GDP input layers. Unioned `route_few::Lds` with `sh_q`/`sh_k` in `m5_scan.hip`
+  (`17,924 → 16,384 B` LDS = 4 WGs/CU vs 3 on RDNA3), looped `gate_norm` over `len > kWaves`, and raised
+  `M5_SCAN_MAX_TOKENS` to `64` (keeping `m5_route_few_ok <= 8`) so `n_tok=9..64` verify batches use the fused GDP scan.
+  Switched `Q4_0` wide dispatch to `pick_wide_opt` (`3×12`, `4×16`, `3×20`, `3×24`), raised `bands.hip` `kInFlight` (`2 → 4`,
+  `93` VGPRs, `0` spills), and templated `m5_experts.hip` (`up_slab_kernel`, `down_wide_kernel`) on `{kMXFP4, kIQ1_M, kIQ2_XS}`.
+- **Measured (`decode_bench.py`, 2048/128, `S=1/2/4/8`, Strix Halo, 100% 0-ULP bit-exact vs `v0.37.1`):**
+  - `nemochonk-nano --q8-dense`: plain `32.5/55.0/89.8/123.2 → 37.5/63.7/100.7/133.3 tok/s`, drafted
+    `56.0/83.6/118.3/149.7 → 66.9/96.5/125.2/154.0 tok/s`.
+  - `nemochonk-nano` lossless `BF16`: plain `24.7/42.4/74.6/109.2 → 29.8/51.3/85.5/116.7 tok/s` (`+20.6%` S=1), drafted
+    `50.1/71.6/103.1/133.1 → 57.2/82.3/112.2/137.1 tok/s` (`+14.2%` S=1).
+  - `nemochonk-nano-liberated-q1 --q8-dense --kv-q4`: plain `34.2/60.0/102.4/142.0 → 39.0/68.5/113.4/153.6 tok/s`, drafted
+    `69.6/100.9/137.7/167.2 → 81.6/113.2/143.5/174.4 tok/s` (`+17.2%` S=1).

@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.37.2]: NemoChonk Nano Fused Decode Grids, Contextual Draft Bands & Target-Head Screening
+
+Fast-follow release integrating [@aiordanescu](https://github.com/aiordanescu)'s PR [#172](https://github.com/mrsirg97-rgb/libosmos/pull/172) (inspired by [Crucible](https://github.com/jaedync/crucible-strix-halo), Apache-2.0 — concepts only, zero upstream code) alongside engine hardening fixes and follow-up Strix Halo (`gfx1151`) kernel optimizations across **`--q8-dense`**, **lossless `BF16`**, and **`IQ1_M`/`IQ2_XS`** NemoChonk Nano packs. Preserves strict **0-ULP bit-exactness** (`v0.37.2 == v0.37.1`, `plain == drafted`, `S=1..8`), **0 new register spills** (`TOTAL_SPILLS=121`), **0 compiler warnings**, **0 leaked GPU/pinned bytes**, and keeps discrete GPUs and CUDA unchanged.
+
+### NemoChonk Nano Fused Grids, Contextual Draft Bands & Screened Target Head (PR [#172](https://github.com/mrsirg97-rgb/libosmos/pull/172), [@aiordanescu](https://github.com/aiordanescu))
+
+- **Merged decode grids (`kernels/{m5_scan.hip,m5_experts.hip,mv_slabs.hip}`, `src/m5/hip_m5_fuse.c`, `include/osmos/gpu/m5_fuse.h`):**
+  - Runs each MoE block's routed experts alongside its GDP or DSA mixer in shared GPU grids on unified APUs (cutting single-stream NemoChonk Nano decode from `559` to `306` kernel launches): router + `lat_down` beside mixer inputs (`mv_slabs`), routing + `rin` Q8 quantization beside the fused GDP scan (`m5_gdp_scan`), routed expert up beside mixer output (`m5_experts_up_slab`), routed expert down beside the wide residual write/read (`m5_experts_down_wide`), expert gather + RMSNorm beside shared expert up (`m5_crelu2_gather`), and shared expert down beside `lat_up`.
+- **Contextual band draft head (`kernels/bands.hip`, `include/osmos/gpu/bands.h`, `src/m5/{hip_m5_mtp.c,hip_m5_mtp_seed.c}`):**
+  - Replaces the 128K Tekken shortlist on unified APUs with a 32K prefix plus one highest-scoring token per 32-id band selected from the target step's last logits (`M5_MTP_PREFIX = 32768`, cutting MTP head bandwidth from `~226 MB` to `~69 MB`, `~1.09 ms/draft step`), retuned `M5_MTP_STEP_Q8 = 0.040f` and `M5_MTP_ROW_Q8[0] = 0.12f`.
+- **Exact screened target head (`kernels/m5_head.hip`, `include/osmos/gpu/{m5_head.h,kept.h}`, `src/m5/hip_m5_head.c`, `src/run/hip_engine.c`):**
+  - Defers target `lm_head` scoring on decode/verify steps and screens candidates through a `Q4_0` copy (reusing the MTP head when present) with provable per-row block-wise `L2` error bounds (`m5_head_bounds` / `m5_head_screen`), rescoring only surviving ids from the exact target weights so greedy, `min_p`/`top_k`/`top_p` sampling, and full-row reads remain **0-ULP bit-exact** while skipping `>99%` of exact head rows.
+
+### Hardening & Follow-Up Optimizations
+
+- **Audit hardening & edge-case fixes (`kernels/{bands.hip,m5_head.hip,m5_experts.hip,m5_scan.hip,mv_slabs.hip}`, `src/m5/`, `src/run/hip_kept.c`):**
+  - Masked `BANDS_ID` / `score_q4_kernel` band offsets with `& (BANDS_IDS - 1u)`, preserved first-launch errors and clamped second-launch grids in `m5_experts_down_wide`, added `f->is_discrete` (`gpu_device_info()` fallback when `ledger == NULL` without disturbing HIP graph tests), gated `mtp_bands`/`mtp_prefix` strictly on `Q4_0` head allocation + `bands % 4 == 0`, accounted for `gpu_q4_rows`'s 48 MiB temp chunk with graceful full-head fallback and single-slab arena allocation in `m5_head_make`, tracked `stream_idle` across `m5_head_need`/`kept_settle`, cleared `head.rows` on error/draft entry, serialized only live `(n_embd*4 + mtp_bands)` bytes in `m5_s_parts`, aligned NaN/`-INF` tie-breaking in `rescore_kernel`, raised `kTiny` to `0x1p-56f`, guarded `kept_need`/`a16`/`rows <= 65535`/slab alignment/CUDA unused parameters, and added targeted regression tests (`test_bands_gpu`, `test_m5_head_gpu`, `test_m5_fuse_gpu`, `test_draft`).
+- **Lossless `BF16` target-head screening & 8-row cross-row rescore (`kernels/{m5_head.hip,mv.hip}`, `include/osmos/gpu/m5_head.h`, `src/m5/hip_m5_head.c`):**
+  - Templated `m5_head.hip` on `quant::Type T` (`kQ8_0`, `kBF16`) so lossless `BF16` reuses the already-resident 432 MiB `f->mtp_head` with only `+26 MiB` of bounds (`55.13 → 55.15 GiB`), eliminating `1.54 GiB/step` of `BF16` head reads.
+  - Added tiled 8-row `rescore_multi_kernel<T>` + `exact_masked<T>` (`0` spills, `96/100` VGPRs) to read `b.radius`, `b.block`, and surviving target weight rows once per 8-row tile, and extended `M5_HEAD_MAX_ROWS` from `8` to `24` (capped at `12` rows for `Q8_0` and `24` rows for `BF16`, matching measured `Q4_0` vs `Q8_0`/`BF16` crossover).
+- **Merged grids, `Q4_0` wide head, draft bands & `IQ1_M`/`IQ2_XS` riding experts (`kernels/{mv_slabs.hip,m5_scan.hip,mv.hip,bands.hip,m5_experts.hip}`, `include/osmos/gpu/m5_fuse.h`):**
+  - Added `QTYPE_BF16` as `s[0]` in `mv_slabs.hip` so all 28 lossless `BF16` GDP layers fuse their inputs with the riding router.
+  - Unioned `route_few::Lds` with `sh_q`/`sh_k` in `m5_scan.hip` (`17,924 B → 16,384 B` LDS, lifting `gfx1151` occupancy from `3` to `4` WGs/CU), looped `gate_norm` over `len > kWaves`, and raised `M5_SCAN_MAX_TOKENS` (`8 → 64`, router staying `<= 8`) to unlock fused GDP scan on `n_tok=9..64` multi-stream verify batches.
+  - Switched `Q4_0` wide head dispatch in `mv.hip` to `pick_wide_opt` (`3×12`, `4×16`, `3×20`, `3×24`), raised `bands.hip` `kInFlight` (`2 → 4`, 3 exact rounds at `D=3072`, `93` VGPRs, `0` spills), and templated `m5_experts.hip` (`up_slab_kernel`, `down_wide_kernel`) on `{kMXFP4, kIQ1_M, kIQ2_XS}` so `IQ1_M`/`IQ2_XS` packs ride with the mixer.
+
+### Benchmarks & Verification (AMD Strix Halo `gfx1151`, 128 GB, ROCm 7.2, `--against v0.37.1`)
+
+All `decode_bench.py` runs (`prompt_len=2048`, `decode=128`, `ctx=32768`, `S=1/2/4/8`) verified **100% 0-ULP bit-exact** against `v0.37.1` baselines (`plain == drafted`, `S=1 == S=2..8`):
+
+- **NemoChonk-Nano-95B `--q8-dense` (`v0.37.1` → `v0.37.2`):**
+  - `plain` steady: **`32.5 → 37.5 (+15.4%)`**, **`55.0 → 63.7 (+15.8%)`**, **`89.8 → 100.7 (+12.1%)`**, **`123.2 → 133.3 (+8.2%) tok/s`**.
+  - `drafted` steady: **`56.0 → 66.9 (+19.5%)`**, **`83.6 → 96.5 (+15.4%)`**, **`118.3 → 125.2 (+5.8%)`**, **`149.7 → 154.0 (+2.9%) tok/s`**.
+- **NemoChonk-Nano-95B lossless `BF16` (`v0.37.1` → PR #172 → `v0.37.2`):**
+  - `plain` steady: `24.7 → 25.9 →` **`29.8 (+20.6%)`**, `42.4 → 44.5 →` **`51.3 (+21.0%)`**, `74.6 → 77.4 →` **`85.5 (+14.6%)`**, `109.2 → 109.6 →` **`116.7 (+6.9%) tok/s`**.
+  - `drafted` steady: `50.1 → 51.7 →` **`57.2 (+14.2%)`**, `71.6 → 77.4 →` **`82.3 (+14.9%)`**, `103.1 → 107.6 →` **`112.2 (+8.8%)`**, `133.1 → 136.3 →` **`137.1 (+3.0%) tok/s`**.
+- **NemoChonk-Nano-95B `liberated-q1 --q8-dense --kv-q4` (`IQ1_M`/`IQ2_XS` riding experts, `v0.37.1` → `v0.37.2`):**
+  - `plain` steady: **`34.2 → 39.0 (+14.0%)`**, **`60.0 → 68.5 (+14.2%)`**, **`102.4 → 113.4 (+10.7%)`**, **`142.0 → 153.6 (+8.2%) tok/s`**.
+  - `drafted` steady: **`69.6 → 81.6 (+17.2%)`**, **`100.9 → 113.2 (+12.2%)`**, **`137.7 → 143.5 (+4.2%)`**, **`167.2 → 174.4 (+4.3%) tok/s`**.
+- **Tests & Audit:** `make tests` (0 warnings), `test_install.py` (`122/122`), `test_drive.py` (`7/7`), `test_api.py` (`279/279`), GPU unit/parity/ledger suites (`test_bands_gpu`, `test_m5_head_gpu`, `test_m5_fuse_gpu`, `test_m5_ops_gpu`, `test_m5_dsa_gpu`, `test_m5_parity_gpu` on lossless `BF16`, `--q8-dense`, and `--q5k-dense`, `test_engine_ledger_gpu` reporting `0` leaked GPU/pinned bytes across all packs), and ELF `.hip_fatbin` spill audit (`TOTAL_SPILLS=121`, `0` new/increased spills vs `v0.37.1`).
+
 ## [0.37.1]: Engine-Wide Deterministic Performance & Multi-Agent Concurrency Sweep
 
 Engine-wide deterministic performance and multi-agent concurrency pass targeting shared HIP matmul/quant kernels, **Muse-Glimmer 1.5 (`mg`)**, **NemoChonk Nano 95B-A7B (`m5`)**, **Qwen4-35B-A3B (`q4x`)**, and **`osmos-serve`** multi-lane scheduling on AMD Strix Halo (`gfx1151`, ROCm 7.2) while preserving strict **0-ULP determinism** (`plain == drafted`, `S=1 == S=2..16`, `--against v0.37.0` bit-exact), **0 new kernel register spills** (and eliminating two pre-existing spills), and **0 leaked GPU/pinned/host bytes**.
