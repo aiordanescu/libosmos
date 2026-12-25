@@ -24,6 +24,8 @@ bool mv_group_tok(uint32_t type, const void *const *w, const int32_t *cnt, const
                   void *stream);
 bool mv_strided(uint32_t type, const void *w, uint32_t rows, uint32_t cols, const float *x, uint32_t x_stride,
                 uint32_t n_tok, float *y, uint32_t y_stride, void *stream);
+/* whether mv_joint takes the type (a row-major one) */
+bool mv_joint_ok(uint32_t type);
 /* concatenated matrices of one type and cols on the same x in one launch, each written to its own y buffer:
    exact bits of calling mv_strided on each slice alone */
 bool mv_joint(uint32_t type, const void *w, uint32_t cols, const float *x, uint32_t x_stride, uint32_t n_tok,

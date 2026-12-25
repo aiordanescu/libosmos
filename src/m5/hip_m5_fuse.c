@@ -85,6 +85,17 @@ static void last_two(const M5Forward *f, const M5MoeTensors *mt, MvOut out[2], M
   s[1] = (MvSlab){m5_type(f, mt->lat_up), lat, m5_dev(f, mt->lat_up), f->rnorm, lat, 1u, &out[1]};
 }
 
+/* whether block l's mixer reads joined matrices: only then do its inputs go through m5_inputs, which launches the ride's
+   (a tiled Q5_K, --q5k-dense, stays apart) */
+static bool joined(const M5Forward *f, int l)
+{
+  const M5Geometry *g = &f->w->geo;
+  if (!g->is_gdp[l])
+    return f->j_dsa[g->dsa_idx[l]] != NULL;
+  const int gi = g->gdp_idx[l];
+  return f->j_gdp[gi] || (f->j_gdp_qo[gi] && f->j_gdp_db[gi]);
+}
+
 /* whether block l's experts ride with its mixer, and what the mixer takes along */
 bool m5_ride_make(M5Forward *f, int l, uint32_t n, bool read, M5Ride *r)
 {
@@ -92,7 +103,7 @@ bool m5_ride_make(M5Forward *f, int l, uint32_t n, bool read, M5Ride *r)
   const M5Layer *L = &f->w->layer[l];
   const M5MoeTensors *mt = &L->moe;
   if (read || !f->few.base || !n || n > MV_MAX_TOKENS || f->cpu || f->probe || f->tap || f->ad.dev_rows ||
-      g->ffn_kind[l] != M5_FFN_MOE || !f->j_moe[g->moe_idx[l]])
+      g->ffn_kind[l] != M5_FFN_MOE || !f->j_moe[g->moe_idx[l]] || !joined(f, l))
     return false;
   const uint32_t D = (uint32_t)g->n_embd, E = (uint32_t)g->n_experts, K = (uint32_t)g->n_used;
   const uint32_t lat = (uint32_t)g->latent_dim, slot = (uint32_t)g->moe_idx[l] - f->moe_slot_base;
@@ -117,7 +128,7 @@ bool m5_ride_make(M5Forward *f, int l, uint32_t n, bool read, M5Ride *r)
   MvOut to[2];
   MvSlab two[2];
   last_two(f, mt, to, two);
-  return m5_route_few_ok(&r->route) && q8_group_crelu2_q8_ok(up.type, up.rows, up.cols) &&
+  return mv_joint_ok(r->out.type) && m5_route_few_ok(&r->route) && q8_group_crelu2_q8_ok(up.type, up.rows, up.cols) &&
          m5_experts_down_wide_ok(&down, &w, n) && m5_crelu2_gather_ok(m5_type(f, mt->sh_up), D, &ga, n) && mv_slabs_ok(two, 2u, n);
 }
 

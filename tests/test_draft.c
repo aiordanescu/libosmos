@@ -247,7 +247,7 @@ int main(void)
     m5_mtp_depth_costs(1u, false, 1u, false, false, false, &row, &step);
     check(fabsf(row - 0.09f) < 1e-6f && fabsf(step - 0.046f) < 1e-6f, "M5 APU BF16 S=1");
     m5_mtp_depth_costs(8u, false, 1u, false, true, true, &row, &step);
-    check(fabsf(row - 0.44f) < 1e-6f && fabsf(step - 0.037f) < 1e-6f, "M5 APU Q8 S=8");
+    check(fabsf(row - 0.44f) < 1e-6f && fabsf(step - 0.040f) < 1e-6f, "M5 APU Q8 S=8");
     m5_mtp_depth_costs(4u, false, 1u, true, true, false, &row, &step);
     check(fabsf(row - 0.29f) < 1e-6f && fabsf(step - 0.071f) < 1e-6f, "M5 APU INT4 S=4");
     /* Discrete 1-GPU paths reflect higher Blackwell marginal verify row cost at S=4,8 */

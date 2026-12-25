@@ -23,6 +23,7 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
   const uint64_t q4 = (uint64_t)V * (D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES, bounds = m5_head_bound_bytes(V, D);
   const uint64_t scratch = m5_head_scratch(MV_MAX_TOKENS), built = f->fixed_bytes + f->pinned_bytes;
   const bool shared = f->mtp_bands && f->mtp_head && f->mtp_head_type == QTYPE_Q4_0; /* gpu_q4_rows of the same rows */
+  const uint64_t w_row = gpu_tensor_bytes_dq(t, m5_dq_type(f, t)) / V; /* the device's row, not the file's (--q8-dense) */
   const uint64_t best = f->mtp_bands ? (uint64_t)MV_MAX_TOKENS * (V / BANDS_IDS) : 0u;
   if (built + (shared ? 0u : q4) + bounds + scratch + best > budget)
     return true; /* the experts' memory first: the full head needs no copy */
@@ -32,7 +33,7 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
   else
   {
     void *copy = NULL;
-    if (!gpu_q4_rows(f->ledger, QTYPE_Q8_0, m5_dev(f, t), t->bytes / V, V, D, &copy))
+    if (!gpu_q4_rows(f->ledger, QTYPE_Q8_0, m5_dev(f, t), w_row, V, D, &copy))
       return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (the head's Q4_0 copy)");
     h->q4 = copy;
     if (!gpu_bufs_adopt(&f->bufs, f->ledger, &h->q4, q4))

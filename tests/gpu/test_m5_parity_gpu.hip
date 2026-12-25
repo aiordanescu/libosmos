@@ -14,7 +14,9 @@ extern "C" {
 #include "osmos/gpu/ops.h"
 #include "osmos/m5/forward.h"
 #include "osmos/m5/weights.h"
+#include "osmos/mem/ledger.h"
 #include "osmos/model/gguf.h"
+#include "osmos/run/fit.h"
 }
 
 #define CHECK(cond)                                                              \
@@ -189,6 +191,13 @@ int main() {
   opts.kv_tokens = 4096;
   opts.no_draft_depth = true;
   opts.no_int8 = getenv("OSMOS_M5_NO_INT8") != nullptr;
+  const char* dense = getenv("OSMOS_M5_DENSE");  // "q8", "q5k": the dense matrices rounded at upload
+  if (dense) opts.dense_quant = !strcmp(dense, "q5k") ? OSMOS_DQ_Q5K : OSMOS_DQ_Q8;
+  const bool rounded = ov || dense, q8_head = w->output->type == QTYPE_Q8_0 || opts.dense_quant == OSMOS_DQ_Q8;
+  // a Q8_0 head's build as the server's, with a ledger: without one a step is a captured graph, its head whole
+  OsmosLedger* ledger = q8_head ? ledger_create(FIT_RAM_FREE, err) : nullptr;
+  CHECK(!q8_head || ledger);
+  opts.ledger = ledger;
   M5Forward* f = m5_forward_create_with(w, &opts, err);
   if (!f) { fprintf(stderr, "m5_forward_create_with failed: %s\n", err); return 1; }
   printf("Loaded m5: %.2f GiB total (whole=%d, resident=%.1f%%, has_mtp=%d, depth=%u%s)\n",
@@ -200,7 +209,7 @@ int main() {
   CHECK(s != nullptr);
 
   // 1. Prefill (6 tokens) + verify all 5 block checkpoints
-  ProbeCtx pctx = {&g, g.n_prompt, 0, ov ? 0.990 : 0.999};
+  ProbeCtx pctx = {&g, g.n_prompt, 0, rounded ? 0.990 : 0.999};
   m5_forward_probe(f, ckpt_probe, &pctx);
   uint32_t plen = g.n_prompt;
   CHECK(m5_step(f, &s, &plen, 1, g.prompt_ids.data(), nullptr, err));
@@ -219,8 +228,9 @@ int main() {
   CHECK(m5_greedy(f, g.n_prompt - 1, 1, &top1, err));
   printf("Prefill: h_cos=%.6f logits_cos=%.6f top1=%d (golden=%d, logit=%.3f vs %.3f)\n",
          h_cos, l_cos, top1, g.decode_ids[0], plg_copy[top1], g.prefill_logits[g.decode_ids[0]]);
-  const double min_h_cos = ov ? 0.985 : (opts.no_int8 ? 0.9999 : 0.995);
-  const double min_l_cos = ov ? 0.990 : (opts.no_int8 ? 0.9999 : 0.998);
+  const bool q5k = opts.dense_quant == OSMOS_DQ_Q5K;  // against the BF16 golden: 0.965 and 0.966 at the least
+  const double min_h_cos = q5k ? 0.95 : rounded ? 0.985 : (opts.no_int8 ? 0.9999 : 0.995);
+  const double min_l_cos = q5k ? 0.95 : rounded ? 0.990 : (opts.no_int8 ? 0.9999 : 0.998);
   CHECK(h_cos > min_h_cos && l_cos > min_l_cos && top1 == g.decode_ids[0]);
 
   // 2. Test 3-step inline MoE MTP right after prefill!
@@ -265,7 +275,7 @@ int main() {
                                g.decode_logits[step].begin());
     printf("Decode %u: tok=%d -> next=%d (golden=%d) h_cos=%.6f l_cos=%.6f\n",
            step, cur, nxt, g_nxt, dh_cos, dl_cos);
-    if (ov && nxt != g_nxt) {
+    if (rounded && nxt != g_nxt) {
       float margin = g.decode_logits[step][g_nxt] - g.decode_logits[step][nxt];
       CHECK(dh_cos > min_h_cos && dl_cos > min_l_cos && margin < 0.5f);
     } else {
@@ -274,7 +284,7 @@ int main() {
     if (step == 0) step0_logits.assign(lg, lg + g.vocab);
     if (step + 1 == g.n_decode) pos10_lg.assign(lg, lg + g.vocab);
     dec_toks.push_back(cur);
-    cur = ov ? g_nxt : nxt;
+    cur = rounded ? g_nxt : nxt;
   }
 
   // 4. 0-ULP prefill(6) == token-by-token(1 x 6)!
@@ -499,7 +509,7 @@ int main() {
     greedy(0, 2);
     const KeptView k = m5_kept(f);
     const size_t gone = dropped(kept_row(&k, 0));
-    CHECK(gone == 0 || gone > V / 2);  // screened (a Q8_0 head), or never
+    CHECK(q8_head ? gone > V / 2 : gone == 0);  // screened, or never
     draw(2, 2), whole(4);              // one step's rows, a reader each
     draw(0, 1), greedy(2, 2), whole(1), whole(3), whole(0), whole(2);
     again(nullptr);
@@ -702,6 +712,7 @@ int main() {
     m5_forward_destroy(fs);
   }
 
+  ledger_destroy(ledger);
   m5_weights_destroy(w);
   if (ov) gguf_destroy(ov);
   gguf_destroy(gg);

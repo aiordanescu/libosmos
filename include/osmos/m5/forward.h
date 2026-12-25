@@ -21,10 +21,10 @@
 /* measured marginal verify row cost / 1-token step on gfx1151 (pos=2048..3378, read=false), by lanes: 1, 2, <= 4, <= 8, > 8 */
 #define M5_MTP_LANES {1u, 2u, 4u, 8u}
 #define M5_MTP_ROW_BF16 {0.09f, 0.17f, 0.33f, 0.50f, 0.57f} /* lossless (BF16 dense/head) */
-#define M5_MTP_ROW_Q8 {0.11f, 0.24f, 0.35f, 0.44f, 0.60f}   /* --q8-dense (Q8_0 dense overlay) */
+#define M5_MTP_ROW_Q8 {0.12f, 0.24f, 0.35f, 0.44f, 0.60f}   /* --q8-dense (Q8_0 dense overlay) */
 #define M5_MTP_ROW_INT4 {0.12f, 0.16f, 0.29f, 0.38f, 0.44f} /* --int4 (W4H32 dense+experts, BF16 head) */
 #define M5_MTP_STEP 0.046f      /* MTP draft step cost / 1-token step, Q4_0 128K shortlist head, lossless */
-#define M5_MTP_STEP_Q8 0.037f   /* the same under the Q8_0 dense overlay, the band head: 1.115 / 30.15 ms */
+#define M5_MTP_STEP_Q8 0.040f   /* the same under the Q8_0 dense overlay, the band head: 1.09 / 26.9 ms */
 #define M5_MTP_STEP_INT4 0.071f /* the same under --int4 */
 /* measured marginal verify row cost / 1-token step on discrete Blackwell sm_120 (1x/2x RTX 5090, pos=2048, read=false):
    1.8 TB/s GDDR7 makes 1-token steps much faster while multi-lane S>=4 active-expert fanout raises marginal row cost */

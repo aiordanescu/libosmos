@@ -43,6 +43,7 @@ struct Pack {
   bool int4;            // opt-in whole-engine W4A4 (--int4)
   const char* engram;   // under $HOME, or NULL: external Engram table (--engram)
   const char* overlay;  // under $HOME, or NULL: a dense overlay (--overlay)
+  OsmosDenseQuant dense;  // the dense matrices rounded at upload (--q8-dense)
 };
 
 static const Pack kPacks[] = {
@@ -109,6 +110,9 @@ static const Pack kPacks[] = {
     // its Q8_0 head read through a Q4_0 copy (osmos/gpu/m5_head.h): the copy and its bounds counted
     {"nemochonk-nano-q8", "/Models/nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf", nullptr, "inline", false,
      false, nullptr, false, false, nullptr, false, nullptr, "/Models/nemochonk-nano-95b-gguf/m5-nano-dense-q8.gguf"},
+    // the same head made at upload, and no drafter whose copy it could share
+    {"nemochonk-nano-q8-dense", "/Models/nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf", nullptr, nullptr, false,
+     false, nullptr, false, false, nullptr, false, nullptr, nullptr, OSMOS_DQ_Q8},
 };
 
 static std::string home(const char* p) {
@@ -189,6 +193,7 @@ static bool one(const Pack& p) {
   if (p.recur) o.recur = recur.c_str(), o.recur_passes = 2, o.recur_prompt_split = p.prompt_split;
   o.vision = p.vision;
   if (p.int4) o.int4 = true, o.no_int8 = false;
+  o.dense_quant = p.dense;
   if (p.engram) o.stream_ngram = true;
   Osmos* e = nullptr;
   if (!std::strcmp(osmos_facts(m).family, "deepseek41")) {

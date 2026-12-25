@@ -10207,7 +10207,8 @@ the routed experts', which start from `x_sc`, ready since the block before. So a
   while the mixer runs has its own allocation (`M5FewBufs`, 8 rows, 0.7 MiB). `h_out` and the overflow flag are the prompt
   path's; a decode's merged launches touch neither. `x_sc` is read in launch 1 only and written in 7.
 - **Conditions.** Asked once, before a block's first launch (`m5_ride_make`): not a prompt's read, 1 to 8 rows, experts
-  whole on the GPU, no probe, tap, adapter or `--int4`, and every merged kernel has the types. Else the experts run in
+  whole on the GPU, no probe, tap, adapter or `--int4`, the mixer's inputs in joined matrices (a tiled Q5_K, `--q5k-dense`,
+  is not: its inputs go apart, and nothing would launch the router's), and every merged kernel has the types. Else the experts run in
   launches of their own after the mixer; its inputs and scan are still merged at 1 to 8 rows (the scan not for a probe).
   The calibration tap has the projections apart. A discrete GPU (so CPU offload and several GPUs) and CUDA run every
   launch as before (`m5_merges`): none was here to measure on.
