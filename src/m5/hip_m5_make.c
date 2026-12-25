@@ -253,6 +253,8 @@ static uint64_t compute_identity(const M5Forward *f)
   h = fnv_u64((uint64_t)g->gdp_qk_heads, h), h = fnv_u64((uint64_t)g->gdp_qk_dim, h);
   h = fnv_u64((uint64_t)g->gdp_v_dim, h), h = fnv_u64((uint64_t)g->gdp_conv, h);
   h = fnv_u64((uint64_t)g->gdp_householder, h), h = fnv_u64((uint64_t)f->has_mtp, h);
+  if (f->mtp_bands) /* the ring's row (hip_m5_state.c) carries its picks */
+    h = fnv_u64(((uint64_t)f->mtp_prefix << 32) | f->mtp_bands, h);
   uint32_t dmin_bits = 0;
   memcpy(&dmin_bits, &g->gdp_decay_min, 4);
   h = fnv_u64((uint64_t)dmin_bits, h);
