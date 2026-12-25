@@ -10,10 +10,10 @@
    this build has the kernel for these types, shapes and tokens; false on CUDA. false, nothing queued, where *_ok is, or
    an argument is refused */
 
-#define M5_SCAN_MAX_TOKENS 8u /* a wave a token of a 256-thread block */
+#define M5_SCAN_MAX_TOKENS 64u /* fused GDP scan supports all decode/verify batches; router stays <= 8 */
 
 /* a decode's route_tok_scored_q8 (osmos/gpu/route.h: the same tables, the same bits; chunk = n_tok) as blocks of another
-   launch's grid. m5_route_few_ok: whether it fits - n_tok <= M5_SCAN_MAX_TOKENS, 512 experts; false on CUDA */
+   launch's grid. m5_route_few_ok: whether it fits - n_tok <= 8, 512 experts; false on CUDA */
 typedef struct M5RouteFew
 {
   const float *logits, *bias;
@@ -48,7 +48,7 @@ bool m5_gdp_scan_ok(uint32_t n_tok, uint32_t d_conv, uint32_t k_conv, uint32_t n
                     uint32_t n_hh);
 bool m5_gdp_scan(const M5GdpBatch *b, const M5GdpScan *g, uint32_t n_tok, const M5RouteFew *r, void *stream);
 
-/* a decode's routed experts of one weight, as q8_group_by_count takes them (tables by count, the most first): MXFP4 */
+/* a decode's routed experts of one weight, as q8_group_by_count takes them (tables by count, the most first): MXFP4, IQ1_M, IQ2_XS */
 typedef struct M5Experts
 {
   uint32_t type;

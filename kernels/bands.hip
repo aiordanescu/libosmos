@@ -15,7 +15,7 @@ using launches::ok;
 using launches::st;
 
 constexpr int kWaves = 8, kThreads = 32 * kWaves;  // a block's waves, one band each (mv.h's block)
-constexpr int kInFlight = 2;                       // chunks loaded before any is summed: mv.hip's for a tall Q4_0 row
+constexpr int kInFlight = 4;                       // 4 chunks in flight: 3 exact whole rounds at D=3072 (384 chunks)
 constexpr int kTopThreads = 1024;                  // q4x_top's block, so its sum order and its bits
 static_assert(BANDS_IDS == 32u, "a band is a wave's lanes");
 

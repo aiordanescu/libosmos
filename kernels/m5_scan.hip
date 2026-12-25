@@ -19,7 +19,7 @@ namespace {
 constexpr uint32_t kThreads = 256, kWaves = kThreads / 32;
 constexpr uint32_t K = 128, V = 64, P = 3;  // the bodies' own (m5_gdp.h)
 static_assert(kThreads == route_few::kThreads, "one block size a grid");
-static_assert(M5_SCAN_MAX_TOKENS <= kWaves && M5_SCAN_MAX_TOKENS <= route_few::kFewTokens, "a wave a token");
+static_assert(route_few::kFewTokens <= kWaves, "a wave a token for router");
 
 struct Scan {
   const uint32_t *tok_off, *tok_len;
@@ -68,22 +68,27 @@ __device__ inline __attribute__((always_inline)) void head_block(const Scan& a, 
                                       a.a_log, a.dt_bias, a.decay_min, a.H, a.o, 0u, 0u, h, wave, s, sh_q[wave],
                                       sh_k[wave]);
   __syncthreads();
-  if (wave < len) gate_norm(a, h, off + wave);
+  for (uint32_t t = wave; t < len; t += kWaves) gate_norm(a, h, off + t);
 }
 
-// block 0 the router (Score < 0: none), its rounding's blocks last
+// block 0 the router (Score < 0: none), its rounding's blocks last. router and scan blocks never coexist, so unioning
+// their LDS keeps every variant at 16,384 B (4 WGs/CU instead of 3 on RDNA3).
 template <int Score>
 __global__ __launch_bounds__(kThreads) void scan_kernel(Scan a, uint32_t n_seqs, route_few::Job j) {
+  __shared__ union {
+    route_few::Lds rs;
+    struct {
+      float4 sh_q[kWaves][K / 4];
+      float4 sh_k[kWaves][P][K / 4];
+    } s;
+  } lds;
   uint32_t b = blockIdx.x;
   if constexpr (Score >= 0) {
-    __shared__ route_few::Lds rs;
-    if (!b) return route_few::block<Score>(j, rs);
+    if (!b) return route_few::block<Score>(j, lds.rs);
     b--;
     if (b >= a.H * n_seqs) return route_few::round_block(j, b - a.H * n_seqs);
   }
-  __shared__ float4 sh_q[kWaves][K / 4];
-  __shared__ float4 sh_k[kWaves][P][K / 4];
-  head_block(a, b % a.H, b / a.H, sh_q, sh_k);
+  head_block(a, b % a.H, b / a.H, lds.s.sh_q, lds.s.sh_k);
 }
 
 }  // namespace
@@ -94,7 +99,7 @@ extern "C" bool m5_route_few_ok(const M5RouteFew* r) {
   return (void) r, false;
 #else
   return r && r->logits && r->bias && r->tab && r->gidx && r->sidx && r->wsel && r->cnt && r->xrow && r->wptr &&
-         r->fault && r->x && r->xq && r->xqd && r->n_tok && r->n_tok <= M5_SCAN_MAX_TOKENS && r->k &&
+         r->fault && r->x && r->xq && r->xqd && r->n_tok && r->n_tok <= route_few::kFewTokens && r->k &&
          r->k <= OPS_MAX_TOPK && r->k <= r->n_exp && r->n_exp <= route_few::kMaxExperts && std::isfinite(r->scale) &&
          r->x_cols && !(r->x_cols % LANE_Q8_VALUES) &&
          (r->score == OPS_SCORE_SIGMOID || r->score == OPS_SCORE_SIGMOID_LOGIT_BIAS);

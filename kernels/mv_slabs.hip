@@ -19,6 +19,7 @@ struct Shape {
 // gfx1151, NemoChonk Nano's slabs (18,432 or 4,608 rows beside 96 / 128 and 1,280, all of 3,072), weights cold: 7% to 18%
 // under the separate launches at every token count. beside a long slab the BF16 ones want twice mv_joint's chunks
 constexpr Shape shape(quant::Type t, int nt) {
+  if (t == quant::kBF16) return nt == 1 ? Shape{1, 2, 8} : nt <= 4 ? Shape{1, 2, 4} : Shape{1, 1, 2};
   if (nt == 1) return {1, 2, 8};
   if (nt <= 4) return {1, nt == 2 || (nt == 3 && t == quant::kMXFP8) ? 4 : 2, 4};
   if (t == quant::kMXFP8 && nt <= 6) return {1, 2, 2};
@@ -46,7 +47,7 @@ extern "C" bool mv_slabs_ok(const MvSlab* s, uint32_t n, uint32_t n_tok) {
   for (uint32_t i = 1; i < n; i++)
     if (s[i].type != QTYPE_BF16) return false;
   if (__builtin_expect(g_osmos_calib_tap != nullptr, 0)) return false;  // it reads x a matrix at a time: mv_joint's
-  return s[0].type == QTYPE_Q8_0 || s[0].type == QTYPE_MXFP8;
+  return s[0].type == QTYPE_Q8_0 || s[0].type == QTYPE_MXFP8 || s[0].type == QTYPE_BF16;
 #endif
 }
 
@@ -57,6 +58,7 @@ extern "C" bool mv_slabs(const MvSlab* s, uint32_t n, uint32_t n_tok, void* stre
   for (uint32_t i = 0; i < n; i++)
     if (!slabs::slab_of(s[i], n_tok, &k[i])) return false;
   const hipStream_t st = (hipStream_t) stream;
+  if (s[0].type == QTYPE_BF16) return by_tokens<quant::kBF16>(n_tok, k, st);
   return s[0].type == QTYPE_Q8_0 ? by_tokens<quant::kQ8_0>(n_tok, k, st) : by_tokens<quant::kMXFP8>(n_tok, k, st);
 #else
   return (void) stream, false;

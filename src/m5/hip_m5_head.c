@@ -83,7 +83,9 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
 bool m5_head_defer(M5Forward *f, uint32_t kept, bool read)
 {
   M5Head *h = &f->head;
-  if (!h->q4 || read || kept > M5_HEAD_MAX_ROWS || f->probe || f->tap || g_osmos_calib_tap)
+  /* Q4_0 wide_kernel beats full Q8_0 up to 12 rows (3.37 vs 3.99 ms) and full BF16 up to 24 rows (6.12 vs 9.26 ms) */
+  const uint32_t cap = m5_type(f, f->w->output) == QTYPE_BF16 ? M5_HEAD_MAX_ROWS : 12u;
+  if (!h->q4 || read || kept > cap || f->probe || f->tap || g_osmos_calib_tap)
     return false;
   h->rows = kept;
   for (uint32_t i = 0; i < kept; i++)

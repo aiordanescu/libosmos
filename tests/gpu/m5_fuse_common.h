@@ -86,9 +86,11 @@ static std::vector<uint8_t> weights(uint32_t type, uint64_t rows, uint32_t cols)
         const uint16_t v = bf16(frand(-0.2f, 0.2f));
         memcpy(&w[at + j], &v, 2);
       }
-    } else if (type == QTYPE_Q8_0) {
+    } else if (type == QTYPE_Q8_0 || type == QTYPE_IQ2_XS) {
       const uint16_t d = (uint16_t) (0x1400u + (rnd32() & 0x3FFu));  // f16 2^-10 .. 2^-9
       memcpy(&w[at], &d, 2);
+    } else if (type == QTYPE_IQ1_M) {
+      for (size_t j = 48; j < 56; j++) w[at + j] = (uint8_t) (0x10u | (rnd32() & 0x0Fu));  // finite small f16 scale
     } else {
       w[at] = (uint8_t) (118u + (rnd32() & 3u));  // MXFP8 / MXFP4: an E8M0 scale
       if (type == QTYPE_MXFP8)
@@ -106,8 +108,10 @@ static void test_slabs() {
   } cases[] = {
       {QTYPE_Q8_0, 3, {4099, 384}, {24, 72}, {512, 768}},
       {QTYPE_MXFP8, 3, {4096, 517}, {128, 1}, {512, 768}},
+      {QTYPE_BF16, 3, {4096, 384}, {24, 72}, {512, 768}},
       {QTYPE_Q8_0, 2, {2816, 1536}, {24, 72}, {0, 0}},
       {QTYPE_MXFP8, 2, {3072, 9}, {3072, 5}, {0, 0}},
+      {QTYPE_BF16, 2, {3072, 64}, {512, 768}, {0, 0}},
   };
   for (const Case& c : cases) {
     const uint32_t *r[3] = {c.main_rows, c.a_rows, c.b_rows}, col[3] = {D, D, D2};
@@ -142,5 +146,5 @@ static void test_slabs() {
       CHECK(nt == 1 || !mv_slabs(bad, c.n, nt, nullptr));
     }
   }
-  printf("  mv_slabs: Q8_0 / MXFP8 + BF16 slabs, 1..8 rows: the bits of mv_joint\n");
+  printf("  mv_slabs: Q8_0 / MXFP8 / BF16 + BF16 slabs, 1..8 rows: the bits of mv_joint\n");
 }
