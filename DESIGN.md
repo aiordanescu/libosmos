@@ -10176,3 +10176,73 @@ Generalized PR #161's Muse-Glimmer runtime adapter into one shared engine-wide m
   `ink2`, `q4x`, `m5`, `ds4`) with 0-ULP split-read invariance, rank/strength/layer overrides, `osmos_tap` nulling, and
   byte-exact `0` leaked GPU bytes (`alloc_count::held() == 0`). `make tests`, isolated ASan/LSan/UBSan, isolated TSan,
   `test_install.py` (`122/122`), `test_api.py` (`277` tests), `make gpu-build`, and `make cuda-tests` all pass cleanly.
+
+### The decode step's launches: NemoChonk Nano's blocks in merged grids (design + measured, 2026-12-25)
+
+A one-conversation target step of NemoChonk Nano is 559 launches, about 400 of them under 60 us, each with 2 to 2.5 us of
+nothing before it. The blocks of a step are a chain, but two chains run in each: the mixer's (GDP or sparse attention) and
+the routed experts', which start from `x_sc`, ready since the block before. So a grid can hold a launch of each.
+
+- **Decision.** A decode step of 1 to 8 rows runs a MoE block's experts beside its mixer (`src/m5/hip_m5_fuse.c`,
+  `include/osmos/gpu/m5_fuse.h`): block ranges of one grid run different kernels' bodies. A body is the separate kernel's
+  own, moved to a header both include (`m5_gdp.h`, `m5_norms.h`, `mv.h`, `q8.h`), so its bits are too.
+
+| launch | in the grid | reads | writes |
+|---|---|---|---|
+| 1 inputs | GDP: qkv + o_gate (Q8_0), decay + beta (BF16). DSA: q + k + v (MXFP8), ix_k (BF16) | `xn` | the mixer's scratch |
+| | router + lat_down (BF16) | `x_sc` | `few.logit`, `few.rin` |
+| 2 scan (GDP) | conv + norm + gates, recurrence, gated norm, a block a head and sequence | 1's, the rings | `gdp_qkv_out`, `gdp_o`, `gdp_og`, the rings |
+| | routing, its rounding of `rin` | `few.logit`, `few.rin` | the experts' tables, `few.xq`, picks, the fault flag |
+| 3 | experts' up | the tables, `few.xq` | `few.hq` |
+| | the mixer's output | `gdp_og` / `dsa_ao` | `gdp_out` / `dsa_out` |
+| 4 | experts' down | the tables, `few.hq` | `few.eg_y` |
+| | the wide residual's write and next read | `R`, the mixer's output | `R`, `xn` |
+| 5 | shared expert's up + activation | `xn` | `sh_a` |
+| | the experts' gather + norm | `few.eg_y`, `sidx` | `rnorm` |
+| 6 | shared expert's down (MXFP8) | `sh_a` | `sh_o` |
+| | lat_up (BF16) | `rnorm` | `out_moe` |
+| 7 | the next block's write and read | `R`, `sh_o`, `out_moe` | `R`, `xn`, `x_sc` |
+
+- **Buffers.** The phases' scratch arena puts the mixer's and the experts' at the same offset, so what the experts keep
+  while the mixer runs has its own allocation (`M5FewBufs`, 8 rows, 0.7 MiB). `h_out` and the overflow flag are the prompt
+  path's; a decode's merged launches touch neither. `x_sc` is read in launch 1 only and written in 7.
+- **Conditions.** Asked once, before a block's first launch (`m5_ride_make`): not a prompt's read, 1 to 8 rows, experts
+  whole on the GPU, no CPU offload, probe, tap, adapter or `--int4`, and every merged kernel has the types. Else the experts
+  run in launches of their own after the mixer; its inputs and scan are still merged at 1 to 8 rows (the scan not for a probe). The calibration tap and CUDA refuse every merged kernel.
+- **Registers.** A kernel has the registers of its worst branch, so the larger body of a pair must keep its waves an EU:
+  the experts' kernels stay at 16 (96 VGPRs) and the projection beside them unrolls less to fit. No kernel spills.
+- **Credit.** Crucible (Apache-2.0) runs this model with the router beside the mixer's inputs, the routing beside its scan
+  and the experts' projections beside the output ones (`engine/model/nemochonk/`). The idea and the pairs are its; no code
+  is.
+- **Measured** (Strix Halo, MXFP4 experts, the Q8_0 dense overlay, inline drafts, one conversation; median us of a launch with
+  the gap after it, from the kernel traces of the same 300 tokens): apart > merged.
+
+  | launches, us with their gaps | GDP, 1 row | 2 | 4 | 5 | sparse attention, 1 row | 2 | 4 | 5 |
+  |---|---|---|---|---|---|---|---|---|
+  | 1 inputs | 331 > 315 | 339 > 307 | 345 > 307 | 365 > 330 | 136 > 117 | 142 > 123 | 139 > 124 | 154 > 139 |
+  | 2 scan + routing | 43 > 32 | 51 > 35 | 57 > 36 | 60 > 36 | apart | apart | apart | apart |
+  | 3 experts' up + output | 134 > 126 | 206 > 194 | 308 > 309 | 357 > 372 | apart | 234 > 218 | 336 > 320 | apart |
+  | 4 experts' down + wide | 89 > 85 | 139 > 133 | 219 > 212 | 243 > 220 | 87 > 81 | 138 > 130 | 209 > 202 | 229 > 205 |
+  | 5 shared up + gather | 66 > 64 | 71 > 63 | 72 > 65 | 76 > 70 | 67 > 63 | 72 > 63 | 72 > 66 | 77 > 70 |
+  | 6 shared down + lat_up | 91 > 87 | 100 > 88 | 109 > 89 | 120 > 95 | 86 > 86 | 92 > 87 | 90 > 88 | 98 > 95 |
+  | the block | 767 > 721 | 922 > 832 | 1,126 > 1,032 | 1,240 > 1,130 | 633 > 608 | 786 > 722 | 950 > 898 | 1,056 > 1,002 |
+
+  Launch 3 of GDP at 4 rows and more looks lost there and is not (below). A plain step goes from 559 launches to 303 and
+  30.12 to 29.20 ms, a drafted round from 45.97 to 43.37 ms under the profiler, whose cost is by the launch. Without it:
+  plain 34.2 to 36.1 tok/s; drafted code 55.26 to 58.66, prose 47.57 to
+  50.57, a list 59.54 to 62.89, reading as before (2,204 and 2,202). `decode_bench` (4,096-token prompts), 1 / 2 / 4
+  conversations: plain 33.1 / 56.8 / 94.5 to 35.2 / 60.7 / 99.6, drafted 39.7 / 64.8 / 97.2 to 42.9 / 70.7 / 101.7. Every
+  greedy hash is v0.37.1's.
+
+- **Tried.**
+  - The experts' up beside the mixer's output at every size. In the same place it is slower for MXFP8 (the sparse
+    attention's output) at 1 row (173 against 155 us) and at 5 to 7 (458 / 381, 515 / 441, 559 / 517), and no faster for
+    BF16 (GDP's) at 7 (516 / 515; 4 to 6 rows 311 / 319, 374 / 386, 430 / 439). Those sizes run the
+    two launches (`up_slab_wins`).
+  - Comparing a merged launch with the two in v0.37.1's place misleads here: right after the scan the experts' up is slower
+    apart too (GDP, 5 rows: 386 us for the two there, 357 before). The likely reason, not measured: the recurrence's state
+    rings, 0.8 MB a row, are still being written back, which the mixer's output used to sit through.
+  - Routing beside the sparse attention's two stores: not built. 8 blocks at about 13 us is 0.1 ms of a 34 ms step.
+- **Tests.** `test_m5_fuse_gpu`: every merged launch against the separate ones, byte for byte with guards around each output,
+  1 to 8 rows, 1 to 4 sequences, picks shared and single, an expert without weights. Five kernels made wrong by one line
+  each fail it.

@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### NemoChonk Nano 95B-A7B: a decode's experts beside its mixer (`src/m5/hip_m5_fuse.c`, `kernels/{mv_slabs,m5_scan,m5_experts}.hip`)
+
+- A target step of 1 to 8 rows runs each MoE block's experts in the same launches as its GDP or sparse attention: 559
+  launches to 303 on a plain step, the same bits. Strix Halo, one conversation: plain 34.2 to 36.1 tok/s (+5.5%), drafted
+  code 55.26 to 58.66 (+6.2%), prose 47.57 to 50.57 (+6.3%), list 59.54 to 62.89 (+5.6%). No new register spills.
+- CPU offload, SSD streaming, adapters and `--int4` keep the experts apart and merge the mixer's own launches; prompts, more
+  than 8 rows and CUDA run every launch as before.
+
 ## [0.37.1]: Engine-Wide Deterministic Performance & Multi-Agent Concurrency Sweep
 
 Engine-wide deterministic performance and multi-agent concurrency pass targeting shared HIP matmul/quant kernels, **Muse-Glimmer 1.5 (`mg`)**, **NemoChonk Nano 95B-A7B (`m5`)**, **Qwen4-35B-A3B (`q4x`)**, and **`osmos-serve`** multi-lane scheduling on AMD Strix Halo (`gfx1151`, ROCm 7.2) while preserving strict **0-ULP determinism** (`plain == drafted`, `S=1 == S=2..16`, `--against v0.37.0` bit-exact), **0 new kernel register spills** (and eliminating two pre-existing spills), and **0 leaked GPU/pinned/host bytes**.
