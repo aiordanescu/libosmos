@@ -67,6 +67,13 @@ bool q8_group_by_count(uint32_t type, const void *const *w, const int32_t *h_cnt
                        const int32_t *xrow, const int32_t *xin, uint32_t n, uint32_t max_cnt, uint32_t max_entries,
                        bool by_count, uint32_t rows, uint32_t cols, const int8_t *q, const float *d, float *y,
                        uint32_t ys, void *stream);
+/* fused single-matrix exp_up + clamped_relu2 * scale + Q8_0 round into hq/hqd (0-ULP identical to
+   q8_group_by_count + m5_clamped_relu2_q8; eliminates F32 eg_u DRAM traffic & separate activation launch) */
+bool q8_group_crelu2_q8_ok(uint32_t type, uint32_t rows, uint32_t cols);
+bool q8_group_crelu2_q8(uint32_t type, const void *const *w, const int32_t *h_cnt, const int32_t *cnt,
+                        const int32_t *xrow, const int32_t *xin, uint32_t n, uint32_t max_cnt, uint32_t max_entries,
+                        bool by_count, uint32_t rows, uint32_t cols, const int8_t *q, const float *d, float clamp_scale,
+                        const float *scale, int8_t *hq, float *hqd, void *stream);
 /* whether q8_experts rounds the activations into hq / hqd in its gate / up kernel (h may be NULL) under activation act
    (Q8_ACT_*): gate and up one type - Q8_0 under either, Q4_K, IQ3_S, IQ3_XXS, IQ2_S, IQ2_XXS, IQ2_XS or IQ1_M under
    Q8_ACT_LANE alone - an input row of 16 lanes (d short of lane.h's LANE_Q8_LONG_COLS), ff whole blocks of 32 */

@@ -273,23 +273,59 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
     }
     const uint32_t len_bucket = max_len == 1u ? 1u : (max_len <= 8u ? 8u : 16u);
     const MgGraphShape gs = {runs, n, len_bucket, swa_ch, glob_ch};
-    ok = mg_ctrl_sync(f);
-    if (ok)
-    {
-      void *exec = NULL;
-      for (uint32_t i = 0; i < f->n_graphs; i++)
-        if (f->graphs[i].runs == gs.runs && f->graphs[i].n == gs.n && f->graphs[i].len_bucket == gs.len_bucket &&
-            f->graphs[i].swa_ch == gs.swa_ch && f->graphs[i].glob_ch == gs.glob_ch)
+    void *exec = NULL;
+    for (uint32_t i = 0; i < f->n_graphs; i++)
+      if (f->graphs[i].runs == gs.runs && f->graphs[i].n == gs.n && f->graphs[i].len_bucket == gs.len_bucket &&
+          f->graphs[i].swa_ch == gs.swa_ch && f->graphs[i].glob_ch == gs.glob_ch)
+      {
+        exec = f->graphs[i].exec;
+        if (i + 1u < f->n_graphs)
         {
-          exec = f->graphs[i].exec;
-          if (i + 1u < f->n_graphs)
-          {
-            MgGraphEntry hit = f->graphs[i];
-            memmove(&f->graphs[i], &f->graphs[i + 1u], (f->n_graphs - 1u - i) * sizeof hit);
-            f->graphs[f->n_graphs - 1u] = hit;
-          }
+          MgGraphEntry hit = f->graphs[i];
+          memmove(&f->graphs[i], &f->graphs[i + 1u], (f->n_graphs - 1u - i) * sizeof hit);
+          f->graphs[f->n_graphs - 1u] = hit;
+        }
+        break;
+      }
+    bool capture_ok = exec != NULL;
+    if (!exec)
+    {
+      const uint32_t need = (max_len == 1u || runs == 1u) ? MG_GRAPH_WARM_DEC : MG_GRAPH_WARM_VER;
+      uint32_t wi = f->n_graph_warm;
+      for (uint32_t i = 0; i < f->n_graph_warm; i++)
+        if (f->graph_warm[i].shape.runs == gs.runs && f->graph_warm[i].shape.n == gs.n &&
+            f->graph_warm[i].shape.len_bucket == gs.len_bucket && f->graph_warm[i].shape.swa_ch == gs.swa_ch &&
+            f->graph_warm[i].shape.glob_ch == gs.glob_ch)
+        {
+          wi = i;
           break;
         }
+      uint32_t hits = 1u;
+      if (wi < f->n_graph_warm)
+      {
+        hits = ++f->graph_warm[wi].hits;
+        if (wi + 1u < f->n_graph_warm)
+        {
+          MgGraphWarm w = f->graph_warm[wi];
+          memmove(&f->graph_warm[wi], &f->graph_warm[wi + 1u], (f->n_graph_warm - 1u - wi) * sizeof w);
+          f->graph_warm[f->n_graph_warm - 1u] = w;
+        }
+      }
+      else
+      {
+        if (f->n_graph_warm == MG_GRAPH_WARM_CAP)
+        {
+          memmove(&f->graph_warm[0], &f->graph_warm[1], (MG_GRAPH_WARM_CAP - 1u) * sizeof f->graph_warm[0]);
+          f->n_graph_warm--;
+        }
+        f->graph_warm[f->n_graph_warm++] = (MgGraphWarm){gs, 1u};
+      }
+      capture_ok = hits >= need;
+    }
+    if (capture_ok)
+      ok = mg_ctrl_sync(f);
+    if (capture_ok && ok)
+    {
       if (exec)
       {
         graphed = true;
@@ -303,7 +339,7 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
           hipGraph_t gr = NULL;
           const hipError_t eend = hipStreamEndCapture((hipStream_t)f->st, &gr);
           hipGraphExec_t ge = NULL;
-          if (ok && eend == hipSuccess && gr && hipGraphInstantiate(&ge, gr) == hipSuccess)
+          if (ok && eend == hipSuccess && gr && osmos_graph_instantiate(&ge, gr) == hipSuccess)
           {
             if (f->n_graphs == MG_GRAPH_CAP)
             {

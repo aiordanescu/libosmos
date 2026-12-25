@@ -20,7 +20,7 @@ const char kApiUsage[] =
     "  osmos-api --config <pack-dir|osmos.json> [--port N] [--port-file <path>] [--host A]\n"
     "            [--engine <osmos-serve>] [--ctx N|Nk|Nm] [--kv-tokens N|Nk|Nm|auto | --kv-gb GiB]\n"
     "            [--max-body-mb 1..128] [--api-key <key>] [--allow-origin <origin>]...\n"
-    "            [--keepalive-ms N] [--check]\n"
+    "            [--keepalive-ms N] [--no-cache-prompt] [--check]\n"
     "  osmos-api --tokenize --model <first shard>\n"
     "  osmos-api --version | --help | -h\n";
 
@@ -98,6 +98,8 @@ bool cli_parse(int argc, char **argv, ApiCli *out)
       out->want_tokenize = true;
     else if (!strcmp(a, "--check"))
       out->want_check = true;
+    else if (!strcmp(a, "--no-cache-prompt"))
+      out->no_cache_prompt = true;
     else if ((m = match_opt(argc, argv, &i, "--config", &v, NULL)) != 0)
       out->cfg_path = v;
     else if ((m = match_opt(argc, argv, &i, "--model", &v, NULL)) != 0)

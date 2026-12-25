@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "osmos/m5/forward.h"
+#include "osmos/q4x/forward.h"
 #include "osmos/run/draft.h"
 
 static void check(bool ok, const char *what)
@@ -113,12 +114,25 @@ int main(void)
   check(fabsf(draft_lane_cum_min(2, false, 0.33f, 0.1f) - 0.55f) < 1e-6f, "S=2 streamed floor 0.55");
   check(fabsf(draft_lane_cum_min(4, false, 0.33f, 0.1f) - 0.70f) < 1e-6f, "S=4 streamed floor 0.70");
   check(fabsf(draft_lane_cum_min(8, false, 0.85f, 0.1f) - 0.70f) < 1e-6f, "S=8 streamed floor 0.70");
-  /* draft_lane_cum_min_for: B>=15 whole WMMA tile floor at S=1 (0.0) and S=2 (0.001), fallback at S>=3 or streamed */
-  check(fabsf(draft_lane_cum_min_for(1, 15, true, 1.0f, 0.1f) - 0.0f) < 1e-6f, "B=15 whole S=1 -> 0.0");
-  check(fabsf(draft_lane_cum_min_for(2, 15, true, 1.0f, 0.1f) - 0.001f) < 1e-6f, "B=15 whole S=2 -> 0.001");
-  check(fabsf(draft_lane_cum_min_for(3, 15, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=15 whole S=3 -> 0.30");
-  check(fabsf(draft_lane_cum_min_for(1, 15, false, 0.33f, 0.1f) - 0.45f) < 1e-6f, "B=15 streamed S=1 -> 0.45");
-  check(fabsf(draft_lane_cum_min_for(2, 8, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=8 whole S=2 -> 0.30");
+  /* draft_lane_cum_min_for: B>=15 whole WMMA tile floor — APU (!discrete): S=1 (0.0), S=2..4 (0.001), S=5..8 (0.30),
+     S>=9 (0.15); discrete GPU: S=1 (0.0), S=2 (0.001), S=3..8 (0.30), S>=9 (0.15) */
+  check(fabsf(draft_lane_cum_min_for(1, 15, true, false, 1.0f, 0.1f) - 0.0f) < 1e-6f, "B=15 whole APU S=1 -> 0.0");
+  check(fabsf(draft_lane_cum_min_for(2, 15, true, false, 1.0f, 0.1f) - 0.001f) < 1e-6f, "B=15 whole APU S=2 -> 0.001");
+  check(fabsf(draft_lane_cum_min_for(3, 15, true, false, 1.0f, 0.1f) - 0.001f) < 1e-6f, "B=15 whole APU S=3 -> 0.001");
+  check(fabsf(draft_lane_cum_min_for(4, 15, true, false, 1.0f, 0.1f) - 0.001f) < 1e-6f, "B=15 whole APU S=4 -> 0.001");
+  check(fabsf(draft_lane_cum_min_for(5, 15, true, false, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=15 whole APU S=5 -> 0.30");
+  check(fabsf(draft_lane_cum_min_for(8, 15, true, false, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=15 whole APU S=8 -> 0.30");
+  check(fabsf(draft_lane_cum_min_for(9, 15, true, false, 1.0f, 0.1f) - 0.15f) < 1e-6f, "B=15 whole APU S=9 -> 0.15");
+  check(fabsf(draft_lane_cum_min_for(16, 15, true, false, 1.0f, 0.1f) - 0.15f) < 1e-6f, "B=15 whole APU S=16 -> 0.15");
+  check(fabsf(draft_lane_cum_min_for(1, 15, true, true, 1.0f, 0.1f) - 0.0f) < 1e-6f, "B=15 whole discrete S=1 -> 0.0");
+  check(fabsf(draft_lane_cum_min_for(2, 15, true, true, 1.0f, 0.1f) - 0.001f) < 1e-6f, "B=15 whole discrete S=2 -> 0.001");
+  check(fabsf(draft_lane_cum_min_for(3, 15, true, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=15 whole discrete S=3 -> 0.30");
+  check(fabsf(draft_lane_cum_min_for(4, 15, true, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=15 whole discrete S=4 -> 0.30");
+  check(fabsf(draft_lane_cum_min_for(8, 15, true, true, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=15 whole discrete S=8 -> 0.30");
+  check(fabsf(draft_lane_cum_min_for(9, 15, true, true, 1.0f, 0.1f) - 0.15f) < 1e-6f, "B=15 whole discrete S=9 -> 0.15");
+  check(fabsf(draft_lane_cum_min_for(16, 15, true, true, 1.0f, 0.1f) - 0.15f) < 1e-6f, "B=15 whole discrete S=16 -> 0.15");
+  check(fabsf(draft_lane_cum_min_for(1, 15, false, false, 0.33f, 0.1f) - 0.45f) < 1e-6f, "B=15 streamed S=1 -> 0.45");
+  check(fabsf(draft_lane_cum_min_for(2, 8, true, false, 1.0f, 0.1f) - 0.30f) < 1e-6f, "B=8 whole S=2 -> 0.30");
 
   /* draft_depth_keep: the first draft kept iff its P raises e / c past the row it costs (e 1, c 1 + step: P > row / c);
      its step counted kept or not */
@@ -231,11 +245,11 @@ int main(void)
     float row = 0.0f, step = 0.0f;
     /* APU paths stay exact gfx1151 values (even if cpu_offload is set, only discrete GPUs take offload curve) */
     m5_mtp_depth_costs(1u, false, 1u, false, false, false, &row, &step);
-    check(fabsf(row - 0.09f) < 1e-6f && fabsf(step - 0.032f) < 1e-6f, "M5 APU BF16 S=1");
+    check(fabsf(row - 0.09f) < 1e-6f && fabsf(step - 0.046f) < 1e-6f, "M5 APU BF16 S=1");
     m5_mtp_depth_costs(8u, false, 1u, false, true, true, &row, &step);
-    check(fabsf(row - 0.44f) < 1e-6f && fabsf(step - 0.045f) < 1e-6f, "M5 APU Q8 S=8");
+    check(fabsf(row - 0.44f) < 1e-6f && fabsf(step - 0.065f) < 1e-6f, "M5 APU Q8 S=8");
     m5_mtp_depth_costs(4u, false, 1u, true, true, false, &row, &step);
-    check(fabsf(row - 0.29f) < 1e-6f && fabsf(step - 0.049f) < 1e-6f, "M5 APU INT4 S=4");
+    check(fabsf(row - 0.29f) < 1e-6f && fabsf(step - 0.071f) < 1e-6f, "M5 APU INT4 S=4");
     /* Discrete 1-GPU paths reflect higher Blackwell marginal verify row cost at S=4,8 */
     float r1 = 0.0f, r2 = 0.0f, r4 = 0.0f, r8 = 0.0f, r12 = 0.0f, s_q8 = 0.0f;
     m5_mtp_depth_costs(1u, true, 1u, false, true, false, &r1, &s_q8);
@@ -253,8 +267,8 @@ int main(void)
     float rb8 = 0.0f, sb = 0.0f, ri8 = 0.0f, si = 0.0f;
     m5_mtp_depth_costs(8u, true, 2u, false, false, false, &rb8, &sb);
     m5_mtp_depth_costs(8u, true, 2u, true, true, false, &ri8, &si);
-    check(rb8 >= 0.50f && sb > 0.032f, "M5 discrete BF16 S=8 and step");
-    check(ri8 > 0.40f && si > 0.049f, "M5 discrete INT4 S=8 and step");
+    check(rb8 >= 0.50f && sb > 0.046f, "M5 discrete BF16 S=8 and step");
+    check(ri8 > 0.40f && si > 0.071f, "M5 discrete INT4 S=8 and step");
     /* Discrete CPU-offload curve reflects DDR5 CPU expert fanout cost (tighter than all-VRAM at S=1..8) */
     float c1 = 0.0f, c2 = 0.0f, c4 = 0.0f, c8 = 0.0f, c12 = 0.0f, cs = 0.0f;
     m5_mtp_depth_costs(1u, true, 1u, false, false, true, &c1, &cs);
@@ -264,6 +278,19 @@ int main(void)
     m5_mtp_depth_costs(12u, true, 1u, false, false, true, &c12, NULL);
     check(c1 > 0.10f && c1 < c2 && c2 < c4 && c4 < c8 && c8 < c12 && c12 < 1.0f, "M5 CPU-offload monotonic in lanes");
     check(c8 > rb8 && cs > sb, "M5 CPU-offload S=8 row and step cost higher than all-VRAM");
+  }
+
+  /* q4x_mtp_depth_costs: lane-scaled verify row cost, Q4_0 vs raw shortlist step cost, and INT4 calibration gamma */
+  {
+    float r1 = 0.0f, r4 = 0.0f, r8 = 0.0f, r16 = 0.0f, sq4 = 0.0f, sraw = 0.0f, gf = 0.0f, gi = 0.0f, si4 = 0.0f;
+    q4x_mtp_depth_costs(1u, false, true, &r1, &sq4, &gf);
+    q4x_mtp_depth_costs(4u, false, false, &r4, &sraw, NULL);
+    q4x_mtp_depth_costs(8u, false, true, &r8, NULL, NULL);
+    q4x_mtp_depth_costs(16u, false, true, &r16, NULL, NULL);
+    q4x_mtp_depth_costs(1u, true, true, NULL, &si4, &gi);
+    check(r1 > 0.0f && r1 == r4 && r4 < r8 && r8 < r16, "Q4X FP8 row cost 1..4 invariant & monotonic past 4 lanes");
+    check(sq4 > 0.0f && sq4 < sraw, "Q4X Q4_0 shortlist step cheaper than raw head");
+    check(si4 > sq4 && gi > gf, "Q4X INT4 has higher relative step cost and stricter calibration gamma");
   }
 
   printf("[test_draft] ok\n");

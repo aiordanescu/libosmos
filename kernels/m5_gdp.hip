@@ -156,38 +156,69 @@ __global__ __launch_bounds__(kConvThreads) void gdp_conv_silu_chunk_kernel(
   }
 }
 
-// Fused single-wave depthwise conv1d (k=4) + SiLU + Q/K L2-norm (32 lanes x 4 channels = 128 channels/block):
-// ZERO __syncthreads(), 100% coalesced float4 loads/stores, 0-ULP identical to conv_silu + inline norm4!
-__global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* tok_off, const uint32_t* tok_len,
-                                                              const int32_t* pos0_arr, uint32_t n_slots,
-                                                              float* const* conv_states, const float* qkv_in,
-                                                              const float* conv_w, uint32_t d_conv, uint32_t H,
-                                                              float* qkv_out) {
-  const uint32_t blk = blockIdx.x;  // 0..H-1: Q, H..4H-1: K[0..2], 4H..: V[0..2]
+// Fused single-wave depthwise conv1d (k=4) + SiLU + Q/K L2-norm + decay/beta gate prep (32 lanes x 4 channels = 128
+// channels/block, extra block blk == d_conv/128 prepares decay/beta gates in parallel): ZERO __syncthreads(), ZERO
+// stack spills, 100% coalesced float4 loads/stores, 0-ULP identical to conv_silu + inline norm4 + gates!
+__global__ __launch_bounds__(32, 8) void gdp_conv_norm_p3_kernel(const uint32_t* tok_off, const uint32_t* tok_len,
+                                                                 const int32_t* pos0_arr, uint32_t n_slots,
+                                                                 float* const* conv_states, const float* qkv_in,
+                                                                 const float* conv_w, uint32_t d_conv, uint32_t H,
+                                                                 float* qkv_out, const float* db_packed,
+                                                                 float* decay_out, float* beta_out, const float* a_log,
+                                                                 const float* dt_bias, float decay_min,
+                                                                 uint32_t c_start, uint32_t c_len) {
+  const uint32_t blk = blockIdx.x;  // 0..H-1: Q, H..4H-1: K[0..2], 4H..gx-1: V[0..2], gx: decay/beta gates
   const uint32_t s = blockIdx.z;
   const uint32_t lane = threadIdx.x;
+
+  const uint32_t len = tok_len[s];
+  const uint32_t end = c_len ? (c_start + c_len < len ? c_start + c_len : len) : len;
+  const uint32_t t0 = c_start + blockIdx.y * kConvChunk;
+  if (t0 >= end) return;
+  const uint32_t t1 = t0 + kConvChunk < end ? t0 + kConvChunk : end;
+  const uint32_t off = tok_off[s];
+
+  if (blk == (d_conv >> 7)) {
+    const uint32_t hp = H * 3u, stride = H + hp;
+    const uint32_t end_g = c_len ? len : t1;
+    const uint32_t step_g = gridDim.y * kConvChunk;
+    for (uint32_t h = lane; h < H; h += 32u) {
+      const float a_exp = -expf(a_log[h]);
+      const float dt_b = dt_bias[h];
+      for (uint32_t bt = t0; bt < end_g; bt += step_g) {
+        const uint32_t bt1 = bt + kConvChunk < end_g ? bt + kConvChunk : end_g;
+        for (uint32_t t = bt; t < bt1; t++) {
+          const uint32_t tok = off + t;
+          const float raw = db_packed ? db_packed[(uint64_t) tok * stride + h] : decay_out[(uint64_t) tok * H + h];
+          float g = a_exp * softplus(raw + dt_b);
+          if (g < decay_min) g = decay_min;
+          decay_out[(uint64_t) tok * H + h] = expf(g);
+          const uint64_t boff = (uint64_t) tok * hp + h * 3u;
+          const uint64_t doff = (uint64_t) tok * stride + H + h * 3u;
+          beta_out[boff + 0u] = sigmoid(db_packed ? db_packed[doff + 0u] : beta_out[boff + 0u]);
+          beta_out[boff + 1u] = sigmoid(db_packed ? db_packed[doff + 1u] : beta_out[boff + 1u]);
+          beta_out[boff + 2u] = sigmoid(db_packed ? db_packed[doff + 2u] : beta_out[boff + 2u]);
+        }
+      }
+    }
+    return;
+  }
+
   const uint32_t c0 = blk * 128u + lane * 4u;
   if (c0 >= d_conv) return;
 
-  const uint32_t len = tok_len[s];
-  const uint32_t t0 = blockIdx.y * kConvChunk;
-  if (t0 >= len) return;
-  const uint32_t t1 = t0 + kConvChunk < len ? t0 + kConvChunk : len;
-  const uint32_t off = tok_off[s];
   const int32_t pos0 = pos0_arr[s];
   float* st_base = conv_states[s];
   const bool do_norm = blk < 4u * H;
   const float extra_scale = blk < H ? rsqrtf(128.0f) : 1.0f;
 
-  // Load 4 channels x 4 taps of conv_w
-  const float4 w0 = *(const float4*) (conv_w + (uint64_t) (c0 + 0u) * 4u);
-  const float4 w1 = *(const float4*) (conv_w + (uint64_t) (c0 + 1u) * 4u);
-  const float4 w2 = *(const float4*) (conv_w + (uint64_t) (c0 + 2u) * 4u);
-  const float4 w3 = *(const float4*) (conv_w + (uint64_t) (c0 + 3u) * 4u);
-
-  // Decode fast path (t0 == 0 && len == 1): zero lambdas, zero stack spills, 3x coalesced float4 ring loads/stores (0-ULP).
+  // Decode fast path (t0 == 0 && len == 1): 3x coalesced float4 ring loads/stores (0-ULP, 0 stack spills).
   // (c0 is a multiple of 4 -> c0 * 3 is a multiple of 12 floats = 48 bytes -> always 16-byte aligned!)
   if (t0 == 0u && len == 1u) {
+    const float4 w0 = *(const float4*) (conv_w + (uint64_t) (c0 + 0u) * 4u);
+    const float4 w1 = *(const float4*) (conv_w + (uint64_t) (c0 + 1u) * 4u);
+    const float4 w2 = *(const float4*) (conv_w + (uint64_t) (c0 + 2u) * 4u);
+    const float4 w3 = *(const float4*) (conv_w + (uint64_t) (c0 + 3u) * 4u);
     float4 p0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 p1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 p2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -220,38 +251,46 @@ __global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* to
     return;
   }
 
-  float4 win0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  float4 win1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  float4 win2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float v0x = 0.0f, v0y = 0.0f, v0z = 0.0f, v0w = 0.0f;
+  float v1x = 0.0f, v1y = 0.0f, v1z = 0.0f, v1w = 0.0f;
+  float v2x = 0.0f, v2y = 0.0f, v2z = 0.0f, v2w = 0.0f;
   if (t0 >= 3u) {
-    win0 = *(const float4*) (qkv_in + (uint64_t) (off + t0 - 3u) * d_conv + c0);
-    win1 = *(const float4*) (qkv_in + (uint64_t) (off + t0 - 2u) * d_conv + c0);
-    win2 = *(const float4*) (qkv_in + (uint64_t) (off + t0 - 1u) * d_conv + c0);
+    const float4 q0 = *(const float4*) (qkv_in + (uint64_t) (off + t0 - 3u) * d_conv + c0);
+    const float4 q1 = *(const float4*) (qkv_in + (uint64_t) (off + t0 - 2u) * d_conv + c0);
+    const float4 q2 = *(const float4*) (qkv_in + (uint64_t) (off + t0 - 1u) * d_conv + c0);
+    v0x = q0.x, v0y = q0.y, v0z = q0.z, v0w = q0.w;
+    v1x = q1.x, v1y = q1.y, v1z = q1.z, v1w = q1.w;
+    v2x = q2.x, v2y = q2.y, v2z = q2.z, v2w = q2.w;
   } else {
     if (pos0 >= 0) {
       const float4* pb = (const float4*) (st_base + ((uint64_t) ((uint32_t) pos0 % n_slots) * d_conv + c0) * 3u);
       const float4 p0 = pb[0], p1 = pb[1], p2 = pb[2];
-      win0 = make_float4(p0.x, p0.w, p1.z, p2.y);
-      win1 = make_float4(p0.y, p1.x, p1.w, p2.z);
-      win2 = make_float4(p0.z, p1.y, p2.x, p2.w);
+      v0x = p0.x, v0y = p0.w, v0z = p1.z, v0w = p2.y;
+      v1x = p0.y, v1y = p1.x, v1z = p1.w, v1w = p2.z;
+      v2x = p0.z, v2y = p1.y, v2z = p2.x, v2w = p2.w;
     }
     if (t0 == 1u) {
-      win0 = win1, win1 = win2;
-      win2 = *(const float4*) (qkv_in + (uint64_t) off * d_conv + c0);
+      v0x = v1x, v0y = v1y, v0z = v1z, v0w = v1w;
+      v1x = v2x, v1y = v2y, v1z = v2z, v1w = v2w;
+      const float4 q0 = *(const float4*) (qkv_in + (uint64_t) off * d_conv + c0);
+      v2x = q0.x, v2y = q0.y, v2z = q0.z, v2w = q0.w;
     } else if (t0 == 2u) {
-      win0 = win2;
-      win1 = *(const float4*) (qkv_in + (uint64_t) off * d_conv + c0);
-      win2 = *(const float4*) (qkv_in + (uint64_t) (off + 1u) * d_conv + c0);
+      v0x = v2x, v0y = v2y, v0z = v2z, v0w = v2w;
+      const float4 q0 = *(const float4*) (qkv_in + (uint64_t) off * d_conv + c0);
+      const float4 q1 = *(const float4*) (qkv_in + (uint64_t) (off + 1u) * d_conv + c0);
+      v1x = q0.x, v1y = q0.y, v1z = q0.z, v1w = q0.w;
+      v2x = q1.x, v2y = q1.y, v2z = q1.z, v2w = q1.w;
     }
   }
 
-  // Ring saves: only the t0 == 0 block writes the ring, after its prologue loaded slot pos0 % n_slots into win*, so
+  // Ring saves: only the t0 == 0 block writes the ring, after its prologue loaded slot pos0 % n_slots into v*, so
   // the one save that lands on that slot (t + 1 == 0 mod n_slots) can never race another block's read of it.
   if (t0 == 0u) {
     for (uint32_t t = len > n_slots ? len - n_slots : 0u; t < len; t++) {
       const float4 sw0 = t >= 2u ? *(const float4*) (qkv_in + (uint64_t) (off + t - 2u) * d_conv + c0)
-                                 : (t == 1u ? win2 : win1);
-      const float4 sw1 = t >= 1u ? *(const float4*) (qkv_in + (uint64_t) (off + t - 1u) * d_conv + c0) : win2;
+                                 : (t == 1u ? make_float4(v2x, v2y, v2z, v2w) : make_float4(v1x, v1y, v1z, v1w));
+      const float4 sw1 =
+          t >= 1u ? *(const float4*) (qkv_in + (uint64_t) (off + t - 1u) * d_conv + c0) : make_float4(v2x, v2y, v2z, v2w);
       const float4 sw2 = *(const float4*) (qkv_in + (uint64_t) (off + t) * d_conv + c0);
       const uint32_t pos = (uint32_t) (pos0 + 1 + (int32_t) t);
       float4* dst4 = (float4*) (st_base + ((uint64_t) (pos % n_slots) * d_conv + c0) * 3u);
@@ -260,12 +299,17 @@ __global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* to
       dst4[2] = make_float4(sw2.z, sw0.w, sw1.w, sw2.w);
     }
   }
+  // Load conv weights AFTER ring saves to keep peak live VGPRs low and eliminate stack spills in the inner loop
+  const float4 w0 = *(const float4*) (conv_w + (uint64_t) (c0 + 0u) * 4u);
+  const float4 w1 = *(const float4*) (conv_w + (uint64_t) (c0 + 1u) * 4u);
+  const float4 w2 = *(const float4*) (conv_w + (uint64_t) (c0 + 2u) * 4u);
+  const float4 w3 = *(const float4*) (conv_w + (uint64_t) (c0 + 3u) * 4u);
   for (uint32_t t = t0; t < t1; t++) {
     const float4 cur = *(const float4*) (qkv_in + (uint64_t) (off + t) * d_conv + c0);
-    const float a0 = fmaf(cur.x, w0.w, fmaf(win2.x, w0.z, fmaf(win1.x, w0.y, fmaf(win0.x, w0.x, 0.0f))));
-    const float a1 = fmaf(cur.y, w1.w, fmaf(win2.y, w1.z, fmaf(win1.y, w1.y, fmaf(win0.y, w1.x, 0.0f))));
-    const float a2 = fmaf(cur.z, w2.w, fmaf(win2.z, w2.z, fmaf(win1.z, w2.y, fmaf(win0.z, w2.x, 0.0f))));
-    const float a3 = fmaf(cur.w, w3.w, fmaf(win2.w, w3.z, fmaf(win1.w, w3.y, fmaf(win0.w, w3.x, 0.0f))));
+    const float a0 = fmaf(cur.x, w0.w, fmaf(v2x, w0.z, fmaf(v1x, w0.y, fmaf(v0x, w0.x, 0.0f))));
+    const float a1 = fmaf(cur.y, w1.w, fmaf(v2y, w1.z, fmaf(v1y, w1.y, fmaf(v0y, w1.x, 0.0f))));
+    const float a2 = fmaf(cur.z, w2.w, fmaf(v2z, w2.z, fmaf(v1z, w2.y, fmaf(v0z, w2.x, 0.0f))));
+    const float a3 = fmaf(cur.w, w3.w, fmaf(v2w, w3.z, fmaf(v1w, w3.y, fmaf(v0w, w3.x, 0.0f))));
     float4 cv = make_float4(silu(a0), silu(a1), silu(a2), silu(a3));
     if (do_norm) {
       float ss = fmaf(cv.x, cv.x, fmaf(cv.y, cv.y, fmaf(cv.z, cv.z, cv.w * cv.w)));
@@ -277,31 +321,10 @@ __global__ __launch_bounds__(32) void gdp_conv_norm_p3_kernel(const uint32_t* to
       const float inv = rsqrtf(ss + kL2NormEps) * extra_scale;
       cv = make_float4(cv.x * inv, cv.y * inv, cv.z * inv, cv.w * inv);
     }
-    *(float4*) (qkv_out + (uint64_t) (off + t) * d_conv + c0) = cv;
-    win0 = win1, win1 = win2, win2 = cur;
-  }
-}
-
-// Parallel decay & beta gate preparation (from packed [n][H + H*P] or in-place; 0-ULP identical to inline path)
-__global__ __launch_bounds__(256) void gdp_gates_inplace_kernel(const float* db_packed, float* decay_out,
-                                                                float* beta_out, const float* a_log,
-                                                                const float* dt_bias, float decay_min, uint32_t H,
-                                                                uint32_t P, uint32_t total_tokens) {
-  const uint64_t i = (uint64_t) blockIdx.x * 256u + threadIdx.x;
-  const uint64_t n_dec = (uint64_t) total_tokens * H;
-  const uint64_t n_beta = n_dec * P;
-  const uint32_t hp = H * P, stride = H + hp;
-  if (i < n_dec) {
-    const uint32_t tok = (uint32_t) (i / H), h = (uint32_t) (i % H);
-    const float raw = db_packed ? db_packed[(uint64_t) tok * stride + h] : decay_out[i];
-    float g = -expf(a_log[h]) * softplus(raw + dt_bias[h]);
-    if (g < decay_min) g = decay_min;
-    decay_out[i] = expf(g);
-  }
-  if (i < n_beta) {
-    const float raw =
-        db_packed ? db_packed[(uint64_t) (i / hp) * stride + H + (uint32_t) (i % hp)] : beta_out[i];
-    beta_out[i] = sigmoid(raw);
+    *(float4*) (qkv_out + (uint64_t) (off + t - c_start) * d_conv + c0) = cv;
+    v0x = v1x, v0y = v1y, v0z = v1z, v0w = v1w;
+    v1x = v2x, v1y = v2y, v1z = v2z, v1w = v2w;
+    v2x = cur.x, v2y = cur.y, v2z = cur.z, v2w = cur.w;
   }
 }
 
@@ -314,7 +337,8 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
                                                                 float* const* ssm_states, const float* qkv,
                                                                 const float* decay_in, const float* beta_in,
                                                                 const float* a_log, const float* dt_bias,
-                                                                float decay_min, uint32_t H, float* out) {
+                                                                float decay_min, uint32_t H, float* out,
+                                                                uint32_t c_start, uint32_t c_len) {
   static_assert(SPLIT == 8u || SPLIT == 16u || SPLIT == 32u || SPLIT == 64u, "SPLIT=8, 16, 32, or 64");
   constexpr uint32_t KDIM = 128u, VDIM = 64u, P = 3u;
   constexpr uint32_t kSub = SPLIT == 64u ? 32u : (SPLIT == 32u ? 16u : (SPLIT == 16u ? 8u : 4u));
@@ -330,9 +354,11 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
   const uint32_t tk = lane & (kSub - 1u);
 
   const uint32_t off = tok_off[s];
-  const uint32_t len = tok_len[s];
+  const uint32_t total_len = tok_len[s];
+  const uint32_t len = c_len ? (c_start < total_len ? (total_len - c_start < c_len ? total_len - c_start : c_len) : 0u)
+                             : total_len;
   if (!len) return;
-  const int32_t pos0 = pos0_arr[s];
+  const int32_t pos0 = pos0_arr[s] + (int32_t) c_start;
 
   const uint32_t q_off = 0u;
   const uint32_t k_off = H * KDIM;
@@ -362,6 +388,7 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     float v0, v1, v2, dec, b0, b1, b2;
   };
   auto fetch_raw = [&](uint32_t tok) {
+    const uint32_t gtok = tok + c_start;
     const float* row = qkv + (uint64_t) tok * d_conv;
     TokRaw r;
     r.q = *(const float4*) (row + q_off + h * KDIM + lane * 4u);
@@ -372,12 +399,12 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     r.v1 = row[v_off + (h * 3u + 1u) * VDIM + v_row];
     r.v2 = row[v_off + (h * 3u + 2u) * VDIM + v_row];
     if constexpr (PRENORM) {
-      r.dec = decay_in[(uint64_t) tok * H + h];
-      const float* bp = beta_in + (uint64_t) tok * (H * 3u) + h * 3u;
+      const float* bp = beta_in + (uint64_t) gtok * (H * 3u) + h * 3u;
+      r.dec = decay_in[(uint64_t) gtok * H + h];
       r.b0 = bp[0], r.b1 = bp[1], r.b2 = bp[2];
     } else {
-      r.dec = (lane == 0u) ? decay_in[(uint64_t) tok * H + h] : 0.0f;
-      r.b0 = (lane < 3u) ? beta_in[(uint64_t) tok * (H * 3u) + h * 3u + lane] : 0.0f;
+      r.dec = (lane == 0u) ? decay_in[(uint64_t) gtok * H + h] : 0.0f;
+      r.b0 = (lane < 3u) ? beta_in[(uint64_t) gtok * (H * 3u) + h * 3u + lane] : 0.0f;
       r.b1 = 0.0f, r.b2 = 0.0f;
     }
     return r;
@@ -396,22 +423,31 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
   TokRaw cur = fetch_raw(off);
   auto step = [&](uint32_t t, auto do_store) {
     const uint32_t tok = off + t;
-    const TokRaw r = cur;
-    if (t + 1u < len) cur = fetch_raw(tok + 1u);
-
-    float dec, b0, b1, b2;
+    float dec, b0, b1, b2, v0, v1, v2;
     float4 q64, k0_64, k1_64, k2_64;
     if constexpr (PRENORM) {
       if constexpr (SPLIT == 64u) {
-        q64 = r.q, k0_64 = r.k0, k1_64 = r.k1, k2_64 = r.k2;
+        q64 = cur.q, k0_64 = cur.k0, k1_64 = cur.k1, k2_64 = cur.k2;
       } else {
-        sh_q[lane] = r.q;
-        sh_k[0][lane] = r.k0;
-        sh_k[1][lane] = r.k1;
-        sh_k[2][lane] = r.k2;
+        sh_q[lane] = cur.q;
+        sh_k[0][lane] = cur.k0;
+        sh_k[1][lane] = cur.k1;
+        sh_k[2][lane] = cur.k2;
       }
-      dec = r.dec, b0 = r.b0, b1 = r.b1, b2 = r.b2;
+      if constexpr (!osmos_cuda) {
+        dec = __builtin_bit_cast(float, osmos_readfirstlane(__builtin_bit_cast(int, cur.dec)));
+        b0 = __builtin_bit_cast(float, osmos_readfirstlane(__builtin_bit_cast(int, cur.b0)));
+        b1 = __builtin_bit_cast(float, osmos_readfirstlane(__builtin_bit_cast(int, cur.b1)));
+        b2 = __builtin_bit_cast(float, osmos_readfirstlane(__builtin_bit_cast(int, cur.b2)));
+      } else {
+        dec = cur.dec, b0 = cur.b0, b1 = cur.b1, b2 = cur.b2;
+      }
+      v0 = cur.v0, v1 = cur.v1, v2 = cur.v2;
+      if (t + 1u < len) cur = fetch_raw(tok + 1u);
     } else {
+      const TokRaw r = cur;
+      if (t + 1u < len) cur = fetch_raw(tok + 1u);
+      v0 = r.v0, v1 = r.v1, v2 = r.v2;
       if constexpr (SPLIT == 64u) {
         q64 = norm4(r.q, q_scale);
         k0_64 = norm4(r.k0, 1.0f);
@@ -469,7 +505,7 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     if constexpr (kSub >= 8u) proj0 += osmos_shfl_xor_f(proj0, 4);
     if constexpr (kSub >= 16u) proj0 += osmos_shfl_xor_f(proj0, 8);
     if constexpr (kSub >= 32u) proj0 += osmos_shfl_xor_f(proj0, 16);
-    const float d0_a = (r.v0 - proj0) * b0;
+    const float d0_a = (v0 - proj0) * b0;
     float d0_b = d0_a;
     if constexpr (!osmos_cuda) osmos_keep(d0_b);
 
@@ -492,7 +528,7 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     if constexpr (kSub >= 8u) proj1 += osmos_shfl_xor_f(proj1, 4);
     if constexpr (kSub >= 16u) proj1 += osmos_shfl_xor_f(proj1, 8);
     if constexpr (kSub >= 32u) proj1 += osmos_shfl_xor_f(proj1, 16);
-    const float d1_a = (r.v1 - proj1) * b1;
+    const float d1_a = (v1 - proj1) * b1;
     float d1_b = d1_a;
     if constexpr (!osmos_cuda) osmos_keep(d1_b);
 
@@ -515,7 +551,7 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     if constexpr (kSub >= 8u) proj2 += osmos_shfl_xor_f(proj2, 4);
     if constexpr (kSub >= 16u) proj2 += osmos_shfl_xor_f(proj2, 8);
     if constexpr (kSub >= 32u) proj2 += osmos_shfl_xor_f(proj2, 16);
-    const float d2_a = (r.v2 - proj2) * b2;
+    const float d2_a = (v2 - proj2) * b2;
     float d2_b = d2_a;
     if constexpr (!osmos_cuda) osmos_keep(d2_b);
 
@@ -551,7 +587,10 @@ __global__ __launch_bounds__(32) void gdp_recur_split_p3_kernel(const uint32_t* 
     }
   };
 
-  const uint32_t save_from = len > n_slots ? (len - n_slots) : 0u;
+  const uint32_t save_from_g = total_len > n_slots ? (total_len - n_slots) : 0u;
+  const uint32_t save_from_l = save_from_g > c_start ? (save_from_g - c_start) : 0u;
+  const uint32_t save_from =
+      save_from_l < len ? save_from_l : ((c_start + len < total_len) ? (len - 1u) : len);
   for (uint32_t t = 0; t < save_from; t++) step(t, std::false_type{});
   for (uint32_t t = save_from; t < len; t++) step(t, std::true_type{});
 }
@@ -1027,12 +1066,9 @@ extern "C" bool m5_gdp_conv_norm_gates(const M5GdpBatch* b, const float* qkv_in,
   const uint32_t mlen = b->max_len ? b->max_len : total_tokens;
   if (mlen > launches::kMaxGridY * kConvChunk) return false;
   const uint32_t gy = (mlen + kConvChunk - 1u) / kConvChunk;
-  gdp_conv_norm_p3_kernel<<<dim3(gx, gy, b->n_seqs), 32, 0, st(stream)>>>(
-      b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, n_heads, qkv_out);
-  if (!ok()) return false;
-  const uint64_t n_beta = (uint64_t) total_tokens * n_heads * n_hh;
-  gdp_gates_inplace_kernel<<<(uint32_t) ((n_beta + 255ull) / 256ull), 256, 0, st(stream)>>>(
-      db_packed, decay_out, beta_out, a_log, dt_bias, decay_min, n_heads, n_hh, total_tokens);
+  gdp_conv_norm_p3_kernel<<<dim3(gx + 1u, gy, b->n_seqs), 32, 0, st(stream)>>>(
+      b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, n_heads, qkv_out,
+      db_packed, decay_out, beta_out, a_log, dt_bias, decay_min, 0u, 0u);
   return ok();
 }
 
@@ -1071,11 +1107,11 @@ extern "C" bool m5_gdp_recur(const M5GdpBatch* b, const float* qkv, const float*
     if (prenorm)
       gdp_recur_split_p3_kernel<kSplit, true><<<dim3(n_heads, kSplit, b->n_seqs), 32, 0, st(stream)>>>(
           b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
-          decay_min, n_heads, out);
+          decay_min, n_heads, out, 0u, 0u);
     else
       gdp_recur_split_p3_kernel<kSplit, false><<<dim3(n_heads, kSplit, b->n_seqs), 32, 0, st(stream)>>>(
           b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv, decay_raw, beta_raw, a_log, dt_bias,
-          decay_min, n_heads, out);
+          decay_min, n_heads, out, 0u, 0u);
 #endif
   } else {
     if (prenorm) return false;
@@ -1093,4 +1129,49 @@ extern "C" bool m5_gdp_o_gate_norm(const float* o, const float* z, const float* 
     return false;
   gdp_o_gate_norm_kernel<<<dim3(n_heads, n), 64, 0, st(stream)>>>(o, z, w, eps, n_heads, v_dim, out, side_of(side));
   return ok();
+}
+
+extern "C" bool m5_gdp_prefill_chunked(const M5GdpBatch* b, const float* qkv_in, const float* conv_w, uint32_t d_conv,
+                                       uint32_t k_conv, float* qkv_out, const float* db_packed, float* decay_out,
+                                       float* beta_out, const float* a_log, const float* dt_bias, float decay_min,
+                                       uint32_t n_heads, uint32_t k_dim, uint32_t v_dim, uint32_t n_hh, const float* z,
+                                       const float* o_norm_w, float rms_eps, uint32_t total_tokens, float* o_scr,
+                                       float* og_out, const Q4xX16* og_side, void* stream) {
+  if (!b || b->n_seqs != 1u || !b->tok_off || !b->tok_len || !b->pos0 || !b->n_slots || !b->conv_states ||
+      !b->ssm_states || !qkv_in || !conv_w || !qkv_out || !decay_out || !beta_out || !a_log || !dt_bias || !z ||
+      !o_norm_w || !o_scr || (!og_out && (!og_side || !og_side->x16)) || !side_ok(og_side) || !n_heads ||
+      !total_tokens || total_tokens > launches::kMaxGridY || k_conv != 4u || k_dim != 128u || v_dim != 64u ||
+      n_hh != 3u || std::isnan(decay_min) || !launches::eps_ok(rms_eps) ||
+      d_conv != n_heads * (128u + 3u * 128u + 3u * 64u) || (d_conv & 127u) != 0u)
+    return false;
+#if defined(__CUDACC__)
+  return m5_gdp_conv_norm_gates(b, qkv_in, conv_w, d_conv, k_conv, qkv_out, db_packed, decay_out, beta_out, a_log,
+                                dt_bias, decay_min, n_heads, k_dim, v_dim, n_hh, total_tokens, stream) &&
+         m5_gdp_recur(b, qkv_out, decay_out, beta_out, a_log, dt_bias, decay_min, n_heads, k_dim, v_dim, n_hh, true,
+                      o_scr, stream) &&
+         m5_gdp_o_gate_norm(o_scr, z, o_norm_w, rms_eps, total_tokens, n_heads, v_dim, og_out, og_side, stream);
+#else
+  constexpr uint32_t kChunk = 256u, kSplit = 8u;
+  const uint32_t gx = d_conv / 128u;
+  const uint64_t hv = (uint64_t) n_heads * v_dim;
+  const hipStream_t s = st(stream);
+  for (uint32_t c0 = 0u; c0 < total_tokens; c0 += kChunk) {
+    const uint32_t cn = total_tokens - c0 < kChunk ? total_tokens - c0 : kChunk;
+    const uint32_t gy = (cn + kConvChunk - 1u) / kConvChunk;
+    gdp_conv_norm_p3_kernel<<<dim3(gx + (c0 == 0u ? 1u : 0u), gy, 1u), 32, 0, s>>>(
+        b->tok_off, b->tok_len, b->pos0, b->n_slots, b->conv_states, qkv_in, conv_w, d_conv, n_heads, qkv_out,
+        db_packed, decay_out, beta_out, a_log, dt_bias, decay_min, c0, cn);
+    if (!ok()) return false;
+    gdp_recur_split_p3_kernel<kSplit, true><<<dim3(n_heads, kSplit, 1u), 32, 0, s>>>(
+        b->tok_off, b->tok_len, b->pos0, b->n_slots, b->ssm_states, qkv_out, decay_out, beta_out, a_log, dt_bias,
+        decay_min, n_heads, o_scr, c0, cn);
+    if (!ok()) return false;
+    Q4xX16 sd = side_of(og_side);
+    if (sd.x16) sd.row0 += c0;
+    gdp_o_gate_norm_kernel<<<dim3(n_heads, cn), 64, 0, s>>>(o_scr, z + (uint64_t) c0 * hv, o_norm_w, rms_eps, n_heads,
+                                                            v_dim, og_out ? og_out + (uint64_t) c0 * hv : nullptr, sd);
+    if (!ok()) return false;
+  }
+  return true;
+#endif
 }

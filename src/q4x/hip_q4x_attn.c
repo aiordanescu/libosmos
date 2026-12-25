@@ -110,7 +110,8 @@ bool q4x_attention(Q4xForward *f, const Q4xLayer *L, const Q4xCache *c, uint32_t
   const uint32_t D = (uint32_t)g->n_embd, heads = (uint32_t)g->n_heads, kvh = (uint32_t)g->n_kv_heads;
   const uint32_t hd = (uint32_t)g->head_dim, q = heads * hd, kv = kvh * hd;
   Q4xX16 sd;
-  const Q4xX16 *all = q4x_side(f, n, q, &sd);
+  const bool out_mm = q4x_mm_takes(f, L->out, D, q, q, D);
+  const Q4xX16 *all = out_mm ? q4x_side(f, n, q, &sd) : NULL;
   const bool ready = n <= MM_MAX_TOKENS; /* b.x16 the mixer's mixed (q4x_mix), then the attention's output */
   const uint32_t ratio = (uint32_t)g->ix_ratio, blocks = (uint32_t)g->ix_top_k / ratio;
   /* positions below dense_lim have (pos + 1) / ratio <= blocks so every visible block is picked (0-ULP identical to

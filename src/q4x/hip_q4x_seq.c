@@ -476,10 +476,54 @@ uint64_t q4x_seq_mark_bytes(const Q4xSeq *s)
   return state_seq_bytes(&ops, s, true);
 }
 
+bool q4x_forward_can_mark_back(const Q4xForward *f) { return f && !f->vision; }
+
 bool q4x_seq_mark_save(const Q4xSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
   const StateSeqOps ops = q4x_state_ops(s);
   return state_seq_mark_save(&ops, s, out, bytes, err);
+}
+
+bool q4x_seq_mark_save_back(const Q4xSeq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  if (!back)
+    return q4x_seq_mark_save(s, out, bytes, err);
+  osmos_clear(err);
+  if (!s || !out)
+    return osmos_fail(err, "no sequence, or no mark buffer");
+  if (s->broken)
+    return osmos_fail(err, "a sequence after a failed step (its state part written): no mark of it");
+  const Q4xForward *f = s->f;
+  if (f->vision)
+    return osmos_fail(err, "q4x: mark_save_back unsupported on vision forward");
+  if (s->pos <= 0 || back > s->back || back >= (uint32_t)s->pos)
+    return osmos_fail(err, "q4x: mark_save_back past rollback reach");
+  const int32_t pos = s->pos - (int32_t)back;
+  if (f->mtp && s->pend_pos >= pos)
+    return osmos_fail(err, "q4x: MTP pending state past mark target");
+  MarkHeader h;
+  memset(&h, 0, sizeof h);
+  h.magic = MARK_MAGIC, h.version = MARK_VERSION, h.identity = q4x_identity(f);
+  h.pos = pos;
+  const int nl = s->n_last > (int)back ? s->n_last - (int)back : 0;
+  h.n_last = nl < Q4X_MAX_NGRAM ? nl : Q4X_MAX_NGRAM;
+  if (h.n_last > 0)
+    memcpy(h.last, s->last + back, (size_t)h.n_last * sizeof *h.last);
+  h.pend_pos = f->mtp ? s->pend_pos : -1;
+  h.df_gen = df_cursor_mark_gen(&s->df, pos);
+  const int32_t c0 = pos > MROPE_RING ? pos - MROPE_RING : 0;
+  for (int32_t c = c0; c < pos; c++)
+    for (int a = 0; a < MROPE_AXES; a++)
+      h.mring.at[(uint32_t)c % MROPE_RING][a] = c;
+  const uint32_t cur = (s->cur + Q4X_SLOTS - back) % Q4X_SLOTS;
+  StatePart p[STATE_SEQ_MAX_PARTS];
+  const int n = mark_parts(s, cur, p);
+  if (n < 0 || n > STATE_SEQ_MAX_PARTS || bytes != state_parts_bytes(sizeof h, p, n))
+    return osmos_fail(err, "a mark's room not its size");
+  if (!q4x_s_drain(s))
+    return osmos_fail(err, "a GPU call failed (before the mark's save)");
+  const char *why = state_parts_mark_save(&h, sizeof h, p, n, out, bytes, f->s0);
+  return !why || osmos_fail(err, "%s", why);
 }
 
 bool q4x_seq_mark_load(Q4xSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])

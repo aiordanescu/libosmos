@@ -203,16 +203,24 @@ static bool gdp_run(M5Forward *f, int l, uint32_t n_seqs, uint32_t n, uint32_t m
   const Q4xX16 s_og = {f->x16_gdp, f->overflow, HV, 0};
   bool og_ready = og_side;
   const bool prenorm = gdp_prenorm_ok(f);
+  const bool chunk_gdp = prenorm && read && n_seqs == 1u && n > 256u;
   ok = ok &&
-       (prenorm ? m5_gdp_conv_norm_gates(&gb, f->gdp_qkv_in, F->gdp_qkv_conv, f->d_conv, (uint32_t)g->gdp_conv,
-                                         f->gdp_qkv_out, db_packed ? f->gdp_og : NULL, f->gdp_decay, f->gdp_beta,
-                                         F->gdp_a_log, F->gdp_dt_bias, g->gdp_decay_min, H, K, V, P, n, f->st)
-                : m5_gdp_conv_silu(&gb, f->gdp_qkv_in, F->gdp_qkv_conv, f->d_conv, (uint32_t)g->gdp_conv,
-                                   f->gdp_qkv_out, f->st)) &&
-       m5_gdp_recur(&gb, f->gdp_qkv_out, f->gdp_decay, f->gdp_beta, F->gdp_a_log, F->gdp_dt_bias, g->gdp_decay_min, H,
-                    K, V, P, prenorm, f->gdp_o, f->st) &&
-       m5_gdp_o_gate_norm(f->gdp_o, f->gdp_z, F->gdp_o_norm, g->rms_eps, n, H, V,
-                          (og_side && !f->probe) ? NULL : f->gdp_og, og_side ? &s_og : NULL, f->st) &&
+       (chunk_gdp
+            ? m5_gdp_prefill_chunked(&gb, f->gdp_qkv_in, F->gdp_qkv_conv, f->d_conv, (uint32_t)g->gdp_conv,
+                                     f->gdp_qkv_out, db_packed ? f->gdp_og : NULL, f->gdp_decay, f->gdp_beta,
+                                     F->gdp_a_log, F->gdp_dt_bias, g->gdp_decay_min, H, K, V, P, f->gdp_z,
+                                     F->gdp_o_norm, g->rms_eps, n, f->gdp_o, (og_side && !f->probe) ? NULL : f->gdp_og,
+                                     og_side ? &s_og : NULL, f->st)
+            : ((prenorm ? m5_gdp_conv_norm_gates(&gb, f->gdp_qkv_in, F->gdp_qkv_conv, f->d_conv, (uint32_t)g->gdp_conv,
+                                                 f->gdp_qkv_out, db_packed ? f->gdp_og : NULL, f->gdp_decay,
+                                                 f->gdp_beta, F->gdp_a_log, F->gdp_dt_bias, g->gdp_decay_min, H, K, V,
+                                                 P, n, f->st)
+                        : m5_gdp_conv_silu(&gb, f->gdp_qkv_in, F->gdp_qkv_conv, f->d_conv, (uint32_t)g->gdp_conv,
+                                           f->gdp_qkv_out, f->st)) &&
+               m5_gdp_recur(&gb, f->gdp_qkv_out, f->gdp_decay, f->gdp_beta, F->gdp_a_log, F->gdp_dt_bias,
+                            g->gdp_decay_min, H, K, V, P, prenorm, f->gdp_o, f->st) &&
+               m5_gdp_o_gate_norm(f->gdp_o, f->gdp_z, F->gdp_o_norm, g->rms_eps, n, H, V,
+                                  (og_side && !f->probe) ? NULL : f->gdp_og, og_side ? &s_og : NULL, f->st))) &&
        m5_seen(f, "gdp_og", l, f->gdp_og, (uint64_t)n * HV, false) &&
        m5_mat_on(f, L->gdp_out, D, f->gdp_out, f->gdp_og, HV, n, read, &og_ready);
   return ok;
@@ -345,6 +353,9 @@ bool m5_layer(M5Forward *f, uint32_t n_seqs, uint32_t n, uint32_t min_pos, uint3
       ok = mm_tokens_clamped_relu2_x16(upt, m5_dev(f, L->ffn_up), FF, D, f->h_out, n, g->clamp_scale, f->ff_u,
                                        f->overflow, f->st) &&
            mm_tokens_x16(dnt, m5_dev(f, L->ffn_down), D, f->ff_o, D, NULL, 0, NULL, 0, FF, f->ff_u, n, f->st);
+    else if (ok && !read && !f->probe && !m5_is_w4a4(f, L->ffn_up) && mv_strided_crelu2_ok(upt))
+      ok = mv_strided_crelu2(upt, m5_dev(f, L->ffn_up), FF, D, f->xn, D, n, g->clamp_scale, f->ff_a, FF, f->st) &&
+           m5_mat(f, L->ffn_down, D, FF, f->ff_a, n, f->ff_o, false);
     else if (ok)
     {
       f->x16 = in_side ? (void *)f->h_out : f->x16_dense;

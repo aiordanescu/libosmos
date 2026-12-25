@@ -152,13 +152,13 @@ typedef struct GenImg
   uint64_t hash;
 } GenImg;
 
-Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
-                char err[OSMOS_ERR]);
+Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, bool no_cache,
+                const Sampling *s, char err[OSMOS_ERR]);
 Run *engine_open(Engine *e, char err[OSMOS_ERR]);
 bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned grid[3], bool *server_err,
                   char err[OSMOS_ERR]);
-void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, const Sampling *s,
-                const GenImg *img, size_t k);
+void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, bool no_cache,
+                const Sampling *s, const GenImg *img, size_t k);
 bool engine_stop(Engine *e, Run *r);
 void engine_release(Engine *e, Run *r);
 bool engine_ready(Engine *e, unsigned *max_ctx);

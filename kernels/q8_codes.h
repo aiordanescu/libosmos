@@ -415,6 +415,11 @@ constexpr bool kQuarters = (kGeneric<T> && !kPlainZeroOff<T>) || T == quant::kQ3
 // the block's sum before x's scale, from its integers: each half's, in the contract's order
 template <quant::Type T>
 __device__ inline float combine(const Codes& c, const int* g, const int* q) {
+  if constexpr (T == quant::kMXFP4) {
+    // MXFP4 uses a single shared E8M0 power-of-2 scale (c.dh[0] == c.dh[1]) and |g[0]|,|g[1]| <= 24384 < 2^15,
+    // so dh * (float)(g[0] + g[1]) has <= 16 significant bits and is 0-ULP identical to dh*g[0] + dh*g[1] (incl. subnormals/NaN).
+    return c.dh[0] * (float) (g[0] + g[1]);
+  }
   if constexpr (kPlainZeroOff<T>) {  // off == 0, mh == 0: dh * g (no quarter x sums)
     return c.dh[0] * (float) g[0] + c.dh[1] * (float) g[1];
   }

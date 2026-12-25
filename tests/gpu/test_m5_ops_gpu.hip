@@ -713,9 +713,93 @@ static void test_gdp_one(float decay_min, uint32_t len) {
   printf("PASS gdp (len=%u, decay_min=%.1f, max_abs=%.2e, 0-ULP prefill==decode==rollback==batch)\n", len, decay_min, err);
 }
 
+static void test_gdp_chunked() {
+  const uint32_t H = 4, K = 128, V = 64, P = 3, k_conv = 4, n_slots = 17;
+  const uint32_t d_conv = H * K + H * P * K + H * P * V, HV = H * V;
+  const float decay_min = -20.0f, eps = 1e-5f;
+  const uint32_t cases[][2] = {{257u, 0u}, {260u, 13u}, {512u, 0u}, {600u, 13u}};
+  for (const auto& c : cases) {
+    const uint32_t len = c[0];
+    const int32_t pos0 = c[1] ? (int32_t) c[1] : -1;
+    std::vector<float> qkv_in(len * d_conv), conv_w(d_conv * k_conv), decay_raw(len * H), beta_raw(len * H * P),
+        a_log(H), dt_bias(H), z_in(len * HV), o_w(HV),
+        init_conv(n_slots * d_conv * (k_conv - 1)), init_ssm(n_slots * H * V * K);
+    for (auto& v : qkv_in) v = frand(-1.0f, 1.0f);
+    for (auto& v : conv_w) v = frand(-0.5f, 0.5f);
+    for (auto& v : decay_raw) v = frand(-2.0f, 30.0f);
+    for (auto& v : beta_raw) v = frand(-2.0f, 2.0f);
+    for (auto& v : a_log) v = frand(0.0f, 1.2f);
+    for (auto& v : dt_bias) v = frand(-1.0f, 1.0f);
+    for (auto& v : z_in) v = frand(-2.0f, 2.0f);
+    for (auto& v : o_w) v = frand(0.5f, 1.5f);
+    for (auto& v : init_conv) v = frand(-0.5f, 0.5f);
+    for (auto& v : init_ssm) v = frand(-0.2f, 0.2f);
+    std::vector<float> db_pack(len * (H + H * P));
+    for (uint32_t t = 0; t < len; t++) {
+      memcpy(&db_pack[t * (H + H * P)], &decay_raw[t * H], H * sizeof(float));
+      memcpy(&db_pack[t * (H + H * P) + H], &beta_raw[t * (H * P)], H * P * sizeof(float));
+    }
+    const uint32_t rows16 = (len + 15u) & ~15u;
+    float *dqkv_in = d_up(qkv_in), *dconv_w = d_up(conv_w), *dalog = d_up(a_log), *ddtb = d_up(dt_bias),
+          *dz = d_up(z_in), *dow = d_up(o_w);
+    const uint32_t chk_rows =
+#if defined(__CUDACC__)
+        len;
+#else
+        256u;
+#endif
+    float *dqkv_ref = d_alloc<float>(len * d_conv), *dqkv_chk = d_alloc<float>(chk_rows * d_conv);
+    float *do_ref = d_alloc<float>(len * HV), *do_chk = d_alloc<float>(chk_rows * HV);
+    float *dog_ref = d_alloc<float>(len * HV), *dog_chk = d_alloc<float>(len * HV);
+    float *ddec_r = d_alloc<float>(len * H), *dbet_r = d_alloc<float>(len * H * P);
+    float *ddec_c = d_alloc<float>(len * H), *dbet_c = d_alloc<float>(len * H * P);
+    float *dcs_r = d_up(init_conv), *dss_r = d_up(init_ssm);
+    float *dcs_c = d_up(init_conv), *dss_c = d_up(init_ssm);
+    uint32_t *doff = d_up(std::vector<uint32_t>{0}), *dlen = d_up(std::vector<uint32_t>{len});
+    int32_t* dpos0 = d_up(std::vector<int32_t>{pos0});
+    float **dcp_r = d_up(std::vector<float*>{dcs_r}), **dsp_r = d_up(std::vector<float*>{dss_r});
+    float **dcp_c = d_up(std::vector<float*>{dcs_c}), **dsp_c = d_up(std::vector<float*>{dss_c});
+    _Float16 *dx16_r = d_alloc<_Float16>((size_t) rows16 * HV), *dx16_c = d_alloc<_Float16>((size_t) rows16 * HV);
+    int32_t *dov_r = d_alloc<int32_t>(1), *dov_c = d_alloc<int32_t>(1);
+    HIP_CHECK(hipMemset(dov_r, 0, 4));
+    HIP_CHECK(hipMemset(dov_c, 0, 4));
+    HIP_CHECK(hipMemset(dx16_r, 0x5A, (size_t) rows16 * HV * 2));
+    HIP_CHECK(hipMemset(dx16_c, 0x5A, (size_t) rows16 * HV * 2));
+    const Q4xX16 sd_r = {dx16_r, dov_r, HV, 0}, sd_c = {dx16_c, dov_c, HV, 0};
+    M5GdpBatch br = {1, doff, dlen, dpos0, n_slots, dcp_r, dsp_r, len};
+    M5GdpBatch bc = {1, doff, dlen, dpos0, n_slots, dcp_c, dsp_c, len};
+
+    // Place db_pack directly in dog_ref / dog_chk to verify aliasing db_packed == og_out is 0-ULP safe!
+    HIP_CHECK(hipMemcpy(dog_ref, db_pack.data(), db_pack.size() * sizeof(float), hipMemcpyHostToDevice));
+    HIP_CHECK(hipMemcpy(dog_chk, db_pack.data(), db_pack.size() * sizeof(float), hipMemcpyHostToDevice));
+    CHECK(m5_gdp_conv_norm_gates(&br, dqkv_in, dconv_w, d_conv, k_conv, dqkv_ref, dog_ref, ddec_r, dbet_r, dalog, ddtb,
+                                 decay_min, H, K, V, P, len, nullptr));
+    CHECK(m5_gdp_recur(&br, dqkv_ref, ddec_r, dbet_r, dalog, ddtb, decay_min, H, K, V, P, true, do_ref, nullptr));
+    CHECK(m5_gdp_o_gate_norm(do_ref, dz, dow, eps, len, H, V, dog_ref, &sd_r, nullptr));
+    CHECK(m5_gdp_prefill_chunked(&bc, dqkv_in, dconv_w, d_conv, k_conv, dqkv_chk, dog_chk, ddec_c, dbet_c, dalog, ddtb,
+                                 decay_min, H, K, V, P, dz, dow, eps, len, do_chk, dog_chk, &sd_c, nullptr));
+    HIP_CHECK(hipDeviceSynchronize());
+
+    check_bit_exact(d_dn(dog_ref, len * HV), d_dn(dog_chk, len * HV), "gdp chunked og_out (aliased db_packed)");
+    check_bit_exact(d_dn(dcs_r, init_conv.size()), d_dn(dcs_c, init_conv.size()), "gdp chunked conv_ring");
+    check_bit_exact(d_dn(dss_r, init_ssm.size()), d_dn(dss_c, init_ssm.size()), "gdp chunked ssm_ring");
+    CHECK(d_dn(dov_r, 1)[0] == d_dn(dov_c, 1)[0]);
+    CHECK(d_dn((const uint16_t*) dx16_r, (size_t) rows16 * HV) == d_dn((const uint16_t*) dx16_c, (size_t) rows16 * HV));
+
+    d_free(dqkv_in); d_free(dconv_w); d_free(dalog); d_free(ddtb); d_free(dz); d_free(dow);
+    d_free(dqkv_ref); d_free(dqkv_chk); d_free(do_ref); d_free(do_chk); d_free(dog_ref); d_free(dog_chk);
+    d_free(ddec_r); d_free(dbet_r); d_free(ddec_c); d_free(dbet_c);
+    d_free(dcs_r); d_free(dss_r); d_free(dcs_c); d_free(dss_c);
+    d_free(doff); d_free(dlen); d_free(dpos0); d_free(dcp_r); d_free(dsp_r); d_free(dcp_c); d_free(dsp_c);
+    d_free(dx16_r); d_free(dx16_c); d_free(dov_r); d_free(dov_c);
+  }
+  printf("PASS gdp_prefill_chunked (len=257,260,512,600, pos0=-1/13, aliased db_packed, 0-ULP + rings + x16)\n");
+}
+
 static void test_gdp() {
   test_gdp_one(-INFINITY, 13);
   test_gdp_one(-20.0f, 97);  // Flash-422B decay_min + chunked conv (> kConvChunk=32)!
+  test_gdp_chunked();
 }
 
 static void test_fused_crelu2_mm() {

@@ -57,7 +57,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   *facts = (OsmosFacts){"inkling2", (uint32_t)geo->n_vocab, geo->native_ctx,
                         osmos_stream_round_tokens(geo->n_experts, geo->n_used), geo->native_ctx, true,
                         (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0, 0, 0, 0, 0, 0, 0,
-                        (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
+                        (uint32_t)geo->n_layers, (uint32_t)geo->n_embd, 0};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes = ink2_kv_page_bytes(geo, true, NULL);
   facts->lane_state_bytes = 64ull << 20; /* linear-attention per-lane recurrent state */
@@ -345,4 +345,6 @@ const OsmosFamily osmos_ink2 = {
     e_seed_window,
     e_calib_register,
     e_tap,
+    NULL,
+    NULL,
 };

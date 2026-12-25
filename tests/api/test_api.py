@@ -1337,6 +1337,36 @@ class StreamNgram(Served, unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("stream_ngram", r.stderr)
 
+    def test_2_false_and_omitted(self):
+        for val, expect_flag in ((False, "--no-stream-ngram"), (None, None)):
+            with tempfile.TemporaryDirectory(prefix="osmos_sng_") as d:
+                cfg = os.path.join(d, "osmos.json")
+                obj = {"pack": "test", "model": QWEN, "max_context": 4096}
+                if val is not None:
+                    obj["stream_ngram"] = val
+                with open(cfg, "w") as f:
+                    json.dump(obj, f)
+                code, p, _ = serve_once(cfg)
+                self.assertIsNone(code, p if isinstance(p, str) else "")
+                log_path = os.path.join(d, "log")
+                try:
+                    for _ in range(100):
+                        if os.path.exists(log_path):
+                            with open(log_path) as lf:
+                                if "\n" in lf.read():
+                                    break
+                        time.sleep(0.05)
+                    with open(log_path) as lf:
+                        args = lf.read().splitlines()[0].split()
+                finally:
+                    stop_api(p)
+                if expect_flag:
+                    self.assertIn(expect_flag, args)
+                    self.assertNotIn("--stream-ngram", args)
+                else:
+                    self.assertNotIn("--stream-ngram", args)
+                    self.assertNotIn("--no-stream-ngram", args)
+
 
 @unittest.skipUnless(whole(MODEL_WHOLE), "not every DeepSeek shard")
 class EngramConfig(unittest.TestCase):
@@ -3207,11 +3237,17 @@ class Metrics(Served, unittest.TestCase):
         c.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
         resp = c.getresponse()
         self.assertEqual(resp.status, 200)
-        # read until the held content chunk arrives so all n3 tokens are emitted and request is active on engine
+        # read until the held content arrives so all n3 tokens are emitted and request is active on engine
+        # (accumulate across SSE events: per-token streaming splits multi-token words like byte-tokenized "hold")
         seen_hold = False
+        got_content = ""
         for _ in range(100):
             line = resp.readline().decode("utf-8")
-            if "hold" in line:
+            if line.startswith("data: ") and line[6:].strip().startswith("{"):
+                ch = json.loads(line[6:]).get("choices", [])
+                if ch:
+                    got_content += ch[0].get("delta", {}).get("content") or ""
+            if "hold" in got_content:
                 seen_hold = True
                 break
         self.assertTrue(seen_hold)
@@ -3726,7 +3762,7 @@ class IgnoreFields(Served, unittest.TestCase):
 
     def test_2_others_refused(self):
         self.ready()
-        for extra in ({"cache_prompt": True}, {"max_thinking_token": 1}):  # (a misspelt one too)
+        for extra in ({"cache_persist": False}, {"max_thinking_token": 1}):  # (a misspelt one too)
             r = self.post({"messages": self.ask, **extra})
             self.assertEqual(r.status, 400, extra)
             self.assertIn(next(iter(extra)), json.loads(r.read())["error"]["message"])
@@ -5573,6 +5609,33 @@ class AdapterCheck(unittest.TestCase):
             for cfg_dict in cases:
                 r = self._run_check(cfg_dict)
                 self.assertNotEqual(r.returncode, 0, f"expected refusal for {cfg_dict}")
+
+
+@unittest.skipUnless(os.path.exists(QWEN4), "no Qwen4 first shard")
+class CachePromptApi(Served, unittest.TestCase):
+    """Per-request cache_prompt: false emits GEN cache=0; osmos.json cache_prompt: false forwards --no-cache-prompt."""
+    model = QWEN4
+    settings = {"cache_prompt": False}
+    ask = [{"role": "user", "content": "2+2?"}]
+
+    def test_0_argv_and_per_request(self):
+        self.ready()
+        with open(os.path.join(self.dir, "log")) as lf:
+            argv_lines = [l for l in lf.read().splitlines() if l.startswith("ARGV ")]
+        self.assertTrue(argv_lines and "--no-cache-prompt" in argv_lines[0].split())
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "max_tokens": 20, "cache_prompt": False})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertIn("cache=0", self.last_gen())
+        self.reply("hm</think>4" + IM_END)
+        r = self.post({"messages": self.ask, "max_tokens": 20, "cache_prompt": True})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertNotIn("cache=0", self.last_gen())
+        r = self.post({"messages": self.ask, "max_tokens": 20, "cache_prompt": "no"})
+        self.assertEqual(r.status, 400)
+        self.assertIn("cache_prompt", json.loads(r.read())["error"]["message"])
 
 
 if __name__ == "__main__":

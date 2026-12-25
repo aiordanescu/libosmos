@@ -528,6 +528,42 @@ int main() {
     memcpy(bad_mk.data() + 20, &bad_mtp_pos, 4);
     CHECK(!m5_seq_mark_load(s3, bad_mk.data(), mkb, err));
     printf("PASS 0.34.2 Q7: state/mark MTP load parity & adversarial header checks\n");
+
+    // 0.37.1: mark_save_back(1) on single-read prompt == 2-step (n-1)+1 split mark_save (0-ULP bytes + post-load logits/drafts)
+    {
+      const uint32_t l5 = l6 - 1u;
+      CHECK(m5_seq_reset_to(s2, err) && m5_seq_reset_to(s3, err));
+      // Reference: 2-step split read(n-1) -> seed(0, n-1) -> mark_save
+      CHECK(m5_step(f, &s2, &l5, 1, g.prompt_ids.data(), nullptr, err));
+      CHECK(m5_mtp_seed_seq(f, s2, 0, (int32_t) l5, err));
+      const uint64_t ref_b = m5_seq_mark_bytes(s2);
+      std::vector<uint8_t> ref_mk(ref_b);
+      CHECK(m5_seq_mark_save(s2, ref_mk.data(), ref_b, err));
+      // New single-read path: read(n) -> seed(0, n-1) -> mark_save_back(1) -> seed(n-1, n)
+      CHECK(m5_step(f, &s3, &l6, 1, g.prompt_ids.data(), nullptr, err));
+      CHECK(m5_mtp_seed_seq(f, s3, 0, (int32_t) l5, err));
+      const uint64_t got_b = m5_seq_mark_bytes(s3);
+      CHECK(got_b == ref_b);
+      std::vector<uint8_t> got_mk(got_b);
+      CHECK(m5_seq_mark_save_back(s3, 1u, got_mk.data(), got_b, err));
+      CHECK(memcmp(got_mk.data(), ref_mk.data(), ref_b) == 0);
+      CHECK(m5_mtp_seed_seq(f, s3, (int32_t) l5, (int32_t) l6, err));
+      CHECK(m5_mtp_draft_all(f, &s3, &top1, 1, g.n_mtp, 0.0f, 0.0f, d_rb, c_rb, M5_MTP_BLOCK, &k_rb, err));
+      CHECK(k_rb == (int) g.n_mtp);
+      for (int i = 0; i < (int) g.n_mtp; i++)
+        CHECK(d_rb[i] == drafts[i] && memcmp(&c_rb[i], &confs[i], 4) == 0);
+      // Advance s3 by 1 decoded token, then mark_load got_mk and re-step last prompt token -> 0-ULP logits & drafts
+      CHECK(m5_step(f, &s3, &l1, 1, &dec_toks[0], nullptr, err));
+      CHECK(m5_seq_mark_load(s3, got_mk.data(), got_b, err));
+      CHECK(m5_seq_position(s3) == (int32_t) l5 && m5_seq_draft_ready(s3));
+      CHECK(m5_step(f, &s3, &l1, 1, &g.prompt_ids[l5], nullptr, err));
+      CHECK(m5_mtp_seed_seq(f, s3, (int32_t) l5, (int32_t) l6, err));
+      CHECK(m5_mtp_draft_all(f, &s3, &top1, 1, g.n_mtp, 0.0f, 0.0f, d_rb, c_rb, M5_MTP_BLOCK, &k_rb, err));
+      CHECK(k_rb == (int) g.n_mtp);
+      for (int i = 0; i < (int) g.n_mtp; i++)
+        CHECK(d_rb[i] == drafts[i] && memcmp(&c_rb[i], &confs[i], 4) == 0);
+      printf("PASS 0.37.1: m5 mark_save_back(1) bit-exact bytes + consecutive seed + post-load 0-ULP\n");
+    }
   }
 
   const uint64_t* pk_res = m5_forward_picks(f);

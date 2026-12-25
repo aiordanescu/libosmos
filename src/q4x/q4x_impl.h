@@ -3,6 +3,7 @@
 
 #include <hip/hip_runtime_api.h>
 
+#include "osmos/gpu/graph.h"
 #include "osmos/gpu/mv.h"
 #include "osmos/gpu/npu_pack.h"
 #include "osmos/gpu/ops.h"
@@ -100,7 +101,7 @@ typedef DfBuf Q4xDfBuf; /* the drafter's buffers: the DFlash2 core's (dflash_cor
 #define Q4X_SIDE_STEP 64 /* a step this small or smaller: the second stream (decode, multi-lane verify) */
 #define Q4X_GRAPH_MAX_RUNS 16u
 #define Q4X_GRAPH_MAX_TOK Q4X_SIDE_STEP
-#define Q4X_GRAPH_MAX_LEN 8u
+#define Q4X_GRAPH_MAX_LEN 9u
 #define Q4X_GRAPH_CAP 64u
 #define Q4X_GRAPH_WARM_CAP 32u
 /* Break-even capture amortization (measured ~4 ms capture vs ~0.4 ms/replay -> ~10 replays):
@@ -269,6 +270,8 @@ struct Q4xForward
   const void **exp_tab;         /* every expert resident: their addresses' device table [layer][tensor][expert] */
   const void **h_tab;           /* host mirror of exp_tab (whole, or Tier-0 VRAM pointers when streamed) */
   const void **mtp_exp_tab;     /* MTP head's experts' device table [tensor][expert] (for route_tok + q8_experts) */
+  void *mtp_head;               /* optional Q4_0 shortlist draft-only lm_head (NULL: use w->output) */
+  uint32_t mtp_head_type;
   bool exp_units;               /* the experts behind the store (q4x_weights_experts: none an overlay's) */
   bool whole;                   /* every expert resident in GPU/RAM (no NVMe membrane streaming) */
   uint32_t lanes;               /* planned concurrent sequence lanes (Q4xOptions.lanes; 0: 1) */
@@ -434,6 +437,8 @@ uint32_t q4x_type(const Q4xForward *f, const GgufTensor *t);
 bool q4x_is_w4a4(const Q4xForward *f, const GgufTensor *t);
 bool q4x_repack_w4a4(Q4xForward *f, char *err);
 bool q4x_repack_bf16r(Q4xForward *f, char *err);
+uint64_t q4x_mtp_head_bytes(const Q4xForward *f);
+bool q4x_build_mtp_head(Q4xForward *f, char *err);
 /* the NPU's (hip_q4x_npu.c): a layer's share of n tokens' picks taken from its tables and packed (0: none); its gate and
    up, then its down, once the GPU's of each are queued */
 int q4x_npu_take(Q4xForward *f, const Q4xLayer *L, uint32_t n, const Q4xExpertBounds *bd, const Q4xExpertTiles *et,
@@ -450,9 +455,10 @@ void q4x_seen(const Q4xForward *f, const char *step, int layer, float *dev, uint
 bool q4x_tap_mixed(Q4xForward *f, int l, uint32_t k0, uint32_t n);
 
 /* hip_q4x_layers.c: a layer's blocks on n tokens of b.h (the residual), its output into b.h */
-/* combine: the block before's output (b.out, b.inj) into b.h first, in its norm's launch (q4x_hc_combine_norm) */
+/* combine: the block before's output (b.out, b.inj) into b.h first, in its norm's launch (q4x_hc_combine_norm);
+   need_x16: also write b.mixed's f16 copy into b.x16 when a downstream projection uses mm */
 bool q4x_mix(Q4xForward *f, const GgufTensor *norm, const GgufTensor *down, const GgufTensor *up,
-             const GgufTensor *inject, uint32_t n, bool combine);
+             const GgufTensor *inject, uint32_t n, bool combine, bool need_x16);
 /* a step's sequence: its tokens t0 .. t0 + n - 1 of the step's (q4x_step); an attention's, its cache and position */
 typedef struct Q4xRun
 {

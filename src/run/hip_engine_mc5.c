@@ -53,7 +53,7 @@ static void *m_open(const OsmosFiles *files, OsmosFacts *facts, char err[OSMOS_E
   /* seed_window: the drafter's context the prompt's last Q4X_DFLASH_WINDOW_MAX positions (its window at most) */
   *facts = (OsmosFacts){"minicpm5_moe", (uint32_t)geo->n_vocab, geo->native_ctx, MC5_LOGIT_ROWS,
                         Q4X_DFLASH_WINDOW_MAX, true, (uint32_t)geo->n_experts, (uint32_t)geo->n_used, false, false, 0,
-                        0, 0, 0, 0, 0, 0, (uint32_t)geo->n_layers, (uint32_t)geo->n_embd};
+                        0, 0, 0, 0, 0, 0, (uint32_t)geo->n_layers, (uint32_t)geo->n_embd, 0};
   osmos_gguf_bytes(m->g, NULL, &facts->model_bytes, &facts->int4_bytes);
   facts->kv_page_bytes =
       2ull * (uint64_t)geo->n_layers * KV_PAGE_TOKENS * q4x_kv_row_bytes((uint32_t)(geo->n_kv_heads * geo->head_dim));
@@ -219,4 +219,6 @@ const OsmosFamily osmos_mc5 = {
     e_seed_window,
     e_calib_register,
     e_tap,
+    NULL,
+    NULL,
 };

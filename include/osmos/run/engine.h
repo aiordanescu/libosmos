@@ -54,6 +54,7 @@ typedef struct OsmosFacts
   uint32_t read_batch_cap;        /* max tokens in a multi-lane batched prefill when drafting (0: no extra cap) */
   uint32_t n_layers;              /* transformer block count (for adapter validation & extraction) */
   uint32_t d_model;               /* residual stream width n_embd (always populated across every family) */
+  uint64_t engram_bytes;          /* optional Qwen4 Engram table bytes eligible for resident/SSD-streamed placement */
 } OsmosFacts;
 
 typedef struct OsmosOptions
@@ -229,6 +230,7 @@ bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t
 bool osmos_read_spans(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t n, const OsmosSpan *spans,
                       uint32_t n_spans, char err[OSMOS_ERR]);
 bool osmos_reads_apart(const Osmos *e);
+bool osmos_can_mark_back(const Osmos *e);
 bool osmos_whole(const Osmos *e);
 bool osmos_discrete(const Osmos *e);
 uint32_t osmos_round_tokens(const Osmos *e);
@@ -270,6 +272,7 @@ bool oseq_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR])
 bool oseq_save_to(const OsmosSeq *s, StateSink sink, void *ctx, char err[OSMOS_ERR]);
 uint64_t oseq_mark_bytes(const OsmosSeq *s);
 bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
+bool oseq_mark_save_back(const OsmosSeq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 bool oseq_mark_load(OsmosSeq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
 bool oseq_load_from(OsmosSeq *s, uint64_t bytes, StateSource src, void *ctx, char err[OSMOS_ERR]);
 

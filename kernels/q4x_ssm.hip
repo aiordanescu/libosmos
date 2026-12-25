@@ -809,7 +809,6 @@ __global__ __launch_bounds__(2 * kHead) void delta_norm_ctrl_kernel(Q4xDeltaFuse
                       norm_w, side, (uint32_t) t0);
 }
 
-#if defined(__CUDACC__)
 __global__ __launch_bounds__(2 * kHead / kDeltaSplit) void delta_split8_ctrl_kernel(Q4xDeltaFusedCtrl ctrl,
                                                                                     uint32_t k_heads, uint32_t v_heads,
                                                                                     uint32_t slots) {
@@ -821,7 +820,6 @@ __global__ __launch_bounds__(2 * kHead / kDeltaSplit) void delta_split8_ctrl_ker
   delta_split8_body(ctrl.qkv + t0 * ch, ctrl.qk + t0 * qkr, ctrl.g + t0 * v_heads, ctrl.b + t0 * v_heads, n_tok,
                     k_heads, v_heads, ctrl.rings[r], slots, cur, keep, ctrl.out + t0 * in);
 }
-#endif
 
 template <uint32_t N>
 bool launch_ssm_prep_n(const Q4xSsmPrepRun* runs, uint32_t m, uint32_t k_heads, uint32_t v_heads, const float* conv_w,
@@ -877,19 +875,36 @@ bool launch_delta_norm_n(const Q4xDeltaNormRun* runs, uint32_t m, uint32_t k_hea
     if (!ok()) return false;
   }
   if (norm_w) {
-    if constexpr (osmos_cuda && N <= 8) {
+    if constexpr (!osmos_cuda || N <= 8) {
       uint32_t max_tok = 0;
       for (uint32_t i = 0; i < m; i++)
         if (runs[i].n_tok > max_tok) max_tok = runs[i].n_tok;
-      // On CUDA multi-token verify/prefill with <= 64 total heads, SPLIT=8 (256 CTAs) + gated_norm beats SPLIT=1
-      // fused delta_norm (32 CTAs on 170 SMs) by ~1.5x at strict 0-ULP parity.
-      if (max_tok >= 2u && (uint64_t) m * v_heads <= 64u) {
+      // Multi-token verify/prefill: single-wave 0-barrier SPLIT=8 (VOPD dual-issue on HIP, 256*m CTAs) + coalesced
+      // gated_norm beats SPLIT=1 8-wave delta_norm (3 __syncthreads()/token) at strict 0-ULP parity.
+      if (max_tok >= 2u && (!osmos_cuda || (uint64_t) m * v_heads <= 64u)) {
         DeltaBatch<N> db{};
         for (uint32_t i = 0; i < m; i++)
           db.r[i] = {runs[i].qkv, runs[i].g, runs[i].b, runs[i].qk, runs[i].ring, runs[i].out, runs[i].n_tok, runs[i].cur};
         delta_runs_kernel<kDeltaSplit, N><<<dim3(v_heads, kDeltaSplit, m), 2 * kHead / kDeltaSplit, 0, s>>>(
             db, k_heads, v_heads, slots);
         if (!ok()) return false;
+        const uint64_t stride_el = (uint64_t) v_heads * kHead;
+        bool contig = m > 1u;
+        uint32_t total_tok = runs[0].n_tok;
+        for (uint32_t i = 1; contig && i < m; i++) {
+          if (runs[i].out != runs[0].out + (uint64_t) total_tok * stride_el ||
+              runs[i].z != runs[0].z + (uint64_t) total_tok * stride_el ||
+              (side.x16 && runs[i].row0 != runs[0].row0 + total_tok))
+            contig = false;
+          else
+            total_tok += runs[i].n_tok;
+        }
+        if (contig) {
+          Q4xX16 rside = side;
+          if (rside.x16) rside.row0 = side.row0 + runs[0].row0;
+          return q4x_gated_norm(runs[0].out, norm_w, runs[0].z, total_tok, v_heads, kHead, eps, runs[0].out,
+                                rside.x16 ? &rside : nullptr, (void*) s);
+        }
         for (uint32_t i = 0; i < m; i++) {
           Q4xX16 rside = side;
           if (rside.x16) rside.row0 = side.row0 + runs[i].row0;
@@ -908,13 +923,13 @@ bool launch_delta_norm_n(const Q4xDeltaNormRun* runs, uint32_t m, uint32_t k_hea
   DeltaBatch<N> b{};
   for (uint32_t i = 0; i < m; i++)
     b.r[i] = {runs[i].qkv, runs[i].g, runs[i].b, runs[i].qk, runs[i].ring, runs[i].out, runs[i].n_tok, runs[i].cur};
-  if constexpr (N >= 4) {
+  if constexpr (osmos_cuda && N >= 4) {
     if (m >= 4) {
       delta_runs_kernel<1, N><<<dim3(v_heads, 1, m), 2 * kHead, 0, s>>>(b, k_heads, v_heads, slots);
       return ok();
     }
   }
-  if constexpr (N <= 8) {
+  if constexpr (!osmos_cuda || N <= 8) {
     delta_runs_kernel<kDeltaSplit, N><<<dim3(v_heads, kDeltaSplit, m), 2 * kHead / kDeltaSplit, 0, s>>>(
         b, k_heads, v_heads, slots);
     return ok();
@@ -987,13 +1002,13 @@ bool launch_delta_n(const Q4xDeltaRun* runs, uint32_t m, uint32_t k_heads, uint3
   }
   qk_norm_runs_kernel<N><<<dim3(2 * k_heads, launches::grid_y(max_tok), m), kHead, 0, s>>>(b, k_heads, v_heads, eps);
   if (!ok()) return false;
-  if constexpr (N >= 4) {
+  if constexpr (osmos_cuda && N >= 4) {
     if (m >= 4) {
       delta_runs_kernel<1, N><<<dim3(v_heads, 1, m), 2 * kHead, 0, s>>>(b, k_heads, v_heads, slots);
       return ok();
     }
   }
-  if constexpr (N <= 8) {
+  if constexpr (!osmos_cuda || N <= 8) {
     delta_runs_kernel<kDeltaSplit, N><<<dim3(v_heads, kDeltaSplit, m), 2 * kHead / kDeltaSplit, 0, s>>>(
         b, k_heads, v_heads, slots);
     return ok();
@@ -1210,14 +1225,12 @@ extern "C" bool q4x_delta_fused_ctrl(const Q4xDeltaFusedCtrl* ctrl, uint32_t k_h
     return false;
   if (side && side->x16 && side->cols != (uint64_t) v_heads * kHead) return false;
   const hipStream_t s = st(stream);
-#if defined(__CUDACC__)
-  if (ctrl->max_len >= 2u && ctrl->n_runs <= 8u && (uint64_t) ctrl->n_runs * v_heads <= 64u) {
+  if (ctrl->max_len >= 2u && (!osmos_cuda || (ctrl->n_runs <= 8u && (uint64_t) ctrl->n_runs * v_heads <= 64u))) {
     delta_split8_ctrl_kernel<<<dim3(v_heads, kDeltaSplit, ctrl->n_runs), 2 * kHead / kDeltaSplit, 0, s>>>(
         *ctrl, k_heads, v_heads, slots);
     if (!ok()) return false;
     return q4x_gated_norm(ctrl->out, norm_w, ctrl->z, ctrl->n_tok, v_heads, kHead, eps, ctrl->out, side, stream);
   }
-#endif
   delta_norm_ctrl_kernel<<<dim3(v_heads, 1, ctrl->n_runs), 2 * kHead, 0, s>>>(*ctrl, k_heads, v_heads, eps, slots,
                                                                               norm_w, side_of(side));
   return ok();

@@ -93,6 +93,7 @@ bool gpu_alive(void) { return g_mock_gpu_alive; }
 bool gpu_sleep_on_waits(void) { return true; }
 bool gpu_identity(char *out, size_t cap) { return snprintf(out, cap, "mock-gpu|gfx1151|107374182400") > 0; }
 bool osmos_reads_apart(const Osmos *e) { return e && e->apart; }
+bool osmos_can_mark_back(const Osmos *e) { return (void)e, false; }
 bool osmos_whole(const Osmos *e) { return (void)e, true; }
 bool osmos_discrete(const Osmos *e) { return e && e->discrete; }
 uint32_t osmos_block(const Osmos *e) { return e ? e->block : 0; }
@@ -257,6 +258,17 @@ bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS
   if (bytes < sizeof(int32_t))
     return false;
   memcpy(out, &s->pos, sizeof(int32_t));
+  return true;
+}
+
+bool oseq_mark_save_back(const OsmosSeq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR])
+{
+  if (!back)
+    return oseq_mark_save(s, out, bytes, err);
+  if (!s || bytes < sizeof(int32_t) || (int32_t)back >= s->pos)
+    return osmos_fail(err, "mark_save_back out of range");
+  const int32_t pos = s->pos - (int32_t)back;
+  memcpy(out, &pos, sizeof(int32_t));
   return true;
 }
 
@@ -564,6 +576,7 @@ static void test_cli(void)
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--no-int8", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4-dense", "--no-int8", NULL},
       {"osmos-serve", "--model", "/tmp/m.gguf", "--int4", "--int4-dense", NULL},
+      {"osmos-serve", "--model", "/tmp/m.gguf", "--stream-ngram", "--no-stream-ngram", NULL},
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
   {
@@ -891,6 +904,7 @@ static void *pipe_driver_thread(void *arg)
 
 static Slots *g_session_slots;      /* the store run_session's lanes share (NULL: none) */
 static bool g_session_slot_shared; /* opt-in --slot-shared for run_session */
+static bool g_session_no_cache;    /* opt-in --no-cache-prompt for run_session */
 
 static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *rows_dir, const char *in_bytes,
                                size_t in_len, const char *after_marker, const char *after_bytes, int want_dones,
@@ -900,6 +914,7 @@ static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *r
   sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64;
   sv.whole = true, sv.discrete = eng->discrete, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
   sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots, sv.slot_shared = g_session_slot_shared;
+  sv.no_cache_prompt = g_session_no_cache;
   if (rows_dir)
   {
     char ierr[OSMOS_ERR] = "";
@@ -1943,6 +1958,108 @@ static void test_adapter_cli_overrides(void)
   assert(!serve_cli_parse(7, bad_lay, &a, err));
 }
 
+static void test_no_cache_prompt(void)
+{
+  ServeArgs a;
+  char err[OSMOS_ERR] = "";
+  char *nc_argv[] = {"osmos-serve", "--model", "/m.gguf", "--no-cache-prompt"};
+  assert(serve_cli_parse(4, nc_argv, &a, err) && a.no_cache_prompt);
+
+  /* 1) per-request cache=0 on a 1-lane deep-reach engine (Muse-Glimmer warmup -> 4K scenario) and with Slots:
+        rid=1 warms the lane, rid=2 (cache=0) starts completely cold (reused=0) and is not saved to Slots,
+        rid=3 (normal, same prompt as rid=2) cannot reuse rid=2's uncacheable state */
+  {
+    SlotsOptions so = {NULL, 4, 1 << 20, 0, 16, 0, 42, false};
+    g_session_slots = slots_create(&so, err);
+    assert(g_session_slots);
+    g_seq_reach = 2048;
+    Osmos eng = {.kv_pages = 16, .kv_page_tokens = 512, .next_tok = 7};
+    char first[4096], rest[8192];
+    size_t nf = 0, nr = 0;
+    nf += (size_t)snprintf(first, sizeof first, "GEN 1 rid=1 ");
+    for (int t = 0; t < 200; t++)
+      nf += (size_t)snprintf(first + nf, sizeof first - nf, "%s%d", t ? "," : "", t < 138 ? 5 + t : 1000 + t);
+    nf += (size_t)snprintf(first + nf, sizeof first - nf, "\n");
+    nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "GEN 1 rid=2 cache=0 ");
+    for (int t = 0; t < 200; t++)
+      nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "%s%d", t ? "," : "", t < 138 ? 5 + t : 2000 + t);
+    nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "\nGEN 1 rid=3 ");
+    for (int t = 0; t < 200; t++)
+      nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "%s%d", t ? "," : "", t < 138 ? 5 + t : 2000 + t);
+    nr += (size_t)snprintf(rest + nr, sizeof rest - nr, "\n");
+    int rc = -1;
+    char *o = run_session_after(&eng, 1, true, NULL, first, nf, "DONE 1 ", rest, 3, 0, &rc, NULL);
+    assert(rc == 0 && reused_of(o, 1) == 0 && reused_of(o, 2) == 0 && reused_of(o, 3) == 0);
+    /* rid=1 (normal, 200 prompt + 1 decoded tok=7) was still saved to Slots when evicted by rid=2;
+       rid=2 (cache=0) was NOT saved to Slots */
+    uint32_t slen = 0;
+    int32_t p1[201], p2[201];
+    for (int t = 0; t < 200; t++)
+      p1[t] = t < 138 ? 5 + t : 1000 + t, p2[t] = t < 138 ? 5 + t : 2000 + t;
+    p1[200] = 7, p2[200] = 7;
+    assert(slots_find(g_session_slots, p1, 201, 0, &slen) >= 0 && slen >= 200);
+    assert(slots_find(g_session_slots, p2, 201, 0, &slen) < 0);
+    free(o);
+    slots_destroy(g_session_slots);
+    g_session_slots = NULL, g_seq_reach = OSMOS_MAX_BLOCK;
+  }
+
+  /* 2) server-wide --no-cache-prompt forces reused=0 on all requests even on identical prompts */
+  {
+    g_session_no_cache = true;
+    g_seq_reach = 2048;
+    Osmos eng = {.kv_pages = 16, .kv_page_tokens = 512, .next_tok = 7};
+    const char *in = "GEN 1 rid=1 5,6,7,8,9,10\nGEN 1 rid=2 5,6,7,8,9,10\n";
+    int rc = -1;
+    char *o = run_session_after(&eng, 1, true, NULL, in, strlen(in), NULL, NULL, 2, 0, &rc, NULL);
+    assert(rc == 0 && reused_of(o, 1) == 0 && reused_of(o, 2) == 0);
+    free(o);
+    g_session_no_cache = false, g_seq_reach = OSMOS_MAX_BLOCK;
+  }
+  printf("  no-cache-prompt (CLI, GEN cache=0, server-wide --no-cache-prompt) ok\n");
+}
+
+static void test_auto_stream_ngram(void)
+{
+  ServeArgs a;
+  char err[OSMOS_ERR] = "";
+  char *res_argv[] = {"osmos-serve", "--model", "/m.gguf", "--no-stream-ngram"};
+  assert(serve_cli_parse(4, res_argv, &a, err) && a.no_stream_ngram && !a.stream_ngram);
+
+  const uint64_t GiB = 1ull << 30;
+  const uint64_t eng = 39u * GiB;
+  const uint64_t kv1m = 13u * GiB;
+  const uint64_t kv256k = 3u * GiB;
+  const uint64_t lane1 = 600ull << 20;
+  const uint64_t lane8 = 8u * lane1;
+  const uint64_t lane16 = 16u * lane1;
+
+  /* no engram -> never stream */
+  assert(!serve_auto_stream_ngram(24u * GiB, 24u * GiB, 20u * GiB, 0, kv1m, lane1, 0, false));
+  /* 128 GiB Strix Halo (~113 GiB room): FP8 1M ctx @ 8 or 16 lanes & INT4/Q4 all stay resident */
+  assert(!serve_auto_stream_ngram(113u * GiB, 113u * GiB, 77u * GiB, eng, kv1m, lane8, 0, false));
+  assert(!serve_auto_stream_ngram(113u * GiB, 113u * GiB, 77u * GiB, eng, kv1m, lane16, 0, false));
+  assert(!serve_auto_stream_ngram(113u * GiB, 113u * GiB, 61u * GiB, eng, kv1m, lane16, 0, false));
+  /* 96 GiB Blackwell (~95 GiB room): Q4/INT4 @ 8 lanes resident; FP8 @ 1 lane resident; FP8 @ 8 lanes 1M auto-streams,
+     while FP8 @ 8 lanes 256K stays resident */
+  assert(!serve_auto_stream_ngram(95u * GiB, 95u * GiB, 61u * GiB, eng, kv1m, lane8, 0, false));
+  assert(!serve_auto_stream_ngram(95u * GiB, 95u * GiB, 77u * GiB, eng, kv1m, lane1, 0, false));
+  assert(serve_auto_stream_ngram(95u * GiB, 95u * GiB, 77u * GiB, eng, kv1m, lane8, 0, false));
+  assert(!serve_auto_stream_ngram(95u * GiB, 95u * GiB, 77u * GiB, eng, kv256k, lane8, 0, false));
+  /* <= 64 GiB systems (64 GiB Strix Halo ~55 GiB, 48 GiB, 32 GiB 5090): always auto-stream */
+  assert(serve_auto_stream_ngram(55u * GiB, 55u * GiB, 56u * GiB, eng, kv1m, lane1, 0, false));
+  assert(serve_auto_stream_ngram(31u * GiB, 31u * GiB, 56u * GiB, eng, kv1m, lane1, 0, false));
+  /* Multi-GPU: 2x 32 GiB (gpu0=31 GiB < 39+12) auto-streams; 2x 96 GiB (gpu0=95 GiB, tot=190 GiB) stays resident */
+  assert(serve_auto_stream_ngram(31u * GiB, 120u * GiB, 77u * GiB, eng, kv1m, lane8, 0, true));
+  assert(!serve_auto_stream_ngram(95u * GiB, 190u * GiB, 77u * GiB, eng, kv1m, lane16, 0, true));
+  /* Explicit small --budget below total weights forces streaming */
+  assert(serve_auto_stream_ngram(113u * GiB, 113u * GiB, 77u * GiB, eng, kv1m, lane1, 40u * GiB, false));
+  /* Overflow / zero room fail closed to streaming */
+  assert(serve_auto_stream_ngram(0, 0, 77u * GiB, eng, kv1m, lane1, 0, false));
+  assert(serve_auto_stream_ngram(UINT64_MAX, UINT64_MAX, UINT64_MAX - 10, eng, kv1m, lane1, 0, false));
+  printf("  auto stream_ngram (CLI --no-stream-ngram + deterministic VRAM policy) ok\n");
+}
+
 int main(void)
 {
   signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
@@ -1952,6 +2069,8 @@ int main(void)
   test_cli();
   test_cli_dense_quant();
   test_adapter_cli_overrides();
+  test_no_cache_prompt();
+  test_auto_stream_ngram();
   test_fit_hint();
   test_images_rows();
   test_multi_and_round();

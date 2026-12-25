@@ -270,7 +270,10 @@ __global__ __launch_bounds__(kThreads) void hc_norm_inject2_kernel(
         if (d < dim) {
           const float v = xv[i] * r * ws[d];
 #if defined(__HIP__)
-          __builtin_nontemporal_store(v, y + d);
+          if (n_tok > 512u)
+            __builtin_nontemporal_store(v, y + d);
+          else
+            y[d] = v;
 #else
           y[d] = v;
 #endif

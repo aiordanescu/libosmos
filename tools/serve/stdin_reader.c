@@ -214,6 +214,81 @@ static bool post_ev(Multi *m, LineKind kind, bool has_rid, long long rid, char *
   return post_ev_gen(m, kind, has_rid, rid, owned_line, NULL, bytes);
 }
 
+/* Return true iff a complete '\n'-terminated line is already available without blocking (refilling in->data via
+   at most one poll(0)-guarded read so simultaneous multi-agent bursts coalesce without ever stalling on a partial line) */
+static bool stdin_has_complete_line(StdinBuf *in)
+{
+  if (in->pos < in->len && memchr(in->data + in->pos, '\n', in->len - in->pos))
+    return true;
+  if (in->eof || in->woken || in->io_err)
+    return false;
+  if (in->check_sig && atomic_load_explicit(&g_sig_stop, memory_order_relaxed))
+  {
+    in->woken = true;
+    return false;
+  }
+  struct pollfd pfds[2] = {{in->fd, POLLIN, 0}, {in->wake_fd, POLLIN, 0}};
+  int pr;
+  do
+    pr = poll(pfds, 2, 0);
+  while (pr < 0 && errno == EINTR);
+  if (pr <= 0)
+    return false;
+  if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))
+  {
+    in->woken = true;
+    return false;
+  }
+  if (!(pfds[0].revents & POLLIN))
+    return false;
+  const size_t rem = (in->pos < in->len && in->len <= sizeof in->data) ? in->len - in->pos : 0;
+  if (rem && in->pos)
+    memmove(in->data, in->data + in->pos, rem);
+  in->pos = 0, in->len = rem;
+  if (rem >= sizeof in->data)
+    return false;
+  char *const dst = in->data + rem;
+  const size_t room = sizeof in->data - rem;
+  ssize_t k;
+  do
+    k = read(in->fd, dst, room);
+  while (k < 0 && errno == EINTR);
+  if (k < 0)
+  {
+    in->io_err = true;
+    return false;
+  }
+  if (k == 0)
+  {
+    in->eof = true;
+    return false;
+  }
+  in->len = rem + (size_t)k;
+  return memchr(in->data, '\n', in->len) != NULL;
+}
+
+typedef struct PendingGen
+{
+  Gen g;
+  size_t bytes;
+} PendingGen;
+
+static bool flush_pending_gen(Multi *m, PendingGen *pend, size_t *np, size_t *pbytes)
+{
+  for (size_t i = 0; i < *np; i++)
+  {
+    if (!post_ev_gen(m, LINE_GEN, pend[i].g.has_rid, pend[i].g.rid, NULL, &pend[i].g, pend[i].bytes))
+    {
+      for (size_t j = i; j < *np; j++)
+        gen_free(&pend[j].g);
+      *np = 0, *pbytes = 0;
+      return false;
+    }
+  }
+  *np = 0, *pbytes = 0;
+  return true;
+}
+
 static void *reader_thread(void *arg)
 {
   Multi *m = arg;
@@ -234,11 +309,20 @@ static void *reader_thread(void *arg)
   char *buf = NULL;
   size_t cap = 0;
   bool quit_sent = false, too_long = false, has_nul = false;
+  PendingGen pend[OSMOS_MAX_LANES];
+  size_t np = 0, pbytes = 0;
+  size_t max_batch = m->n > 1 ? (size_t)m->n : 1u;
+  if (max_batch > OSMOS_MAX_LANES)
+    max_batch = OSMOS_MAX_LANES;
+  if (max_batch > SERVE_LINE_Q_MAX / 2u)
+    max_batch = SERVE_LINE_Q_MAX / 2u;
   ssize_t len;
   while ((len = read_bounded_line(in, &buf, &cap, line_max, &too_long, &has_nul)) >= 0)
   {
     if (too_long || has_nul)
     {
+      if (np && !flush_pending_gen(m, pend, &np, &pbytes))
+        break;
       const char *why = too_long ? "command line past maximum length" : "NUL byte in command line";
       long long rid = 0;
       const bool hr = m->framed && gen_line_rid(buf, (size_t)len, &rid);
@@ -260,6 +344,8 @@ static void *reader_thread(void *arg)
       buf[--len] = 0;
     if (!strcmp(buf, "QUIT"))
     {
+      if (np && !flush_pending_gen(m, pend, &np, &pbytes))
+        break;
       quit_sent = post_ev(m, LINE_QUIT, false, 0, NULL, 0);
       break;
     }
@@ -269,6 +355,8 @@ static void *reader_thread(void *arg)
       char why[256] = "";
       if (!gen_parse(buf, &g, why, sizeof why))
       {
+        if (np && !flush_pending_gen(m, pend, &np, &pbytes))
+          break;
         char *msg = strdup(why);
         if (!msg || !post_ev(m, LINE_ERR, g.has_rid, g.rid, msg, strlen(why) + 1))
         {
@@ -284,16 +372,20 @@ static void *reader_thread(void *arg)
       else
       {
         const size_t gbytes = (size_t)g.n * sizeof *g.ids + (size_t)g.n_img * sizeof *g.img + sizeof g;
-        if (!post_ev_gen(m, LINE_GEN, g.has_rid, g.rid, NULL, &g, gbytes))
-        {
-          gen_free(&g);
+        pend[np++] = (PendingGen){g, gbytes};
+        pbytes += gbytes;
+        /* Coalesce immediately-available sibling GEN lines before waking PRIO_TURN so simultaneous multi-agent
+           arrivals deterministically batch into one conv_read_batch with zero added latency on S=1 */
+        if ((np >= max_batch || pbytes >= SERVE_LINE_BYTES_MAX / 2u || !stdin_has_complete_line(in)) &&
+            !flush_pending_gen(m, pend, &np, &pbytes))
           break;
-        }
       }
       if (cap > SERVE_OWN_THRESH)
         free(buf), buf = NULL, cap = 0;
       continue;
     }
+    if (np && !flush_pending_gen(m, pend, &np, &pbytes))
+      break;
     char *owned;
     if ((size_t)len >= SERVE_OWN_THRESH)
       owned = buf, buf = NULL, cap = 0;
@@ -307,6 +399,8 @@ static void *reader_thread(void *arg)
     if (!post_ev(m, LINE_CMD, false, 0, owned, (size_t)len + 1))
       break;
   }
+  if (np)
+    (void)flush_pending_gen(m, pend, &np, &pbytes);
   if (len == -2)
   {
     pthread_mutex_lock(&r->mu);

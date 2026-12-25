@@ -72,7 +72,7 @@ typedef struct Request
   unsigned top_k;                   /* as asked (0 or -1 every token), else the pack's */
   unsigned long long seed;   /* as asked, else drawn (sampled: returned in x-osmos-seed) */
   bool sampled;              /* temperature above 0 */
-  bool stream, usage;
+  bool stream, usage, no_cache;
   size_t tree_budget; /* JSON tree memory budget for this request (default API_TREE_MAX) */
   Loop loop;          /* the history's loop signals (loop.h): reported beside the answer */
 } Request;
