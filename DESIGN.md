@@ -10231,10 +10231,9 @@ the routed experts', which start from `x_sc`, ready since the block before. So a
 
   Launch 3 of GDP at 4 rows and more looks lost there and is not (below). A plain step goes from 559 launches to 303 and
   30.12 to 29.20 ms, a drafted round from 45.97 to 43.37 ms under the profiler, whose cost is by the launch. Without it:
-  plain 34.2 to 36.1 tok/s; drafted code 55.26 to 58.66, prose 47.57 to
-  50.57, a list 59.54 to 62.89, reading as before (2,204 and 2,202). `decode_bench` (4,096-token prompts), 1 / 2 / 4
-  conversations: plain 33.1 / 56.8 / 94.5 to 35.2 / 60.7 / 99.6, drafted 39.7 / 64.8 / 97.2 to 42.9 / 70.7 / 101.7. Every
-  greedy hash is v0.37.1's.
+  plain 34.2 to 36.1 tok/s; drafted code 55.26 to 58.63, prose 47.57 to 50.50, a list 59.54 to 63.01, reading as before
+  (2,204 and 2,207). `decode_bench` (4,096-token prompts), 1 / 2 / 4 conversations: plain 33.1 / 56.8 / 94.5 to
+  35.1 / 60.6 / 99.4, drafted 39.7 / 64.8 / 97.2 to 42.9 / 70.7 / 101.9. Every greedy hash is v0.37.1's.
 
 - **Tried.**
   - The experts' up beside the mixer's output at every size. In the same place it is slower for MXFP8 (the sparse
