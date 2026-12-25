@@ -249,7 +249,7 @@ void hy4_kept(const Hy4Forward *f, KeptView *k)
   *k = (KeptView){0};
   if (f)
     *k = (KeptView){f->slot, f->rows, f->logits, (uint32_t)f->w->geo.n_vocab, f->ids, f->argmax, f->st, f->pin_ids,
-                    kept_settle, (void *)f};
+                    kept_settle, (void *)f, NULL};
 }
 
 const float *hy4_row_logits(const Hy4Forward *f, uint32_t row)

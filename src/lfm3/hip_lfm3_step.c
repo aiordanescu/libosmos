@@ -217,7 +217,7 @@ void lfm3_kept(const Lfm3Forward *f, KeptView *k)
   *k = (KeptView){0};
   if (f)
     *k = (KeptView){f->slot, f->rows, f->logits, (uint32_t)f->w->geo.n_vocab, f->ids, f->argmax, f->st, f->pin_ids,
-                    kept_settle, (void *)f};
+                    kept_settle, (void *)f, NULL};
 }
 
 const float *lfm3_row_logits(const Lfm3Forward *f, uint32_t row)

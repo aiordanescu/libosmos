@@ -397,22 +397,26 @@ static bool build_mtp_head_from_file(M5Forward *f, uint32_t dv, uint32_t D, char
   return true;
 }
 
-/* Optional quantized shortlist draft-only lm_head (Q4_0: 113 MiB, 3.5x faster MTP head, 0-ULP lossless trunk verify) */
+/* Optional quantized draft-only lm_head, Q4_0 (0-ULP lossless trunk verify): the shortlist's rows on a discrete GPU; on
+   unified memory every row, a draft reading the prefix's and one a band */
 static bool build_mtp_head(M5Forward *f, char *err)
 {
   if (!f->is_primary || !f->has_mtp)
     return true;
   const M5Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, V = (uint32_t)g->n_vocab;
-  const uint32_t dv = M5_MTP_VOCAB < V ? M5_MTP_VOCAB : V;
+  f->mtp_prefix = M5_MTP_VOCAB < V ? M5_MTP_VOCAB : V;
   if (D % QTYPE_Q8_0_VALUES != 0)
     return true;
   const uint32_t dqt = m5_dq_type(f, f->w->output);
+  if (dqt != QUANT_Q5_KR && !quant_known(dqt ? dqt : f->w->output->type))
+    return true;
+  if (!(f->ledger && ledger_is_discrete(f->ledger)) && (f->mtp_bands = bands_count(V, M5_MTP_PREFIX)))
+    f->mtp_prefix = M5_MTP_PREFIX;
+  const uint32_t dv = f->mtp_bands ? V : f->mtp_prefix;
   if (dqt == QUANT_Q5_KR)
     return build_mtp_head_from_file(f, dv, D, err);
   const uint32_t out_ty = dqt ? dqt : f->w->output->type;
-  if (!quant_known(out_ty))
-    return true;
   const uint64_t rb = gpu_tensor_bytes_dq(f->w->output, dqt) / (uint64_t)V;
   const uint64_t bytes = (uint64_t)dv * (uint64_t)(D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES;
   if (!gpu_q4_rows(f->ledger, out_ty, m5_dev(f, f->w->output), rb, dv, D, &f->mtp_head))

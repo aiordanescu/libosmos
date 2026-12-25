@@ -265,7 +265,7 @@ void ink2_kept_view(const Ink2Forward *f, KeptView *k)
 {
   *k = (KeptView){0};
   if (f)
-    *k = (KeptView){f->slot, f->n, f->logits, f->vocab, f->gid, f->amax, f->st, f->pin_tok, kept_settle, (void *)f};
+    *k = (KeptView){f->slot, f->n, f->logits, f->vocab, f->gid, f->amax, f->st, f->pin_tok, kept_settle, (void *)f, NULL};
 }
 
 const float *ink2_row_logits(const Ink2Forward *f, uint32_t row)
