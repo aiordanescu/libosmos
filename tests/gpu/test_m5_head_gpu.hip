@@ -147,9 +147,10 @@ static void check_all(Head& h, const char* what, const std::vector<float>& x) {
               x.size() / h.D, sizeof kSampled / sizeof *kSampled, most_kept, h.V);
 }
 
-// a winner at its bound's edge: x along its copy's error, so its score is its rough score and the whole radius; beside
-// it in its slice (so no seed is the winner) a rival of a better rough score, its own score a hair under the winner's
-static void edge(uint32_t V, uint32_t D) {
+// an id at its bound's edge: x along its copy's error, so its score is its rough score and the whole radius; beside it in
+// its slice (so no seed is the id) a rival of a better rough score, its own score a hair under the id's and gap more:
+// at gap 0 the id wins, at a margin's it is the last one in
+static void edge(uint32_t V, uint32_t D, double gap) {
   Head h(V, D);
   h.random(0.02f);
   const uint32_t per = V / M5_HEAD_SEEDS, wins[kRows] = {5, per * 9 + 1, per * 77 + 30, per * 100, V / 2 + 3, per * 200 + 7, per * 230 + 20, V - 3};
@@ -160,7 +161,8 @@ static void edge(uint32_t V, uint32_t D) {
     double s = 0.0, t = 0.0;
     for (uint32_t j = 0; j < D; j++) x[(size_t) r * D + j] = 64.0f * (h.at(wins[r], j) - q[j]);
     for (uint32_t j = 0; j < D; j++) s += (double) h.at(wins[r], j) * x[(size_t) r * D + j];
-    // the rival: the codes nearest x's direction of the winner's score, then single codes toward it from under
+    s += gap;
+    // the rival: the codes nearest x's direction of that score, then single codes toward it from under
     const uint32_t rival = wins[r] % per ? wins[r] - 1 : wins[r] + 1;
     const float* xr = &x[(size_t) r * D];
     double xx = 0.0;
@@ -182,7 +184,8 @@ static void edge(uint32_t V, uint32_t D) {
     CHECK(t < s && t > s - 1e-4 * fabs(s));
   }
   h.load();
-  check_all(h, "winners at the bound's edge", x);
+  check_all(h, gap > 0.0 ? "the last id in, at its bound's edge" : "winners at the bound's edge", x);
+  if (gap > 0.0) return;
   std::vector<float> z = x;
   for (float& v : z) v *= 0x1p-90f;  // squares under F32's least
   check_all(h, "the same, their squares lost", z);
@@ -190,17 +193,18 @@ static void edge(uint32_t V, uint32_t D) {
   check_all(h, "the same, large", z);
 }
 
-// two rows alike, all else zero, the row's sum cancelling: their score is rounding's size, where the copy's sum - a
-// value apart in one block a lane - rounds another way. a lower id must win its tie
+// two rows alike, all else zero, every value whole in the copy but one, 7 * 2^-21 apart: the running sums are so large
+// that this rounds to nothing or to a whole ulp of theirs, more than the error's norms allow, and the end cancels to
+// 1e-3, where that is a lot. only the rounding's own allowance keeps such a row, and a lower id must win its tie
 static void cancel(uint32_t V, uint32_t D) {
   Head h(V, D);
-  const uint32_t a = V / 3, b = a / (V / M5_HEAD_SEEDS) * (V / M5_HEAD_SEEDS) + (a + 1) % (V / M5_HEAD_SEEDS);
+  const uint32_t per = V / M5_HEAD_SEEDS, a = V / 3, b = a / per * per + (a + 1) % per, odd = D / B * 2 / 5;
   for (uint32_t k = 0; k < D / B; k++) {
     Block& p = h.row(a)[k];
-    p.d = (_Float16) (k % 4 == 3 ? 0x1p-20f : 0x1p-5f);
-    for (int8_t& c : p.c) c = (int8_t) (16 * ((int) (draw() % 15u) - 8));  // whole codes of the copy: no error
+    p.d = (_Float16) (k == odd ? 0x1p-21f : 0.5f);
+    for (int8_t& c : p.c) c = k == odd ? 0 : (int8_t) (16 * ((int) (draw() % 15u) - 8));  // the copy's own codes
     p.c[0] = -128;
-    if (k % 4 == 3) p.c[1] = 9;  // one that is not
+    if (k == odd) p.c[1] = 9;  // the copy's 16
     h.row(b)[k] = p;
   }
   h.load();
@@ -209,8 +213,9 @@ static void cancel(uint32_t V, uint32_t D) {
     std::vector<float> v(D);
     double s = 0.0, ww = 0.0;
     for (float& e : v) e = uniform();
+    for (uint32_t j = 0; j < B; j++) v[odd * B + j] = j == 1 ? (r % 2 ? 1.0f : -1.0f) : 0.0f;
     for (uint32_t j = 0; j < D; j++) s += (double) h.at(a, j) * v[j], ww += (double) h.at(a, j) * h.at(a, j);
-    for (uint32_t j = 0; j < D; j++) v[j] = (float) (v[j] - (s - 1e-5) / ww * h.at(a, j));
+    for (uint32_t j = 0; j < D; j++) v[j] = (float) (v[j] - (s - 1e-3) / ww * h.at(a, j));
     x.insert(x.end(), v.begin(), v.end());
   }
   check_all(h, "ties whose sums cancel", x);
@@ -275,8 +280,9 @@ int main() {
   CHECK(m5_head_shape(QTYPE_Q8_0, 262144, 3072) && !m5_head_shape(QTYPE_Q4_0, 262144, 3072) &&
         !m5_head_shape(QTYPE_Q8_0, 262144 + 32, 3072) && !m5_head_shape(QTYPE_Q8_0, 262144, 4096) &&
         !m5_head_shape(QTYPE_Q8_0, 0, 3072) && !m5_head_shape(QTYPE_Q8_0, 262144, 3072 - 32));
-  edge(16384, 3072);
-  edge(8192, 1024);
+  edge(16384, 3072, 0.0);
+  edge(8192, 1024, 0.0);
+  edge(16384, 3072, kept_margin(1.0f, 0.005f));
   cancel(16384, 3072);
   plain(16384, 3072);
   negative(8192, 2048);
