@@ -73,7 +73,8 @@ typedef struct M5MtpF32
 /* the target head by need (hip_m5_head.c): its Q4_0 copy and bounds (NULL: every row the full head's, in the step) */
 typedef struct M5Head
 {
-  void *q4, *bounds, *scratch;
+  void *q4, *bounds, *scratch; /* q4: mtp_head itself when that is every row (mtp_bands) */
+  uint8_t *best;               /* [MV_MAX_TOKENS][V / BANDS_IDS] a screened row's picks (mtp_bands, else NULL) */
   uint32_t rows;             /* the last step's kept rows left to their readers, or 0 */
   float have[MV_MAX_TOKENS]; /* a row's scores so far: HEAD_NONE, HEAD_ROUGH, the margin it is exact to (inf: all) */
 } M5Head;
@@ -562,6 +563,9 @@ bool m5_mat_pair(M5Forward *f, const GgufTensor *t0, uint32_t rows0, float *y0, 
 bool m5_head_make(M5Forward *f, uint64_t budget, char *err);
 bool m5_head_defer(M5Forward *f, uint32_t kept, bool read);
 bool m5_head_need(void *ctx, uint32_t slot, uint32_t n, float margin);
+/* where kept row `slot`'s draft picks come from: *y its scores, or *best the picks its screening made (a screened row's own
+   scores are mostly -inf). a row nobody read is scored whole first */
+bool m5_head_picks(M5Forward *f, uint32_t slot, const float **y, const uint8_t **best);
 
 typedef struct M5MoePrefetch
 {

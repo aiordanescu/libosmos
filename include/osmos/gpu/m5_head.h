@@ -18,7 +18,7 @@ uint64_t m5_head_bound_bytes(uint32_t V, uint32_t cols);
 bool m5_head_bounds(const void *w, const void *q4, uint32_t V, uint32_t cols, void *bounds, void *stream);
 uint64_t m5_head_scratch(uint32_t rows);
 bool m5_head_screen(const void *w, const void *bounds, uint32_t V, uint32_t cols, const float *x, uint32_t rows,
-                    float margin, float *y, void *scratch, uint32_t *kept, void *stream);
+                    float margin, float *y, void *scratch, uint32_t *kept, uint8_t *best, void *stream);
 
 /*
 m5_head_shape
@@ -35,7 +35,8 @@ m5_head_scratch, m5_head_screen
   is within margin of the row's greatest score has mv_strided's own Q8_0 score, its bits - whatever the rows beside
   it - and every other id -inf. so every score at most margin under the greatest is there; a NaN score is never
   dropped (an input or a row that is not finite is not bounded: its ids are all scored). kept, or NULL: [rows] the
-  ids scored added to it. false: nothing or part of it queued - an argument missing, a margin under 0 or NaN, a shape
+  ids scored added to it. best, or NULL: [rows][V / 32] the place in every 32 ids of q4's greatest score, as
+  bands_pick picks (osmos/gpu/bands.h), before it is written over. false: nothing or part of it queued - an argument missing, a margin under 0 or NaN, a shape
   not m5_head_shape's, a launch refused.
 */
 

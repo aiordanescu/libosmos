@@ -148,13 +148,17 @@ __global__ __launch_bounds__(kWave) void row_kernel(const float* __restrict__ x,
 __global__ __launch_bounds__(kThreads) void rescore_kernel(const uint8_t* __restrict__ w, uint32_t V, uint32_t cols,
                                                            const float* __restrict__ x, Bounds b,
                                                            const Row* __restrict__ side, float* __restrict__ y,
-                                                           uint32_t* __restrict__ kept) {
+                                                           uint32_t* __restrict__ kept, uint8_t* __restrict__ best) {
   const uint32_t r = blockIdx.y, i = blockIdx.x * kThreads + threadIdx.x, lane = threadIdx.x % kWave;
   const uint32_t words = cols / M5_HEAD_BLOCK / 4;
   const Row* s = side + r;
   float* row = y + (uint64_t) r * V;
   const float rough = row[i], cut = s->cut;
   const float2 radius = b.radius[i];
+  if (best) {
+    const uint32_t top = __ballot(rough == wave_max(rough));  // (none: all NaN)
+    if (!lane) best[((uint64_t) r * V + i) / kWave] = (uint8_t) (top ? __ffs(top) - 1 : 0);
+  }
   bool in = !(fmaf(s->norm, radius.x, rough) < cut);
   if (in) {
     const uint32_t* code = (const uint32_t*) b.block + (uint64_t) i * words;
@@ -202,7 +206,8 @@ extern "C" bool m5_head_bounds(const void* w, const void* q4, uint32_t V, uint32
 }
 
 extern "C" bool m5_head_screen(const void* w, const void* bounds, uint32_t V, uint32_t cols, const float* x,
-                               uint32_t rows, float margin, float* y, void* scratch, uint32_t* kept, void* stream) {
+                               uint32_t rows, float margin, float* y, void* scratch, uint32_t* kept, uint8_t* best,
+                               void* stream) {
   if (!w || !bounds || !x || !y || !scratch || !rows || !(margin >= 0.0f) || !m5_head_shape(QTYPE_Q8_0, V, cols))
     return false;
   Row* side = (Row*) scratch;
@@ -213,6 +218,6 @@ extern "C" bool m5_head_screen(const void* w, const void* bounds, uint32_t V, ui
   row_kernel<<<rows, kWave, 0, st(stream)>>>(x, cols, peaks, margin, side);
   if (!ok()) return false;
   rescore_kernel<<<dim3(V / kThreads, rows), kThreads, 0, st(stream)>>>(wb, V, cols, x, bounds_of(bounds, V), side, y,
-                                                                       kept);
+                                                                       kept, best);
   return ok();
 }

@@ -22,16 +22,24 @@ bool m5_head_make(M5Forward *f, uint64_t budget, char *err)
     return true;
   const uint64_t q4 = (uint64_t)V * (D / QTYPE_Q4_0_VALUES) * QTYPE_Q4_0_BYTES, bounds = m5_head_bound_bytes(V, D);
   const uint64_t scratch = m5_head_scratch(MV_MAX_TOKENS), built = f->fixed_bytes + f->pinned_bytes;
-  if (built + q4 + bounds + scratch > budget)
+  const bool shared = f->mtp_bands && f->mtp_head && f->mtp_head_type == QTYPE_Q4_0; /* gpu_q4_rows of the same rows */
+  const uint64_t best = f->mtp_bands ? (uint64_t)MV_MAX_TOKENS * (V / BANDS_IDS) : 0u;
+  if (built + (shared ? 0u : q4) + bounds + scratch + best > budget)
     return true; /* the experts' memory first: the full head needs no copy */
   M5Head *h = &f->head;
-  void *copy = NULL;
-  if (!gpu_q4_rows(f->ledger, QTYPE_Q8_0, m5_dev(f, t), t->bytes / V, V, D, &copy))
-    return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (the head's Q4_0 copy)");
-  h->q4 = copy;
-  if (!gpu_bufs_adopt(&f->bufs, f->ledger, &h->q4, q4))
-    return ledger_free(f->ledger, copy), h->q4 = NULL, osmos_fail(err, "out of memory (the head's Q4_0 copy)");
+  if (shared)
+    h->q4 = f->mtp_head;
+  else
+  {
+    void *copy = NULL;
+    if (!gpu_q4_rows(f->ledger, QTYPE_Q8_0, m5_dev(f, t), t->bytes / V, V, D, &copy))
+      return gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (the head's Q4_0 copy)");
+    h->q4 = copy;
+    if (!gpu_bufs_adopt(&f->bufs, f->ledger, &h->q4, q4))
+      return ledger_free(f->ledger, copy), h->q4 = NULL, osmos_fail(err, "out of memory (the head's Q4_0 copy)");
+  }
   return (m5_alloc(&f->bufs, &h->bounds, bounds) && m5_alloc(&f->bufs, &h->scratch, scratch) &&
+          (!best || m5_alloc(&f->bufs, &h->best, best)) &&
           m5_head_bounds(m5_dev(f, t), h->q4, V, D, h->bounds, f->st) && gpu_stream_drain(f->st)) ||
          gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (the head's bounds)");
 }
@@ -84,10 +92,25 @@ bool m5_head_need(void *ctx, uint32_t slot, uint32_t n, float margin)
     ok = ok && m5_mat(f, f->w->output, V, D, x + (uint64_t)slot * D, n, f->logits + (uint64_t)slot * V, false);
   if (!full)
     ok = ok && m5_head_screen(m5_dev(f, f->w->output), h->bounds, V, D, x + (uint64_t)slot * D, n, margin,
-                              f->logits + (uint64_t)slot * V, h->scratch, NULL, f->st);
+                              f->logits + (uint64_t)slot * V, h->scratch, NULL,
+                              h->best ? h->best + (uint64_t)slot * (V / BANDS_IDS) : NULL, f->st);
   for (uint32_t i = slot; i < slot + n; i++)
     h->have[i] = full ? INFINITY : margin;
   for (uint32_t i = 0; !ok && i < h->rows; i++)
     h->have[i] = HEAD_NONE; /* a launch refused: the next reader starts over */
   return ok;
+}
+
+bool m5_head_picks(M5Forward *f, uint32_t slot, const float **y, const uint8_t **best)
+{
+  const M5Head *h = &f->head;
+  const uint64_t V = (uint64_t)f->w->geo.n_vocab;
+  *y = f->logits + slot * V, *best = NULL;
+  if (slot >= h->rows)
+    return true; /* the step scored it */
+  if (h->have[slot] == HEAD_NONE)
+    return m5_head_need(f, slot, 1, INFINITY);
+  if (h->have[slot] >= 0.0f && !isinf(h->have[slot]))
+    *y = NULL, *best = h->best + slot * (V / BANDS_IDS) + f->mtp_prefix / BANDS_IDS;
+  return true;
 }

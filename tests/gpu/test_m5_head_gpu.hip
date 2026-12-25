@@ -13,6 +13,7 @@
 #include <vector>
 
 extern "C" {
+#include "osmos/gpu/bands.h"
 #include "osmos/gpu/kept.h"
 #include "osmos/gpu/m5_head.h"
 #include "osmos/gpu/mv.h"
@@ -94,6 +95,8 @@ static void check(Head& h, const char* what, const std::vector<float>& x, uint32
   void *scr = gpu<uint8_t>(m5_head_scratch(n)), *am = gpu<uint8_t>(ops_argmax_scratch(n)), *ss = gpu<uint8_t>(ops_sample_scratch(n));
   int32_t* ids = gpu<int32_t>(n);
   uint32_t* kept = gpu<uint32_t>(n);
+  const uint32_t bands = bands_count(V, BANDS_IDS);  // all but the first: bands_pick's prefix is not 0
+  uint8_t *best = gpu<uint8_t>((size_t) n * V / BANDS_IDS), *at = gpu<uint8_t>((size_t) n * bands);
   up(dx, x);
   most_kept = 0;
   for (uint32_t r = 0; r < rows; r += n) {
@@ -105,8 +108,14 @@ static void check(Head& h, const char* what, const std::vector<float>& x, uint32
       const Sampling* s = m < 0 ? nullptr : &kSampled[m];
       const float margin = s ? kept_margin(s->t, s->min_p) : 0.0f;
       CHECK(margin >= 0.0f && margin < 7.0f && hipMemset(kept, 0, n * 4) == hipSuccess);
-      CHECK(mv_strided(QTYPE_Q4_0, h.q4, V, D, xr, D, k, y, V, nullptr) &&
-            m5_head_screen(h.dw, h.bounds, V, D, xr, k, margin, y, scr, kept, nullptr) && hipDeviceSynchronize() == hipSuccess);
+      BandsPick pk[kRows];
+      for (uint32_t i = 0; i < k; i++) pk[i] = {y + (size_t) i * V, at + (size_t) i * bands};
+      CHECK(mv_strided(QTYPE_Q4_0, h.q4, V, D, xr, D, k, y, V, nullptr) && bands_pick(pk, k, V, BANDS_IDS, nullptr) &&
+            m5_head_screen(h.dw, h.bounds, V, D, xr, k, margin, y, scr, kept, best, nullptr) &&
+            hipDeviceSynchronize() == hipSuccess);
+      const std::vector<uint8_t> hb = down(best, (size_t) k * V / BANDS_IDS), ha = down(at, (size_t) k * bands);
+      for (uint32_t i = 0; i < k; i++)
+        CHECK(!std::memcmp(&hb[(size_t) i * V / BANDS_IDS + 1], &ha[(size_t) i * bands], bands));  // the copy's picks a band
       const std::vector<float> g = down(y, (size_t) k * V);
       const std::vector<uint32_t> cnt = down(kept, k);
       for (uint32_t i = 0; i < k; i++) {
@@ -139,7 +148,7 @@ static void check(Head& h, const char* what, const std::vector<float>& x, uint32
       CHECK(pick[0] == pick[1]);
     }
   }
-  for (void* p : {(void*) dx, (void*) full, (void*) y, scr, am, ss, (void*) ids, (void*) kept}) CHECK(hipFree(p) == hipSuccess);
+  for (void* p : {(void*) dx, (void*) full, (void*) y, scr, am, ss, (void*) ids, (void*) kept, (void*) best, (void*) at}) CHECK(hipFree(p) == hipSuccess);
 }
 static void check_all(Head& h, const char* what, const std::vector<float>& x) {
   for (uint32_t n = 1; n <= kRows; n++) check(h, what, x, n);
