@@ -10295,7 +10295,8 @@ that have no picks.
 (30 -> 28 launches); the head 977 -> 246-253 us for the prefix and 65 for the bands; the greatest id 17 us over four
 launches -> 21 over one; seeding 0.19 -> 0.22 ms. the depth rule's constants (tools: draft/depth_costs.py in the bench
 folder, from a plain and a drafted trace): the one-token step 30.15 ms, STEP 1.115 / 30.15 = 0.037 (M5_MTP_STEP_Q8, was
-0.065), the row 0.107 (M5_MTP_ROW_Q8's 0.11 kept). the lossless and --int4 steps on gfx1151 use the same head and were not
+0.065), the row 0.107 (M5_MTP_ROW_Q8's 0.11 kept). with the merged launches and the screened head too the one-token step is
+shorter, and the shipped constants are the ones measured there: STEP 0.040, the first row 0.12 ("The three together", below). the lossless and --int4 steps on gfx1151 use the same head and were not
 measured again: their constants are now too high, which only ends a round early.
 
 **measured** (osmos-api over osmos-serve, NemoChonk-Nano-95B liberated MXFP4 with the Q8 dense overlay, one conversation;
@@ -10306,7 +10307,7 @@ nine prompts of 200 tokens: code, prose, a list, JSON, tool calls, German, Japan
 | --- | --- | --- |
 | v0.37.1 | 49.76, 1.978 | 46.75, 1.833 |
 | the band head | 51.89, 1.998 (+4.3%) | 48.45, 1.840 (+3.6%) |
-| and STEP 0.037 (shipped) | 52.21, 2.018 (+4.9%) | 47.97, 1.842 (+2.6%) |
+| and STEP 0.037 | 52.21, 2.018 (+4.9%) | 47.97, 1.842 (+2.6%) |
 
 by prompt, greedy: code +7.9%, prose +4.7%, list +4.7%, JSON +7.0%, tools +1.6%, German +3.1%, Japanese +8.4%, Russian
 +2.9%, the document +4.2%. a prompt's figure moves about 1% between runs, single answers by a few, so the constant's own part is not resolved by the
@@ -10423,7 +10424,9 @@ Every greedy answer is v0.37.1's, and every sampled one at the same seed (`min_p
   large norms, tops under zero, NaN and infinite inputs and weights. Seen to fail on eight wrong screens: the bound's norm 0.1 % short, the blocks' codes rounded down, the margin 0.1 % short, a NaN
   dropped, no allowance for lost squares, none for the sums' rounding, `kept_margin` a hair short, the cutoff's score 0.01
   high.
-  `test_m5_parity_gpu` 9a: one step's rows read greedy, sampled and whole in any order, with a mask's gaps and after a seeding.
+  `test_m5_parity_gpu` 9a: one step's rows read greedy, sampled and whole in any order, with a mask's gaps and after a seeding;
+  with a Q8_0 head (an overlay, or `OSMOS_M5_DENSE=q8`) it checks that more than half the scores were never made. Run it with
+  `OSMOS_M5_DENSE=q5k` as well: only that build has mixers whose inputs are not joined.
 - **NVIDIA.** The kernels compile for `sm_120`; the path is not taken there (discrete) and was not run.
 - **With the band draft head** (above), both parts together against v0.37.1, tok/s, every answer v0.37.1's:
 
@@ -10435,5 +10438,28 @@ Every greedy answer is v0.37.1's, and every sampled one at the same seed (`min_p
   | the same without drafts | 34.2 | | 36.1 |
   | `decode_bench`, drafted, 1 / 2 / 4 conversations | 39.7 / 64.8 / 97.2 | 41.2 / 68.1 / 100.9 | 42.8 / 70.8 / 102.8 |
 
-  The tokens a round show the copy's picks draft as well as the Q8_0 rows'. `M5_MTP_STEP_Q8` and `M5_MTP_ROW_Q8` are the
-  band head's: the one-token step is now ~1.6 ms shorter, and they were not measured again.
+  The tokens a round show the copy's picks draft as well as the Q8_0 rows'.
+### NemoChonk Nano: the three together (measured, 2026-12-25)
+
+The merged launches, the band draft head and the screened target head in one build, on a quiet machine (Strix Halo,
+`nemochonk-nano-liberated`, Q8_0 dense overlay, inline drafter, 1M context), tok/s; every answer v0.37.1's, by hash:
+
+| | v0.37.1 | the three | |
+|---|---:|---:|---:|
+| 300 greedy tokens, drafted: code / prose / list | 55.26 / 47.57 / 59.54 | 68.97 / 53.18 / 67.48 | +24.8 / +11.8 / +13.3 % |
+| the same without drafts | 34.2 | 38.3 | +12 % |
+| nine prompts of 200 tokens, greedy: tok/s, tokens a round | 49.76, 1.978 | 58.14, 2.002 | +16.8 % |
+| the same sampled, seeds 1-3 | 46.75, 1.833 | 53.81, 1.838 | +15.1 % |
+| `decode_bench`, plain, 1 / 2 / 4 conversations | 33.1 / 56.8 / 94.5 | 37.3 / 63.9 / 103.8 | +12.7 / +12.5 / +9.8 % |
+| `decode_bench`, drafted, 1 / 2 / 4 | 39.7 / 64.8 / 97.2 | 45.7 / 75.6 / 107.4 | +15.1 / +16.7 / +10.5 % |
+| reading a 6,000-word prompt | 2,204 | 2,202 | |
+
+- **The step.** 306 launches in place of 559; a plain one 26.49 ms in the trace (30.12 before), a draft step 1.088.
+- **The depth costs**, from that build's traces: STEP 1.088 / 27.03 = 0.040 (`M5_MTP_STEP_Q8`, 0.065 in v0.37.1), a checked draft
+  3.25 ms = 0.120 (the first `M5_MTP_ROW_Q8`, was 0.11). They only choose how many drafts a round asks for. The other rows
+  and the lossless and `--int4` curves are v0.37.1's.
+- **Found by a review of the three together, fixed, each with a test that fails without the fix.** With `--q5k-dense` a mixer's
+  inputs are tiled, not joined, and the router that should have ridden with them was never launched: wrong tokens
+  (`joined()`, `test_m5_parity_gpu` with `OSMOS_M5_DENSE=q5k`). With `--q8-dense` and no drafter the head's copy was read at
+  the file's row size, not the device's: a GPU fault at load (`test_engine_ledger_gpu nemochonk-nano-q8-dense`). `--q5k-dense`
+  and `--q8-dense` give v0.37.1's hashes.

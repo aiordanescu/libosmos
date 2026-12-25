@@ -1,28 +1,5 @@
 # Changelog
 
-## [Unreleased]
-
-### NemoChonk Nano 95B-A7B: a decode's experts beside its mixer (`src/m5/hip_m5_fuse.c`, `kernels/{mv_slabs,m5_scan,m5_experts}.hip`)
-
-- A target step of 1 to 8 rows runs each MoE block's experts in the same launches as its GDP or sparse attention: 559
-  launches to 303 on a plain step, the same bits. Strix Halo, one conversation: plain 34.2 to 36.1 tok/s (+5.5%), drafted
-  code 55.26 to 58.63 (+6.1%), prose 47.57 to 50.50 (+6.2%), list 59.54 to 63.01 (+5.8%). No new register spills.
-- SSD streaming, adapters and `--int4` keep the experts apart and merge the mixer's own launches; prompts, more than 8 rows,
-  discrete GPUs (CPU offload, several GPUs) and CUDA run every launch as before.
-
-### NemoChonk Nano: a cheaper draft step (`include/osmos/gpu/bands.h`, `kernels/{bands.hip,top.h}`, `src/m5/`)
-
-- **The MTP draft head reads 69 MB in place of 226 on unified memory:** the first 32,768 ids and one candidate for every 32 ids past them, the one the target's last row liked best (the idea is Crucible's). A draft step is 1.12 ms in place of 1.75 on `gfx1151`; drafted answers run 3-5% faster at one conversation, with the same tokens. Ids past 131,072 can now be drafted.
-- The draft head is 226 MB larger, and a conversation saved by an earlier build on unified memory is read again once. Discrete GPUs keep the 131,072-id head.
-- `M5_MTP_STEP_Q8` re-measured for the new step (0.065 -> 0.037).
-
-### NemoChonk Nano: the target head scores only the ids that could matter (`include/osmos/gpu/m5_head.h`, `kernels/m5_head.hip`, `src/m5/hip_m5_head.c`)
-
-- **A decode step's word scores through a Q4_0 copy and a proven bound** (the idea is Crucible's): the 816 MiB Q8_0 head is read exactly only for the ids that can still be picked, and a pick is the full head's, bit for bit. One row 3.69 -> 2.00 ms on `gfx1151`; plain answers run 5-6% faster and drafted ones 3-4%, with the same tokens.
-- For greedy and for sampling with a `min_p` (a temperature and `min_p` up to `T ln(1 / min_p)` = 6), 1 to 8 rows a step, one unified GPU with the `--q8-dense` head and every expert in memory. Everything else keeps the full head: no `min_p`, a refused end token, `osmos_logits`, prompt reads, a BF16 or `--int4` head, SSD streaming, discrete and several GPUs.
-- 26 MiB more GPU memory where the draft head is loaded (its Q4_0 rows are the copy), 458 without one, taken only when the experts leave it.
-- `KeptView` has a `need`: a reader of kept rows says how far under the greatest score it reads (`kept_margin`), before its first launch. Families without one are unchanged.
-
 ## [0.37.1]: Engine-Wide Deterministic Performance & Multi-Agent Concurrency Sweep
 
 Engine-wide deterministic performance and multi-agent concurrency pass targeting shared HIP matmul/quant kernels, **Muse-Glimmer 1.5 (`mg`)**, **NemoChonk Nano 95B-A7B (`m5`)**, **Qwen4-35B-A3B (`q4x`)**, and **`osmos-serve`** multi-lane scheduling on AMD Strix Halo (`gfx1151`, ROCm 7.2) while preserving strict **0-ULP determinism** (`plain == drafted`, `S=1 == S=2..16`, `--against v0.37.0` bit-exact), **0 new kernel register spills** (and eliminating two pre-existing spills), and **0 leaked GPU/pinned/host bytes**.

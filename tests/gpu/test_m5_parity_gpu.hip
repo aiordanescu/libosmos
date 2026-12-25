@@ -509,7 +509,8 @@ int main() {
     greedy(0, 2);
     const KeptView k = m5_kept(f);
     const size_t gone = dropped(kept_row(&k, 0));
-    CHECK(q8_head ? gone > V / 2 : gone == 0);  // screened, or never
+    const bool screens = q8_head && !ledger_is_discrete(ledger);  // a discrete GPU keeps the whole head
+    CHECK(screens ? gone > V / 2 : gone == 0);
     draw(2, 2), whole(4);              // one step's rows, a reader each
     draw(0, 1), greedy(2, 2), whole(1), whole(3), whole(0), whole(2);
     again(nullptr);
