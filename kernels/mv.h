@@ -733,13 +733,21 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
   }
 }
 
+// where a grid's block stands among its matrix's: the grid's own x, or (mv_slabs) its place in the slab's range. a type,
+// not a uint32_t argument: that moved the registers of 313 kernels
+struct GridBlock {
+  __device__ inline uint32_t x() const { return blockIdx.x; }
+};
+
 // WPB: a block's waves (each its own R rows). always inlined: a second kernel calling one instance (group_tok_exact_kernel)
 // otherwise moved its registers - Q3_K's one-token group kernel 122 -> 152 VGPRs, 123 -> 186 us
-template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock, class Out = PlainOut>
+template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock, class Out = PlainOut,
+          class Block = GridBlock>
 __device__ inline __attribute__((always_inline)) void rows_of_out(const uint8_t* __restrict__ w, uint32_t rows,
                                                                   uint32_t cols, const float* __restrict__ x,
-                                                                  uint32_t xs, Out out, uint32_t live = NT) {
-  const uint32_t row0 = (blockIdx.x * WPB + threadIdx.x / kWave) * R;
+                                                                  uint32_t xs, Out out, uint32_t live = NT,
+                                                                  Block block = {}) {
+  const uint32_t row0 = (block.x() * WPB + threadIdx.x / kWave) * R;
   const int lane = threadIdx.x % kWave;
 #if defined(__CUDACC__)
   constexpr bool kUseSmem = (U > 1) && kCudaSmemCodebook<T>;

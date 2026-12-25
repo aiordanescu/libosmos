@@ -593,7 +593,7 @@ bool swiglu_by_tokens(const void* wg, const void* wu, uint32_t rows, uint32_t co
 
 }  // namespace
 
-extern "C" bool mv_gate_up_swiglu_ok(uint32_t type) {
+extern "C" bool mv_joint_ok(uint32_t type) {
   switch (type) {
 #define CASE(T) case quant::T: return true;
     MV_JOINT_TYPES(CASE)
@@ -601,6 +601,8 @@ extern "C" bool mv_gate_up_swiglu_ok(uint32_t type) {
     default: return false;
   }
 }
+
+extern "C" bool mv_gate_up_swiglu_ok(uint32_t type) { return mv_joint_ok(type); }
 
 extern "C" bool mv_gate_up_swiglu(uint32_t type, const void* wg, const void* wu, uint32_t rows, uint32_t cols,
                                   const float* x, uint32_t xs, uint32_t n_tok, float* y, uint32_t ys, void* stream) {
