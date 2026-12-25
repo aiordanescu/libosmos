@@ -240,7 +240,7 @@ void mc5_kept(const Mc5Forward *f, KeptView *k)
   if (f)
     *k = (KeptView){f->slot,   f->rows,    f->logits,       (uint32_t)f->w->geo.n_vocab,
                     f->ids,    f->argmax,  f->st,           f->pin_ids,
-                    mc5_kept_settle,       (void *)f};
+                    mc5_kept_settle,       (void *)f, NULL};
 }
 
 const float *mc5_row_logits(const Mc5Forward *f, uint32_t row)

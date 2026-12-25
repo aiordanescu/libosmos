@@ -353,8 +353,8 @@ __device__ inline __attribute__((always_inline)) void up_crelu2_fused_body_16(
   for (int p = 0; p < kPasses; p++) {
     const int tw = p * WAVES + wave;
     if (tw < cm && tw < NT)
-      round_wave(lds_h[tw][lane], lane, hq + (uint64_t) (r0 + tw) * rows + blockIdx.x * LANE_Q8_VALUES,
-                 hqd + (uint64_t) (r0 + tw) * (rows / LANE_Q8_VALUES) + blockIdx.x);
+      round_wave(lds_h[tw][lane], lane, hq + (uint64_t) (r0 + tw) * rows + row0,
+                 hqd + (uint64_t) (r0 + tw) * (rows / LANE_Q8_VALUES) + row0 / LANE_Q8_VALUES);
   }
 }
 
@@ -374,23 +374,15 @@ void up_crelu2_fused_16_kernel(const uint8_t* const* __restrict__ w, const int32
                                                 scale, hq, hqd, lds_h);
 }
 
-template <quant::Type T, int MAX_NT, int WAVES_EU>
-__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>) osmos_waves_per_eu(WAVES_EU)
-void up_crelu2_multi_16_kernel(const uint8_t* const* __restrict__ w, const int32_t* __restrict__ cnt,
-                               const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin, uint32_t rows,
-                               uint32_t cols, const int8_t* __restrict__ q, const float* __restrict__ d,
-                               float clamp_scale, float inv_clamp, const float* __restrict__ scale,
-                               int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
-  static_assert(MAX_NT >= 4, "up_crelu2_multi_16_kernel: MAX_NT >= 4");
+// up_crelu2_multi_16_kernel's block at rows row0 .. row0 + 31 of an entry of cm rows; sh_xr MAX_NT (LDS)
+template <quant::Type T, int MAX_NT>
+__device__ inline __attribute__((always_inline)) void up_crelu2_multi_body_16(
+    const uint8_t* __restrict__ w_m, uint32_t row0, uint32_t rows, uint32_t cols, uint32_t nblk, uint32_t r0,
+    int32_t cm, const int32_t* __restrict__ xin, const int8_t* __restrict__ q, const float* __restrict__ d,
+    float clamp_scale, float inv_clamp, const float* __restrict__ scale, int8_t* __restrict__ hq,
+    float* __restrict__ hqd, float (*lds_h)[32], uint32_t* sh_xr) {
   constexpr int W = kMultiFusedWaves<MAX_NT>;
   constexpr bool kShXr = MAX_NT > 4;
-  const uint32_t m = blockIdx.y;
-  const int32_t cm = cnt[m];
-  if (cm <= lo || cm > hi) return;
-  __shared__ float lds_h[MAX_NT][32];
-  __shared__ uint32_t sh_xr[kShXr ? MAX_NT : 1];
-  const uint32_t row0 = blockIdx.x * 32u, nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
-  const uint8_t* w_m = w[m];
   const uint32_t* xr_ptr = kShXr ? sh_xr : nullptr;
   if constexpr (kShXr) {
     if (threadIdx.x < (uint32_t) MAX_NT) {
@@ -421,6 +413,25 @@ void up_crelu2_multi_16_kernel(const uint8_t* const* __restrict__ w, const int32
                                                     inv_clamp, scale, hq, hqd, lds_h, xr_ptr);
     }
   }
+}
+
+template <quant::Type T, int MAX_NT, int WAVES_EU>
+__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>) osmos_waves_per_eu(WAVES_EU)
+void up_crelu2_multi_16_kernel(const uint8_t* const* __restrict__ w, const int32_t* __restrict__ cnt,
+                               const int32_t* __restrict__ xrow, const int32_t* __restrict__ xin, uint32_t rows,
+                               uint32_t cols, const int8_t* __restrict__ q, const float* __restrict__ d,
+                               float clamp_scale, float inv_clamp, const float* __restrict__ scale,
+                               int8_t* __restrict__ hq, float* __restrict__ hqd, int32_t lo, int32_t hi) {
+  static_assert(MAX_NT >= 4, "up_crelu2_multi_16_kernel: MAX_NT >= 4");
+  constexpr bool kShXr = MAX_NT > 4;
+  const uint32_t m = blockIdx.y;
+  const int32_t cm = cnt[m];
+  if (cm <= lo || cm > hi) return;
+  __shared__ float lds_h[MAX_NT][32];
+  __shared__ uint32_t sh_xr[kShXr ? MAX_NT : 1];
+  const uint32_t row0 = blockIdx.x * 32u, nblk = cols / LANE_Q8_VALUES, r0 = (uint32_t) xrow[m];
+  up_crelu2_multi_body_16<T, MAX_NT>(w[m], row0, rows, cols, nblk, r0, cm, xin, q, d, clamp_scale, inv_clamp, scale, hq,
+                                     hqd, lds_h, sh_xr);
 }
 
 // L=16 fused gate+up+LDS-round body (WAVES waves/block = 32 contiguous rows/block, skips F32 h DRAM round-trip)

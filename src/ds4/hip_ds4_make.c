@@ -811,7 +811,7 @@ void forward_kept_view(const Forward *f, KeptView *k)
   *k = (KeptView){0};
   if (f)
     *k = (KeptView){f->slot, f->step_n, f->b.vocab, (uint32_t)f->g->n_vocab, f->b.ids, f->argmax_part,
-                    NULL,    f->pin->greedy, settle, (void *)f};
+                    NULL,    f->pin->greedy, settle, (void *)f, NULL};
 }
 
 bool forward_greedy(Forward *f, uint32_t row0, uint32_t rows, int32_t *ids, char err[OSMOS_ERR])

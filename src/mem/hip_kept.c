@@ -1,4 +1,6 @@
 /* a step's kept rows (osmos/gpu/kept.h) */
+#include <float.h>
+#include <math.h>
 #include <string.h>
 
 #include <hip/hip_runtime_api.h>
@@ -12,6 +14,22 @@ const float *kept_row(const KeptView *k, uint32_t row)
   return k && row < k->rows && k->slot[row] >= 0 ? k->logits + (uint64_t)k->slot[row] * k->V : NULL;
 }
 
+bool kept_need(const KeptView *k, uint32_t row0, uint32_t n, float margin)
+{
+  return !k->need || k->need(k->settle_ctx, (uint32_t)k->slot[row0], n, margin);
+}
+
+/* the sampler keeps expf((x - m) / T) >= min_p: x >= m - T ln(1 / min_p) but for its three roundings, each under
+   2^-22 of the exponent or (expf's) of the chance: far inside 1e-5 of either */
+#define MARGIN_SLACK 1e-5
+
+float kept_margin(float temperature, float min_p)
+{
+  if (!(min_p >= FLT_MIN && min_p <= 1.0f) || !(temperature >= FLT_MIN && isfinite(temperature)))
+    return INFINITY;
+  return (float)((double)temperature * (-log((double)min_p) * (1.0 + MARGIN_SLACK) + MARGIN_SLACK));
+}
+
 const char *kept_greedy(const KeptView *k, uint32_t row0, uint32_t n, int32_t *ids)
 {
   if (!k || !ids || !n || row0 + n < row0 || row0 + n > k->rows)
@@ -21,7 +39,8 @@ const char *kept_greedy(const KeptView *k, uint32_t row0, uint32_t n, int32_t *i
       return "a row the last step kept no logits of";
   const hipStream_t st = (hipStream_t)k->stream;
   int32_t *out = k->host_ids ? k->host_ids : ids;
-  if (!ops_argmax(k->logits + (uint64_t)k->slot[row0] * k->V, k->V, n, k->V, k->dev_ids, k->argmax, k->stream) ||
+  if (!kept_need(k, row0, n, 0.0f) ||
+      !ops_argmax(k->logits + (uint64_t)k->slot[row0] * k->V, k->V, n, k->V, k->dev_ids, k->argmax, k->stream) ||
       hipMemcpyAsync(out, k->dev_ids, n * 4, hipMemcpyDeviceToHost, st) != hipSuccess ||
       !(k->settle ? k->settle(k->settle_ctx) : gpu_stream_drain(st)))
     return "a GPU call failed (the greedy pick)";

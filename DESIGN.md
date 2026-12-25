@@ -10238,3 +10238,264 @@ Qwen's format. Digits are split one by one (pre `tekken`).
 **Checked** by `tools/cascade3/engine_test.py`: the logits of a 28-token prompt against a NumPy forward written from
 NVIDIA's `modeling_nemotron_h.py`; chunk sizes; kept prompts extended, replayed, evicted and left; a cancelled read;
 sampling; refusals. No other engine's logits were compared, and no quality evaluation was run.
+
+### The decode step's launches: NemoChonk Nano's blocks in merged grids (design + measured, 2026-12-25)
+
+A one-conversation target step of NemoChonk Nano is 559 launches, about 400 of them under 60 us, each with 2 to 2.5 us of
+nothing before it. The blocks of a step are a chain, but two chains run in each: the mixer's (GDP or sparse attention) and
+the routed experts', which start from `x_sc`, ready since the block before. So a grid can hold a launch of each.
+
+- **Decision.** A decode step of 1 to 8 rows runs a MoE block's experts beside its mixer (`src/m5/hip_m5_fuse.c`,
+  `include/osmos/gpu/m5_fuse.h`): block ranges of one grid run different kernels' bodies. A body is the separate kernel's
+  own, moved to a header both include (`m5_gdp.h`, `m5_norms.h`, `mv.h`, `q8.h`), so its bits are too.
+
+| launch | in the grid | reads | writes |
+|---|---|---|---|
+| 1 inputs | GDP: qkv + o_gate (Q8_0), decay + beta (BF16). DSA: q + k + v (MXFP8), ix_k (BF16) | `xn` | the mixer's scratch |
+| | router + lat_down (BF16) | `x_sc` | `few.logit`, `few.rin` |
+| 2 scan (GDP) | conv + norm + gates, recurrence, gated norm, a block a head and sequence | 1's, the rings | `gdp_qkv_out`, `gdp_o`, `gdp_og`, the rings |
+| | routing, its rounding of `rin` | `few.logit`, `few.rin` | the experts' tables, `few.xq`, picks, the fault flag |
+| 3 | experts' up | the tables, `few.xq` | `few.hq` |
+| | the mixer's output | `gdp_og` / `dsa_ao` | `gdp_out` / `dsa_out` |
+| 4 | experts' down | the tables, `few.hq` | `few.eg_y` |
+| | the wide residual's write and next read | `R`, the mixer's output | `R`, `xn` |
+| 5 | shared expert's up + activation | `xn` | `sh_a` |
+| | the experts' gather + norm | `few.eg_y`, `sidx` | `rnorm` |
+| 6 | shared expert's down (MXFP8) | `sh_a` | `sh_o` |
+| | lat_up (BF16) | `rnorm` | `out_moe` |
+| 7 | the next block's write and read | `R`, `sh_o`, `out_moe` | `R`, `xn`, `x_sc` |
+
+- **Buffers.** The phases' scratch arena puts the mixer's and the experts' at the same offset, so what the experts keep
+  while the mixer runs has its own allocation (`M5FewBufs`, 8 rows, 0.7 MiB). `h_out` and the overflow flag are the prompt
+  path's; a decode's merged launches touch neither. `x_sc` is read in launch 1 only and written in 7.
+- **Conditions.** Asked once, before a block's first launch (`m5_ride_make`): not a prompt's read, 1 to 8 rows, experts
+  whole on the GPU, no probe, tap, adapter or `--int4`, the mixer's inputs in joined matrices (a tiled Q5_K, `--q5k-dense`,
+  is not: its inputs go apart, and nothing would launch the router's), and every merged kernel has the types. Else the experts run in
+  launches of their own after the mixer; its inputs and scan are still merged at 1 to 8 rows (the scan not for a probe).
+  The calibration tap has the projections apart. A discrete GPU (so CPU offload and several GPUs) and CUDA run every
+  launch as before (`m5_merges`): none was here to measure on.
+- **Registers.** A kernel has the registers of its worst branch, so the larger body of a pair must keep its waves an EU:
+  the experts' kernels stay at 16 (96 VGPRs) and the projection beside them unrolls less to fit. No kernel spills.
+- **Credit.** Crucible (Apache-2.0) runs this model with the router beside the mixer's inputs, the routing beside its scan
+  and the experts' projections beside the output ones (`engine/model/nemochonk/`). The idea and the pairs are its; no code
+  is.
+- **Measured** (Strix Halo, MXFP4 experts, the Q8_0 dense overlay, inline drafts, one conversation; median us of a launch with
+  the gap after it, from the kernel traces of the same 300 tokens): apart > merged.
+
+  | launches, us with their gaps | GDP, 1 row | 2 | 4 | 5 | sparse attention, 1 row | 2 | 4 | 5 |
+  |---|---|---|---|---|---|---|---|---|
+  | 1 inputs | 331 > 315 | 339 > 307 | 345 > 307 | 365 > 330 | 136 > 117 | 142 > 123 | 139 > 124 | 154 > 139 |
+  | 2 scan + routing | 43 > 32 | 51 > 35 | 57 > 36 | 60 > 36 | apart | apart | apart | apart |
+  | 3 experts' up + output | 134 > 126 | 206 > 194 | 308 > 309 | 357 > 372 | apart | 234 > 218 | 336 > 320 | apart |
+  | 4 experts' down + wide | 89 > 85 | 139 > 133 | 219 > 212 | 243 > 220 | 87 > 81 | 138 > 130 | 209 > 202 | 229 > 205 |
+  | 5 shared up + gather | 66 > 64 | 71 > 63 | 72 > 65 | 76 > 70 | 67 > 63 | 72 > 63 | 72 > 66 | 77 > 70 |
+  | 6 shared down + lat_up | 91 > 87 | 100 > 88 | 109 > 89 | 120 > 95 | 86 > 86 | 92 > 87 | 90 > 88 | 98 > 95 |
+  | the block | 767 > 721 | 922 > 832 | 1,126 > 1,032 | 1,240 > 1,130 | 633 > 608 | 786 > 722 | 950 > 898 | 1,056 > 1,002 |
+
+  Launch 3 of GDP at 4 rows and more looks lost there and is not (below). A plain step goes from 559 launches to 303 and
+  30.12 to 29.20 ms, a drafted round from 45.97 to 43.37 ms under the profiler, whose cost is by the launch. Without it:
+  plain 34.2 to 36.1 tok/s; drafted code 55.26 to 58.63, prose 47.57 to 50.50, a list 59.54 to 63.01, reading as before
+  (2,204 and 2,207). `decode_bench` (4,096-token prompts), 1 / 2 / 4 conversations: plain 33.1 / 56.8 / 94.5 to
+  35.1 / 60.6 / 99.4, drafted 39.7 / 64.8 / 97.2 to 42.9 / 70.7 / 101.9. Every greedy hash is v0.37.1's.
+
+- **Tried.**
+  - The experts' up beside the mixer's output at every size. In the same place it is slower for MXFP8 (the sparse
+    attention's output) at 1 row (173 against 155 us) and at 5 to 7 (458 / 381, 515 / 441, 559 / 517), and no faster for
+    BF16 (GDP's) at 7 (516 / 515; 4 to 6 rows 311 / 319, 374 / 386, 430 / 439). Those sizes run the
+    two launches (`up_slab_wins`).
+  - Comparing a merged launch with the two in v0.37.1's place misleads here: right after the scan the experts' up is slower
+    apart too (GDP, 5 rows: 386 us for the two there, 357 before). The likely reason, not measured: the recurrence's state
+    rings, 0.8 MB a row, are still being written back, which the mixer's output used to sit through.
+  - Routing beside the sparse attention's two stores: not built. 8 blocks at about 13 us is 0.1 ms of a 34 ms step.
+- **Tests.** `test_m5_fuse_gpu`: every merged launch against the separate ones, byte for byte with guards around each output,
+  1 to 8 rows, 1 to 4 sequences, picks shared and single, an expert without weights. Five kernels made wrong by one line
+  each fail it.
+
+### NemoChonk Nano's draft step: a short prefix and one id a band (design + measured, 2026-12-25)
+
+**the problem.** a draft step of the inline MTP layer was 1.73 ms on gfx1151 (30 launches), 0.98 ms of it the draft
+head: Q4_0 over the vocabulary's first 131,072 ids, 226 MB read for one row. a shorter prefix alone loses the drafts
+past it, and the other languages' tokens sit high; the prefix also made every id past 131,072 undraftable.
+
+**the idea is Crucible's** (jaedync/crucible-strix-halo, Apache-2.0; read at 8007870, engine/model/nemochonk; no code
+taken): a prefix, and past it one candidate for every band of 32 ids, the id the target's last committed row liked
+best. the token after next is usually one the target already ranked high in its band.
+
+**the shape** (osmos/gpu/bands.h, kernels/bands.hip). on unified memory the draft head holds all 262,144 rows in Q4_0;
+a draft row is M5_MTP_PREFIX (32,768) scores and one for each of 7,168 bands, 39,936 ids, 69 MB read.
+- *the picks* (bands_pick) are made when a round's kept rows are seeded, while f->logits still holds the target's
+  rows: a wave a band, its argmax, a byte a band. one launch a seeding, 12 us.
+- *they live beside the hidden* a draft starts from: each slot of the rollback ring is the trunk's hidden [D], then the
+  picks. a rollback, a mark and a saved state so bring back the picks that belong to the position, and the drafts and
+  confidences after it are the same bits (test_m5_parity_gpu's rollback, state and mark sections).
+- *the scores* (bands_score_q4) are the full Q4_0 head's bits for those rows, 1 to 8 lanes (test_bands_gpu).
+- a row without kept logits picks each band's first id: the drafts are worse for one round, nothing else.
+- the saved state's identity takes the prefix and the bands in, so a conversation saved by an earlier build on unified
+  memory is refused and read again once. on a discrete GPU the identity, the head (131,072 rows) and the captured
+  graphs are as they were: a graph would freeze one round's picks.
+- the head is 226 MB larger (453 MB in place of 226).
+
+**which prefix.** every draft step's 256 best ids of the full head and the target's last row were recorded over the
+prompt set below (2,393 steps whose earlier drafts were right), and each candidate set replayed on them:
+
+| candidates | ids | read | drafts right |
+| --- | --- | --- | --- |
+| all | 262,144 | 453 MB | 56.4% |
+| first 131,072 (before) | 131,072 | 226 MB | 54.8% |
+| first 32,768 | 32,768 | 57 MB | 47.8% |
+| first 65,536 + 1 of 32 | 71,680 | 124 MB | 56.0% |
+| **first 32,768 + 1 of 32** | 39,936 | 69 MB | **55.3%** |
+| first 16,384 + 1 of 32 | 24,064 | 42 MB | 54.9% |
+| first 8,192 + 1 of 32 | 16,128 | 28 MB | 53.1% |
+| first 16,384 + the 8,192 best | 24,576 | 42 MB | 55.6% |
+
+16,384 and 32,768 tie on the clock: the step is 0.99 against 1.12 ms, the tokens a round 0.7% fewer (greedy 1.985
+against 1.998, sampled 1.820 against 1.833). 32,768 is kept: the same speed, and more of a draft row left in the rounds
+that have no picks.
+
+**the step, measured** (rocprofv3, the code prompt, 200 tokens): 1.754 -> 1.115 ms from one step's start to the next
+(30 -> 28 launches); the head 977 -> 246-253 us for the prefix and 65 for the bands; the greatest id 17 us over four
+launches -> 21 over one; seeding 0.19 -> 0.22 ms. the depth rule's constants (tools: draft/depth_costs.py in the bench
+folder, from a plain and a drafted trace): the one-token step 30.15 ms, STEP 1.115 / 30.15 = 0.037 (M5_MTP_STEP_Q8, was
+0.065), the row 0.107 (M5_MTP_ROW_Q8's 0.11 kept). the lossless and --int4 steps on gfx1151 use the same head and were not
+measured again: their constants are now too high, which only ends a round early.
+
+**measured** (osmos-api over osmos-serve, NemoChonk-Nano-95B liberated MXFP4 with the Q8 dense overlay, one conversation;
+nine prompts of 200 tokens: code, prose, a list, JSON, tool calls, German, Japanese, Russian, a 26,000-character document;
+3 runs greedy, seeds 1-3 at temperature 1 and min_p 0.005; tok/s over all of a half's tokens, tokens a round):
+
+| | greedy | sampled |
+| --- | --- | --- |
+| v0.37.1 | 49.76, 1.978 | 46.75, 1.833 |
+| the band head | 51.89, 1.998 (+4.3%) | 48.45, 1.840 (+3.6%) |
+| and STEP 0.037 (shipped) | 52.21, 2.018 (+4.9%) | 47.97, 1.842 (+2.6%) |
+
+by prompt, greedy: code +7.9%, prose +4.7%, list +4.7%, JSON +7.0%, tools +1.6%, German +3.1%, Japanese +8.4%, Russian
++2.9%, the document +4.2%. a prompt's figure moves about 1% between runs, single answers by a few, so the constant's own part is not resolved by the
+clock; by the counts (rounds, drafts and the measured costs) it is +0.9% greedy and -0.2% sampled. decode_bench (4,096-token
+prompts, 128 tokens) drafted S = 1 / 2 / 4: 39.7 / 64.8 / 97.2 -> 41.2 / 68.1 / 100.9 tok/s; plain 33.1 / 56.8 / 94.5 ->
+33.0 / 56.8 / 94.2.
+the release check's three answers (300 greedy tokens, the two builds one after the other on a quiet machine): code 55.14 ->
+61.77, list 59.38 -> 61.19, prose 47.41 -> 47.11 (-0.6%: that answer loses more drafts than the cheaper step gives back);
+reading 2,200 -> 2,195. of a code round's time the drafts were 5.59 ms (2.46 steps) and are 4.38 (2.62), seeding 0.35 -> 0.39.
+
+**exactness.** all 54 answers of the set, sampled ones included, are the base's; so are 18 of 18 plain ones, and
+decode_bench's at S = 1, 2 and 4. at S = 8 drafted == plain. a draw is keyed by its seed and position and a draft is taken only
+when it is the draw, so a drafter cannot move a sampled answer either.
+
+**tried, not kept.**
+- the drafter's own dense matrices (mtp.linear, its q / k / v / out, the shared expert; MXFP8) to Q5_K at upload: the step
+  1.115 -> 1.033 ms, tokens a round greedy 1.998 -> 2.004 and sampled 1.833 -> 1.811; tok/s +0.7% and -0.9%.
+- uneven bands (one of 4, 8 or 16 just past the prefix, one of 64 far out), replayed: at equal bytes within 0.2 points of plain
+  bands of 32.
+- the best 8,192 ids of the whole tail in place of one a band, replayed: 0.7 points more drafts right than bands after
+  the same 16,384, 0.3 more than what is shipped. it needs a
+  selection over 245,760 logits a row and an id list a slot; not built.
+- merging the small launches of the block (the two norms and their concat, the two parts of the head): together about 10 us a
+  step, 25 a round of 38 ms, under what any run here can show.
+
+**not run here:** a discrete GPU (the NVIDIA build is compiled, not run; it takes the old path), and the golden of
+test_m5_parity_gpu's own weights: its golden was made by v0.37.1 from the liberated ones, with and without the overlay.
+
+### Nano's head: the scores that could matter (design + measured, 2026-12-25)
+
+`nemochonk-nano --q8-dense` scores every kept row against 262,144 ids through a Q8_0 matrix of 816 MiB: 3.69 ms of a
+30.1 ms plain step on the Halo, at ~230 GB/s, the memory's ceiling. Only reading fewer bytes helps, and a pick needs few
+of the scores. The idea is Crucible's (`engine/model/nemochonk/kernels/head_screen.h`, Apache-2.0): score through a Q4 copy,
+bound how far each score can be off, and make the exact score only for ids the bound leaves. The idea alone was taken, no
+code.
+
+**What a pick reads.** `m` is a row's greatest score, the row the full head's:
+
+| reader | the ids that decide it | asks for |
+|---|---|---|
+| `osmos_greedy` (`ops_argmax`; a drafted token's check too) | every id equal to `m`: the lowest wins | margin 0 |
+| `osmos_sample_batch`, `osmos_sample_rows` with a `min_p` | `expf((x - m) / T) >= min_p`, whatever `top_k` and `top_p` | margin `T ln(1 / min_p)`, rounded up (`kept_margin`) |
+| the same without a `min_p` | all: the chances' sum, `top_k`'s k-th score | the whole row |
+| `osmos_greedy_except`, `osmos_sample_except` (an end token refused), `osmos_logits`, `m5_logits` | `m` is not known before the exceptions | the whole row |
+
+A draw sums over every id, but one under `min_p` adds an exact 0 to its slice, as -inf does, so the sum keeps its order and
+its bits. `top_k`'s cut is the greater of `min_p` and the k-th score's chance: with fewer than k ids left the k-th was
+under `min_p` anyway. `top_p`'s histogram counts from `min_p` up. The engine has no penalties, no grammar masks and no
+logprobs. A NaN must still fail the row: an input or a row of W that is not finite has an infinite bound, so its ids are
+all scored.
+
+- **The bound.** With q the copy's row and e = w - q, `w.x <= q.x + |e| |x|`; then, for the ids that pass, the same by
+  blocks of 32 values, `sum |e_b| |x_b|`, the `|e_b|` in 8 bits rounded up. Both sums round: 101 roundings at most on a
+  path of `mv.h`'s 3,072-value row, so 2e-5 `|w| |x|` is added (the two paths' worst is 1.21e-5), every norm is taken
+  1e-4 up, and 2^-60 covers squares lost under F32's range. A bound's last step is one `fmaf` against a cutoff that is
+  itself a float: rounding keeps order, so an id at the cutoff is never dropped.
+- **The cutoff.** Any exact score bounds `m` from below. The best copy score of each of 256 slices is scored exactly, and
+  the greatest of them, less the margin, one float down, is the cutoff.
+- **The exact score** is `mv.h`'s own sum (`mv::step<kQ8_0>`, a wave a row, the same tree), which does not depend on the
+  rows or tokens beside it: the full head's bits.
+- **Who decides, and when.** The step does not know how its rows will be read, so it leaves them unscored
+  (`m5_head_defer`), and the first reader asks (`KeptView.need`). The copy's scores are made for all the step's rows in
+  one launch, then each reader's rows are screened to its margin; a reader of whole rows gets the full head as before.
+  One step can hold all kinds. The waits are the same two a step as before.
+- **Where it applies.** A decode step of 1 to 8 kept rows on one unified GPU, every expert resident, the head Q8_0, no probe,
+  tap or calibration, a margin up to `M5_HEAD_MARGIN_MAX` (6). Everything else keeps the full head in the step: prompt
+  reads, a BF16 or `--int4` head, SSD streaming, several GPUs, discrete GPUs (their graphs hold the head).
+- **Memory.** On unified memory the draft head (above) is the same matrix's every row in Q4_0: it is the copy, and screening
+  adds the bounds, 26 MiB, and 64 KiB of picks. Without a draft head a copy of its own, 432 MiB. All through the ledger,
+  made once the experts are placed and only in what the budget leaves: it never costs an expert its place.
+- **The draft head's picks.** Seeding wants, for every band of 32 ids, the one a kept row liked best, and a screened row is
+  -inf nearly everywhere. The screening's wave reads the copy's 32 scores before it writes over them, so it leaves their
+  greatest's place (`M5Head.best`, `bands_pick`'s own rule) and seeding copies it: no launch more. A row read whole gives
+  its picks by `bands_pick` as before. A row nobody read is scored whole when it is seeded; in the release check's
+  answers that is 0 of 2,766 seeded rows. The copy's order in a band is not always the Q8_0 row's, so a draft can
+  differ from an unscreened build's; an answer cannot.
+
+**How many ids are left** (3,226 head inputs dumped from 14 real answers, `T` 1 and `min_p` 0.005 the sampled ones; 1,024
+of them, `headbench`): greedy median 15, p90 234, p99 2,736, mean 173; `min_p` median 166, p90 7,006, p99 86,332, mean
+4,832 (the true set: median 3). Nothing falls back: when many ids are left the kernel scores them, at worst 4.75 ms for one row
+against 3.69.
+
+**Time**, launches to the pick on the host, mean us over those rows (full greedy, `min_p` / screened):
+
+| rows | full | screened | saved |
+|---:|---:|---:|---:|
+| 1 | 3,689, 3,722 | 1,998, 2,117 | 1,690, 1,604 |
+| 2 | 3,803, 3,847 | 2,053, 2,260 | 1,749, 1,587 |
+| 4 | 4,014, 4,085 | 2,240, 2,629 | 1,775, 1,456 |
+| 8 | 4,219, 4,330 | 2,932, 3,693 | 1,287, 637 |
+
+By margin, us saved at 1 / 2 / 4 / 8 rows: 5.3: 1,697 / 1,600 / 1,424 / 567; 7: 1,576 / 1,376 / 1,008 / -214; 10: 1,230 /
+660 / -420 / -3,039. Hence the cap at 6.
+
+**The engine** (`nemochonk-nano-liberated`, Q8_0 dense, 1M context, 300 tokens greedy, medians of 3, v0.37.1 beside this): plain
+34.2 to 36.2 tok/s on code, prose and list; drafted 55.3 to 57.3 (code), 47.6 to 49.4 (prose), 59.5 to 61.6 (list); reading
+2,204 and 2,198. Sampled at the pack's own settings, drafted: +2 to 4 %; where the
+full head is asked (no `min_p`, temperature 2) 0 to -1 %, inside a run's noise. `decode_bench` (4,096-token prompts; 1 / 2 / 4
+conversations): plain 33.1 / 56.8 / 94.5 to 34.8 / 59.5 / 97.8, drafted 39.7 / 64.8 / 97.2 to 41.6 / 68.8 / 99.2.
+Every greedy answer is v0.37.1's, and every sampled one at the same seed (`min_p` 0.005; with `top_k` 40, with `top_p` 0.9, without a `min_p`, at temperature 2).
+
+- **Tried, not kept.**
+  - One bound a row, no blocks: `min_p` leaves 25,727 ids instead of 8,842 (240 rows of the harder prompts), and 6 rows and more
+    lose to the full head (-96 us at 6, -207 at 8).
+  - Blocks of 64 and 128 values: 12,171 and 15,348 ids. A Q4 copy with a scale per 64 values: 2 to 3 times the ids for 5 %
+    fewer bytes. A 3-bit copy: greedy median 8,016 ids.
+  - The error split along W's 128 main directions: 20,613 ids. Along 16 learned from other prompts' inputs: 4,664, better
+    than blocks, but the bounds would then need calibration data.
+  - Past 8 rows, the screen 8 rows at a time: 10 rows 4,582 us against the full head's 4,112, 24 rows 9,704 against 6,874
+    (greedy). `mv.h`'s wide tiles share the bytes among the rows; the exact scores do not. A step of more rows keeps the
+    full head.
+- **Tests.** `test_m5_head_gpu`: bits, dropped ids and picks against the full head for 1 to 8 rows, on winners at their
+  bound's edge with a rival a hair under, ties whose huge sums cancel (rounding alone parts copy and row), lost squares,
+  large norms, tops under zero, NaN and infinite inputs and weights. Seen to fail on eight wrong screens: the bound's norm 0.1 % short, the blocks' codes rounded down, the margin 0.1 % short, a NaN
+  dropped, no allowance for lost squares, none for the sums' rounding, `kept_margin` a hair short, the cutoff's score 0.01
+  high.
+  `test_m5_parity_gpu` 9a: one step's rows read greedy, sampled and whole in any order, with a mask's gaps and after a seeding.
+- **NVIDIA.** The kernels compile for `sm_120`; the path is not taken there (discrete) and was not run.
+- **With the band draft head** (above), both parts together against v0.37.1, tok/s, every answer v0.37.1's:
+
+  | | v0.37.1 | band head alone | with the screened head |
+  |---|---:|---:|---:|
+  | nine prompts of 200 tokens, greedy: tok/s, tokens a round | 49.76, 1.978 | 52.21, 2.018 | 53.87, 2.016 (+8.3 %) |
+  | the same sampled, seeds 1-3 | 46.75, 1.833 | 47.97, 1.842 | 49.15, 1.842 (+5.1 %) |
+  | release check, code / prose / list | 55.26 / 47.57 / 59.54 | 61.77 / 47.11 / 61.19 | 64.33 / 49.15 / 63.37 |
+  | the same without drafts | 34.2 | | 36.1 |
+  | `decode_bench`, drafted, 1 / 2 / 4 conversations | 39.7 / 64.8 / 97.2 | 41.2 / 68.1 / 100.9 | 42.8 / 70.8 / 102.8 |
+
+  The tokens a round show the copy's picks draft as well as the Q8_0 rows'. `M5_MTP_STEP_Q8` and `M5_MTP_ROW_Q8` are the
+  band head's: the one-token step is now ~1.6 ms shorter, and they were not measured again.
