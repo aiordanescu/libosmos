@@ -42,6 +42,7 @@ struct Pack {
   const char* mmproj;   // under $HOME, or NULL: the vision encoder's projector (its rows read, not zeros)
   bool int4;            // opt-in whole-engine W4A4 (--int4)
   const char* engram;   // under $HOME, or NULL: external Engram table (--engram)
+  const char* overlay;  // under $HOME, or NULL: a dense overlay (--overlay)
 };
 
 static const Pack kPacks[] = {
@@ -105,6 +106,9 @@ static const Pack kPacks[] = {
     {"nemochonk-nano", "/Models/nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf", nullptr, "inline", false},
     {"nemochonk-nano-int4", "/Models/nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf", nullptr, "inline", false,
      false, nullptr, false, false, nullptr, true},
+    // its Q8_0 head read through a Q4_0 copy (osmos/gpu/m5_head.h): the copy and its bounds counted
+    {"nemochonk-nano-q8", "/Models/nemochonk-nano-95b-gguf/m5-nano-00001-of-00004.gguf", nullptr, "inline", false,
+     false, nullptr, false, false, nullptr, false, nullptr, "/Models/nemochonk-nano-95b-gguf/m5-nano-dense-q8.gguf"},
 };
 
 static std::string home(const char* p) {
@@ -155,14 +159,15 @@ static std::string resolve_recur(const Pack& p) {
 static bool one(const Pack& p) {
   const std::string model = resolve_model(p), lsa = home(p.lsa),
                     drafter = (p.drafter && !std::strcmp(p.drafter, "inline")) ? std::string("inline") : home(p.drafter),
-                    recur = resolve_recur(p), engram = home(p.engram);
+                    recur = resolve_recur(p), engram = home(p.engram), overlay = home(p.overlay);
   const bool df_ok = p.drafter && (!std::strcmp(p.drafter, "inline") || !access(drafter.c_str(), R_OK));
   if (access(model.c_str(), R_OK) || (p.need_drafter && !df_ok) || (p.recur && access(recur.c_str(), R_OK)) ||
-      (p.engram && access(engram.c_str(), R_OK)))
+      (p.engram && access(engram.c_str(), R_OK)) || (p.overlay && access(overlay.c_str(), R_OK)))
     return std::printf("  %s: no pack, skipped\n", p.name), false;
   const uint64_t before = alloc_count::held();
   char err[OSMOS_ERR] = "";
-  OsmosFiles files = {model.c_str(), p.engram ? engram.c_str() : nullptr, nullptr,
+  OsmosFiles files = {model.c_str(), p.engram ? engram.c_str() : nullptr,
+                      p.overlay ? overlay.c_str() : nullptr,
                       p.lsa && !access(lsa.c_str(), R_OK) ? lsa.c_str() : nullptr};
   OsmosModel* m = osmos_open(&files, err);
   CHECK(m);

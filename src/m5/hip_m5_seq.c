@@ -19,7 +19,7 @@ uint64_t m5_seq_vram_bytes(const M5Forward *f)
   m5_gdp_slab_bytes(f, &conv_each, &ssm_each);
   uint64_t b = (uint64_t)ngdp * (conv_each + ssm_each);
   if (f->has_mtp)
-    b += (uint64_t)M5_RING_SLOTS * (uint64_t)g->n_embd * M5_F + GPU_BUFS_PAD;
+    b += (uint64_t)M5_RING_SLOTS * m5_mtp_slot_bytes(f) + GPU_BUFS_PAD;
   return b + 4u * GPU_BUFS_PAD;
 }
 
@@ -60,7 +60,7 @@ M5Seq *m5_seq_create(M5Forward *f, char err[OSMOS_ERR])
       }
   }
   if (ok && f->has_mtp)
-    ok = m5_alloc(&s->bufs, &s->mtp_pend_h, (uint64_t)M5_RING_SLOTS * (uint64_t)g->n_embd * M5_F);
+    ok = m5_alloc(&s->bufs, &s->mtp_pend, (uint64_t)M5_RING_SLOTS * m5_mtp_slot_bytes(f));
   if (!ok)
     return m5_seq_destroy(s), gpu_fail_alloc(f->ledger, err, "m5: GPU memory refused (sequence state)"), NULL;
   if (!m5_mgpu_seq_create(f, s, err))

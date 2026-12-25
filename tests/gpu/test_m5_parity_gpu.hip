@@ -10,6 +10,8 @@
 #include <vector>
 
 extern "C" {
+#include "osmos/gpu/kept.h"
+#include "osmos/gpu/ops.h"
 #include "osmos/m5/forward.h"
 #include "osmos/m5/weights.h"
 #include "osmos/model/gguf.h"
@@ -441,6 +443,79 @@ int main() {
     for (size_t i = 0; i < plain_out.size(); i++) CHECK(spec_out[i] == plain_out[i]);
     printf("PASS 0-ULP speculative MTP verify == plain decode (%zu tokens, accepted %d/%d drafts)\n",
            spec_out.size(), total_acc, total_dr);
+  }
+
+  // 9a. The head left to its readers: greedy, sampled and whole rows of one step, in any order, a mask's gaps and a
+  // seeding between the step and the read - each what the whole rows of the same step give
+  {
+    const uint32_t V = g.vocab;
+    uint32_t l6 = 6, l5 = 5;
+    const int32_t five[5] = {top1, dec_toks[0], dec_toks[1], dec_toks[2], dec_toks[3]};
+    float* dfull = nullptr;
+    int32_t* did = nullptr;
+    void *am = nullptr, *ss = nullptr;
+    CHECK(hipMalloc(&dfull, (size_t) 5 * V * 4) == hipSuccess && hipMalloc(&did, 5 * 4) == hipSuccess &&
+          hipMalloc(&am, ops_argmax_scratch(5)) == hipSuccess && hipMalloc(&ss, ops_sample_scratch(5)) == hipSuccess);
+    CHECK(m5_seq_reset_to(s3, err) && m5_step(f, &s3, &l6, 1, g.prompt_ids.data(), nullptr, err));
+    auto again = [&](const bool* keep) {
+      CHECK(m5_seq_position(s3) == 6 || m5_seq_rollback(s3, 5));
+      CHECK(m5_step_mode(f, &s3, &l5, 1, five, nullptr, 0, keep, false, err));
+    };
+    std::vector<float> full;
+    again(nullptr);
+    for (uint32_t r = 0; r < 5; r++) {
+      const float* lg = m5_logits(f, r);
+      CHECK(lg != nullptr);
+      full.insert(full.end(), lg, lg + V);
+    }
+    CHECK(hipMemcpy(dfull, full.data(), full.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+    const float u[5] = {0.11f, 0.93f, 0.5f, 0.99f, 0.3f}, margin = kept_margin(1.0f, 0.005f);
+    auto picks = [&](const float* y, uint32_t n, bool sampled, const float* us) {
+      std::vector<int32_t> id(n);
+      CHECK((sampled ? ops_sample_batch(y, V, n, V, 1.0f, 1.0f, 0, 0.005f, us, did, ss, m5_stream(f))
+                     : ops_argmax(y, V, n, V, did, am, m5_stream(f))) && hipStreamSynchronize((hipStream_t) m5_stream(f)) == hipSuccess);
+      CHECK(hipMemcpy(id.data(), did, n * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      return id;
+    };
+    auto dropped = [&](const float* row) {
+      std::vector<float> h(V);
+      CHECK(hipMemcpy(h.data(), row, (size_t) V * 4, hipMemcpyDeviceToHost) == hipSuccess);
+      return (size_t) std::count(h.begin(), h.end(), -INFINITY);
+    };
+    const std::vector<int32_t> top = picks(dfull, 5, false, nullptr), drawn = picks(dfull, 5, true, u);
+    auto greedy = [&](uint32_t r, uint32_t n) {
+      int32_t id[5];
+      CHECK(m5_greedy(f, r, n, id, err));
+      for (uint32_t i = 0; i < n; i++) CHECK(id[i] == top[r + i]);
+    };
+    auto draw = [&](uint32_t r, uint32_t n) {
+      const KeptView k = m5_kept(f);
+      CHECK(kept_need(&k, r, n, margin));
+      const std::vector<int32_t> id = picks(kept_row(&k, r), n, true, u + r);
+      for (uint32_t i = 0; i < n; i++) CHECK(id[i] == drawn[r + i]);
+    };
+    auto whole = [&](uint32_t r) { check_bit_exact(m5_logits(f, r), &full[(size_t) r * V], V, "a row read whole"); };
+    again(nullptr);
+    greedy(0, 2);
+    const KeptView k = m5_kept(f);
+    const size_t gone = dropped(kept_row(&k, 0));
+    CHECK(gone == 0 || gone > V / 2);  // screened (a Q8_0 head), or never
+    draw(2, 2), whole(4);              // one step's rows, a reader each
+    draw(0, 1), greedy(2, 2), whole(1), whole(3), whole(0), whole(2);
+    again(nullptr);
+    draw(0, 5), greedy(0, 5), draw(0, 5);
+    again(nullptr);
+    whole(3), greedy(0, 5), draw(0, 5);
+    CHECK(m5_seq_reset_to(s3, err) && m5_step(f, &s3, &l6, 1, g.prompt_ids.data(), nullptr, err));
+    CHECK(m5_mtp_seed_seq(f, s3, 0, 6, err));
+    const bool gaps[5] = {true, false, true, true, false};
+    again(gaps);
+    greedy(2, 1);
+    CHECK(m5_mtp_seed_seq(f, s3, 6, 11, err));  // the scratch the kept rows were gathered in, written over
+    draw(3, 1), whole(0), whole(3), whole(2);
+    CHECK(!m5_logits(f, 1) && !m5_logits(f, 4));
+    CHECK(hipFree(dfull) == hipSuccess && hipFree(did) == hipSuccess && hipFree(am) == hipSuccess && hipFree(ss) == hipSuccess);
+    printf("PASS 0-ULP rows by need (greedy, sampled, whole; %zu of %u scores never made)\n", gone, V);
   }
 
   // 9b. 0.34.2 Q1/Q2/Q7: MTP rollback-after-seed 0-ULP parity, spec=0->spec=1 fail-closed guard, & adversarial state/mark headers!
