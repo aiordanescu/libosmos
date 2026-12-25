@@ -14,7 +14,7 @@ New here? Follow the [quick start](#quick-start). Want the numbers first? Jump t
 >
 > [aiordanescu/libosmos](https://github.com/aiordanescu/libosmos) branch **`strix`** tracks upstream
 > [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) `v0.37.2` (`6dd128d6`).
-> Our Strix Halo runs one model at a time on port 8081. Muse-Glimmer-1.5-30B uses W4A8,
+> Our Strix Halo runs one model at a time on port 8081, since 2026-12-25 on upstream's own release (v0.37.2): nothing in this fork is needed there now. Muse-Glimmer-1.5-30B uses W4A8,
 > DFlash-2, vision and the `--liberated` adapter. Qwen4-35B-A3B uses stock GSQ-RCO IQ3_XXS, inline MTP and vision.
 > Both use one lane and 1M context. DeepSeek-V4.1-Flash-1214 uses `osmos-evo-1214-s`,
 > DSpark, external MXFP8 Engram, the 20.8 KB `--liberated` adapter, `--q5k-dense` and `--int4-dense` at 128K.
