@@ -24,6 +24,7 @@ New here? Follow the [quick start](#quick-start). Want the numbers first? Jump t
 > | Feature | What it does | Measured (Strix Halo) | Upstream |
 > |---|---|---|---|
 > | Nemotron-Labs-Cascade-3-30B-A3B (experimental) | NVIDIA's Mamba-2, attention and MoE model (18.9 GB) in [its own engine process](tools/cascade3/README.md), started by `osmos-api`: chats, tools, sampling, one conversation at a time. Not one of our stacks | 279-token prompt: first token 0.55 s, then 53 tok/s; 131,084 tokens read in 423 s | [#155](https://github.com/mrsirg97-rgb/libosmos/pull/155), in review |
+> | NemoChonk Nano decodes faster | On one Strix Halo GPU, no setting: the experts run in the same GPU launches as the attention beside them, the drafter's word head reads 69 MB instead of 226, and the main word head reads exactly only the ids that could be picked (ideas from [Crucible](https://github.com/jaedync/crucible-strix-halo), none of its code). Our Nano stack runs it | same tokens; drafted code / prose / list 55 / 48 / 60 > 69 / 53 / 67 tok/s, sampled answers +15%, without drafts 34 > 38 | [#172](https://github.com/mrsirg97-rgb/libosmos/pull/172), in review |
 >
 > Upstream now (were this fork's rows): `--liberated` for DeepSeek-1214 (#157) and Muse-Glimmer (#161), generalized to every family as a runtime adapter
 > (#166, `--adapter`) in v0.37.0; a cancelled long read that goes on from its last kept state (#163) in v0.35.4; the start two chats share kept as its own saved conversation (#159, #160;
