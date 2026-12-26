@@ -194,6 +194,8 @@ int main(int argc, char **argv)
     goto cleanup;
   for (int i = 0; i < cli.n_allow; i++)
     api.allow[api.n_allow++] = cli.allow[i];
+  for (int i = 0; i < cli.n_allow_hosts; i++)
+    api.allow_hosts[api.n_allow_hosts++] = cli.allow_hosts[i];
   if (cli.has_api_key)
     memcpy(api.api_key, cli.api_key, sizeof api.api_key);
   api_scrub(cli.api_key, sizeof cli.api_key);
@@ -420,7 +422,7 @@ int main(int argc, char **argv)
   fprintf(stderr,
           "osmos-api: http://%s:%d | model=%s pack=%s dialect=%s ctx=%u parallel=%u max_body=%zuMiB%s%s (the engine loading)\n",
           api.host_bound, api.port_bound, api.model, api.pack, api.d->arch, c.max_context, c.parallel,
-          api.body_max >> 20, api.vision.on ? " vision=on" : "", api.api_key[0] ? " auth=bearer" : "");
+          api.body_max >> 20, api.vision.on ? " vision=on" : "", api.api_key[0] ? " auth=key" : "");
   if (!api.loopback && !api.api_key[0])
     fprintf(stderr,
             "osmos-api: WARNING: listening on non-loopback address %s without --api-key (unauthenticated access)\n",

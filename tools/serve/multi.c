@@ -164,13 +164,72 @@ void lane_fail(Multi *m, Lane *ln)
     multi_fatal(m, fwhy);
 }
 
-bool multi_emit_pending(Multi *m, Lane *ln)
+void lane_think_on_emit(Lane *ln, int32_t tok)
+{
+  if (ln->think_st == THINK_IN)
+  {
+    if (tok == ln->g.think_close)
+    {
+      ln->think_st = ln->g.think_multi ? THINK_WAIT : THINK_OFF;
+      ln->think_match = 0;
+      return;
+    }
+    if (++ln->think_count >= ln->g.think_budget)
+    {
+      ln->think_st = THINK_FORCE;
+      ln->think_force_pos = 0;
+      ln->think_use_force2 = ln->g.think_multi && ln->think_forced_once;
+    }
+    return;
+  }
+  if (ln->think_st == THINK_WAIT)
+  {
+    const int32_t *op = ln->g.think_open;
+    const uint8_t on = ln->g.n_think_open;
+    if (!on)
+      return;
+    uint8_t k = ln->think_match;
+    while (k > 0 && op[k] != tok)
+    {
+      uint8_t p = k - 1;
+      while (p > 0 && memcmp(op, op + (k - p), (size_t)p * sizeof *op) != 0)
+        p--;
+      k = p;
+    }
+    if (op[k] == tok)
+      k++;
+    if (k == on)
+    {
+      ln->think_match = 0;
+      if (ln->think_count >= ln->g.think_budget)
+      {
+        ln->think_st = THINK_FORCE;
+        ln->think_force_pos = 0;
+        ln->think_use_force2 = ln->g.think_multi && ln->think_forced_once;
+      }
+      else
+        ln->think_st = THINK_IN;
+    }
+    else
+      ln->think_match = k;
+  }
+}
+
+bool multi_emit_forced(Multi *m, Lane *ln)
 {
   emit_tok_q(m, ln, ln->t), ln->produced++;
   if (server_eos(m->sv, ln->t))
     return lane_finish_q(m, ln, "stop"), false;
   if (ln->produced >= ln->limit || (uint32_t)oseq_position(ln->c->s) + 1 >= m->sv->max_ctx)
     return lane_finish_q(m, ln, "length"), false;
+  return true;
+}
+
+bool multi_emit_pending(Multi *m, Lane *ln)
+{
+  if (!multi_emit_forced(m, ln))
+    return false;
+  lane_think_on_emit(ln, ln->t);
   return true;
 }
 
@@ -223,6 +282,9 @@ static void admit(Multi *m, const LaneMatch *lm, Gen *g, double saved_t0)
   Lane *ln = &m->lane[lm->lane];
   osmos_clear(ln->c->err);
   ln->g = *g, ln->st = READING, ln->produced = ln->accepted = ln->drafted = 0;
+  ln->think_st = g->think_budget > 0 ? (g->n_think_open > 0 ? THINK_WAIT : THINK_IN) : THINK_OFF;
+  ln->think_count = 0, ln->think_match = 0, ln->think_force_pos = 0;
+  ln->think_forced_once = false, ln->think_use_force2 = false;
   const double now = now_ms();
   ln->t0 = saved_t0 > 0.0 ? saved_t0 : now;
   ln->t1 = now, ln->used = ++m->clock;
@@ -382,6 +444,26 @@ static void stop_lanes(Multi *m, bool all, long long rid, bool drop_wait)
     (void)multi_flush(m);
 }
 
+static bool think_ids_valid(const Server *sv, const Gen *g)
+{
+  if (!g->think_budget || !sv->vocab)
+    return true;
+  if (g->think_close < 0 || (uint32_t)g->think_close >= sv->vocab)
+    return false;
+  if (g->think_ban >= 0 && (uint32_t)g->think_ban >= sv->vocab)
+    return false;
+  for (uint8_t i = 0; i < g->n_think_open; i++)
+    if (g->think_open[i] < 0 || (uint32_t)g->think_open[i] >= sv->vocab)
+      return false;
+  for (uint8_t i = 0; i < g->n_think_force; i++)
+    if (g->think_force[i] < 0 || (uint32_t)g->think_force[i] >= sv->vocab || server_eos(sv, g->think_force[i]))
+      return false;
+  for (uint8_t i = 0; i < g->n_think_force2; i++)
+    if (g->think_force2[i] < 0 || (uint32_t)g->think_force2[i] >= sv->vocab || server_eos(sv, g->think_force2[i]))
+      return false;
+  return true;
+}
+
 static void cmd_gen_parsed(Multi *m, Gen *g)
 {
   char ierr[OSMOS_ERR] = "";
@@ -391,6 +473,7 @@ static void cmd_gen_parsed(Multi *m, Gen *g)
   const char *bad = m->framed && !g->has_rid ? "this engine runs several conversations: GEN needs rid=<id>"
                     : dup_rid ? "a rid already running"
                     : g->spec > 0 && !osmos_block(m->sv->e) ? "spec=1 without a drafter (--dspark)"
+                    : !think_ids_valid(m->sv, g) ? "think_* token id past the vocabulary"
                     : g->n >= m->sv->max_ctx ? "a prompt past the context"
                     : total_p && kv_pages_for((uint64_t)g->n + 1, multi_kv_page_tokens(m)) > total_p
                         ? "a prompt past the KV cache pool (its answer's first token included)"

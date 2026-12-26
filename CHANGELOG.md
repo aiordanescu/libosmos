@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.38.2]: Anthropic `/v1/messages` API, Native Hard Thinking Budgets & `--allow-host` / `x-api-key`
+
+Adds Anthropic-compatible **`POST /v1/messages`** (streaming SSE + non-streaming JSON) and **`POST /v1/messages/count_tokens`** so Claude Code and Anthropic SDK clients (including `rig`'s `provider/anthropic`) talk directly to `osmos-api`, implements native **`osmos-serve` per-request hard thinking token budgets** (`reasoning_budget_tokens` and `thinking.budget_tokens`) across all 9 model dialects with zero re-prefill and full speculative drafting up to the budget boundary, and adds repeatable **`--allow-host <host[:port]>`** plus constant-time **`x-api-key`** authentication for reverse-proxy and Anthropic client deployments.
+
+### Anthropic Messages API (`tools/api/{anthropic.h,anthropic_req.c,anthropic.c,route.c,http_write.c,answer.c,reply.c,chat.c}`)
+
+- **`POST /v1/messages` (streaming SSE & non-streaming JSON):**
+  - Translates Anthropic payloads (`system` string or text-block arrays, `messages` with `text`, `thinking`, `redacted_thinking`, `tool_use`, `tool_result` with `is_error` and empty/null content, base64 `image` blocks inside both `user` and `tool_result`, custom `tools` with built-in server-tool skipping, `tool_choice` `auto`/`none`, `thinking` `enabled`/`adaptive`/`disabled` + `budget_tokens`, `output_config.effort`, and tolerated metadata/cache-control fields) into canonical internal `Request` structs shared across all 9 dialects.
+  - Reads what Claude Code sends: `role: "system"` turns inside `messages` (kept at their own place as a `<system-reminder>` user turn, so the cached prompt before them still matches), `output_config.effort` `low` to `max` including `xhigh`, and `ToolSearch`'s `tool_reference` results.
+  - Emits spec-compliant named SSE events (`message_start`, lazy `content_block_start`/`content_block_delta`/`content_block_stop` with `thinking_delta`, `signature_delta`, `text_delta`, `tool_use` + `input_json_delta`, `message_delta`, `message_stop`, `ping`, and `error`; no `[DONE]`).
+  - Reports uncached `input_tokens = prompt_n - cached` alongside `cache_read_input_tokens = cached` (deferring `message_start` until `PP` provides exact reuse so streaming clients never double-count cached prompt tokens), returns Anthropic `{"type":"error","error":{...}}` envelopes (`529 overloaded_error` with `Retry-After` on pool/queue saturation and `"prompt is too long: ... tokens > ... maximum"` on context overflow).
+- **`POST /v1/messages/count_tokens`:**
+  - Counts exact prompt tokens (including base64 vision grid expansion, cleanly releasing temporary image staging) without requiring `max_tokens` or invoking generation.
+
+### Native Per-Request Hard Thinking Budgets (`include/osmos/serve/gen.h`, `src/serve/gen.c`, `tools/serve/{multi.*,round*.c}`, `tools/api/{dialect.*,request.*,engine_cmd.c,prompt.c}`)
+
+- **`osmos-serve` in-lane budget enforcement (`GEN` `think_*` keys):**
+  - Added declarative `GEN` keys (`think_budget`, `think_close`, `think_force`, `think_open`, `think_ban`, `think_force2`, `think_multi`) validated strictly in `gen_parse` and against `sv->vocab`.
+  - Runs an in-lane state machine (`THINK_OFF` / `THINK_WAIT` / `THINK_IN` / `THINK_FORCE`) directly in `round.c`/`round_plan.c`: caps speculative drafts to `remaining - 1` while thinking, rolls back cleanly mid-draft if `THINK_WAIT -> THINK_IN -> THINK_FORCE` triggers inside an accepted speculative block, feeds the forced close/transition sequence in one `osmos_batch` pass (degrading cleanly to 1 tok/round on KV-full draft-strip), seeds the drafter, and applies a 1-step `osmos_sample_except` (`think_ban` + `sv->eos[]`) guard so budget cutoffs never return an empty answer.
+- **`osmos-api` request & dialect wiring:**
+  - Accepts `reasoning_budget_tokens` and `thinking.budget_tokens` (failing closed on conflicts, non-positive values, or disabled thinking) and resolves exact dialect token sequences for all 9 dialects — including **Muse-Glimmer** ATEM Harmony (direct `to=user<|message|>` without tools; `<|eom|><|start|>assistant to` + `think_ban` on `=self` + `think_multi=1` fallback with tools so Muse can emit tool calls, commentary, or a final answer).
+
+### Reverse-Proxy `--allow-host` & `x-api-key` Auth (`tools/api/{cli.*,route.c,http_read.c,http_write.c,server.c,main.c}`)
+
+- **`--allow-host <host[:port]>`:**
+  - Repeatable up to 16 entries (strict RFC 1123 hostname, IPv4, or bracketed IPv6, with optional exact `:port` match; rejects schemes, paths, whitespace, and wildcards) so loopback `osmos-api` behind a reverse proxy accepts configured LAN `Host` headers while retaining DNS-rebinding protection.
+- **Constant-time `x-api-key` authentication:**
+  - Accepts `x-api-key: <key>` alongside `Authorization: Bearer <key>` (requiring both to match if both are sent to prevent header-smuggling), scrubs credential buffers after each connection, and includes `x-api-key`, `anthropic-version`, and `anthropic-beta` in default CORS preflight fallback headers.
+
+### Verification
+
+- **Host, E2E & Sanitizers:** `make tests` (`test_gen`, `test_serve_safety`, `test_api_safety`), full `tests/api/test_api.py`, `make asan` (ASan/LSan/UBSan), and `make tsan` all pass with zero warnings, leaks, or data races.
+- **Live GPU & `rig` Anthropic E2E (AMD Strix Halo, `Muse-Glimmer-1.5-30B-INT4-Q4_K` + DFlash-2):**
+  - Verified `--allow-host` + `x-api-key`, exact `64/64` hard thinking budget without tools (`80.0 tok/s`, full final answer), exact `32/32` hard thinking budget with tools (clean `get_weather` tool call), `/v1/messages/count_tokens` exact parity, `rig`'s `provider/anthropic` `TestLiveSmoke` (`PASS`, `0.67s`), and multi-turn `rig` streaming (`WithThinking(48)` + `WithCacheControl(true)` + `ToolCallEvent` -> `RoleTool` -> Turn 2 `790/818` cached prefix reuse).
+
 ## [0.38.1]: Hy4.1-Flash Prefill Engine (`858 tok/s` 4K, `786 tok/s` 128K), `mark_save_back`, DFly2.1 Fusion & API/Parser Fixes
 
 Pushes **AMD Strix Halo (`gfx1151`)** lossless `Hy4.1-flash-INT4` prefill past `850 tok/s` — **`578.7 tok/s`** at 512 (`+21.1%` vs `v0.38.0`), **`858.2 tok/s`** at warm 4K (`+7.6%`), **`821.5 tok/s`** at 16K (`+8.2%`), and **`786.0 tok/s`** at 128K (`+9.4%`, `-15.6 s` per prompt) — adds rollback-ring prompt mark saving (`hy4_seq_mark_save_back`, eliminating the extra 1-token full-model tail prefill on every prompt in `osmos-serve`), fuses DFly2.1's low-rank logit correction and argmax (`-22.3%` on `corrections + head + pick`), fixes OpenAI `reasoning_effort` aliasing and trailing-whitespace tool-call parsing on Hy4, and drops total HIP spilling kernels from `118` → **`98`** (`0` new spills) while preserving **0-ULP bit-exact parity** against `v0.38.0` across all 6 tested model packs (`hy4.1-flash`, `nemochonk-nano`, `qwen4-35b-a3b-fp8`, `muse-glimmer-1.5`, `minicpm5`, `osmos1.7b`).

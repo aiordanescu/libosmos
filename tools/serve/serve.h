@@ -89,6 +89,7 @@ typedef struct Server
   bool slot_shared;     /* opt-in (--slot-shared): checkpoint prefixes shared across conversations */
   bool no_cache_prompt; /* --no-cache-prompt: disable in-lane and slot prompt prefix reuse */
   uint32_t max_tokens, max_ctx;
+  uint32_t vocab;          /* vocabulary size (OsmosFacts' vocab; 0 when unknown in unit tests) */
   uint32_t round_tokens;   /* a decode step's most tokens: osmos_round_tokens after build */
   uint32_t read_batch_cap; /* max tokens in a multi-lane batched prefill when drafting (0: none) */
   bool whole;              /* every routed expert resident in GPU memory (osmos_whole) */

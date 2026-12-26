@@ -171,6 +171,40 @@ int main(void)
   printf("  img=: images' rows and hashes read, their rows keyed by image and row; %zu malformed and %zu misplaced "
          "refused; img_parse ok\n",
          sizeof bad_img / sizeof *bad_img + 1, sizeof keyless / sizeof *keyless);
+  /* thinking budget keys */
+  {
+    assert(parses("GEN 32 rid=4 think_budget=16 think_close=99 think_force=99 1,2", &g, why));
+    assert(g.think_budget == 16 && g.think_close == 99 && g.n_think_force == 1 && g.think_force[0] == 99 &&
+           g.n_think_open == 0 && g.think_ban == -1 && !g.think_multi && g.n_think_force2 == 0);
+    assert(parses("GEN 64 rid=5 think_budget=8 think_close=200007 think_force=200007,200022,140680,328 "
+                  "think_open=328,19669,200023 think_ban=19669 think_multi=1 "
+                  "think_force2=200007,200022,140680,328,76976,200023 1,2,3",
+                  &g, why));
+    assert(g.think_budget == 8 && g.think_close == 200007 && g.n_think_force == 4 && g.think_force[3] == 328 &&
+           g.n_think_open == 3 && g.think_open[1] == 19669 && g.think_ban == 19669 && g.think_multi &&
+           g.n_think_force2 == 6 && g.think_force2[4] == 76976);
+    const char *bad_think[] = {
+        "GEN 32 think_budget=0 think_close=99 think_force=99 1",
+        "GEN 32 think_budget=8 1",
+        "GEN 32 think_budget=8 think_close=99 1",
+        "GEN 32 think_budget=8 think_force=99 1",
+        "GEN 32 think_close=99 think_force=99 1",
+        "GEN 32 think_budget=8 think_close=99 think_force=99 think_multi=1 1",
+        "GEN 32 think_budget=8 think_close=99 think_force=99 think_multi=1 think_force2=99 1",
+        "GEN 32 think_budget=8 think_close=99 think_force=99 think_force2=99 1",
+        "GEN 32 think_budget=8 think_close=99 think_force=99 think_multi=2 1",
+        "GEN 32 think_budget=8 think_close=99 think_force= 1",
+        "GEN 32 think_budget=8 think_close=99 think_force=1,2, 1",
+        "GEN 32 think_budget=8 think_close=99 think_force=1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17 1",
+        "GEN 32 think_budget=8 think_close=99 think_force=99 think_budget=9 1",
+        "GEN 32 think_budget=8 think_close=99 think_force=99 think_ban=-1 1",
+    };
+    for (size_t i = 0; i < sizeof bad_think / sizeof *bad_think; i++)
+      assert(!parses(bad_think[i], &g, why) && why[0]);
+    gen_free(&g);
+    printf("  think_*: budget/open/close/force/ban/multi/force2 parsed & %zu malformed refused ok\n",
+           sizeof bad_think / sizeof *bad_think);
+  }
   printf("[test_gen] ok\n");
   return 0;
 }

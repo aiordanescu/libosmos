@@ -4,9 +4,32 @@
 #pragma once
 
 #include "osmos/text/chat_hy4.h"
+#include "osmos/text/tokenizer.h"
 #include "request.h"
 
 #define DIALECT_REFUSED_MAX 36 /* the most refused texts a dialect names (headroom above Mistral-5's 26 / MC5's 23) */
+#define API_THINK_SEQ_MAX 16   /* matches GEN_THINK_SEQ_MAX in osmos/serve/gen.h */
+
+typedef enum ThinkForceKind
+{
+  THINK_FORCE_TIGHT = 0, /* prompt-opened: force single think_end token (DS4, Qwen4, Hy4, LFM3) */
+  THINK_FORCE_NL2,       /* prompt-opened: force </think>\n\n (Qwen3.8, MiniCPM5) */
+  THINK_FORCE_M5,        /* [THINK] ... [/THINK] */
+  THINK_FORCE_INK2,      /* <|message_model|><|content_thinking|> ... <|end_message|> */
+  THINK_FORCE_MUSE,      /*  to=self<|message|> ... <|eom|> */
+} ThinkForceKind;
+
+typedef struct GenThink
+{
+  uint32_t budget; /* 0: disabled */
+  int32_t close;
+  int32_t ban; /* -1: none */
+  int32_t open[API_THINK_SEQ_MAX];
+  int32_t force[API_THINK_SEQ_MAX];
+  int32_t force2[API_THINK_SEQ_MAX];
+  uint8_t n_open, n_force, n_force2;
+  bool multi;
+} GenThink;
 
 /* the field a block-shaped dialect's next block streams into (its header hook's) */
 typedef enum DialectField
@@ -46,6 +69,8 @@ typedef struct Dialect
   const char *image_pad; /* its image placeholder token's text, or NULL: no images */
   const char *off_effort; /* dialect-specific off effort alias besides "none" ("off", "no_think", or NULL) */
   const HchatTokens *hy4; /* per-instance Hy4 template tokens (owned by DialectStore; NULL for static dialects) */
+  ThinkForceKind think_kind; /* dialect's thinking-budget open/close/force token strategy */
+  const char *think_start;   /* prompt-opened reasoning start token (for pre-closed continuation detection), or NULL */
 } Dialect;
 
 /* caller-owned storage for template-derived dialects (Hy4-flash): eliminates process-global mutable dialect state */
@@ -61,6 +86,10 @@ typedef struct DialectStore
 const Dialect *dialect_resolve(const char *arch, const char *pre, const char *tmpl, DialectStore *store);
 /* convenience wrapper for static (non-Hy4) dialects (returns NULL for hy_v4_flash without a DialectStore) */
 const Dialect *dialect_of(const char *arch, const char *pre, const char *tmpl);
+/* resolve per-request thinking budget token IDs for osmos-serve's GEN line (no-op with budget=0 when unset) */
+bool dialect_think_budget(const Dialect *d, const Tokenizer *tok, const Request *r, GenThink *out, char err[OSMOS_ERR]);
+/* for prompt-opened dialects (n_open == 0): true iff rendered prompt ids end inside an unclosed think_start block */
+bool dialect_prompt_opened_think(const Dialect *d, const Tokenizer *tok, const int32_t *ids, size_t n);
 
 /* family request readers (request_ds.c, request_family.c) */
 bool request_ds(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR]);

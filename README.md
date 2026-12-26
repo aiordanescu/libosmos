@@ -4,7 +4,7 @@
 
 libosmos is a local LLM engine written from scratch in C, HIP, and CUDA for **AMD Strix Halo (128 GB)** and **NVIDIA Blackwell / CUDA GPUs**. It's for curious people with one good machine who want to see how far it can go: from a 1.7B helper that fits almost anywhere to a 768B model streamed off your SSD, with up to 1M tokens of context.
 
-It speaks the OpenAI API, so the chat apps and coding agents you already use can point at it, several at a time if you like. There is no Python, rocBLAS, or cuBLAS in the serving path.
+It speaks the OpenAI and Anthropic Messages APIs, so the chat apps and coding agents you already use (including Claude Code) can point at it, several at a time if you like. There is no Python, rocBLAS, or cuBLAS in the serving path.
 
 **Speed never changes the answer.** On the same machine with the same settings, you get exactly the same tokens whether you run one chat or sixteen agents, with speculative drafting on or off. We call that **0-ULP bit-exact**: not "close enough", but identical down to the last bit. You'll see the term a lot below.
 
@@ -99,7 +99,9 @@ curl http://127.0.0.1:8091/v1/chat/completions \
   -d '{"model":"osmos-nemochonk-nano","messages":[{"role":"user","content":"Write a Python fibonacci function."}]}'
 ```
 
-Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`. For browser UIs or remote LAN access, pass `--allow-origin <origin>` and `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`).
+Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`. For browser UIs, reverse proxies, or remote LAN access, pass `--allow-origin <origin>`, `--allow-host <host[:port]>`, and `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`).
+
+`osmos-api` also serves Anthropic-compatible **`POST /v1/messages`** (streaming SSE + non-streaming JSON, tool use, extended thinking, base64 vision) and **`POST /v1/messages/count_tokens`** (accepting `x-api-key` or `Authorization: Bearer`), so Claude Code and Anthropic SDK clients can point `ANTHROPIC_BASE_URL=http://127.0.0.1:8091` directly at `osmos-api`. Per-request hard thinking caps are supported via `reasoning_budget_tokens` (OpenAI) or `thinking.budget_tokens` (OpenAI & Anthropic).
 
 <details>
 <summary><code>osmos-api</code> CLI flags &amp; <code>osmos.json</code> reference</summary>
@@ -112,8 +114,9 @@ Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/M
 | `--ctx <N\|Nk\|Nm>` | Override `max_context` (`4096`..`1048576`, e.g. `64k`, `512k`, `1m`) |
 | `--kv-tokens <N\|Nk\|Nm\|auto>` / `--kv-gb <GiB>` | Override shared GPU KV cache pool size |
 | `--max-body-mb <1..128>` | Max HTTP body size in MiB (default `32`) |
-| `--api-key <key>` | Require `Authorization: Bearer <key>` (also reads `OSMOS_API_KEY`) |
+| `--api-key <key>` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` (also reads `OSMOS_API_KEY`) |
 | `--allow-origin <origin>` | Allow CORS origin (repeatable up to 16) |
+| `--allow-host <host[:port]>` | Allow additional `Host` header values while preserving DNS-rebinding protection (repeatable up to 16, e.g. behind a reverse proxy) |
 | `--keepalive-ms <100..600000>` | SSE keep-alive interval in ms (default `15000`) |
 | `--no-cache-prompt` | Disable in-lane and slot prompt prefix reuse (also `"cache_prompt": false` in `osmos.json` or per request) |
 | `--check` | Validate config, GGUF, tokenizer, vision, and engine binary without loading weights |
@@ -138,7 +141,7 @@ Most of the speed comes from doing less work: reading less from memory, sharing 
 - **0-ULP bit-exactness:** Fixed accumulation orders and overflow guards keep outputs bit-identical across batch sizes (`1–16` streams), plain vs speculative drafting, and single- vs multi-GPU execution.
 - **Tiered NVMe/RAM/VRAM streaming:** Models larger than RAM (125–502 GB) keep their hottest MoE experts resident by activation frequency while cold experts and large Engram tables stream over `O_DIRECT` NVMe with priority preemption, speculative prefetch, and GPU lookahead, without cache state ever depending on SSD timing.
 - **Batched speculative drafting & 1M paged KV:** All active lanes draft together (DSpark, DFlash2, inline MTP, DFly2 / DFly2.1) and share one dynamically paged KV pool running each model family's native long-context attention (sparse MLA, hybrid SWA + global NoPE, Gated DeltaProduct + Lightning Indexer, DeltaNet/SSM, D-LSA).
-- **Two-process serving & prefix slots:** `osmos-api` (OpenAI HTTP/SSE frontend) drives `osmos-serve` (GPU worker) with shortest-remaining-first chunked prefill and RAM/NVMe conversation prefix slots so concurrent coding agents skip re-reading shared prompts.
+- **Two-process serving & prefix slots:** `osmos-api` (OpenAI & Anthropic HTTP/SSE frontend) drives `osmos-serve` (GPU worker) with shortest-remaining-first chunked prefill and RAM/NVMe conversation prefix slots so concurrent coding agents skip re-reading shared prompts.
 
 For the full story, see [DESIGN.md](DESIGN.md).
 

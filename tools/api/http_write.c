@@ -71,6 +71,7 @@ static const char *reason(int status)
   case 431: return "Request Header Fields Too Large";
   case 500: return "Internal Server Error";
   case 503: return "Service Unavailable";
+  case 529: return "Overloaded";
   default: return "Error";
   }
 }
@@ -130,7 +131,8 @@ bool http_preflight(const Http *h)
   char t[2048], rid[160] = "";
   if (h->req_id[0])
     snprintf(rid, sizeof rid, "X-Request-Id: %s\r\n", h->req_id);
-  const char *hdrs = h->req_headers[0] ? h->req_headers : "Content-Type, Authorization";
+  const char *hdrs = h->req_headers[0] ? h->req_headers
+                                       : "Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta";
   /* RFC 9110 §8.6: 204 No Content MUST NOT include a Content-Length header */
   const int k = snprintf(t, sizeof t,
                          "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: %s\r\n"
@@ -166,6 +168,13 @@ bool http_stream_event(int fd, const char *data, size_t n)
   return send_iov(fd, iov, 3);
 }
 
+bool http_stream_named_event(int fd, const char *event, const char *data, size_t n)
+{
+  struct iovec iov[5] = {
+      {"event: ", 7}, {(void *)event, strlen(event)}, {"\ndata: ", 7}, {(void *)data, n}, {"\n\n", 2}};
+  return send_iov(fd, iov, 5);
+}
+
 bool http_stream_comment_text(int fd, const char *text)
 {
   struct iovec iov[3] = {{": ", 2}, {(void *)text, strlen(text)}, {"\n\n", 2}};
@@ -198,6 +207,31 @@ void api_error_json(JsonBuf *b, int status, const char *message, const char *par
   json_puts(b, "}}");
 }
 
+static const char *anthropic_err_type(int status)
+{
+  switch (status)
+  {
+  case 401: return "authentication_error";
+  case 403: return "permission_error";
+  case 404: return "not_found_error";
+  case 413: return "request_too_large";
+  case 429: return "rate_limit_error";
+  case 503:
+  case 529: return "overloaded_error";
+  default: return status >= 500 ? "api_error" : "invalid_request_error";
+  }
+}
+
+void api_anthropic_error_json(JsonBuf *b, int status, const char *message)
+{
+  const char *ty = anthropic_err_type(status);
+  json_puts(b, "{\"type\": \"error\", \"error\": {\"type\": ");
+  json_dump_string(b, ty, strlen(ty));
+  json_puts(b, ", \"message\": ");
+  json_dump_string(b, message, strlen(message));
+  json_puts(b, "}}");
+}
+
 bool http_error(const Http *h, int status, const char *message) { return http_error_code(h, status, message, NULL, NULL); }
 
 bool http_error_code(const Http *h, int status, const char *message, const char *param, const char *code)
@@ -208,9 +242,15 @@ bool http_error_code(const Http *h, int status, const char *message, const char 
 bool http_error_head(const Http *h, int status, const char *message, const char *param, const char *code,
                      const char *head)
 {
+  static const char kAnthOom[] = "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"out of memory\"}}";
   JsonBuf b = {0};
-  api_error_json(&b, status, message, param, code, NULL, NULL, NULL);
-  const bool ok = b.oom ? http_send_h(h, 500, "application/json", API_OOM_ERROR_BODY, sizeof API_OOM_ERROR_BODY - 1, head)
+  if (h->anthropic)
+    api_anthropic_error_json(&b, status, message);
+  else
+    api_error_json(&b, status, message, param, code, NULL, NULL, NULL);
+  const char *oom_body = h->anthropic ? kAnthOom : API_OOM_ERROR_BODY;
+  const size_t oom_len = h->anthropic ? sizeof kAnthOom - 1 : sizeof API_OOM_ERROR_BODY - 1;
+  const bool ok = b.oom ? http_send_h(h, 500, "application/json", oom_body, oom_len, head)
                         : http_send_h(h, status, "application/json", b.p, b.n, head);
   free(b.p);
   return ok;

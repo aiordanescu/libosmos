@@ -80,13 +80,24 @@ bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned g
   return ok;
 }
 
+static bool append_key_ids(char *buf, size_t cap, size_t *w, const char *key, const int32_t *ids, uint8_t n)
+{
+  if (!appendf(buf, cap, w, "%s=", key))
+    return false;
+  for (uint8_t i = 0; i < n; i++)
+    if (!append_i32(buf, cap, w, i != 0, ids[i]))
+      return false;
+  return appendf(buf, cap, w, " ");
+}
+
 void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, bool no_cache,
-                const Sampling *s, const GenImg *img, size_t k)
+                const Sampling *s, const GenThink *think, const GenImg *img, size_t k)
 {
   pthread_mutex_lock(&r->mu);
   r->gen_sent = true;
   pthread_mutex_unlock(&r->mu);
-  const size_t cap = 256 + 12 * n + 32 * k;
+  const size_t think_cap = think && think->budget ? 768 : 0;
+  const size_t cap = 256 + think_cap + 12 * n + 32 * k;
   char *msg = malloc(cap);
   if (!msg)
     return engine_end(e, r, "error", "out of memory");
@@ -104,6 +115,22 @@ void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_ne
     if (fmt_ok && s->min_p > 0.0)
       fmt_ok = appendf(msg, cap, &w, "min_p=%.9g ", s->min_p);
   }
+  if (fmt_ok && think && think->budget)
+  {
+    fmt_ok = appendf(msg, cap, &w, "think_budget=%u think_close=%d ", think->budget, think->close);
+    if (fmt_ok)
+      fmt_ok = append_key_ids(msg, cap, &w, "think_force", think->force, think->n_force);
+    if (fmt_ok && think->n_open)
+      fmt_ok = append_key_ids(msg, cap, &w, "think_open", think->open, think->n_open);
+    if (fmt_ok && think->ban >= 0)
+      fmt_ok = appendf(msg, cap, &w, "think_ban=%d ", think->ban);
+    if (fmt_ok && think->multi)
+    {
+      fmt_ok = appendf(msg, cap, &w, "think_multi=1 ");
+      if (fmt_ok)
+        fmt_ok = append_key_ids(msg, cap, &w, "think_force2", think->force2, think->n_force2);
+    }
+  }
   for (size_t i = 0; fmt_ok && i < k; i++)
     fmt_ok = appendf(msg, cap, &w, "%s%u:%016llx%s", i ? "" : "img=", img[i].at, (unsigned long long)img[i].hash,
                      i + 1 < k ? "," : " ");
@@ -119,11 +146,11 @@ void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_ne
 }
 
 Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, bool no_cache,
-                const Sampling *s, char err[OSMOS_ERR])
+                const Sampling *s, const GenThink *think, char err[OSMOS_ERR])
 {
   Run *r = engine_open(e, err);
   if (r)
-    engine_gen(e, r, ids, n, max_new, mark, no_cache, s, NULL, 0);
+    engine_gen(e, r, ids, n, max_new, mark, no_cache, s, think, NULL, 0);
   return r;
 }
 

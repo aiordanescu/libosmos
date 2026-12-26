@@ -62,6 +62,11 @@ typedef struct Answer
   const Loop *loop;       /* request's loop signals */
   bool sampled;
   unsigned long long seed;
+  unsigned reused; /* latest PP reused count captured from Run under r->mu */
+  bool has_pp;     /* true once at least one PP line has been observed for this Run */
+  void (*on_delta)(struct Answer *s, Phase phase, const char *p, size_t n); /* NULL: OpenAI SSE chunk */
+  bool (*on_ping)(struct Answer *s);                                        /* NULL: OpenAI ": keep-alive\n\n" */
+  void *proto_ctx; /* optional protocol-specific streaming context (e.g. AnthropicStream) */
 } Answer;
 
 static inline const char *answer_shape_ptr(const Answer *s)

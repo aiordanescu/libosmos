@@ -50,8 +50,22 @@ struct Osmos
   uint32_t fail_batch_reads_kv_full; /* then this many multi-run reads refused KV-full (a pool full no plan foresaw) */
   uint32_t read_delay_us;           /* optional mock prefill piece latency so stdin_reader queues sibling GENs */
   int32_t next_tok;
-  int32_t draft_toks[2];
+  int32_t draft_toks[OSMOS_MAX_BLOCK];
   int draft_cnt;
+  /* optional scripted output & except tracking for thinking-budget tests */
+  uint32_t vocab;
+  const int32_t *script;
+  uint32_t script_n, script_i;
+  const int32_t *pos_script; /* if non-NULL, indexed by (last_row_pos[row] - pos_script_base) */
+  uint32_t pos_script_n;
+  int32_t pos_script_base;
+  int32_t last_row_pos[OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1)];
+  const int32_t *except_script;
+  uint32_t except_script_n, except_script_i;
+  uint32_t except_calls;
+  int32_t last_except[SERVE_MAX_EOS + 1];
+  uint32_t last_n_except;
+  uint32_t max_batch_n;
   /* last batch bookkeeping */
   uint32_t last_n;
   bool last_was_batch;
@@ -339,6 +353,8 @@ bool osmos_read(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_t
   }
   for (uint32_t r = 0; r < nr; r++)
     rs[r]->pos += (int32_t)rl[r];
+  if (nr == 1 && n > 0 && n <= OSMOS_MAX_LANES * (OSMOS_MAX_BLOCK + 1))
+    e->last_row_pos[n - 1] = rs[0]->pos;
   e->last_n = n;
   e->last_was_batch = false;
   e->read_calls++;
@@ -392,8 +408,10 @@ bool osmos_batch(Osmos *e, OsmosSeq *const *seqs, const int32_t *tokens, uint32_
     i = j;
   }
   for (uint32_t i = 0; i < n; i++)
-    seqs[i]->pos++, e->last_row_tok[i] = tokens[i];
+    seqs[i]->pos++, e->last_row_tok[i] = tokens[i], e->last_row_pos[i] = seqs[i]->pos;
   e->last_n = n;
+  if (n > e->max_batch_n)
+    e->max_batch_n = n;
   e->last_was_batch = true;
   return true;
 }
@@ -405,7 +423,15 @@ static bool mock_pick_rows(Osmos *e, uint32_t row0, uint32_t rows, int32_t *ids,
     const uint32_t r = row0 + i;
     if (e->inject_rejected_draft_nan && e->last_was_batch && r == 1)
       return osmos_fail(err, "injected NaN on rejected draft row 1");
-    ids[i] = e->next_tok;
+    if (e->pos_script)
+    {
+      const int32_t idx = e->last_row_pos[r] - e->pos_script_base;
+      ids[i] = (idx >= 0 && (uint32_t)idx < e->pos_script_n) ? e->pos_script[idx] : e->next_tok;
+    }
+    else if (e->script && e->script_i < e->script_n)
+      ids[i] = e->script[e->script_i++];
+    else
+      ids[i] = e->next_tok;
   }
   return true;
 }
@@ -443,7 +469,19 @@ bool osmos_sample_rows(Osmos *e, uint32_t row0, uint32_t rows, const OsmosSampli
 bool osmos_sample_except(Osmos *e, uint32_t row, const OsmosSampling *s, uint64_t position, const int32_t *except,
                          uint32_t n, int32_t *id, char err[OSMOS_ERR])
 {
-  (void)e, (void)row, (void)s, (void)position, (void)except, (void)n, (void)err;
+  (void)row, (void)s, (void)position, (void)err;
+  if (e)
+  {
+    e->except_calls++;
+    e->last_n_except = n <= SERVE_MAX_EOS + 1 ? n : SERVE_MAX_EOS + 1;
+    if (except && e->last_n_except)
+      memcpy(e->last_except, except, e->last_n_except * sizeof *except);
+    if (e->except_script && e->except_script_i < e->except_script_n)
+    {
+      *id = e->except_script[e->except_script_i++];
+      return true;
+    }
+  }
   *id = 2;
   return true;
 }
@@ -912,7 +950,7 @@ static char *run_session_after(Osmos *eng, int lanes, bool framed, const char *r
                                int want_errs, int *rc_out, uint32_t *leftover_imgs)
 {
   Server sv = {0};
-  sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64;
+  sv.e = eng, sv.max_ctx = 4096, sv.max_tokens = 1024, sv.round_tokens = 64, sv.vocab = eng->vocab;
   sv.whole = true, sv.discrete = eng->discrete, sv.kv_pages = eng->kv_pages, sv.kv_page_tokens = eng->kv_page_tokens;
   sv.eos[0] = 1, sv.n_eos = 1, sv.embd = 4, sv.slots = g_session_slots, sv.slot_shared = g_session_slot_shared;
   sv.no_cache_prompt = g_session_no_cache;
@@ -2061,6 +2099,207 @@ static void test_auto_stream_ngram(void)
   printf("  auto stream_ngram (CLI --no-stream-ngram + deterministic VRAM policy) ok\n");
 }
 
+static void extract_toks(const char *out, long long rid, int32_t *dst, int *n_out, int cap)
+{
+  *n_out = 0;
+  char pfx[32];
+  const int pl = snprintf(pfx, sizeof pfx, "T %lld ", rid);
+  for (const char *p = out; p && *p;)
+  {
+    const char *nl = strchr(p, '\n');
+    const size_t len = nl ? (size_t)(nl - p) : strlen(p);
+    if (len > (size_t)pl && !memcmp(p, pfx, (size_t)pl) && *n_out < cap)
+      dst[(*n_out)++] = (int32_t)strtol(p + pl, NULL, 10);
+    p = nl ? nl + 1 : NULL;
+  }
+}
+
+static void test_thinking_budget(void)
+{
+  /* 1) Prompt-opened budget=3, multi-token force=99,100: emits 3 think toks, forces 99,100 in one batch,
+        calls osmos_sample_except banning EOS (1), then emits answer + EOS */
+  {
+    const int32_t sc[] = {10, 11, 12, 77, 1};
+    const int32_t ex[] = {76};
+    Osmos eng = {.kv_pages = 8, .kv_page_tokens = 512, .script = sc, .script_n = 5, .except_script = ex, .except_script_n = 1};
+    const char *in = "GEN 16 rid=1 think_budget=3 think_close=99 think_force=99,100 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 1, 0, &rc);
+    int32_t got[32];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 32);
+    const int32_t want[] = {10, 11, 12, 99, 100, 76, 77, 1};
+    assert(rc == 0 && ng == 8 && memcmp(got, want, sizeof want) == 0);
+    assert(eng.except_calls == 1 && eng.last_n_except == 1 && eng.last_except[0] == 1);
+    assert(eng.max_batch_n == 3); /* [12, 99, 100] in one osmos_batch */
+    free(o);
+  }
+
+  /* 2) Tightest budget=1 right from prefill's first token */
+  {
+    const int32_t sc[] = {10, 1};
+    const int32_t ex[] = {80};
+    Osmos eng = {.kv_pages = 8, .kv_page_tokens = 512, .script = sc, .script_n = 2, .except_script = ex, .except_script_n = 1};
+    const char *in = "GEN 16 rid=1 think_budget=1 think_close=99 think_force=99 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 1, 0, &rc);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {10, 99, 80, 1};
+    assert(rc == 0 && ng == 4 && memcmp(got, want, sizeof want) == 0);
+    free(o);
+  }
+
+  /* 3) Natural close on exact boundary (token 3 == think_close): must NOT inject think_force */
+  {
+    const int32_t sc[] = {10, 11, 99, 80, 1};
+    Osmos eng = {.kv_pages = 8, .kv_page_tokens = 512, .script = sc, .script_n = 5};
+    const char *in = "GEN 16 rid=1 think_budget=3 think_close=99 think_force=99,100 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 1, 0, &rc);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {10, 11, 99, 80, 1};
+    assert(rc == 0 && ng == 5 && memcmp(got, want, sizeof want) == 0 && eng.except_calls == 0);
+    free(o);
+  }
+
+  /* 4) Speculative THINK_WAIT -> THINK_IN -> THINK_FORCE mid-draft rollback + think_ban + think_multi=1 + force2:
+        prefill emits 10 (open[0]); draft block proposes [11, 20, 21, 22, 23]; target accepts all;
+        budget=2 cuts at 21 (rolls back 22,23, never emits them!), forces [50,51,52] banning think_ban=11 & EOS=1,
+        emits 60, then model re-enters open [10,11] (with 11 drafted!) -> immediately forces force2 [50,51,53]
+        with 0 extra think toks! */
+  {
+    /* indexed by generated token position 0..14 (prompt length = 3):
+       0:10, 1:11, 2:20, 3:21, 4:22, 5:23, 6:24, 7:(ex->60), 8:10, 9:11, 10:20, 11:21, 12:(f2), 13:(ex->88), 14:1 */
+    const int32_t psc[] = {10, 11, 20, 21, 22, 23, 24, 99, 10, 11, 20, 21, 99, 99, 1};
+    const int32_t ex[] = {60, 88};
+    Osmos eng = {.kv_pages = 8,
+                 .kv_page_tokens = 512,
+                 .block = 5,
+                 .draft_cnt = 5,
+                 .draft_toks = {11, 20, 21, 22, 23},
+                 .pos_script = psc,
+                 .pos_script_n = 15,
+                 .pos_script_base = 3,
+                 .except_script = ex,
+                 .except_script_n = 2};
+    const char *in = "GEN 32 rid=1 spec=1 think_budget=2 think_close=50 think_open=10,11 "
+                     "think_force=50,51,52 think_ban=11 think_multi=1 think_force2=50,51,53 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 1, 0, &rc);
+    int32_t got[32];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 32);
+    const int32_t want[] = {10, 11, 20, 21, 50, 51, 52, 60, 10, 11, 50, 51, 53, 88, 1};
+    assert(rc == 0 && ng == 15 && memcmp(got, want, sizeof want) == 0);
+    assert(eng.except_calls == 2 && eng.seed_calls > 0);
+    /* second force (force2) bans EOS=1 only, not think_ban=11 */
+    assert(eng.last_n_except == 1 && eng.last_except[0] == 1);
+    free(o);
+  }
+
+  /* 5) KV-full draft-strip to k=0 during multi-token think_force=50,51,52: degrades smoothly to 1 tok/round */
+  {
+    const int32_t sc[] = {10, 11, 1};
+    const int32_t ex[] = {80};
+    Osmos eng = {.kv_pages = 8,
+                 .kv_page_tokens = 512,
+                 .fail_batch_kv_full_if_drafted = true,
+                 .script = sc,
+                 .script_n = 3,
+                 .except_script = ex,
+                 .except_script_n = 1};
+    const char *in = "GEN 16 rid=1 think_budget=2 think_close=50 think_force=50,51,52 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 1, 0, &rc);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {10, 11, 50, 51, 52, 80, 1};
+    assert(rc == 0 && ng == 7 && memcmp(got, want, sizeof want) == 0);
+    assert(eng.except_calls == 1);
+    free(o);
+  }
+
+  /* 6) limit boundary mid-think_force: max_new=4, budget=2, force=50,51,52 -> emits 4 tokens & stops length */
+  {
+    const int32_t sc[] = {10, 11, 12};
+    Osmos eng = {.kv_pages = 8, .kv_page_tokens = 512, .script = sc, .script_n = 3};
+    const char *in = "GEN 4 rid=1 think_budget=2 think_close=50 think_force=50,51,52 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 1, 0, &rc);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {10, 11, 50, 51};
+    assert(rc == 0 && ng == 4 && memcmp(got, want, sizeof want) == 0);
+    assert(strstr(o, "DONE 1 4 3 ") && strstr(o, " length "));
+    free(o);
+  }
+
+  /* 7) Vocab upper-bound validation rejects out-of-range think_* IDs and EOS inside think_force */
+  {
+    Osmos eng = {.kv_pages = 8, .kv_page_tokens = 512, .vocab = 100, .next_tok = 1};
+    const char *in = "GEN 8 rid=1 think_budget=2 think_close=50 think_force=150 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 0, 1, &rc);
+    assert(rc == 0 && strstr(o, "ERR 1 think_* token id past the vocabulary") != NULL);
+    free(o);
+    const char *in_eos = "GEN 8 rid=1 think_budget=2 think_close=50 think_force=50,1 5,6,7\n";
+    o = run_session(&eng, 1, true, in_eos, strlen(in_eos), 0, 1, &rc);
+    assert(rc == 0 && strstr(o, "ERR 1 ") != NULL);
+    free(o);
+  }
+
+  /* 8) Large think_budget > INT_MAX+1 in round_lane_cap must not wrap negative or bypass draft cap */
+  {
+    const int32_t psc[] = {10, 11, 12, 13, 14, 1};
+    Osmos eng = {.kv_pages = 8,
+                 .kv_page_tokens = 512,
+                 .block = 4,
+                 .draft_cnt = 4,
+                 .draft_toks = {11, 12, 13, 14},
+                 .pos_script = psc,
+                 .pos_script_n = 6,
+                 .pos_script_base = 3};
+    const char *in = "GEN 16 rid=1 spec=1 think_budget=2147483649 think_close=50 think_force=50 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 1, 0, &rc);
+    int32_t got[16];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 16);
+    const int32_t want[] = {10, 11, 12, 13, 14, 1};
+    assert(rc == 0 && ng == 6 && memcmp(got, want, sizeof want) == 0);
+    free(o);
+  }
+
+  /* 9) think_multi=1 keeps enforcing budget on a 3rd thinking block via think_force2 */
+  {
+    const int32_t sc[] = {10, 20, 10, 10, 1};
+    const int32_t ex[] = {60, 70, 80};
+    Osmos eng = {.kv_pages = 8,
+                 .kv_page_tokens = 512,
+                 .script = sc,
+                 .script_n = 5,
+                 .except_script = ex,
+                 .except_script_n = 3};
+    const char *in = "GEN 32 rid=1 think_budget=1 think_close=50 think_open=10 "
+                     "think_force=50,51 think_multi=1 think_force2=50,52 5,6,7\n";
+    int rc = -1;
+    char *o = run_session(&eng, 1, true, in, strlen(in), 1, 0, &rc);
+    int32_t got[32];
+    int ng = 0;
+    extract_toks(o, 1, got, &ng, 32);
+    const int32_t want[] = {10, 20, 50, 51, 60, 10, 50, 52, 70, 10, 50, 52, 80, 1};
+    assert(rc == 0 && ng == 14 && memcmp(got, want, sizeof want) == 0 && eng.except_calls == 3);
+    free(o);
+  }
+  printf("  thinking budget (prompt-open, budget=1, exact-close, spec cut+rollback, ban+multi+force2+3rd, kv-strip, limit, large-budget, vocab+eos) ok\n");
+}
+
 int main(void)
 {
   signal(SIGPIPE, SIG_IGN); /* as osmos-serve does */
@@ -2072,6 +2311,7 @@ int main(void)
   test_adapter_cli_overrides();
   test_no_cache_prompt();
   test_auto_stream_ngram();
+  test_thinking_budget();
   test_fit_hint();
   test_images_rows();
   test_multi_and_round();

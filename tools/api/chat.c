@@ -65,8 +65,9 @@ static LimitStatus check_prompt_limit(Engine *e, size_t n, uint64_t *lim_out, un
   return LIM_OK;
 }
 
-static int32_t *with_images(Api *a, int client_fd, int32_t *ids, size_t *n, unsigned *mark, ApiImages *im, Run **run,
-                            GenImg **at, ImgErr *err_kind, char err[OSMOS_ERR])
+static int32_t *with_images(Api *a, int client_fd, int32_t *ids, size_t *n, unsigned *mark, ApiImages *im,
+                            bool check_lim, Run **run, GenImg **at, uint64_t *lim_out, ImgErr *err_kind,
+                            char err[OSMOS_ERR])
 {
   *err_kind = IMG_OK;
   size_t pads = 0, rows = 0;
@@ -122,11 +123,16 @@ static int32_t *with_images(Api *a, int client_fd, int32_t *ids, size_t *n, unsi
   if (*n - pads > (size_t)UINT32_MAX - rows)
     return *err_kind = IMG_OVER, free(ids), osmos_fail(err, "the prompt with images exceeds maximum length"), NULL;
   const size_t total = *n - pads + rows;
-  const LimitStatus ls = check_prompt_limit(&a->engine, total, NULL, NULL, NULL, err);
-  if (ls != LIM_OK)
+  if (check_lim)
   {
-    *err_kind = ls == LIM_LOADING ? IMG_LOADING : ls == LIM_OVER ? IMG_OVER : IMG_SERVER_ERR;
-    return free(ids), NULL;
+    const LimitStatus ls = check_prompt_limit(&a->engine, total, lim_out, NULL, NULL, err);
+    if (ls != LIM_OK)
+    {
+      if (ls == LIM_OVER)
+        *n = total;
+      *err_kind = ls == LIM_LOADING ? IMG_LOADING : ls == LIM_OVER ? IMG_OVER : IMG_SERVER_ERR;
+      return free(ids), NULL;
+    }
   }
   int32_t *out = malloc(total * sizeof *out);
   *at = calloc(im->n, sizeof **at);
@@ -220,6 +226,172 @@ size_t reply_reasoning_tokens(const Answer *s, const Request *rq)
   return rtoks;
 }
 
+ChatPrepErr chat_prepare(Api *a, int client_fd, Request *rq, bool count_only, Run **run_out, size_t *n_out,
+                         uint64_t *lim_out, char err[OSMOS_ERR])
+{
+  if (run_out)
+    *run_out = NULL;
+  if (n_out)
+    *n_out = 0;
+  if (lim_out)
+    *lim_out = 0;
+  const size_t budget = a->tree_max ? a->tree_max : API_TREE_MAX;
+  if (rq->mode == CHAT_THINKING && !rq->effort_given && a->has_default_effort)
+  {
+    if (a->reasoning_effort[0] && !rq->level[0])
+      snprintf(rq->level, sizeof rq->level, "%s", a->reasoning_effort);
+    if (a->default_effort > 0)
+      rq->effort = a->default_effort;
+    if (a->default_effort_value && !rq->effort_value)
+    {
+      size_t rem = budget;
+      rq->effort_value = json_clone_within(a->default_effort_value, &rem, NULL);
+      if (!rq->effort_value)
+        return osmos_fail(err, "out of memory"), CHAT_PREP_SERVER_ERR;
+    }
+  }
+  GenThink think = {0};
+  think.close = -1, think.ban = -1;
+  if (!count_only && !dialect_think_budget(a->d, a->tok, rq, &think, err))
+    return CHAT_PREP_SERVER_ERR;
+  ApiImages im;
+  bool img_oom = false;
+  size_t *img_order = NULL;
+  if (a->d->msg_order && rq->messages && rq->messages->type == JSON_ARRAY && rq->messages->n)
+  {
+    img_order = malloc(rq->messages->n * sizeof *img_order);
+    if (!img_order || !a->d->msg_order(rq->messages, img_order, err))
+      return free(img_order), osmos_fail(err, "%s", err[0] ? err : "out of memory"), CHAT_PREP_SERVER_ERR;
+  }
+  const bool img_ok = api_images_read_ordered(&a->vision, rq->messages, img_order, &im, &img_oom, err);
+  free(img_order);
+  if (!img_ok)
+    return img_oom ? CHAT_PREP_SERVER_ERR : CHAT_PREP_BAD_IMG;
+  size_t n = 0;
+  unsigned mark = 0;
+  bool prompt_oom = false;
+  int32_t *ids = count_only ? prompt_ids(a, rq, &n, &prompt_oom, err) : prompt_build(a, rq, &n, &mark, &prompt_oom, err);
+  Run *pre = NULL;
+  GenImg *spans = NULL;
+  ImgErr img_err = IMG_OK;
+  if (ids && im.n)
+    ids = with_images(a, client_fd, ids, &n, &mark, &im, !count_only, &pre, &spans, lim_out, &img_err, err);
+  else if (ids && a->vision.pad >= 0)
+  {
+    for (size_t i = 0; i < n; i++)
+      if (ids[i] == a->vision.pad)
+      {
+        free(ids), ids = NULL, img_err = IMG_REFUSED;
+        osmos_fail(err, "the prompt has an image placeholder without an image");
+        break;
+      }
+  }
+  if (n_out)
+    *n_out = n;
+  if (count_only)
+  {
+    const bool have_ids = ids != NULL;
+    if (pre)
+      (void)engine_stop(&a->engine, pre), engine_release(&a->engine, pre);
+    free(ids), free(spans), api_images_free(&im);
+    if (have_ids)
+      return CHAT_PREP_OK;
+    if (img_err == IMG_GONE)
+      return CHAT_PREP_GONE;
+    if (img_err == IMG_REFUSED)
+      return CHAT_PREP_BAD_IMG;
+    if (img_err == IMG_OVER)
+      return CHAT_PREP_OVER_CTX;
+    if (img_err == IMG_BUSY)
+      return CHAT_PREP_BUSY;
+    if (img_err == IMG_LOADING)
+      return CHAT_PREP_LOADING;
+    return prompt_oom || img_err == IMG_SERVER_ERR || img_err == IMG_OOM ? CHAT_PREP_SERVER_ERR : CHAT_PREP_BAD_REQ;
+  }
+  bool loading = img_err == IMG_LOADING, over = img_err == IMG_OVER;
+  const bool busy = img_err == IMG_BUSY, img_gone = img_err == IMG_GONE;
+  bool server_err = img_err == IMG_SERVER_ERR || img_err == IMG_OOM || prompt_oom;
+  const bool refused = img_err == IMG_REFUSED;
+  if (ids)
+  {
+    unsigned ctx = 0;
+    uint64_t kvt = 0, lim = 0;
+    const LimitStatus ls = check_prompt_limit(&a->engine, n, &lim, &ctx, &kvt, err);
+    if (lim_out)
+      *lim_out = lim;
+    if (ls != LIM_OK)
+    {
+      free(ids), ids = NULL;
+      if (ls == LIM_LOADING)
+        loading = true;
+      else if (ls == LIM_OVER)
+        over = true;
+      else
+        server_err = true;
+    }
+    else if ((rq->max_tokens && n + rq->max_tokens > lim) || (!rq->max_tokens && kvt && kvt < ctx))
+      rq->max_tokens = (unsigned)(lim - n);
+  }
+  if (ids && think.budget && !think.n_open && !dialect_prompt_opened_think(a->d, a->tok, ids, n))
+    memset(&think, 0, sizeof think), think.close = -1, think.ban = -1;
+  const Sampling samp = {rq->temperature, rq->top_p, rq->min_p, rq->seed, rq->top_k};
+  const GenThink *tp = think.budget ? &think : NULL;
+  Run *r = !ids ? NULL
+           : pre ? (engine_gen(&a->engine, pre, ids, n, rq->max_tokens, mark, rq->no_cache, &samp, tp, spans, im.n), pre)
+                 : engine_run(&a->engine, ids, n, rq->max_tokens, mark, rq->no_cache, &samp, tp, err);
+  const uint64_t phash =
+      r && rq->loop.has_assistant ? prompt_hash_ids(ids, n, &samp, rq->reasoning_budget_tokens, spans, im.n) : 0;
+  if (ids && !r)
+  {
+    if (!strcmp(err, "out of memory") || !strcmp(err, "the engine exited"))
+      server_err = true;
+    else if (strstr(err, "not ready"))
+      loading = true;
+    else
+      server_err = true;
+  }
+  if (pre && !r)
+    (void)engine_stop(&a->engine, pre), engine_release(&a->engine, pre);
+  free(ids), free(spans), api_images_free(&im);
+  if (!r)
+  {
+    if (img_gone)
+      return CHAT_PREP_GONE;
+    if (refused)
+      return CHAT_PREP_BAD_IMG;
+    if (over)
+      return CHAT_PREP_OVER_CTX;
+    if (server_err)
+      return CHAT_PREP_SERVER_ERR;
+    if (busy)
+      return CHAT_PREP_BUSY;
+    return loading ? CHAT_PREP_LOADING : CHAT_PREP_BAD_REQ;
+  }
+  /* check for immediate local error from engine_gen (e.g. OOM or closed pipe) BEFORE opening 200 OK SSE */
+  pthread_mutex_lock(&r->mu);
+  const bool imm_err = r->done && !strcmp(r->finish, "error");
+  if (imm_err)
+    snprintf(err, OSMOS_ERR, "%s", r->err[0] ? r->err : "engine error");
+  pthread_mutex_unlock(&r->mu);
+  if (imm_err)
+    return engine_release(&a->engine, r), CHAT_PREP_SERVER_ERR;
+  if (rq->loop.has_assistant)
+  {
+    rq->loop.prompt_repeats = prompt_record(a, phash, n);
+    if (rq->loop.prompt_repeats >= LOOP_PROMPT_REPEATS)
+      rq->loop.stuck = true;
+  }
+  if (rq->loop.stuck)
+  {
+    engine_note_stuck(&a->engine);
+    fprintf(stderr, "osmos-api: request %lld: loop stuck (turns=%u text=%u calls=%u unchanged=%u prompt=%u)\n", r->rid,
+            rq->loop.turns_without_call, rq->loop.assistant_repeats, rq->loop.repeat_count, rq->loop.unchanged_repeats,
+            rq->loop.prompt_repeats);
+  }
+  *run_out = r;
+  return CHAT_PREP_OK;
+}
+
 void api_chat(Api *a, Http *h)
 {
   char err[OSMOS_ERR] = "", jerr[OSMOS_ERR] = "";
@@ -240,150 +412,26 @@ void api_chat(Api *a, Http *h)
     http_error(h, 400, err);
     return;
   }
-  if (rq.mode == CHAT_THINKING && !rq.effort_given && a->has_default_effort)
-  {
-    if (a->reasoning_effort[0] && !rq.level[0])
-      snprintf(rq.level, sizeof rq.level, "%s", a->reasoning_effort);
-    if (a->default_effort > 0)
-      rq.effort = a->default_effort;
-    if (a->default_effort_value && !rq.effort_value)
-    {
-      size_t rem = budget;
-      rq.effort_value = json_clone_within(a->default_effort_value, &rem, NULL);
-      if (!rq.effort_value)
-      {
-        http_error(h, 500, "out of memory");
-        request_free(&rq);
-        return;
-      }
-    }
-  }
-  ApiImages im;
-  bool img_oom = false;
-  size_t *img_order = NULL;
-  if (a->d->msg_order && rq.messages && rq.messages->type == JSON_ARRAY && rq.messages->n)
-  {
-    img_order = malloc(rq.messages->n * sizeof *img_order);
-    if (!img_order || !a->d->msg_order(rq.messages, img_order, err))
-    {
-      free(img_order);
-      http_error(h, 500, err[0] ? err : "out of memory");
-      request_free(&rq);
-      return;
-    }
-  }
-  const bool img_ok = api_images_read_ordered(&a->vision, rq.messages, img_order, &im, &img_oom, err);
-  free(img_order);
-  if (!img_ok)
-  {
-    if (img_oom)
-      http_error(h, 500, err);
-    else
-      http_error_code(h, 400, err, "messages", "invalid_image");
-    request_free(&rq);
-    return;
-  }
+  Run *r = NULL;
   size_t n = 0;
-  unsigned mark = 0;
-  bool prompt_oom = false;
-  int32_t *ids = prompt_build(a, &rq, &n, &mark, &prompt_oom, err);
-  Run *pre = NULL;
-  GenImg *spans = NULL;
-  ImgErr img_err = IMG_OK;
-  if (ids && im.n)
-    ids = with_images(a, h->fd, ids, &n, &mark, &im, &pre, &spans, &img_err, err);
-  else if (ids && a->vision.pad >= 0)
+  const ChatPrepErr pe = chat_prepare(a, h->fd, &rq, false, &r, &n, NULL, err);
+  if (pe != CHAT_PREP_OK)
   {
-    for (size_t i = 0; i < n; i++)
-      if (ids[i] == a->vision.pad)
-      {
-        free(ids), ids = NULL, img_err = IMG_REFUSED;
-        osmos_fail(err, "the prompt has an image placeholder without an image");
-        break;
-      }
-  }
-  bool loading = img_err == IMG_LOADING, over = img_err == IMG_OVER;
-  const bool busy = img_err == IMG_BUSY, img_gone = img_err == IMG_GONE;
-  bool server_err = img_err == IMG_SERVER_ERR || img_err == IMG_OOM || prompt_oom;
-  const bool refused = img_err == IMG_REFUSED;
-  if (ids)
-  {
-    unsigned ctx = 0;
-    uint64_t kvt = 0, lim = 0;
-    const LimitStatus ls = check_prompt_limit(&a->engine, n, &lim, &ctx, &kvt, err);
-    if (ls != LIM_OK)
-    {
-      free(ids), ids = NULL;
-      if (ls == LIM_LOADING)
-        loading = true;
-      else if (ls == LIM_OVER)
-        over = true;
-      else
-        server_err = true;
-    }
-    else if ((rq.max_tokens && n + rq.max_tokens > lim) || (!rq.max_tokens && kvt && kvt < ctx))
-      rq.max_tokens = (unsigned)(lim - n);
-  }
-  const Sampling samp = {rq.temperature, rq.top_p, rq.min_p, rq.seed, rq.top_k};
-  Run *r = !ids ? NULL
-           : pre ? (engine_gen(&a->engine, pre, ids, n, rq.max_tokens, mark, rq.no_cache, &samp, spans, im.n), pre)
-                 : engine_run(&a->engine, ids, n, rq.max_tokens, mark, rq.no_cache, &samp, err);
-  const uint64_t phash = r && rq.loop.has_assistant ? prompt_hash_ids(ids, n, &samp, spans, im.n) : 0;
-  if (ids && !r)
-  {
-    if (!strcmp(err, "out of memory") || !strcmp(err, "the engine exited"))
-      server_err = true;
-    else if (strstr(err, "not ready"))
-      loading = true;
-    else
-      server_err = true;
-  }
-  if (pre && !r)
-    (void)engine_stop(&a->engine, pre), engine_release(&a->engine, pre);
-  free(ids), free(spans), api_images_free(&im);
-  if (!r)
-  {
-    if (img_gone)
-      ; /* client disconnected during image staging */
-    else if (refused)
+    if (pe == CHAT_PREP_GONE)
+      ;
+    else if (pe == CHAT_PREP_BAD_IMG)
       http_error_code(h, 400, err, "messages", "invalid_image");
-    else if (over)
+    else if (pe == CHAT_PREP_OVER_CTX)
       http_error_code(h, 400, err, "messages", "context_length_exceeded");
-    else if (server_err)
+    else if (pe == CHAT_PREP_SERVER_ERR)
       http_error(h, 500, err);
-    else if (busy)
+    else if (pe == CHAT_PREP_BUSY)
       http_error_head(h, 503, err, NULL, NULL, API_RETRY_AFTER_BUSY_POOL);
     else
-      http_error_head(h, loading ? 503 : 400, err, NULL, NULL, loading ? API_RETRY_AFTER_CHAT_LOAD : NULL);
+      http_error_head(h, pe == CHAT_PREP_LOADING ? 503 : 400, err, NULL, NULL,
+                      pe == CHAT_PREP_LOADING ? API_RETRY_AFTER_CHAT_LOAD : NULL);
     request_free(&rq);
     return;
-  }
-  /* check for immediate local error from engine_gen (e.g. OOM or closed pipe) BEFORE opening 200 OK SSE */
-  pthread_mutex_lock(&r->mu);
-  const bool imm_err = r->done && !strcmp(r->finish, "error");
-  char imm_why[OSMOS_ERR] = "";
-  if (imm_err)
-    snprintf(imm_why, sizeof imm_why, "%s", r->err[0] ? r->err : "engine error");
-  pthread_mutex_unlock(&r->mu);
-  if (imm_err)
-  {
-    http_error(h, 500, imm_why);
-    request_free(&rq);
-    engine_release(&a->engine, r);
-    return;
-  }
-  if (rq.loop.has_assistant)
-  {
-    rq.loop.prompt_repeats = prompt_record(a, phash, n);
-    if (rq.loop.prompt_repeats >= LOOP_PROMPT_REPEATS)
-      rq.loop.stuck = true;
-  }
-  if (rq.loop.stuck)
-  {
-    engine_note_stuck(&a->engine);
-    fprintf(stderr, "osmos-api: request %lld: loop stuck (turns=%u text=%u calls=%u unchanged=%u prompt=%u)\n", r->rid,
-            rq.loop.turns_without_call, rq.loop.assistant_repeats, rq.loop.repeat_count, rq.loop.unchanged_repeats,
-            rq.loop.prompt_repeats);
   }
   Answer s = {.fd = h->fd,
               .http = h,

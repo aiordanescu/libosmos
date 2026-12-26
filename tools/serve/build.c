@@ -167,7 +167,9 @@ static void sized_unbuild(void *ctx)
 
 bool serve_build(Server *sv, Conv *conv, int lanes, const OsmosModel *m, OsmosOptions o, char err[OSMOS_ERR])
 {
-  const bool streams = osmos_facts(m).streams;
+  const OsmosFacts facts = osmos_facts(m);
+  sv->vocab = facts.vocab;
+  const bool streams = facts.streams;
   if (o.budget || !streams || (o.int4 && !o.int4_dense) || (o.devices && o.devices[0]))
   {
     if (!o.budget && streams)

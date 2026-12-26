@@ -149,10 +149,11 @@ static const char *const kFields[] = {
     "messages",          "temperature",          "top_p",       "top_k",         "min_p",        "seed",
     "stop",              "n",                    "presence_penalty", "frequency_penalty", "top_logprobs",
     "repetition_penalty", "logit_bias",          "logprobs",    "tools",         "tool_choice",
-    "thinking",          "reasoning_effort",     "reasoning",   "chat_template_kwargs", "osmos", "max_tokens",
-    "max_completion_tokens", "stream",           "stream_options", "response_format", "model",
-    "user",              "safety_identifier",    "prompt_cache_key", "service_tier", "modalities",
-    "parallel_tool_calls", "metadata",           "store",       "cache_prompt",
+    "thinking",          "reasoning_effort",     "reasoning",   "reasoning_budget_tokens", "chat_template_kwargs",
+    "osmos",             "max_tokens",           "max_completion_tokens", "stream",        "stream_options",
+    "response_format",   "model",                "user",        "safety_identifier",       "prompt_cache_key",
+    "service_tier",      "modalities",           "parallel_tool_calls", "metadata",        "store",
+    "cache_prompt",
 };
 
 bool request_field_known(const char *name)
@@ -308,10 +309,30 @@ static bool validate_thinking(const Json *body, const Dialect *d, const ApiIgnor
   const Json *th = json_get(body, "thinking"), *kw = json_get(body, "chat_template_kwargs");
   if (th && th->type != JSON_NULL && th->type != JSON_OBJECT)
     return osmos_fail(err, "thinking: an object (e.g. {\"type\": \"disabled\"})");
-  static const char *const kThinkingKeys[] = {"type"};
-  if (!keys_allowed(th, "thinking", kThinkingKeys, 1, err))
+  static const char *const kThinkingKeys[] = {"type", "budget_tokens"};
+  if (!keys_allowed(th, "thinking", kThinkingKeys, 2, err))
     return false;
   const Json *tt = th && th->type == JSON_OBJECT ? json_get(th, "type") : NULL;
+  const Json *tbt = th && th->type == JSON_OBJECT ? json_get(th, "budget_tokens") : NULL;
+  const Json *rbt = json_get(body, "reasoning_budget_tokens");
+  unsigned budget_v = 0;
+  bool has_tbt = false, has_rbt = false;
+  if (tbt && tbt->type != JSON_NULL)
+  {
+    long long bv = 0;
+    if (!json_num_i64(tbt, 1, REQ_MAX_TOKENS_CAP, &bv))
+      return osmos_fail(err, "thinking.budget_tokens: a positive integer (1..%u)", REQ_MAX_TOKENS_CAP);
+    budget_v = (unsigned)bv, has_tbt = true;
+  }
+  if (rbt && rbt->type != JSON_NULL)
+  {
+    long long bv = 0;
+    if (!json_num_i64(rbt, 1, REQ_MAX_TOKENS_CAP, &bv))
+      return osmos_fail(err, "reasoning_budget_tokens: a positive integer (1..%u)", REQ_MAX_TOKENS_CAP);
+    if (has_tbt)
+      return osmos_fail(err, "conflict thinking settings: set reasoning_budget_tokens or thinking.budget_tokens, not both");
+    budget_v = (unsigned)bv, has_rbt = true;
+  }
   bool tt_en = false, tt_dis = false;
   if (tt && tt->type != JSON_NULL)
   {
@@ -385,6 +406,9 @@ static bool validate_thinking(const Json *body, const Dialect *d, const ApiIgnor
   }
   else
     r->mode = forced_off ? CHAT_PLAIN : CHAT_THINKING;
+  if ((has_tbt || has_rbt) && r->mode == CHAT_PLAIN)
+    return osmos_fail(err, "conflict thinking settings: thinking budget set while thinking is disabled");
+  r->reasoning_budget_tokens = budget_v;
   return true;
 }
 

@@ -192,12 +192,15 @@ unsigned prompt_next_mark(Api *a, const Request *rq, const int32_t *ids, size_t 
   return m;
 }
 
-/* 64-bit FNV-1a over token IDs, image span hashes (A10), and sampling parameters (reuses osmos/model/fnv.h) */
-uint64_t prompt_hash_ids(const int32_t *ids, size_t n, const Sampling *s, const GenImg *spans, size_t n_spans)
+/* 64-bit FNV-1a over token IDs, image span hashes (A10), thinking budget, and sampling parameters */
+uint64_t prompt_hash_ids(const int32_t *ids, size_t n, const Sampling *s, uint32_t think_budget, const GenImg *spans,
+                         size_t n_spans)
 {
   uint64_t h = fnv(ids, (uint64_t)(n * sizeof *ids), FNV_SEED);
   for (size_t i = 0; i < n_spans; i++)
     h = fnv_u64(spans[i].hash, fnv_u64(spans[i].at, h));
+  if (think_budget)
+    h = fnv_u64(think_budget, h);
   if (s->temperature > 0)
   {
     const double v[3] = {s->temperature, s->top_p, s->min_p};

@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "answer.h"
+#include "anthropic.h"
 #include "api.h"
 #include "api_util.h"
 #include "cli.h"
@@ -645,13 +646,15 @@ static void test_0313_auth_and_argv_scrub(void)
 }
 
 /* 0.31.3: pre-routing method/route refusal BEFORE http_read_body (no 100 Continue, no 128 MiB body reads) */
-static void run_route_probe(Api *a, const char *req, char *resp, size_t resp_cap)
+static void run_route_probe_opt(Api *a, const char *req, bool close_wr, char *resp, size_t resp_cap)
 {
   int sv[2];
   CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
   const size_t n = strlen(req);
   CHECK(send(sv[1], req, n, 0) == (ssize_t)n);
-  /* intentionally do NOT close sv[1] yet so if server tried to read a 10MB body it would stall/send 100 Continue */
+  if (close_wr)
+    shutdown(sv[1], SHUT_WR);
+  /* when !close_wr, do NOT close sv[1] yet so if server tried to read a 10MB body it would stall/send 100 Continue */
   Http h = {.fd = sv[0], .body_max = API_BODY_MAX};
   server_handle_conn(a, &h);
   free(h.body);
@@ -669,6 +672,16 @@ static void run_route_probe(Api *a, const char *req, char *resp, size_t resp_cap
   resp[got] = 0;
   close(sv[0]);
   close(sv[1]);
+}
+
+static void run_route_probe(Api *a, const char *req, char *resp, size_t resp_cap)
+{
+  run_route_probe_opt(a, req, false, resp, resp_cap);
+}
+
+static void run_route_probe_eof(Api *a, const char *req, char *resp, size_t resp_cap)
+{
+  run_route_probe_opt(a, req, true, resp, resp_cap);
 }
 
 static void test_0313_preroute_and_dead_engine(void)
@@ -1063,7 +1076,7 @@ typedef struct GenThreadArg
 static void *gen_writer_thread(void *arg)
 {
   GenThreadArg *g = arg;
-  engine_gen(g->e, g->r, g->ids, g->n, 10, 0, false, NULL, NULL, 0);
+  engine_gen(g->e, g->r, g->ids, g->n, 10, 0, false, NULL, NULL, NULL, 0);
   return NULL;
 }
 
@@ -2395,6 +2408,507 @@ static void test_0371_cache_prompt(void)
   printf("  0.37.1 cache_prompt request, config, CLI & argv forwarding ok\n");
 }
 
+static void test_allow_host_and_x_api_key(void)
+{
+  /* 1. server_valid_allow_host matrix */
+  const char *good[] = {"llm.example.com",     "api-1.tail1234.ts.net", "host.docker.internal", "10.0.0.5",
+                        "llm.example.com:8443", "[::1]",                "[fd00::1]",            "[fd00::1]:8091",
+                        "mybox",                "a.b:1",                "a.b:65535"};
+  for (size_t i = 0; i < sizeof good / sizeof *good; i++)
+    CHECK(server_valid_allow_host(good[i]));
+
+  char over256[260];
+  memset(over256, 'a', 256), over256[256] = 0;
+  const char *bad[] = {NULL,
+                       "",
+                       "*",
+                       "*.example.com",
+                       "foo*",
+                       "http://llm.example.com",
+                       "https://llm.example.com",
+                       "llm.example.com/",
+                       "llm.example.com/v1",
+                       "llm.example.com?a=1",
+                       "llm.example.com#x",
+                       "user@llm.example.com",
+                       "llm.example.com:0",
+                       "llm.example.com:080",
+                       "llm.example.com:65536",
+                       "llm.example.com:",
+                       "llm.example.com:-1",
+                       "llm.example.com:+80",
+                       "llm.example.com:abc",
+                       "a,b",
+                       "a b",
+                       "a\r\nb",
+                       ".",
+                       "..",
+                       ".example.com",
+                       "example.com.",
+                       "a..b",
+                       "-bad",
+                       "bad-",
+                       "fd00::1",
+                       "::1",
+                       "[]",
+                       "[:::1]",
+                       "[fd00::1",
+                       "[fe80::1%eth0]",
+                       "[fd00::1]:0",
+                       "[fd00::1]:65536",
+                       over256};
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
+    CHECK(!server_valid_allow_host(bad[i]));
+
+  /* 2. cli_parse repeatable --allow-host, cap at 16, and --api-key scrub on invalid --allow-host */
+  {
+    ApiCli cli;
+    char *av[] = {"osmos-api", "--allow-host", "llm.example.com", "--allow-host=pin.lan:8443",
+                  "--allow-host", "[fd00::1]"};
+    CHECK(cli_parse(6, av, &cli) && cli.n_allow_hosts == 3);
+    CHECK(!strcmp(cli.allow_hosts[0], "llm.example.com"));
+    CHECK(!strcmp(cli.allow_hosts[1], "pin.lan:8443"));
+    CHECK(!strcmp(cli.allow_hosts[2], "[fd00::1]"));
+
+    char secret[] = "top-secret-key";
+    char *bad_av[] = {"osmos-api", "--api-key", secret, "--allow-host", "*.evil.com"};
+    CHECK(!cli_parse(5, bad_av, &cli));
+    CHECK(secret[0] == '\0'); /* scrubbed on error */
+
+    char *cap_av[1 + (API_HOSTS_MAX + 1) * 2];
+    cap_av[0] = "osmos-api";
+    for (int i = 0; i < API_HOSTS_MAX + 1; i++)
+      cap_av[1 + 2 * i] = "--allow-host", cap_av[2 + 2 * i] = "a.lan";
+    CHECK(cli_parse(1 + API_HOSTS_MAX * 2, cap_av, &cli) && cli.n_allow_hosts == API_HOSTS_MAX);
+    CHECK(!cli_parse(1 + (API_HOSTS_MAX + 1) * 2, cap_av, &cli));
+  }
+
+  /* 3. Route-level Host enforcement (loopback + non-loopback) & x-api-key auth */
+  Api a = {0};
+  a.loopback = true, a.port_bound = 8091;
+  snprintf(a.host_bound, sizeof a.host_bound, "127.0.0.1");
+  snprintf(a.model, sizeof a.model, "m");
+  snprintf(a.api_key, sizeof a.api_key, "sk-test-secret-123");
+  a.allow_hosts[0] = "llm.example.com";
+  a.allow_hosts[1] = "pin.example.com:8443";
+  a.allow_hosts[2] = "[fd00::1]";
+  a.allow_hosts[3] = "[fd00::2]:9000";
+  a.n_allow_hosts = 4;
+  a.allow[0] = "https://ui.example.com";
+  a.n_allow = 1;
+  pthread_mutex_init(&a.engine.mu, NULL);
+  pthread_mutex_init(&a.engine.wmu, NULL);
+  a.engine.in_fd = a.engine.out_fd = -1;
+  a.engine.ready = true;
+
+  char resp[2048];
+  /* Bare allowed host: case-insensitive, any valid port or omitted; suffix/subdomain/bad port refused */
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: llm.example.com\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: LLM.EXAMPLE.COM:443\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: llm.example.com.evil.com\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: sub.llm.example.com\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: llm.example.com:0\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: llm.example.com:65536\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: llm.example.com:\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+
+  /* Pinned host:port: exact port only (case-insensitive host) */
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: PIN.EXAMPLE.COM:8443\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: pin.example.com\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: pin.example.com:8091\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+
+  /* Bracketed IPv6 bare vs pinned */
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: [FD00::1]\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: [fd00::1]:443\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: fd00::1\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: [fd00::2]:9000\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: [fd00::2]\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+
+  /* Loopback still works; disallowed Host with allowed Origin on OPTIONS still returns 403 */
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: localhost:8091\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a,
+                      "OPTIONS /v1/models HTTP/1.1\r\nHost: evil.example\r\nOrigin: https://ui.example.com\r\n\r\n",
+                      resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+
+  /* Non-loopback with --allow-host enforces allowlist (never adds 0.0.0.0); without --allow-host allows any */
+  a.loopback = false;
+  snprintf(a.host_bound, sizeof a.host_bound, "0.0.0.0");
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: llm.example.com\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: 0.0.0.0:8091\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "403 Forbidden") != NULL);
+  a.n_allow_hosts = 0;
+  run_route_probe_eof(&a, "GET /health HTTP/1.1\r\nHost: anything.example\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  a.loopback = true;
+
+  /* 4. x-api-key auth (case-insensitive header, constant-time, dup/empty/overlong, dual-header smuggling) */
+  run_route_probe_eof(&a, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nx-api-key: sk-test-secret-123\r\n\r\n", resp,
+                      sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nX-Api-Key: sk-test-secret-123\r\n\r\n", resp,
+                      sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nx-api-key: Bearer sk-test-secret-123\r\n\r\n",
+                      resp, sizeof resp);
+  CHECK(strstr(resp, "401 Unauthorized") != NULL && strstr(resp, "WWW-Authenticate: Bearer") != NULL);
+  run_route_probe_eof(&a, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nx-api-key: wrong\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "401 Unauthorized") != NULL);
+  run_route_probe_eof(&a, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nx-api-key:\r\n\r\n", resp, sizeof resp);
+  CHECK(strstr(resp, "401 Unauthorized") != NULL);
+  /* Duplicate x-api-key -> 401 even when both match */
+  run_route_probe_eof(&a,
+                      "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nx-api-key: sk-test-secret-123\r\n"
+                      "x-api-key: sk-test-secret-123\r\n\r\n",
+                      resp, sizeof resp);
+  CHECK(strstr(resp, "401 Unauthorized") != NULL);
+  /* Both valid -> 200; mismatched companion or duplicate companion -> 401 */
+  run_route_probe_eof(&a,
+                      "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-test-secret-123\r\n"
+                      "x-api-key: sk-test-secret-123\r\n\r\n",
+                      resp, sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  run_route_probe_eof(&a,
+                      "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-test-secret-123\r\n"
+                      "x-api-key: wrong\r\n\r\n",
+                      resp, sizeof resp);
+  CHECK(strstr(resp, "401 Unauthorized") != NULL);
+  run_route_probe_eof(&a,
+                      "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n"
+                      "x-api-key: sk-test-secret-123\r\n\r\n",
+                      resp, sizeof resp);
+  CHECK(strstr(resp, "401 Unauthorized") != NULL);
+  run_route_probe_eof(&a,
+                      "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer sk-test-secret-123\r\n"
+                      "x-api-key:\r\n\r\n",
+                      resp, sizeof resp);
+  CHECK(strstr(resp, "401 Unauthorized") != NULL);
+  /* Auth disabled: dummy x-api-key passes */
+  a.api_key[0] = 0;
+  run_route_probe_eof(&a, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nx-api-key: anything\r\n\r\n", resp,
+                      sizeof resp);
+  CHECK(strstr(resp, "200 OK") != NULL);
+  pthread_mutex_destroy(&a.engine.mu);
+  pthread_mutex_destroy(&a.engine.wmu);
+  printf("  --allow-host validation/matching & x-api-key constant-time auth ok\n");
+}
+
+static void test_thinking_budget_request(void)
+{
+  const Dialect *ds = dialect_of("deepseek41", NULL, NULL);
+  const Dialect *muse = dialect_of("muse-glimmer", NULL, NULL);
+  assert(ds && muse);
+  char err[OSMOS_ERR] = "";
+  Request rq;
+  const char *ok_cases[] = {
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_budget_tokens\":256}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":128}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"budget_tokens\":64}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_budget_tokens\":null}",
+  };
+  const unsigned want_b[] = {256, 128, 64, 0};
+  for (size_t i = 0; i < sizeof ok_cases / sizeof *ok_cases; i++)
+  {
+    Json *b = json_parse(ok_cases[i], strlen(ok_cases[i]), err);
+    assert(b && request_read(b, ds, false, false, 0, 1, 0, NULL, &rq, err));
+    assert(rq.reasoning_budget_tokens == want_b[i] && rq.mode == CHAT_THINKING);
+    request_free(&rq), json_free(b);
+  }
+  /* Muse-Glimmer accepts reasoning_budget_tokens alongside reasoning_effort */
+  {
+    const char *s = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"low\","
+                    "\"reasoning_budget_tokens\":512}";
+    Json *b = json_parse(s, strlen(s), err);
+    assert(b && request_read(b, muse, false, false, 0, 1, 0, NULL, &rq, err));
+    assert(rq.reasoning_budget_tokens == 512 && !strcmp(rq.level, "low"));
+    request_free(&rq), json_free(b);
+  }
+  /* Fail-closed invalid & conflicting budget combinations */
+  const char *bad_cases[] = {
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_budget_tokens\":0}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_budget_tokens\":-10}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_budget_tokens\":1.5}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_budget_tokens\":\"100\"}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":0}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":100}}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_effort\":\"none\",\"reasoning_budget_tokens\":64}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"chat_template_kwargs\":{\"enable_thinking\":false},\"reasoning_budget_tokens\":64}",
+      "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"reasoning_budget_tokens\":64,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":64}}",
+  };
+  for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
+  {
+    Json *b = json_parse(bad_cases[i], strlen(bad_cases[i]), err);
+    assert(b && !request_read(b, ds, false, false, 0, 1, 0, NULL, &rq, err) && err[0]);
+    json_free(b);
+  }
+  /* prompt_hash_ids differentiates distinct budgets */
+  const int32_t ids[] = {1, 2, 3};
+  const Sampling samp = {0, 1, 0, 0, 0};
+  const uint64_t h0 = prompt_hash_ids(ids, 3, &samp, 0, NULL, 0);
+  const uint64_t h1 = prompt_hash_ids(ids, 3, &samp, 64, NULL, 0);
+  const uint64_t h2 = prompt_hash_ids(ids, 3, &samp, 128, NULL, 0);
+  assert(h0 != h1 && h1 != h2 && h0 != h2);
+  printf("  thinking budget request validation & prompt hash ok\n");
+}
+
+static void test_anthropic_api(void)
+{
+  const Dialect *ds = dialect_of("deepseek41", NULL, NULL);
+  const Dialect *muse = dialect_of("muse-glimmer", NULL, NULL);
+  const Dialect *q4 = dialect_of("qwen4exp", "qwen4", NULL);
+  assert(ds && muse && q4);
+  char err[OSMOS_ERR] = "";
+  Request rq;
+
+  /* 1) System blocks + multi-turn assistant thinking/redacted_thinking/tool_use + user tool_result (first!) + text */
+  {
+    const char *s =
+        "{"
+        "\"model\":\"claude-sonnet-4-6\","
+        "\"max_tokens\":256,"
+        "\"system\":[{\"type\":\"text\",\"text\":\"Rule A.\",\"cache_control\":{\"type\":\"ephemeral\"}},"
+        "            {\"type\":\"text\",\"text\":\"Rule B.\"}],"
+        "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":64},"
+        "\"output_config\":{\"effort\":\"max\"},"
+        "\"metadata\":{\"user_id\":\"u1\"},"
+        "\"service_tier\":\"auto\","
+        "\"tools\":["
+        "  {\"name\":\"read_file\",\"description\":\"Read\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"string\"}}},\"cache_control\":{\"type\":\"ephemeral\"}},"
+        "  {\"type\":\"web_search_20250305\",\"name\":\"web_search\"}"
+        "],"
+        "\"messages\":["
+        "  {\"role\":\"user\",\"content\":\"open main.c\"},"
+        "  {\"role\":\"assistant\",\"content\":["
+        "    {\"type\":\"thinking\",\"thinking\":\"let me inspect\",\"signature\":\"sig123\"},"
+        "    {\"type\":\"redacted_thinking\",\"data\":\"opaque\"},"
+        "    {\"type\":\"text\",\"text\":\"Reading file.\"},"
+        "    {\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read_file\",\"input\":{\"p\":\"main.c\"}}"
+        "  ]},"
+        "  {\"role\":\"user\",\"content\":["
+        "    {\"type\":\"text\",\"text\":\"Also check foo.h\"},"
+        "    {\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"is_error\":true,\"content\":\"not found\"}"
+        "  ]}"
+        "]}";
+    Json *b = json_parse(s, strlen(s), err);
+    assert(b && anthropic_request_read_with(b, q4, false, true, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err));
+    assert(rq.mode == CHAT_THINKING && rq.reasoning_budget_tokens == 64 && rq.max_tokens == 256);
+    assert(!strcmp(rq.level, "xhigh")); /* max -> xhigh on Qwen4 */
+    assert(rq.tools && rq.tools->type == JSON_ARRAY && rq.tools->n == 1); /* server tool skipped */
+    /* Messages order: system, user, assistant, tool (FIRST!), user (SECOND!) */
+    assert(rq.messages && rq.messages->n == 5);
+    assert(!strcmp(json_str(rq.messages->item[0], "role"), "system"));
+    assert(!strcmp(json_str(rq.messages->item[0], "content"), "Rule A.\n\nRule B."));
+    assert(!strcmp(json_str(rq.messages->item[2], "reasoning_content"), "let me inspect"));
+    assert(!strcmp(json_str(rq.messages->item[3], "role"), "tool"));
+    assert(!strcmp(json_str(rq.messages->item[3], "tool_call_id"), "toolu_1"));
+    assert(!strcmp(json_str(rq.messages->item[3], "content"), "Error: not found"));
+    assert(!strcmp(json_str(rq.messages->item[4], "role"), "user"));
+    assert(!strcmp(json_str(rq.messages->item[4], "content"), "Also check foo.h"));
+    request_free(&rq), json_free(b);
+  }
+
+  /* 2) Omitted thinking: CHAT_PLAIN on DeepSeek/Qwen, CHAT_THINKING (level="low") on Muse-Glimmer */
+  {
+    const char *s = "{\"model\":\"claude-haiku-4-5\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}]}";
+    Json *b = json_parse(s, strlen(s), err);
+    assert(b && anthropic_request_read_with(b, ds, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err));
+    assert(rq.mode == CHAT_PLAIN && rq.reasoning_budget_tokens == 0);
+    request_free(&rq);
+    assert(anthropic_request_read_with(b, muse, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err));
+    assert(rq.mode == CHAT_THINKING && !strcmp(rq.level, "low"));
+    request_free(&rq), json_free(b);
+  }
+
+  /* 3) tool_choice: none drops tools; count_tokens allows omitted max_tokens */
+  {
+    const char *s =
+        "{\"model\":\"claude-sonnet-4-6\","
+        "\"tools\":[{\"name\":\"f\",\"input_schema\":{\"type\":\"object\"}}],"
+        "\"tool_choice\":{\"type\":\"none\"},"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    Json *b = json_parse(s, strlen(s), err);
+    assert(b && !anthropic_request_read_with(b, ds, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err));
+    assert(anthropic_request_read_with(b, ds, false, false, false, 0, 1, 0, 0, API_TREE_MAX, true, &rq, err));
+    assert(rq.tools == NULL);
+    request_free(&rq), json_free(b);
+  }
+
+  /* 4) Image inside tool_result translates to data: URL image_url part */
+  {
+    const char *s =
+        "{\"model\":\"claude-sonnet-4-6\",\"max_tokens\":32,\"messages\":["
+        "  {\"role\":\"user\",\"content\":\"see\"},"
+        "  {\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"shot\",\"input\":{}}]},"
+        "  {\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":["
+        "    {\"type\":\"text\",\"text\":\"captured\"},"
+        "    {\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}}"
+        "  ]}]}"
+        "]}";
+    Json *b = json_parse(s, strlen(s), err);
+    assert(b && anthropic_request_read_with(b, q4, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err));
+    const Json *tm = rq.messages->item[2];
+    const Json *tc = json_get(tm, "content");
+    assert(tc && tc->type == JSON_ARRAY && tc->n == 2);
+    assert(!strcmp(json_str(json_get(tc->item[1], "image_url"), "url"), "data:image/png;base64,AAAA"));
+    request_free(&rq), json_free(b);
+  }
+
+  /* 4b) What Claude Code sends: role:"system" turns inside messages (string or text blocks, their place kept so the
+     prompt before them stays the same), an effort-only one (no content: nothing rendered), and ToolSearch's
+     tool_reference results; the same words whether the client sends the turn as a string or as blocks */
+  {
+    const char *fmt =
+        "{\"model\":\"m\",\"max_tokens\":64,\"system\":\"Top.\",\"messages\":["
+        "  {\"role\":\"user\",\"content\":\"hi\"},"
+        "  {\"role\":\"system\",\"content\":%s},"
+        "  {\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"low\"}},"
+        "  {\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"ToolSearch\",\"input\":{}}]},"
+        "  {\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":["
+        "    {\"type\":\"tool_reference\",\"tool_name\":\"WebFetch\"},{\"type\":\"tool_reference\",\"tool_name\":\"Edit\"}]}]}"
+        "]}";
+    const char *turns[] = {"\"Env.\"", "[{\"type\":\"text\",\"text\":\"Env.\",\"cache_control\":{\"type\":\"ephemeral\"}}]"};
+    for (size_t t = 0; t < sizeof turns / sizeof *turns; t++)
+    {
+      char s[2048];
+      snprintf(s, sizeof s, fmt, turns[t]);
+      Json *b = json_parse(s, strlen(s), err);
+      assert(b && anthropic_request_read_with(b, q4, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err));
+      assert(rq.messages->n == 5); /* system, user, the turn, assistant, tool */
+      assert(!strcmp(json_str(rq.messages->item[1], "content"), "hi"));
+      assert(!strcmp(json_str(rq.messages->item[2], "role"), "user"));
+      assert(!strcmp(json_str(rq.messages->item[2], "content"), "<system-reminder>\nEnv.\n</system-reminder>"));
+      assert(!strcmp(json_str(rq.messages->item[4], "content"), "Tool loaded: WebFetch\nTool loaded: Edit"));
+      request_free(&rq), json_free(b);
+    }
+  }
+
+  /* 4c) every effort word of the API (xhigh is Claude Code's --effort xhigh) reads on every dialect */
+  {
+    static const char *const words[] = {"low", "medium", "high", "xhigh", "max"};
+    static const struct { const char *arch, *pre; } archs[] = {
+        {"deepseek41", NULL}, {"qwen4exp", "qwen2"}, {"qwen4exp", "qwen4"}, {"lfm3", NULL}, {"minicpm5_moe", NULL},
+        {"inkling2", NULL}, {"inkling2_loop", NULL}, {"mistral5", "tekken-num3"}, {"muse-glimmer", NULL}};
+    for (size_t i = 0; i < sizeof archs / sizeof *archs; i++)
+      for (size_t w = 0; w < sizeof words / sizeof *words; w++)
+      {
+        const Dialect *d = dialect_of(archs[i].arch, archs[i].pre, NULL);
+        char s[256];
+        snprintf(s, sizeof s,
+                 "{\"model\":\"m\",\"max_tokens\":64,\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"%s\"},"
+                 "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", words[w]);
+        Json *b = json_parse(s, strlen(s), err);
+        const bool ok = d && b && anthropic_request_read_with(b, d, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err);
+        if (!ok)
+          fprintf(stderr, "effort %s on %s: %s\n", words[w], archs[i].arch, err);
+        assert(ok && rq.mode == CHAT_THINKING);
+        request_free(&rq), json_free(b);
+      }
+  }
+
+  /* 5) Fail-closed invalid inputs + tight budget OOM/budget-hit leak/double-free check */
+  const char *bad_cases[] = {
+      "{\"max_tokens\":10,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", /* missing model */
+      "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", /* missing max_tokens */
+      "{\"model\":\"m\",\"max_tokens\":64,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":64},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"thinking\":{\"type\":\"disabled\",\"budget_tokens\":10},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"stop_sequences\":[\"END\"],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"tool_choice\":{\"type\":\"any\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://x/y.png\"}}]}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"bad type\",\"data\":\"AA\"}}]}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":[{\"type\":\"tool_removal\"}]}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":[{\"type\":\"tool_reference\"}]}]}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"output_config\":{\"effort\":\"huge\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"output_config\":{\"format\":{\"type\":\"json_schema\"}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+  };
+  for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
+  {
+    Json *b = json_parse(bad_cases[i], strlen(bad_cases[i]), err);
+    assert(b && !anthropic_request_read_with(b, ds, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err) && err[0]);
+    json_free(b);
+  }
+  /* Sweep tiny tree_budgets on a rich payload to prove zero leaks/double-frees on every partial allocation failure */
+  {
+    const char *rich =
+        "{\"model\":\"m\",\"max_tokens\":128,\"system\":[{\"type\":\"text\",\"text\":\"sys\"}],"
+        "\"tools\":[{\"name\":\"f\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}],"
+        "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16},"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"system\",\"content\":\"env\"},"
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},"
+        "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}}]},"
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"t\"},"
+        "{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"f\",\"input\":{\"x\":1}}]},"
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"c1\",\"content\":\"ok\"}]}]}";
+    Json *b = json_parse(rich, strlen(rich), err);
+    assert(b);
+    for (size_t lim = 64; lim <= 4096; lim += 64)
+    {
+      if (anthropic_request_read_with(b, q4, false, false, false, 0, 1, 0, 0, lim, false, &rq, err))
+        request_free(&rq);
+    }
+    json_free(b);
+  }
+
+  /* 6) Route-level Anthropic error envelopes on 401/403/404/405/413 */
+  {
+    Api a;
+    memset(&a, 0, sizeof a);
+    a.loopback = true;
+    a.body_max = 1024;
+    snprintf(a.api_key, sizeof a.api_key, "anth-secret");
+    char resp[4096];
+    run_route_probe_eof(&a, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: wrong\r\nContent-Length: 2\r\n\r\n{}",
+                        resp, sizeof resp);
+    assert(strstr(resp, "401 ") && strstr(resp, "\"type\": \"error\"") && strstr(resp, "\"authentication_error\""));
+    run_route_probe_eof(&a, "POST /v1/messages HTTP/1.1\r\nHost: evil.example\r\nx-api-key: anth-secret\r\nContent-Length: 2\r\n\r\n{}",
+                        resp, sizeof resp);
+    assert(strstr(resp, "403 ") && strstr(resp, "\"type\": \"error\"") && strstr(resp, "\"permission_error\""));
+    run_route_probe_eof(&a, "GET /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: anth-secret\r\n\r\n",
+                        resp, sizeof resp);
+    assert(strstr(resp, "405 ") && strstr(resp, "Allow: POST") && strstr(resp, "\"type\": \"error\""));
+    run_route_probe_eof(&a, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: anth-secret\r\nContent-Length: 999999999\r\n\r\n",
+                        resp, sizeof resp);
+    assert(strstr(resp, "413 ") && strstr(resp, "\"type\": \"error\"") && strstr(resp, "\"request_too_large\""));
+    run_route_probe_eof(&a, "POST /v1/messages/unknown HTTP/1.1\r\nHost: localhost\r\nx-api-key: anth-secret\r\nContent-Length: 2\r\n\r\n{}",
+                        resp, sizeof resp);
+    assert(strstr(resp, "404 ") && strstr(resp, "\"type\": \"error\"") && strstr(resp, "\"not_found_error\""));
+  }
+  /* 7) Prompt-opened thinking detection prevents stray </think> on pre-closed assistant continuations */
+  {
+    Tokenizer *tok = make_synth_ds_tokenizer();
+    const int32_t id_open = tokenizer_find(tok, "<think>");
+    const int32_t id_close = tokenizer_find(tok, "</think>");
+    assert(id_open >= 0 && id_close >= 0);
+    const int32_t opened_ids[] = {10, 11, id_open};
+    const int32_t opened_nl_ids[] = {10, 11, id_open, 12};
+    const int32_t prefill_ids[] = {10, id_open, 20, id_close, 30, 31};
+    const int32_t sys_only_ids[] = {10, 11, 12};
+    assert(dialect_prompt_opened_think(ds, tok, opened_ids, 3));
+    assert(dialect_prompt_opened_think(ds, tok, opened_nl_ids, 4));
+    assert(!dialect_prompt_opened_think(ds, tok, prefill_ids, 6));
+    assert(!dialect_prompt_opened_think(ds, tok, sys_only_ids, 3));
+    tokenizer_destroy(tok);
+  }
+  printf("  Anthropic /v1/messages translation, budget-oom safety, prompt-open & error envelopes ok\n");
+}
+
 int main(void)
 {
   printf("[test_api_safety] start\n");
@@ -2419,6 +2933,9 @@ int main(void)
   test_0362_openai_compat_and_http();
   test_0370_adapter_config();
   test_0371_cache_prompt();
+  test_allow_host_and_x_api_key();
+  test_thinking_budget_request();
+  test_anthropic_api();
   printf("[test_api_safety] ok\n");
   return 0;
 }

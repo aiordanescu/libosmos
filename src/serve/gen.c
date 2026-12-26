@@ -23,7 +23,18 @@ enum
   KEY_IMG = 1u << 7,
   KEY_MINP = 1u << 8,
   KEY_CACHE = 1u << 9,
+  KEY_THINK_BUDGET = 1u << 10,
+  KEY_THINK_CLOSE = 1u << 11,
+  KEY_THINK_FORCE = 1u << 12,
+  KEY_THINK_OPEN = 1u << 13,
+  KEY_THINK_BAN = 1u << 14,
+  KEY_THINK_FORCE2 = 1u << 15,
+  KEY_THINK_MULTI = 1u << 16,
 };
+
+#define KEY_THINK_ANY                                                                                                  \
+  (KEY_THINK_BUDGET | KEY_THINK_CLOSE | KEY_THINK_FORCE | KEY_THINK_OPEN | KEY_THINK_BAN | KEY_THINK_FORCE2 |          \
+   KEY_THINK_MULTI)
 
 /* s a whole unsigned number at most max: digits alone to its end (no sign, no space, no trailing byte) */
 static bool whole(const char *s, unsigned long long max, unsigned long long *v)
@@ -189,6 +200,35 @@ static bool images(char *x, Gen *g)
   }
 }
 
+/* comma-separated whole token IDs (1..cap, each in [0, INT32_MAX]) */
+static bool id_list(const char *x, int32_t *out, uint8_t *n_out, uint8_t cap)
+{
+  if (!x || !*x)
+    return false;
+  uint8_t n = 0;
+  for (const char *c = x;;)
+  {
+    if (n >= cap || *c < '0' || *c > '9')
+      return false;
+    unsigned long long v = 0;
+    while (*c >= '0' && *c <= '9')
+    {
+      v = v * 10 + (unsigned long long)(*c - '0');
+      if (v > INT32_MAX)
+        return false;
+      c++;
+    }
+    if (*c && *c != ',')
+      return false;
+    out[n++] = (int32_t)v;
+    if (!*c)
+      break;
+    c++;
+  }
+  *n_out = n;
+  return true;
+}
+
 /* scan remaining space-delimited tokens for rid=<r> so an early field error can still report a framed ERR <rid> */
 static void scan_rid_rest(char *save, Gen *g)
 {
@@ -216,6 +256,8 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
   memset(g, 0, sizeof *g);
   g->spec = -1;
   g->samp.top_p = 1;
+  g->think_close = -1;
+  g->think_ban = -1;
   if (!line || strncmp(line, "GEN ", 4) != 0)
     return snprintf(why, wn, "expected: GEN <max_new> [keys] <id,id,...>"), false;
   char *save = NULL, *tok = strtok_r(line + 4, " ", &save);
@@ -261,10 +303,28 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
       bit = KEY_MINP, ok = !(seen & bit) && real(x, &g->samp.min_p);
     else if (!strcmp(tok, "img"))
       bit = KEY_IMG, ok = !(seen & bit) && images(eq + 1, g);
+    else if (!strcmp(tok, "think_budget"))
+      bit = KEY_THINK_BUDGET, ok = !(seen & bit) && whole(x, UINT32_MAX, &v) && v >= 1,
+      g->think_budget = ok ? (uint32_t)v : g->think_budget;
+    else if (!strcmp(tok, "think_close"))
+      bit = KEY_THINK_CLOSE, ok = !(seen & bit) && whole(x, (unsigned long long)INT32_MAX, &v),
+      g->think_close = ok ? (int32_t)v : g->think_close;
+    else if (!strcmp(tok, "think_force"))
+      bit = KEY_THINK_FORCE, ok = !(seen & bit) && id_list(x, g->think_force, &g->n_think_force, GEN_THINK_SEQ_MAX);
+    else if (!strcmp(tok, "think_open"))
+      bit = KEY_THINK_OPEN, ok = !(seen & bit) && id_list(x, g->think_open, &g->n_think_open, GEN_THINK_SEQ_MAX);
+    else if (!strcmp(tok, "think_ban"))
+      bit = KEY_THINK_BAN, ok = !(seen & bit) && whole(x, (unsigned long long)INT32_MAX, &v),
+      g->think_ban = ok ? (int32_t)v : g->think_ban;
+    else if (!strcmp(tok, "think_force2"))
+      bit = KEY_THINK_FORCE2, ok = !(seen & bit) && id_list(x, g->think_force2, &g->n_think_force2, GEN_THINK_SEQ_MAX);
+    else if (!strcmp(tok, "think_multi"))
+      bit = KEY_THINK_MULTI, ok = !(seen & bit) && whole(x, 1, &v), g->think_multi = ok ? (v == 1) : g->think_multi;
     else
       return scan_rid_rest(save, g), gen_free(g),
              snprintf(why, wn,
-                      "the key '%s' is not this engine's (rid, spec, mark, cache, temp, top_p, top_k, min_p, seed, img)",
+                      "the key '%s' is not this engine's (rid, spec, mark, cache, temp, top_p, top_k, min_p, seed, "
+                      "img, think_budget, think_close, think_force, think_open, think_ban, think_force2, think_multi)",
                       tok),
              false;
     if (!ok)
@@ -278,6 +338,18 @@ bool gen_parse(char *line, Gen *g, char *why, size_t wn)
       return false;
     }
     seen |= bit;
+  }
+  if (seen & KEY_THINK_ANY)
+  {
+    if (!(seen & KEY_THINK_BUDGET) || !(seen & KEY_THINK_CLOSE) || !(seen & KEY_THINK_FORCE))
+      return scan_rid_rest(save, g), gen_free(g),
+             snprintf(why, wn, "think_budget= requires think_close= and think_force= (and vice versa)"), false;
+    if (g->think_multi && (!(seen & KEY_THINK_FORCE2) || !(seen & KEY_THINK_OPEN)))
+      return scan_rid_rest(save, g), gen_free(g),
+             snprintf(why, wn, "think_multi=1 requires think_force2= and think_open="), false;
+    if ((seen & KEY_THINK_FORCE2) && !g->think_multi)
+      return scan_rid_rest(save, g), gen_free(g),
+             snprintf(why, wn, "think_force2= requires think_multi=1"), false;
   }
   if (!(g->samp.temperature >= 0 && g->samp.temperature < GEN_TEMP_MAX) || !(g->samp.top_p > 0 && g->samp.top_p <= 1) ||
       !(g->samp.min_p >= 0 && g->samp.min_p <= 1))

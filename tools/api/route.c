@@ -1,5 +1,6 @@
 /* HTTP policy enforcement (Host, Origin/CORS, constant-time Bearer auth) and pre-body route/method dispatch */
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <inttypes.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -11,6 +12,24 @@
 #include "api_util.h"
 #include "osmos/err.h"
 #include "server.h"
+
+static bool valid_port_suffix(const char *p)
+{
+  if (!p || *p != ':')
+    return false;
+  p++;
+  if (*p < '1' || *p > '9')
+    return false;
+  unsigned long port = 0;
+  while (*p >= '0' && *p <= '9')
+  {
+    port = port * 10 + (unsigned long)(*p - '0');
+    if (port > UINT16_MAX)
+      return false;
+    p++;
+  }
+  return *p == '\0' && port >= 1;
+}
 
 /* strict origin validator: http(s)://host[:port] with no path, query, fragment, trailing '/', control chars, or '*' */
 bool server_valid_origin(const char *s)
@@ -55,58 +74,101 @@ bool server_valid_origin(const char *s)
       return false;
   }
   if (*p == ':')
+    return valid_port_suffix(p);
+  return *p == '\0';
+}
+
+/* strict --allow-host validator: RFC 9110 Host (RFC 1123 hostname / IPv4 / bracketed IPv6) with optional :port;
+   forbids schemes, paths, queries, whitespace, control chars, unbracketed IPv6, leading/trailing dots, and '*' */
+bool server_valid_allow_host(const char *s)
+{
+  if (!s || !s[0] || strlen(s) >= 256)
+    return false;
+  const char *p = s;
+  if (*p == '[')
   {
     p++;
-    if (*p < '0' || *p > '9')
+    const char *rb = strchr(p, ']');
+    if (!rb)
       return false;
-    unsigned long port = 0;
-    while (*p >= '0' && *p <= '9')
+    const size_t ilen = (size_t)(rb - p);
+    char inner[INET6_ADDRSTRLEN];
+    if (!ilen || ilen >= sizeof inner)
+      return false;
+    memcpy(inner, p, ilen), inner[ilen] = 0;
+    struct in6_addr addr6;
+    if (inet_pton(AF_INET6, inner, &addr6) != 1)
+      return false;
+    p = rb + 1;
+  }
+  else
+  {
+    const char *start = p;
+    size_t lab_len = 0;
+    unsigned char prev = 0;
+    while (*p && *p != ':')
     {
-      port = port * 10 + (unsigned long)(*p - '0');
-      if (port > 65535)
+      const unsigned char c = (unsigned char)*p;
+      const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+      if (c == '.')
+      {
+        if (!lab_len || prev == '-')
+          return false;
+        lab_len = 0;
+      }
+      else if (alnum || c == '-')
+      {
+        if (!lab_len && c == '-')
+          return false;
+        if (++lab_len > 63)
+          return false;
+      }
+      else
         return false;
+      prev = c;
       p++;
     }
-    if (port < 1)
+    const size_t hlen = (size_t)(p - start);
+    if (!hlen || hlen > 253 || !lab_len || prev == '-')
       return false;
   }
+  if (*p == ':')
+    return valid_port_suffix(p);
   return *p == '\0';
+}
+
+static bool host_matches_entry(const char *host, const char *entry)
+{
+  bool has_port = false;
+  if (entry[0] == '[')
+  {
+    const char *rb = strchr(entry, ']');
+    has_port = rb && rb[1] == ':';
+  }
+  else
+    has_port = strchr(entry, ':') != NULL;
+  if (has_port)
+    return strcasecmp(host, entry) == 0;
+  const size_t n = strlen(entry);
+  if (strncasecmp(host, entry, n))
+    return false;
+  return !host[n] || valid_port_suffix(host + n);
 }
 
 static bool host_ours(const Api *a, const char *host)
 {
-  const char *names[4] = {"localhost", "127.0.0.1", "[::1]", a->host_bound[0] ? a->host_bound : NULL};
+  const char *names[4] = {"localhost", "127.0.0.1", "[::1]", (a->loopback && a->host_bound[0]) ? a->host_bound : NULL};
   for (size_t i = 0; i < sizeof names / sizeof *names; i++)
-  {
-    if (!names[i])
-      continue;
-    const size_t n = strlen(names[i]);
-    if (strncasecmp(host, names[i], n))
-      continue;
-    if (!host[n])
+    if (names[i] && host_matches_entry(host, names[i]))
       return true;
-    /* any port: a reverse proxy keeps its client's Host; a rebinding page's Host carries its own name */
-    char *e = NULL;
-    if (host[n] == ':' && host[n + 1] >= '0' && host[n + 1] <= '9')
-    {
-      const long port = strtol(host + n + 1, &e, 10);
-      if (port > 0 && port <= UINT16_MAX && !*e)
-        return true;
-    }
-  }
+  for (int i = 0; i < a->n_allow_hosts; i++)
+    if (a->allow_hosts[i] && host_matches_entry(host, a->allow_hosts[i]))
+      return true;
   return false;
 }
 
-/* constant-time full-width Bearer key check: never short-circuits on length mismatch */
-bool server_auth_ok(const Api *a, const Http *h)
+static bool key_matches_ct(const Api *a, const char *got)
 {
-  if (!a->api_key[0])
-    return true;
-  if (strncasecmp(h->auth, "Bearer ", 7) != 0)
-    return false;
-  const char *got = h->auth + 7;
-  while (*got == ' ')
-    got++; /* RFC 9110 §11.6.2 permits 1*SP between scheme and credentials */
   const size_t glen = strlen(got), klen = strlen(a->api_key);
   unsigned char gbuf[API_KEY_MAX];
   memset(gbuf, 0, sizeof gbuf);
@@ -120,6 +182,33 @@ bool server_auth_ok(const Api *a, const Http *h)
   return diff == 0;
 }
 
+static bool bearer_matches_ct(const Api *a, const char *auth)
+{
+  if (strncasecmp(auth, "Bearer ", 7) != 0)
+    return false;
+  const char *got = auth + 7;
+  while (*got == ' ')
+    got++; /* RFC 9110 §11.6.2 permits 1*SP between scheme and credentials */
+  return key_matches_ct(a, got);
+}
+
+/* constant-time full-width API key check (Authorization: Bearer <key> or x-api-key: <key>; if both are present, both
+   must match to prevent proxy/backend auth-header smuggling) */
+bool server_auth_ok(const Api *a, const Http *h)
+{
+  if (!a->api_key[0])
+    return true;
+  if (h->auth_invalid || h->x_api_key_invalid)
+    return false;
+  const bool has_auth = h->auth[0] != '\0';
+  const bool has_xkey = h->x_api_key[0] != '\0';
+  if (!has_auth && !has_xkey)
+    return false;
+  const bool ok_auth = !has_auth || bearer_matches_ct(a, h->auth);
+  const bool ok_xkey = !has_xkey || key_matches_ct(a, h->x_api_key);
+  return ok_auth && ok_xkey;
+}
+
 typedef enum RouteKind
 {
   ROUTE_NOT_FOUND = 0,
@@ -128,6 +217,8 @@ typedef enum RouteKind
   ROUTE_MODEL_ONE,
   ROUTE_METRICS,
   ROUTE_CHAT,
+  ROUTE_MESSAGES,
+  ROUTE_COUNT_TOKENS,
 } RouteKind;
 
 static RouteKind classify_route(const char *path)
@@ -142,6 +233,10 @@ static RouteKind classify_route(const char *path)
     return ROUTE_METRICS;
   if (!strcmp(path, "/v1/chat/completions"))
     return ROUTE_CHAT;
+  if (!strcmp(path, "/v1/messages"))
+    return ROUTE_MESSAGES;
+  if (!strcmp(path, "/v1/messages/count_tokens"))
+    return ROUTE_COUNT_TOKENS;
   return ROUTE_NOT_FOUND;
 }
 
@@ -151,6 +246,16 @@ static void refuse_early(const Http *h, HttpHead *rd, int status, const char *ms
   http_error_head(h, status, msg, param, code, head);
   http_linger(h->fd, true);
   http_head_free(rd);
+}
+
+static bool is_anthropic_path(const char *raw_path)
+{
+  static const char kPfx[] = "/v1/messages";
+  const size_t n = sizeof kPfx - 1;
+  if (!raw_path || strncmp(raw_path, kPfx, n))
+    return false;
+  const char c = raw_path[n];
+  return c == 0 || c == '/' || c == '?';
 }
 
 void server_handle_conn(Api *a, Http *h)
@@ -168,6 +273,8 @@ void server_handle_conn(Api *a, Http *h)
     const uint64_t seq = atomic_fetch_add_explicit(&a->next_req_id, 1, memory_order_relaxed) + 1;
     snprintf(h->req_id, sizeof h->req_id, "req-%s%" PRIu64, a->boot_tag, seq);
   }
+  if (h->path[0])
+    h->anthropic = is_anthropic_path(h->path);
   if (status)
   {
     http_error(h, status, err);
@@ -176,11 +283,19 @@ void server_handle_conn(Api *a, Http *h)
     http_head_free(&rd);
     return;
   }
+  char path[sizeof h->path];
+  snprintf(path, sizeof path, "%s", h->path);
+  char *q = strchr(path, '?');
+  if (q)
+    *q = 0;
+  const RouteKind route = classify_route(path);
+  h->anthropic = is_anthropic_path(path);
   if (!h->host[0])
     return refuse_early(h, &rd, 400, "no Host header (HTTP/1.1 requires one)", NULL, NULL, NULL);
-  if (a->loopback && !host_ours(a, h->host))
+  if ((a->loopback || a->n_allow_hosts > 0) && !host_ours(a, h->host))
     return refuse_early(h, &rd, 403,
-                        "a Host not this server's (localhost, 127.0.0.1 or [::1], any port): refused", NULL, NULL, NULL);
+                        "a Host not this server's (localhost, 127.0.0.1, [::1], or --allow-host): refused", NULL, NULL,
+                        NULL);
   if (h->origin[0] || h->origin_invalid)
   {
     bool allowed = false;
@@ -203,23 +318,19 @@ void server_handle_conn(Api *a, Http *h)
       return;
     }
   }
-  char path[sizeof h->path];
-  snprintf(path, sizeof path, "%s", h->path);
-  char *q = strchr(path, '?');
-  if (q)
-    *q = 0;
-  const RouteKind route = classify_route(path);
   const bool get = !strcmp(h->method, "GET"), head = !strcmp(h->method, "HEAD"), post = !strcmp(h->method, "POST");
-  /* check optional Bearer auth BEFORE route/body allocation (exempting /health probes) */
+  /* check optional API key auth BEFORE route/body allocation (exempting /health probes) */
   if (route != ROUTE_HEALTH && !server_auth_ok(a, h))
-    return refuse_early(h, &rd, 401, "missing or invalid API key (Authorization: Bearer <key>)", NULL,
-                        "invalid_api_key", "WWW-Authenticate: Bearer\r\n");
+    return refuse_early(h, &rd, 401, "missing or invalid API key (Authorization: Bearer <key> or x-api-key: <key>)",
+                        NULL, "invalid_api_key", "WWW-Authenticate: Bearer\r\n");
   /* validate route, method, and body eligibility BEFORE http_read_body (never send 100 Continue or read bodies on
      404/405/GET/HEAD routes) */
   if (route == ROUTE_NOT_FOUND)
-    return refuse_early(h, &rd, 404,
-                        "not found (POST /v1/chat/completions, GET /v1/models, GET /v1/models/<id>, GET /health, GET /metrics)",
-                        NULL, NULL, NULL);
+    return refuse_early(
+        h, &rd, 404,
+        "not found (POST /v1/chat/completions, POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, "
+        "GET /v1/models/<id>, GET /health, GET /metrics)",
+        NULL, NULL, NULL);
   if (route == ROUTE_HEALTH)
   {
     if (!get && !head)
@@ -263,5 +374,10 @@ void server_handle_conn(Api *a, Http *h)
       http_linger(h->fd, true);
     return;
   }
-  api_chat(a, h);
+  if (route == ROUTE_MESSAGES)
+    api_anthropic_messages(a, h);
+  else if (route == ROUTE_COUNT_TOKENS)
+    api_anthropic_count_tokens(a, h);
+  else
+    api_chat(a, h);
 }
