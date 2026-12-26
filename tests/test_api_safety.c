@@ -2771,6 +2771,58 @@ static void test_anthropic_api(void)
     request_free(&rq), json_free(b);
   }
 
+  /* 4b) What Claude Code sends: role:"system" turns inside messages (string or text blocks, their place kept so the
+     prompt before them stays the same), an effort-only one (no content: nothing rendered), and ToolSearch's
+     tool_reference results; the same words whether the client sends the turn as a string or as blocks */
+  {
+    const char *fmt =
+        "{\"model\":\"m\",\"max_tokens\":64,\"system\":\"Top.\",\"messages\":["
+        "  {\"role\":\"user\",\"content\":\"hi\"},"
+        "  {\"role\":\"system\",\"content\":%s},"
+        "  {\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"low\"}},"
+        "  {\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"ToolSearch\",\"input\":{}}]},"
+        "  {\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":["
+        "    {\"type\":\"tool_reference\",\"tool_name\":\"WebFetch\"},{\"type\":\"tool_reference\",\"tool_name\":\"Edit\"}]}]}"
+        "]}";
+    const char *turns[] = {"\"Env.\"", "[{\"type\":\"text\",\"text\":\"Env.\",\"cache_control\":{\"type\":\"ephemeral\"}}]"};
+    for (size_t t = 0; t < sizeof turns / sizeof *turns; t++)
+    {
+      char s[2048];
+      snprintf(s, sizeof s, fmt, turns[t]);
+      Json *b = json_parse(s, strlen(s), err);
+      assert(b && anthropic_request_read_with(b, q4, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err));
+      assert(rq.messages->n == 5); /* system, user, the turn, assistant, tool */
+      assert(!strcmp(json_str(rq.messages->item[1], "content"), "hi"));
+      assert(!strcmp(json_str(rq.messages->item[2], "role"), "user"));
+      assert(!strcmp(json_str(rq.messages->item[2], "content"), "<system-reminder>\nEnv.\n</system-reminder>"));
+      assert(!strcmp(json_str(rq.messages->item[4], "content"), "Tool loaded: WebFetch\nTool loaded: Edit"));
+      request_free(&rq), json_free(b);
+    }
+  }
+
+  /* 4c) every effort word of the API (xhigh is Claude Code's --effort xhigh) reads on every dialect */
+  {
+    static const char *const words[] = {"low", "medium", "high", "xhigh", "max"};
+    static const struct { const char *arch, *pre; } archs[] = {
+        {"deepseek41", NULL}, {"qwen4exp", "qwen2"}, {"qwen4exp", "qwen4"}, {"lfm3", NULL}, {"minicpm5_moe", NULL},
+        {"inkling2", NULL}, {"inkling2_loop", NULL}, {"mistral5", "tekken-num3"}, {"muse-glimmer", NULL}};
+    for (size_t i = 0; i < sizeof archs / sizeof *archs; i++)
+      for (size_t w = 0; w < sizeof words / sizeof *words; w++)
+      {
+        const Dialect *d = dialect_of(archs[i].arch, archs[i].pre, NULL);
+        char s[256];
+        snprintf(s, sizeof s,
+                 "{\"model\":\"m\",\"max_tokens\":64,\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"%s\"},"
+                 "\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", words[w]);
+        Json *b = json_parse(s, strlen(s), err);
+        const bool ok = d && b && anthropic_request_read_with(b, d, false, false, false, 0, 1, 0, 0, API_TREE_MAX, false, &rq, err);
+        if (!ok)
+          fprintf(stderr, "effort %s on %s: %s\n", words[w], archs[i].arch, err);
+        assert(ok && rq.mode == CHAT_THINKING);
+        request_free(&rq), json_free(b);
+      }
+  }
+
   /* 5) Fail-closed invalid inputs + tight budget OOM/budget-hit leak/double-free check */
   const char *bad_cases[] = {
       "{\"max_tokens\":10,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", /* missing model */
@@ -2781,6 +2833,9 @@ static void test_anthropic_api(void)
       "{\"model\":\"m\",\"max_tokens\":64,\"tool_choice\":{\"type\":\"any\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
       "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://x/y.png\"}}]}]}",
       "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"bad type\",\"data\":\"AA\"}}]}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":[{\"type\":\"tool_removal\"}]}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t\",\"content\":[{\"type\":\"tool_reference\"}]}]}]}",
+      "{\"model\":\"m\",\"max_tokens\":64,\"output_config\":{\"effort\":\"huge\"},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
       "{\"model\":\"m\",\"max_tokens\":64,\"output_config\":{\"format\":{\"type\":\"json_schema\"}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
   };
   for (size_t i = 0; i < sizeof bad_cases / sizeof *bad_cases; i++)
@@ -2795,7 +2850,8 @@ static void test_anthropic_api(void)
         "{\"model\":\"m\",\"max_tokens\":128,\"system\":[{\"type\":\"text\",\"text\":\"sys\"}],"
         "\"tools\":[{\"name\":\"f\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"}}],"
         "\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":16},"
-        "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},"
+        "\"messages\":[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"system\",\"content\":\"env\"},"
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},"
         "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}}]},"
         "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"t\"},"
         "{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"f\",\"input\":{\"x\":1}}]},"

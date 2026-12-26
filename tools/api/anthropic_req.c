@@ -109,6 +109,18 @@ static Json *translate_image_block(const Json *blk, size_t *rem, bool *budget_hi
   return part;
 }
 
+/* a block's words: a text block's text, or a tool_reference's (Claude Code's ToolSearch result: the tool it names is
+   already in the request's tools) */
+static void put_block_text(JsonBuf *b, const Json *blk)
+{
+  const Json *nm = json_get(blk, "tool_name"), *tx = json_get(blk, "text");
+  const Json *ty = json_get(blk, "type");
+  if (json_eq(ty->s, ty->len, "tool_reference"))
+    json_puts(b, "Tool loaded: "), json_put(b, nm->s, nm->len);
+  else
+    json_put(b, tx->s, tx->len);
+}
+
 /* translate an array of Anthropic text/image blocks into either a single JSON_STRING (when text-only, so all 9 dialects
    accept it) or an OpenAI content-parts JSON_ARRAY (when any image block is present) */
 static Json *translate_text_image_blocks(const Json *const *blks, size_t n, const char *prefix, size_t *rem,
@@ -131,6 +143,12 @@ static Json *translate_text_image_blocks(const Json *const *blks, size_t n, cons
       if (!tx || tx->type != JSON_STRING || json_has_nul(tx))
         return osmos_fail(err, "text content block missing string text"), NULL;
     }
+    else if (json_eq(ty->s, ty->len, "tool_reference"))
+    {
+      const Json *nm = json_get(b, "tool_name");
+      if (!nm || nm->type != JSON_STRING || !nm->len || json_has_nul(nm))
+        return osmos_fail(err, "tool_reference block missing non-empty string tool_name"), NULL;
+    }
     else
       return osmos_fail(err, "unsupported content block type '%.48s'", ty->s), NULL;
   }
@@ -143,9 +161,9 @@ static Json *translate_text_image_blocks(const Json *const *blks, size_t n, cons
     for (size_t i = 0; i < n; i++)
     {
       const Json *tx = json_get(blks[i], "text");
-      if (i > 0 && joined.n > plen && tx->len > 0)
+      if (i > 0 && joined.n > plen && (!tx || tx->len > 0))
         json_put(&joined, "\n", 1);
-      json_put(&joined, tx->s, tx->len);
+      put_block_text(&joined, blks[i]);
     }
     if (joined.oom)
       return free(joined.p), fail_alloc(false, err), NULL;
@@ -179,11 +197,14 @@ static Json *translate_text_image_blocks(const Json *const *blks, size_t n, cons
     }
     else
     {
-      const Json *tx = json_get(blks[i], "text");
-      part = json_new_container(JSON_OBJECT, 2, rem, budget_hit);
+      JsonBuf words = {0};
+      put_block_text(&words, blks[i]);
+      Json *tx = words.oom ? NULL : json_new_string(words.p ? words.p : "", words.n, rem, budget_hit);
+      free(words.p);
+      part = tx ? json_new_container(JSON_OBJECT, 2, rem, budget_hit) : NULL;
       if (!part || !json_obj_put(part, "type", 4, json_new_string("text", 4, rem, budget_hit), rem, budget_hit) ||
-          !json_obj_put(part, "text", 4, json_new_string(tx->s, tx->len, rem, budget_hit), rem, budget_hit))
-        return json_free(part), json_free(arr), fail_alloc(*budget_hit, err), NULL;
+          !obj_take(part, "text", 4, &tx, rem, budget_hit))
+        return json_free(tx), json_free(part), json_free(arr), fail_alloc(*budget_hit, err), NULL;
     }
     arr->item[arr->n++] = part;
   }
@@ -534,7 +555,36 @@ static bool translate_user(const Json *c, Json ***msgs, size_t *nm, size_t *cap,
   return push_msg(msgs, nm, cap, um, err);
 }
 
-/* Map Anthropic output_config.effort ("low"|"medium"|"high"|"max") into a valid effort word for dialect d */
+/* a role:"system" turn inside messages (Claude Code sends its environment and reminders so): a user turn at its own
+   place, its words in <system-reminder> - every dialect renders one there, and the prompt before it stays the cached
+   one (some templates take a system turn first only, or move it to the front). A turn with no words (an effort-only
+   one) renders nothing */
+static bool translate_system_turn(const Json *c, Json ***msgs, size_t *nm, size_t *cap, size_t *rem, bool *budget_hit,
+                                  char err[OSMOS_ERR])
+{
+  Json *sm = NULL;
+  if (!c)
+    return osmos_fail(err, "system message content must be a string or an array of text blocks");
+  if (!translate_system(c, &sm, rem, budget_hit, err))
+    return false;
+  if (!sm)
+    return true;
+  const Json *words = json_get(sm, "content");
+  JsonBuf b = {0};
+  json_puts(&b, "<system-reminder>\n"), json_put(&b, words->s, words->len), json_puts(&b, "\n</system-reminder>");
+  json_free(sm);
+  if (b.oom)
+    return free(b.p), fail_alloc(false, err);
+  Json *um = json_new_container(JSON_OBJECT, 2, rem, budget_hit);
+  const bool ok = um && json_obj_put(um, "role", 4, json_new_string("user", 4, rem, budget_hit), rem, budget_hit) &&
+                  json_obj_put(um, "content", 7, json_new_string(b.p, b.n, rem, budget_hit), rem, budget_hit);
+  free(b.p);
+  if (!ok)
+    return json_free(um), fail_alloc(*budget_hit, err);
+  return push_msg(msgs, nm, cap, um, err);
+}
+
+/* Map Anthropic output_config.effort ("low"|"medium"|"high"|"xhigh"|"max") into a valid effort word for dialect d */
 static const char *map_effort_for_dialect(const Dialect *d, const char *eff)
 {
   if (!strcmp(d->arch, "muse-glimmer"))
@@ -547,21 +597,12 @@ static const char *map_effort_for_dialect(const Dialect *d, const char *eff)
     return !strcmp(eff, "max") ? "xhigh" : eff;
   }
   if (!strcmp(d->arch, "hy_v4_flash"))
-  {
-    if (d->hy4 && d->hy4->efforts[0][0])
-    {
-      for (int i = 0; i < HCHAT_EFFORTS && d->hy4->efforts[i][0]; i++)
-        if (!strcmp(d->hy4->efforts[i], eff))
-          return d->hy4->efforts[i];
-      for (int i = 0; i < HCHAT_EFFORTS && d->hy4->efforts[i][0]; i++)
-        if (!strcmp(d->hy4->efforts[i], "high"))
-          return d->hy4->efforts[i];
-    }
-    return NULL;
-  }
+    return d->hy4 && d->hy4->efforts[0][0] ? eff : NULL; /* request_hy4 maps it to a level the template names */
+  if (!strcmp(d->arch, "mistral5"))
+    return !strcmp(eff, "xhigh") ? "max" : eff;
   if (!strcmp(d->arch, "lfm3") || !strcmp(d->arch, "minicpm5_moe"))
     return "high";
-  return eff; /* deepseek41, inkling2, inkling2_loop, mistral5 accept low/medium/high/max */
+  return eff; /* deepseek41, inkling2, inkling2_loop accept low/medium/high/xhigh/max */
 }
 
 bool anthropic_request_read_with(const Json *body, const Dialect *d, bool fill_orphans, bool preserve_default,
@@ -644,8 +685,8 @@ bool anthropic_request_read_with(const Json *body, const Dialect *d, bool fill_o
     {
       if (ef->type != JSON_STRING || json_has_nul(ef) ||
           (!json_eq(ef->s, ef->len, "low") && !json_eq(ef->s, ef->len, "medium") && !json_eq(ef->s, ef->len, "high") &&
-           !json_eq(ef->s, ef->len, "max")))
-        return osmos_fail(err, "output_config.effort: low, medium, high, or max");
+           !json_eq(ef->s, ef->len, "xhigh") && !json_eq(ef->s, ef->len, "max")))
+        return osmos_fail(err, "output_config.effort: low, medium, high, xhigh, or max");
       effort_in = ef->s;
     }
   }
@@ -724,8 +765,10 @@ bool anthropic_request_read_with(const Json *body, const Dialect *d, bool fill_o
     }
     else if (rv && rv->type == JSON_STRING && json_eq(rv->s, rv->len, "user"))
       ok = translate_user(cv, &mlist, &nm, &mcap, &rem, &budget_hit, err);
+    else if (rv && rv->type == JSON_STRING && json_eq(rv->s, rv->len, "system"))
+      ok = translate_system_turn(cv, &mlist, &nm, &mcap, &rem, &budget_hit, err);
     else
-      osmos_fail(err, "messages[%zu].role: must be 'user' or 'assistant'", i);
+      osmos_fail(err, "messages[%zu].role: must be 'user', 'assistant' or 'system'", i);
     if (!ok)
     {
       for (size_t k = 0; k < nm; k++)

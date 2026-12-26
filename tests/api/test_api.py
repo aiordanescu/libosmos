@@ -5972,6 +5972,28 @@ class AnthropicMessagesApi(Served, unittest.TestCase):
         self.assertEqual(st, 200, raw)
         self.assertEqual(json.loads(raw)["content"][-1]["text"], "It is 20C.")
 
+        # Claude Code's own shape: a role:"system" turn in messages, --effort xhigh, ToolSearch's tool_reference result.
+        # The turn's prompt is the start of the next request's, so the cache holds across them
+        cc = {"model": "claude-opus-5-6", "max_tokens": 64, "thinking": {"type": "adaptive", "display": "omitted"},
+              "output_config": {"effort": "xhigh"}, "context_management": {"edits": []},
+              "tools": [{"name": "ToolSearch", "description": "Find tools", "input_schema": {"type": "object"}}],
+              "system": [{"type": "text", "text": "You are an agent."}],
+              "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                           {"role": "system", "content": [{"type": "text", "text": "# Environment"}]}]}
+        self.reply("plan</think>ok" + EOS)
+        st, _, raw = self.post_path("/v1/messages?beta=true", cc)
+        self.assertEqual(st, 200, raw)
+        first = self.last_gen()[-1].split(",")
+        cc["messages"] = [cc["messages"][0], {"role": "system", "content": "# Environment"},
+                          {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "ToolSearch",
+                                                             "input": {"query": "select:WebFetch"}}]},
+                          {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                              {"type": "tool_reference", "tool_name": "WebFetch"}]}]}]
+        self.reply("plan</think>ok" + EOS)
+        st, _, raw = self.post_path("/v1/messages?beta=true", cc)
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(self.last_gen()[-1].split(",")[:len(first) - 1], first[:-1])
+
         # Overloaded (KV cache pool full) -> HTTP 529 overloaded_error before SSE opens
         self.reply("x", finish="kv_full")
         st, hdrs, raw = self.post_path("/v1/messages", {
