@@ -13,8 +13,8 @@ New here? Follow the [quick start](#quick-start). Want the numbers first? Jump t
 > ### This fork: what it adds to upstream libosmos
 >
 > [aiordanescu/libosmos](https://github.com/aiordanescu/libosmos) branch **`strix`** tracks upstream
-> [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) `v0.37.2` (`6dd128d6`).
-> Our Strix Halo runs one model at a time on port 8081, since 2026-12-25 on upstream's own release (v0.37.2): nothing in this fork is needed there now. Muse-Glimmer-1.5-30B uses W4A8,
+> [mrsirg97-rgb/libosmos](https://github.com/mrsirg97-rgb/libosmos) `v0.38.2` (`54051554`).
+> Our Strix Halo runs one model at a time on port 8081, since 2026-12-26 on this branch: while a PR of ours is open the live stack runs it from here, and upstream's release once all are merged. Muse-Glimmer-1.5-30B uses W4A8,
 > DFlash-2, vision and the `--liberated` adapter. Qwen4-35B-A3B uses stock GSQ-RCO IQ3_XXS, inline MTP and vision.
 > Both use one lane and 1M context. DeepSeek-V4.1-Flash-1214 uses `osmos-evo-1214-s`,
 > DSpark, external MXFP8 Engram, the 20.8 KB `--liberated` adapter, `--q5k-dense` and `--int4-dense` at 128K.
@@ -23,6 +23,7 @@ New here? Follow the [quick start](#quick-start). Want the numbers first? Jump t
 >
 > | Feature | What it does | Measured (Strix Halo) | Upstream |
 > |---|---|---|---|
+> | Nano skips the expert weights whose input is 0 | 85% of the inputs of the experts' down projection are exactly 0; decode reads only the weights of the others. The same tokens | Drafted: code 68.8 to 76.4 tok/s, prose 53.0 to 58.5, a list 67.1 to 75.2; four conversations 107.2 to 124.7 | [#180](https://github.com/mrsirg97-rgb/libosmos/pull/180), in review |
 > | Nemotron-Labs-Cascade-3-30B-A3B (experimental) | NVIDIA's Mamba-2, attention and MoE model (18.9 GB) in [its own engine process](tools/cascade3/README.md), started by `osmos-api`: chats, tools, sampling, one conversation at a time. Not one of our stacks | 279-token prompt: first token 0.55 s, then 53 tok/s; 131,084 tokens read in 423 s | [#155](https://github.com/mrsirg97-rgb/libosmos/pull/155), in review |
 >
 > Upstream now (were this fork's rows): NemoChonk Nano's faster decode (#172) in v0.37.2, which also takes it to the lossless and IQ1_M packs; `--liberated` for DeepSeek-1214 (#157) and Muse-Glimmer (#161), generalized to every family as a runtime adapter

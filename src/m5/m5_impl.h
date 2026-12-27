@@ -9,6 +9,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/graph.h"
 #include "osmos/gpu/m5_head.h"
+#include "osmos/gpu/m5_down.h"
 #include "osmos/gpu/m5_ops.h"
 #include "osmos/gpu/m5_fuse.h"
 #include "osmos/gpu/mat_dispatch.h"
@@ -109,6 +110,7 @@ struct M5Forward
   uint32_t d_conv;        /* GDP conv channels: H*K + H*P*K + H*P*V = 11264 */
   uint32_t ix_chunk;      /* max tokens per m5_dsa_ix_select chunk */
   uint32_t attn_chunk;    /* max tokens per m5_dsa_attn chunk (caps split-K scratch <= M5_ATTN_SCR_CAP_BYTES) */
+  bool down_planes; /* every live expert, drafter included, has its down in value planes */
   bool whole, q8, kv_full, has_mtp, draft_depth, vision, kv_q4, is_discrete;
   M5KvFmt kv_fmt, mtp_kv_fmt;
   bool int4, int4_dense, w4a4_experts;
@@ -649,6 +651,9 @@ static inline uint32_t m5_ix_bucket(const M5Forward *f, uint32_t max_pos)
 bool m5_stage_owns_tensor(const M5Forward *f, const GgufTensor *t);
 void m5_stage_init_fields(M5Forward *s, const M5Weights *w, const M5Options *o, OsmosLedger *ledger, int dev, int lo,
                           int hi, bool primary, bool last);
+struct ExpertTensors;
+bool m5_takes_planes(const M5Forward *f, const struct ExpertTensors *t);
+bool m5_pack_down(M5Forward *f, char *err);
 bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks, char *err);
 void m5_stage_destroy_body(M5Forward *f);
 bool m5_mgpu_plan(const M5Forward *f, const M5Options *o, uint32_t kv_pages, uint32_t layer_lo[OSMOS_MAX_GPUS],
