@@ -168,10 +168,11 @@ bool m5_stage_setup_experts(M5Forward *f, uint64_t budget, const uint64_t *picks
   {
     const uint32_t nl = f->lanes ? f->lanes : 1u;
     const uint64_t vres = (uint64_t)nl * m5_seq_vram_bytes(f) + (128ull << 20);
+    const bool planes = m5_takes_planes(f, t);
     const ExpertsSetup s = {w->model, t, ml, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                             &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex,
-                            stage_picks, false, vres};
-    ok = experts_setup_tensors(&s, err);
+                            stage_picks, false, vres, planes};
+    ok = experts_setup_tensors(&s, err) && (!planes || !f->whole || m5_pack_down(f, err));
   }
   free(stage_picks_own);
   if (!ok)

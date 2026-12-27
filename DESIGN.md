@@ -10489,3 +10489,80 @@ Follow-up hardening and Strix Halo (`gfx1151`) optimization pass on top of PR #1
     `50.1/71.6/103.1/133.1 → 57.2/82.3/112.2/137.1 tok/s` (`+14.2%` S=1).
   - `nemochonk-nano-liberated-q1 --q8-dense --kv-q4`: plain `34.2/60.0/102.4/142.0 → 39.0/68.5/113.4/153.6 tok/s`, drafted
     `69.6/100.9/137.7/167.2 → 81.6/113.2/143.5/174.4 tok/s` (`+17.2%` S=1).
+
+### Nano's experts' down: the inputs that are not zero (design + measured, 2026-12-26)
+
+- **The problem.** A routed expert's down projection (768 x 4,096, MXFP4, 1.67 MB) reads what the squared ReLU leaves, and
+  that is mostly exact zeros: over 4,451 recorded decode launches (the 28 blocks and the drafter's) the rows that share an
+  expert have, together, 14.85% of their inputs other than 0. A zero int8 input adds exactly 0 to its block's integer dot,
+  yet decode read every weight for it: 2.24 of a plain step's 26.5 ms.
+- **The layout** (`kernels/m5_down.h`). The file's bytes, moved, no value changed: the 4-bit codes one input needs, all 768
+  rows of them, lie together as a plane of 384 bytes, two rows a byte; the blocks' E8M0 scales follow the planes. A kernel reads
+  the planes of the inputs that are not 0 and skips the others.
+- **Decode** (`m5_down_mv`, `kernels/m5_down_mv.hip`). A lane has four rows, a wave four of the old reduction's 32 chains. A
+  ballot finds the inputs that are not 0 and their planes are read six at a time; two rows that share an expert are done
+  together on the union of theirs; a row alone reads four blocks' inputs and scales ahead. Every block keeps its scale
+  multiplication and its FMA, also when all its inputs are 0 (an input scale of infinity or NaN still shows), and the sum
+  folds in the old order, so the bits are `q8_group_by_count`'s. It shares its grid with the wide residual, as
+  `m5_experts_down_wide` does.
+- **Prompts** (`m5_down_mm`, `kernels/m5_down_mm.hip`) read the same copy, since a second one would be 24.8 GB. The grouped GEMM
+  (`mm_group.h`) is unchanged but for how a lane gets its 16 code bytes: it reads words of eight neighbouring rows, and
+  eight lanes exchange bytes and nibbles (`permlane16`) until each has its own row's. The f32 bits are `mm_group_tile_runs`'s.
+- **At load** (`src/m5/hip_m5_pack.c`). Once every live expert is in memory each down goes through one expert's bytes of scratch and
+  back to its own address: 0.74 s for the 14,848, on eight blocks x 64 rows staged in LDS (512 experts in 13.4 ms;
+  four blocks 14.2, sixteen 14.5, without the staging 68.6). A failure fails the load: it would leave a mix of layouts.
+  One flag, `f->down_planes`, is asked by every reader: the merged decode, the separate one (probes, the drafter) and the
+  prompt.
+- **The pages.** Reading slowed by 0.6 to 1.1% (medians) at first, and the kernel was not why: on device memory it is as fast as
+  the file's. The experts are host memory in 4 KiB pages, and 64 rows, a work group, are 34 pages of the file's layout but
+  408 of the planes. So these slots are on 2 MiB pages (`ExpertsSetup.huge_pages`, the option `host_slots_create` had for
+  the NPU), asked for only with the planes. Reading is then 0.3% slower than v0.38.2's and decode gains 2% more. The pages alone, on the
+  file's layout: decode +1.2 to +1.6%, reading +0.5%. Where the kernel has no 2 MiB pages to give, the load goes on with
+  4 KiB ones and the loss in reading stays.
+- **Conditions.** Decided once a stage, before the load (`m5_takes_planes`): AMD with unified memory (`m5_merges`), one stage, int8
+  inputs, no `--int4`, 768 x 4,096, every down MXFP4 and every up a type the int8 path takes (a float up takes its down
+  through the float path too). Experts streamed from the SSD keep the file's layout. So do a discrete GPU, several GPUs,
+  CPU offload and CUDA: none was here to measure on.
+- **Credit.** Gufo (gufo-org/gufo, MIT) groups Nano's down weights by pairs of inputs and turns them back for a prompt within a wave.
+  The idea is its; no code is.
+- **Measured** (Strix Halo, performance profile, the liberated MXFP4 experts, the Q8_0 dense overlay, inline drafts; v0.38.2 >
+  this). A down launch with its wide residual, on recorded inputs (us, median of nine interleaved rounds, weights in
+  device memory; 8 rows are two recorded launches of 4 put together):
+
+  | rows | 1 | 2 | 3 | 4 | 8 | the drafter's, 1 |
+  |---|---|---|---|---|---|---|
+  | the file's blocks | 77.9 | 127.9 | 172.1 | 198.0 | 377.5 | 78.9 |
+  | planes | 24.7 | 39.3 | 55.6 | 69.7 | 102.9 | 25.2 |
+
+  In the engine the down launches of a plain step go from 2.24 to 0.79 ms and the step from 26.51 to 25.17 ms (kernel traces).
+  Without the profiler (tok/s; the first two rows medians of three rounds, builds in turn, the others one run
+  each):
+
+  | | v0.38.2 | this | |
+  |---|---|---|---|
+  | drafted, code / prose / list | 68.8 / 53.0 / 67.1 | 76.4 / 58.5 / 75.2 | +11 / +10 / +12% |
+  | reading 6,000 words | 2,211 | 2,204 | -0.3% |
+  | nine prompts, greedy / sampled, one round | 57.9 / 53.6 | 64.0 / 58.7 | +11 / +10% |
+  | plain, one conversation | 38.3 | 40.7 | +6% |
+  | `decode_bench`, plain, 1 / 2 / 4 conversations | 37.4 / 64.0 / 103.6 | 39.7 / 69.5 / 118.4 | +6 / +9 / +14% |
+  | `decode_bench`, drafted, 1 / 2 / 4 | 45.3 / 75.1 / 107.2 | 50.7 / 85.1 / 124.7 | +12 / +13 / +16% |
+
+  Every hash of these runs is v0.38.2's, and so are ten more sampled answers'. In a short check (one conversation, 48 greedy
+  tokens, plain and drafted) so are those without the overlay and with `--q5k-dense`, and those of the modes that keep the
+  file's layout: `--int4`, experts streamed, int8 off.
+- **Tried.**
+  - Planes of a pair of inputs, a byte a row (Gufo's layout): 26.91% of the pairs are read in place of 14.85% of the
+    inputs, and a launch takes 30.3 us at 1 row and 97.8 at 4, against 24.6 and 70.3. In a prompt it is 2.6% faster than
+    the planes of one input (the down launches alone).
+  - A branch at every input in place of the ballot: 122 us at 1 row, slower than the file's layout.
+  - Tiles of 128 or 256 rows in place of whole planes, for the pages: 128 rows read a prompt as before on 4 KiB pages but
+    give up 1 to 2 points of the decode's gain; 256 change neither. 2 MiB pages beat both.
+  - The depth costs as this build's traces give them: STEP 1.035 / 25.17 = 0.041 and a checked draft 0.10 of a step, in
+    place of 0.040 and 0.12. The same tokens, 0.6% slower over nine prompts (greedy 63.6 against 64.0 tok/s, sampled 58.4
+    against 58.7): the constants stay.
+- **Tests.** `test_m5_down_gpu`: the new decode launch against both old ones, byte for byte, every row count, with and without the
+  wide residual, every E8M0 scale, input scales of infinity and NaN, inputs all 0, mostly 0 and never 0. `test_m5_down_mm_gpu`:
+  the prompt's kernels against the file layout's, every tile run, 1, 3, 15 and 16 matrices in the first (at most three
+  with tokens), every scale. Both use two experts of their own weights. Eight kernels made wrong by one line each fail them.
+  `test_m5_parity_gpu` covers the engine: close to v0.38.2's goldens, and bit for bit between resident experts (planes) and
+  streamed ones (the file's layout), for decode, the drafter and a prompt.

@@ -74,6 +74,8 @@ bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR])
   char merr[OSMOS_ERR] = "";
   ok = ok && (experts_plan(units, ML, E, order, NULL, 0, s->budget, s->fixed_bytes, ARENA_GRAIN, &plan) ||
               osmos_fail(err, "the experts' plan refused"));
+  if (ok)
+    plan.huge_pages = s->huge_pages && plan.n_warm == plan.n_live;
   ok = ok && (experts_create(s->ledger, units, ML, E, order, &plan, ARENA_GRAIN, s->readers, experts_host_copy, NULL, 0,
                              true, s->ex, merr) ||
               osmos_fail(err, "%s", merr[0] ? merr : "the experts' membrane refused"));

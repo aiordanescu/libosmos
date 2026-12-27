@@ -38,9 +38,9 @@ HostSlots *host_slots_create(OsmosLedger *l, uint64_t bytes, bool huge_pages, ch
     free(h);
     return NULL;
   }
-  /* 2 MiB-aligned THP backing for multi-MiB host slot regions, asked for only when the NPU reads them (huge_pages: its
-     SVA walks the IOMMU's tables, 512x fewer on 2 MiB pages; measured -4% drag on 4 KiB): without it the GPU alone
-     reads them, and the plain populated mapping below stays the default */
+  /* 2 MiB-aligned THP backing for multi-MiB host slot regions, asked for when the NPU reads them (huge_pages: its
+     SVA walks the IOMMU's tables, 512x fewer on 2 MiB pages; measured -4% drag on 4 KiB) or for Nano's experts (the
+     GPU's walks: DESIGN.md, "Nano's experts' down"): else the plain populated mapping below stays the default */
   const uint64_t huge = 2ull << 20;
   void *m = MAP_FAILED;
   if (huge_pages && h->bytes >= huge && h->bytes <= UINT64_MAX - huge)

@@ -191,7 +191,9 @@ bool m5_ride_moe(M5Forward *f, int l, uint32_t n, const float *mix_out)
   MvSlab two[2];
   last_two(f, mt, to, two);
   return up_and_out(f, &up, &f->ride->out, n) &&
-         m5_experts_down_wide(&down, f->few.eg_y, (uint32_t)g->latent_dim, &w, n, f->st) &&
+         (f->down_planes
+              ? m5_down_mv(&down, f->few.eg_y, (uint32_t)g->latent_dim, &w, n, f->st)
+              : m5_experts_down_wide(&down, f->few.eg_y, (uint32_t)g->latent_dim, &w, n, f->st)) &&
          m5_crelu2_gather(m5_type(f, mt->sh_up), m5_dev(f, mt->sh_up), sh, D, f->xn, D, n, g->clamp_scale, f->sh_a, sh,
                           &ga, f->st) &&
          mv_slabs(two, 2u, n, f->st);

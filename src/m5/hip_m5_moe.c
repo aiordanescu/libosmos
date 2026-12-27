@@ -124,8 +124,11 @@ static bool whole_exp_mm(M5Forward *f, const M5MoeTensors *mt, const Q4xExpertBo
                                          ffe, lat, f->xe16, et->xg, f->eg_u, et->yg, f->st) &&
                       m5_clamped_relu2_x16_rows(f->eg_u, ffe, g->clamp_scale, f->wsel, et->hidx, bd->slots, f->xe16,
                                                 f->overflow, f->st))) &&
-         mm_group_tile_runs(mt->exp_down->type, et->ptr[1], et->cnt, bd->first, counts, Q4X_TILE_RUNS, nk, lat, ffe,
-                            f->xe16, et->xd, f->eg_y, et->yd, f->st);
+         (f->down_planes
+              ? m5_down_mm(et->ptr[1], et->cnt, bd->first, counts, Q4X_TILE_RUNS, nk, lat, ffe,
+                           f->xe16, et->xd, f->eg_y, et->yd, f->st)
+              : mm_group_tile_runs(mt->exp_down->type, et->ptr[1], et->cnt, bd->first, counts, Q4X_TILE_RUNS, nk,
+                                   lat, ffe, f->xe16, et->xd, f->eg_y, et->yd, f->st));
 }
 
 static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router_bias, uint32_t moe_slot, int layer_id,
@@ -206,6 +209,8 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
       const uint32_t max_e = f->whole ? route_tok_max_entries(nk, E, chunk) : 0u;
       const int32_t *h_cnt = f->whole ? NULL : f->moe_sc.h_rcnt;
       const bool fused_crelu = !f->probe && q8_group_crelu2_q8_ok(mt->exp_up->type, ffe, lat);
+      const M5Experts down = {mt->exp_down->type, dt.wu, dt.cnt, dt.xrow, NULL, dt.ne, chunk, max_e, lat, ffe,
+                              f->hq, f->hqd};
       return ok && (fused_route || pre || q8_round(rin, n, lat, lat, f->xq, f->xqd, f->st)) &&
              (fused_crelu
                   ? q8_group_crelu2_q8(mt->exp_up->type, dt.wg, h_cnt, dt.cnt, dt.xrow, dt.gidx, dt.ne, chunk, max_e,
@@ -213,8 +218,10 @@ static bool routed_run(M5Forward *f, const M5MoeTensors *mt, const float *router
                   : (q8_group_by_count(mt->exp_up->type, dt.wg, h_cnt, dt.cnt, dt.xrow, dt.gidx, dt.ne, chunk, max_e,
                                        f->whole, ffe, lat, f->xq, f->xqd, f->eg_u, ffe, f->st) &&
                      m5_clamped_relu2_q8(f->eg_u, nk, ffe, ffe, g->clamp_scale, dt.wsel, f->hq, f->hqd, f->st))) &&
-             q8_group_by_count(mt->exp_down->type, dt.wu, h_cnt, dt.cnt, dt.xrow, NULL, dt.ne, chunk, max_e, f->whole,
-                               lat, ffe, f->hq, f->hqd, f->eg_y, lat, f->st);
+             (f->down_planes
+                  ? m5_down_mv(&down, f->eg_y, lat, NULL, 0, f->st)
+                  : q8_group_by_count(mt->exp_down->type, dt.wu, h_cnt, dt.cnt, dt.xrow, NULL, dt.ne, chunk, max_e,
+                                      f->whole, lat, ffe, f->hq, f->hqd, f->eg_y, lat, f->st));
     }
     return ok && ops_gather_rows(f->xg, rin, dt.gidx, nk, lat, f->st) &&
            mv_group_tok(mt->exp_up->type, dt.wg, dt.cnt, dt.xrow, dt.ne, chunk, ffe, lat, f->xg, lat, f->eg_u, ffe, f->st) &&

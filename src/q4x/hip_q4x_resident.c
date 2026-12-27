@@ -447,7 +447,7 @@ bool q4x_experts(Q4xForward *f, uint64_t budget, bool huge_pages, char *err)
                           Q4X_DISCRETE_VRAM_SLACK;
     const ExpertsSetup s = {m, et, L, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                             &f->exp_fds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex, NULL,
-                            false, vres};
+                            false, vres, false};
     if (!experts_setup_discrete(&s, err))
       return false;
     return f->whole || alloc_streamed_tables(f, E, P, &bd, moe_cap, err);

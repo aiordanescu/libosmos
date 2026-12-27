@@ -186,7 +186,7 @@ struct GroupPutGate {  // hy4_gate_mul_x16's: v sigmoid(gate) to the tiles, zero
     *(uint4*) (x16 + x16_at(t, col, ys)) = *(const uint4*) h;
   }
 };
-template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool ONE_BUF, class Put>
+template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool ONE_BUF, class Put, class Plane = void>
 __device__ __attribute__((always_inline)) inline void group_gemm_body(
     const uint8_t* const* __restrict__ wt, const int32_t* __restrict__ cnt, uint32_t rows, uint32_t cols,
     const _Float16* __restrict__ x16a, const uint32_t* __restrict__ xoff, uint32_t xts,
@@ -240,20 +240,28 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
                     : CPR % 2 == 0 && (BM * SP * CPR / 2) % 256 == 0 ? 2 : 1;
   constexpr int RUNS = BM * SP * CPR / NR / 256;  // a thread's runs a stage
   constexpr bool kRawSplit = (NR > 1) && (ONE_BUF ? quant::RawRun<T, NR>::kSplitOneBuf : quant::RawRun<T, NR>::kSplit);
-  auto load_raw_runs = [&](int p, int q, int ns, quant::RawRun<T, NR>* out) osmos_cuda_inline {
+  using Raw = std::conditional_t<std::is_void_v<Plane>, quant::RawRun<T, NR>, Plane>;
+  auto load_raw_runs = [&](int p, int q, int ns, Raw* out) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
-      const int u = threadIdx.x + 256 * c, r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
+      int u = threadIdx.x + 256 * c;
+      if constexpr (!std::is_void_v<Plane>) u = Plane::index(u);
+      const int r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
       const int ck = (e % (CPR / NR)) * NR;
       if (i < ns) {
         const uint32_t k0 = ((uint32_t) p + (uint32_t) (q + i) * W) * SL;
         const uint32_t row = row0 + r < rows ? row0 + r : rows - 1;
-        int kk;
-        out[c].load(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk);
+        if constexpr (std::is_void_v<Plane>) {
+          int kk;
+          out[c].load(quant::at<T>(w, row, cols, k0 / quant::kChunk + ck, &kk), kk);
+        } else {
+          static_assert(kRawSplit && NR == 4 && SP == 1 && SL == 128);
+          out[c].load(w, row, k0 + ck * quant::kChunk);
+        }
       }
     }
   };
-  auto decode_raw_runs = [&](int ns, const quant::RawRun<T, NR>* in, h8 (*out)[NR]) osmos_cuda_inline {
+  auto decode_raw_runs = [&](int ns, const Raw* in, h8 (*out)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
       const int u = threadIdx.x + 256 * c, e = u % (SP * CPR / NR), i = e / (CPR / NR);
@@ -276,7 +284,9 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
   auto put_runs = [&](_Float16* buf, int ns, h8 (*v)[NR]) osmos_cuda_inline {
 #pragma unroll
     for (int c = 0; c < RUNS; c++) {
-      const int u = threadIdx.x + 256 * c, r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
+      int u = threadIdx.x + 256 * c;
+      if constexpr (!std::is_void_v<Plane>) u = Plane::index(u);
+      const int r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
       const int ck = (e % (CPR / NR)) * NR;
       if (i < ns)
         for (int x = 0; x < NR; x++) {
@@ -326,7 +336,7 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
     for (int j = 0; j < RN; j++) acc[i][j] = f8{};
   int p = 0, q = 0, ns = in_part(0) < SP ? in_part(0) : SP, cur = 0;
   if constexpr (kRawSplit) {
-    quant::RawRun<T, NR> rv[RUNS];
+    Raw rv[RUNS];
     load_raw_runs(p, q, ns, rv);
     h8 v[RUNS][NR];
     decode_raw_runs(ns, rv, v);
@@ -347,7 +357,7 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
     const int np = more_p ? p : p + 1, nq = more_p ? q + ns : 0;
     const bool next = np < nparts;
     const int left = next ? in_part(np) - nq : 0, nns = left < SP ? left : SP;
-    quant::RawRun<T, NR> rv[kRawSplit ? RUNS : 1];
+    Raw rv[kRawSplit ? RUNS : 1];
     h8 v[(NR > 1 && !kRawSplit) ? RUNS : (NR > 1 ? 1 : SP)][(NR > 1 && !kRawSplit) ? NR : (NR > 1 ? 1 : CH)];
     if (next) {
       if constexpr (kRawSplit) load_raw_runs(np, nq, nns, rv);
@@ -437,7 +447,9 @@ __device__ __attribute__((always_inline)) inline void group_gemm_body(
         __syncthreads();
 #pragma unroll
         for (int c = 0; c < RUNS; c++) {
-          const int u = threadIdx.x + 256 * c, r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
+          int u = threadIdx.x + 256 * c;
+          if constexpr (!std::is_void_v<Plane>) u = Plane::index(u);
+          const int r = u / (SP * CPR / NR), e = u % (SP * CPR / NR), i = e / (CPR / NR);
           const int ck = (e % (CPR / NR)) * NR;
           if (i < nns) {
             h8 v1[NR];

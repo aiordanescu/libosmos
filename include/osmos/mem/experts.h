@@ -19,8 +19,8 @@ typedef struct ExpertsPlan
   const bool *live;     /* the units the router may pick (a pruned build's, experts_keep): borrowed, outliving the
                            membrane; NULL every unit */
   size_t n_live;        /* order's first n_live: the live units (every unit: layers * experts) */
-  bool huge_pages;      /* the slots on 2 MiB pages (host_slots_create's: the NPU reads them) - the caller's, past
-                           experts_plan */
+  bool huge_pages;      /* the slots on 2 MiB pages (host_slots_create's: the NPU reads them, or ExpertsSetup
+                           asked) - the caller's, past experts_plan */
 } ExpertsPlan;
 
 /*
@@ -133,6 +133,7 @@ typedef struct ExpertsSetup
   const uint64_t *picks;    /* optional [n_moe_layers * n_experts] pick counts (NULL: default interleave) */
   bool picks_per_layer;     /* false: global rank across layers; true: per-layer interleaved */
   uint64_t vram_reserve;    /* optional extra VRAM headroom past FIT_HEADROOM for post-expert allocations (0: default) */
+  bool huge_pages;          /* unified memory, every live expert resident: their slots on 2 MiB pages */
 } ExpertsSetup;
 
 bool experts_setup_tensors(const ExpertsSetup *s, char err[OSMOS_ERR]);

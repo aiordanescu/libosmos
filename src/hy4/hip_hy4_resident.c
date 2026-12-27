@@ -367,7 +367,7 @@ bool hy4_experts(Hy4Forward *f, uint64_t budget, char *err)
     const uint64_t vres = (uint64_t)nl * hy4_seq_vram_bytes(f) + (256ull << 20);
     const ExpertsSetup s = {w->model, t, ML, E, budget, f->fixed_bytes, OSMOS_EXPERT_READERS, f->ledger, &f->bufs,
                             &f->xfds, &f->ex, &f->pinned_bytes, &f->whole, &f->exp_tab, &f->h_tab, &f->h_ex,
-                            stage_picks, false, vres};
+                            stage_picks, false, vres, false};
     ok = experts_setup_tensors(&s, err);
   }
   if (!ok)

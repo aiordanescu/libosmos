@@ -28,7 +28,7 @@ host_slots_create
   `bytes` rounded up to whole pages, reserved in l (borrowed, given back at destroy; NULL counts nothing) before they
   are mapped, then mapped, populated and registered; NULL with the reason in `err` when the mapping,
   the registration or the arena is refused, or when the GPU's address of the memory is not the host's (the readers
-  and the kernels share one pointer: refused rather than guessed). huge_pages (the NPU's: it reads them too) maps
+  and the kernels share one pointer: refused rather than guessed). huge_pages (the NPU reads them too, or Nano's) maps
   2 MiB-aligned, MADV_HUGEPAGE, populated by MADV_POPULATE_WRITE (refused, not touched, when out of memory); else one
   populated mapping of 4 KiB pages.
 
