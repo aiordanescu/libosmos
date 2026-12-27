@@ -7,6 +7,9 @@
 //                  agreement (the lowest id among equals)
 //   DUMP=path      a record a row (kld's: kl F32 - 0 without REF, nll F32 the next token's, top I32 the run's argmax,
 //                  ref_top I32 the reference's or -1): tools/bench/kld_compare.py's, a mask applied there
+//   DRAFTER=<path> made beside it, not run (muse-glimmer: its logits' rows past 64 a step)
+//   READ=1         the steps by osmos_read: a prompt's own kernels, in a family that reads apart (Hy4, Mistral 5 ...;
+//                  by osmos_batch its decode's, whatever the step)
 // prints the mean NLL of each next token (and with REF the KL's mean, its standard error, median and 99th
 // percentile). environment: BUDGET_GIB (a streaming family's expert budget, default 60), ENGRAM, OVERLAY,
 // ADAPTER, ADAPTER_STRENGTH, ADAPTER_RANK, ADAPTER_LAYERS.
@@ -51,12 +54,14 @@ int main(int argc, char** argv) {
   if (const char* s = std::getenv("ADAPTER_STRENGTH")) o.adapter_strength = std::strtof(s, nullptr);
   if (const char* s = std::getenv("ADAPTER_RANK")) o.adapter_rank = (uint32_t) std::strtoul(s, nullptr, 10);
   o.adapter_layers = std::getenv("ADAPTER_LAYERS");
+  o.drafter = std::getenv("DRAFTER");  // (not run: its build keeps more rows, a prompt's step past 64 tokens)
   if (facts.streams)  // (a family resident whole takes no budget)
     o.budget = (uint64_t) (std::getenv("BUDGET_GIB") ? std::atof(std::getenv("BUDGET_GIB")) : 60.0) * (1ull << 30);
   Osmos* e = osmos_create(m, &o, err);
   if (!e) return std::fprintf(stderr, "ekld: %s\n", err), 1;
   OsmosSeq* s = oseq_create(e, err);
   if (!s) return std::fprintf(stderr, "ekld: %s\n", err), 1;
+  const bool read = std::getenv("READ") != nullptr;
   FILE* lout = std::getenv("REF_OUT") ? std::fopen(std::getenv("REF_OUT"), "wb") : nullptr;
   FILE* lref = std::getenv("REF") ? std::fopen(std::getenv("REF"), "rb") : nullptr;
   CHECK(!std::getenv("REF_OUT") || lout);
@@ -72,9 +77,11 @@ int main(int argc, char** argv) {
   for (uint32_t at = 0; at + 1 < N; at += S) {
     const uint32_t n = N - at < S ? N - at : S;
     const std::vector<OsmosSeq*> seqs(n, s);  // (a step's sequence a token)
-    if (!osmos_batch(e, seqs.data(), ids.data() + at, n, err)) return std::fprintf(stderr, "ekld: %s\n", err), 1;
+    if (!(read ? osmos_read : osmos_batch)(e, seqs.data(), ids.data() + at, n, err))
+      return std::fprintf(stderr, "ekld: %s\n", err), 1;
     for (uint32_t r = 0; r < n && at + r + 1 < N; r++) {
       const float* x = osmos_logits(e, r);
+      if (!x && read) continue;  // (a prompt's step keeps its last rows alone, in some families)
       CHECK(x);
       double mx = -INFINITY, z = 0;
       for (uint32_t v = 0; v < V; v++) mx = std::fmax(mx, (double) x[v]);
@@ -106,6 +113,7 @@ int main(int argc, char** argv) {
       }
     }
   }
+  CHECK(scored);
   std::printf("NLL: %.5f over %llu tokens\n", nll / scored, (unsigned long long) scored);
   if (lout) std::fclose(lout);
   if (ldump) std::fclose(ldump);

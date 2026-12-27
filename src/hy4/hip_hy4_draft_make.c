@@ -1,4 +1,5 @@
-/* DFly2 loader and scratch borrowing (hy4_draft_impl.h) */
+/* DFly2 / DFly2.1 loader and scratch borrowing (hy4_draft_impl.h) */
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 #include "osmos/gpu/bufs.h"
 #include "osmos/gpu/hy4_ops.h"
 #include "osmos/gpu/mm.h"
+#include "osmos/gpu/q4x_ops.h"
 #include "osmos/gpu/upload.h"
 #include "osmos/model/qtype.h"
 #include "osmos/model/safetensors.h"
@@ -41,6 +43,19 @@ static bool small(GpuBufs *b, const Gguf *g, const GgufTensor *t, float **dev)
 {
   float *x = t ? tensor_f32(g, t, &(uint64_t){0}) : NULL;
   const bool ok = up_f32(b, x, t ? t->bytes / 2 : 0, dev);
+  free(x);
+  return ok;
+}
+
+static bool small_finite(GpuBufs *b, const Gguf *g, const GgufTensor *t, float **dev)
+{
+  float *x = t ? tensor_f32(g, t, &(uint64_t){0}) : NULL;
+  const uint64_t n = t ? t->bytes / 2 : 0;
+  bool fin = x != NULL;
+  for (uint64_t i = 0; fin && i < n; i++)
+    if (!isfinite(x[i]))
+      fin = false;
+  const bool ok = fin && up_f32(b, x, n, dev);
   free(x);
   return ok;
 }
@@ -92,7 +107,21 @@ static bool matrix(struct Hy4Dfly *d, const GgufTensor *t, void *pin, const void
   return true;
 }
 
-uint64_t hy4_dfly_bytes(const Hy4Forward *f) { return f && f->dfly ? f->dfly->bufs.bytes : 0; }
+uint64_t hy4_dfly_bytes(const Hy4Forward *f)
+{
+  const Hy4Forward *df = hy4_dfly_stage(f);
+  return df && df->dfly ? df->dfly->bufs.bytes : 0;
+}
+uint32_t hy4_dfly_max_drafts(const Hy4Forward *f)
+{
+  const Hy4Forward *df = hy4_dfly_stage(f);
+  return df && df->dfly ? df->dfly->max_drafts : 0u;
+}
+bool hy4_dfly_has_conf(const Hy4Forward *f)
+{
+  const Hy4Forward *df = hy4_dfly_stage(f);
+  return df && df->dfly && df->dfly->conf_w != NULL;
+}
 
 void hy4_dfly_free(Hy4Forward *f)
 {
@@ -126,28 +155,72 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   const Hy4Geometry *g = &f->w->geo;
   const uint32_t D = (uint32_t)g->n_embd, ql = (uint32_t)g->q_lora, lat = (uint32_t)g->kv_lora;
   const uint32_t nope = (uint32_t)g->nope_dim, rd = (uint32_t)g->rope_dim, vd = (uint32_t)g->v_dim;
+  const int l_lo = f->layer_hi > f->layer_lo ? f->layer_lo : 0;
+  const int l_hi = f->layer_hi > f->layer_lo ? f->layer_hi : g->n_layers;
   for (int i = 0; i < HY4_DFLY_LAYERS; i++)
-    if (HY4_DFLY_TARGETS[i] >= g->n_layers || g->sliding[HY4_DFLY_TARGETS[i]] ||
-        g->n_heads[HY4_DFLY_TARGETS[i]] != g->n_heads[HY4_DFLY_TARGETS[0]])
-      return osmos_fail(err, "DFly2: a target layer not one of this model's sparse layers (each the same heads)");
+    if (HY4_DFLY_TARGETS[i] >= g->n_layers || HY4_DFLY_TARGETS[i] < l_lo || HY4_DFLY_TARGETS[i] >= l_hi ||
+        g->sliding[HY4_DFLY_TARGETS[i]] || g->n_heads[HY4_DFLY_TARGETS[i]] != g->n_heads[HY4_DFLY_TARGETS[0]])
+      return osmos_fail(err, "DFly2: a target layer not one of this stage's sparse layers (each the same heads)");
   if (HY4_DFLY_MASK_TOKEN >= g->n_vocab)
     return osmos_fail(err, "DFly2: its mask token past this model's vocabulary");
-  if (f->max_tokens < HY4_DFLY_ROWS)
-    return osmos_fail(err, "DFly2: a forward's step smaller than a draft block");
-  const uint64_t top = (uint64_t)(g->ix_topk / g->ix_pool);
-  const uint64_t cap64 = top + (HY4_DFLY_ROWS + (uint64_t)g->ix_pool - 1) / (uint64_t)g->ix_pool + 1;
-  if (cap64 * (uint64_t)g->ix_pool > HY4_MLA_MAX_KEYS || cap64 > UINT32_MAX)
-    return osmos_fail(err, "DFly2: selection cap past HY4_MLA_MAX_KEYS");
 
   const uint32_t H = (uint32_t)g->n_heads[HY4_DFLY_TARGETS[0]];
   struct Hy4Dfly *d = calloc(1, sizeof *d);
   if (!d)
     return osmos_fail(err, "out of memory");
   f->dfly = d, d->bufs.ledger = f->ledger;
-  d->q8 = q8, d->wtype = q8 ? QTYPE_Q8_0 : QTYPE_BF16, d->ehtype = q8 ? QTYPE_Q8_0 : QTYPE_F32;
-  d->cap = (uint32_t)cap64;
+  d->q8 = q8, d->wtype = q8 ? QTYPE_Q8_0 : QTYPE_BF16;
   if (!(d->st = st_create(path, err)))
     return hy4_dfly_free(f), false;
+
+  /* Auto-detect DFly2 (Hy4-flash: hidden_correction, slot0, 5 drafts) vs DFly2.1 (Hy4.1-flash: logit_correction,
+     fuse012, sample_from_anchor, up to 7 drafts, confidence_head) from the safetensors manifest */
+  const GgufTensor *hcg = gguf_tensor(d->st, DFLY_PREFIX "hidden_correction.gate_proj.weight");
+  const GgufTensor *lcg = gguf_tensor(d->st, DFLY_PREFIX "logit_correction.gate_proj.weight");
+  if (hcg && lcg)
+    return hy4_dfly_free(f), osmos_fail(err, "DFly2: both hidden_correction and logit_correction present");
+  if (!hcg && !lcg)
+    return hy4_dfly_free(f), osmos_fail(err, "DFly2: missing hidden_correction or logit_correction");
+  d->lc = lcg != NULL;
+  d->sample_from_anchor = d->lc;
+  const GgufTensor *eg1_raw = gguf_tensor(d->st, DFLY_PREFIX "mtp_fusion.gate1");
+  const GgufTensor *eg2_raw = gguf_tensor(d->st, DFLY_PREFIX "mtp_fusion.gate2");
+  if ((eg1_raw != NULL) != (eg2_raw != NULL))
+    return hy4_dfly_free(f), osmos_fail(err, "DFly2: incomplete fuse012 gates (gate1/gate2)");
+  d->fuse012 = eg1_raw != NULL;
+  d->ehtype = d->fuse012 ? d->wtype : (q8 ? QTYPE_Q8_0 : QTYPE_F32);
+
+  const GgufTensor *ss_raw = d->lc ? gguf_tensor(d->st, DFLY_PREFIX "logit_correction.slot_scale") : NULL;
+  if (d->lc)
+  {
+    if (ss_raw)
+    {
+      if (ss_raw->type != QTYPE_BF16 || ss_raw->n_dims != 1 || !ss_raw->dims[0] ||
+          ss_raw->dims[0] > HY4_DFLY_MAX_DRAFTS)
+        return hy4_dfly_free(f), osmos_fail(err, "DFly2: invalid logit_correction.slot_scale");
+      d->max_drafts = (uint32_t)ss_raw->dims[0];
+    }
+    else
+      d->max_drafts = HY4_DFLY_MAX_DRAFTS;
+    d->max_rows = d->sample_from_anchor ? d->max_drafts : d->max_drafts + 1;
+    if ((uint64_t)d->max_rows * (uint64_t)g->n_vocab > UINT32_MAX)
+      return hy4_dfly_free(f), osmos_fail(err, "DFly2: logit_correction stride overflows uint32");
+  }
+  else
+  {
+    d->max_drafts = HY4_DFLY_DRAFTS;
+    d->max_rows = HY4_DFLY_DRAFTS + 1;
+  }
+  if (d->max_rows > HY4_DFLY_MAX_ROWS)
+    return hy4_dfly_free(f), osmos_fail(err, "DFly2: draft block rows past HY4_DFLY_MAX_ROWS");
+  if (f->chunk_tokens < d->max_rows)
+    return hy4_dfly_free(f), osmos_fail(err, "DFly2: a forward's step smaller than a draft block");
+  const uint64_t top = (uint64_t)(g->ix_topk / g->ix_pool);
+  const uint64_t cap64 = top + (d->max_rows + (uint64_t)g->ix_pool - 1) / (uint64_t)g->ix_pool + 1;
+  if (cap64 * (uint64_t)g->ix_pool > HY4_MLA_MAX_KEYS || cap64 > UINT32_MAX)
+    return hy4_dfly_free(f), osmos_fail(err, "DFly2: selection cap past HY4_MLA_MAX_KEYS");
+  d->cap = (uint32_t)cap64;
+
   void *pin = NULL;
   if (!(d->dev = calloc(d->st->n_tensors, sizeof *d->dev)) ||
       ledger_host_malloc(f->ledger, &pin, GPU_READ_PIECE, 0) != hipSuccess)
@@ -156,7 +229,8 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   {
     const GgufTensor *gp = gguf_tensor(d->st, DFLY_PREFIX "0.mlp.gate_proj.weight");
     const uint64_t ff64 = gp && gp->n_dims == 2 ? gp->dims[1] : 0;
-    d->ff = ff64 && ff64 <= INT32_MAX && (!q8 || ff64 % 32 == 0) ? (uint32_t)ff64 : 0;
+    const uint64_t align = q8 ? 32u : 8u;
+    d->ff = ff64 && ff64 <= INT32_MAX && ff64 % align == 0 ? (uint32_t)ff64 : 0;
     ok = d->ff || osmos_fail(err, "DFly2: invalid or missing layer 0 FFN gate");
   }
   for (int i = 0; ok && i < HY4_DFLY_LAYERS; i++)
@@ -189,35 +263,97 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
   }
   const GgufTensor *eh = ok ? need(d->st, "mtp_fusion.eh_proj.weight", 2 * D, D, err) : NULL;
   const GgufTensor *eg = ok ? need(d->st, "mtp_fusion.gate", D, 0, err) : NULL;
+  const GgufTensor *eg1 = ok && d->fuse012 ? need(d->st, "mtp_fusion.gate1", D, 0, err) : NULL;
+  const GgufTensor *eg2 = ok && d->fuse012 ? need(d->st, "mtp_fusion.gate2", D, 0, err) : NULL;
   const GgufTensor *en = ok ? need(d->st, "mtp_fusion.enorm.weight", D, 0, err) : NULL;
   const GgufTensor *hn = ok ? need(d->st, "mtp_fusion.hnorm.weight", D, 0, err) : NULL;
   const GgufTensor *fnm = ok ? need(d->st, "final_norm.weight", D, 0, err) : NULL;
-  const GgufTensor *chn = ok ? need(d->st, "hidden_correction.hidden_norm.weight", D, 0, err) : NULL;
-  const GgufTensor *cen = ok ? need(d->st, "hidden_correction.embed_norm.weight", D, 0, err) : NULL;
-  const GgufTensor *cgp = gguf_tensor(d->st, DFLY_PREFIX "hidden_correction.gate_proj.weight");
+  const char *cpfx = d->lc ? "logit_correction." : "hidden_correction.";
+  char cn[96];
+#define C(name, d0, d1) (snprintf(cn, sizeof cn, "%s%s", cpfx, name), need(d->st, cn, (d0), (d1), err))
+  const GgufTensor *chn = ok ? C("hidden_norm.weight", D, 0) : NULL;
+  const GgufTensor *cen = ok ? C("embed_norm.weight", D, 0) : NULL;
+  const GgufTensor *cgp = d->lc ? lcg : hcg;
   const uint64_t cff64 = cgp && cgp->n_dims == 2 ? cgp->dims[1] : 0;
-  d->corr_ff = cff64 && cff64 <= INT32_MAX && (!q8 || cff64 % 32 == 0) ? (uint32_t)cff64 : 0;
-  const GgufTensor *cg =
-      ok && d->corr_ff ? need(d->st, "hidden_correction.gate_proj.weight", 2 * D, d->corr_ff, err) : NULL;
-  const GgufTensor *cu = cg ? need(d->st, "hidden_correction.up_proj.weight", 2 * D, d->corr_ff, err) : NULL;
-  const GgufTensor *cd = cu ? need(d->st, "hidden_correction.down_proj.weight", d->corr_ff, D, err) : NULL;
-  ok = ok && eh && eg && en && hn && fnm && chn && cen && cg && cu && cd;
+  const uint64_t align = q8 ? 32u : 8u;
+  d->corr_ff = cff64 && cff64 <= INT32_MAX && cff64 % align == 0 ? (uint32_t)cff64 : 0;
+  if (ok && !d->corr_ff)
+    ok = osmos_fail(err, "DFly2: invalid correction FFN width");
+  const GgufTensor *cg = ok ? C("gate_proj.weight", 2 * D, d->corr_ff) : NULL;
+  const GgufTensor *cu = cg ? C("up_proj.weight", 2 * D, d->corr_ff) : NULL;
+  if (ok && d->lc)
+  {
+    const GgufTensor *lcd = gguf_tensor(d->st, DFLY_PREFIX "logit_correction.down_proj.weight");
+    const uint64_t r64 = lcd && lcd->n_dims == 2 ? lcd->dims[1] : 0;
+    d->lc_rank = r64 && r64 <= INT32_MAX && r64 % align == 0 ? (uint32_t)r64 : 0;
+    if (!d->lc_rank)
+      ok = osmos_fail(err, "DFly2: invalid or missing logit_correction.down_proj");
+  }
+  const uint64_t cd_out = d->lc ? d->lc_rank : D;
+  const GgufTensor *cd = ok && cu ? C("down_proj.weight", d->corr_ff, cd_out) : NULL;
+  const GgufTensor *lco = ok && d->lc ? C("out_proj.weight", d->lc_rank, (uint64_t)g->n_vocab) : NULL;
+#undef C
+  ok = ok && eh && eg && (!d->fuse012 || (eg1 && eg2)) && en && hn && fnm && chn && cen && cg && cu && cd &&
+       (!d->lc || lco);
   if (ok)
-  { /* the fusion's matrix with its gate folded in: row r times gate[r] */
-    float *w = tensor_f32(d->st, eh, &(uint64_t){0}), *gv = tensor_f32(d->st, eg, &(uint64_t){0});
-    for (uint64_t r = 0; w && gv && r < D; r++)
-      for (uint64_t c = 0; c < 2ull * D; c++)
-        w[r * 2 * D + c] *= gv[r];
-    ok = (w && gv &&
-          (q8 ? gpu_q8_up(&d->bufs, w, D, 2 * D, (void **)&d->eh)
-              : up_f32(&d->bufs, w, (uint64_t)D * 2 * D, &d->eh))) ||
-         fail_dfly(f, err, "DFly2: the fusion not made");
-    free(w), free(gv);
+  {
+    if (d->fuse012)
+    { /* fuse012 applies per-slot gates (gate, gate1, gate2) at runtime; keep eh_proj un-folded */
+      ok = (matrix(d, eh, pin, &d->eh) && small_finite(&d->bufs, d->st, eg, &d->gate0) &&
+            small_finite(&d->bufs, d->st, eg1, &d->gate1) && small_finite(&d->bufs, d->st, eg2, &d->gate2)) ||
+           fail_dfly(f, err, "DFly2: fuse012 tensors not read into GPU memory");
+    }
+    else
+    { /* slot0: fold gate into eh_proj row-wise (row r times gate[r]); register heap-lived d->eh_own with d->bufs */
+      float *w = tensor_f32(d->st, eh, &(uint64_t){0}), *gv = tensor_f32(d->st, eg, &(uint64_t){0});
+      bool fin = w && gv;
+      for (uint64_t r = 0; fin && r < D; r++)
+        if (!isfinite(gv[r]))
+          fin = false;
+      for (uint64_t r = 0; fin && r < D; r++)
+        for (uint64_t c = 0; c < 2ull * D; c++)
+          w[r * 2 * D + c] *= gv[r];
+      const uint64_t eh_bytes = (uint64_t)D * 2 * D * F;
+      ok = (fin &&
+            (q8 ? gpu_q8_up(&d->bufs, w, D, 2 * D, &d->eh_own)
+                : (hy4_alloc(&d->bufs, &d->eh_own, eh_bytes) &&
+                   hipMemcpy(d->eh_own, w, eh_bytes, hipMemcpyHostToDevice) == hipSuccess))) ||
+           fail_dfly(f, err, "DFly2: the fusion not made");
+      d->eh = d->eh_own;
+      free(w), free(gv);
+    }
   }
   ok = ok && ((small(&d->bufs, d->st, en, &d->enorm) && small(&d->bufs, d->st, hn, &d->hnorm) &&
                small(&d->bufs, d->st, fnm, &d->final_norm) && small(&d->bufs, d->st, chn, &d->hidden_norm) &&
-               small(&d->bufs, d->st, cen, &d->embed_norm) && matrix(d, cd, pin, &d->corr_down)) ||
+               small(&d->bufs, d->st, cen, &d->embed_norm) && matrix(d, cd, pin, &d->corr_down) &&
+               (!d->lc || matrix(d, lco, pin, &d->lc_out)) &&
+               (!ss_raw || small_finite(&d->bufs, d->st, ss_raw, &d->slot_scale))) ||
               fail_dfly(f, err, "DFly2: its shared tensors not read into GPU memory"));
+  if (ok && d->lc)
+  { /* Optional DFly2.1 confidence_head (trained per-position accept-rate predictor) */
+    const GgufTensor *cw = gguf_tensor(d->st, DFLY_PREFIX "confidence_head.proj.weight");
+    const GgufTensor *cb = gguf_tensor(d->st, DFLY_PREFIX "confidence_head.proj.bias");
+    if ((cw != NULL) != (cb != NULL))
+      ok = osmos_fail(err, "DFly2: incomplete confidence_head (weight/bias)");
+    else if (cw)
+    {
+      if (cw->type != QTYPE_BF16 || cw->n_dims != 2 || cw->dims[1] != 1 ||
+          (cw->dims[0] != D && cw->dims[0] != (uint64_t)D + d->lc_rank) ||
+          cb->type != QTYPE_BF16 || cb->n_dims != 1 || cb->dims[0] != 1)
+        ok = osmos_fail(err, "DFly2: confidence_head shape or dtype mismatch");
+      else
+      {
+        d->conf_with_lc = cw->dims[0] == (uint64_t)D + d->lc_rank;
+        float *cbv = tensor_f32(d->st, cb, &(uint64_t){0});
+        if (!cbv || !isfinite(cbv[0]))
+          ok = osmos_fail(err, "DFly2: invalid confidence_head bias");
+        else
+          d->conf_b = cbv[0];
+        free(cbv);
+        ok = ok && (small_finite(&d->bufs, d->st, cw, &d->conf_w) || fail_dfly(f, err, "DFly2: confidence_head upload failed"));
+      }
+    }
+  }
   if (ok)
   { /* concatenate corr_gate and corr_up for one mv_joint launch per draft chain step */
     if (d->q8)
@@ -247,15 +383,20 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
     }
   }
   ledger_host_free(f->ledger, pin);
-  const GgufTensor *out = f->w->output;
-  if (ok && q8 && (out->type == QTYPE_BF16 || out->type == QTYPE_F32))
-  { /* chunked BF16/F32 -> Q4_0 drafts' head (~45 MiB peak host RAM, parallel CPU quant) */
-    ok = gpu_head_quant_up(&d->bufs, f->w->model, out, true, &d->head4) ||
-         fail_dfly(f, err, "DFly2: the head's Q4_0 copy");
+  if (ok && q8 && f->w->output)
+  {
+    const GgufTensor *out = f->w->output;
+    const uint32_t out_ty = f->head8 ? QTYPE_Q8_0 : hy4_type(f, out);
+    if ((!d->lc || out_ty == QTYPE_BF16 || out_ty == QTYPE_F32) &&
+        (out->type == QTYPE_BF16 || out->type == QTYPE_F32))
+    { /* chunked BF16/F32 -> Q4_0 drafts' head (~45 MiB peak host RAM, parallel CPU quant) */
+      ok = gpu_head_quant_up(&d->bufs, f->w->model, out, true, &d->head4) ||
+           fail_dfly(f, err, "DFly2: the head's Q4_0 copy");
+    }
   }
 
   /* Transient device buffers: borrow f->scratch outside [attn_part_sp_off, attn_part_sp_end), fallback to own slab */
-  const uint64_t R = HY4_DFLY_LANE_ROWS, N = HY4_DRAFT_LANES, row = lat + rd, qk = nope + rd, V = (uint64_t)g->n_vocab;
+  const uint64_t N = HY4_DRAFT_LANES, R = N * d->max_rows, row = lat + rd, qk = nope + rd, V = (uint64_t)g->n_vocab;
   const uint64_t ffm = d->ff > d->corr_ff ? d->ff : d->corr_ff;
   uint64_t wide = D > ql ? D : ql;
   if (H * vd > wide)
@@ -284,10 +425,16 @@ bool hy4_dfly_load(Hy4Forward *f, const char *path, bool q8, char err[OSMOS_ERR]
       {(void **)&d->act, R * ffm * F},
       {(void **)&d->z, R * D * F},
       {(void **)&d->e, N * D * F},
-      {(void **)&d->c, N * D * F},
-      {(void **)&d->logits, N * V * F},
+      {(void **)&d->c, d->lc ? 0 : N * D * F},
+      {(void **)&d->lc_low, d->lc ? N * d->lc_rank * F : 0},
+      {(void **)&d->logits, (d->lc ? R : N) * V * F},
+      {(void **)&d->lc_delta, d->lc ? N * V * F : 0},
+      {(void **)&d->prob_soft, d->conf_w ? N * F : 0},
       {(void **)&d->x16, X16 * wide * 2},
-      {(void **)&d->pick_scr, hy4_dfly_pick_scratch((uint32_t)N)},
+      {(void **)&d->pick_scr,
+       d->lc && d->conf_w && q4x_df_markov_scratch((uint32_t)N) > hy4_dfly_pick_scratch((uint32_t)N)
+           ? q4x_df_markov_scratch((uint32_t)N)
+           : hy4_dfly_pick_scratch((uint32_t)N)},
   };
   if (ok)
   {

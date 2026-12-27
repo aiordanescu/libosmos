@@ -74,6 +74,14 @@ bool request_qwen4(const Dialect *d, const Json *body, Request *r, char err[OSMO
   return finish_family(body, r, err);
 }
 
+static bool hy4_has_effort(const HchatTokens *ht, const char *name)
+{
+  for (int i = 0; i < HCHAT_EFFORTS && ht->efforts[i][0]; i++)
+    if (!strcmp(ht->efforts[i], name))
+      return true;
+  return false;
+}
+
 bool request_hy4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_ERR])
 {
   const Json *eff = request_effort(body, r);
@@ -90,15 +98,29 @@ bool request_hy4(const Dialect *d, const Json *body, Request *r, char err[OSMOS_
   }
   if (eff && eff->type == JSON_STRING && r->mode == CHAT_THINKING)
   {
+    const char *mapped = NULL;
     if (d && d->hy4 && d->hy4->efforts[0][0])
     {
-      bool ok = false;
       for (int i = 0; i < HCHAT_EFFORTS && d->hy4->efforts[i][0]; i++)
-        ok = ok || json_eq(eff->s, eff->len, d->hy4->efforts[i]);
-      if (!ok)
+        if (json_eq(eff->s, eff->len, d->hy4->efforts[i]))
+          mapped = d->hy4->efforts[i];
+      if (!mapped)
+      {
+        const bool hi_tier = json_eq(eff->s, eff->len, "xhigh") || json_eq(eff->s, eff->len, "max");
+        const bool std_tier = json_eq(eff->s, eff->len, "minimal") || json_eq(eff->s, eff->len, "low") ||
+                              json_eq(eff->s, eff->len, "medium") || json_eq(eff->s, eff->len, "high");
+        if (hi_tier && hy4_has_effort(d->hy4, "max"))
+          mapped = "max";
+        else if ((hi_tier || std_tier) && hy4_has_effort(d->hy4, "high"))
+          mapped = "high";
+      }
+      if (!mapped)
         return osmos_fail(err, "reasoning_effort error : %.64s, not one the template names", eff->s);
     }
-    memcpy(r->level, eff->s, eff->len + 1);
+    if (mapped)
+      snprintf(r->level, sizeof r->level, "%s", mapped);
+    else
+      memcpy(r->level, eff->s, eff->len + 1);
   }
   if (!r->preserve_given && r->preserve_set)
     r->preserve_given = true, r->preserve = r->preserve_default;

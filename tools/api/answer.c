@@ -166,7 +166,14 @@ static void delta(Answer *s, const char *p, size_t n)
   if (!n)
     return;
   s->begun = true;
-  if (s->gone || !s->stream || !prepare_chunk(s))
+  if (s->gone || !s->stream)
+    return;
+  if (s->on_delta)
+  {
+    s->on_delta(s, s->phase, p, n);
+    return;
+  }
+  if (!prepare_chunk(s))
     return;
   json_puts(&s->scratch, s->phase == PHASE_REASONING ? "{\"reasoning_content\": " : "{\"content\": ");
   json_dump_string(&s->scratch, p, n);

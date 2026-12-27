@@ -181,6 +181,7 @@ int main() {
   int devs = 0;
   if (hipGetDeviceCount(&devs) != hipSuccess || !devs) return std::printf("[test_q8_experts_gpu] skipped: no GPU\n"), 77;
   const Shape shapes[] = {{"Hy4 (Q3_K / Q4_K)", 1536, 1536, QTYPE_Q3_K, QTYPE_Q4_K, true},
+                          {"Hy4 INT4 (Q4_128 / Q4_128)", 1536, 1536, QTYPE_Q4_128, QTYPE_Q4_128, true},
                           {"Hy4 Evo (IQ4_XS / IQ4_XS)", 1536, 1024, QTYPE_IQ4_XS, QTYPE_IQ4_XS, true},
                           {"Qwen (IQ3_XXS / IQ4_NL)", 2560, 640, QTYPE_IQ3_XXS, QTYPE_IQ4_NL, true},
                           {"Qwen4 GSQ-RCO (IQ3_S / IQ3_S)", 2048, 512, QTYPE_IQ3_S, QTYPE_IQ3_S, true},

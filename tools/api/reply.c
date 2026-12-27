@@ -83,6 +83,8 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
   }
   if (r->local_oom)
     s->gone = s->oom = true;
+  if (r->pp_seq > 0 || r->done)
+    s->reused = r->reused, s->has_pp = s->has_pp || r->pp_seq > 0;
   const size_t from = *seen, to = r->n;
   if (s->gone)
   {
@@ -104,13 +106,18 @@ bool reply_more(Api *a, Run *r, size_t *seen, Answer *s)
     ping = true;
   if (pp_prog)
   {
-    char msg[160];
-    snprintf(msg, sizeof msg, "osmos-prefill via=%s reused=%u done=%u total=%u ms=%.0f", pp_via, pp_reused, pp_done,
-             pp_total, pp_ms);
-    s->last_emit_ms = now, s->gone = s->gone || !http_stream_comment_text(s->fd, msg);
+    if (s->on_ping)
+      s->last_emit_ms = now, s->gone = s->gone || !s->on_ping(s);
+    else
+    {
+      char msg[160];
+      snprintf(msg, sizeof msg, "osmos-prefill via=%s reused=%u done=%u total=%u ms=%.0f", pp_via, pp_reused, pp_done,
+               pp_total, pp_ms);
+      s->last_emit_ms = now, s->gone = s->gone || !http_stream_comment_text(s->fd, msg);
+    }
   }
   else if (ping)
-    s->last_emit_ms = now, s->gone = s->gone || !http_stream_comment(s->fd);
+    s->last_emit_ms = now, s->gone = s->gone || !(s->on_ping ? s->on_ping(s) : http_stream_comment(s->fd));
   if (count && !tok)
     return s->gone = s->oom = true, false;
   for (size_t i = 0; i < count; i++)

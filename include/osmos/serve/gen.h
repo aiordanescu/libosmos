@@ -1,6 +1,7 @@
 #ifndef OSMOS_SERVE_GEN_H
 #define OSMOS_SERVE_GEN_H
-/* osmos-serve's GEN line: GEN <max_new> [rid= spec= mark= cache= temp= top_p= top_k= seed= img=] <id,id,...> - every
+/* osmos-serve's GEN line: GEN <max_new> [rid= spec= mark= cache= temp= top_p= top_k= min_p= seed= img=
+   think_budget= think_close= think_force= think_open= think_ban= think_force2= think_multi=] <id,id,...> - every
    number its field's whole: digits to its end, no sign where none belongs, within its range; a float finite */
 #include <stdbool.h>
 #include <stddef.h>
@@ -8,7 +9,8 @@
 
 #include "osmos/run/engine.h"
 
-#define GEN_IMAGES_MAX 64 /* img='s images a GEN names at most (osmos-api's own cap below it: vision.max_images) */
+#define GEN_IMAGES_MAX 64   /* img='s images a GEN names at most (osmos-api's own cap below it: vision.max_images) */
+#define GEN_THINK_SEQ_MAX 16 /* max token IDs in think_open / think_force / think_force2 (<= OSMOS_MAX_BLOCK) */
 
 /* an image a GEN's prompt holds (img=<at>:<hash>): its rows at the prompt's tokens at .. (as many as its grid's), the
    image osmos-serve was given under that hash (an IMG line's: owned by the GEN once it is taken) */
@@ -35,6 +37,14 @@ typedef struct Gen
   OsmosSampling samp; /* temp=, top_p=, top_k=, seed=: temperature 0 (not given) greedy */
   GenImage *img;      /* img=<at>:<hash>,...: n_img of them, at ascending (their rows osmos-serve's to give) */
   uint32_t n_img;
+  uint32_t think_budget; /* think_budget=: max reasoning tokens before forcing close (0: unlimited) */
+  int32_t think_close;   /* think_close=: single token ID closing reasoning (-1 when think_budget == 0) */
+  int32_t think_ban;     /* think_ban=: token ID banned on the first sample after think_force (-1: none) */
+  int32_t think_open[GEN_THINK_SEQ_MAX];
+  int32_t think_force[GEN_THINK_SEQ_MAX];
+  int32_t think_force2[GEN_THINK_SEQ_MAX];
+  uint8_t n_think_open, n_think_force, n_think_force2;
+  bool think_multi; /* think_multi=1: track subsequent reasoning blocks in same turn, fallback think_force2 */
 } Gen;
 
 /* line (written into: its tokens cut) parsed into g; false with why (wn bytes) - g's ids then none */

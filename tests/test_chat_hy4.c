@@ -201,6 +201,21 @@ int main(void)
     const char *p1 = strstr(b.p, "first"), *p2 = strstr(b.p, "second");
     assert(p1 && p2 && p1 < p2);
     free(b.p), json_free(cm);
+
+    /* 0.38.1: trailing whitespace after </tool_calls> tolerated; non-whitespace still rejected */
+    char ws_call[512];
+    const size_t ws_n = (size_t)snprintf(ws_call, sizeof ws_call, "%s%sf%s%s \n\r\t%s", t.calls, t.call, t.call_end,
+                                         t.calls_end, t.end);
+    b = (JsonBuf){0};
+    assert(hchat_parse(ws_call, ws_n, false, NULL, &t, &b, cerr));
+    j = json_parse(b.p, b.n, err);
+    assert(j && json_get(j, "tool_calls")->n == 1);
+    json_free(j), free(b.p);
+    const size_t bad_n = (size_t)snprintf(ws_call, sizeof ws_call, "%s%sf%s%s\nextra%s", t.calls, t.call, t.call_end,
+                                          t.calls_end, t.end);
+    b = (JsonBuf){0};
+    assert(!hchat_parse(ws_call, bad_n, false, NULL, &t, &b, cerr) && cerr[0]);
+    free(b.p);
   }
   printf("[test_chat_hy4] ok\n");
   return 0;

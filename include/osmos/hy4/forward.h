@@ -12,6 +12,7 @@
 
 #include "osmos/hy4/weights.h"
 #include "osmos/gpu/kept.h"
+#include "osmos/mem/tier.h"
 #include "osmos/model/adapter.h"
 #include "osmos/model/dense_quant.h"
 #include "osmos/model/state_io.h"
@@ -50,6 +51,10 @@ typedef struct Hy4Options
   const OsmosCalib *calib;         /* optional borrowed imatrix calibration weights for Q5_K */
   const OsmosAdapter *adapter;     /* optional runtime residual-direction adapter (borrowed) */
   OsmosAdapterOverride adapter_ov; /* runtime adapter overrides (0/NULL = file defaults) */
+  uint32_t lanes;                  /* concurrent sequences reserved past experts on discrete GPUs (0: 1) */
+  const uint64_t *picks;           /* optional [(n_layers - n_dense) * n_experts] hot-expert ranking counts */
+  int devices[OSMOS_MAX_GPUS];     /* GPU device IDs for multi-GPU pipeline split (n_devices <= 1: single GPU) */
+  uint32_t n_devices;              /* 0 or 1: current device; 2..OSMOS_MAX_GPUS: pipeline layer split */
 } Hy4Options;
 
 /* the weights to the GPU (every tensor but the Engram table, read from `fds`' files as the step needs its rows: the
@@ -61,6 +66,7 @@ void hy4_forward_destroy(Hy4Forward *f);
 uint64_t hy4_forward_bytes(const Hy4Forward *f);
 bool hy4_forward_whole(const Hy4Forward *f);
 float hy4_forward_resident_frac(const Hy4Forward *f);
+const uint64_t *hy4_forward_picks(const Hy4Forward *f);
 uint64_t hy4_forward_kv_bytes(const Hy4Forward *f);
 uint64_t hy4_kv_page_bytes(const Hy4Geometry *g, bool kv_f32);
 uint32_t hy4_forward_kv_pages(const Hy4Forward *f);
@@ -69,6 +75,8 @@ bool hy4_forward_kv_full(const Hy4Forward *f);
 void hy4_forward_kv_shuffle(Hy4Forward *f, uint64_t seed);
 struct OsmosCalibTap;
 void hy4_forward_dq_note(const Hy4Forward *f, char *out, size_t cap);
+void hy4_forward_extra_mem(const Hy4Forward *f, uint64_t *vram, uint64_t *ram, uint64_t *held, char *note,
+                           size_t note_cap);
 bool hy4_calib_register(const Hy4Forward *f, struct OsmosCalibTap *tap, char err[OSMOS_ERR]);
 
 Hy4Seq *hy4_seq_create(Hy4Forward *f, char err[OSMOS_ERR]);
@@ -127,26 +135,31 @@ void hy4_seq_fail(Hy4Seq *s);
 /* a 64-bit key of what a saved state depends on (its format, the geometry, the model's files) */
 uint64_t hy4_identity(const Hy4Forward *f);
 void hy4_forward_adapter_note(const Hy4Forward *f, char *out, size_t cap);
-/* DFly2, the release's drafter: its five layers read from the release's own safetensors
-   (model-00148-of-00148.safetensors, BF16) onto the GPU beside the forward; a draft block the anchor (the sampled
-   token, at the sequence's position) and HY4_DFLY_DRAFTS mask tokens, each layer attending to its target sparse layer's
-   keys for the last accepted token (that layer's indexer picks, kept by every step) and the block's own rows (written
-   into that layer's cache past the position: a verify's step writes its own over them) - then the hidden correction's
-   chain, each draft through the target's head. made with the forward (Hy4Options' dfly): the forward refused, err said,
-   for a file not the drafter or not this model's shapes. dfly_q8: its matrices and the drafts' head (the target's,
-   copied) Q8_0 (ggml's rounding of the BF16) - half the reads; a draft's precision moves how many are accepted, never
-   the tokens. hy4_seq_draft: up to `most` drafts after y (HY4_DFLY_DRAFTS at most), each kept while its probability
-   under the draft's own logits is at least conf_min and their product at least cum_min - the count; 0 when the last
-   step kept no snapshot of the position before (a load, a prompt not run to its end) or the block would pass max_ctx;
-   -1 with why on a GPU failure. hy4_seq_draft_all: up to HY4_DRAFT_LANES sequences (each once) in one pass, each of
-   them a block of `most` drafts (hy4_seq_draft_most's, the same for every lane: refused otherwise) - every lane's
-   rows through the layers' matrices together (each lane's keys, target picks and attention its own), the correction
-   and the head once a chain step for them all; lane i's drafts at drafts / conf + i * stride, its count counts[i],
-   each the bits of drafting it alone (hy4_seq_draft: draft_all of one); false with why */
+/* DFly2 / DFly2.1, the release's drafter: its five layers read from the release's own safetensors
+   (Hy4-flash DFly2: model-00148-of-00148.safetensors, block=6 / 5 drafts, slot0 fusion, hidden_correction;
+    Hy4.1-flash DFly2.1: model-00132-of-00132.safetensors, block=8 / 7 drafts, fuse012, sample_from_anchor,
+    low-rank logit_correction + confidence_head) onto the GPU beside the forward; each layer attends causally to its
+   target sparse layer's keys for the last accepted token (that layer's indexer picks, kept by every step) and the
+   block's own rows (written into that layer's cache past the position: a verify's step writes its own over them).
+   made with the forward (Hy4Options' dfly): the forward refused, err said, for a file not the drafter or not this
+   model's shapes. dfly_q8: its matrices (and BF16 target heads) quantized to Q8_0 (ggml's rounding of the BF16) - half
+   the reads; a draft's precision moves how many are accepted, never the tokens. hy4_dfly_max_drafts returns the loaded
+   drafter's maximum drafts per pass (5 for DFly2, 7 for DFly2.1, 0 without a drafter). hy4_seq_draft: up to `most`
+   drafts after y (hy4_dfly_max_drafts(f) at most), each kept while its confidence is at least conf_min and their
+   product at least cum_min - the count; 0 when the last step kept no snapshot of the position before (a load, a prompt
+   not run to its end) or the block would pass max_ctx; -1 with why on a GPU failure. hy4_seq_draft_all: up to
+   HY4_DRAFT_LANES sequences (each once) in one pass, each of them a block of `most` drafts (hy4_seq_draft_most's, the
+   same for every lane: refused otherwise) - every lane's rows through the layers' matrices together (each lane's keys,
+   target picks and attention its own), the correction and the head once a chain step for them all; lane i's drafts at
+   drafts / conf + i * stride, its count counts[i], each the bits of drafting it alone (hy4_seq_draft: draft_all of
+   one); false with why */
 #define HY4_DFLY_DRAFTS 5
+#define HY4_DFLY_MAX_DRAFTS 7
 #define HY4_DFLY_LAYERS 5
 #define HY4_DRAFT_LANES 8 /* a draft pass's most sequences: MV_MAX_TOKENS, the head's and correction's one-row matvecs'
                              rows a launch (their weights read once for them all) */
+uint32_t hy4_dfly_max_drafts(const Hy4Forward *f);
+bool hy4_dfly_has_conf(const Hy4Forward *f);
 int hy4_seq_draft(Hy4Forward *f, Hy4Seq *s, int32_t y, uint32_t most, float conf_min, float cum_min, int32_t *drafts,
                   float *conf, char err[OSMOS_ERR]);
 uint32_t hy4_seq_draft_most(const Hy4Forward *f, const Hy4Seq *s, int32_t y, uint32_t most);
@@ -166,7 +179,9 @@ bool hy4_seq_load_from(Hy4Seq *s, uint64_t bytes, StateSource src, void *ctx, ch
    layers' paged MLA cache and pooled groups, which only grow past pos). hy4_seq_mark_load rewinds to h.pos <= s->pos
    and trims any physical KV pages past h.pos back to the shared pool */
 uint64_t hy4_seq_mark_bytes(const Hy4Seq *s);
+uint64_t hy4_seq_mark_bytes_back(const Hy4Seq *s, uint32_t back);
 bool hy4_seq_mark_save(const Hy4Seq *s, void *out, uint64_t bytes, char err[OSMOS_ERR]);
+bool hy4_seq_mark_save_back(const Hy4Seq *s, uint32_t back, void *out, uint64_t bytes, char err[OSMOS_ERR]);
 bool hy4_seq_mark_load(Hy4Seq *s, const void *in, uint64_t bytes, char err[OSMOS_ERR]);
 
 #endif

@@ -33,7 +33,7 @@ void conv_take_point_back(Conv *c, Point *pt, uint32_t back, const char *what)
   pt->n = 0;
   if (back && back >= c->held.n)
     return;
-  const uint64_t bytes = oseq_mark_bytes(c->s);
+  const uint64_t bytes = back ? oseq_mark_bytes_back(c->s, back) : oseq_mark_bytes(c->s);
   if (bytes > pt->cap)
   {
     void *q = realloc(pt->buf, bytes);

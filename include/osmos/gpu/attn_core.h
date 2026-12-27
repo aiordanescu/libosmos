@@ -170,7 +170,15 @@ typedef struct AttnStep
   int32_t *overflow;           /* x16's flag (mm_x16's) */
   uint32_t x16_row0;           /* the step's first row in x16 (a sequence's among a step's) */
   bool read;                   /* a prompt's step (the desc's apart: its kernel; else unread) */
+  const void *q16;             /* MLA's reads (attn_core_f16): q's values f16, its shape (q unread) */
+  void *out16;                 /* MLA's reads (attn_core_f16): out's values f16, a head's rows together: [heads]
+                                  [out16_rows][dv], the step's from x16_row0 (out unwritten); past f16's range the
+                                  flag overflow set */
+  uint32_t out16_rows;
 } AttnStep;
+
+/* the core's reads take q16 and out16: q's values rounded to f16 (as the read rounds q), out's rounded to f16 */
+bool attn_core_f16(const AttnCore *c);
 
 /* the step on stream; false (nothing written) when it is past the core's desc: more tokens or keys, a list with
    positions' term, a key0 off a tile */

@@ -435,6 +435,9 @@ uint64_t q4x_df_markov_scratch(uint32_t n_tok);
 bool q4x_df_markov_takes(uint32_t type, uint32_t cols, uint32_t n_tok);
 bool q4x_df_markov_pick(uint32_t type, const void *w, const float *x, const float *logits, uint32_t logits_stride,
                         uint32_t rows, uint32_t cols, uint32_t n_tok, int32_t *out, void *scratch, void *stream);
+bool q4x_df_markov_pick_finite(uint32_t type, const void *w, const float *x, const float *logits,
+                               uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok, int32_t *out,
+                               void *scratch, void *stream);
 bool q4x_df_markov_pick_embed(uint32_t w2_type, const void *w2, uint32_t w1_type, const void *w1, const int32_t *prev,
                               float *mrow_out, const float *logits, uint32_t logits_stride, uint32_t rows,
                               uint32_t cols, uint32_t n_tok, int32_t *out, void *scratch, void *stream);
@@ -491,10 +494,11 @@ q4x_df_ring, q4x_df_ring_runs
   more rows than the ring: only the newest ring_rows written (each slot once). q4x_df_ring_runs writes both k and v
   rings for n_runs sequences in one launch (chunked by Q4X_DF_RING_RUNS).
 
-q4x_df_markov_pick, q4x_df_markov_pick_embed
-  fused DSpark Markov step for n_tok (1 .. Q4X_DF_MARKOV_MAX_TOK) lanes: out[t] = argmax_r (logits[t * logits_stride + r]
+q4x_df_markov_pick, q4x_df_markov_pick_finite, q4x_df_markov_pick_embed
+  fused DSpark / DFly2.1 Markov step for n_tok (1 .. Q4X_DF_MARKOV_MAX_TOK) lanes: out[t] = argmax_r (logits[t * logits_stride + r]
   + dot(w[r], x[t])) for Q8_0 or BF16 w (rows x cols, cols % 32 == 0, cols <= Q4X_DF_MARKOV_MAX_COLS), matching
-  mv_strided + ops_add_strided + ops_argmax bit for bit (lowest index on ties, -1 on any NaN) without writing mlog or
+  mv_strided + ops_add_strided + ops_argmax bit for bit (lowest index on ties, -1 on any NaN; *_finite also returns -1
+  when the winning sum is non-finite, matching hy4_dfly_add_argmax_fast) without writing mlog or
   logits. scratch needs at least q4x_df_markov_scratch(n_tok) bytes. q4x_df_markov_pick_embed fuses the preceding
   ops_embed(w1_type, w1, cols, prev, n_tok, 1, mrow_out) when w1_type == w2_type (BF16-rounded decoded row into xs and
   optionally mrow_out).

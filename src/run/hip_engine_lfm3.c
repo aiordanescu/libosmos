@@ -250,4 +250,5 @@ const OsmosFamily osmos_lfm3 = {
     e_tap,
     NULL,
     NULL,
+    NULL,
 };

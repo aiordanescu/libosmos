@@ -322,4 +322,5 @@ const OsmosFamily osmos_ds4 = {
     e_tap,
     NULL,
     NULL,
+    NULL,
 };

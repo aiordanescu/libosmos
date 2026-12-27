@@ -632,6 +632,8 @@ int main(void)
   else
     printf("  LFM3 skipped: no osmos1.7b file\n");
   static const char *const hy4_shards[] = {
+      "osmos/hy4.1-flash/Hy4.1-flash-Q3_K-00001-of-00002.gguf",
+      "hy4.1-flash/Hy4.1-flash-Q3_K-00001-of-00002.gguf",
       "osmos/hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf",
       "hy4-flash/Hy4-flash-Q3_K-00001-of-00002.gguf",
       NULL};

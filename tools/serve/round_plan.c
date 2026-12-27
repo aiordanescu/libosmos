@@ -19,12 +19,21 @@ static uint32_t lane_next_page_need(const Lane *ln, uint32_t pt)
   return want > cur ? want - cur : 0;
 }
 
-/* a drafting lane's k drafts capped by --draft-max, remaining limit - 1 (feeding ln->t alone already yields the final
-   token), and max_ctx */
+/* a drafting lane's k drafts capped by --draft-max, remaining thinking budget - 1 (while inside reasoning),
+   remaining limit - 1 (feeding ln->t alone already yields the final token), and max_ctx */
 int round_lane_cap(const Multi *m, const Lane *ln, int k)
 {
+  if (ln->think_st == THINK_FORCE || k <= 0)
+    return 0;
   if (m->sv->draft_max && k > (int)m->sv->draft_max)
     k = (int)m->sv->draft_max;
+  if (ln->think_st == THINK_IN)
+  {
+    const uint32_t rem = ln->g.think_budget > ln->think_count ? ln->g.think_budget - ln->think_count : 0;
+    const uint32_t tcap = rem > 1 ? rem - 1 : 0;
+    if ((uint32_t)k > tcap)
+      k = (int)tcap;
+  }
   const long long left = ln->limit - ln->produced - 1;
   if (k > left)
     k = left > 0 ? (int)left : 0;

@@ -26,6 +26,7 @@
 #define API_REQUEST_S 10               /* headers deadline from first byte (and first-byte idle timeout) */
 #define API_BODY_S_MB 1                /* extra deadline seconds per MiB of body */
 #define API_ORIGINS_MAX 16             /* --allow-origin entries at most */
+#define API_HOSTS_MAX 16               /* --allow-host entries at most */
 #define API_KEY_MAX 256                /* --api-key / OSMOS_API_KEY max length */
 #define API_CONNS_MAX 128              /* upper bound on tracked active connection FDs */
 
@@ -153,12 +154,12 @@ typedef struct GenImg
 } GenImg;
 
 Run *engine_run(Engine *e, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, bool no_cache,
-                const Sampling *s, char err[OSMOS_ERR]);
+                const Sampling *s, const GenThink *think, char err[OSMOS_ERR]);
 Run *engine_open(Engine *e, char err[OSMOS_ERR]);
 bool engine_image(Engine *e, Run *r, uint64_t hash, const char *path, unsigned grid[3], bool *server_err,
                   char err[OSMOS_ERR]);
 void engine_gen(Engine *e, Run *r, const int32_t *ids, size_t n, unsigned max_new, unsigned mark, bool no_cache,
-                const Sampling *s, const GenImg *img, size_t k);
+                const Sampling *s, const GenThink *think, const GenImg *img, size_t k);
 bool engine_stop(Engine *e, Run *r);
 void engine_release(Engine *e, Run *r);
 bool engine_ready(Engine *e, unsigned *max_ctx);
@@ -179,11 +180,15 @@ typedef struct Http
   size_t body_n;
   char origin[256];      /* Origin header value ("" if absent or invalid) */
   bool origin_invalid;   /* true when Origin header was present but empty or overlong (refused, never aliased to "?") */
-  char host[256];        /* Host header value ("" if absent) */
-  char auth[512];        /* Authorization header value ("" if absent) */
+  char host[256];              /* Host header value ("" if absent) */
+  char auth[512];              /* Authorization header value ("" if absent or invalid) */
+  bool auth_invalid;           /* duplicate, empty, or overlong Authorization header */
+  char x_api_key[API_KEY_MAX]; /* x-api-key header value ("" if absent or invalid) */
+  bool x_api_key_invalid;      /* duplicate, empty, or overlong x-api-key header */
   char req_headers[512]; /* validated Access-Control-Request-Headers for CORS preflight */
   char req_id[136];      /* validated client X-Request-Id or server-generated request id */
   char cors[640];        /* allowed origin's CORS response header lines */
+  bool anthropic;        /* /v1/messages* route: emit Anthropic {"type":"error","error":{...}} envelope */
 } Http;
 
 typedef struct HttpHead
@@ -205,10 +210,12 @@ bool http_preflight(const Http *h);
 bool http_stream_open_raw_h(const Http *h, const char *head, const char *first, size_t n);
 bool http_stream_raw(int fd, const char *data, size_t n);
 bool http_stream_event(int fd, const char *data, size_t n);
+bool http_stream_named_event(int fd, const char *event, const char *data, size_t n);
 bool http_stream_comment(int fd);
 bool http_stream_comment_text(int fd, const char *text);
 void api_error_json(JsonBuf *b, int status, const char *message, const char *param, const char *code,
                     const JsonBuf *completion, const char *eos, const char *eos2);
+void api_anthropic_error_json(JsonBuf *b, int status, const char *message);
 bool http_error(const Http *h, int status, const char *message);
 bool http_error_code(const Http *h, int status, const char *message, const char *param, const char *code);
 bool http_error_head(const Http *h, int status, const char *message, const char *param, const char *code,
@@ -255,6 +262,8 @@ typedef struct Api
   unsigned top_k;
   const char *allow[API_ORIGINS_MAX];
   int n_allow;
+  const char *allow_hosts[API_HOSTS_MAX];
+  int n_allow_hosts;
   uint32_t keepalive_ms;
   ApiIgnore ignore;
   ApiIgnoreLog ignore_log;
@@ -281,6 +290,8 @@ typedef struct Api
 } Api;
 
 void api_chat(Api *a, Http *h);
+void api_anthropic_messages(Api *a, Http *h);
+void api_anthropic_count_tokens(Api *a, Http *h);
 void api_metrics(Api *a, Http *h, bool head_only);
 void api_models_read(Api *a, const char *model, const char *engram, const char *overlay);
 void api_models(Api *a, Http *h, bool head_only);

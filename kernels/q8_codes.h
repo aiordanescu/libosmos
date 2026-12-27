@@ -44,9 +44,9 @@ struct Codes {
 
 // the types whose block sum is block_sum's generic form: a half's dh (dot - off sx) + mh sx
 template <quant::Type T>
-constexpr bool kGeneric = T == quant::kQ4_0 || T == quant::kQ5_1 || T == quant::kQ8_0 || T == quant::kQ5_K ||
-                          T == quant::kQ6_K || T == quant::kIQ4_NL || T == quant::kIQ4_XS || T == quant::kMXFP4 ||
-                          T == quant::kNVFP4 || T == quant::kQ2_0;
+constexpr bool kGeneric = T == quant::kQ4_0 || T == quant::kQ4_128 || T == quant::kQ5_1 || T == quant::kQ8_0 ||
+                          T == quant::kQ5_K || T == quant::kQ6_K || T == quant::kIQ4_NL || T == quant::kIQ4_XS ||
+                          T == quant::kMXFP4 || T == quant::kNVFP4 || T == quant::kQ2_0;
 
 // a 16-entry int8 table in four registers (bytes 0 .. 15), and 4 bytes of 4-bit codes (one nibble each, at shift sh)
 // through it as an int8 word: v_perm_b32 picks each code's byte from entries 0 .. 7 and from 8 .. 15, its top bit the
@@ -235,11 +235,13 @@ template <> __device__ inline void codes<quant::kQ4_K>(const uint8_t* b, int j, 
     c.w[2 * t] = (int) (uint32_t) w, c.w[2 * t + 1] = (int) (uint32_t) (w >> 32);
   }
   for (int k = 0; k < 4; k++) c.delta[k] = 0;
-  const uint8_t* sc = b + 4;
-  const int s = j < 4 ? sc[j] & 63 : (sc[j + 4] & 0x0F) | ((sc[j - 4] >> 6) << 4);
-  const int m = j < 4 ? sc[j + 4] & 63 : (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4);
+  // 16-byte header [d, dmin, scales[12]] in one 128-bit load (Q4_K blocks are 144 B = 9 x 16 B)
+  const uint4 h = *(const uint4*) b;
+  const uint32_t sh = (uint32_t) ((j & 3) << 3);
+  const int s = j < 4 ? (int) ((h.y >> sh) & 63u) : (int) (((h.w >> sh) & 0x0Fu) | (((h.y >> sh) >> 2) & 0x30u));
+  const int m = j < 4 ? (int) ((h.z >> sh) & 63u) : (int) ((((h.w >> sh) >> 4) & 0x0Fu) | (((h.z >> sh) >> 2) & 0x30u));
   c.s21[0] = c.s21[1] = 8 * s, c.m8[0] = c.m8[1] = 8 * m;
-  c.d = quant::f16(quant::ld16(b)), c.dmin = quant::f16(quant::ld16(b + 2));
+  c.d = quant::f16(h.x & 0xFFFFu), c.dmin = quant::f16(h.x >> 16);
 }
 
 // Q3_K: the 32's 3-bit codes q | (hmask bit) << 2, unsigned (0 .. 7: the value's code + 4), each half its signed 6-bit
@@ -277,6 +279,33 @@ template <> __device__ inline void codes<quant::kQ4_0>(const uint8_t* b, int, Co
   }
   const float d = quant::f16(quant::ld16(b));
   plain(c, d, d, 8);
+}
+// Q4_128: d (code - 8) with 4 signed int8s unpacked directly in [-8..+7] (zero cross-byte carry -> kPlainZeroOff)
+__device__ inline int q4_s8(uint32_t u) {
+  return (int) (((u & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+}
+template <> __device__ inline void codes<quant::kQ4_128>(const uint8_t* b, int j, Codes& c) {
+#if !defined(__CUDACC__)
+  uint4 q;
+  __builtin_memcpy(&q, b + 4 + 16 * j, sizeof q);
+  c.w[0] = q4_s8(q.x), c.w[4] = q4_s8(q.x >> 4);
+  c.w[1] = q4_s8(q.y), c.w[5] = q4_s8(q.y >> 4);
+  c.w[2] = q4_s8(q.z), c.w[6] = q4_s8(q.z >> 4);
+  c.w[3] = q4_s8(q.w), c.w[7] = q4_s8(q.w >> 4);
+#else
+  const uint32_t* qp = (const uint32_t*) (b + 4 + 16 * j);
+#pragma unroll
+  for (int t = 0; t < 4; t++) {
+    const uint32_t w = __ldg(qp + t);
+    c.w[t] = q4_s8(w), c.w[4 + t] = q4_s8(w >> 4);
+  }
+#endif
+#if defined(__CUDACC__)
+  const float d = __uint_as_float(__ldg((const uint32_t*) b));
+#else
+  const float d = __uint_as_float(*(const uint32_t*) b);
+#endif
+  plain(c, d, d, 0);
 }
 // IQ4_NL: d kvalues[code], Q4_0's layout - the table's int8 values the codes
 template <> __device__ inline void codes<quant::kIQ4_NL>(const uint8_t* b, int, Codes& c) {
@@ -406,7 +435,7 @@ template <> __device__ inline void codes<quant::kIQ4_XS>(const uint8_t* b, int j
 // a block's exact integers against x: g[h] its half h's codes' dot (16 values), q[k] x's quarter k's sum (8 values).
 // every type's block sum is combine<T>'s float arithmetic on them
 template <quant::Type T>
-constexpr bool kPlainZeroOff = T == quant::kQ8_0 || T == quant::kIQ4_NL || T == quant::kMXFP4 ||
+constexpr bool kPlainZeroOff = T == quant::kQ8_0 || T == quant::kQ4_128 || T == quant::kIQ4_NL || T == quant::kMXFP4 ||
                                T == quant::kNVFP4 || T == quant::kIQ4_XS;
 template <quant::Type T>
 constexpr bool kQuarters = (kGeneric<T> && !kPlainZeroOff<T>) || T == quant::kQ3_K || T == quant::kQ2_K ||
@@ -415,9 +444,8 @@ constexpr bool kQuarters = (kGeneric<T> && !kPlainZeroOff<T>) || T == quant::kQ3
 // the block's sum before x's scale, from its integers: each half's, in the contract's order
 template <quant::Type T>
 __device__ inline float combine(const Codes& c, const int* g, const int* q) {
-  if constexpr (T == quant::kMXFP4) {
-    // MXFP4 uses a single shared E8M0 power-of-2 scale (c.dh[0] == c.dh[1]) and |g[0]|,|g[1]| <= 24384 < 2^15,
-    // so dh * (float)(g[0] + g[1]) has <= 16 significant bits and is 0-ULP identical to dh*g[0] + dh*g[1] (incl. subnormals/NaN).
+  if constexpr (T == quant::kMXFP4 || T == quant::kQ4_128) {
+    // Shared scale across all 32 values (c.dh[0] == c.dh[1]) and |g[0] + g[1]| < 2^15 -> single F32 multiply.
     return c.dh[0] * (float) (g[0] + g[1]);
   }
   if constexpr (kPlainZeroOff<T>) {  // off == 0, mh == 0: dh * g (no quarter x sums)

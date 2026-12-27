@@ -283,4 +283,5 @@ const OsmosFamily osmos_mg = {
     e_tap,
     NULL,
     NULL,
+    NULL,
 };

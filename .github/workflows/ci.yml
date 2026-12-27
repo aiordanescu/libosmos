@@ -39,6 +39,10 @@ jobs:
         run: python3 tools/convert/test_ds4_lossless_gguf.py
       - name: the DeepSeek-1214 liberated overlay's converter
         run: python3 tools/convert/test_ds4_liberated_overlay.py
+      - name: the lossless Hy4.1 GGUF converter
+        run: python3 tools/convert/test_hy4_int4_gguf.py
+      - name: the release's bits check
+        run: python3 tools/bench/test_release_bits.py
 
   sanitizers:
     runs-on: ubuntu-latest

@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "api_util.h"
 #include "osmos/err.h"
 #include "server.h"
 
@@ -151,6 +152,8 @@ static void *conn_worker(void *arg)
   (void)setsockopt(h.fd, SOL_SOCKET, SO_RCVTIMEO, &idle, sizeof idle);
   (void)setsockopt(h.fd, SOL_SOCKET, SO_SNDTIMEO, &stall, sizeof stall);
   server_handle_conn(a, &h);
+  api_scrub(h.auth, sizeof h.auth);
+  api_scrub(h.x_api_key, sizeof h.x_api_key);
   free(h.body);
   pthread_mutex_lock(&a->conn_mu);
   a->conn_fds[idx] = -1;

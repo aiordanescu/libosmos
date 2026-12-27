@@ -489,8 +489,12 @@ void gate_up_fused_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_
                                               hq, hqd, lds_h);
 }
 
-template <quant::Type T, int MAX_NT, int WAVES_EU>
+template <quant::Type T, int MAX_NT, int WAVES_EU, int MIN_NT = 1>
+#if defined(__CUDACC__)
+__global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>, (MAX_NT == 8 && MIN_NT >= 5) ? 2 : 1)
+#else
 __global__ __launch_bounds__(kWave* kMultiFusedWaves<MAX_NT>) osmos_waves_per_eu(WAVES_EU)
+#endif
 void gate_up_multi_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_t* const* __restrict__ wu,
                              const int32_t* __restrict__ cnt, const int32_t* __restrict__ xrow,
                              const int32_t* __restrict__ xin, uint32_t rows, uint32_t cols,
@@ -513,26 +517,42 @@ void gate_up_multi_16_kernel(const uint8_t* const* __restrict__ wg, const uint8_
     }
     __syncthreads();
   }
-  if (cm == 1) {
-    gate_up_fused_body_16<T, 1, 0, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
-                                             hqd, lds_h, xr_ptr);
-  } else if (cm == 2) {
-    gate_up_fused_body_16<T, 2, 0, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
-                                             hqd, lds_h, xr_ptr);
-  } else if (cm <= 4 || MAX_NT <= 4) {
-    gate_up_fused_body_16<T, 4, 0, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
-                                             hqd, lds_h, xr_ptr);
-  } else if constexpr (MAX_NT > 4) {
-    if (cm <= 8 || MAX_NT <= 8) {
-      gate_up_fused_body_16<T, 8, 1, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act,
+  if constexpr (MIN_NT <= 1) {
+    if (cm == 1) {
+      gate_up_fused_body_16<T, 1, 0, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
+                                               hqd, lds_h, xr_ptr);
+      return;
+    }
+  }
+  if constexpr (MIN_NT <= 2) {
+    if (cm == 2) {
+      gate_up_fused_body_16<T, 2, 0, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act, hq,
+                                               hqd, lds_h, xr_ptr);
+      return;
+    }
+  }
+  if constexpr (MIN_NT <= 4) {
+    if (cm <= 4 || MAX_NT <= 4) {
+      gate_up_fused_body_16<T, 4, 0, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act,
                                                hq, hqd, lds_h, xr_ptr);
-    } else if constexpr (MAX_NT > 8) {
+      return;
+    }
+  }
+  if constexpr (MAX_NT > 4) {
+    if constexpr (MIN_NT <= 8) {
+      if (cm <= 8 || MAX_NT <= 8) {
+        gate_up_fused_body_16<T, 8, 1, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act,
+                                                 hq, hqd, lds_h, xr_ptr);
+        return;
+      }
+    }
+    if constexpr (MAX_NT > 8) {
       if (cm <= 12)
-        gate_up_fused_body_16<T, 12, 1, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
-                                                  act, hq, hqd, lds_h, xr_ptr);
+        gate_up_fused_body_16<T, 12, 1, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act,
+                                                  hq, hqd, lds_h, xr_ptr);
       else
-        gate_up_fused_body_16<T, 16, 1, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind,
-                                                  act, hq, hqd, lds_h, xr_ptr);
+        gate_up_fused_body_16<T, 16, 1, W, kShXr>(wg_m, wu_m, row0, rows, cols, nblk, r0, cm, xin, q, d, act_kind, act,
+                                                  hq, hqd, lds_h, xr_ptr);
     }
   }
 }

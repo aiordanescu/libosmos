@@ -5638,5 +5638,479 @@ class CachePromptApi(Served, unittest.TestCase):
         self.assertIn("cache_prompt", json.loads(r.read())["error"]["message"])
 
 
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
+class AllowHostAndApiKey(unittest.TestCase):
+    """--allow-host (repeatable host[:port] / [ipv6][:port] for reverse proxies keeping client Host) and x-api-key auth."""
+
+    def test_cli_validation(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_ah_cli_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "ah", "model": MODEL, "max_context": 4096}, f)
+            for bad in ("", "http://ai.lan", "ai.lan/path", "ai.lan:0", "ai.lan:65536", "*", "*.lan",
+                        "ai lan", "fd00::1", "[fd00::1]:bad", "-bad.lan", "bad-.lan"):
+                r = subprocess.run([API, "--config", cfg, "--engine", FAKE, "--allow-host", bad, "--check"],
+                                   capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(r.returncode, 0, f"expected refusal for --allow-host {bad!r}")
+            too_many = []
+            for i in range(17):
+                too_many += ["--allow-host", f"h{i}.lan"]
+            r = subprocess.run([API, "--config", cfg, "--engine", FAKE, *too_many, "--check"],
+                               capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(r.returncode, 0)
+            r = subprocess.run([API, "--config", cfg, "--engine", FAKE,
+                                "--allow-host", "ai.lan", "--allow-host=10.0.0.5:8443",
+                                "--allow-host", "[fd00::1]", "--allow-host", "[fd00::2]:9000", "--check"],
+                               capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_live_allow_host_and_x_api_key(self):
+        with tempfile.TemporaryDirectory(prefix="osmos_ah_live_") as d:
+            cfg = os.path.join(d, "osmos.json")
+            with open(cfg, "w") as f:
+                json.dump({"pack": "ah", "model": MODEL, "max_context": 4096}, f)
+            open(os.path.join(d, "ready"), "w").close()
+            proc, port = start_api(
+                cfg, d, host="127.0.0.1",
+                extra_args=[
+                    "--allow-host", "ai.lan",
+                    "--allow-host", "10.0.0.5:8443",
+                    "--allow-host", "[fd00::1]",
+                    "--allow-host", "[fd00::2]:9000",
+                    "--allow-origin", "https://ui.lan",
+                    "--api-key", "sk-osmos-secret",
+                ],
+            )
+            try:
+                for _ in range(100):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                    c.request("GET", "/health")
+                    r = c.getresponse()
+                    r.read()
+                    c.close()
+                    if r.status == 200:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual(r.status, 200)
+
+                def req(method, path, headers, body=None):
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request(method, path, body=body, headers=headers)
+                    resp = c.getresponse()
+                    data = resp.read()
+                    hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    c.close()
+                    return resp.status, hdrs, data
+
+                # Host matching: loopback + allowed entries
+                for ok_host in ("localhost", f"127.0.0.1:{port}", "[::1]:9999",
+                                "ai.lan", "AI.LAN:8443", "ai.lan:443",
+                                "10.0.0.5:8443", "[fd00::1]", "[FD00::1]:8443", "[fd00::2]:9000"):
+                    st, _, _ = req("GET", "/v1/models", {"Host": ok_host, "x-api-key": "sk-osmos-secret"})
+                    self.assertEqual(st, 200, ok_host)
+
+                for bad_host in ("evil.example", "ai.lan.evil.example", "sub.ai.lan",
+                                 "10.0.0.5", "10.0.0.5:8080", "[fd00::2]", "[fd00::2]:9001"):
+                    st, _, body = req("GET", "/v1/models", {"Host": bad_host, "x-api-key": "sk-osmos-secret"})
+                    self.assertEqual(st, 403, bad_host)
+                    self.assertIn(b"Host", body)
+
+                # x-api-key + Bearer auth matrix
+                st, _, _ = req("GET", "/v1/models", {"Host": "ai.lan", "x-api-key": "wrong"})
+                self.assertEqual(st, 401)
+                st, _, _ = req("GET", "/v1/models", {"Host": "ai.lan", "Authorization": "Bearer sk-osmos-secret",
+                                                     "x-api-key": "wrong"})
+                self.assertEqual(st, 401)
+                st, _, _ = req("GET", "/v1/models", {"Host": "ai.lan", "Authorization": "Bearer wrong",
+                                                     "x-api-key": "sk-osmos-secret"})
+                self.assertEqual(st, 401)
+                st, _, _ = req("GET", "/v1/models", {"Host": "ai.lan", "Authorization": "Bearer sk-osmos-secret",
+                                                     "x-api-key": "sk-osmos-secret"})
+                self.assertEqual(st, 200)
+
+                # CORS default fallback headers include x-api-key
+                st, hdrs, _ = req("OPTIONS", "/v1/models", {"Host": "ai.lan", "Origin": "https://ui.lan"})
+                self.assertEqual(st, 204)
+                self.assertIn("x-api-key", hdrs.get("access-control-allow-headers", "").lower())
+            finally:
+                stop_api(proc)
+
+
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
+class ThinkingBudgetApi(Served, unittest.TestCase):
+    """Per-request reasoning_budget_tokens & thinking.budget_tokens emit dialect-specific GEN think_* keys."""
+    model = MODEL
+
+    def test_0_deepseek_gen_keys_and_validation(self):
+        self.ready()
+        ask = [{"role": "user", "content": "2+2?"}]
+        close_id = ids("</think>", MODEL)
+        self.reply("plan</think>4" + EOS)
+        r = self.post({"messages": ask, "max_tokens": 32, "reasoning_budget_tokens": 12})
+        self.assertEqual(r.status, 200)
+        r.read()
+        gen = self.last_gen()
+        self.assertIn("think_budget=12", gen)
+        self.assertIn(f"think_close={close_id}", gen)
+        self.assertIn(f"think_force={close_id}", gen)
+        # thinking.budget_tokens alias produces identical GEN keys
+        self.reply("plan</think>4" + EOS)
+        r = self.post({"messages": ask, "max_tokens": 32, "thinking": {"type": "enabled", "budget_tokens": 9}})
+        self.assertEqual(r.status, 200)
+        r.read()
+        gen = self.last_gen()
+        self.assertIn("think_budget=9", gen)
+        self.assertIn(f"think_force={close_id}", gen)
+        # Absent budget emits no think_* keys
+        self.reply("plan</think>4" + EOS)
+        r = self.post({"messages": ask, "max_tokens": 32})
+        self.assertEqual(r.status, 200)
+        r.read()
+        self.assertFalse(any(p.startswith("think_") for p in self.last_gen()))
+        # Conflicts & invalid budgets return 400
+        for bad in (
+            {"messages": ask, "reasoning_budget_tokens": 0},
+            {"messages": ask, "reasoning_effort": "none", "reasoning_budget_tokens": 8},
+            {"messages": ask, "thinking": {"type": "disabled", "budget_tokens": 8}},
+            {"messages": ask, "reasoning_budget_tokens": 8, "thinking": {"type": "enabled", "budget_tokens": 8}},
+        ):
+            r = self.post(bad)
+            self.assertEqual(r.status, 400, bad)
+            r.read()
+
+
+@unittest.skipUnless(os.path.exists(MUSE), "no Muse-Glimmer-1.5 GGUF on this machine")
+class MuseThinkingBudgetApi(Served, unittest.TestCase):
+    """Muse-Glimmer thinking budget emits open/close/force/multi/force2, plus think_ban when tools are present."""
+    model = MUSE
+
+    def test_0_muse_with_and_without_tools(self):
+        self.ready()
+        ask = [{"role": "user", "content": "Review this diff."}]
+        open_ids = ids(" to=self<|message|>", MUSE)
+        close_id = ids("<|eom|>", MUSE)
+        user_force = ids("<|eom|><|start|>assistant to=user<|message|>", MUSE)
+        # Without tools: forces directly to to=user<|message|>, no think_ban
+        self.reply(" to=self<|message|>ok<|eom|><|start|>assistant to=user<|message|>LGTM.<|eot|>")
+        r = self.post({"messages": ask, "reasoning_effort": "low", "reasoning_budget_tokens": 16})
+        self.assertEqual(r.status, 200)
+        r.read()
+        gen = self.last_gen()
+        self.assertIn("think_budget=16", gen)
+        self.assertIn(f"think_close={close_id}", gen)
+        self.assertIn(f"think_open={open_ids}", gen)
+        self.assertIn(f"think_force={user_force}", gen)
+        self.assertIn("think_multi=1", gen)
+        self.assertIn(f"think_force2={user_force}", gen)
+        self.assertFalse(any(p.startswith("think_ban=") for p in gen))
+        # With tools: forces <|eom|><|start|>assistant to + think_ban=<`=self`>, fallback force2 to=user
+        tools = [{"type": "function", "function": {"name": "read_file", "description": "Read",
+                                                   "parameters": {"type": "object", "properties": {}}}}]
+        self.reply(" to=self<|message|>ok<|eom|><|start|>assistant to=user<|message|>Done.<|eot|>")
+        r = self.post({"messages": ask, "tools": tools, "reasoning_effort": "low", "reasoning_budget_tokens": 16})
+        self.assertEqual(r.status, 200)
+        r.read()
+        gen = self.last_gen()
+        open_list = open_ids.split(",")
+        hdr_to = ids("<|eom|><|start|>assistant", MUSE) + "," + open_list[0]
+        self.assertIn(f"think_force={hdr_to}", gen)
+        self.assertIn(f"think_ban={open_list[1]}", gen)
+        self.assertIn("think_multi=1", gen)
+        self.assertIn(f"think_force2={user_force}", gen)
+
+
+def parse_anthropic_sse(raw):
+    events = []
+    for block in raw.decode("utf-8").split("\n\n"):
+        if not block.strip():
+            continue
+        ev_name, data = None, None
+        for line in block.splitlines():
+            if line.startswith("event: "):
+                ev_name = line[7:]
+            elif line.startswith("data: "):
+                data = line[6:]
+        if ev_name is not None and data is not None:
+            events.append((ev_name, json.loads(data)))
+    return events
+
+
+@unittest.skipUnless(os.path.exists(MODEL), "no DeepSeek first shard")
+class AnthropicMessagesApi(Served, unittest.TestCase):
+    """Anthropic POST /v1/messages (streaming + non-streaming) and POST /v1/messages/count_tokens."""
+    model = MODEL
+
+    def post_path(self, path, body, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        hdrs = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+        if headers:
+            hdrs.update(headers)
+        c.request("POST", path, body=json.dumps(body), headers=hdrs)
+        r = c.getresponse()
+        data = r.read()
+        rh = {k.lower(): v for k, v in r.getheaders()}
+        c.close()
+        return r.status, rh, data
+
+    def test_0_whole_plain_thinking_and_count_tokens(self):
+        self.ready()
+        # count_tokens without max_tokens does not invoke GEN
+        gens0 = len([l for l in self.log() if l.startswith("GEN ")])
+        req = {
+            "model": "claude-sonnet-4-6",
+            "system": [{"type": "text", "text": "Be terse.", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": "2+2?"}],
+        }
+        st, _, raw = self.post_path("/v1/messages/count_tokens", req)
+        self.assertEqual(st, 200, raw)
+        cnt = json.loads(raw)["input_tokens"]
+        self.assertGreater(cnt, 0)
+        self.assertEqual(len([l for l in self.log() if l.startswith("GEN ")]), gens0)
+
+        # Omitted thinking -> plain mode (safe for Claude Code max_tokens: 1 probes)
+        self.reply("4" + EOS)
+        st, _, raw = self.post_path("/v1/messages", dict(req, max_tokens=1))
+        self.assertEqual(st, 200, raw)
+        j = json.loads(raw)
+        self.assertEqual(j["type"], "message")
+        self.assertEqual(j["role"], "assistant")
+        self.assertTrue(j["id"].startswith("msg_osmos_"))
+        self.assertEqual(j["stop_reason"], "end_turn")
+        self.assertEqual(j["content"], [{"type": "text", "text": "4"}])
+        self.assertEqual(j["usage"]["input_tokens"], cnt)
+        self.assertEqual(j["usage"]["cache_read_input_tokens"], 0)
+        self.assertEqual(j["usage"]["cache_creation_input_tokens"], 0)
+
+        # Thinking enabled with budget_tokens + cached prompt reuse (uncached input_tokens + cache_read == prompt_n)
+        with open(os.path.join(self.dir, "reused"), "w") as f:
+            f.write("5")
+        try:
+            self.reply("2 plus 2</think>4" + EOS)
+            st, _, raw = self.post_path("/v1/messages", dict(
+                req, max_tokens=64, thinking={"type": "enabled", "budget_tokens": 16}
+            ))
+            self.assertEqual(st, 200, raw)
+            j = json.loads(raw)
+            self.assertIn("think_budget=16", self.last_gen())
+            self.assertEqual(j["content"], [
+                {"type": "thinking", "thinking": "2 plus 2", "signature": "osmos-unsigned"},
+                {"type": "text", "text": "4"},
+            ])
+            self.assertEqual(j["usage"]["cache_read_input_tokens"], 5)
+            prompt_n = len(self.last_gen()[-1].split(","))
+            self.assertEqual(j["usage"]["input_tokens"] + j["usage"]["cache_read_input_tokens"], prompt_n)
+        finally:
+            os.remove(os.path.join(self.dir, "reused"))
+
+    def test_1_stream_thinking_text_tools_and_errors(self):
+        self.ready()
+        with open(os.path.join(self.dir, "reused"), "w") as f:
+            f.write("4")
+        try:
+            self.reply(CALLS)
+            st, hdrs, raw = self.post_path("/v1/messages", {
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 128,
+                "stream": True,
+                "thinking": {"type": "enabled", "budget_tokens": 32},
+                "tools": [{"name": "get_weather", "description": "Weather",
+                           "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}],
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+            })
+            self.assertEqual(st, 200, raw)
+            self.assertIn("text/event-stream", hdrs.get("content-type", ""))
+            self.assertNotIn(b"[DONE]", raw)
+            evs = parse_anthropic_sse(raw)
+            names = [n for n, _ in evs]
+            self.assertEqual(names[0], "message_start")
+            self.assertEqual(names[-2:], ["message_delta", "message_stop"])
+            # message_start usage already reflects uncached + cache_read accurately (zero double-counting!)
+            ms_usage = evs[0][1]["message"]["usage"]
+            prompt_n = len(self.last_gen()[-1].split(","))
+            self.assertEqual(ms_usage["cache_read_input_tokens"], 4)
+            self.assertEqual(ms_usage["input_tokens"] + ms_usage["cache_read_input_tokens"], prompt_n)
+            # Reassemble streamed thinking, signature, text, and tool_use
+            thinking_txt = "".join(d["delta"]["thinking"] for n, d in evs
+                                   if n == "content_block_delta" and d["delta"]["type"] == "thinking_delta")
+            sigs = [d["delta"]["signature"] for n, d in evs
+                    if n == "content_block_delta" and d["delta"]["type"] == "signature_delta"]
+            body_txt = "".join(d["delta"]["text"] for n, d in evs
+                               if n == "content_block_delta" and d["delta"]["type"] == "text_delta")
+            tool_starts = [d["content_block"] for n, d in evs
+                           if n == "content_block_start" and d["content_block"]["type"] == "tool_use"]
+            tool_json = "".join(d["delta"]["partial_json"] for n, d in evs
+                                if n == "content_block_delta" and d["delta"]["type"] == "input_json_delta")
+            self.assertEqual(thinking_txt, "hm")
+            self.assertEqual(sigs, ["osmos-unsigned"])
+            self.assertEqual(body_txt, "Checking.")
+            self.assertEqual(len(tool_starts), 1)
+            self.assertEqual(tool_starts[0]["name"], "get_weather")
+            self.assertEqual(json.loads(tool_json), {"city": "Paris", "days": 3})
+            self.assertEqual(evs[-2][1]["delta"]["stop_reason"], "tool_use")
+        finally:
+            os.remove(os.path.join(self.dir, "reused"))
+
+        # Multi-turn tool_result round-trip (feeding back thinking+signature+tool_use + tool_result)
+        self.reply("done</think>It is 20C." + EOS)
+        st, _, raw = self.post_path("/v1/messages", {
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "thinking": {"type": "enabled", "budget_tokens": 16},
+            "tools": [{"name": "get_weather", "description": "Weather",
+                       "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}],
+            "messages": [
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "plan", "signature": "osmos-unsigned"},
+                    {"type": "tool_use", "id": "call_1", "name": "get_weather", "input": {"city": "Paris"}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": "20C sunny"},
+                ]},
+            ],
+        })
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(json.loads(raw)["content"][-1]["text"], "It is 20C.")
+
+        # Claude Code's own shape: a role:"system" turn in messages, --effort xhigh, ToolSearch's tool_reference result.
+        # The turn's prompt is the start of the next request's, so the cache holds across them
+        cc = {"model": "claude-opus-5-6", "max_tokens": 64, "thinking": {"type": "adaptive", "display": "omitted"},
+              "output_config": {"effort": "xhigh"}, "context_management": {"edits": []},
+              "tools": [{"name": "ToolSearch", "description": "Find tools", "input_schema": {"type": "object"}}],
+              "system": [{"type": "text", "text": "You are an agent."}],
+              "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                           {"role": "system", "content": [{"type": "text", "text": "# Environment"}]}]}
+        self.reply("plan</think>ok" + EOS)
+        st, _, raw = self.post_path("/v1/messages?beta=true", cc)
+        self.assertEqual(st, 200, raw)
+        first = self.last_gen()[-1].split(",")
+        cc["messages"] = [cc["messages"][0], {"role": "system", "content": "# Environment"},
+                          {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "ToolSearch",
+                                                             "input": {"query": "select:WebFetch"}}]},
+                          {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                              {"type": "tool_reference", "tool_name": "WebFetch"}]}]}]
+        self.reply("plan</think>ok" + EOS)
+        st, _, raw = self.post_path("/v1/messages?beta=true", cc)
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(self.last_gen()[-1].split(",")[:len(first) - 1], first[:-1])
+
+        # Overloaded (KV cache pool full) -> HTTP 529 overloaded_error before SSE opens
+        self.reply("x", finish="kv_full")
+        st, hdrs, raw = self.post_path("/v1/messages", {
+            "model": "claude-sonnet-4-6", "max_tokens": 16, "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(st, 529, raw)
+        self.assertEqual(json.loads(raw)["error"]["type"], "overloaded_error")
+        self.assertIsNotNone(hdrs.get("retry-after"))
+
+        # Context overflow -> HTTP 400 with "prompt is too long: ... tokens > ... maximum"
+        st, _, raw = self.post_path("/v1/messages", {
+            "model": "claude-sonnet-4-6", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hello " * 5000}],
+        })
+        self.assertEqual(st, 400, raw)
+        msg = json.loads(raw)["error"]["message"]
+        self.assertIn("prompt is too long:", msg)
+        self.assertIn("maximum", msg)
+
+
+@unittest.skipUnless(os.path.exists(MUSE), "no Muse-Glimmer-1.5 GGUF on this machine")
+class AnthropicMuseApi(Served, unittest.TestCase):
+    """Anthropic /v1/messages on Muse-Glimmer (default low effort, thinking budget, ATEM tool_use streaming)."""
+    model = MUSE
+
+    def post_msg(self, body):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", "/v1/messages", body=json.dumps(body),
+                  headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    def test_0_muse_anthropic_stream_and_budget(self):
+        self.ready()
+        # Omitted thinking works cleanly on Muse (defaults to low effort instead of 400)
+        self.reply(" to=self<|message|>Brief.<|eom|><|start|>assistant to=user<|message|>Hello.<|eot|>")
+        st, raw = self.post_msg({
+            "model": "claude-sonnet-4-6", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(st, 200, raw)
+        j = json.loads(raw)
+        self.assertEqual(j["content"][0]["type"], "thinking")
+        self.assertEqual(j["content"][1], {"type": "text", "text": "Hello."})
+
+        # Streaming thinking + budget_tokens + ATEM tool_use
+        tools = [{"name": "bash", "description": "Run command",
+                  "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}}]
+        self.reply(" to=self<|message|>Run ls.<|eom|><|start|>assistant to=bash<|message|>"
+                   "<atem:function_calls><atem:invoke name=\"bash\"><atem:parameter name=\"cmd\">ls</atem:parameter>"
+                   "</atem:invoke></atem:function_calls><|eom|><|eot|>")
+        st, raw = self.post_msg({
+            "model": "claude-sonnet-4-6", "max_tokens": 128, "stream": True,
+            "thinking": {"type": "enabled", "budget_tokens": 24},
+            "output_config": {"effort": "max"},
+            "tools": tools,
+            "messages": [{"role": "user", "content": "list files"}],
+        })
+        self.assertEqual(st, 200, raw)
+        self.assertIn("think_budget=24", self.last_gen())
+        evs = parse_anthropic_sse(raw)
+        tool_json = "".join(d["delta"]["partial_json"] for n, d in evs
+                            if n == "content_block_delta" and d["delta"]["type"] == "input_json_delta")
+        self.assertEqual(json.loads(tool_json), {"cmd": "ls"})
+        self.assertEqual(evs[-2][1]["delta"]["stop_reason"], "tool_use")
+
+
+class AnthropicVisionApi(Served, unittest.TestCase):
+    """Anthropic /v1/messages & /v1/messages/count_tokens with base64 images in user and tool_result blocks."""
+    model = QWEN
+    settings = {"vision": {"rows": "/nonexistent-rows", "max_bytes": 4096}}
+
+    def post_path(self, path, body):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", path, body=json.dumps(body),
+                  headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    def test_0_user_and_tool_result_base64_image(self):
+        self.ready()
+        b64 = data_url(png(32, 32)).split(",", 1)[1]
+        # count_tokens with image stages IMG, counts expanded image rows, and cleanly stops staging run (no GEN)
+        gens0 = len([l for l in self.log() if l.startswith("GEN ")])
+        st, raw = self.post_path("/v1/messages/count_tokens", {
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+            ]}],
+        })
+        self.assertEqual(st, 200, raw)
+        self.assertGreater(json.loads(raw)["input_tokens"], 4)
+        self.assertEqual(len([l for l in self.log() if l.startswith("GEN ")]), gens0)
+
+        # /v1/messages with image inside tool_result
+        self.reply("It is a 32x32 square." + IM_END)
+        st, raw = self.post_path("/v1/messages", {
+            "model": "claude-sonnet-4-6", "max_tokens": 32,
+            "messages": [
+                {"role": "user", "content": "take a screenshot"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "snap", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                    {"type": "text", "text": "screen"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+                ]}]},
+            ],
+        })
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(json.loads(raw)["content"][0]["text"], "It is a 32x32 square.")
+        self.assertTrue(any(l.startswith("IMG ") for l in self.log()))
+
+
 if __name__ == "__main__":
     sys.exit(not unittest.main(exit=False, verbosity=2).result.wasSuccessful())

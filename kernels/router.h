@@ -109,7 +109,6 @@ __device__ inline void token_wave(const float* logits, const float* bias, uint32
   }
 }
 
-#if defined(__CUDACC__)
 // Block-parallel small-batch (n * n_exp <= cap, e.g. 4096) scored routing over 1024 threads (0-ULP identical to
 // token_wave): all 1024 threads evaluate sigmoid()/sqrt(softplus()) in parallel (1..4/thread instead of 16..32 in a
 // single wave), then wave t picks top-k from keys_s[t * n_exp ..].
@@ -165,5 +164,4 @@ __device__ inline void tokens_parallel(const float* logits, const float* bias, u
     }
   }
 }
-#endif
 }  // namespace router

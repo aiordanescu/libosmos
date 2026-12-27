@@ -3,11 +3,14 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 extern "C" {
 #include "osmos/err.h"
+#include "osmos/gpu/bufs.h"
 #include "osmos/mem/experts.h"
 #include "osmos/mem/ledger.h"
+#include "osmos/model/qtype.h"
 #include "osmos/run/fit.h"
 #include "osmos/run/gpu.h"
 }
@@ -182,6 +185,38 @@ int main() {
     ledger_destroy(a), ledger_destroy(b);
     printf("  fit-now RAM split: by spill (%.1f / %.1f GiB), by experts when none spills, capped budgets\n",
            cap[0] / (double) GIB, cap[1] / (double) GIB);
+  }
+
+  // Discrete --int4 W4H32 experts live solely in VRAM: fail fast with the --int4-dense hint even when experts_fit_now
+  // includes ample host RAM (never attempt slab allocations past VRAM).
+  {
+    OsmosLedger* dl = ledger_create_discrete(4 * GIB, 80 * GIB, 0);
+    CHECK(dl != nullptr);
+    const uint64_t bud = experts_fit_now(dl, 1 * GIB);
+    CHECK(bud > 40 * GIB);
+    const QTypeInfo* qi = qtype_info(QTYPE_Q4_128);
+    CHECK(qi && qi->values == 128 && qi->bytes == 68);
+    const uint32_t rows = 4096, cols = 2048, n_exp = 512;
+    const uint64_t raw_slice = (uint64_t) rows * (cols / qi->values) * qi->bytes;
+    PoolUnit* units = (PoolUnit*) calloc(n_exp, sizeof *units);
+    CHECK(units != nullptr);
+    for (uint32_t e = 0; e < n_exp; e++) {
+      units[e].n_parts = 3;
+      for (int p = 0; p < 3; p++) units[e].part[p] = {0, 0, raw_slice};
+    }
+    const W4a4ExpertLayer li = {{QTYPE_Q4_128, QTYPE_Q4_128, QTYPE_Q4_128}, {rows, rows, rows}, {cols, cols, cols}, false};
+    GpuBufs bufs = {};
+    W4a4Experts we = {};
+    const void** tab = nullptr;
+    bool used = true;
+    char werr[OSMOS_ERR] = "";
+    CHECK(!experts_try_w4a4(units, &li, nullptr, 1, n_exp, 8, 0, bud, 1 * GIB, 0, dl, &bufs, nullptr, &we, &tab,
+                            nullptr, &used, werr));
+    CHECK(!used && ledger_taken(dl) == 0 && we.bytes == 0);
+    CHECK(strstr(werr, "VRAM leaves") != nullptr && strstr(werr, "--int4-dense") != nullptr);
+    free(units);
+    ledger_destroy(dl);
+    printf("  discrete --int4 W4H32 VRAM cap fail-fast: %s\n", werr);
   }
 
   // Multi-GPU live ledger check: ledger_vram_left_settled(l1) must query GPU 1's own VRAM even when GPU 0 is current,

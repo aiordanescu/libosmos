@@ -715,6 +715,19 @@ static void markov_pick() {
         const std::vector<int32_t> ref = host_of(dout_ref, nt), got = host_of(dout_got, nt);
         CHECK(std::memcmp(ref.data(), got.data(), (size_t) nt * 4) == 0);
         if (rows >= 100 && nt >= 4) CHECK(got[1] == 19 && got[2] == -1 && got[3] == 0);
+        CHECK(q4x_df_markov_pick_finite(type, dw, dx, dl_got, stride, rows, cols, nt, dout_got, scr_got, nullptr));
+        const std::vector<int32_t> got_fin = host_of(dout_got, nt);
+        for (uint32_t t = 0; t < nt; t++) {
+          const int32_t want = (rows >= 100 && nt >= 4 && t == 3) ? -1 : ref[t];
+          CHECK(got_fin[t] == want);
+        }
+        if (rows >= 100 && nt >= 4) {
+          hl[(size_t) 0 * stride + 5] = INFINITY;
+          CHECK(hipMemcpy(dl_got, hl.data(), hl.size() * 4, hipMemcpyHostToDevice) == hipSuccess);
+          CHECK(q4x_df_markov_pick_finite(type, dw, dx, dl_got, stride, rows, cols, nt, dout_got, scr_got, nullptr));
+          const std::vector<int32_t> got_inf = host_of(dout_got, nt);
+          CHECK(got_inf[0] == -1 && got_inf[1] == 19 && got_inf[2] == -1 && got_inf[3] == -1);
+        }
         hipFree(dx), hipFree(dl_ref), hipFree(dl_got), hipFree(dmlog), hipFree(dout_ref), hipFree(dout_got),
             hipFree(scr_ref), hipFree(scr_got);
       }

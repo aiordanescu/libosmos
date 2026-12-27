@@ -20,7 +20,8 @@ namespace quant {
 enum Type : uint32_t {
   kF32 = QTYPE_F32, kQ8_0 = QTYPE_Q8_0, kQ5_K = QTYPE_Q5_K, kQ6_K = QTYPE_Q6_K, kIQ2_XXS = QTYPE_IQ2_XXS,
   kIQ2_XS = QTYPE_IQ2_XS, kIQ1_S = QTYPE_IQ1_S, kIQ4_NL = QTYPE_IQ4_NL, kIQ2_S = QTYPE_IQ2_S, kIQ1_M = QTYPE_IQ1_M,
-  kBF16 = QTYPE_BF16, kMXFP4 = QTYPE_MXFP4, kMXFP8 = QTYPE_MXFP8, kFP8_128 = QTYPE_FP8_128, kIQ3_XXS = QTYPE_IQ3_XXS,
+  kBF16 = QTYPE_BF16, kMXFP4 = QTYPE_MXFP4, kMXFP8 = QTYPE_MXFP8, kFP8_128 = QTYPE_FP8_128, kQ4_128 = QTYPE_Q4_128,
+  kIQ3_XXS = QTYPE_IQ3_XXS,
   kIQ3_S = QTYPE_IQ3_S,
   kIQ4_XS = QTYPE_IQ4_XS, kQ4_0 = QTYPE_Q4_0, kQ4_1 = QTYPE_Q4_1, kQ2_0 = QTYPE_Q2_0, kQ2_K = QTYPE_Q2_K, kQ4_K = QTYPE_Q4_K,
   kQ3_K = QTYPE_Q3_K, kQ5_1 = QTYPE_Q5_1, kNVFP4 = QTYPE_NVFP4, kF8_E4M3 = QTYPE_F8_E4M3,
@@ -41,7 +42,7 @@ template <Type T> struct Block;
 #define QUANT_BLOCK(name) \
   template <> struct Block<k##name> { static constexpr int values = QTYPE_##name##_VALUES, bytes = QTYPE_##name##_BYTES; };
 QUANT_BLOCK(Q8_0) QUANT_BLOCK(Q5_K) QUANT_BLOCK(Q6_K) QUANT_BLOCK(IQ2_XXS) QUANT_BLOCK(IQ2_XS) QUANT_BLOCK(IQ4_NL)
-QUANT_BLOCK(IQ1_M) QUANT_BLOCK(MXFP4) QUANT_BLOCK(MXFP8) QUANT_BLOCK(FP8_128) QUANT_BLOCK(IQ1_S) QUANT_BLOCK(IQ2_S)
+QUANT_BLOCK(IQ1_M) QUANT_BLOCK(MXFP4) QUANT_BLOCK(MXFP8) QUANT_BLOCK(FP8_128) QUANT_BLOCK(Q4_128) QUANT_BLOCK(IQ1_S) QUANT_BLOCK(IQ2_S)
 QUANT_BLOCK(IQ3_XXS) QUANT_BLOCK(IQ4_XS) QUANT_BLOCK(Q4_0) QUANT_BLOCK(Q4_1) QUANT_BLOCK(Q2_0) QUANT_BLOCK(Q2_K) QUANT_BLOCK(Q3_K)
 QUANT_BLOCK(Q4_K) QUANT_BLOCK(Q5_1) QUANT_BLOCK(NVFP4) QUANT_BLOCK(IQ3_S)
 #undef QUANT_BLOCK
@@ -54,7 +55,7 @@ template <> struct Block<kF8_E4M3> { static constexpr int values = kChunk, bytes
 static_assert(QTYPE_F32_VALUES == 1 && QTYPE_BF16_VALUES == 1 && QTYPE_F8_E4M3_VALUES == 1,
               "F32, BF16 and F8_E4M3 decode a value at a time");
 static_assert(Block<kQ8_0>::values == kQ32 && Block<kIQ4_NL>::values == kQ32 && Block<kMXFP4>::values == kQ32 &&
-                  Block<kMXFP8>::values == kQ32 && Block<kFP8_128>::values == kQ128 &&
+                  Block<kMXFP8>::values == kQ32 && Block<kFP8_128>::values == kQ128 && Block<kQ4_128>::values == kQ128 &&
                   Block<kQ5_K>::values == kQK && Block<kQ6_K>::values == kQK && Block<kIQ1_M>::values == kQK &&
                   Block<kIQ2_XXS>::values == kQK && Block<kIQ2_XS>::values == kQK && Block<kIQ1_S>::values == kQK &&
                   Block<kIQ2_S>::values == kQK && Block<kIQ3_XXS>::values == kQK && Block<kIQ3_S>::values == kQK &&
@@ -137,6 +138,23 @@ __device__ __forceinline__ void ldg_q8_block4(const uint8_t* b, uint16_t& d_bits
   }
 #pragma unroll
   for (int i = 0; i < 4; i++) qw[2 * i] = (uint32_t) q64[i], qw[2 * i + 1] = (uint32_t) (q64[i] >> 32);
+}
+__device__ __forceinline__ void ldg_q4_0_block(const uint8_t* b, uint16_t& d_bits, uint32_t (&qw)[4]) {
+  const uintptr_t a = (uintptr_t) b;
+  const uint32_t off = (uint32_t) (a & 7u);
+  const uint64_t* p8 = (const uint64_t*) (a & ~7ull);
+  const uint64_t u0 = __ldg(p8), u1 = __ldg(p8 + 1), u2 = __ldg(p8 + 2);
+  d_bits = (uint16_t) (u0 >> (off * 8u));
+  uint64_t q0, q1;
+  if (off == 6u) {
+    q0 = u1, q1 = u2;
+  } else {
+    const uint32_t sh = (off + 2u) * 8u, rsh = 64u - sh;
+    q0 = (u0 >> sh) | (u1 << rsh);
+    q1 = (u1 >> sh) | (u2 << rsh);
+  }
+  qw[0] = (uint32_t) q0, qw[1] = (uint32_t) (q0 >> 32);
+  qw[2] = (uint32_t) q1, qw[3] = (uint32_t) (q1 >> 32);
 }
 // Register-resident 16-entry int8 LUTs via 2x PRMT + LOP3 (zero memory loads; 0-ULP identical to kIq4nlValues/kMxfp4Values)
 __device__ __forceinline__ uint32_t cuda_lut16_bytes4(uint32_t w, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
@@ -695,19 +713,48 @@ template <> __device__ inline void decode<kMXFP8>(const uint8_t* b, int k, float
 // FP8_128 (id 60): 128 values, 4-byte F32 scale then 128 E4M3FN codes (132 bytes, 4-byte aligned): lossless 1x128
 // block-scaled FP8 matching PyTorch float8_e4m3fn * float32 weight_scale_inv
 template <> __device__ inline void decode<kFP8_128>(const uint8_t* b, int k, float* v) {
+#if defined(__CUDACC__)
+  const float d = __uint_as_float(__ldg((const uint32_t*) b));
+  const uint32_t q0 = __ldg((const uint32_t*) (b + 4 + k * kChunk));
+  const uint32_t q1 = __ldg((const uint32_t*) (b + 8 + k * kChunk));
+  float f0, f1;
+  rnd::e4m3x2_to_f32((uint16_t) q0, f0, f1), v[0] = mul(d, f0), v[1] = mul(d, f1);
+  rnd::e4m3x2_to_f32((uint16_t) (q0 >> 16), f0, f1), v[2] = mul(d, f0), v[3] = mul(d, f1);
+  rnd::e4m3x2_to_f32((uint16_t) q1, f0, f1), v[4] = mul(d, f0), v[5] = mul(d, f1);
+  rnd::e4m3x2_to_f32((uint16_t) (q1 >> 16), f0, f1), v[6] = mul(d, f0), v[7] = mul(d, f1);
+#else
   const float d = __uint_as_float(*(const uint32_t*) b);
-  const uint32_t q0 = *(const uint32_t*) (b + 4 + k * kChunk);
-  const uint32_t q1 = *(const uint32_t*) (b + 8 + k * kChunk);
-  if constexpr (osmos_cuda) {
-    float f0, f1;
-    rnd::e4m3x2_to_f32((uint16_t) q0, f0, f1), v[0] = mul(d, f0), v[1] = mul(d, f1);
-    rnd::e4m3x2_to_f32((uint16_t) (q0 >> 16), f0, f1), v[2] = mul(d, f0), v[3] = mul(d, f1);
-    rnd::e4m3x2_to_f32((uint16_t) q1, f0, f1), v[4] = mul(d, f0), v[5] = mul(d, f1);
-    rnd::e4m3x2_to_f32((uint16_t) (q1 >> 16), f0, f1), v[6] = mul(d, f0), v[7] = mul(d, f1);
-  } else {
-    for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((uint8_t) (q0 >> (8 * j))));
-    for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((uint8_t) (q1 >> (8 * j))));
-  }
+  const uint64_t q = ld64_u(b + 4 + k * kChunk);
+  const uint32_t q0 = (uint32_t) q, q1 = (uint32_t) (q >> 32);
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[j] = mul(d, rnd::e4m3_value((q0 >> (8 * j)) & 0xFFu));
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, rnd::e4m3_value((q1 >> (8 * j)) & 0xFFu));
+#endif
+}
+
+// Q4_128 (id 61): 128 values, 4-byte F32 scale then 64 bytes = four 16-byte Q4_0 split-nibble sub-blocks (68 bytes,
+// 4-byte aligned): lossless gs=128 symmetric INT4 matching (nibble - 8) * scale
+template <> __device__ inline void decode<kQ4_128>(const uint8_t* b, int k, float* v) {
+#if defined(__CUDACC__)
+  const float d = __uint_as_float(__ldg((const uint32_t*) b));
+#else
+  const float d = __uint_as_float(*(const uint32_t*) b);
+#endif
+  const int sub = k >> 2, c = k & 3;
+  const uint32_t* qp = (const uint32_t*) (b + 4 + sub * 16 + (c & 1) * kChunk);
+  const uint32_t sh = 4u * (uint32_t) (c >> 1);
+#if defined(__CUDACC__)
+  const uint32_t w0 = (__ldg(qp) >> sh) & 0x0F0F0F0Fu;
+  const uint32_t w1 = (__ldg(qp + 1) >> sh) & 0x0F0F0F0Fu;
+#else
+  const uint32_t w0 = (qp[0] >> sh) & 0x0F0F0F0Fu;
+  const uint32_t w1 = (qp[1] >> sh) & 0x0F0F0F0Fu;
+#endif
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[j] = mul(d, (float) ((int) ((w0 >> (8 * j)) & 0x0Fu) - 8));
+#pragma unroll
+  for (int j = 0; j < 4; j++) v[4 + j] = mul(d, (float) ((int) ((w1 >> (8 * j)) & 0x0Fu) - 8));
 }
 
 // (d * (2s + 1)) * (grid + delta); d an f16 in the top nibbles of the four scale words, a 3-bit s each 16 values

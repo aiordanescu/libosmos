@@ -20,7 +20,7 @@ const char kApiUsage[] =
     "  osmos-api --config <pack-dir|osmos.json> [--port N] [--port-file <path>] [--host A]\n"
     "            [--engine <osmos-serve>] [--ctx N|Nk|Nm] [--kv-tokens N|Nk|Nm|auto | --kv-gb GiB]\n"
     "            [--max-body-mb 1..128] [--api-key <key>] [--allow-origin <origin>]...\n"
-    "            [--keepalive-ms N] [--no-cache-prompt] [--check]\n"
+    "            [--allow-host <host[:port]>]... [--keepalive-ms N] [--no-cache-prompt] [--check]\n"
     "  osmos-api --tokenize --model <first shard>\n"
     "  osmos-api --version | --help | -h\n";
 
@@ -139,6 +139,17 @@ bool cli_parse(int argc, char **argv, ApiCli *out)
                  cli_die("--allow-origin: expected http(s)://host[:port] (no path, query, trailing '/', or '*'), 16 at most"),
                  false;
         out->allow[out->n_allow++] = v;
+      }
+    }
+    else if ((m = match_opt(argc, argv, &i, "--allow-host", &v, NULL)) != 0)
+    {
+      if (m > 0)
+      {
+        if (out->n_allow_hosts == API_HOSTS_MAX || !server_valid_allow_host(v))
+          return scrub_str(key_argv_mut),
+                 cli_die("--allow-host: expected host[:port] or [ipv6][:port] (no scheme, path, whitespace, or '*'), 16 at most"),
+                 false;
+        out->allow_hosts[out->n_allow_hosts++] = v;
       }
     }
     else

@@ -2379,6 +2379,7 @@ bool w4a4_repack(uint32_t src_type, const void* src, uint32_t rows, uint32_t col
     case QTYPE_NVFP4:   return launch_repack<quant::kNVFP4>(src, rows, cols, dst, stream);
     case QTYPE_MXFP8:   return launch_repack<quant::kMXFP8>(src, rows, cols, dst, stream);
     case QTYPE_FP8_128: return launch_repack<quant::kFP8_128>(src, rows, cols, dst, stream);
+    case QTYPE_Q4_128:  return launch_repack<quant::kQ4_128>(src, rows, cols, dst, stream);
     case QTYPE_F8_E4M3: return launch_repack<quant::kF8_E4M3>(src, rows, cols, dst, stream);
     case QTYPE_IQ4_NL:  return launch_repack<quant::kIQ4_NL>(src, rows, cols, dst, stream);
     case QTYPE_IQ4_XS:  return launch_repack<quant::kIQ4_XS>(src, rows, cols, dst, stream);

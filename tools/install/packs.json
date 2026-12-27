@@ -814,6 +814,34 @@
       "path": "mmproj-NemoChonk-Nano-95B-BF16.gguf",
       "bytes": 3341926400,
       "sha256": "c2aa1924dc7d1fb18d8273e71e97d69d7336e761d3edf39a06cc9a906e6796b5"
+    },
+    "hy4.1-int4-1": {
+      "repo": "mrsirg97-rgb/Hy4.1-flash-INT4-GGUF",
+      "revision": "6a27b5d0360639f0283f84d18f6e5531cb1b6013",
+      "path": "Hy4.1-flash-INT4-00001-of-00002.gguf",
+      "bytes": 88548030976,
+      "sha256": "e6bb120eacdf2c49c31d631e0c064ba5ee787a8f4c98fa3a012baf71c16c383e"
+    },
+    "hy4.1-int4-2": {
+      "repo": "mrsirg97-rgb/Hy4.1-flash-INT4-GGUF",
+      "revision": "6a27b5d0360639f0283f84d18f6e5531cb1b6013",
+      "path": "Hy4.1-flash-INT4-00002-of-00002.gguf",
+      "bytes": 126721232064,
+      "sha256": "0e4b803d788f97608fd6af1df8f8708ca9f6474a3e80e9ef219c15925f4c6539"
+    },
+    "hy4.1-int4-picks": {
+      "repo": "mrsirg97-rgb/Hy4.1-flash-INT4-GGUF",
+      "revision": "6a27b5d0360639f0283f84d18f6e5531cb1b6013",
+      "path": "osmos-picks.bin",
+      "bytes": 167936,
+      "sha256": "22dfb180b419c12144da2656bf2e93221e76d2c98291932f1a7db3a42a59448d"
+    },
+    "hy4.1-dfly2.1": {
+      "repo": "tencent/Hy4.1-flash",
+      "revision": "e08355106a4203e212bc512c809912a28d2509ff",
+      "path": "model-00132-of-00132.safetensors",
+      "bytes": 1704241544,
+      "sha256": "0017e72ef2670e5b4ac205c8d5538b6ee4c6bd1ae5e94fc5c83c0fb61197e172"
     }
   },
   "recur": {
@@ -1744,6 +1772,41 @@
         "temperature": 1.0,
         "top_p": 1.0,
         "min_p": 0.005
+      }
+    },
+    "hy4.1-flash": {
+      "title": "Tencent Hy4.1-flash (lossless INT4 + FP8 + BF16 + SSD-streamed BF16 Engram) with its DFly2.1 drafter (B=8, logit correction + confidence head) & osmos-picks.bin, 1M context",
+      "shards": [
+        "hy4.1-int4-1",
+        "hy4.1-int4-2"
+      ],
+      "gpu_gib": 26,
+      "table": null,
+      "picks": "hy4.1-int4-picks",
+      "drafter": [
+        "hy4.1-dfly2.1"
+      ],
+      "drafter_kind": "dfly",
+      "overlay": null,
+      "rig": {
+        "id": "hy4.1-flash",
+        "max_tokens": 131072,
+        "reserve": 131072,
+        "efforts": [
+          "none",
+          "high"
+        ],
+        "effort": "high",
+        "aliases": [
+          "hy4.1",
+          "hy4"
+        ]
+      },
+      "settings": {
+        "max_context": 1048576,
+        "max_tokens": 4096,
+        "temperature": 0.9,
+        "top_p": 1.0
       }
     }
   }

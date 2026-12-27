@@ -308,12 +308,13 @@ __global__ __launch_bounds__(kGroupThreads) void tiles_kernel(const int32_t* ids
   moe_tiles::tiles_block(ids, n, k, n_exp, dim, ff, t, bd);
 }
 
-// a block an expert: its picks placed in pick order (the stable sort's) using __ballot + __popc + wave-0 scan
-// (double-buffered wpre[2][9]: 2 barriers per 256-pick tile instead of 18)
+// a block an expert: its picks placed in pick order (the stable sort's) using 4-stripe SWAR uint64 wave-0 scan
+// (1024 picks per 2-barrier scan = 4x fewer barriers than 256-pick scan, exact ascending order -> 0-ULP).
 __global__ __launch_bounds__(kThreads) void place_kernel(const int32_t* ids, uint32_t n, uint32_t k, uint32_t n_exp,
                                                          Q4xExpertTiles t) {
   constexpr uint32_t kWaves = kThreads / 32u;
-  __shared__ uint32_t wpre[2][kWaves + 1];
+  constexpr uint32_t kStripes = 4u;
+  __shared__ uint64_t wpre[2][kWaves + 1];
   const uint32_t e = blockIdx.x;
   const int c = t.off[2 * n_exp + e];
   if (!c) return;
@@ -321,30 +322,46 @@ __global__ __launch_bounds__(kThreads) void place_kernel(const int32_t* ids, uin
   const uint32_t lane = threadIdx.x & 31u, wv = threadIdx.x >> 5, below = (1u << lane) - 1u;
   int done = 0;
   uint32_t buf = 0;
-  for (uint32_t i0 = 0; i0 < n && done < c; i0 += kThreads, buf ^= 1u) {
-    const uint32_t i = i0 + threadIdx.x;
-    const bool f = i < n && ids[i] == (int32_t) e;
-    const uint32_t mask = (uint32_t) __ballot(f);
-    if (lane == 0) wpre[buf][wv] = __popc(mask);
+  for (uint32_t i0 = 0; i0 < n && done < c; i0 += kStripes * kThreads, buf ^= 1u) {
+    bool f[kStripes];
+    uint32_t mask[kStripes];
+    uint64_t pack = 0ull;
+#pragma unroll
+    for (uint32_t s = 0; s < kStripes; s++) {
+      const uint32_t i = i0 + s * kThreads + threadIdx.x;
+      f[s] = i < n && ids[i] == (int32_t) e;
+      mask[s] = (uint32_t) __ballot(f[s]);
+      pack |= (uint64_t) (uint32_t) __popc(mask[s]) << (16u * s);
+    }
+    if (lane == 0) wpre[buf][wv] = pack;
     __syncthreads();
     if (wv == 0) {
-      uint32_t x = lane < kWaves ? wpre[buf][lane] : 0u;
-      const uint32_t own = x;
+      uint64_t x = lane < kWaves ? wpre[buf][lane] : 0ull;
+      const uint64_t own = x;
+      uint32_t lo = (uint32_t) x, hi = (uint32_t) (x >> 32);
 #pragma unroll
       for (uint32_t o = 1; o < kWaves; o <<= 1) {
-        const uint32_t u = __shfl_up(x, o, 32);
-        if (lane >= o) x += u;
+        const uint32_t ulo = __shfl_up(lo, o, 32), uhi = __shfl_up(hi, o, 32);
+        if (lane >= o) lo += ulo, hi += uhi;
       }
+      x = (uint64_t) lo | ((uint64_t) hi << 32);
       if (lane < kWaves) wpre[buf][lane] = x - own;
       if (lane == kWaves - 1u) wpre[buf][kWaves] = x;
     }
     __syncthreads();
-    if (f) {
-      const int q = p0 + done + (int) (wpre[buf][wv] + __popc(mask & below));
-      t.where[i] = q, t.gidx[s0 + q - p0] = (int32_t) (i / k), t.hidx[s0 + q - p0] = q;
-      if (t.wsel) t.wsel[q] = t.wtok[i];
+    const uint64_t my_pre = wpre[buf][wv], tot_pack = wpre[buf][kWaves];
+    int base = done;
+#pragma unroll
+    for (uint32_t s = 0; s < kStripes; s++) {
+      if (f[s]) {
+        const uint32_t i = i0 + s * kThreads + threadIdx.x;
+        const int q = p0 + base + (int) (((my_pre >> (16u * s)) & 0xFFFFu) + (uint32_t) __popc(mask[s] & below));
+        t.where[i] = q, t.gidx[s0 + q - p0] = (int32_t) (i / k), t.hidx[s0 + q - p0] = q;
+        if (t.wsel) t.wsel[q] = t.wtok[i];
+      }
+      base += (int) ((tot_pack >> (16u * s)) & 0xFFFFu);
     }
-    done += (int) wpre[buf][kWaves];
+    done = base;
   }
 }
 

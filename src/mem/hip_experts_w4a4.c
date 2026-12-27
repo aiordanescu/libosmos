@@ -160,16 +160,25 @@ bool experts_try_w4a4(const PoolUnit *units, const W4a4ExpertLayer *layer_info, 
                                                                 : W4A4_EXPERT_STAGE;
 
   /* 2. Budget fit check (--budget / FIT_BUDGET_NOW; budget 0: the room). The slabs and their address table stay; the
-     staging buffer is held beside them while they fill, freed before post_bytes are made: the peak is the larger. */
+     staging buffer is held beside them while they fill, freed before post_bytes are made: the peak is the larger.
+     On discrete GPUs, W4H32 slabs live solely in VRAM (never spilled to host RAM), so cap against free VRAM too. */
   const uint64_t kept = total_w4 + tab_bytes + GPU_BUFS_PAD;
   const uint64_t after = stage_cap > post_bytes ? stage_cap : post_bytes;
-  const uint64_t have = budget ? (fixed_bytes <= budget ? budget - fixed_bytes : 0) : room;
+  uint64_t have = budget ? (fixed_bytes <= budget ? budget - fixed_bytes : 0) : room;
+  bool vram_capped = false;
+  if (ledger && ledger_is_discrete(ledger))
+  {
+    const uint64_t vram_left = ledger_vram_left_settled(ledger);
+    if (vram_left < have)
+      have = vram_left, vram_capped = true;
+  }
   if (kept > have || after > have - kept)
     return free(layer_bytes),
            osmos_fail(err,
-                      "--int4: the routed experts as W4H32 need %.2f GiB (%.2f GiB with staging), the budget leaves "
+                      "--int4: the routed experts as W4H32 need %.2f GiB (%.2f GiB with staging), %s leaves "
                       "%.2f GiB" W4A4_DENSE_HINT,
-                      (double)total_w4 / (1u << 30), (double)(kept + after) / (1u << 30), (double)have / (1u << 30)),
+                      (double)total_w4 / (1u << 30), (double)(kept + after) / (1u << 30),
+                      vram_capped ? "VRAM" : "the budget", (double)have / (1u << 30)),
            false;
 
   /* 3. Allocate temporary staging buffers (<= 64 MiB) + per-layer W4H32 GPU slabs + pointer table. */

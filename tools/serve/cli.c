@@ -179,7 +179,7 @@ void serve_cli_print_help(FILE *out)
         "  --kv-gb GiB                Shared GPU KV cache pool cap in GiB\n"
         "  --kv-q8                    Use Q8 KV values (Inkling)\n"
         "  --kv-q4                    Use planar Q4_0 KV cache (Mistral 5: 288 B/tok, 3.69 GiB @ 1M ctx)\n"
-        "  --devices <auto|0,1,...>   GPU device list for multi-GPU layer split (DeepSeek, Mistral 5 & Qwen4)\n"
+        "  --devices <auto|0,1,...>   GPU device list for multi-GPU layer split (DeepSeek, Mistral 5, Qwen4 & Hy4)\n"
         "  --cpu-threads N            CPU offload threads for RAM-resident routed experts (0..64, 0=off)\n"
         "  --fit-cache <dir>          Override auto-fit hint cache directory\n"
         "  --no-fit-hint              Ignore/skip cached auto-fit hint\n\n"

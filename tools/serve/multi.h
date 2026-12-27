@@ -30,6 +30,14 @@ typedef enum
 
 typedef enum
 {
+  THINK_OFF = 0, /* no active thinking budget tracking (unset, or closed/disabled) */
+  THINK_WAIT,    /* waiting for g.think_open sequence to enter reasoning */
+  THINK_IN,      /* inside reasoning block; think_count tokens counted so far */
+  THINK_FORCE,   /* budget reached: injecting active force sequence (think_force or think_force2) */
+} ThinkState;
+
+typedef enum
+{
   LINE_CMD = 0,
   LINE_ERR = 1,
   LINE_QUIT = 2,
@@ -78,6 +86,12 @@ typedef struct Lane
   long long produced, limit, accepted, drafted;
   double t0, t1;
   uint64_t used; /* when it last took a request (the loop's count): the least recently used is set aside first */
+  ThinkState think_st;
+  uint32_t think_count;
+  uint8_t think_match;
+  uint8_t think_force_pos;
+  bool think_forced_once;
+  bool think_use_force2;
 } Lane;
 
 typedef struct WaitEntry
@@ -127,7 +141,9 @@ bool multi_flush(Multi *m);
 void lane_finish(Multi *m, Lane *ln, const char *why);
 void lane_finish_q(Multi *m, Lane *ln, const char *why);
 void lane_fail(Multi *m, Lane *ln);
+void lane_think_on_emit(Lane *ln, int32_t tok);
 bool multi_emit_pending(Multi *m, Lane *ln);
+bool multi_emit_forced(Multi *m, Lane *ln);
 bool multi_wait_push_back(Multi *m, const Gen *g);
 bool multi_wait_push_front_t0(Multi *m, const Gen *g, double t0);
 Gen multi_wait_pop_front_t0(Multi *m, double *t0_out);

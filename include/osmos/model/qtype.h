@@ -23,6 +23,7 @@
    no scales: a 43 whose MXFP8 bytes leave its room but whose values fit it a byte each is taken for F8_E4M3 (gguf.c)
    and given the id 0x100 | 43, no file's) */
 /* (60: FP8_128 - 128 values, a 4-byte F32 scale then 128 E4M3FN codes: lossless 1x128 block-scaled FP8) */
+/* (61: Q4_128 - 128 values, a 4-byte F32 scale then 64 bytes = four 16B Q4_0 split-nibble sub-blocks: lossless gs=128 INT4) */
 #define QTYPES(X)                                                                                  \
   X(F32, 0, 1, 4, QTYPE_FILE | QTYPE_MV)                                                           \
   X(F16, 1, 1, 2, QTYPE_FILE)                                                                      \
@@ -52,6 +53,7 @@
   X(Q2_0, 42, 64, 18, QTYPE_FILE | QTYPE_DECODE | QTYPE_MV | QTYPE_MV_TOK | QTYPE_MM | QTYPE_Q8)                           \
   X(MXFP8, 43, 32, 33, QTYPE_FILE | QTYPE_DECODE | QTYPE_MV | QTYPE_MV_TOK | QTYPE_MM)            \
   X(FP8_128, 60, 128, 132, QTYPE_FILE | QTYPE_DECODE | QTYPE_MV | QTYPE_MV_TOK | QTYPE_MM)         \
+  X(Q4_128, 61, 128, 68, QTYPE_FILE | QTYPE_DECODE | QTYPE_MV | QTYPE_MV_TOK | QTYPE_MM | QTYPE_Q8) \
   X(F8_E4M3, 0x12B, 1, 1, QTYPE_FILE | QTYPE_DECODE)
 
 #define QTYPE_ID(name, id, values, bytes, paths) QTYPE_##name = id,

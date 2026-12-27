@@ -215,12 +215,14 @@ bool mla_launch(const AttnCore& c, const AttnStep& s, hipStream_t stream) {
   const AttnKeys& k = s.keys;
   if (!s.pos || !s.sink || k.k != k.v || k.lists || (k.sel != nullptr) != (d.ratio != 0) ||
       (k.sel && (!k.npick || !k.stride || (uint64_t) k.stride * d.ratio > d.max_keys)) || s.x16 || !s.n_tok ||
-      s.n_tok > d.max_tokens || (k.block_table != nullptr) != (d.page_size != 0))
+      s.n_tok > d.max_tokens || (k.block_table != nullptr) != (d.page_size != 0) ||
+      (s.out16 && (!s.overflow || (uint64_t) s.x16_row0 + s.n_tok > s.out16_rows)))
     return false;
   const uint32_t mk = k.n_keys && k.n_keys < d.max_keys ? k.n_keys : d.max_keys;
   return attn_hy4::run(s.q, k.k, d.slots, d.k_rows == ATTN_ROWS_MLA_Q8, s.sink, d.heads, d.dv, d.dk - d.dv, d.window,
                        k.sel, k.npick, k.stride, d.ratio, d.scaling, s.pos, s.n_tok, s.out, c.part, s.read, stream,
-                       k.block_table, log2_u32(d.page_size), mk);
+                       k.block_table, log2_u32(d.page_size), mk,
+                       attn_hy4::MlaF16{(const _Float16*) s.q16, (_Float16*) s.out16, s.x16_row0, s.out16_rows, s.overflow});
 }
 
 // a latent's rows (DeepSeek's: one row a key, its value the same row, for every head)
@@ -517,19 +519,23 @@ extern "C" void attn_core_destroy(AttnCore* c) { std::free(c); }
 namespace {
 
 bool step_valid(const AttnCore& c, const AttnStep& s) {
-  if (!s.q || !s.keys.k || !s.keys.v) return false;
   const AttnCoreDesc& d = c.d;
+  const bool mla = d.block == ATTN_BLOCK_HEADS && is_mla(d);  // (its launch checks the f16 sides' shapes)
+  if ((s.q16 || s.out16) && !mla) return false;
+  if ((!s.q && !s.q16) || !s.keys.k || !s.keys.v) return false;
   const AttnKeys& k = s.keys;
   const bool heads_plain = d.block == ATTN_BLOCK_HEADS && !is_mla(d) && !is_latent(d);
-  if (!s.out && !((heads_plain || is_df16(d)) && s.x16)) return false;
+  if (!s.out && !s.out16 && !((heads_plain || is_df16(d)) && s.x16)) return false;
   if (d.block == ATTN_BLOCK_DRAFT)
     return k.own_k && k.own_v && s.n_tok && s.n_tok <= d.max_tokens && k.key0 <= s.pos0 && !k.lists && !k.sel &&
            (!s.x16 || (is_df16(d) && s.overflow)) && s.pos0 <= (uint32_t) INT32_MAX &&
            (k.block_table != nullptr) == (d.page_size != 0);
-  if (d.block == ATTN_BLOCK_HEADS && is_mla(d))
+  if (mla)
     return s.pos && s.sink && k.k == k.v && !k.lists && (k.sel != nullptr) == (d.ratio != 0) &&
            (!k.sel || (k.npick && k.stride && (uint64_t) k.stride * d.ratio <= d.max_keys)) && !s.x16 && s.n_tok &&
-           s.n_tok <= d.max_tokens && (k.block_table != nullptr) == (d.page_size != 0);
+           s.n_tok <= d.max_tokens && (k.block_table != nullptr) == (d.page_size != 0) &&
+           (!(s.q16 || s.out16) || (s.read && attn_core_f16(&c))) &&
+           (!s.out16 || (s.overflow && (uint64_t) s.x16_row0 + s.n_tok <= s.out16_rows));
   if (d.block == ATTN_BLOCK_HEADS && is_latent(d)) {
     const bool need_bt = d.page_size != 0 && k.rows != nullptr && !k.rows_wide;
     return s.pos && s.sink && k.k == k.v && !k.lists && s.n_tok && s.n_tok <= d.max_tokens && k.floor >= 0 && !s.x16 &&
@@ -578,6 +584,10 @@ extern "C" bool attn_core_run(const AttnCore* c, const AttnStep* s, void* stream
     case Kv::KV85: return launch<Kv85>(*c, *s, (const Kv85*) k.k, (const Kv85*) k.v, st);
     default: return false;
   }
+}
+
+extern "C" bool attn_core_f16(const AttnCore* c) {
+  return c && is_mla(c->d) && attn_hy4::f16_ok(c->d.heads, c->d.dv, c->d.dk - c->d.dv);
 }
 
 extern "C" bool attn_core_run_many(const AttnCore* c, const AttnStep* steps, uint32_t n_steps, void* stream) {

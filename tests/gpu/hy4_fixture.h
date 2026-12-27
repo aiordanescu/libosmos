@@ -51,25 +51,25 @@ static bool load(const char* path) {
   return true;
 }
 
-static const std::vector<float>& A(const char* name) {
+static inline const std::vector<float>& A(const char* name) {
   CHECK(fx.count(name));
   return fx[name].v;
 }
 
-static float* up(const std::vector<float>& v) {
+static inline float* up(const std::vector<float>& v) {
   float* d = nullptr;
   CHECK(hipMalloc(&d, v.size() * sizeof(float)) == hipSuccess);
   CHECK(hipMemcpy(d, v.data(), v.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
   return d;
 }
 
-static float* scratch(size_t n) {
+static inline float* scratch(size_t n) {
   float* d = nullptr;
   CHECK(hipMalloc(&d, n * sizeof(float)) == hipSuccess);
   return d;
 }
 
-static std::vector<float> down(const float* d, size_t n) {
+static inline std::vector<float> down(const float* d, size_t n) {
   std::vector<float> v(n);
   CHECK(hipDeviceSynchronize() == hipSuccess);
   CHECK(hipMemcpy(v.data(), d, n * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
@@ -77,7 +77,7 @@ static std::vector<float> down(const float* d, size_t n) {
 }
 
 // the largest error against the reference, as a fraction of the reference's largest value: at most tol
-static void match(const char* what, const std::vector<float>& got, const char* ref, double tol) {
+static inline void match(const char* what, const std::vector<float>& got, const char* ref, double tol) {
   const std::vector<float>& want = A(ref);
   CHECK(got.size() == want.size());
   double err = 0, top = 0;

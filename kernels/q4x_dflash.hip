@@ -526,6 +526,7 @@ __global__ __launch_bounds__(kMarkovThreads) void markov_part_kernel(
   }
 }
 
+template <bool FiniteOnly = false>
 __global__ __launch_bounds__(kMarkovMerge) void markov_merge_kernel(const float* __restrict__ pv,
                                                                     const int* __restrict__ pi,
                                                                     int32_t* __restrict__ out) {
@@ -535,10 +536,10 @@ __global__ __launch_bounds__(kMarkovMerge) void markov_merge_kernel(const float*
   float v = tid < kMarkovSplit ? pv[(uint64_t) blockIdx.x * kMarkovSplit + tid] : -INFINITY;
   const int idx = tid < kMarkovSplit ? pi[(uint64_t) blockIdx.x * kMarkovSplit + tid] : kMarkovNone;
   const int best = block_argmax<kMarkovMerge>(&v, idx, lds, ldi);
-  if (!tid) out[blockIdx.x] = best;
+  if (!tid) out[blockIdx.x] = (!FiniteOnly || (isfinite(v) && best >= 0 && best < kMarkovNone)) ? best : -1;
 }
 
-template <quant::Type T, int WAVE_W, int MAX_T, bool FUSE_EMBED>
+template <quant::Type T, int WAVE_W, int MAX_T, bool FUSE_EMBED, bool FINITE_ONLY = false>
 bool launch_markov_t(const void* w, const float* x, const void* w1, const int32_t* prev, float* mrow_out,
                      const float* logits, uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
                      int32_t* out, void* scratch, hipStream_t s) {
@@ -547,33 +548,33 @@ bool launch_markov_t(const void* w, const float* x, const void* w1, const int32_
   markov_part_kernel<T, WAVE_W, MAX_T, FUSE_EMBED><<<kMarkovSplit, kMarkovThreads, 0, s>>>(
       (const uint8_t*) w, x, (const uint8_t*) w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, pv, pi);
   if (!ok()) return false;
-  markov_merge_kernel<<<n_tok, kMarkovMerge, 0, s>>>(pv, pi, out);
+  markov_merge_kernel<FINITE_ONLY><<<n_tok, kMarkovMerge, 0, s>>>(pv, pi, out);
   return ok();
 }
 
-template <quant::Type T, int WAVE_W, bool FUSE_EMBED>
+template <quant::Type T, int WAVE_W, bool FUSE_EMBED, bool FINITE_ONLY = false>
 bool launch_markov_w(const void* w, const float* x, const void* w1, const int32_t* prev, float* mrow_out,
                      const float* logits, uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
                      int32_t* out, void* scratch, hipStream_t s) {
   if (n_tok == 1)
-    return launch_markov_t<T, WAVE_W, 1, FUSE_EMBED>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok,
-                                                     out, scratch, s);
+    return launch_markov_t<T, WAVE_W, 1, FUSE_EMBED, FINITE_ONLY>(w, x, w1, prev, mrow_out, logits, logits_stride, rows,
+                                                                  cols, n_tok, out, scratch, s);
   if (n_tok <= 4)
-    return launch_markov_t<T, WAVE_W, 4, FUSE_EMBED>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok,
-                                                     out, scratch, s);
-  return launch_markov_t<T, WAVE_W, Q4X_DF_MARKOV_MAX_TOK, FUSE_EMBED>(w, x, w1, prev, mrow_out, logits, logits_stride,
-                                                                       rows, cols, n_tok, out, scratch, s);
+    return launch_markov_t<T, WAVE_W, 4, FUSE_EMBED, FINITE_ONLY>(w, x, w1, prev, mrow_out, logits, logits_stride, rows,
+                                                                  cols, n_tok, out, scratch, s);
+  return launch_markov_t<T, WAVE_W, Q4X_DF_MARKOV_MAX_TOK, FUSE_EMBED, FINITE_ONLY>(
+      w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, out, scratch, s);
 }
 
-template <quant::Type T, bool FUSE_EMBED>
+template <quant::Type T, bool FUSE_EMBED, bool FINITE_ONLY = false>
 bool launch_markov(const void* w, const float* x, const void* w1, const int32_t* prev, float* mrow_out,
                    const float* logits, uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
                    int32_t* out, void* scratch, hipStream_t s) {
   if (cols <= 128)
-    return launch_markov_w<T, 16, FUSE_EMBED>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, out,
-                                              scratch, s);
-  return launch_markov_w<T, 32, FUSE_EMBED>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols, n_tok, out,
-                                            scratch, s);
+    return launch_markov_w<T, 16, FUSE_EMBED, FINITE_ONLY>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols,
+                                                           n_tok, out, scratch, s);
+  return launch_markov_w<T, 32, FUSE_EMBED, FINITE_ONLY>(w, x, w1, prev, mrow_out, logits, logits_stride, rows, cols,
+                                                         n_tok, out, scratch, s);
 }
 
 // fused DSpark confidence dots (c1 + c2): 1 wave (32 lanes) per row, exact mv::rows_of fmaf + shfl_xor order (0-ULP)
@@ -1106,6 +1107,19 @@ extern "C" bool q4x_df_markov_pick(uint32_t type, const void* w, const float* x,
                                               out, scratch, st(stream));
   return launch_markov<quant::kBF16, false>(w, x, nullptr, nullptr, nullptr, logits, logits_stride, rows, cols, n_tok,
                                             out, scratch, st(stream));
+}
+
+extern "C" bool q4x_df_markov_pick_finite(uint32_t type, const void* w, const float* x, const float* logits,
+                                          uint32_t logits_stride, uint32_t rows, uint32_t cols, uint32_t n_tok,
+                                          int32_t* out, void* scratch, void* stream) {
+  if (!q4x_df_markov_takes(type, cols, n_tok) || !w || !x || !logits || !out || !scratch || !rows ||
+      rows >= (uint32_t) kMarkovNone || logits_stride < rows)
+    return false;
+  if (type == QTYPE_Q8_0)
+    return launch_markov<quant::kQ8_0, false, true>(w, x, nullptr, nullptr, nullptr, logits, logits_stride, rows, cols,
+                                                    n_tok, out, scratch, st(stream));
+  return launch_markov<quant::kBF16, false, true>(w, x, nullptr, nullptr, nullptr, logits, logits_stride, rows, cols,
+                                                  n_tok, out, scratch, st(stream));
 }
 
 extern "C" bool q4x_df_markov_pick_embed(uint32_t w2_type, const void* w2, uint32_t w1_type, const void* w1,

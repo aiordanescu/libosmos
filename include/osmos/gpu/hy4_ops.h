@@ -75,10 +75,29 @@ bool hy4_rms_hc_post(float *h, const float *x, const float *add, const float *no
 bool hy4_rms_hc_post_dot(float *h, const float *x, const float *add, const float *norm_w, float eps, const float *post,
                          uint32_t hc, uint32_t dim, uint32_t n_tok, const float *next_fn, uint32_t next_rows,
                          float *next_scratch, void *stream);
+bool hy4_rms_hc_post_dot_r(float *h, const float *x, const float *add, const float *norm_w, float eps,
+                           const float *post, uint32_t hc, uint32_t dim, uint32_t n_tok, const float *next_fn,
+                           uint32_t next_rows, float *next_scratch, float *rms_tmp, void *stream);
 bool hy4_head_meta(int32_t *cnt, uint32_t *xo, uint32_t heads, int32_t n, uint32_t stride, void *stream);
 bool hy4_scatter_f32(float *dst, const float *src, const int32_t *where, uint32_t n, void *stream);
+typedef struct Hy4StageRuns
+{
+  uint32_t first[4];
+  uint32_t count[4];
+  uint32_t cap[4];
+  uint32_t n_runs;
+} Hy4StageRuns;
+
+bool hy4_moe_stage_remap(const void *const *in0, const void *const *in1, const void *const *in2, const int32_t *in_cnt,
+                         const uint32_t *in_xg, const uint32_t *in_yg, const uint32_t *in_xd, const uint32_t *in_yd,
+                         const Hy4StageRuns *runs, uint64_t b_lo, uint64_t b_hi, void *dst_vram, bool include_vram,
+                         uint64_t ram_lo, uint64_t ram_hi, const void **out0, const void **out1, const void **out2,
+                         int32_t *out_cnt, uint32_t *out_xg, uint32_t *out_yg, uint32_t *out_xd, uint32_t *out_yd,
+                         void *stream);
 bool hy4_engram_rows(const float *rows, const float *norm_w, uint32_t cols, uint32_t row_dim, uint32_t n_tok,
                      float *emb, void *stream);
+bool hy4_engram_rows_bf16(const void *rows_bf16, const float *norm_w, uint32_t cols, uint32_t row_dim, uint32_t n_tok,
+                          float *emb, void *stream);
 bool hy4_engram_update(float *h, const float *kv, const float *kv_b, const float *gate, const float *hc_scale,
                        const float *pre_gamma, uint32_t hc, uint32_t dim, uint32_t n_tok, void *stream);
 uint64_t hy4_mla_row_bytes(uint32_t latent, uint32_t rope_dim, bool q8); /* a cache row's bytes */
@@ -94,6 +113,9 @@ bool hy4_mla_q(const float *q, const void *k_b, uint32_t heads, uint32_t nope, u
                const float *freqs, const int32_t *pos, uint32_t n_tok, float *qa, void *stream);
 bool hy4_mla_qrope(const float *q, uint32_t heads, uint32_t qk, uint32_t row, uint32_t rope_dim, const float *freqs,
                    const int32_t *pos, uint32_t n_tok, float *qa, void *stream);
+/* hy4_mla_qrope's values rounded to f16, into f16 rows (rope_dim / 2 at most 64, a multiple of 4) */
+bool hy4_mla_qrope16(const float *q, uint32_t heads, uint32_t qk, uint32_t row, uint32_t rope_dim, const float *freqs,
+                     const int32_t *pos, uint32_t n_tok, void *qa, void *stream);
 bool hy4_gate_mul(float *out, const float *gate, uint64_t n, void *stream);
 bool hy4_gate_mul_x16(const float *in, const float *gate, uint32_t cols, uint32_t n_tok, float *out, void *x16,
                       int32_t *overflow, void *stream);
@@ -166,9 +188,18 @@ bool hy4_dfly_pick_many(const float *logits, uint32_t n, uint32_t rows, int32_t 
 uint64_t hy4_dfly_pick_scratch(uint32_t rows);
 bool hy4_dfly_pick_fast(const float *logits, uint32_t n, uint32_t rows, int32_t *id, float *p, void *scratch,
                         void *stream);
+bool hy4_dfly_add_pick_fast(const float *base, uint32_t base_stride, const float *delta, uint32_t n, uint32_t rows,
+                            int32_t *id, float *p, void *scratch, void *stream);
+bool hy4_dfly_add_argmax_fast(const float *base, uint32_t base_stride, const float *delta, uint32_t n, uint32_t rows,
+                              int32_t *id, void *scratch, void *stream);
 bool hy4_dfly_cat_rms(const float *a, uint32_t a_stride, const float *const *a_ptrs, const float *b, uint32_t b_stride,
                       const float *const *b_ptrs, const float *wa, const float *wb, float eps, uint32_t dim,
                       uint32_t lanes, float *cat, void *stream);
+bool hy4_dfly_fuse012_add(float *h, uint32_t rows, const float *fused, const float *g0, const float *g1, const float *g2,
+                          uint32_t dim, uint32_t lanes, void *stream);
+bool hy4_dfly_lc_scale_conf(float *lc_low, uint32_t rank, const float *slot_scale, const float *z, uint32_t z_stride,
+                            uint32_t dim, const float *conf_w, float conf_b, bool conf_with_lc, uint32_t lanes,
+                            float *out_conf, void *stream);
 
 #endif
 

@@ -133,7 +133,7 @@ static const char *untaken(const OsmosFamily *f, const OsmosOptions *o)
       {o->vision, OSMOS_TAKES_VISION, "vision (image rows)"},
       {o->int4, OSMOS_TAKES_INT4, "int4 (opt-in W4A4 execution)"},
       {o->kv_q4, OSMOS_TAKES_KV_Q4, "kv_q4 (Mistral 5's Q4_0 KV cache)"},
-      {o->devices != NULL, OSMOS_TAKES_DEVICES, "devices (DeepSeek, Mistral 5 & Qwen4's multi-GPU layer split)"},
+      {o->devices != NULL, OSMOS_TAKES_DEVICES, "devices (DeepSeek, Mistral 5, Qwen4 & Hy4's multi-GPU layer split)"},
       {o->cpu_threads != 0, OSMOS_TAKES_CPU_THREADS, "cpu_threads (DeepSeek & Mistral 5's CPU offload)"},
   };
   for (size_t i = 0; i < sizeof opt / sizeof *opt; i++)

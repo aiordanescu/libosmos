@@ -68,6 +68,7 @@ typedef struct Request
   Json *effort_value;     /* Inkling's reasoning effort as asked - a name or a number (owned; NULL: template default) */
   Json *response_format;  /* Muse-Glimmer's response_format schema wrapper (owned; NULL: none) */
   unsigned max_tokens;    /* 0: as many as the context leaves */
+  unsigned reasoning_budget_tokens; /* hard cap on reasoning tokens before forcing close (0: unlimited) */
   double temperature, top_p, min_p; /* as asked, else the pack's (temperature 0 greedy; min_p 0 off) */
   unsigned top_k;                   /* as asked (0 or -1 every token), else the pack's */
   unsigned long long seed;   /* as asked, else drawn (sampled: returned in x-osmos-seed) */

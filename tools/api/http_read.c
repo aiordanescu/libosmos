@@ -107,11 +107,20 @@ static bool hdr_is(const char *name, size_t nlen, const char *lit)
 
 void http_head_free(HttpHead *rd)
 {
+  if (rd->buf)
+    api_scrub(rd->buf, rd->len);
   free(rd->buf);
   rd->buf = NULL;
 }
 
 /* read and validate headers: 0 ok, -1 clean 0-byte EOF (caller closes silently), else HTTP status (err why) */
+static void free_head_scrub(char *head, size_t n)
+{
+  if (head && n)
+    api_scrub(head, n);
+  free(head);
+}
+
 int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
 {
   memset(rd, 0, sizeof *rd);
@@ -125,13 +134,13 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
   while (!end)
   {
     if (n == API_HEAD_MAX)
-      return free(head), osmos_fail(err, "headers past %u bytes", API_HEAD_MAX), 431;
+      return free_head_scrub(head, n), osmos_fail(err, "headers past %u bytes", API_HEAD_MAX), 431;
     const ssize_t k = http_recv_by(h->fd, head + n, API_HEAD_MAX - n, deadline);
     if (k == -2)
-      return free(head), osmos_fail(err, "the request's headers not whole within %d s", API_REQUEST_S), 408;
+      return free_head_scrub(head, n), osmos_fail(err, "the request's headers not whole within %d s", API_REQUEST_S), 408;
     if (k <= 0)
     {
-      free(head);
+      free_head_scrub(head, n);
       if (!n && k == 0)
         return -1; /* idle peer closed cleanly without sending bytes */
       return osmos_fail(err, "the connection closed in the headers"), 400;
@@ -145,16 +154,16 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
   }
   const size_t head_len = (size_t)(end + 2 - head);
   if (memchr(head, 0, head_len))
-    return free(head), osmos_fail(err, "NUL byte in HTTP headers"), 400;
+    return free_head_scrub(head, n), osmos_fail(err, "NUL byte in HTTP headers"), 400;
   for (const char *p = head; p < head + head_len; p++)
     if (*p == '\r')
     {
       if (p + 1 >= head + head_len || p[1] != '\n')
-        return free(head), osmos_fail(err, "bare CR in HTTP headers"), 400;
+        return free_head_scrub(head, n), osmos_fail(err, "bare CR in HTTP headers"), 400;
       p++;
     }
     else if (*p == '\n')
-      return free(head), osmos_fail(err, "bare LF in HTTP headers"), 400;
+      return free_head_scrub(head, n), osmos_fail(err, "bare LF in HTTP headers"), 400;
   const char *rl_end = memmem(head, head_len, "\r\n", 2);
   const char *sp1 = rl_end ? memchr(head, ' ', (size_t)(rl_end - head)) : NULL;
   const char *sp2 = sp1 ? memchr(sp1 + 1, ' ', (size_t)(rl_end - (sp1 + 1))) : NULL;
@@ -163,25 +172,25 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
   const size_t vlen = sp2 ? (size_t)(rl_end - (sp2 + 1)) : 0;
   if (!sp1 || !sp2 || !valid_token(head, mlen) || mlen >= sizeof h->method || !plen || vlen != 8 ||
       memcmp(sp2 + 1, "HTTP/1.", 7) || (sp2[8] != '0' && sp2[8] != '1') || memchr(sp2 + 1, ' ', vlen))
-    return free(head), osmos_fail(err, "not an HTTP/1.x request line"), 400;
+    return free_head_scrub(head, n), osmos_fail(err, "not an HTTP/1.x request line"), 400;
   if (plen >= sizeof h->path)
-    return free(head), osmos_fail(err, "request URI too long"), 414;
+    return free_head_scrub(head, n), osmos_fail(err, "request URI too long"), 414;
   memcpy(h->method, head, mlen), h->method[mlen] = 0;
   memcpy(h->path, sp1 + 1, plen), h->path[plen] = 0;
   rd->http10 = (sp2[8] == '0');
   size_t length = 0;
-  bool has_length = false, has_te = false, has_origin = false, has_host = false, has_auth = false, has_req_id = false,
-       cont = false;
+  bool has_length = false, has_te = false, has_origin = false, has_host = false, has_auth = false,
+       has_x_api_key = false, has_req_id = false, cont = false;
   for (char *l = (char *)rl_end + 2; l < end;)
   {
     char *le = memmem(l, (size_t)(end + 2 - l), "\r\n", 2);
     if (!le)
       break;
     if (*l == ' ' || *l == '\t')
-      return free(head), osmos_fail(err, "obsolete line folding in HTTP headers"), 400;
+      return free_head_scrub(head, n), osmos_fail(err, "obsolete line folding in HTTP headers"), 400;
     const char *colon = memchr(l, ':', (size_t)(le - l));
     if (!colon || !valid_token(l, (size_t)(colon - l)))
-      return free(head), osmos_fail(err, "malformed HTTP header line"), 400;
+      return free_head_scrub(head, n), osmos_fail(err, "malformed HTTP header line"), 400;
     const size_t nlen = (size_t)(colon - l);
     const char *v = colon + 1, *e = le;
     trim_ows(&v, &e);
@@ -192,23 +201,23 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
       errno = 0;
       const unsigned long long cl = vn && *v >= '0' && *v <= '9' ? strtoull(v, &endp, 10) : 0;
       if (!vn || *v < '0' || *v > '9' || endp != e)
-        return free(head), osmos_fail(err, "a Content-Length not one number of bytes"), 400;
+        return free_head_scrub(head, n), osmos_fail(err, "a Content-Length not one number of bytes"), 400;
       if (errno == ERANGE || cl > body_max)
-        return free(head), osmos_fail(err, "a body past %zu bytes", body_max), 413;
+        return free_head_scrub(head, n), osmos_fail(err, "a body past %zu bytes", body_max), 413;
       if (has_length && cl != length)
-        return free(head), osmos_fail(err, "a Content-Length not one number of bytes"), 400;
+        return free_head_scrub(head, n), osmos_fail(err, "a Content-Length not one number of bytes"), 400;
       length = (size_t)cl, has_length = true;
     }
     else if (hdr_is(l, nlen, "Transfer-Encoding"))
     {
       if (has_te || vn != 7 || strncasecmp(v, "chunked", 7))
-        return free(head), osmos_fail(err, "unsupported Transfer-Encoding (chunked only)"), 400;
+        return free_head_scrub(head, n), osmos_fail(err, "unsupported Transfer-Encoding (chunked only)"), 400;
       has_te = true;
     }
     else if (hdr_is(l, nlen, "Origin"))
     {
       if (has_origin)
-        return free(head), osmos_fail(err, "two Origin headers"), 400;
+        return free_head_scrub(head, n), osmos_fail(err, "two Origin headers"), 400;
       has_origin = true;
       if (!vn || vn >= sizeof h->origin)
         h->origin_invalid = true, h->origin[0] = 0;
@@ -218,17 +227,25 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
     else if (hdr_is(l, nlen, "Host"))
     {
       if (has_host || vn >= sizeof h->host)
-        return free(head), osmos_fail(err, "a Host header too long, or two"), 400;
+        return free_head_scrub(head, n), osmos_fail(err, "a Host header too long, or two"), 400;
       has_host = true;
       memcpy(h->host, v, vn), h->host[vn] = 0;
     }
     else if (hdr_is(l, nlen, "Authorization"))
     {
-      if (has_auth || vn >= sizeof h->auth)
-        h->auth[0] = '\x01', h->auth[1] = 0; /* unmatchable invalid auth marker */
+      if (has_auth || !vn || vn >= sizeof h->auth)
+        h->auth_invalid = true, h->auth[0] = 0;
       else
         memcpy(h->auth, v, vn), h->auth[vn] = 0;
       has_auth = true;
+    }
+    else if (hdr_is(l, nlen, "x-api-key"))
+    {
+      if (has_x_api_key || !vn || vn >= sizeof h->x_api_key)
+        h->x_api_key_invalid = true, h->x_api_key[0] = 0;
+      else
+        memcpy(h->x_api_key, v, vn), h->x_api_key[vn] = 0;
+      has_x_api_key = true;
     }
     else if (hdr_is(l, nlen, "Access-Control-Request-Headers"))
     {
@@ -253,14 +270,14 @@ int http_read_head(Http *h, HttpHead *rd, char err[OSMOS_ERR])
     else if (hdr_is(l, nlen, "Expect"))
     {
       if (vn != 12 || strncasecmp(v, "100-continue", 12))
-        return free(head), osmos_fail(err, "unsupported Expect header (100-continue only)"), 417;
+        return free_head_scrub(head, n), osmos_fail(err, "unsupported Expect header (100-continue only)"), 417;
       if (!rd->http10)
         cont = true;
     }
     l = le + 2;
   }
   if (has_te && has_length)
-    return free(head), osmos_fail(err, "both Content-Length and Transfer-Encoding"), 400;
+    return free_head_scrub(head, n), osmos_fail(err, "both Content-Length and Transfer-Encoding"), 400;
   rd->buf = head, rd->len = n, rd->body_off = (size_t)(end + 4 - head);
   rd->content_len = length, rd->has_length = has_length, rd->chunked = has_te, rd->cont = cont, rd->deadline = deadline;
   return 0;

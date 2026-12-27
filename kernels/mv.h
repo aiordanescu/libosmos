@@ -398,16 +398,37 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
       xa0[t] = xp[0], xb0[t] = xp[1];
     }
     float v[R][quant::kChunk];
+    if constexpr (!osmos_cuda && T == quant::kQ8_0 && R > 1) {
+      // Hoist all R rows' Q8_0 DRAM loads before decoding so LLVM overlaps rows instead of serializing vmcnt(0).
+      const uint32_t q_off = 2u + (c0 & 3u) * quant::kChunk;
+      uint16_t qd[R];
+      uint64_t qq[R];
 #pragma unroll
-    for (int q = 0; q < R; q++) {
-      int k;
-      const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c0, &k);
-      quant::decode<T>(b, k, v[q]);
+      for (int q = 0; q < R; q++) {
+        int k;
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c0, &k);
+        __builtin_memcpy(&qd[q], b, sizeof qd[q]);
+        __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+      }
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        const float d = quant::f16(qd[q]);
+        const int8_t* qs = (const int8_t*) &qq[q];
+#pragma unroll
+        for (int j = 0; j < quant::kChunk; j++) v[q][j] = quant::mul((float) qs[j], d);
+      }
+    } else {
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        int k;
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c0, &k);
+        quant::decode<T>(b, k, v[q]);
+      }
     }
 #pragma unroll
     for (int t = 0; t < 4; t++) {
       const float4 a = xa0[t], b = xb0[t];
-      if constexpr (T == quant::kQ4_0 && R > 1) {
+      if constexpr ((T == quant::kQ4_0 || (!osmos_cuda && T == quant::kQ8_0)) && R > 1) {
 #pragma unroll
         for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
 #pragma unroll
@@ -444,7 +465,7 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
 #pragma unroll
     for (int t = 4; t < NT; t++) {
       const float4 a = xa1[t - 4], b = xb1[t - 4];
-      if constexpr (T == quant::kQ4_0 && R > 1) {
+      if constexpr ((T == quant::kQ4_0 || (!osmos_cuda && T == quant::kQ8_0)) && R > 1) {
 #pragma unroll
         for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
 #pragma unroll
@@ -806,6 +827,198 @@ __global__ __launch_bounds__(kWave* WPB) void kernel(const uint8_t* __restrict__
   rows_of<T, NT, R, U, WPB>(w, rows, cols, x, xs, y, ys);
 }
 
+// 16-lane 2-row/wave Q8_0 kernel for cols == 128 (16 chunks = half a wave -> 100% lane utilization, 2x fewer blocks
+// on DFly2.1 lc_out 120832x128; s += 0.0f matches the 32-lane kernel's o=16 XOR against idle +0.0f lanes -> 0-ULP).
+template <int NT>
+__global__ __launch_bounds__(kWave* kWavesPerBlock) void q8_cols128_kernel(const uint8_t* __restrict__ w, uint32_t rows,
+                                                                           const float* __restrict__ x, uint32_t xs,
+                                                                           float* __restrict__ y, uint32_t ys) {
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  const uint32_t half = lane >> 4, c = lane & 15u;
+  const uint32_t row = (blockIdx.x * kWavesPerBlock + wave) * 2u + half;
+  const bool valid = row < rows;
+  const uint32_t rid = valid ? row : 0u;
+  const uint8_t* blk = w + (uint64_t) rid * (4u * 34u) + (uint64_t) (c >> 2) * 34u;
+#if defined(__CUDACC__)
+  const uint16_t qd = __ldg((const uint16_t*) blk);
+  const uint64_t qq = quant::ldg64_u(blk + 2u + (c & 3u) * quant::kChunk);
+#else
+  uint16_t qd;
+  uint64_t qq;
+  __builtin_memcpy(&qd, blk, sizeof qd);
+  __builtin_memcpy(&qq, blk + 2u + (c & 3u) * quant::kChunk, sizeof qq);
+#endif
+  const float d = quant::f16(qd);
+  const int8_t* qs = (const int8_t*) &qq;
+  float v[quant::kChunk];
+#pragma unroll
+  for (int j = 0; j < quant::kChunk; j++) v[j] = quant::mul((float) qs[j], d);
+#pragma unroll
+  for (int t = 0; t < NT; t++) {
+    const float4* xp = (const float4*) (x + (uint64_t) t * xs + (uint64_t) c * quant::kChunk);
+#if defined(__CUDACC__)
+    const float4 a = __ldg(xp), b = __ldg(xp + 1);
+#else
+    const float4 a = xp[0], b = xp[1];
+#endif
+    float s = 0.0f;
+    s = fmaf(v[0], a.x, s), s = fmaf(v[1], a.y, s), s = fmaf(v[2], a.z, s), s = fmaf(v[3], a.w, s);
+    s = fmaf(v[4], b.x, s), s = fmaf(v[5], b.y, s), s = fmaf(v[6], b.z, s), s = fmaf(v[7], b.w, s);
+    s += 0.0f;
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) s += __shfl_xor(s, o, kWave);
+    if (c == 0u && valid) y[(uint64_t) t * ys + row] = s;
+  }
+}
+
+template <int NT>
+bool q8_cols128_launch(const void* w, uint32_t rows, const float* x, uint32_t xs, float* y, uint32_t ys,
+                       hipStream_t s) {
+  constexpr uint32_t per_block = kWavesPerBlock * 2u;
+  q8_cols128_kernel<NT><<<(rows + per_block - 1u) / per_block, kWave * kWavesPerBlock, 0, s>>>(
+      (const uint8_t*) w, rows, x, xs, y, ys);
+  return hipGetLastError() == hipSuccess;
+}
+
+#if defined(__CUDACC__)
+// CUDA verify (NT=5..8) interleaved split-NT kernel for FP8_128 / BF16 / Q8_0: runs S concurrent sub-groups of SUB_NT
+// tokens per row-block (interleaved in blockIdx.x so both halves hit shared weights in L2), hoists R=4 __ldg weight
+// loads before decode, and interleaves j-outer q-inner FMAs (0-ULP identical per row/lane/token, STACK:0).
+template <quant::Type T, int SUB_NT, int S, int R, int WPB, typename Out>
+__global__ __launch_bounds__(kWave* WPB) void split_nt_kernel(const uint8_t* __restrict__ w, uint32_t rows,
+                                                              uint32_t cols, const float* __restrict__ x, uint32_t xs,
+                                                              uint32_t n_tok, Out out) {
+  const uint32_t sg = S > 1 ? (blockIdx.x % (uint32_t) S) : 0u;
+  const uint32_t rb = S > 1 ? (blockIdx.x / (uint32_t) S) : blockIdx.x;
+  const uint32_t t0 = sg * (uint32_t) SUB_NT;
+  if (t0 >= n_tok) return;
+  const uint32_t nt = n_tok - t0 < (uint32_t) SUB_NT ? n_tok - t0 : (uint32_t) SUB_NT;
+  const uint32_t wave = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+  const uint32_t row0 = (rb * (uint32_t) WPB + wave) * (uint32_t) R;
+  const uint32_t chunks = cols / quant::kChunk;
+  const uint8_t* base[R];
+  uint32_t rid[R];
+#pragma unroll
+  for (int q = 0; q < R; q++) {
+    rid[q] = row0 + (uint32_t) q < rows ? row0 + (uint32_t) q : 0u;
+    base[q] = quant::row_base<T>(w, rid[q], cols);
+  }
+  float acc[R][SUB_NT];
+#pragma unroll
+  for (int q = 0; q < R; q++)
+#pragma unroll
+    for (int t = 0; t < SUB_NT; t++) acc[q][t] = 0.0f;
+
+  const float* xsub = x + (uint64_t) t0 * xs;
+  for (uint32_t c = lane; c < chunks; c += kWave) {
+    float4 xa[SUB_NT], xb[SUB_NT];
+#pragma unroll
+    for (int t = 0; t < SUB_NT; t++) {
+      const uint32_t ti = (uint32_t) t < nt ? (uint32_t) t : 0u;
+      const float4* xp = (const float4*) (xsub + (uint64_t) ti * xs + (uint64_t) c * quant::kChunk);
+      xa[t] = __ldg(xp), xb[t] = __ldg(xp + 1);
+    }
+    float v[R][quant::kChunk];
+    if constexpr (T == quant::kFP8_128) {
+      const uint32_t q_off = 4u + (uint32_t) (c & 15u) * quant::kChunk;
+      uint32_t fd[R], q0[R], q1[R];
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        int k;
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+        fd[q] = __ldg((const uint32_t*) b);
+        q0[q] = __ldg((const uint32_t*) (b + q_off));
+        q1[q] = __ldg((const uint32_t*) (b + q_off + 4u));
+      }
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        const float d = __uint_as_float(fd[q]);
+        float f0, f1;
+        rnd::e4m3x2_to_f32((uint16_t) q0[q], f0, f1), v[q][0] = quant::mul(d, f0), v[q][1] = quant::mul(d, f1);
+        rnd::e4m3x2_to_f32((uint16_t) (q0[q] >> 16), f0, f1), v[q][2] = quant::mul(d, f0), v[q][3] = quant::mul(d, f1);
+        rnd::e4m3x2_to_f32((uint16_t) q1[q], f0, f1), v[q][4] = quant::mul(d, f0), v[q][5] = quant::mul(d, f1);
+        rnd::e4m3x2_to_f32((uint16_t) (q1[q] >> 16), f0, f1), v[q][6] = quant::mul(d, f0), v[q][7] = quant::mul(d, f1);
+      }
+    } else if constexpr (T == quant::kBF16) {
+      uint4 bf[R];
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        int k;
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+        bf[q] = __ldg((const uint4*) b);
+      }
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        v[q][0] = __uint_as_float(bf[q].x << 16), v[q][1] = __uint_as_float(bf[q].x & 0xFFFF0000u);
+        v[q][2] = __uint_as_float(bf[q].y << 16), v[q][3] = __uint_as_float(bf[q].y & 0xFFFF0000u);
+        v[q][4] = __uint_as_float(bf[q].z << 16), v[q][5] = __uint_as_float(bf[q].z & 0xFFFF0000u);
+        v[q][6] = __uint_as_float(bf[q].w << 16), v[q][7] = __uint_as_float(bf[q].w & 0xFFFF0000u);
+      }
+    } else if constexpr (T == quant::kQ8_0) {
+      const uint32_t q_off = 2u + (uint32_t) (c & 3u) * quant::kChunk;
+      uint16_t qd[R];
+      uint64_t qq[R];
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        int k;
+        const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+        qd[q] = __ldg((const uint16_t*) b);
+        qq[q] = quant::ldg64_u(b + q_off);
+      }
+#pragma unroll
+      for (int q = 0; q < R; q++) {
+        const float d = quant::f16(qd[q]);
+        const int8_t* qs = (const int8_t*) &qq[q];
+#pragma unroll
+        for (int j = 0; j < quant::kChunk; j++) v[q][j] = quant::mul((float) qs[j], d);
+      }
+    }
+#pragma unroll
+    for (int t = 0; t < SUB_NT; t++) {
+#pragma unroll
+      for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], xa[t].x, acc[q][t]);
+#pragma unroll
+      for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][1], xa[t].y, acc[q][t]);
+#pragma unroll
+      for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][2], xa[t].z, acc[q][t]);
+#pragma unroll
+      for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][3], xa[t].w, acc[q][t]);
+#pragma unroll
+      for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][4], xb[t].x, acc[q][t]);
+#pragma unroll
+      for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][5], xb[t].y, acc[q][t]);
+#pragma unroll
+      for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][6], xb[t].z, acc[q][t]);
+#pragma unroll
+      for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][7], xb[t].w, acc[q][t]);
+    }
+  }
+#pragma unroll
+  for (int q = 0; q < R; q++) {
+    const bool valid = row0 + (uint32_t) q < rows;
+    const auto dst = (lane == 0u && valid) ? out.at(row0 + (uint32_t) q) : typename Out::Row{};
+#pragma unroll
+    for (int t = 0; t < SUB_NT; t++) {
+      float s = acc[q][t];
+      for (int o = kWave / 2; o > 0; o >>= 1) s += __shfl_xor(s, o, kWave);
+      if (lane == 0u && valid && (uint32_t) t < nt) dst.put(t0 + (uint32_t) t, s);
+    }
+  }
+}
+
+template <quant::Type T, int SUB_NT, int S, int R, int WPB, typename Out>
+bool split_nt_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+                     const Out& out, hipStream_t s) {
+  constexpr uint64_t per_block = (uint64_t) WPB * (uint64_t) R;
+  const uint64_t rb = ((uint64_t) rows + per_block - 1u) / per_block;
+  const uint64_t gx = rb * (uint64_t) S;
+  if (!gx || gx > 0x7fffffffu) return false;
+  split_nt_kernel<T, SUB_NT, S, R, WPB, Out><<<(uint32_t) gx, kWave * WPB, 0, s>>>(
+      (const uint8_t*) w, rows, cols, x, xs, n_tok, out);
+  return hipGetLastError() == hipSuccess;
+}
+#endif
+
 template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock>
 __global__ __launch_bounds__(kWave* WPB) void joint_kernel(const uint8_t* __restrict__ w, uint32_t rows, uint32_t cols,
                                                             const float* __restrict__ x, uint32_t xs, JointOut out) {
@@ -822,14 +1035,16 @@ __global__ __launch_bounds__(kWave* WPB) void crelu2_kernel(const uint8_t* __res
 // their x shared through LDS a step of 32 chunks at a time. lane l still sums its chunks l, l + 32, ... of each row in
 // order, 8 fmaf a chunk, then the tree - rows_of's sums, so a token's bits are its own alone. blockIdx.y a tile of NW
 // tokens; a tile past n_tok computes its last token again in the spare places and stores none of them
-template <quant::Type T, int R, int NW, class Out>
+template <quant::Type T, int R, int NW, class Out, bool CoalescedEpi = false>
 __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* __restrict__ w, uint32_t rows,
                                                                 uint32_t cols, const float* __restrict__ x,
                                                                 uint32_t xs, uint32_t n_tok, Out out,
                                                                 float4 (&xl)[NW][2][kWave]) {
   constexpr int threads = kWave * kWavesPerBlock;
-  const uint32_t t0 = blockIdx.y * NW, row0 = (blockIdx.x * kWavesPerBlock + threadIdx.x / kWave) * R;
-  const int lane = threadIdx.x % kWave;
+  constexpr int kBlkRows = kWavesPerBlock * R;
+  const uint32_t t0 = blockIdx.y * NW, blk_row0 = blockIdx.x * kBlkRows;
+  const int tid = threadIdx.x, wave = tid / kWave, lane = tid % kWave;
+  const uint32_t row0 = blk_row0 + (uint32_t) (wave * R);
   const uint8_t* base[R];  // a row past the end reads row 0 and stores nothing (the wave still joins the barriers)
   uint32_t rid[R];
 #pragma unroll
@@ -840,19 +1055,45 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
   for (int q = 0; q < R; q++)
 #pragma unroll
     for (int t = 0; t < NW; t++) acc[q][t] = 0.0f;
+  constexpr bool kBatchXl = !osmos_cuda && T == quant::kBF16 && NW >= 16 && R <= 4;
   for (uint32_t s = 0; s < chunks; s += kWave) {
-    for (int i = threadIdx.x; i < NW * 2 * kWave; i += threads) {
-      const int t = i / (2 * kWave), c = (i / 2) % kWave, h = i % 2;
-      const uint32_t tok = t0 + t < n_tok ? t0 + t : n_tok - 1;
-      const float* xp = x + (uint64_t) tok * xs + (uint64_t) (s + c) * quant::kChunk;
-      xl[t][h][c] = s + c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
+    if constexpr (kBatchXl) {
+      constexpr int kLoadN = (NW * 2 * kWave + threads - 1) / threads;
+      float4 tmp[kLoadN];
+#pragma unroll
+      for (int k = 0; k < kLoadN; k++) {
+        const int i = tid + k * threads;
+        if (i < NW * 2 * kWave) {
+          const int t = i / (2 * kWave), c = (i / 2) % kWave, h = i % 2;
+          const uint32_t tok = t0 + (uint32_t) t < n_tok ? t0 + (uint32_t) t : n_tok - 1u;
+          const float* xp = x + (uint64_t) tok * xs + (uint64_t) (s + (uint32_t) c) * quant::kChunk;
+          tmp[k] = s + (uint32_t) c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kLoadN; k++) {
+        const int i = tid + k * threads;
+        if (i < NW * 2 * kWave) {
+          const int t = i / (2 * kWave), c = (i / 2) % kWave, h = i % 2;
+          xl[t][h][c] = tmp[k];
+        }
+      }
+    } else {
+      for (int i = tid; i < NW * 2 * kWave; i += threads) {
+        const int t = i / (2 * kWave), c = (i / 2) % kWave, h = i % 2;
+        const uint32_t tok = t0 + t < n_tok ? t0 + t : n_tok - 1;
+        const float* xp = x + (uint64_t) tok * xs + (uint64_t) (s + c) * quant::kChunk;
+        xl[t][h][c] = s + c < chunks ? ((const float4*) xp)[h] : float4{0, 0, 0, 0};
+      }
     }
     const uint32_t c = s + lane;
-    // overlap Q8_0 / Q4_0 / MXFP8 / BF16 DRAM weight fetch with the xl LDS write + barrier (0-ULP identical FMA order)
+    // overlap Q8_0 / Q4_0 / MXFP8 / FP8_128 / BF16 / F32 DRAM weight fetch with the xl LDS write + barrier (0-ULP exact)
     uint16_t qd[R];
     uint8_t qm[R];
+    uint32_t fd[R];
     uint64_t qq[R];
     uint4 bf[R];
+    float4 fa[R], fb[R];
     if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0) {
       if (c < chunks) {
         const uint32_t q_off = T == quant::kQ8_0 ? 2u + (uint32_t) (lane & 3) * quant::kChunk
@@ -876,6 +1117,23 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
         }
       }
+    } else if constexpr (T == quant::kFP8_128) {
+      if (c < chunks) {
+        const uint32_t q_off = 4u + (uint32_t) (lane & 15) * quant::kChunk;
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          int k;
+          const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
+          if constexpr (osmos_cuda) {
+            fd[q] = *(const uint32_t*) b;
+            const uint32_t lo = *(const uint32_t*) (b + q_off), hi = *(const uint32_t*) (b + q_off + 4u);
+            qq[q] = (uint64_t) lo | ((uint64_t) hi << 32);
+          } else {
+            __builtin_memcpy(&fd[q], b, sizeof fd[q]);
+            __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+          }
+        }
+      }
     } else if constexpr (T == quant::kBF16) {
       if (c < chunks) {
 #pragma unroll
@@ -883,6 +1141,15 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           int k;
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
           __builtin_memcpy(&bf[q], b, sizeof bf[q]);
+        }
+      }
+    } else if constexpr (!osmos_cuda && T == quant::kF32) {
+      if (c < chunks) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          int k;
+          const float4* bp = (const float4*) quant::chunk_at<T>(base[q], rid[q], c, &k);
+          fa[q] = bp[0], fb[q] = bp[1];
         }
       }
     }
@@ -919,6 +1186,24 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
           for (int j = 0; j < 4; j++) v[q][4 + j] = quant::mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
         }
+      } else if constexpr (T == quant::kFP8_128) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          const float d = __uint_as_float(fd[q]);
+          const uint32_t w0 = (uint32_t) qq[q], w1 = (uint32_t) (qq[q] >> 32);
+          if constexpr (osmos_cuda) {
+            float f0, f1;
+            rnd::e4m3x2_to_f32((uint16_t) w0, f0, f1), v[q][0] = quant::mul(d, f0), v[q][1] = quant::mul(d, f1);
+            rnd::e4m3x2_to_f32((uint16_t) (w0 >> 16), f0, f1), v[q][2] = quant::mul(d, f0), v[q][3] = quant::mul(d, f1);
+            rnd::e4m3x2_to_f32((uint16_t) w1, f0, f1), v[q][4] = quant::mul(d, f0), v[q][5] = quant::mul(d, f1);
+            rnd::e4m3x2_to_f32((uint16_t) (w1 >> 16), f0, f1), v[q][6] = quant::mul(d, f0), v[q][7] = quant::mul(d, f1);
+          } else {
+#pragma unroll
+            for (int j = 0; j < 4; j++) v[q][j] = quant::mul(d, rnd::e4m3_value((w0 >> (8 * j)) & 0xFFu));
+#pragma unroll
+            for (int j = 0; j < 4; j++) v[q][4 + j] = quant::mul(d, rnd::e4m3_value((w1 >> (8 * j)) & 0xFFu));
+          }
+        }
       } else if constexpr (T == quant::kBF16) {
 #pragma unroll
         for (int q = 0; q < R; q++) {
@@ -931,6 +1216,12 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           v[q][6] = __uint_as_float(bf[q].w << 16);
           v[q][7] = __uint_as_float(bf[q].w & 0xFFFF0000u);
         }
+      } else if constexpr (!osmos_cuda && T == quant::kF32) {
+#pragma unroll
+        for (int q = 0; q < R; q++) {
+          v[q][0] = fa[q].x, v[q][1] = fa[q].y, v[q][2] = fa[q].z, v[q][3] = fa[q].w;
+          v[q][4] = fb[q].x, v[q][5] = fb[q].y, v[q][6] = fb[q].z, v[q][7] = fb[q].w;
+        }
       } else {
 #pragma unroll
         for (int q = 0; q < R; q++) {
@@ -942,7 +1233,8 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
 #pragma unroll
       for (int t = 0; t < NW; t++) {
         const float4 a = xl[t][0][lane], b = xl[t][1][lane];
-        if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kMXFP8 || T == quant::kBF16) {
+        if constexpr (T == quant::kQ8_0 || T == quant::kQ4_0 || T == quant::kMXFP8 || T == quant::kFP8_128 ||
+                      T == quant::kBF16 || (!osmos_cuda && T == quant::kF32)) {
           // j-outer q-inner interleaves R independent accumulator chains (enables RDNA3 VOPD dual-issue, 0-ULP exact)
 #pragma unroll
           for (int q = 0; q < R; q++) acc[q][t] = fmaf(v[q][0], a.x, acc[q][t]);
@@ -974,15 +1266,36 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
     }
     __syncthreads();
   }
+  if constexpr (CoalescedEpi) {
+    static_assert(kBlkRows <= 2 * kWave * 4, "epilogue fits in dead xl");
+    float* epi = (float*) xl;
 #pragma unroll
-  for (int q = 0; q < R; q++) {
-    const bool valid = row0 + q < rows;
-    const auto dst = (lane == 0 && valid) ? out.at(row0 + q) : typename Out::Row{};
+    for (int q = 0; q < R; q++) {
 #pragma unroll
-    for (int t = 0; t < NW; t++) {
-      float m = acc[q][t];
-      for (int o = kWave / 2; o > 0; o >>= 1) m += __shfl_xor(m, o, kWave);
-      if (lane == 0 && valid && t0 + t < n_tok) dst.put(t0 + t, m);
+      for (int t = 0; t < NW; t++) {
+        float m = acc[q][t];
+        for (int o = kWave / 2; o > 0; o >>= 1) m += __shfl_xor(m, o, kWave);
+        if (lane == 0) epi[t * kBlkRows + wave * R + q] = m;
+      }
+    }
+    __syncthreads();
+    constexpr int kTot = NW * kBlkRows;
+    for (int i = tid; i < kTot; i += threads) {
+      const int t = i / kBlkRows, rr = i % kBlkRows;
+      if (t0 + (uint32_t) t < n_tok && blk_row0 + (uint32_t) rr < rows)
+        out.at(blk_row0 + (uint32_t) rr).put(t0 + (uint32_t) t, epi[i]);
+    }
+  } else {
+#pragma unroll
+    for (int q = 0; q < R; q++) {
+      const bool valid = row0 + q < rows;
+      const auto dst = (lane == 0 && valid) ? out.at(row0 + q) : typename Out::Row{};
+#pragma unroll
+      for (int t = 0; t < NW; t++) {
+        float m = acc[q][t];
+        for (int o = kWave / 2; o > 0; o >>= 1) m += __shfl_xor(m, o, kWave);
+        if (lane == 0 && valid && t0 + t < n_tok) dst.put(t0 + t, m);
+      }
     }
   }
 }
@@ -1012,6 +1325,149 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_crelu2_kernel(cons
   __shared__ float4 xl[NW][2][kWave];
   wide_body<T, R, NW, Crelu2Out>(w, rows, cols, x, xs, n_tok, out, xl);
 }
+
+#if defined(__CUDACC__)
+// Double-buffered + 2D L2-swizzled + coalesced-epilogue exact-F32 wide BF16 matmul on CUDA (1 __syncthreads() per
+// 256 cols, half-chunk decode keeps REG:128 STACK:0 at 2 CTAs/SM -> +69% on Engram eg_kv 15360x1536, 0-ULP == solo).
+template <quant::Type T, int R, int NW, int WPB, typename Out>
+__global__ __launch_bounds__(kWave* WPB, 2) void wide_dbl_kernel(const uint8_t* __restrict__ w, uint32_t rows,
+                                                                  uint32_t cols, const float* __restrict__ x,
+                                                                  uint32_t xs, uint32_t n_tok, Out out) {
+  static_assert(T == quant::kBF16, "wide_dbl_kernel is specialized for BF16");
+  static_assert(NW * WPB * R <= 2 * NW * 2 * kWave * 4, "epilogue fits in double-buffered xl");
+  __shared__ float4 xl[2][NW][2][kWave];
+  uint32_t bx = blockIdx.x, by = blockIdx.y;
+  if (gridDim.y > 1u && gridDim.x > 8u) {
+    constexpr uint32_t kGM = 8u;
+    const uint32_t lin = by * gridDim.x + bx;
+    const uint32_t group_sz = kGM * gridDim.y;
+    const uint32_t grp = lin / group_sz;
+    const uint32_t r0 = grp * kGM;
+    const uint32_t gm = gridDim.x - r0 < kGM ? gridDim.x - r0 : kGM;
+    const uint32_t rem = lin - grp * group_sz;
+    bx = r0 + rem % gm;
+    by = rem / gm;
+  }
+  const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+  const uint32_t blk_row0 = bx * (uint32_t) (WPB * R);
+  const uint32_t row0 = blk_row0 + (uint32_t) (wave * R);
+  const uint32_t t0 = by * (uint32_t) NW;
+  const uint32_t chunks = cols / quant::kChunk;
+  const uint8_t* base[R];
+#pragma unroll
+  for (int q = 0; q < R; q++) {
+    const uint32_t r = row0 + (uint32_t) q < rows ? row0 + (uint32_t) q : 0u;
+    base[q] = quant::row_base<T>(w, r, cols);
+  }
+  float acc[R][NW];
+#pragma unroll
+  for (int q = 0; q < R; q++)
+#pragma unroll
+    for (int t = 0; t < NW; t++) acc[q][t] = 0.0f;
+
+  constexpr int kThreads = kWave * WPB;
+  constexpr int kLoadPerThr = (NW * 64 + kThreads - 1) / kThreads;
+  auto load_x_to = [&](int buf, uint32_t c0) __attribute__((always_inline)) {
+#pragma unroll
+    for (int k = 0; k < kLoadPerThr; k++) {
+      const uint32_t i = (uint32_t) tid + (uint32_t) (k * kThreads);
+      if (i < (uint32_t) (NW * 64)) {
+        const uint32_t t = i >> 6, rem = i & 63u, half = rem & 1u, cl = rem >> 1;
+        const uint32_t tok = t0 + t < n_tok ? t0 + t : n_tok - 1u;
+        const uint32_t ch = c0 + cl;
+        xl[buf][t][half][cl] = ch < chunks ? ((const float4*) (x + (uint64_t) tok * xs + (uint64_t) ch * 8u))[half]
+                                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      }
+    }
+  };
+
+  int cur = 0;
+  load_x_to(0, 0u);
+  __syncthreads();
+  for (uint32_t c0 = 0; c0 < chunks; c0 += (uint32_t) kWave) {
+    const uint32_t c = c0 + (uint32_t) lane;
+    const bool has_next = c0 + (uint32_t) kWave < chunks;
+    if (has_next) load_x_to(cur ^ 1, c0 + (uint32_t) kWave);
+    if (c < chunks) {
+      uint4 bf[R];
+#pragma unroll
+      for (int q = 0; q < R; q++) bf[q] = *(const uint4*) (base[q] + (uint64_t) c * 16u);
+      {
+        float4 wv[R];
+#pragma unroll
+        for (int q = 0; q < R; q++)
+          wv[q] = make_float4(__uint_as_float(bf[q].x << 16), __uint_as_float(bf[q].x & 0xFFFF0000u),
+                              __uint_as_float(bf[q].y << 16), __uint_as_float(bf[q].y & 0xFFFF0000u));
+#pragma unroll
+        for (int t = 0; t < NW; t++) {
+          const float4 xv = xl[cur][t][0][lane];
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+        }
+      }
+      {
+        float4 wv[R];
+#pragma unroll
+        for (int q = 0; q < R; q++)
+          wv[q] = make_float4(__uint_as_float(bf[q].z << 16), __uint_as_float(bf[q].z & 0xFFFF0000u),
+                              __uint_as_float(bf[q].w << 16), __uint_as_float(bf[q].w & 0xFFFF0000u));
+#pragma unroll
+        for (int t = 0; t < NW; t++) {
+          const float4 xv = xl[cur][t][1][lane];
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].x, xv.x, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].y, xv.y, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].z, xv.z, acc[q][t]);
+#pragma unroll
+          for (int q = 0; q < R; q++) acc[q][t] = fmaf(wv[q].w, xv.w, acc[q][t]);
+        }
+      }
+    }
+    if (has_next) {
+      __syncthreads();
+      cur ^= 1;
+    }
+  }
+  __syncthreads();
+  float* epi = (float*) xl;
+#pragma unroll
+  for (int q = 0; q < R; q++) {
+#pragma unroll
+    for (int t = 0; t < NW; t++) {
+      float m = acc[q][t];
+      for (int o = kWave / 2; o > 0; o >>= 1) m += __shfl_xor(m, o, kWave);
+      if (lane == 0) epi[t * (WPB * R) + wave * R + q] = m;
+    }
+  }
+  __syncthreads();
+  constexpr int kTot = NW * WPB * R;
+  for (int i = tid; i < kTot; i += kThreads) {
+    const int t = i / (WPB * R), rr = i % (WPB * R);
+    if (t0 + (uint32_t) t < n_tok && blk_row0 + (uint32_t) rr < rows)
+      out.at(blk_row0 + (uint32_t) rr).put(t0 + (uint32_t) t, epi[i]);
+  }
+}
+
+template <quant::Type T, int R, int NW, int WPB, typename Out>
+bool wide_dbl_launch(const void* w, uint32_t rows, uint32_t cols, const float* x, uint32_t xs, uint32_t n_tok,
+                     const Out& out, hipStream_t s) {
+  const uint64_t per_block = (uint64_t) WPB * R;
+  const uint64_t gx = ((uint64_t) rows + per_block - 1u) / per_block;
+  const uint64_t gy = ((uint64_t) n_tok + NW - 1u) / NW;
+  if (!gx || gx > 0x7fffffffu || !gy || gy > 65535u || gx * gy > 0xffffffffull) return false;
+  wide_dbl_kernel<T, R, NW, WPB, Out><<<dim3((uint32_t) gx, (uint32_t) gy), kWave * WPB, 0, s>>>(
+      (const uint8_t*) w, rows, cols, x, xs, n_tok, out);
+  return hipGetLastError() == hipSuccess;
+}
+#endif
 
 // a prompt's matrix of at most R rows (the mixers' inject, the shared expert's gate): wide_kernel's 8 waves a block
 // would be 8 R rows, all but R of them past the end, read and summed for nothing. here a wave all R rows for its own

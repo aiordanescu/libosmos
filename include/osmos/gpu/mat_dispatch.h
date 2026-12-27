@@ -21,6 +21,7 @@ typedef struct GpuMatCtx
   int32_t *overflow;
   uint32_t x16_tokens; /* max n for whole-step x16 reuse via mm_x16_whole */
   bool allow_bf16_mm;  /* true: also accept QTYPE_BF16 on mm_* */
+  bool bf16_split;     /* true: that BF16 as MM_BF16_SPLIT (its bits) */
   bool prefer_mm_tile; /* true (MC5/MG): use mm_tokens directly when !*ready && n <= MM_MAX_TOKENS */
   W4a4Act w4_act;      /* q == NULL when W4A4 disabled */
 } GpuMatCtx;

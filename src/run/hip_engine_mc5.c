@@ -221,4 +221,5 @@ const OsmosFamily osmos_mc5 = {
     e_tap,
     NULL,
     NULL,
+    NULL,
 };

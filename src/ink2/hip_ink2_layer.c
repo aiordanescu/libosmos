@@ -234,7 +234,7 @@ bool ink2_run_layer(Ink2Forward *f, Ink2Seq *const *seqs, const uint32_t *lens, 
                             {.k = keys, .v = vals, .key0 = pos0, .n_keys = n_keys, .block_table = bt},
                             f->rel + (uint64_t)a * H * R, d->rel_proj, f->sink + (uint64_t)a * H,
                             f->gate + (uint64_t)a * H * D, f->att + (uint64_t)a * H * D, att16 ? f->x16 : NULL,
-                            att16 ? f->overflow : NULL, att16 ? a : 0, false};
+                            att16 ? f->overflow : NULL, att16 ? a : 0, false, NULL, NULL, 0};
     }
     GPU(ink2_attn_prep_runs(&psh, pruns, nr_b, f->st));
     for (uint32_t i = 0; i < nr_b; i++)

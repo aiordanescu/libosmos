@@ -74,7 +74,7 @@ int main() {
   }
   CHECK(kPrompt > 0 && fid.size() >= kPrompt);
   const bool q8 = getenv("OSMOS_TEST_DFLY_Q8") != nullptr;  // (the engine's: Q8_0; the reference's check strict in BF16)
-  Hy4Options o = {kPrompt, kPrompt + kGen + 64, HY4_DFLY_DRAFTS + 1, getenv("OSMOS_TEST_HY4_KV8") == nullptr};
+  Hy4Options o = {kPrompt, kPrompt + kGen + 64, HY4_DFLY_MAX_DRAFTS + 1, getenv("OSMOS_TEST_HY4_KV8") == nullptr};
   o.budget = FIT_BUDGET_NOW;
   o.dfly = dfly.c_str(), o.dfly_q8 = q8; /* (DFly2 made with the forward) */
   o.kv_tokens = 2 * (kPrompt + kGen + 64) + 512;
@@ -110,16 +110,18 @@ int main() {
   std::vector<int32_t> out;
   uint32_t rounds = 0, drafted = 0, accepted = 0;
   const char* dir = getenv("OSMOS_TEST_HY4_DFLY_DUMP");
+  const uint32_t max_drafts = hy4_dfly_max_drafts(f);
+  CHECK(max_drafts >= 1 && max_drafts <= HY4_DFLY_MAX_DRAFTS);
   while (out.size() < kGen) {
-    int32_t d[HY4_DFLY_DRAFTS];
-    float c[HY4_DFLY_DRAFTS];
+    int32_t d[HY4_DFLY_MAX_DRAFTS];
+    float c[HY4_DFLY_MAX_DRAFTS];
     osmos_clear(err);
-    const int k = hy4_seq_draft(f, b, y, HY4_DFLY_DRAFTS, 0.0f, 0.0f, d, c, err);
+    const int k = hy4_seq_draft(f, b, y, max_drafts, 0.0f, 0.0f, d, c, err);
     if (k < 0) std::printf("  draft failed: %s\n", err);
     CHECK(k >= 0);
     CHECK(hy4_seq_pages(b) == kv_pages_for((uint64_t) hy4_seq_position(b), KV_PAGE_TOKENS));
     if (rounds == 0) {
-      CHECK(k == HY4_DFLY_DRAFTS);  // (the snapshot of the prompt's last row there)
+      CHECK(k == (int) max_drafts);  // (the snapshot of the prompt's last row there)
       std::printf("  the first round's drafts after %d:", y);
       for (int j = 0; j < k; j++) std::printf(" %d (p %.3f)", d[j], c[j]);
       std::printf("\n");
@@ -147,7 +149,7 @@ int main() {
         const int32_t anchor = b->pos, i = anchor - 1 - b->dpos0;
         const int32_t meta[4] = {anchor, y, i, (int32_t) top};
         dump(dir, "meta.i32", meta, sizeof meta, true);
-        dump(dir, "drafts.i32", d, sizeof d, true);
+        dump(dir, "drafts.i32", d, (size_t) k * sizeof *d, true);
         dump(dir, "hidden.f32", b->dhid + (uint64_t) i * D, (uint64_t) D * 4);
         for (int li = 0, l = 0; l < geo->n_layers; l++) {
           if (f->dfly_slot[l] < 0) continue;

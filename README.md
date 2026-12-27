@@ -4,7 +4,7 @@
 
 libosmos is a local LLM engine written from scratch in C, HIP, and CUDA for **AMD Strix Halo (128 GB)** and **NVIDIA Blackwell / CUDA GPUs**. It's for curious people with one good machine who want to see how far it can go: from a 1.7B helper that fits almost anywhere to a 768B model streamed off your SSD, with up to 1M tokens of context.
 
-It speaks the OpenAI API, so the chat apps and coding agents you already use can point at it, several at a time if you like. There is no Python, rocBLAS, or cuBLAS in the serving path.
+It speaks the OpenAI and Anthropic Messages APIs, so the chat apps and coding agents you already use (including Claude Code) can point at it, several at a time if you like. There is no Python, rocBLAS, or cuBLAS in the serving path.
 
 **Speed never changes the answer.** On the same machine with the same settings, you get exactly the same tokens whether you run one chat or sixteen agents, with speculative drafting on or off. We call that **0-ULP bit-exact**: not "close enough", but identical down to the last bit. You'll see the term a lot below.
 
@@ -101,6 +101,7 @@ Here are the main packs, roughly smallest to largest (all of them support `--ser
 | `nemochonk-nano-liberated-q1` | NemoChonk-Nano 95B (`IQ1_M` + Q4 KV) | 31 GB | 1M | 95B on a single 32 GB GPU |
 | `qwen4-35b-a3b-q4` | Qwen4-35B-A3B (Q4 + SSD Engram) | 65 GB | 1M | Fast multi-agent coding (`-gsq-iq3xxs`, `-fp8`, `osmos35b` also available) |
 | `nemochonk-nano --q8-dense` | NemoChonk-Nano 95B (Mistral 5) | 61.6 GB | 1M | Best all-resident 95B on Strix Halo / 2×5090 |
+| `hy4.1-flash` | Hy4.1-Flash 180B-A12B (lossless INT4 + DFly2.1 + SSD Engram) | 217 GB | 1M | Lossless 180B latent MoE on Strix Halo / 1–2×5090 |
 | `osmos-evo-1214-s --q5k-dense` | DeepSeek-V4.1-1214 768B | 336 GB | 1M | Flagship 768B streamed from NVMe (also `ud-iq1_m-1214`, `osmos-evo-1214`, `ud-q2_k_xl-1214`) |
 
 Run `python3 tools/install/osmos_install.py --list` for the full catalog (including `nemochonk-flash` 422B, `osmos-evo-inkling` 158 GB, `--dflash2`, `--recur`, and `--npu`). For a 100% lossless 502 GB DeepSeek-V4.1-1214 pack from upstream safetensors, see `tools/convert/ds4_lossless_gguf.py`.
@@ -121,7 +122,9 @@ curl http://127.0.0.1:8091/v1/chat/completions \
   -d '{"model":"osmos-nemochonk-nano","messages":[{"role":"user","content":"Write a Python fibonacci function."}]}'
 ```
 
-Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`. For browser UIs or remote LAN access, pass `--allow-origin <origin>` and `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`).
+Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/Models/osmos/<pack> [--check]`. For browser UIs, reverse proxies, or remote LAN access, pass `--allow-origin <origin>`, `--allow-host <host[:port]>`, and `--host 0.0.0.0 --api-key <secret>` (or `OSMOS_API_KEY`).
+
+`osmos-api` also serves Anthropic-compatible **`POST /v1/messages`** (streaming SSE + non-streaming JSON, tool use, extended thinking, base64 vision) and **`POST /v1/messages/count_tokens`** (accepting `x-api-key` or `Authorization: Bearer`), so Claude Code and Anthropic SDK clients can point `ANTHROPIC_BASE_URL=http://127.0.0.1:8091` directly at `osmos-api`. Per-request hard thinking caps are supported via `reasoning_budget_tokens` (OpenAI) or `thinking.budget_tokens` (OpenAI & Anthropic).
 
 <details>
 <summary><code>osmos-api</code> CLI flags &amp; <code>osmos.json</code> reference</summary>
@@ -134,8 +137,9 @@ Restart or validate an installed pack anytime with `./bin/osmos-api --config ~/M
 | `--ctx <N\|Nk\|Nm>` | Override `max_context` (`4096`..`1048576`, e.g. `64k`, `512k`, `1m`) |
 | `--kv-tokens <N\|Nk\|Nm\|auto>` / `--kv-gb <GiB>` | Override shared GPU KV cache pool size |
 | `--max-body-mb <1..128>` | Max HTTP body size in MiB (default `32`) |
-| `--api-key <key>` | Require `Authorization: Bearer <key>` (also reads `OSMOS_API_KEY`) |
+| `--api-key <key>` | Require `Authorization: Bearer <key>` or `x-api-key: <key>` (also reads `OSMOS_API_KEY`) |
 | `--allow-origin <origin>` | Allow CORS origin (repeatable up to 16) |
+| `--allow-host <host[:port]>` | Allow additional `Host` header values while preserving DNS-rebinding protection (repeatable up to 16, e.g. behind a reverse proxy) |
 | `--keepalive-ms <100..600000>` | SSE keep-alive interval in ms (default `15000`) |
 | `--no-cache-prompt` | Disable in-lane and slot prompt prefix reuse (also `"cache_prompt": false` in `osmos.json` or per request) |
 | `--check` | Validate config, GGUF, tokenizer, vision, and engine binary without loading weights |
@@ -159,8 +163,8 @@ Most of the speed comes from doing less work: reading less from memory, sharing 
 - **Pure C11, HIP, and CUDA:** Custom GPU kernels replace rocBLAS/hipBLASLt/cuBLAS on the hot path, and a strict memory ledger tracks every GPU allocation so the engine fails closed cleanly instead of OOMing.
 - **0-ULP bit-exactness:** Fixed accumulation orders and overflow guards keep outputs bit-identical across batch sizes (`1–16` streams), plain vs speculative drafting, and single- vs multi-GPU execution.
 - **Tiered NVMe/RAM/VRAM streaming:** Models larger than RAM (125–502 GB) keep their hottest MoE experts resident by activation frequency while cold experts and large Engram tables stream over `O_DIRECT` NVMe with priority preemption, speculative prefetch, and GPU lookahead, without cache state ever depending on SSD timing.
-- **Batched speculative drafting & 1M paged KV:** All active lanes draft together (DSpark, DFlash2, inline MTP, DFly2) and share one dynamically paged KV pool running each model family's native long-context attention (sparse MLA, hybrid SWA + global NoPE, Gated DeltaProduct + Lightning Indexer, DeltaNet/SSM, D-LSA).
-- **Two-process serving & prefix slots:** `osmos-api` (OpenAI HTTP/SSE frontend) drives `osmos-serve` (GPU worker) with shortest-remaining-first chunked prefill and RAM/NVMe conversation prefix slots so concurrent coding agents skip re-reading shared prompts.
+- **Batched speculative drafting & 1M paged KV:** All active lanes draft together (DSpark, DFlash2, inline MTP, DFly2 / DFly2.1) and share one dynamically paged KV pool running each model family's native long-context attention (sparse MLA, hybrid SWA + global NoPE, Gated DeltaProduct + Lightning Indexer, DeltaNet/SSM, D-LSA).
+- **Two-process serving & prefix slots:** `osmos-api` (OpenAI & Anthropic HTTP/SSE frontend) drives `osmos-serve` (GPU worker) with shortest-remaining-first chunked prefill and RAM/NVMe conversation prefix slots so concurrent coding agents skip re-reading shared prompts.
 
 For the full story, see [DESIGN.md](DESIGN.md).
 
@@ -198,8 +202,8 @@ Once you're up and running, these three are worth a look:
 
 A few numbers to set expectations:
 
-- **Strix Halo, one coding session:** the 95B `nemochonk-nano --q8-dense` writes about 67 tok/s, and the 768B `osmos-evo-1214-s --q5k-dense` about 39 tok/s while streaming from the SSD.
-- **One RTX 5090, eight streams at once:** `qwen4-35b-a3b-fp8 --int4` reaches about 1,125 tok/s in total.
+- **Strix Halo, one coding session:** the 95B `nemochonk-nano --q8-dense` writes about 75 tok/s, the 180B lossless `hy4.1-flash` about 44 tok/s, and the 768B `osmos-evo-1214-s --q5k-dense` about 39 tok/s while streaming from the SSD.
+- **RTX 5090, eight streams at once:** `qwen4-35b-a3b-fp8 --int4` reaches about 1,125 tok/s on 1× 5090, and lossless 180B `hy4.1-flash` reaches 264 tok/s on 2× 5090.
 
 Speeds with drafting depend on the text: code and structured output run faster than free-form prose. The charts show the overall picture, and the full tables are folded underneath.
 
@@ -228,18 +232,21 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | `osmos35b` | 51.4 / 92.4 / 149.6 / **227.7 tok/s** | 100.2 / 166.5 / 246.0 / **328.9 tok/s** |
 | `qwen4-35b-a3b-fp8 --int4` | 43.9 / 75.8 / 126.2 / **202.2 tok/s** | 87.1 / 136.9 / 226.1 / **324.3 tok/s** |
 | `qwen4-35b-a3b-q4` | 48.3 / 80.1 / 128.7 / **193.0 tok/s** | 100.5 / 143.0 / 219.6 / **295.3 tok/s** |
-| `qwen4-35b-a3b-fp8` *(v0.37.1)* | 31.0 / 52.3 / 83.2 / **127.3 tok/s** *(190.3 S=16)* | 69.8 / 107.8 / 167.2 / **246.7 tok/s** *(325.2 S=16)* |
+| `qwen4-35b-a3b-fp8` *(v0.37.1)* | 30.9 / 52.6 / 84.2 / **129.3 tok/s** *(193.3 S=16)* | 74.0 / 119.2 / 182.5 / **272.9 tok/s** *(356.2 S=16)* |
 | `muse-glimmer-1.5` *(30B dense, v0.37.1)* | 14.6 / 29.5 / 57.7 / **110.7 tok/s** *(206.8 S=16)* | 60.8 / 117.2 / 219.6 / **264.2 tok/s** *(306.5 S=16)* |
 | `nemochonk-nano-liberated-q1 --q8-dense` *(v0.37.2)* | 39.0 / 68.5 / 113.4 / **153.6 tok/s** | 81.6 / 113.2 / 143.5 / **174.4 tok/s** |
 | `nemochonk-nano-liberated-q1 --q5k-dense` | 43.5 / 73.0 / 118.8 / **135.2 tok/s** *(176.3 S=16)* | 53.8 / 113.7 / 131.3 / **156.0 tok/s** *(181.5 S=16)* |
 | `nemochonk-nano --int4` | 35.5 / 57.5 / 91.0 / **132.5 tok/s** *(172.1 S=16)* | 54.9 / 85.9 / 115.5 / **154.0 tok/s** *(198.8 S=16)* |
 | `nemochonk-nano --q8-dense` *(v0.37.2)* | 37.5 / 63.7 / 100.7 / **133.3 tok/s** | 66.9 / 96.5 / 125.2 / **154.0 tok/s** |
-| `nemochonk-nano` *(lossless BF16, v0.37.2)* | 29.8 / 51.3 / 85.5 / **116.7 tok/s** | 57.2 / 82.3 / 112.2 / **137.1 tok/s** |
+| `nemochonk-nano` *(lossless BF16, v0.38.0)* | 29.9 / 52.0 / 85.8 / **116.1 tok/s** | 57.6 / 83.1 / 115.0 / **151.4 tok/s** |
 | `inkling-2-mini` | 29.2 / 42.2 / 58.7 / **82.0 tok/s** | 35.2 / 51.5 / 73.9 / **99.4 tok/s** |
 | `osmos-evo-1214-s --q5k-dense` *(768B)* | 19.0 / 31.9 / 48.9 / **64.6 tok/s** | 30.3 / 42.8 / 53.6 / **70.3 tok/s** |
+| `hy4.1-flash` *(180B lossless INT4\*, v0.38.0)* | 16.9 / 27.2 / 41.1 / **57.3 tok/s** | 38.9 / 51.5 / 62.9 / **67.7 tok/s** |
 | `ud-iq1_m-1214` *(768B)* | 16.7 / 27.9 / 43.7 / **60.8 tok/s** | 27.6 / 39.2 / 48.8 / **65.1 tok/s** |
 | `ud-q2_k_xl-1214` *(768B)* | 11.8 / 18.3 / 27.8 / **32.6 tok/s** | 16.0 / 23.5 / 30.9 / **31.2 tok/s** |
 | `nemochonk-flash --q5k-dense` *(422B)* | 8.6 / 11.3 / **12.7 tok/s** *(S=1/2/4)* | 9.6 / 11.0 / **11.6 tok/s** *(S=1/2/4)* |
+
+*\*`hy4.1-flash` measured on Hy4-tokenized 2K/128 prompts (`S=8` steady on `stride=768`; `63.6` clean on `stride=512`). Chat decode is 21–31 tok/s; coding session is 43.6 tok/s (up to 59.7 tok/s on structured output).*
 
 </details>
 
@@ -270,20 +277,23 @@ Measured on one **Ryzen AI MAX+ 395 / Radeon 8060S** (`gfx1151`, 128 GB LPDDR5X,
 | --- | ---: | ---: | ---: | ---: |
 | `osmos1.7b-q4` | **301.8** / 152.7 tok/s | 8,624 / 6,080 / 5,239 @ 508K | 67.1% · 94.0% | 10/10 @ 503K |
 | `qwen4-35b-a3b-q4` | **124.6** / 48.9 tok/s | 2,302 / 2,121 / 1,334 @ 1M | 93.9% · 99.0% | 10/10 · 1/1 @ 1M |
-| `qwen4-35b-a3b-fp8` | **82.3** / 30.5 tok/s | 2,410 / 2,239 / 1,379 @ 1M | 93.3% · 99.0% | — |
 | `qwen4-35b-a3b-fp8 --int4` | **102.4** / 43.5 tok/s | 2,901 / 2,576 tok/s | 92.1% · 99.0% | — |
-| `muse-glimmer-1.5` | **95.3** / 14.6 tok/s *(114.2 greedy)* | 662 / 480 / 351 @ 340K | 92.1% · 98.0% | 10/10 · 1/1 @ 258K |
+| `muse-glimmer-1.5` | **95.3** / 14.6 tok/s *(114.3 greedy)* | 662 / 480 / 351 @ 340K | 92.1% · 98.0% | 10/10 · 1/1 @ 258K |
 | `inkling-2-mini` | **90.9** / 29.6 tok/s | 1,516 / 1,095 / 523 @ 512K | 92.1% · 96.0% | 10/10 · 1/1 @ 1M |
+| `qwen4-35b-a3b-fp8` *(v0.38.0)* | **89.7** / 31.2 tok/s *(94.3 greedy)* | 2,410 / 2,239 / 1,379 @ 1M | 93.3% · 99.0% | — |
+| `nemochonk-nano-liberated-q1 --q8-dense` *(v0.38.0)* | **82.5** / 40.4 tok/s | — | — | — |
 | `minicpm5` | **76.3** / 65.6 tok/s | 4,440 / 974 / 533 @ 256K | 86.6% · 96.0% | 10/10 · 1/1 @ 128K |
+| `nemochonk-nano --q8-dense` *(v0.38.0)* | **74.7** / 38.5 tok/s | 2,007 / 1,722 / 721 @ 1M | 95.1% · 98.0% | 10/10 @ 512K |
 | `nemochonk-nano --int4` | **63.8** / 36.8 tok/s | 2,067 / 1,794 / 800 @ 1M | 95.1% · 99.0% | 10/10 · 1/1 @ 1M |
-| `nemochonk-nano --q8-dense` | **59.6** / 33.6 tok/s | 2,007 / 1,722 / 721 @ 1M | 95.1% · 98.0% | 10/10 @ 512K |
-| `nemochonk-nano` *(lossless)* | **48.9** / 25.3 tok/s | 1,921 / 1,664 / 710 @ 1M | 96.3% · 97.0% | 10/10 · 1/1 @ 1M |
+| `nemochonk-nano` *(lossless, v0.38.0)* | **62.3** / 30.6 tok/s | 1,921 / 1,664 / 710 @ 1M | 96.3% · 97.0% | 10/10 · 1/1 @ 1M |
+| `hy4.1-flash` *(180B lossless INT4, v0.38.0)* | **43.6** / 17.4 tok/s | 512\* / 719 / 511 @ 1M | 84.1%† · 96.0%† | 10/10 · 1/1 @ 1M |
 | `osmos-evo-1214-s --q5k-dense` | **39.2** / 19.7 tok/s | 183\* / 637 / 571 @ 256K | 95.1% · 98.0% | — |
 | `ud-iq1_m-1214` | **39.1** / 17.5 tok/s | 172\* / 636 / 557 @ 256K | 97.0% · 97.0% | — |
 | `ud-q2_k_xl-1214` | **26.9** / 13.6 tok/s *(32.1 Q5)* | 164\* / 454 / 425 @ 256K | — | — |
 | `nemochonk-flash --q5k-dense` | **11.7** / 10.0 tok/s | — | — | — |
 
-*\*4K includes cold SSD expert/Engram warmup.*
+*\*4K includes cold SSD expert/Engram warmup (`hy4.1-flash` warm 4K is 858 tok/s and 128K is 786 tok/s in v0.38.1).*
+*†`hy4.1-flash` (`P=8`, `effort=high`, `max_tokens=4096`): 138/140 (98.6%) HumanEval and 96/97 (99.0%) GSM8K on finished answers (24 and 3 items hit the 4,096-token thinking cap).*
 
 </details>
 
@@ -312,10 +322,14 @@ Measured on **1× & 2× RTX 5090** (`sm_120`, 32 GB GDDR7 each, CUDA 13.0 + Clan
 | `nemochonk-nano-liberated --int4-dense` | 2×5090 | 160.2 / 325.9 / 475.2 / **694.9 tok/s** | 232.4 / 410.5 / 523.9 / **632.2 tok/s** |
 | `nemochonk-nano-liberated --q8-dense` *(v0.37.1)* | 2×5090 | 160.9 / 269.9 / 456.3 / **607.3 tok/s** | 214.6 / 305.7 / 460.0 / **500.2 tok/s** |
 | `nemochonk-nano-liberated` *(lossless, 24T)* | 2×5090 | 131.0 / 258.4 / 411.2 / **529.0 tok/s** | 175.5 / 296.8 / 410.4 / **534.8 tok/s** |
+| `hy4.1-flash` *(180B lossless INT4†, v0.38.0)* | 2×5090 | 54.7 / — / 150.1 / **264.0 tok/s** | 56.5 / — / 144.3 / **222.9 tok/s** *(74.8 C99; 4,173 tok/s 8K prefill)* |
 | `nemochonk-nano-liberated` *(lossless, 24T)* | 1×5090 | 98.3 / 137.5 / 172.0 / **188.7 tok/s** | **114.0** / 140.6 / 166.3 / 181.6 tok/s |
+| `hy4.1-flash` *(180B lossless INT4†, v0.38.0)* | 1×5090 | 32.0 / — / **81.6 tok/s** *(S=1/4)* | 27.1 / — / **78.8 tok/s** *(S=1/4; 38.0 C99; 2,774 tok/s 4K prefill)* |
 | `osmos-evo-1214-s --q5k-dense` *(768B, 24T)* | 2×5090 | 37.1 / 55.0 / **71.2 tok/s** *(S=1/2/4)* | 42.2 / 59.5 / **73.8 tok/s** *(S=1/2/4)* |
 | `osmos-evo-1214-s --q5k-dense` *(768B, 24T)* | 1×5090 | 27.3 / 36.6 / **45.0 tok/s** *(S=1/2/4)* | 28.7 / 39.5 / **48.7 tok/s** *(S=1/2/4)* |
 | `ud-q2_k_xl-1214 --q5k-dense` *(768B, 24T)* | 2×5090 | 21.7 / 32.3 / **42.3 tok/s** *(S=1/2/4)* | 26.3 / 34.1 / **44.2 tok/s** *(S=1/2/4)* |
+
+*†`hy4.1-flash` Blackwell multi-stream measured via warm `osmos-api` C11 code decode with `--picks` (0-ULP bit-exact across 1×/2× GPU and plain/DFly2.1).*
 
 </details>
 

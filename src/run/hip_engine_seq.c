@@ -107,6 +107,15 @@ uint64_t oseq_mark_bytes(const OsmosSeq *s)
   return !s ? 0 : s->e->fam->mark_bytes ? s->e->fam->mark_bytes(s->impl) : oseq_state_bytes(s);
 }
 
+uint64_t oseq_mark_bytes_back(const OsmosSeq *s, uint32_t back)
+{
+  if (!s)
+    return 0;
+  if (!back)
+    return oseq_mark_bytes(s);
+  return s->e->fam->mark_bytes_back ? s->e->fam->mark_bytes_back(s->impl, back) : oseq_mark_bytes(s);
+}
+
 bool oseq_mark_save(const OsmosSeq *s, void *out, uint64_t bytes, char err[OSMOS_ERR])
 {
   osmos_clear(err); /* (osmos/err.h: an earlier failure's cause never reported as this one's) */

@@ -79,7 +79,7 @@ class Manifest(unittest.TestCase):
                                            "inkling-2-mini-liberated-s", "minicpm5", "qwen4-35b-a3b-q4",
                                            "qwen4-35b-a3b-fp8", "qwen4-35b-a3b-gsq-iq3xxs", "osmos35b",
                                            "nemochonk-nano", "nemochonk-nano-liberated", "nemochonk-nano-liberated-q1",
-                                           "nemochonk-flash", "muse-glimmer-1.5"})
+                                           "nemochonk-flash", "muse-glimmer-1.5", "hy4.1-flash"})
         self.assertEqual(set(m.get("deprecated", {})), {
             "hy4-flash", "osmos-evo-hy4",
             "osmos-evo-1017", "osmos-evo-a", "osmos-evo-1017-fast", "ud-iq1_s", "ud-iq1_m", "ud-iq2_xxs",
@@ -135,7 +135,8 @@ class Manifest(unittest.TestCase):
                    "nemochonk-nano-liberated": (1.0, 1.0, None),  # (0.35.0: Liberated NemoChonk-Nano-95B lossless MXFP4)
                    "nemochonk-nano-liberated-q1": (1.0, 1.0, None),  # (0.35.0: Liberated QAT IQ1_M + native Q4_0 KV)
                    "nemochonk-flash": (1.0, 1.0, None),  # (0.32.1: Mistral 5 NemoChonk-Flash-422B, T=1.0, top_p=1.0, min_p=0.005)
-                   "muse-glimmer-1.5": (1.0, 0.95, 64)}  # (0.33.0: Meta Muse-Glimmer-1.5-30B, T=1.0, top_p=0.95, top_k=64)
+                   "muse-glimmer-1.5": (1.0, 0.95, 64),  # (0.33.0: Meta Muse-Glimmer-1.5-30B, T=1.0, top_p=0.95, top_k=64)
+                   "hy4.1-flash": (0.9, 1.0, None)}  # (0.38.0: Tencent Hy4.1-flash lossless INT4, generation_config T=0.9, top_p=1.0)
         for pid, (t, p, k) in release.items():
             st = m["packs"][pid]["settings"]
             self.assertEqual((st.get("temperature"), st.get("top_p"), st.get("top_k")), (t, p, k), pid)
@@ -362,6 +363,17 @@ class Manifest(unittest.TestCase):
         self.assertEqual(osmos_install.needed(m, ["osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214"],
                                               False).count("engram-1214-mxfp8"), 1)  # fetched once for them all
         self.assertEqual(m["files"]["engram-1214-mxfp8"]["stamp"], [6, 6])
+        hy41 = m["packs"]["hy4.1-flash"]  # 0.38.0: Tencent Hy4.1-flash lossless INT4 + osmos-picks.bin + DFly2.1 drafter
+        self.assertEqual((hy41["shards"], hy41["gpu_gib"], hy41["table"], hy41["picks"], hy41["drafter"],
+                          hy41["drafter_kind"], hy41["overlay"]),
+                         (["hy4.1-int4-1", "hy4.1-int4-2"], 26, None, "hy4.1-int4-picks", ["hy4.1-dfly2.1"], "dfly", None))
+        self.assertEqual((hy41["rig"]["id"], hy41["rig"]["efforts"], hy41["rig"]["effort"], hy41["rig"]["aliases"]),
+                         ("hy4.1-flash", ["none", "high"], "high", ["hy4.1", "hy4"]))
+        self.assertEqual(hy41["settings"], {"max_context": 1048576, "max_tokens": 4096,
+                                            "temperature": 0.9, "top_p": 1.0})
+        self.assertEqual(m["files"]["hy4.1-int4-1"]["repo"], "mrsirg97-rgb/Hy4.1-flash-INT4-GGUF")
+        self.assertEqual(m["files"]["hy4.1-int4-picks"]["repo"], "mrsirg97-rgb/Hy4.1-flash-INT4-GGUF")
+        self.assertEqual(m["files"]["hy4.1-dfly2.1"]["repo"], "tencent/Hy4.1-flash")
         self.assertEqual(osmos_install.table_copy_bytes(m, ["osmos-evo-1214", "osmos-evo-1214-s", "ud-iq1_m-1214",
                                                             "ud-q2_k_xl-1214"], "/nonexistent", {}, reflink=False), 0)
         # Every file and recur adapter in packs.json must be referenced by at least one active pack (zero orphans)
@@ -2819,7 +2831,7 @@ class Rig(unittest.TestCase):
                                "osmos35b": "osmos35b", "nemochonk-nano": "nemochonk-nano",
                                "nemochonk-nano-liberated": "nemochonk-nano-liberated",
                                "nemochonk-nano-liberated-q1": "nemochonk-nano-liberated-q1", "nemochonk-flash": "nemochonk-flash",
-                               "muse-glimmer-1.5": "muse-glimmer-1.5"})
+                               "muse-glimmer-1.5": "muse-glimmer-1.5", "hy4.1-flash": "hy4.1-flash"})
         aliases = [a for p in self.PACKS.values() for a in p["rig"]["aliases"]]
         self.assertEqual(len(aliases), len(set(aliases)))  # no alias two rows'
 

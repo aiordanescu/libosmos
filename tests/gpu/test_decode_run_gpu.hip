@@ -104,6 +104,16 @@ static void check(const char* name, std::initializer_list<int> f16_at) {
       if (i % 17 == 0) f = (f & 0x807FFFFFu) | ((uint32_t) (i % 34 == 0 ? 238u : 239u) << 23);  // high threshold
       b[0] = (uint8_t) f, b[1] = (uint8_t) (f >> 8), b[2] = (uint8_t) (f >> 16), b[3] = (uint8_t) (f >> 24);
     }
+    if (T == quant::kQ4_128) {
+      uint32_t f = (uint32_t) b[0] | (uint32_t) b[1] << 8 | (uint32_t) b[2] << 16 | (uint32_t) b[3] << 24;
+      if (((f >> 23) & 0xFFu) == 0xFFu) f &= ~(1u << 23);
+      if (i % 3 == 0) f = (f & 0x807F0000u) | ((113u + (uint32_t) (i % 26)) << 23);          // BF16-exact fast path
+      else if (i % 3 == 1) f = (f & 0x807FE000u) | ((112u + (uint32_t) (i % 28)) << 23);     // FP16-exact + boundaries 112/139
+      if (i % 7 == 0) f &= 0x807FFFFFu;                                                      // subnormal (or +/-0)
+      if (i % 11 == 0) f = (f & 0x80000000u) | 0x7F7FFFFFu;                                  // +/-FLT_MAX
+      if (i % 19 == 0) f &= 0x80000000u;                                                     // +0.0f / -0.0f
+      b[0] = (uint8_t) f, b[1] = (uint8_t) (f >> 8), b[2] = (uint8_t) (f >> 16), b[3] = (uint8_t) (f >> 24);
+    }
   }
   uint8_t* d;
   unsigned long long* bad;
@@ -136,6 +146,7 @@ int main() {
   check<quant::kMXFP4>("MXFP4", {});  // every byte random: all 256 E8M0 scales + all 16 E2M1 nibbles
   check<quant::kMXFP8>("MXFP8", {});  // every byte random: each E8M0 scale, each E4M3 code (NaN's among them)
   check<quant::kFP8_128>("FP8_128", {});  // random F32 scales + random E4M3 codes (NaNs, subnormals, extremes)
+  check<quant::kQ4_128>("Q4_128", {});    // random F32 + BF16/FP16-exact scales, boundaries, subnormals, +/-0, extremes
   check<quant::kBF16>("BF16", {});        // random BF16 words (subnormals, extremes, Inf, NaN)
   check<quant::kNVFP4>("NVFP4", {});
   check<quant::kQ6_K>("Q6_K", {208});      // d

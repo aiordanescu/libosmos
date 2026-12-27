@@ -197,7 +197,6 @@ __global__ __launch_bounds__(kRouteThreads) void route_scored_kernel(
   __shared__ float wtok_s[kRouteThreads];
   const uint32_t tid = threadIdx.x, wave = tid >> 5, nk = n * k;
   const bool use_lds = nk <= kRouteThreads;
-#if defined(__CUDACC__)
   constexpr bool kParScore = (Score != OPS_SCORE_SIGMOID_LOGIT_BIAS && R >= 16);
   __shared__ float keys_s[kParScore ? 4096u : 1u];
   if constexpr (kParScore) {
@@ -209,9 +208,7 @@ __global__ __launch_bounds__(kRouteThreads) void route_scored_kernel(
         router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
                                      use_lds ? wtok_s : nullptr);
     }
-  } else
-#endif
-  {
+  } else {
     for (uint32_t t = wave; t < n; t += kRouteThreads / 32u)
       router::token_wave<Score, R>(logits, bias, E, k, scale, t, idx, wtok, use_lds ? idx_s : nullptr,
                                    use_lds ? wtok_s : nullptr);
@@ -326,8 +323,24 @@ __global__ __launch_bounds__(32) void route_scored_one_kernel(
   }
 }
 
+__device__ inline float route_ldg(const float* p) {
 #if defined(__CUDACC__)
-// 256-thread (8-warp) parallel single-token router for E > 128 on CUDA: computes 8x fewer serial sigmoid/softplus
+  return __ldg(p);
+#else
+  return *p;
+#endif
+}
+
+template <typename T>
+__device__ inline T route_shfl_xor(T v, int o) {
+#if defined(__CUDACC__)
+  return __shfl_xor_sync(0xFFFFFFFFu, v, o);
+#else
+  return __shfl_xor(v, o, 32);
+#endif
+}
+
+// 256-thread (8-wave) parallel single-token router for E > 128: computes 8x fewer serial sigmoid/softplus
 // calls per thread (2 vs 16 on E=512), keeps keys in registers with zero spills, exact 0-ULP tie-breaking.
 template <int Score, int R8>
 __global__ __launch_bounds__(256) void route_scored_one_256_kernel(
@@ -352,13 +365,13 @@ __global__ __launch_bounds__(256) void route_scored_one_256_kernel(
 #pragma unroll
   for (int r = 0; r < R8; r++) {
     const uint32_t e = tid + 256u * (uint32_t) r;
-    const float l = e < E ? __ldg(logits + e) : 0.0f;
+    const float l = e < E ? route_ldg(logits + e) : 0.0f;
     if constexpr (Score == OPS_SCORE_SIGMOID_LOGIT_BIAS) {
-      my_k[r] = e < E ? pick_key(l + __ldg(bias + e)) : 0.0f;
+      my_k[r] = e < E ? pick_key(l + route_ldg(bias + e)) : 0.0f;
     } else {
       const float scv = (Score == OPS_SCORE_SIGMOID) ? sigmoid(l) : sqrtf(softplus(l));
       if (e < E) sc_s[e] = scv;
-      my_k[r] = e < E ? pick_key(scv + __ldg(bias + e)) : 0.0f;
+      my_k[r] = e < E ? pick_key(scv + route_ldg(bias + e)) : 0.0f;
     }
   }
   uint32_t taken = 0u;
@@ -373,8 +386,8 @@ __global__ __launch_bounds__(256) void route_scored_one_256_kernel(
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
-      const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+      const float ov = route_shfl_xor(bv, o);
+      const int oi = route_shfl_xor(bi, o);
       if (oi != kPickNone && (bi == kPickNone || ov > bv || (ov == bv && oi < bi))) bv = ov, bi = oi;
     }
     if (lane == 0u) sh_wv[warp] = bv, sh_wi[warp] = bi;
@@ -384,8 +397,8 @@ __global__ __launch_bounds__(256) void route_scored_one_256_kernel(
       int wbi = lane < 8u ? sh_wi[lane] : kPickNone;
 #pragma unroll
       for (int o = 4; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, wbv, o);
-        const int oi = __shfl_xor_sync(0xFFFFFFFFu, wbi, o);
+        const float ov = route_shfl_xor(wbv, o);
+        const int oi = route_shfl_xor(wbi, o);
         if (oi != kPickNone && (wbi == kPickNone || ov > wbv || (ov == wbv && oi < wbi))) wbv = ov, wbi = oi;
       }
       if (lane == 0u) {
@@ -424,7 +437,11 @@ __global__ __launch_bounds__(256) void route_scored_one_256_kernel(
     for (uint32_t s = 0; !b && s < lane; s++) b = idx_s[s] == e;
     if (b) bad_s = 1;
   }
+#if defined(__CUDACC__)
   __syncwarp();
+#else
+  osmos_wave_fence();
+#endif
   if (bad_s) {
     if (lane < k) cnt[lane] = 0, gidx[lane] = 0, sidx[lane] = 0, xrow[lane] = 0, wsel[lane] = 0.0f;
     if (lane == 0u) *fault = 1;
@@ -439,7 +456,6 @@ __global__ __launch_bounds__(256) void route_scored_one_256_kernel(
     if (picks) picks[e] += 1u;
   }
 }
-#endif
 
 template <int Score>
 bool launch_route_scored(const float* logits, const float* bias, uint32_t n_tok, uint32_t k, uint32_t n_exp,
@@ -448,7 +464,6 @@ bool launch_route_scored(const float* logits, const float* bias, uint32_t n_tok,
                          uint32_t* picks, const float* x, uint32_t x_cols, int8_t* xq, float* xqd, uint32_t gx,
                          hipStream_t s) {
   if (n_tok == 1u) {
-#if defined(__CUDACC__)
     if (n_exp > 128u) {
       const uint32_t n_q8 = x ? x_cols / LANE_Q8_VALUES : 0u;
       const uint32_t gx256 = 1u + (n_q8 + 7u) / 8u;
@@ -466,7 +481,6 @@ bool launch_route_scored(const float* logits, const float* bias, uint32_t n_tok,
                                                                     x_cols, xq, xqd);
       return ok();
     }
-#endif
     const uint32_t gx1 = 1u + (x ? x_cols / LANE_Q8_VALUES : 0u);
     if (n_exp <= 128u)
       route_scored_one_kernel<Score, 4><<<gx1, 32, 0, s>>>(logits, bias, k, n_exp, scale, tab, idx, wtok, gidx, sidx,

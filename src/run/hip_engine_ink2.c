@@ -347,4 +347,5 @@ const OsmosFamily osmos_ink2 = {
     e_tap,
     NULL,
     NULL,
+    NULL,
 };

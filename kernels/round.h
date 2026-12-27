@@ -106,7 +106,8 @@ __device__ inline float e4m3_value_finite(uint32_t c) {
 __device__ inline float e4m3_value(uint32_t c) {
   const uint32_t mag = c & 0x7F, sign = (c & 0x80) << 24;
   const uint32_t normal = (mag << (23 - kFp8Mant)) + kE4m3Rebias;
-  const uint32_t sub = __float_as_uint((float) mag * 0.001953125f);  // m 2^-9
+  // For mag < 8, normal = 2^-7 + mag * 2^-10 -> fmaf(normal, 2, -2^-6) = mag * 2^-9 (0-ULP exact, avoids u32->f32 cvt)
+  const uint32_t sub = __float_as_uint(fmaf(__uint_as_float(normal), 2.0f, -0.015625f));
   return mag == kE4m3Nan ? __builtin_nanf("") : __uint_as_float(sign | (mag >> kFp8Mant ? normal : sub));
 }
 __device__ inline void e4m3x2_to_f32(uint16_t c2, float& f0, float& f1) {

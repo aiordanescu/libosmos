@@ -105,6 +105,10 @@ bool hchat_parse_shaped(const char *text, const char *shape, size_t len, bool th
       if (!call(&rest, tools, t, refused, &calls, shape, text, NULL, err))
         return free(calls.p), false;
     }
+    Span rrest = cspan_on(rest, shape, text);
+    while (rest.n && (*rest.p == ' ' || *rest.p == '\t' || *rest.p == '\n' || *rest.p == '\r') &&
+           (*rrest.p == ' ' || *rrest.p == '\t' || *rrest.p == '\n' || *rrest.p == '\r'))
+      rest.p++, rest.n--, rrest.p++, rrest.n--;
     if (rest.n)
       return free(calls.p), osmos_fail(err, "text after the tool calls");
   }

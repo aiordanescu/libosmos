@@ -374,4 +374,5 @@ const OsmosFamily osmos_m5 = {
     e_tap,
     e_can_mark_back,
     s_mark_save_back,
+    NULL,
 };

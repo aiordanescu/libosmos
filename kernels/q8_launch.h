@@ -13,16 +13,16 @@ extern "C" {
 // every type the lane takes: q8.h's codes<T> (the table's QTYPE_Q8 rows: test_qtype_gpu holds the two equal)
 #define Q8_TYPES(X)                                                                                                    \
   X(kIQ2_XXS) X(kIQ2_XS) X(kIQ1_M) X(kIQ1_S) X(kIQ2_S) X(kIQ3_XXS) X(kIQ3_S) X(kQ2_K) X(kQ3_K) X(kQ4_K) X(kQ4_0)       \
-      X(kQ5_1) X(kQ8_0) X(kQ5_K) X(kQ6_K) X(kIQ4_NL) X(kIQ4_XS) X(kMXFP4) X(kNVFP4) X(kQ2_0)
+      X(kQ4_128) X(kQ5_1) X(kQ8_0) X(kQ5_K) X(kQ6_K) X(kIQ4_NL) X(kIQ4_XS) X(kMXFP4) X(kNVFP4) X(kQ2_0)
 
 namespace q8 {
 
 // L=16 / L=32 single-launch multi-count fused gate+up+LDS-round (collapses up to 11 launches and skips e->h DRAM)
 template <quant::Type T>
 constexpr bool kFused16 = T == quant::kQ8_0 || T == quant::kQ4_K || T == quant::kQ3_K || T == quant::kQ2_K ||
-                          T == quant::kIQ4_XS || T == quant::kIQ3_S || T == quant::kIQ3_XXS || T == quant::kIQ2_S ||
-                          T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M || T == quant::kIQ1_S ||
-                          T == quant::kMXFP4 || T == quant::kNVFP4 || T == quant::kQ2_0;
+                          T == quant::kQ4_128 || T == quant::kIQ4_XS || T == quant::kIQ3_S || T == quant::kIQ3_XXS ||
+                          T == quant::kIQ2_S || T == quant::kIQ2_XXS || T == quant::kIQ2_XS || T == quant::kIQ1_M ||
+                          T == quant::kIQ1_S || T == quant::kMXFP4 || T == quant::kNVFP4 || T == quant::kQ2_0;
 
 template <quant::Type T>
 constexpr bool kFused32 = kFused16<T>;
@@ -30,9 +30,9 @@ constexpr bool kFused32 = kFused16<T>;
 // Single source of truth for L=16 / L=32 fused-round eligibility across q8.hip and q8_experts.hip
 inline bool is_fused_type(uint32_t type) {
   return type == quant::kQ8_0 || type == quant::kQ4_K || type == quant::kQ3_K || type == quant::kQ2_K ||
-         type == quant::kIQ4_XS || type == quant::kIQ3_S || type == quant::kIQ3_XXS || type == quant::kIQ2_S ||
-         type == quant::kIQ2_XXS || type == quant::kIQ2_XS || type == quant::kIQ1_M || type == quant::kIQ1_S ||
-         type == quant::kMXFP4 || type == quant::kNVFP4 || type == quant::kQ2_0;
+         type == quant::kQ4_128 || type == quant::kIQ4_XS || type == quant::kIQ3_S || type == quant::kIQ3_XXS ||
+         type == quant::kIQ2_S || type == quant::kIQ2_XXS || type == quant::kIQ2_XS || type == quant::kIQ1_M ||
+         type == quant::kIQ1_S || type == quant::kMXFP4 || type == quant::kNVFP4 || type == quant::kQ2_0;
 }
 
 inline bool l16_round_fused(uint32_t gate_type, uint32_t up_type, uint32_t d, uint32_t ff, int act) {

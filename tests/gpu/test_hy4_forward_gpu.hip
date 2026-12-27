@@ -378,6 +378,39 @@ int main() {
     std::printf("  lightweight mark (%.1f MB): crossed page boundary (+%u tok), trimmed pages on load, next step bit-exact\n",
                 (double) mbytes / (1024.0 * 1024.0), adv);
   }
+  // mark_save_back(1) across an ix_pool boundary (pos = ix_pool -> back = 1 -> pos = ix_pool - 1, where unpooled
+  // trailing key count jumps 0 -> ix_pool - 1): byte-exact mark vs 2-step (n-1)+1 save + bit-exact post-load logits
+  {
+    const uint32_t P = (uint32_t) w->geo.ix_pool;
+    std::vector<int32_t> ptok(P);
+    for (uint32_t i = 0; i < P; i++) ptok[i] = ids[i % T];
+    Hy4Seq *sr = hy4_seq_create(f, err), *sb = hy4_seq_create(f, err);
+    CHECK(sr && sb);
+    const uint32_t p1 = P - 1u;
+    CHECK(hy4_seq_prompt(sr, P) && hy4_step_read(f, &sr, &p1, 1, ptok.data(), err));
+    const uint64_t ref_b = hy4_seq_mark_bytes(sr);
+    std::vector<uint8_t> mk_ref(ref_b);
+    CHECK(ref_b > 0 && hy4_seq_mark_save(sr, mk_ref.data(), ref_b, err));
+    CHECK(hy4_seq_prompt(sb, P) && hy4_step_read(f, &sb, &P, 1, ptok.data(), err));
+    const uint64_t got_b = hy4_seq_mark_bytes_back(sb, 1u);
+    CHECK(got_b == ref_b && got_b > hy4_seq_mark_bytes(sb));
+    std::vector<uint8_t> mk_back(got_b);
+    osmos_clear(err);
+    CHECK(hy4_seq_mark_save_back(sb, 1u, mk_back.data(), got_b, err));
+    CHECK(std::memcmp(mk_ref.data(), mk_back.data(), (size_t) ref_b) == 0);
+    CHECK(hy4_seq_mark_bytes_back(sb, HY4_MAX_BACK + 1u) == 0);
+    CHECK(!hy4_seq_mark_save_back(sb, HY4_MAX_BACK + 1u, mk_back.data(), got_b, err) && err[0]);
+    osmos_clear(err);
+    CHECK(hy4_seq_mark_load(sb, mk_back.data(), got_b, err) && hy4_seq_position(sb) == (int32_t) p1);
+    const int32_t tail[4] = {ptok[P - 1u], more[0], more[1], more[2]};
+    CHECK(hy4_step(f, sr, tail, 4, 4, err));
+    std::vector<float> ref_l(hy4_logits(f), hy4_logits(f) + 4ull * (size_t) w->geo.n_vocab);
+    CHECK(hy4_step(f, sb, tail, 4, 4, err));
+    CHECK(std::memcmp(hy4_logits(f), ref_l.data(), ref_l.size() * sizeof(float)) == 0);
+    hy4_seq_destroy(sr);
+    hy4_seq_destroy(sb);
+    std::printf("  mark_save_back(1) across ix_pool=%u boundary: byte-exact mark & 0-ULP post-load logits\n", P);
+  }
   hy4_seq_destroy(s2);
   CHECK(hy4_forward_kv_used(f) == 0);
   hy4_forward_destroy(f);

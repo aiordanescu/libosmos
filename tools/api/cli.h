@@ -15,6 +15,8 @@ typedef struct ApiCli
   bool has_api_key;
   const char *allow[API_ORIGINS_MAX];
   int n_allow;
+  const char *allow_hosts[API_HOSTS_MAX];
+  int n_allow_hosts;
 } ApiCli;
 
 extern const char kApiUsage[];
